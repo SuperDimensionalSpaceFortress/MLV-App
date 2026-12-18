@@ -377,7 +377,10 @@ public static class VenueLegSpecNative {
 function Get-VenueLegSpecReadBoundSec {
     # The longest a spec read may take now: the room before -DeadlineUtc less -ReserveSec, under -CapSec. No floor: a room under the reserve is a bound <= 0, and
     # Read-VenueLegSpecBytesWithin starts no read on it (TIMEOUT at once), so the caller's typed answer lands before the deadline (lease batch r19, adversary pass 22 A1).
-    param([Parameter(Mandatory)][datetime]$DeadlineUtc, [double]$CapSec = 120.0, [double]$ReserveSec = 2.0)
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A9): a PLAIN function on purpose (no [Parameter] or [CmdletBinding] attribute): PowerShell applies a caller's
+    # $PSDefaultParameterValues only to cmdlets and advanced functions, and an ambient -ReserveSec -10 made 1.5 s before the deadline an 11.5 s bound. An omitted -DeadlineUtc
+    # is DateTime.MinValue, a bound far below 0 (no read starts), never "no deadline".
+    param([datetime]$DeadlineUtc, [double]$CapSec = 120.0, [double]$ReserveSec = 2.0)
     [Math]::Min([double]$CapSec, ($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds - $ReserveSec)
 }
 
@@ -671,6 +674,50 @@ function Lock-VenueChainOutputName {
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4): no git started under this module writes a trace file. git appends its trace to the file a GIT_TRACE* variable
+# names (trace 1 is set only by the environment) and to a trace2 target from the environment OR from the system or global git config; a target naming a judged leg spec
+# had git append into the judged bytes. Every GIT_TRACE* variable is removed and the three trace2 targets are set to 0, which disables them and overrides a config target.
+# Tracing never changes what git prints on stdout, so the answers are the ones an untraced git gives (the leg's own default receipt root included).
+$script:VenueGitTraceOff = @('GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')
+function Set-VenueGitTraceOff([System.Collections.IDictionary]$Environment) {
+    # -Environment: a ProcessStartInfo.Environment; $null = this PROCESS's environment (which every child it starts inherits)
+    if ($null -eq $Environment) {
+        foreach ($k in @([Environment]::GetEnvironmentVariables().Keys)) { if (([string]$k).StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable([string]$k, $null) } }
+        foreach ($k in $script:VenueGitTraceOff) { [Environment]::SetEnvironmentVariable($k, '0') }
+        return
+    }
+    foreach ($k in @($Environment.Keys)) { if (([string]$k).StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { $Environment.Remove($k) } }
+    foreach ($k in $script:VenueGitTraceOff) { $Environment[$k] = '0' }
+}
+# Imported by the venue chain and the lease batch before either starts any git or child: so neither their own git calls (VenueChain.psm1 Get-VenueMainRoot) nor any leg,
+# probe or supplementary child they start can trace into a spec they judged.
+Set-VenueGitTraceOff $null
+
+function Invoke-VenueGitCommonDir {
+    # A7 + A4: `git -C <Repo> rev-parse --path-format=absolute --git-common-dir`, the leg's own query, run with no trace target and given up on (killed with its process tree)
+    # after -TimeoutMs. The git is the one `& git` runs (the first application named git on PATH). state OK (common: its first stdout line) | FAILED (no git, or a non-zero
+    # exit: the leg then falls back to its repo root, as below) | TIMEOUT.
+    param([string]$Repo, [long]$TimeoutMs)
+    if ($TimeoutMs -le 0) { return [pscustomobject]@{ state = 'TIMEOUT'; common = '' } }
+    $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
+    if ($exe.Count -eq 0) { return [pscustomobject]@{ state = 'FAILED'; common = '' } }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $psi = [Diagnostics.ProcessStartInfo]::new([string]$exe[0].Source)
+    foreach ($a in @('-C', $Repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')) { $psi.ArgumentList.Add([string]$a) }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    Set-VenueGitTraceOff $psi.Environment
+    $p = [Diagnostics.Process]::Start($psi)
+    try {
+        $p.StandardInput.Close()
+        $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
+        $left = { [int][Math]::Max(0L, [Math]::Min([long][int]::MaxValue, $TimeoutMs - $sw.ElapsedMilliseconds)) }
+        if (-not $p.WaitForExit((& $left)) -or -not $out.Wait((& $left))) { try { $p.Kill($true) } catch { }; return [pscustomobject]@{ state = 'TIMEOUT'; common = '' } }
+        if ($p.ExitCode -ne 0) { return [pscustomobject]@{ state = 'FAILED'; common = '' } }
+        [pscustomobject]@{ state = 'OK'; common = [string](([string]$out.Result -split "`r?`n")[0]) }
+    } finally { $p.Dispose() }
+}
+
 function Get-VenueLegDefaultStripDir {
     <#
     .SYNOPSIS
@@ -684,26 +731,50 @@ function Get-VenueLegDefaultStripDir {
     r11 (key3 r10 B2): the leg certifies its receipt root (Test-DvLocalReceiptRoot, which returns the FINAL link-resolved path) BEFORE it takes the parent, so this does the same:
     a junctioned receipts folder moves the strip folder beside the junction's target. A root the leg refuses derives '' (the leg throws before it copies any strip).
     r11 (key3 r10 B1): no line of this help block spells a venue script's file name (see Resolve-VenueFileSystemPath above).
+    VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7): discovery is BOUNDED. It ends by -BoundSec from now (default 30 s) and never after -NotAfterUtc: the git
+    query runs with that room (Invoke-VenueGitCommonDir, killed when it runs out) and the venue table behind the receipt-root check is read by the bounded native reader, then
+    handed to Test-DvLocalReceiptRoot as its agent shares (the same file and the same parse that check reads by itself). With -Detailed the answer is an object: state OK (path)
+    | UNKNOWN (path '': the leg could not derive the folder, or it could not be inspected) | TIMEOUT (path '': the room ran out first), so a caller can tell its deadline
+    apart from a refusal; without it, the path alone ('' for both). Every caller passes all four parameters explicitly.
     #>
-    param([Parameter(Mandatory)][string]$LegScript, [string]$ReceiptRoot = '')
+    param([Parameter(Mandatory)][string]$LegScript, [string]$ReceiptRoot = '', [double]$BoundSec = 30.0, $NotAfterUtc = $null, [switch]$Detailed)
+    $endTicks = [DateTime]::UtcNow.Ticks + [long](ConvertTo-VenueBoundMs $BoundSec) * [TimeSpan]::TicksPerMillisecond
+    $na = ConvertTo-VenueNotAfterTicks $NotAfterUtc
+    if ($na -gt 0 -and $na -lt $endTicks) { $endTicks = $na }
+    $leftMs = { [long][Math]::Floor(($endTicks - [DateTime]::UtcNow.Ticks) / [double][TimeSpan]::TicksPerMillisecond) }
+    $answer = { param($State, $Path) if ($Detailed) { [pscustomobject]@{ state = [string]$State; path = [string]$Path } } else { [string]$Path } }
     try {
+        if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
         if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {
             # r13 (adversary r13 pass A3): a relative -LegScript is the one the child runs, which resolves it against the POWERSHELL location; GetFullPath alone used the
             # process directory, which Set-Location does not move, and so inspected another checkout
             # r13 (adversary r13 pass 3 A1): but the bounded supplementary and lease-batch children inherit the PROCESS directory and resolve the same relative text there,
             # so when the two directories differ a relative -LegScript names two scripts: that is UNKNOWN ('', which both callers refuse), never one guess
+            # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A2): compared ORDINALLY. In a case-sensitive folder pair Run and run are two directories, and a
+            # case-blind comparison certified one while the child resolved the script in the other; spellings that differ only in letter case are UNKNOWN too (fail closed)
             $psHere = (Get-Location -PSProvider FileSystem).ProviderPath
-            if (-not [IO.Path]::IsPathFullyQualified($LegScript) -and -not [string]::Equals([IO.Path]::GetFullPath($psHere).TrimEnd('\'), [IO.Path]::GetFullPath([Environment]::CurrentDirectory).TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { return '' }
+            if (-not [IO.Path]::IsPathFullyQualified($LegScript) -and -not [string]::Equals([IO.Path]::GetFullPath($psHere).TrimEnd('\'), [IO.Path]::GetFullPath([Environment]::CurrentDirectory).TrimEnd('\'), [StringComparison]::Ordinal)) { return (& $answer 'UNKNOWN' '') }
             $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path $psHere $LegScript })
             $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
-            $common = (& git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null)
-            $mainRoot = $(if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $repo })
+            $git = Invoke-VenueGitCommonDir -Repo $repo -TimeoutMs (& $leftMs)
+            if ($git.state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
+            $mainRoot = $(if ($git.state -ceq 'OK' -and $git.common) { Split-Path -Parent ([string]$git.common) } else { $repo })
             $ReceiptRoot = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
         }
-        $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot
-        if (-not $rrCert) { return '' }
-        [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$rrCert)) 'sheets'))
-    } catch { '' }
+        # (the venue table Test-DvLocalReceiptRoot reads by itself: the venues file beside the module that defines it, decoded as File.ReadAllText decodes it)
+        $table = Join-Path (Split-Path -Parent ([string](Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function -ErrorAction Stop).ScriptBlock.File)) 'venues.json'
+        $tr = Read-VenueLegSpecBytesWithin -Path $table -BoundSec ((& $leftMs) / 1000.0) -DelayMs 0 -NotAfterUtc ([datetime]::new($endTicks, [DateTimeKind]::Utc))
+        if ($tr.state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
+        if ($tr.state -cne 'OK') { return (& $answer 'UNKNOWN' '') }
+        $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$tr.bytes), [Text.UTF8Encoding]::new($false), $true)
+        $doc = try { $rdr.ReadToEnd() | ConvertFrom-Json } finally { $rdr.Dispose() }
+        $shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot -AgentShares $shares
+        # an answer that arrives after the end is not used: the caller's census has no room left for it
+        if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
+        if (-not $rrCert) { return (& $answer 'UNKNOWN' '') }
+        & $answer 'OK' ([IO.Path]::GetFullPath((Join-Path (Split-Path -Parent ([string]$rrCert)) 'sheets')))
+    } catch { & $answer 'UNKNOWN' '' }
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.

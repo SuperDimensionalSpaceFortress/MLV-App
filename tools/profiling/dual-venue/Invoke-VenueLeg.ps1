@@ -110,6 +110,11 @@ if ($OfflineTestMode) {
         throw 'DVE_OFFLINE_TEST_REFUSES_REAL_UMRUN offline test mode can never use um-run.ps1 (by path or content): it would submit a job'
     }
 }
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4 sibling, A3): the shared preflight the chain and the batch import. Importing it, before this leg's first git
+# (its default receipt root, below, runs before it reads its spec), removes every GIT_TRACE* target from this process and sets the trace2 targets to 0 (overriding a config
+# target), so no git this leg or its children start appends a trace to the leg spec (Set-VenueGitTraceOff; tracing never changes what git prints). It also gives the leg its
+# spec's file identity (Read-VenueLegSpecBytesWithin) and the identity-checked write its sheet and strip copies go through (Open-VenueChainOutput).
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
 # r4 A2: the helper RETURNS the normalised full path it certified and the value used from here on is THAT one (a relative value is resolved once, against the PowerShell location)
 if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
     $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir
@@ -305,6 +310,17 @@ catch {
     Write-Output "DVE_LEG_SPEC_UNREADABLE planned_sha256=$ExpectSpecSha256"
     throw "DVE_LEG_SPEC_UNREADABLE the leg spec '$LegSpec' could not be read after planning ($($_.Exception.Message)); nothing is generated or submitted"
 }
+function Copy-LegOutputChecked([string]$Source, [string]$Destination) {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): a sheet or strip copy into a folder the parent's census listed BEFORE this leg ran. Copy-Item -Force
+    # opened the name and truncated whatever file it reached, so a name made a hard link (or a link) to this leg's spec after the census overwrote the judged bytes. The copy
+    # now opens the destination ONCE, compares that handle's file identity with the spec's (the handle its bytes were read through), and writes only through a handle that
+    # is not the spec. A refusal throws (Invoke-DvCollect: a typed UNRESOLVED receipt) and no byte of the spec changes.
+    if (-not $legSpecIdentity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the leg spec's file identity is unknown, so the copy cannot be told apart from it" }
+    $bytes = [IO.File]::ReadAllBytes($Source)
+    $o = Open-VenueChainOutput -Path $Destination -SpecKeys @($legSpecIdentity)
+    if ($o.state -cne 'OPEN') { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written ($($o.state)): $($o.reason)" }
+    try { $o.stream.Write($bytes, 0, $bytes.Length); $o.stream.Flush() } finally { $o.stream.Dispose() }
+}
 if ($ExpectSpecSha256) {
     # r19 (sol r18 B1): the bytes read above are the bytes this leg runs; they must be the ones the batch's budget preflight judged (raw sha256, no line-ending normalisation)
     $readSpecSha = ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($specBytes)) -replace '-', '').ToLowerInvariant()
@@ -312,6 +328,11 @@ if ($ExpectSpecSha256) {
     if ($readSpecSha -cne $ExpectSpecSha256) { Write-Output "DVE_LEG_SPEC_REFUSED planned_sha256=$ExpectSpecSha256 read_sha256=$readSpecSha" }
     if ($readSpecSha -cne $ExpectSpecSha256) { throw "DVE_LEG_SPEC_CHANGED the leg spec '$LegSpec' read as sha256 $readSpecSha, not the $ExpectSpecSha256 the lease batch's export budget preflight judged; nothing is generated or submitted" }
 }
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): the file identity of the spec this leg runs, read with the bytes through ONE handle and kept only when those
+# bytes are the ones read above (Copy-LegOutputChecked refuses every copy while it is unknown, fail closed)
+$legSpecIdentity = ''
+$specIdRead = Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null
+if ($specIdRead.state -ceq 'OK' -and $null -ne $specIdRead.bytes -and [Linq.Enumerable]::SequenceEqual([byte[]]$specIdRead.bytes, [byte[]]$specBytes)) { $legSpecIdentity = [string]$specIdRead.identity }
 # Line endings are normalised on BOTH sides of the committed-spec lookup (Get-DvLegSpecSha256): on this VM's default checkout (autocrlf=true) the working
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes
@@ -1087,7 +1108,7 @@ if ($isLook -and $artifactsShare) {
             $sheetCopy = Join-Path $SheetCopyDir "sheet-$($spec.legId)-$Venue-$Backend-$lookFlavor.png"
             Invoke-DvCollect 'copy' $sheetCopy {
                 New-Item -ItemType Directory -Force -Path $SheetCopyDir | Out-Null
-                Copy-Item -LiteralPath $sheetLocal -Destination $sheetCopy -Force
+                Copy-LegOutputChecked -Source $sheetLocal -Destination $sheetCopy
             }
         }
     } elseif (Test-Path -LiteralPath $composeShare -PathType Leaf) {
@@ -1131,7 +1152,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
         $stripCopy = Join-Path $stripDir "strip-$($spec.legId)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
         Invoke-DvCollect 'copy' $stripCopy {
             New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-            Copy-Item -LiteralPath $receipt.visual.stripPath -Destination $stripCopy -Force
+            Copy-LegOutputChecked -Source $receipt.visual.stripPath -Destination $stripCopy
         }
         $receipt.visual.stripCopyPath = $stripCopy
     }
@@ -1148,7 +1169,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
                 $preStripCopy = Join-Path $stripDir "strip-$($spec.legId)-$($preDir.Name)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
                 Invoke-DvCollect 'copy' $preStripCopy {
                     New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-                    Copy-Item -LiteralPath $preVisual.stripPath -Destination $preStripCopy -Force
+                    Copy-LegOutputChecked -Source $preVisual.stripPath -Destination $preStripCopy
                 }
                 $preVisual.stripCopyPath = $preStripCopy
             }

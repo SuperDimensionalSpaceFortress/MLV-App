@@ -1345,10 +1345,13 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(self.case / "lane-poi1a4", [spec], "-NoSupplementary", "-Backend", "cpu", env=self.env(GIT_TRACE=str(spec)))
         self.assertEqual(spec.read_bytes(), before, "the chain's discovery must not append a git trace to its judged spec")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # the leg's own `git` calls (its default receipt root, its method blob) run before and after it reads its spec: it clears the trace targets before the first one
+        # the leg's own `git` calls (its default receipt root, its method blob) run before and after it reads its spec: importing the shared preflight (which clears the
+        # process's trace targets) comes before the first one
         leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
-        scrub = leg_text.index("[Environment]::SetEnvironmentVariable($gtk, '0')")
+        scrub = leg_text.index("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1')")
         self.assertLess(scrub, leg_text.index("& git "), "the leg clears every git trace target before its first git")
+        module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("\nSet-VenueGitTraceOff $null\n", module, "importing the preflight clears the process's git trace targets")
 
     def test_poi1_a7_a_stalled_default_strip_discovery_is_bounded_by_the_deadline(self) -> None:
         """adversary 1219c14b A7 (major): default-strip discovery (its git query and the venue-table read behind the receipt-root check) ran with no bound, so a git that

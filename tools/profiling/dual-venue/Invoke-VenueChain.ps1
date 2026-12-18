@@ -357,10 +357,15 @@ if (-not $planDeadlineHit) {
     # default folder, while a truthiness test here read it as a supplied folder and left that default folder out of the census. Such a value is refused (fail closed).
     if ($SheetCopyDir -and [string]::IsNullOrWhiteSpace($SheetCopyDir)) { Stop-Usage "SHEET_COPY_DIR_BLANK -SheetCopyDir is only white space, which the leg reads as no folder (it copies its strip into its default folder instead); give a folder or omit the parameter; no probe or claim is taken" }
     $stripOnly = -not $SheetCopyDir
-    $defaultStripDir = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript } else { '' })
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7): discovery is bounded by the census's own room (30 s cap, the 2 s reserve, -DeadlineUtc); a discovery the
+    # deadline cut short is the deadline's (the fall-through, exit 3: the census below then has no room either), one that used its whole cap is refused as UNKNOWN below
+    $dsBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    $ds = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot '' -BoundSec $dsBound -NotAfterUtc $deadline -Detailed:$true } else { [pscustomobject]@{ state = 'OK'; path = '' } })
+    $defaultStripDir = [string]$ds.path
+    if ($ds.state -ceq 'TIMEOUT' -and ($dsBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)) { $planDeadlineHit = $true }
     # r13 (adversary r12 A2): '' is UNKNOWN, not "no folder": the helper returns it for a root the leg refuses AND for one it could not inspect (a venues.json held open, any
     # exception), and the leg may still certify the root and copy its strip. A folder the census cannot list is refused (fail closed), as an unresolvable -SheetCopyDir is.
-    if ($stripOnly -and -not $defaultStripDir) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so a spec linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; no probe or claim is taken" }
+    if ($stripOnly -and -not $defaultStripDir -and -not $planDeadlineHit) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so a spec linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; no probe or claim is taken" }
     if ($SheetCopyDir -or $defaultStripDir) {
         $sheetFs = $(if ($SheetCopyDir) { Resolve-ChainOutputFsPath '-SheetCopyDir' $SheetCopyDir } else { $defaultStripDir })
         # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the

@@ -7278,6 +7278,33 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
         self._assert_usage_refused_before_the_claim(r, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder")
 
+    def test_poi1_a7_a_stalled_default_strip_discovery_is_bounded_by_the_deadline_before_the_claim(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7, the batch sibling): the batch's default-strip discovery ran its git query with no bound, so a git that
+        answered after 60 s held the batch past a deadline 20 s away. Discovery is now bounded by -DeadlineUtc (30 s cap, 2 s reserve): the stalled git is killed, the folder
+        is UNKNOWN, and the batch refuses before any claim, long before the git would have answered."""
+        self._fresh_run_dir()
+        bin_dir = self.case / "stalled-git-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "git.cmd").write_text("@ping -n 61 127.0.0.1 >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        t0 = time.monotonic()
+        r = self.run_batch(None, "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=20)), PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        took = time.monotonic() - t0
+        self._assert_usage_refused_before_the_claim(r, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder")
+        self.assertLess(took, 45.0, "the stalled discovery must be given up on at the deadline, not waited for")
+
+    def test_poi1_a4_a_git_trace_target_naming_the_spec_never_appends_to_it(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4, the batch sibling): GIT_TRACE (or a trace2 target) naming a leg spec had the default-strip discovery's
+        git append its trace into the spec; in the batch that append can land before the spec is parsed. Importing the shared preflight now clears every git trace target from
+        the batch's process (and each discovery git runs without one), so the spec is byte-identical after the run."""
+        for label in ("GIT_TRACE", "GIT_TRACE2_EVENT"):
+            with self.subTest(label=label):
+                self._fresh_run_dir()
+                spec = self.case / f"spec-poi1a4-{label}.json"
+                shutil.copyfile(self.specs[0], spec)
+                before = spec.read_bytes()
+                r = self.run_batch([spec], **{label: str(spec)})
+                self.assertEqual(spec.read_bytes(), before, f"{label}: no git trace may be appended to the spec ({r.returncode}) {r.stderr[-2000:]}")
+
     def test_r10_a_hard_linked_spec_whose_other_name_is_not_a_runner_output_is_not_refused(self) -> None:
         # more than one name is not the test: the other name must be a file this run writes
         self._fresh_run_dir()

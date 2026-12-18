@@ -3415,6 +3415,26 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
         self.assertTrue((local / "sheet-unit-leg-ultra-magnus-cpu-classic.png").exists())
 
+    def test_poi1_a3_a_sheet_copy_name_linked_to_the_leg_spec_never_overwrites_the_spec(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3, blocker): the leg copied its contact sheet (and its visual strips) with Copy-Item -Force, which opens the
+        name and truncates whatever file it reaches, so a sheet name that became a hard link to the leg spec AFTER the parent's census overwrote the judged bytes with PNG bytes.
+        Every sheet and strip copy now writes through one handle whose file identity is checked against the spec's first: the copy is refused (a typed UNRESOLVED receipt naming
+        it), and the spec is byte-identical. Control: test_the_sheet_copy_dir_must_be_under_claude_state, the same copy with no link, still PASSes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1a3"
+        local.mkdir(parents=True)
+        spec = self.write_spec(leg_type="look")
+        before = spec.read_bytes()
+        os.link(spec, local / "sheet-unit-leg-ultra-magnus-cpu-classic.png")
+        proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(spec.read_bytes(), before, "the sheet copy must never write into the leg spec. " + proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt.get("outcomeDetail"))
+        self.assertIn("DVE_LEG_OUTPUT_REFUSED", json.dumps(receipt))
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        for dest in ("$sheetCopy", "$stripCopy", "$preStripCopy"):
+            self.assertNotRegex(leg, r"Copy-Item [^\n]*-Destination " + re.escape(dest) + r" -Force", f"{dest} is written only through the identity-checked copy")
+            self.assertRegex(leg, r"Copy-LegOutputChecked -Source \S+ -Destination " + re.escape(dest) + r"\n")
+
     def test_mutation_without_the_sheet_copy_guard_an_owner_sheet_is_copied_anywhere(self) -> None:
         mutated = self.mutated_runner([("Invoke-VenueLeg.ps1", "    $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir", "    $null = Test-DvLocalReceiptRoot -Path $SheetCopyDir")])
         self.write_artifacts(sheet=True)
