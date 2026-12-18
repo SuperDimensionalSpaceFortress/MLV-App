@@ -524,6 +524,35 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 40.0)
         self.assert_refused_before_any_venue_work(r, rd, "SPEC_READ_TIMEOUT", self.specs[0])
 
+    # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 adversary A1 (sibling sweep of the supplementary re-read): a wall clock that crosses -DeadlineUtc during a bounded read ends the native
+    # wait early (-NotAfterUtc); if it steps back before the room check, "full cap and room left" read the cut as the typed SPEC_READ_TIMEOUT. Whether the read waited its whole bound
+    # is now measured on a monotonic clock, so such a cut is the deadline's (exit 3, NOT_RUN DEADLINE), never a usage refusal.
+    PLAN_READ_LINE = ("    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) "
+                      "-NotAfterUtc $deadline\n")
+
+    def assert_deadline_fall_through(self, r: subprocess.CompletedProcess) -> None:
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("SPEC_READ_TIMEOUT", r.stdout + r.stderr)
+        self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
+        self.assertEqual(self.quiet_calls(), [])
+        self.assertFalse(self.claim_path.exists())
+
+    def test_reread_class_a1_a_plan_read_cut_by_a_clock_that_stepped_back_is_the_deadlines(self) -> None:
+        """Read-PlanSpec: the function-local deadline is 1 s out for the read (the wall clock jumped toward -DeadlineUtc) and back to ~300 s before the room check."""
+        mut = self.mutated_runner(self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE
+                                  + "    $deadline = $dvSaved\n", count=1)
+        rd = self.case / "lane-A1-plan-rollback"
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assert_deadline_fall_through(r)
+
+    def test_reread_class_a1_a_census_timeout_before_its_bound_is_the_deadlines(self) -> None:
+        """The identity census: a TIMEOUT answered long before its 30 s bound elapsed (the absolute end cut the pass, the clock then stepped back) is the deadline's."""
+        old = "    $og = Get-VenueChainOutputRefusal "
+        mut = self.mutated_runner(old, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", count=1)
+        rd = self.case / "lane-A1-census-rollback"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", runner=mut, deadline_sec=300)
+        self.assert_deadline_fall_through(r)
+
     def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
         """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
         output name in -RunDir, so the judged bytes changed under the leg. The shared file-identity guard refuses each before CHAIN_START; the spec bytes are untouched."""
@@ -2609,6 +2638,9 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "a supplementary leg ran on a re-read that never answered")
         self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed on a re-read that never answered")
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+        # (adversary A4: the end state alone cannot see a claim taken and released inside the TIMEOUT branch; the log records every ultra-magnus claim the chain took)
+        log = self.chain_log(rd)
+        self.assertEqual([l for l in log if "SUPPLEMENTARY_CLAIM_" in l or ("CLAIM" in l and "ultra-magnus" in l and "SUPPLEMENTARY_SKIPPED" not in l)], [], log)
         sup = chain_result(r.stdout)["supplementary"]
         self.assertGreaterEqual(len(sup), 1, r.stdout)
         return sup
@@ -2624,6 +2656,14 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
         self.assertTrue(all("the leg spec's re-read" in s["detail"] and "30 s" not in s["detail"] for s in sup), sup)
 
+    def test_supp_reread_cut_by_a_clock_that_stepped_back_is_the_deadline_class(self) -> None:
+        """Adversary A1 on caa40e1f: the wall clock crosses the deadline during the re-read (the native wait ends at -NotAfterUtc) and steps back before the room check, so the
+        room left looks ample. Whether the re-read waited its whole 30 s is measured on a monotonic clock: a 1 s wait is the deadline's, DEADLINE_NEAR."""
+        mut = self.multi_mutated_runner([(self.SUPP_REREAD_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ") + "    $deadline = $dvSaved\n")])
+        sup = self.supp_reread_rows(mut, "rollback")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+
     def test_supp_reread_that_used_its_whole_cap_with_room_left_stays_spec_read_timeout(self) -> None:
         """The other side of pass-7 A8: a re-read that used its whole cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (retried), never the deadline's.
         The cap is cut to 1 s in a copy of the runner so the row does not wait 30 s; the re-read stalls 6 s with ~170 s of room left."""
@@ -2637,11 +2677,14 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW (more than the 2 s reserve) as well as by whether its
         bound was the full cap: Read-PlanSpec, the identity census and the supplementary re-read."""
         text = RUNNER.read_text(encoding="utf-8")
-        self.assertIn("if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
-        self.assertIn("if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }", text)
+        self.assertIn("$fullWait = ($capBound -and $planSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($bound * 1000.0))", text)
+        self.assertIn("if ($fullWait -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
+        self.assertIn("if ($gBound -lt 30.0 -or $gSw.Elapsed.TotalMilliseconds -lt [Math]::Floor($gBound * 1000.0) -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) "
+                      "{ $planDeadlineHit = $true }", text)
         core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
-        self.assertTrue("if ($sBound -lt $suppSpecReadCapSec -or $sRoomNow -le 2.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
-                        "the supplementary re-read judges a TIMEOUT by its bound alone, not by the room left now")
+        self.assertTrue("$sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))" in core
+                        and "if (-not $sFullWait -or $sRoomNow -le 2.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
+                        "the supplementary re-read judges a TIMEOUT by its bound alone, not by the monotonic wait and the room left now")
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:
