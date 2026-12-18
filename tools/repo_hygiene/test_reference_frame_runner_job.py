@@ -3559,6 +3559,53 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(result["captureParameters"]["gpuPlaybackRecon"], "off")
 
+    def run_scrub_guard_case(self, label: str, inherited: dict[str, str]) -> tuple[subprocess.CompletedProcess, str, Path, Path]:
+        """One off job end to end with `inherited` in the venue's environment, on a fresh agent root; returns (ran, the capture's stdout, the app's env
+        probe, the app's argv file). The probe and the argv file exist only if the app was launched."""
+        self.agent = self.tmp / f"agent-scrub-guard-{label}"
+        (self.agent / "cache").mkdir(parents=True)
+        (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+        probe = self.tmp / f"scrub-guard-{label}-env.txt"
+        ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"scrub-guard-{label}", env_probe=probe, inherited_env=inherited)
+        captured = pub / "capture-stdout.txt"
+        said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+        return ran, said, probe, args_file
+
+    def test_an_off_job_still_refuses_an_inherited_variable_the_capture_script_refuses(self) -> None:
+        # r14, adversary r13 pass-2 A1 on b3b1a1c5, its own inputs: the capture script refuses (exit 44, gui-smoke-length-gate.ps1 Test-GuiSmokeParentEnvironment)
+        # an inherited MLVAPP_AUTOPLAY_* variable, MLVAPP_PLAY_PACE_MODE and MLVAPP_F3_DISABLE_CUT_RANGE_REPAIR, by name, whatever the value. The off job's scrub
+        # removed each name from its own process before the capture started, so the capture no longer saw it and the same request ran the app. The job now
+        # judges the names it removed with the verified bundle's own guard before it launches anything: the refusal is the capture's line and exit 44.
+        for name in ("MLVAPP_AUTOPLAY_DIAGNOSTIC", "MLVAPP_PLAY_PACE_MODE", "MLVAPP_F3_DISABLE_CUT_RANGE_REPAIR"):
+            with self.subTest(name=name):
+                ran, said, probe, args_file = self.run_scrub_guard_case(name.lower(), {name: "0", "MLVAPP_SOME_FUTURE_KNOB": "ambient-sentinel"})
+                self.assertEqual(ran.returncode, 44, f"adversary r13 pass-2 A1: an 'off' job ran a request the capture refuses ({name}): " + ran.stdout + ran.stderr + said)
+                self.assertIn(f"CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env={name}", said)
+                self.assertFalse(probe.exists(), f"the app was launched under an inherited {name}")
+                self.assertFalse(args_file.exists(), f"the app was launched under an inherited {name}")
+
+    def test_the_scrub_guard_holds_whatever_the_other_scrubbed_names_are(self) -> None:
+        # r14, adversary r14 pass on da9ee82f A2 and A3, their own inputs, against the first form of the A1 fix (the scrubbed names written into the capture's
+        # command line): A2, 500 benign names MLVAPP_UNUSED_<0000..0499>_ + 39 X beside MLVAPP_PLAY_PACE_MODE=0 made the command line too long to start, so the
+        # guard never returned 44; A3, a benign MLVAPP_LABEL_O’Brien=1 (U+2019, which PowerShell reads as a single quote) broke the command's parse, so
+        # neither the guard nor the capture ran. No scrubbed name reaches any command line now; the guard judges them in the job's own process.
+        many = {f"MLVAPP_UNUSED_{index:04d}_" + "X" * 39: "1" for index in range(500)}
+        quote = {"MLVAPP_LABEL_O’Brien": "1"}
+        for label, inherited, refused in (("a2-many-long-names-and-pace-mode", {**many, "MLVAPP_PLAY_PACE_MODE": "0"}, True),
+                                           ("a2-control-many-long-names-alone", many, False),
+                                           ("a3-quote-name-and-pace-mode", {**quote, "MLVAPP_PLAY_PACE_MODE": "0"}, True),
+                                           ("a3-control-quote-name-alone", quote, False)):
+            with self.subTest(label=label):
+                ran, said, probe, args_file = self.run_scrub_guard_case(label, inherited)
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"{label}: the capture's refusal of MLVAPP_PLAY_PACE_MODE was lost: " + ran.stdout + ran.stderr + said)
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"{label}: benign scrubbed names alone stopped the capture: " + ran.stdout + ran.stderr + said)
+                    env = self.probed_env(probe)
+                    self.assertEqual([key for key in env if key.upper().startswith(("MLVAPP_UNUSED_", "MLVAPP_LABEL_"))], [], f"{label}: a scrubbed name reached the app")
+
     def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
         # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
         # capture script's default ([switch]$DisableLookAssist = $true, [int]$PresentedFrames = 0) decided what the app ran while result.json recorded the job's
@@ -4299,6 +4346,37 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
         # both sides of the oracle are exercised, never only refusals
         self.assertGreater(accepted, 20)
         self.assertGreater(refused, 200)
+
+    def test_the_reader_accepts_any_nesting_depth_the_canonical_loader_accepts(self) -> None:
+        # r14, adversary r14 pass on da9ee82f A5, its own input and its class: a field the job does not read (clip evidenceStatus, or a root key) holding
+        # arrays nested 65 deep is canonical JSON the canonical loader accepts, and the reader's System.Text.Json default MaxDepth (64) refused the spec as
+        # REFERENCE_FRAME_GATE_SPEC_INVALID. Depths on both sides of 64 and well past it, in arrays and in objects, at the clip and at the root: the reader
+        # accepts exactly when the oracle does, with the oracle's values.
+        def nested(depth: int, kind: str) -> str:
+            return ("[" * depth + "null" + "]" * depth) if kind == "array" else ('{"a":' * depth + "null" + "}" * depth)
+        cases: list[tuple[str, bytes]] = []
+        for depth in (1, 62, 63, 64, 65, 66, 100, 128, 400):
+            for kind in ("array", "object"):
+                cases.append((f"clip-{kind}-{depth}", self.render(lambda spec, profile, clip: clip.__setitem__("evidenceStatus", "__RAW__"),
+                                                                  {'"evidenceStatus": "__RAW__"': '"evidenceStatus": ' + nested(depth, kind)})))
+                cases.append((f"root-{kind}-{depth}", self.render(lambda spec, profile, clip: spec.__setitem__("zzDepth", "__RAW__"),
+                                                                  {'"zzDepth": "__RAW__"': '"zzDepth": ' + nested(depth, kind)})))
+        payloads = [{"b64": base64.b64encode(data).decode("ascii"), "profile": self.PROFILE, "clip": CLIP_ID} for _, data in cases]
+        results = _run_generator_functions(self.tmp, "Test-ReferenceFrameOrdinalMember,Read-ReferenceFrameGateSpec", "Read-ReferenceFrameGateSpec", payloads)
+        self.assertEqual(len(results), len(cases))
+        accepted = 0
+        for index, ((label, data), got) in enumerate(zip(cases, results)):
+            expected = self.oracle(data, 10000 + index)
+            with self.subTest(case=label):
+                if expected is None:
+                    # an extra key the canonical validator refuses is not the reader's contract (class docstring: the generator runs the canonical
+                    # validator itself after the reader); this test pins the other direction, the one A5 broke
+                    continue
+                else:
+                    self.assertTrue(got["ok"], f"adversary r14 A5: the canonical loader admits this nesting and the reader refused it: {got}")
+                    self.assertEqual({k: got[k] for k in expected}, expected)
+                    accepted += 1
+        self.assertGreater(accepted, 30, "the oracle admitted too few of the depth inputs for the comparison to mean anything")
 
     def test_the_blob_proof_is_git_s_own_object_id_over_the_bytes_read(self) -> None:
         # adversary A3 on cc0944cb (FIX-ROUND-CLASS-SWEEP-1 item 4): the proof that the bytes in memory ARE the committed blob is git's object id, so it is checked
