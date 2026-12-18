@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -119,3 +120,31 @@ $manifest = @{ deploy = $deploy }
                 subprocess.run(["pwsh", "-NoProfile", "-File", str(probe_ps1)],
                                env=dict(os.environ, LOCK_DEST=str(junc_root / "pkg")),
                                capture_output=True, check=True, timeout=20)
+                hold_ps1 = Path(tmp) / "lock_hold.ps1"
+                hold_ps1.write_text(
+                    lock_src + "\n"
+                    "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                    "if (-not $l.held) { throw 'holder failed' }\n"
+                    "Set-Content -LiteralPath $env:READY_FLAG -Value 'held'\n"
+                    "Start-Sleep -Milliseconds 600\n"
+                    "Exit-BuildPackageLock -LockState $l\n",
+                    encoding="utf-8",
+                )
+                ready_flag = Path(tmp) / "held.flag"
+                holder = subprocess.Popen(
+                    ["pwsh", "-NoProfile", "-File", str(hold_ps1)],
+                    env=dict(os.environ, LOCK_DEST=str(real_root / "pkg"), READY_FLAG=str(ready_flag)),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    for _ in range(100):
+                        if ready_flag.exists():
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(ready_flag.exists(), "holder did not acquire lock")
+                    subprocess.run(["pwsh", "-NoProfile", "-File", str(probe_ps1)],
+                                   env=dict(os.environ, LOCK_DEST=str(junc_root / "pkg")),
+                                   capture_output=True, check=True, timeout=20)
+                finally:
+                    holder.wait(timeout=20)
+                    self.assertEqual(holder.returncode, 0)

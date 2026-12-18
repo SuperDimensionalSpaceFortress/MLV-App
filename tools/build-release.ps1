@@ -159,7 +159,14 @@ public static class MLVBuildReleaseFinalPath {
     public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
         timedOut = false;
         var task = Task.Run(() => File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
-        if (!task.Wait(Math.Max(1, timeoutMs))) {
+        bool completed;
+        try {
+            completed = task.Wait(Math.Max(1, timeoutMs));
+        } catch (AggregateException ex) {
+            if (ex.InnerException != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            throw;
+        }
+        if (!completed) {
             timedOut = true;
             task.ContinueWith(t => {
                 if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
