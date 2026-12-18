@@ -69,6 +69,17 @@ param(
     [ValidateRange(0, 3600)]
     [int]$GateIdleSampleSec = 60,
     # r1g/r1h: job ids the gate does not hold (light: ~1 s load probes, ~5 s venue health probes dve-*-health, agent maintenance). Anchored.
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r13 (adversary-d7eb13ed.json A2): refused at binding unless it compiles as Get-GateExemptClass and
+    # Invoke-ExemptJobsDuringWait build it (ignoring case). A pattern that did not compile ('(') made their [regex]::new throw, a statement error the agent's
+    # Continue preference stepped over, so every id fell through to gated while each lease-batch receipt published a pattern no reader can run with
+    # (Invoke-VenueLeaseBatch.ps1 Test-AgentReceiptFieldsWhole refuses such a line). Compiling does not depend on the culture, so the rule holds under any.
+    [ValidateScript({
+            $pattern = [string]$_
+            $err = $null
+            try { $null = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) } catch { $err = $_.Exception.Message }
+            if ($null -ne $err) { throw "HEAVY_SLOT_OVERRIDE_OUT_OF_BOUNDS: -GateExemptJobPattern '$pattern' refused: it does not compile ($err)" }
+            $true
+        })]
     [string]$GateExemptJobPattern = '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$',
     # STAGE-JOB-LEASE-EXEMPT-1: build-artifact STAGING steps, which copy hash-pinned bytes into cache\ and measure nothing, take
     # no slot and no quiet lease either (2026-10-24: a ~4.5 s stage waited 6889 s for a lease of up to 45 min). Each branch is one

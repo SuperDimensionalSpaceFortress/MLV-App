@@ -2205,6 +2205,17 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     if ([string]::Equals([string]$Rec.endReason, 'idle', [StringComparison]::Ordinal)) { return $Rec }   # idle: read as before this card
     # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
     if (-not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
+    # r13 (adversary-d7eb13ed.json A3): the lease id and its opener agree as the writer makes them, for every reason below. Start-QuietLeaseRequest names the lease
+    # "<job id>.<12 lower-case hex>" ($JobId and a guid's 'N' text) for the job that requested it, and Open-LeaseBatch records that same job as the batch's openedBy, a job
+    # of THIS batch (Get-LeaseBatchToken of it is the batch's token). Write-LeaseBatchReceipt prints both through the same '?' rule, so the line's two texts agree as the
+    # agent's did. An openedBy that is not one JSON string, is no inbox job id (Get-AgentReceiptJobId), names a job of another batch or of none, or is not the job the
+    # line's leaseId names, is no writer's line. A line with no openedBy names no opener to contradict (the lease id itself is the runner's: Read-VenueLeaseBatchReceipt)
+    if ($null -ne $Rec.PSObject.Properties['openedBy']) {
+        $ob = Get-JsonRawStringMember $Line 'openedBy'
+        $lid = Get-JsonRawStringMember $Line 'leaseId'
+        if ($null -eq $ob -or $null -eq $lid -or $null -eq (Get-AgentReceiptJobId ('job=' + $ob) '' $false) -or -not (Test-AgentOwnBatchJobId $ob $Token) -or
+            $lid -cnotmatch ('\A' + [regex]::Escape($ob) + '\.[0-9a-f]{12}\z')) { return $null }
+    }
     # r4 (sol r3b A2/A4): the agent's reasons are short tokens (other-job, closed, demoted, mode-<mode>, ...); one with a space, a line break or another character none of
     # them has is no evidence
     # r9 (adversary-80378a1c.json A1): but a mode end keeps the mode's spelling, which may hold the writer's '?' or a control character (Test-AgentModeEndReason)
@@ -2407,20 +2418,28 @@ function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     # r12 pass 25 (adversary-a5272365.json A3): and the stage pattern is one the agent's -GateStageJobPattern validator admits (Test-AgentStagePatternAdmitted), not only one
     # that compiles: "^render$" compiles, yet the agent refuses it at binding (no staging stem), so no line of it publishes it
     try { [void](Test-AgentRegexMatch (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateExemptJobPatternB64')) '' ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul) } catch { return $false }
-    if (-not (Test-AgentStagePatternAdmitted (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateStageJobPatternB64')))) { return $false }
+    # r13 (adversary-d7eb13ed.json A1): replayed under the WRITER's culture ($cul), the one the agent's validator ran under at binding: an inline "(?i:TIny)" group is built
+    # for the current culture, so under tr-TR it never matches the Tiny near-miss and the agent runs with the pattern, while the reader's own en-US or invariant culture saw
+    # the near-miss match and discarded the agent's genuine lines
+    if (-not (Test-AgentStagePatternAdmitted (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateStageJobPatternB64')) $cul)) { return $false }
     # r11 (adversary-e1b95135.json A5): and the version text exactly as [Version]::ToString writes it: each part a whole number with no leading zero ("00.00" is no writer's)
     (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,3}\z'
 }
 
-function Test-AgentStagePatternAdmitted($Pattern) {
+function Test-AgentStagePatternAdmitted($Pattern, [Globalization.CultureInfo]$Culture) {
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-a5272365.json A3): is <Pattern> a -GateStageJobPattern the agent can RUN with. Its parameter validator
     # (ultra-magnus-agent.ps1, the ValidateScript on -GateStageJobPattern) refuses, at binding, a blank pattern, one that does not compile, one whose alternatives do not open
     # with a staging stem, one that matches a measured id and one that matches a near-miss of a staging id, so the agent never runs with such a pattern and no line of it
     # publishes one. The validator's body runs below VERBATIM (pinned equal by test_venue_lease_batch.py) with $_ the pattern; it throws for a refused one. The default is
     # never bound, so never validated: the agent's default (Test-AgentLightJobId's copy) is admitted as it is. $false for anything that is not one string
-    if ($Pattern -isnot [string]) { return $false }
+    # r13 (adversary-d7eb13ed.json A1): and under <Culture>, the culture the writing agent runs (its published cultureName, Get-AgentReceiptCulture): the validator ran at
+    # binding under that culture, and a regex is built for the CURRENT culture, so an inline ignore-case group ("(?i:TIny)") admits under tr-TR what en-US refuses. The
+    # reader's own culture is set for the replay only and restored after it. $false without a culture (no line publishes a pattern without one)
+    if ($Pattern -isnot [string] -or $null -eq $Culture) { return $false }
     if ([string]::Equals($Pattern, '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z', [StringComparison]::Ordinal)) { return $true }
+    $oldCulture = [Globalization.CultureInfo]::CurrentCulture
     try {
+        [Globalization.CultureInfo]::CurrentCulture = $Culture
         $null = $Pattern | ForEach-Object {
             $gatedProbeIds = @('job-1', 'x-stage-1', 'playback-attr-3-cuda-0123456789ab-M16-1243-20261024T051948Z',
                 'playback-attr-3-cuda-0123456789ab-stage-20261024T051948Z', 'playback-attr-3-cuda-build-0123456789ab',
@@ -2507,7 +2526,7 @@ function Test-AgentStagePatternAdmitted($Pattern) {
             $true
         }
         return $true
-    } catch { return $false }
+    } catch { return $false } finally { [Globalization.CultureInfo]::CurrentCulture = $oldCulture }
 }
 
 function Test-AgentCultureAsciiCaseInvariant([Globalization.CultureInfo]$Culture) {
