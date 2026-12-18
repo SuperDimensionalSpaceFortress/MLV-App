@@ -511,12 +511,16 @@ foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD = @{ why = ''; err = $null; eligible = $true }
     try {
         if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Get-VenueSupplementarySpecSkip of its own (a sibling from another revision?); no supplementary leg is offered" }
+        # r13 (adversary pass 27 A2 on acaa53cd): a sibling without the admission-floor rule (base VenueChain.psm1 exports the spec helper but not this one) read as room, so
+        # an entry was judged eligible under the floor and the census listed ultra-magnus's claim. Without the rule no entry is judged: the stored error is never offered.
+        if ($null -eq $suppRoomCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Test-VenueSupplementaryRoom of its own (a sibling from another revision?); no supplementary leg is offered" }
         $sdD.why = [string](& $suppSkipCommand -SpecPath ([string]$sdE.spec) -Backend ([string]$sdE.backend) -SpecText ([string]$sdE.specText))
     } catch { $sdD.err = $_ }
     $sdD.eligible = ($null -eq $sdD.err -and -not $sdD.why)
     $suppDecision[[string]$sdE.name] = $sdD
 }
 $chainLogSafe = $false
+$suppPossible = $false   # (r13: read by every offer; set by the census below)
 if (-not $planDeadlineHit) {
     $guardSpecs = [System.Collections.Generic.List[string]]::new()
     $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -529,7 +533,10 @@ if (-not $planDeadlineHit) {
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
     $suppAnyEligible = $false
     foreach ($sdV in $suppDecision.Values) { if ($sdV.eligible) { $suppAnyEligible = $true } }   # (r10 pass 22 A3: the judged entries; an unjudged plan has none)
-    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and $suppAnyEligible)
+    # r13 (adversary pass 27 A3 on acaa53cd): the floor is judged again HERE, at the census: the planning sample came before the decision work, so a census that ran with
+    # 59 s left still listed ultra-magnus's claim off a 60 s answer. An eligible entry the census leaves out is never launched (Invoke-SupplementaryCore: NOT_CENSUSED).
+    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
+        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
     if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
@@ -764,19 +771,21 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
     # r9 (adversary pass 19 A1, pass 20 A1): the one decision the census read for this entry, from the table, never a second call
     $suppD = $suppDecision[[string]$Leg.name]
-    # r13 (adversary pass 27 A1 on d37fe89a): an entry the admission floor left unjudged ($suppRoom false at planning, r12 pass 26 A4) is the DEADLINE_NEAR skip it was
-    # before r12, never a SUPPLEMENTARY_ERROR: time only runs down, so this offer is under the same floor (the run-time rule below). Retried like that skip; it reads nothing.
-    if ($null -eq $suppD -and -not $suppRoom) {
-        if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
-        Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$([Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)) (under the admission floor since planning)" $false; return
+    # r13 (adversary pass 27 A1 on d37fe89a): an entry the admission floor left unjudged ($suppRoom false at planning, r12 pass 26 A4) is no SUPPLEMENTARY_ERROR: it goes
+    # on to the stop and floor checks below as a judged entry does (DEADLINE_NEAR under the floor, as before r12). Only a judged plan missing an entry is a defect.
+    if ($null -eq $suppD -and $suppRoom) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
+    if ($null -ne $suppD) {
+        if ($null -ne $suppD.err) { throw $suppD.err }
+        $why = $suppD.why
+        if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     }
-    if ($null -eq $suppD) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
-    if ($null -ne $suppD.err) { throw $suppD.err }
-    $why = $suppD.why
-    if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
     $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec" $false; return }
+    # r13 (adversary pass 27 A3/A4 on acaa53cd): an entry the census did not list on ultra-magnus (unjudged at planning, or judged when the census found the floor reached)
+    # is never launched there: its claim and sheet names were not checked against the judged specs. Under the floor it is DEADLINE_NEAR (above); a wall clock that went BACK
+    # since then cannot make it censused, so with room again it is one final NOT_CENSUSED skip, never DEADLINE_NEAR with room left nor a claim the census did not list.
+    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec (the output census ran under the admission floor, so it listed no ultra-magnus output for this leg)" $true; return }
     $idle = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir
     if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "holder $($idle.holder) liveTickets=$($idle.liveTickets)" $false; return }
     $share = $SupplementaryAgentShare

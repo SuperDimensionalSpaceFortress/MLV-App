@@ -973,7 +973,10 @@ function Get-VenueSupplementarySpecSkip {
     # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered.
     # r13 (adversary pass 27 A2 on d37fe89a): whatever its source. An explicit -Backend is not always the chain's canonical spelling: the -LegSet planner hands each entry
     # the spec's own member (-Backend CPU for ["CPU"]) when no -Backend was given, and the receipt validator refuses that spelling exactly as it refuses a derived one.
-    if ([Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
+    # r13 (adversary pass 27 A1 on acaa53cd): "exactly" is the VALIDATOR's comparison, -ceq (DualVenueRunner.psm1 BACKEND_MISMATCH `$derivedBackend -cne $backend`, the
+    # summary's `-cne $backend`, the export leg's `-cne 'cpu'`), which is case-sensitive but ignores U+00AD, U+200D and NUL: an ordinal test refused "c<U+00AD>pu", whose
+    # receipt binds and which base offered. Same operator, same operands, so the offer and the binding cannot disagree.
+    if (-not ([string]$b -ceq 'cuda' -or [string]$b -ceq 'cpu')) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy
@@ -1055,9 +1058,12 @@ function Get-VenueSupplementaryBlockSkip {
         # ordered op (below: not a number), is no criterion
         if (-not $mIsString -or [string]::IsNullOrWhiteSpace([string]$m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v) { return 'NO_SUPPLEMENTARY_CRITERIA' }
         $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
-        # [Array]::IndexOf compares strings ordinally (-cin would compare by culture, as A1 found for the backend)
-        if ([Array]::IndexOf([string[]]@('gt', 'ge', 'lt', 'le'), [string]$o.Value) -ge 0) { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
-        elseif ([Array]::IndexOf([string[]]@('eq', 'ne'), [string]$o.Value) -ge 0) { if ($v.Value -is [System.Management.Automation.PSCustomObject] -or ($v.Value -is [System.Collections.IEnumerable] -and $v.Value -isnot [string])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        # r13 (class sweep of adversary pass 27 A1 on acaa53cd): the op is matched the way the GRADER matches it, with its own construct, Test-DvCriteria's
+        # `switch ([string]$c.op)` (case-insensitive and culture-aware: 'GT' and 'g<U+00AD>t' are graded as gt). The ordinal [Array]::IndexOf refused criteria the grader
+        # grades and base offered; with the same switch the offer can neither refuse a gradable op nor admit one the grader calls 'unknown op'.
+        $opKind = switch ([string]$o.Value) { 'eq' { 'scalar' } 'ne' { 'scalar' } 'gt' { 'ordered' } 'ge' { 'ordered' } 'lt' { 'ordered' } 'le' { 'ordered' } default { '' } }
+        if ($opKind -ceq 'ordered') { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        elseif ($opKind -ceq 'scalar') { if ($v.Value -is [System.Management.Automation.PSCustomObject] -or ($v.Value -is [System.Collections.IEnumerable] -and $v.Value -isnot [string])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
         else { return 'NO_SUPPLEMENTARY_CRITERIA' }
     }
     $null
