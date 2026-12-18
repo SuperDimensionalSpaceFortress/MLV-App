@@ -3181,7 +3181,8 @@ function Get-DvCpuReducedReconRead {
     Returns { value = [int64] or $null; reason = $null or why it is not readable }. FAIL CLOSED: every one of these is $null with a reason, never a number:
     no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record counts only where its body STARTS with
     the marker and names session=<n> right after it, so another session's record, the gpu twin or a mention inside another record is no record); a record that
-    lost its tail (LOCATION_UNREADABLE); a record that names session more than once, or names reduced_recon_frames other than exactly once (a quoted or
+    lost its tail (LOCATION_UNREADABLE); a record that declares session more than once (`session=` or a quote-masked `session=`, quoted or quote-glued
+    included), or names reduced_recon_frames other than exactly once (a quoted or
     quote-masked mention counts, an identical repeat too), or whose cut location text names it; a value that is not a plain decimal of 1-18 digits; and records
     of the measured session that disagree. Records that agree read as one. Pure.
     #>
@@ -3202,7 +3203,10 @@ function Get-DvCpuReducedReconRead {
         if (-not [regex]::IsMatch($body, $pattern, $script:DvCi)) { continue }
         $line = $i + 1
         if ($body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { return (& $no "the measured session's $marker record (log line $line) lost its tail to an unreadable location, so $key may be cut from it") }
-        $sessions = [regex]::Matches($body, '(?<!\S)session=', $script:DvCi).Count
+        # r1 fix iteration 1 (adversary A1 on b83e82e9, its input: fallback_reason_last="session=4"): a session declaration is the WORD session bounded by any
+        # non-name character and followed by `=` or the quote mask (U+001A, what ConvertTo-DvQuoteMaskedBody makes of a quoted `=`), so a quoted or quote-glued
+        # `session=4` counts; before, `(?<!\S)session=` saw neither. The word alone in free text ("no session latched") is no declaration.
+        $sessions = [regex]::Matches($body, '(?<!' + $script:DvNameChar + ')session(?=[=\x1A])', $script:DvCi).Count
         if ($sessions -ne 1) { return (& $no "the measured session's $marker record (log line $line) names session more than once, so which session it is cannot be read") }
         $named = [regex]::Matches($body, $mention, $script:DvCi).Count
         if ($named -ne 1) { return (& $no "the measured session's $marker record (log line $line) names $key $named time(s), not exactly once") }

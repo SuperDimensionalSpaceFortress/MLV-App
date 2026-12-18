@@ -25849,6 +25849,7 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
                 if could_not_check is not None:
                     self.assertTrue(row["failures"][0].startswith("cpuReducedReconFrames: "), row)
                     self.assertIn(could_not_check, row["failures"][0], row)
+                    self.assertIsNone(row["value"], row)
 
     def test_red_a_refused_reduced_plan_fails_every_cpu_reduced_spec(self) -> None:
         """93e0a51f A1 literal: reduced_recon_frames=0 (the full-size recon fed Processed8). fork/master: PASS on all 9 specs."""
@@ -25871,14 +25872,16 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
             "repeated key in one record": (self.log(cpu_recon_line("412", tail=" reduced_recon_frames=0")), "names reduced_recon_frames 2 time(s)"),
             "quoted mention": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced_recon_frames=0"')), "names reduced_recon_frames 2 time(s)"),
             "session named twice": (self.log(cpu_recon_line("412", tail=" session=4")), "names session more than once"),
+            # r1 fix iteration 1 (adversary A1 on b83e82e9, its input): the quote mask turned the second `=` into U+001A, so `session=` counted one
+            "session named again inside a quote": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session=4"')), "names session more than once"),
+            "session glued to a quote": (self.log(cpu_recon_line("412", tail=' note="x"session=4')), "names session more than once"),
+            "session named again, any case": (self.log(cpu_recon_line("412", tail=" SESSION=3")), "names session more than once"),
             "records disagree": (self.log(cpu_recon_line("412"), cpu_recon_line("0")), "disagree"),
             "no measured session": ("\n".join([self.HEAD[0], "playback_smoke.measured_session id=3x", cpu_recon_line("412"), self.SUMMARY]) + "\n", "no readable measured session"),
         }
         rows = self.judge({k: v[0] for k, v in cases.items()})
         for name, (_, why) in cases.items():
             self.assert_fails_on_recon(rows[name], could_not_check=why)
-            for row in rows[name]:
-                self.assertIsNone(row["value"], row)
 
     def test_red_a_summary_json_claim_never_supplies_the_count(self) -> None:
         """summary.json is lane-writable: a cpuReducedReconFrames there (any casing) is dropped; the hashed log's 0 stands."""
@@ -25892,6 +25895,7 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
                  "with its location suffix": self.log(good_loc),
                  "a prefixed record": self.log("[2026-12-18T00:00:00.000Z] [INFO] [0x1a2b] " + cpu_recon_line("412")),
                  "an identical repeat": self.log(cpu_recon_line("412"), cpu_recon_line("412")),
+                 "the word session in free text": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="no session latched; session_reason kept"')),
                  "another session's zero beside it": self.log(cpu_recon_line("0", session="2"), cpu_recon_line("412")),
                  "the gpu twin's zero beside it": self.log(cpu_recon_line("0").replace("cpu_dualiso", "gpu_dualiso"), cpu_recon_line("412"))}
         rows = self.judge(cases)
