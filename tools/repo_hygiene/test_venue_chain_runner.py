@@ -369,11 +369,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         return e
 
     def claim_attempts(self) -> list[str]:
-        """The venue of every claim attempt a MUTATED runner made (its copied VenueChain.psm1 counts them; the unmutated runner records none)."""
+        """The venue of every claim attempt the chain made (run_chain's instrumented copy and every mutated copy count them)."""
         p = self.case / "claim-attempts.log"
         return p.read_text(encoding="utf-8").split() if p.exists() else []
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> list[str]:
+        # r2 (adversary pass 3 A2): a row that runs the real runner runs it beside an instrumented VenueChain.psm1 copy, so its "no claim" checks count claim attempts too
+        # (unchanged otherwise: copy_with_siblings carries every module and data file the runner reads, as each mutated row's copy does)
+        if runner == RUNNER:
+            runner = self.instrumented_runner()
         return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Venue", "bachelor",
                 "-LegSpec", ",".join(str(s) for s in specs), "-RunDir", str(run_dir), "-SourceCommit", SHA, "-BuildManifestSha256", MANIFEST,
                 "-ClaimDir", str(self.claims), "-QuietScript", str(quiet or self.fake_quiet), "-LegScript", str(self.fake_leg),
@@ -381,6 +385,20 @@ class VenueChainRunnerTests(unittest.TestCase):
 
     def run_chain(self, run_dir: Path, specs: list[Path], *extra: str, env: dict | None = None, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(self.chain_args(run_dir, specs, *extra, runner=runner, deadline_sec=deadline_sec, quiet=quiet), capture_output=True, text=True, timeout=300, env=env or self.env())
+
+    def instrumented_runner(self) -> Path:
+        """The real runner, unmutated, beside a VenueChain.psm1 copy that counts every claim attempt (one copy per class run)."""
+        cls = type(self)
+        if cls.__dict__.get("_instrumented") is None or not cls._instrumented.exists():
+            d = Path(tempfile.mkdtemp(prefix="instr-", dir=cls.tmp))
+            copy_with_siblings(RUNNER, d)
+            vc = d / "VenueChain.psm1"
+            vtext = vc.read_text(encoding="utf-8")
+            anchor, counter = VenueChainSupplementaryTests.CLAIM_ATTEMPT_ANCHOR, VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER
+            self.assertEqual(vtext.count(anchor), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+            vc.write_text(vtext.replace(anchor, anchor + counter), encoding="utf-8")
+            cls._instrumented = d / RUNNER.name
+        return cls._instrumented
 
     def leg_calls(self) -> list[str]:
         return self.leg_log.read_text(encoding="utf-8").splitlines() if self.leg_log.exists() else []
@@ -527,6 +545,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")])
         self.assertEqual(self.quiet_calls(), [])
         self.assertFalse(self.claim_path.exists())
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 pass 3 A2)")
 
     def test_efvls_r3_a1_a_stalled_spec_read_with_room_left_is_typed_spec_read_timeout(self) -> None:
         """EFVLS r3 A1 (the read's own cap): a read that does not answer within its cap while the deadline is still far is the typed SPEC_READ_TIMEOUT (exit 2) before any probe
@@ -556,9 +575,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         """Adversary pass 2 A6 siblings (control for the rows above): a mutated runner's claim-attempt counter records the Bachelor leg's own claim on a normal run, and a
         ticketless claim taken and released at once inside the plan read's TIMEOUT branch, which leaves no claim file, is still seen."""
         rd = self.case / "lane-A6-control"
-        r = self.run_chain(rd, [self.specs[0]], runner=self.mutated_runner("$specReadCapSec = 120.0\n", "$specReadCapSec = 120.0\n", count=1))
+        r = self.run_chain(rd, [self.specs[0]])   # r2 pass 3 A2: the DEFAULT runner path is counted too (run_chain's instrumented copy), not only mutated rows
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("bachelor", self.claim_attempts(), "the counter did not see the leg's own claim, so it proves nothing")
+        self.assertEqual(self.claim_attempts(), ["bachelor"], "the counter did not see exactly the leg's own claim on the default runner path")
         (self.case / "claim-attempts.log").unlink()
         branch = "    if ($planRead.state -ceq 'TIMEOUT') {\n"
         silent = (branch + "        $q6 = Request-VenueClaim -Venue 'bachelor' -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
@@ -953,6 +972,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(self.quiet_calls(), [])
                 self.assertEqual(self.leg_calls(), [])
                 self.assertFalse(self.claim_path.exists())
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 pass 3 A2)")
 
     def test_r7_p10_a3_a_sheet_named_by_the_specs_own_leg_id_is_refused_when_the_plan_renamed_it(self) -> None:
         """adversary pass 10 (4d728c65) A3: a legId the chain's plan-name rule refuses (_fx) plans under the file name, so the sheet guard looked for sheet-<file stem>-... while
@@ -2696,24 +2716,29 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
         sup, attempts = self.supp_reread_run(runner, label)
-        # r2 (adversary pass 2 A6): no ultra-magnus claim was even attempted; the Bachelor leg's own claim is the control that the counter is wired
-        self.assertIn("bachelor", attempts, f"the claim-attempt counter never fired, so it proves nothing: {attempts}")
-        self.assertNotIn("ultra-magnus", attempts, f"an ultra-magnus claim was attempted on a re-read that never answered: {attempts}")
+        # r2 (adversary pass 2 A6, pass 3 A3): the ONE claim attempt is the Bachelor leg's own (the control that the counter is wired); no other claim, of either venue,
+        # was even attempted on a re-read that never answered
+        self.assertEqual(attempts, ["bachelor"], f"a claim was attempted beyond the Bachelor leg's own on a re-read that never answered: {attempts}")
         return sup
 
     def test_supp_reread_rows_see_a_claim_taken_and_released_inside_the_timeout_branch(self) -> None:
         """Adversary pass 2 A6 (introduced minor): a ticketless ultra-magnus claim taken and released at once inside the TIMEOUT branch leaves no claim file and no chain-log
         line, so the end-state and log checks pass on it. The claim-attempt counter sees it. Seam: the cap is cut to 1 s and the re-read stalls 6 s (SPEC_READ_TIMEOUT)."""
         timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
-        silent = (timeout_branch + "        $q6 = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
-                  "if ($q6.granted) { $null = Release-VenueClaim -Venue $suppVenue -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }\n")
-        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
-                                         (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")),
-                                         (timeout_branch, silent)])
-        sup, attempts = self.supp_reread_run(mut, "a6-silent-claim")   # the end-state and chain-log checks cannot see it
-        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
-        self.assertIn("ultra-magnus", attempts, f"the counter missed a claim taken and released inside the TIMEOUT branch: {attempts}")
-        self.assertIn("bachelor", attempts, attempts)
+        # pass 3 A3: the same silent round trip on the Bachelor venue (its own leg's claim was already released) is a SECOND bachelor attempt, which a membership test missed
+        for venue_expr, want in (("$suppVenue", ["bachelor", "ultra-magnus"]), ("'bachelor'", ["bachelor", "bachelor"])):
+            with self.subTest(venue=venue_expr):
+                self.leg_log.unlink(missing_ok=True)
+                self.quiet_log.unlink(missing_ok=True)
+                silent = (timeout_branch + f"        $q6 = Request-VenueClaim -Venue {venue_expr} -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
+                          f"if ($q6.granted) {{ $null = Release-VenueClaim -Venue {venue_expr} -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }}\n")
+                mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                                 (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")),
+                                                 (timeout_branch, silent)])
+                sup, attempts = self.supp_reread_run(mut, f"a6-silent-claim-{venue_expr.strip(chr(36)).strip(chr(39))}")   # the end-state and log checks cannot see it
+                self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+                self.assertEqual(attempts, want, f"the counter missed a claim taken and released inside the TIMEOUT branch: {attempts}")
+                self.assertNotEqual(attempts, ["bachelor"], "supp_reread_rows' exact check would pass this run")
 
     def test_supp_reread_timeout_class_sweep_over_the_wall_end_and_the_room_left(self) -> None:
         """TIMING-BOUND sweep (r2) of the re-read's TIMEOUT class over both of its timing inputs, with the cap cut to 1 s and the re-read stalled 6 s:
