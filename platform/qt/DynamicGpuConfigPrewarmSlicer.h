@@ -675,9 +675,42 @@ public:
     // A render miss (walkStamp 0) of a build already queued, in flight or finished as a walk build makes that build a render
     // build: it is installed with the next counter value, as a render lookup ranks it, not with its walk stamp (adversary pass
     // on a86c7e0b, A5).
-    bool submit( const BuildJob &job, const SourcePtr &source, bool front )
+    // How a GUI-thread call takes the queue mutex: Wait blocks (not playing: nothing is budgeted); Try never waits (while Play is
+    // checked, adversary pass 4 on dc4fae50, A2: a busy mutex means "not now", the next call retries).
+    enum class LockMode
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
+        Wait,
+        Try
+    };
+    struct AdmitAll
+    {
+        bool operator()( void ) const { return true; }
+    };
+
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 5 on 0fe1c0da, A1): LockMode::Try never waits for the worker. When the
+    // worker holds the mutex the job is STAGED in a list only GUI-thread calls touch (under m_stagedMutex, which the worker never
+    // takes); the next GUI call that gets the mutex (a submit or a drain) publishes the staged jobs in order, under the same
+    // dedupe rules, before its own work. A staged job counts as outstanding. Returns true when the job was newly queued or
+    // staged (a staged job is deduped against the staged list only; its publish dedupes it against the rest).
+    bool submit( const BuildJob &job, const SourcePtr &source, bool front, LockMode mode = LockMode::Wait )
+    {
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
+        std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
+        if( mode == LockMode::Try )
+        {
+            if( !lock.try_lock() ) return stageLocked( job, source, front );
+        }
+        else
+        {
+            lock.lock();
+        }
+        publishStagedLocked();
+        return submitLocked( job, source, front );
+    }
+
+    // Under m_mutex: submit's rules.
+    bool submitLocked( const BuildJob &job, const SourcePtr &source, bool front )
+    {
         if( m_stopped ) return false;
         if( m_inFlight && sameBuild( m_current, job ) )
         {
@@ -745,36 +778,32 @@ public:
         m_done.splice( m_done.end(), node );
     }
 
-    // How a GUI-thread call takes the queue mutex: Wait blocks (not playing: nothing is budgeted); Try never waits (while Play is
-    // checked, adversary pass 4 on dc4fae50, A2: a busy mutex means "not now", the next call retries).
-    enum class LockMode
-    {
-        Wait,
-        Try
-    };
-    struct AdmitAll
-    {
-        bool operator()( void ) const { return true; }
-    };
-
     // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
     // this identity to install( job, payload ), in finish order; the others are dropped (their payload is freed outside the
     // mutex). Returns how many went to install.
-    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 3 on 1eba6bf5, A1): admit() is asked BEFORE each install, and a false
-    // answer ends the call with the result still at the FRONT of the finished list, in finish order, for the next call. A
-    // playing call passes "now is before my entry deadline", so every install starts before the deadline and the call overruns
-    // it by at most the one install in progress (the count bound it replaces admitted a second 5 ms install at 6 ms).
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 3 on 1eba6bf5, A1; pass 5 on 0fe1c0da, A2): admit() is asked for each
+    // unit (one finished result: an install, or the free of a result of another identity) AFTER the call's publish of the staged
+    // jobs and its prune of the queue, under the mutex, with the unit at the front and not yet taken; a false answer ends the call
+    // and leaves it at the FRONT of the finished list, in finish order, for the next call. A playing call passes "now is before
+    // my entry deadline", so every unit starts before the deadline (only a splice and an unlock lie between the check and the
+    // install) and the call overruns it by at most that one unit (the count bound it replaces admitted a second 5 ms install at
+    // 6 ms; an admit asked before the prune admitted an install that started after it).
     // LockMode::Try: a mutex the worker holds ends the call (nothing waits); results stay for the next call.
     template <typename Install, typename Admit = AdmitAll>
     size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, const Admit &admit = Admit(),
                   LockMode mode = LockMode::Wait )
     {
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
+        m_staged.erase( std::remove_if( m_staged.begin(), m_staged.end(),
+                                        [baseGen, epoch]( const Staged &s ) {
+                                            return s.q.job.baseGen != baseGen || s.q.job.epoch != epoch;
+                                        } ),
+                        m_staged.end() );
         size_t handed = 0;
-        bool queuePruned = false;
+        bool prepared = false;
         for( ;; )
         {
-            if( !admit() ) break;
-            std::list<Done> taken; // freed at the end of this iteration, outside the mutex
+            std::list<Done> taken; // this iteration's unit; a result of another identity is freed here, after the unlock
             {
                 std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
                 if( mode == LockMode::Try )
@@ -785,52 +814,51 @@ public:
                 {
                     lock.lock();
                 }
-                if( !queuePruned )
+                if( !prepared )
                 {
+                    publishStagedLocked();
                     m_queue.erase( std::remove_if( m_queue.begin(), m_queue.end(),
                                                    [baseGen, epoch]( const Queued &q ) {
                                                        return q.job.baseGen != baseGen || q.job.epoch != epoch;
                                                    } ),
                                    m_queue.end() );
-                    queuePruned = true;
+                    prepared = true;
                 }
-                // Results of another identity at the front go with this take (dropped below); the first of this identity ends it.
-                while( !m_done.empty() )
-                {
-                    const bool mine = m_done.front().job.baseGen == baseGen && m_done.front().job.epoch == epoch;
-                    taken.splice( taken.end(), m_done, m_done.begin() );
-                    if( mine ) break;
-                }
+                if( m_done.empty() ) break;
+                if( !admit() ) break;
+                taken.splice( taken.end(), m_done, m_done.begin() );
             }
-            if( taken.empty() ) break;
             Done &d = taken.back();
-            if( d.job.baseGen != baseGen || d.job.epoch != epoch ) break; // only results of another identity were left
+            if( d.job.baseGen != baseGen || d.job.epoch != epoch ) continue; // dropped: its payload is freed now
             install( d.job, std::move( d.payload ) );
             ++handed;
         }
         return handed;
     }
 
-    // Builds of (baseGen, epoch) not installed yet: queued, in flight, or finished and waiting for drain.
+    // Builds of (baseGen, epoch) not installed yet: staged, queued, in flight, or finished and waiting for drain.
     size_t outstanding( uint64_t baseGen, uint64_t epoch ) const
     {
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::lock_guard<std::mutex> lock( m_mutex );
-        return outstandingLocked( baseGen, epoch );
+        return stagedLocked( baseGen, epoch ) + outstandingLocked( baseGen, epoch );
     }
     // The same count without waiting (adversary pass 4 on dc4fae50, A2): false when the worker holds the mutex right now, and the
     // caller then treats the builds as still outstanding (a playing call never waits on the worker).
     bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n ) const
     {
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
         if( !lock.owns_lock() ) return false;
-        n = outstandingLocked( baseGen, epoch );
+        n = stagedLocked( baseGen, epoch ) + outstandingLocked( baseGen, epoch );
         return true;
     }
 
-    // Drops every queued job and every finished result (a lifecycle end of the cache: clip free, New Session, receipt reset).
-    // The job in flight finishes and is dropped by the next drain (its epoch moved). Later submits are accepted.
+    // Drops every staged and queued job and every finished result (a lifecycle end of the cache: clip free, New Session, receipt
+    // reset). The job in flight finishes and is dropped by the next drain (its epoch moved). Later submits are accepted.
     void cancel( void )
     {
+        dropStaged();
         std::lock_guard<std::mutex> lock( m_mutex );
         m_queue.clear();
         m_done.clear();
@@ -841,6 +869,7 @@ public:
     // freed only once no build is running. Waits for at most the one build in flight.
     void cancelAndWaitIdle( void )
     {
+        dropStaged();
         std::unique_lock<std::mutex> lock( m_mutex );
         m_queue.clear();
         m_done.clear();
@@ -857,6 +886,7 @@ public:
     // The owner calls it, then joins the worker (waitTake returns false), before freeing what the worker could still use.
     void stop( void )
     {
+        dropStaged();
         std::lock_guard<std::mutex> lock( m_mutex );
         m_stopped = true;
         m_queue.clear();
@@ -892,6 +922,67 @@ private:
         SourcePtr source;
     };
 
+    struct Staged
+    {
+        Queued q;
+        bool front = false;
+    };
+
+    // Under m_stagedMutex. Stages job unless the same build is staged already (a render miss makes it a render build and moves
+    // it first, as submitLocked does). Returns true when newly staged.
+    bool stageLocked( const BuildJob &job, const SourcePtr &source, bool front )
+    {
+        for( auto it = m_staged.begin(); it != m_staged.end(); ++it )
+        {
+            if( !sameBuild( it->q.job, job ) ) continue;
+            if( job.walkStamp == 0 ) it->q.job.walkStamp = 0;
+            if( front && !it->front )
+            {
+                Staged kept = *it;
+                kept.front = true;
+                m_staged.erase( it );
+                m_staged.push_front( std::move( kept ) );
+            }
+            return false;
+        }
+        Staged s;
+        s.q.job = job;
+        s.q.source = source;
+        s.front = front;
+        if( front ) m_staged.push_front( std::move( s ) );
+        else m_staged.push_back( std::move( s ) );
+        return true;
+    }
+    // Under m_stagedMutex and m_mutex: the staged jobs join the queue under submit's rules, the back ones in staging order, then
+    // the front ones so that the queue's front keeps their staging order.
+    void publishStagedLocked( void )
+    {
+        if( m_staged.empty() ) return;
+        for( const Staged &s : m_staged )
+        {
+            if( !s.front ) submitLocked( s.q.job, s.q.source, false );
+        }
+        for( auto it = m_staged.rbegin(); it != m_staged.rend(); ++it )
+        {
+            if( it->front ) submitLocked( it->q.job, it->q.source, true );
+        }
+        m_staged.clear();
+    }
+    size_t stagedLocked( uint64_t baseGen, uint64_t epoch ) const
+    {
+        size_t n = 0;
+        for( const Staged &s : m_staged )
+        {
+            if( s.q.job.baseGen == baseGen && s.q.job.epoch == epoch ) ++n;
+        }
+        return n;
+    }
+    void dropStaged( void )
+    {
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
+        m_staged.clear();
+    }
+
     size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
     {
         size_t n = 0;
@@ -918,6 +1009,10 @@ private:
         return true;
     }
 
+    // GUI-side only (r4, adversary pass 5 on 0fe1c0da, A1): the worker never takes m_stagedMutex, so a GUI call that holds or
+    // waits for it never waits on the worker. Lock order: m_stagedMutex, then m_mutex.
+    mutable std::mutex m_stagedMutex;
+    std::deque<Staged> m_staged;
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)

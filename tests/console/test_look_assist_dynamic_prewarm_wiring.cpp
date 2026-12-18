@@ -694,7 +694,10 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch")));
     {
         const int lambdaAt = submitBody.indexOf(QStringLiteral("std::thread( [queue]() {"));
-        const int lambdaEnd = submitBody.indexOf(QStringLiteral("return m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front );"));
+        // r4 (adversary pass 5 on 0fe1c0da, A1): the submit (made only while Play is checked) never waits on the worker's mutex.
+        const int lambdaEnd = submitBody.indexOf(QRegularExpression(QStringLiteral(
+            "return m_dynamicGpuConfigBuildQueue\\.submit\\( job, m_dynamicGpuConfigBuildSnapshot, front,\\s*"
+            "DynamicGpuConfigBuildQueue::LockMode::Try \\);")));
         ASSERT_TRUE(lambdaAt > 0 && lambdaEnd > lambdaAt);
         const QString workerCode = submitBody.mid(lambdaAt, lambdaEnd - lambdaAt);
         ASSERT_FALSE(workerCode.contains(QStringLiteral("m_pProcessingObject")));

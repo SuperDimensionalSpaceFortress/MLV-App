@@ -1116,6 +1116,120 @@ TEST(LookAssistDynamic, PrewarmWorkerFinishMovesThePayloadOutsideTheQueueMutex)
     resetParking();
 }
 
+TEST(LookAssistDynamic, PrewarmWorkerDrainAdmitsAfterItsPruneWithTheUnitAtHand)
+{
+    // r4 (adversary pass 5 on 0fe1c0da, A2): the admission was asked before the prune of the other identity's queued jobs and
+    // the take, so a drain admitted at 5.990 ms installed at 6.190 ms after a 0.200 ms prune. The prune's cost is put on the fake
+    // clock by the queued jobs' source deleter (the prune frees the last reference). TIMING-BOUND-SWEEP: start offset, prune
+    // cost and install cost swept; every install starts before the deadline.
+    const double deadline = dynamic_prewarm::kSliceBudgetMs;
+    const double starts[] = { 4.0, 5.0, 5.8, 5.9, 5.99 };
+    const double pruneCosts[] = { 0.0, 0.1, 0.2, 1.0 };
+    const double installCosts[] = { 0.05, 1.0, 3.0 };
+    int cases = 0;
+    for( const double start : starts )
+    {
+        for( const double pruneCost : pruneCosts )
+        {
+            for( const double installCost : installCosts )
+            {
+                double now = 0.0;
+                AsyncFakeQueue queue;
+                dynamic_prewarm::BuildJob job;
+                job.baseGen = 3;
+                job.epoch = 3;
+                for( int i = 0; i < 2; ++i ) // two current results, finished
+                {
+                    job.tuple = distinctTuple( i );
+                    ASSERT_TRUE( queue.submit( job, std::make_shared<const AsyncFakeSource>(), false ) );
+                    dynamic_prewarm::BuildJob taken;
+                    AsyncFakeQueue::SourcePtr src;
+                    ASSERT_TRUE( queue.take( taken, src ) );
+                    queue.finish( i, 68.0 );
+                }
+                {
+                    // One queued job of an older epoch; its source is freed by the prune, at pruneCost on the fake clock.
+                    dynamic_prewarm::BuildJob old;
+                    old.tuple = distinctTuple( 9 );
+                    old.baseGen = 3;
+                    old.epoch = 2;
+                    const AsyncFakeQueue::SourcePtr costly( new AsyncFakeSource(),
+                                                            [&now, pruneCost]( const AsyncFakeSource *s ) {
+                                                                now += pruneCost;
+                                                                delete s;
+                                                            } );
+                    ASSERT_TRUE( queue.submit( old, costly, false ) );
+                }
+                now = start;
+                std::vector<double> installStarts;
+                const auto install = [&]( const dynamic_prewarm::BuildJob &, int && ) {
+                    installStarts.push_back( now );
+                    now += installCost;
+                };
+                const auto beforeDeadline = [&now, deadline]() { return now < deadline; };
+                const size_t handed = queue.drain( 3, 3, install, beforeDeadline, AsyncFakeQueue::LockMode::Try );
+                ASSERT_EQ( installStarts.size(), handed );
+                for( const double s : installStarts ) ASSERT_TRUE( s < deadline );
+                size_t expected = 0;
+                for( double t = start + pruneCost; expected < 2 && t < deadline; t += installCost ) ++expected;
+                ASSERT_EQ( expected, handed );
+                ASSERT_EQ( static_cast<size_t>( 2 ) - handed, queue.outstanding( 3, 3 ) );
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 5 * 4 * 3, cases );
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerPlayingSubmitNeverWaitsOnTheQueueMutex)
+{
+    // r4 (adversary pass 5 on 0fe1c0da, A1): a playing submit locked the queue mutex unconditionally. Another holder parks inside
+    // it; a Try submit returns at once with the job STAGED (newly accepted), a staged duplicate is refused, the staged job counts
+    // as outstanding, and the next GUI call that gets the mutex publishes it for the worker.
+    resetParking();
+    ParkingQueue queue;
+    const ParkingQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 3;
+    job.tuple = distinctTuple( 1 );
+    ASSERT_TRUE( queue.submit( job, source, false ) );
+    dynamic_prewarm::BuildJob taken;
+    ParkingQueue::SourcePtr src;
+    ASSERT_TRUE( queue.take( taken, src ) );
+    queue.finish( ParkingPayload( kParkingValue ), 50.0 );
+    g_parkNextDestroy = true;
+    std::thread holder( [&queue]() { queue.cancel(); } ); // parks inside the mutex
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    std::atomic<bool> done( false );
+    bool first = false;
+    bool duplicate = true;
+    dynamic_prewarm::BuildJob miss = job;
+    miss.tuple = distinctTuple( 2 );
+    miss.walkStamp = 0;
+    std::thread gui( [&]() {
+        first = queue.submit( miss, source, true, ParkingQueue::LockMode::Try );
+        duplicate = queue.submit( miss, source, true, ParkingQueue::LockMode::Try );
+        done = true;
+    } );
+    const bool didNotWait = waitFor( done, 500 );
+    g_release = true;
+    holder.join();
+    gui.join();
+    ASSERT_TRUE( didNotWait );
+    ASSERT_TRUE( first );
+    ASSERT_FALSE( duplicate );
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.outstanding( 3, 3 ) ); // staged
+    ASSERT_FALSE( queue.take( taken, src ) );                          // not published yet
+    ASSERT_EQ( static_cast<size_t>( 0 ), queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {} ) );
+    ASSERT_TRUE( queue.take( taken, src ) );                           // the drain published it
+    ASSERT_TRUE( sameBuild( taken, miss ) );
+    ASSERT_EQ( static_cast<uint64_t>( 0 ), taken.walkStamp );
+    queue.finish( ParkingPayload( 7 ), 1.0 );
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.outstanding( 3, 3 ) );
+    resetParking();
+}
+
 TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
 {
     // r4 (pass 4 on dc4fae50, A2): while Play is checked the GUI only tries the mutex. Another holder parks inside it (a cancel

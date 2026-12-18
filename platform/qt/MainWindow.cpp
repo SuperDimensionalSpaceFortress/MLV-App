@@ -26840,7 +26840,10 @@ bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &j
             }
         } );
     }
-    return m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front );
+    // r4 (adversary pass 5 on 0fe1c0da, A1): a submit is made only while Play is checked, so it never waits on the worker: a mutex
+    // the worker holds stages the job for the next GUI call that gets it (it counts as outstanding meanwhile).
+    return m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front,
+                                                DynamicGpuConfigBuildQueue::LockMode::Try );
 }
 
 // GUI thread: the worker's finished entries of this base generation and cache epoch join the cache under the install rules of a
