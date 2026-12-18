@@ -2305,8 +2305,10 @@ private:
     // on 5494a06f, A2); otherwise they are written now, after any that waited, in order.
     // The list is the allocation-free dynamic_prewarm::EndedPasses (adversary r7 pass on fb2ba9ed, A1), taken as it is.
     void logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes );
-    void flushDynamicGpuConfigPrewarmRecords( void );
-    dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3)
+    // Returns what the sink took (CPU-S1-FS-PLAY-FREEZE-940MS-2 r1, sol r9 A1): a batch the sink failed on waits for a bounded
+    // retry; only a sink that stays down drops it, counted and reported once a later flush writes everything.
+    dynamic_prewarm::FlushResult flushDynamicGpuConfigPrewarmRecords( void );
+    dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3); a sink down for kMaxFlushAttempts flushes drops it, counted
     // Its spare list, made once, so no flush makes or frees a list (adversary r8 pass on d9bc76b5, A1).
     dynamic_prewarm::DeferredRecordWriter m_dynamicGpuConfigPrewarmWriter;
     // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,

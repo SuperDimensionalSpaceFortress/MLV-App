@@ -144,6 +144,23 @@ struct DeferredRecords
         overflow.maxSliceMs = std::max( overflow.maxSliceMs, pass.maxSliceMs );
     }
     bool empty( void ) const { return records.empty() && overflowCount == 0; }
+    // Passes held: each record, plus every pass folded into the overflow aggregate.
+    size_t passes( void ) const { return records.size() + static_cast<size_t>( overflowCount ); }
+    // Take other's records (through add(), so nothing allocates and past the bound they fold) and its overflow aggregate.
+    void absorb( const DeferredRecords &other )
+    {
+        for( const PassStats &pass : other.records ) add( pass );
+        if( other.overflowCount <= 0 ) return;
+        if( overflowCount == 0 ) overflow = PassStats();
+        overflowCount += other.overflowCount;
+        overflowDone += other.overflowDone;
+        overflow.playing = overflow.playing || other.overflow.playing;
+        overflow.tuples += other.overflow.tuples;
+        overflow.built += other.overflow.built;
+        overflow.slices += other.overflow.slices;
+        overflow.totalMs += other.overflow.totalMs;
+        overflow.maxSliceMs = std::max( overflow.maxSliceMs, other.overflow.maxSliceMs );
+    }
     // Empty the list and keep its storage (nothing is freed).
     void clear( void )
     {
@@ -160,21 +177,82 @@ struct DeferredRecords
 // buffers and allocates nothing), written from there in order (each record, then the overflow aggregate when passes were
 // folded) and spare is cleared, keeping its storage. A record that ends while they are written joins pending and waits for the
 // next flush; a flush started while one is writing does nothing, so spare is never swapped under the writer.
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1 on 9401fa92): the callbacks return whether the sink took the line. On the first
+// false the written prefix is erased from spare, the records that joined pending during the flush follow the kept ones (absorb,
+// through add(): nothing allocates), and the batch goes back to pending for the next flush. After kMaxFlushAttempts failed
+// flushes in a row the batch is dropped and counted in droppedRecords, so memory stays bounded while the sink stays down; a flush
+// that writes everything resets the attempt count. Passes are counted one each, folded ones included.
+struct FlushResult
+{
+    size_t written = 0; // passes the sink took in this flush
+    size_t kept = 0;    // passes back in pending after a failed write, for the next flush
+    size_t dropped = 0; // passes dropped in this flush at the attempt bound
+};
+
 struct DeferredRecordWriter
 {
+    static constexpr int kMaxFlushAttempts = 3;
     DeferredRecords spare;
     bool writing = false;
+    int failedAttempts = 0;    // consecutive failed flushes of the batch now waiting
+    size_t droppedRecords = 0; // passes dropped at the bound and not yet reported (reportDropped)
 
     template <typename WriteRecord, typename WriteOverflow>
-    void flush( DeferredRecords &pending, const WriteRecord &writeRecord, const WriteOverflow &writeOverflow )
+    FlushResult flush( DeferredRecords &pending, const WriteRecord &writeRecord, const WriteOverflow &writeOverflow )
     {
-        if( writing ) return;
+        FlushResult result;
+        if( writing ) return result;
         writing = true;
         std::swap( pending, spare );
-        for( const PassStats &pass : spare.records ) writeRecord( pass );
-        if( spare.overflowCount > 0 ) writeOverflow( spare );
-        spare.clear();
+        size_t writtenRecords = 0;
+        bool failed = false;
+        for( ; writtenRecords < spare.records.size(); ++writtenRecords )
+        {
+            if( !writeRecord( spare.records[writtenRecords] ) )
+            {
+                failed = true;
+                break;
+            }
+        }
+        if( !failed && spare.overflowCount > 0 && !writeOverflow( spare ) ) failed = true;
+        if( !failed )
+        {
+            result.written = spare.passes();
+            spare.clear();
+            failedAttempts = 0;
+            writing = false;
+            return result;
+        }
+        result.written = writtenRecords;
+        spare.records.erase( spare.records.begin(), spare.records.begin() + static_cast<std::ptrdiff_t>( writtenRecords ) );
+        spare.absorb( pending );
+        pending.clear();
+        ++failedAttempts;
+        if( failedAttempts >= kMaxFlushAttempts )
+        {
+            result.dropped = spare.passes();
+            droppedRecords += result.dropped;
+            spare.clear();
+            failedAttempts = 0;
+        }
+        else
+        {
+            result.kept = spare.passes();
+            std::swap( pending, spare );
+        }
         writing = false;
+        return result;
+    }
+
+    // One line for the passes dropped so far, tried only after a flush that wrote everything (the sink just took lines); the
+    // count is zeroed only when writeDropped reports that line delivered.
+    template <typename WriteDropped>
+    bool reportDropped( const FlushResult &last, const WriteDropped &writeDropped )
+    {
+        if( droppedRecords == 0 || last.written == 0 || last.kept != 0 || last.dropped != 0 ) return false;
+        if( !writeDropped( droppedRecords ) ) return false;
+        droppedRecords = 0;
+        return true;
     }
 };
 

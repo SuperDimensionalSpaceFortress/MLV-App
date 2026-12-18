@@ -3223,6 +3223,10 @@ MainWindow::~MainWindow()
     }
     if( m_pAudioPlayback ) m_pAudioPlayback->stop();
 
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (fable r9 note): the prewarm records still waiting at exit (a session closed while Play
+    // was checked) are written once here, before the processing objects go away; nothing renders or plays any more.
+    flushDynamicGpuConfigPrewarmRecords();
+
     if( m_pMlvObject )
     {
         freeActiveMlvObjectAfterLifecycleBarrier( "destructor" );
@@ -26724,10 +26728,15 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedP
 // is unchecked, never inside a playing slice. The base wrote no prewarm record; its sampler completion wrote
 // look_assist.dynamic.sample_complete through the same sink, synchronously, in the same call as its one-shot prewarm, playing
 // or not (adversary r8 pass on 54e98c0a, A2). A record's total_ms is the time of the pass's own slices and excludes its write.
-void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1): each callback reports whether the sink took its line (the calling thread's
+// CrashForensics append status; NoSink and NotAttempted, a run without the log or a message the logging rules filtered, count as
+// delivered), so the writer keeps a batch the sink failed on for a bounded retry instead of clearing it. Passes dropped at the
+// retry bound are reported by one look_assist.dynamic.prewarm_dropped line after a later flush that wrote everything.
+dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
 {
-    m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
+    const dynamic_prewarm::FlushResult result = m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
         [this]( const dynamic_prewarm::PassStats &pass ) {
+            CrashForensics::resetLastLogAppendStatus();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.prewarm"),
                 QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8")
@@ -26739,9 +26748,11 @@ void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
                     .arg( pass.totalMs, 0, 'f', 3 )
                     .arg( pass.maxSliceMs, 0, 'f', 3 )
                     .arg( bool01( pass.done ) ) );
+            return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
         },
         [this]( const dynamic_prewarm::DeferredRecords &waiting ) {
             const dynamic_prewarm::PassStats &folded = waiting.overflow;
+            CrashForensics::resetLastLogAppendStatus();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.prewarm_overflow"),
                 QStringLiteral("count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8")
@@ -26753,7 +26764,16 @@ void MainWindow::flushDynamicGpuConfigPrewarmRecords( void )
                     .arg( folded.slices )
                     .arg( folded.totalMs, 0, 'f', 3 )
                     .arg( folded.maxSliceMs, 0, 'f', 3 ) );
+            return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
         } );
+    m_dynamicGpuConfigPrewarmWriter.reportDropped( result,
+        [this]( size_t dropped ) {
+            CrashForensics::resetLastLogAppendStatus();
+            logInteractionEvent( QStringLiteral("look_assist.dynamic.prewarm_dropped"),
+                                 QStringLiteral("count=%1").arg( static_cast<qulonglong>( dropped ) ) );
+            return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
+        } );
+    return result;
 }
 
 // CPU-S1-FS-PLAY-FREEZE-940MS-1: while playing (Play checked) each call evaluates frames and builds entries for at most

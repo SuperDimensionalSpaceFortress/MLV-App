@@ -315,3 +315,246 @@ TEST(LookAssistDynamic, PrewarmStepCallbacksAreStoredInPlace)
                                              clock );
     ASSERT_TRUE( done.passComplete );
 }
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1 on 9401fa92): DeferredRecordWriter::flush cleared the only copy of the batch
+// whatever the sink did, and the sink (CrashForensics writeLogLine) reported nothing. The callbacks now return whether the sink
+// took the line; a failed write keeps the unwritten records (and any that joined meanwhile) for the next flush, in order.
+namespace
+{
+
+PassStats numberedPass( int n )
+{
+    PassStats p;
+    p.tuples = n;
+    p.done = true;
+    return p;
+}
+
+struct FakePrewarmSink
+{
+    bool up = true;
+    int failAt = -1;          // the write with this index (0-based, all lines counted) fails; -1: none
+    int calls = 0;
+    std::vector<int> records; // tuples of each record the sink took, in order
+    std::vector<int> overflowCounts;
+
+    bool record( const PassStats &p )
+    {
+        const int index = calls++;
+        if( !up || index == failAt ) return false;
+        records.push_back( p.tuples );
+        return true;
+    }
+    bool overflow( const dynamic_prewarm::DeferredRecords &w )
+    {
+        const int index = calls++;
+        if( !up || index == failAt ) return false;
+        overflowCounts.push_back( w.overflowCount );
+        return true;
+    }
+};
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmSinkKeepsBatchWhenSinkFails)
+{
+    // sol r9 A1's input: two records waiting, the first writeRecord returns false. Both must still wait, in order, and the next
+    // flush writes both.
+    dynamic_prewarm::DeferredRecordWriter writer;
+    dynamic_prewarm::DeferredRecords pending;
+    pending.add( numberedPass( 1 ) );
+    pending.add( numberedPass( 2 ) );
+    FakePrewarmSink sink;
+    sink.up = false;
+    const auto writeRecord = [&sink]( const PassStats &p ) { return sink.record( p ); };
+    const auto writeOverflow = [&sink]( const dynamic_prewarm::DeferredRecords &w ) { return sink.overflow( w ); };
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_TRUE( sink.records.empty() );
+    ASSERT_EQ( static_cast<size_t>( 2 ), pending.records.size() );
+    ASSERT_EQ( 1, pending.records[0].tuples );
+    ASSERT_EQ( 2, pending.records[1].tuples );
+    sink.up = true;
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 2 ), sink.records.size() );
+    ASSERT_EQ( 1, sink.records[0] );
+    ASSERT_EQ( 2, sink.records[1] );
+    ASSERT_TRUE( pending.empty() );
+    // The sink fails on the second line: the first is written once, the second waits and is written by the next flush.
+    FakePrewarmSink partial;
+    partial.failAt = 1;
+    const auto writePartial = [&partial]( const PassStats &p ) { return partial.record( p ); };
+    const auto overflowPartial = [&partial]( const dynamic_prewarm::DeferredRecords &w ) { return partial.overflow( w ); };
+    pending.add( numberedPass( 3 ) );
+    pending.add( numberedPass( 4 ) );
+    writer.flush( pending, writePartial, overflowPartial );
+    ASSERT_EQ( static_cast<size_t>( 1 ), partial.records.size() );
+    ASSERT_EQ( 3, partial.records[0] );
+    ASSERT_EQ( static_cast<size_t>( 1 ), pending.records.size() );
+    ASSERT_EQ( 4, pending.records[0].tuples );
+    writer.flush( pending, writePartial, overflowPartial );
+    ASSERT_EQ( static_cast<size_t>( 2 ), partial.records.size() );
+    ASSERT_EQ( 4, partial.records[1] );
+    ASSERT_TRUE( pending.empty() );
+}
+
+TEST(LookAssistDynamic, PrewarmSinkRecordsThatJoinDuringAFailedFlushFollowTheKeptOnes)
+{
+    // Records 1 and 2 wait; while record 1 is written, pass 3 ends and joins pending; the write of record 2 fails. Then 2 waits
+    // ahead of 3, and the next flush writes 2 then 3: the sink sees 1, 2, 3.
+    dynamic_prewarm::DeferredRecordWriter writer;
+    dynamic_prewarm::DeferredRecords pending;
+    pending.add( numberedPass( 1 ) );
+    pending.add( numberedPass( 2 ) );
+    FakePrewarmSink sink;
+    sink.failAt = 1;
+    bool joined = false;
+    const auto writeRecord = [&sink, &pending, &joined]( const PassStats &p ) {
+        if( !joined )
+        {
+            joined = true;
+            pending.add( numberedPass( 3 ) );
+        }
+        return sink.record( p );
+    };
+    const auto writeOverflow = [&sink]( const dynamic_prewarm::DeferredRecords &w ) { return sink.overflow( w ); };
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 1 ), sink.records.size() );
+    ASSERT_EQ( static_cast<size_t>( 2 ), pending.records.size() );
+    ASSERT_EQ( 2, pending.records[0].tuples );
+    ASSERT_EQ( 3, pending.records[1].tuples );
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 3 ), sink.records.size() );
+    ASSERT_EQ( 1, sink.records[0] );
+    ASSERT_EQ( 2, sink.records[1] );
+    ASSERT_EQ( 3, sink.records[2] );
+    ASSERT_TRUE( pending.empty() );
+}
+
+TEST(LookAssistDynamic, PrewarmSinkOverflowAggregateKeptWhenItsWriteFails)
+{
+    // 65 passes: 64 records and one folded into the overflow aggregate. Every record is written; the aggregate's write fails.
+    // The aggregate (count 1, its tuples) waits, and the next flush writes it.
+    dynamic_prewarm::DeferredRecordWriter writer;
+    dynamic_prewarm::DeferredRecords pending;
+    for( int i = 1; i <= 65; ++i ) pending.add( numberedPass( i ) );
+    ASSERT_EQ( 1, pending.overflowCount );
+    FakePrewarmSink sink;
+    sink.failAt = 64;
+    const auto writeRecord = [&sink]( const PassStats &p ) { return sink.record( p ); };
+    const auto writeOverflow = [&sink]( const dynamic_prewarm::DeferredRecords &w ) { return sink.overflow( w ); };
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 64 ), sink.records.size() );
+    ASSERT_TRUE( sink.overflowCounts.empty() );
+    ASSERT_TRUE( pending.records.empty() );
+    ASSERT_EQ( 1, pending.overflowCount );
+    ASSERT_EQ( 1, pending.overflowDone );
+    ASSERT_EQ( 65, pending.overflow.tuples );
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 64 ), sink.records.size() );
+    ASSERT_EQ( static_cast<size_t>( 1 ), sink.overflowCounts.size() );
+    ASSERT_EQ( 1, sink.overflowCounts[0] );
+    ASSERT_TRUE( pending.empty() );
+}
+
+TEST(LookAssistDynamic, PrewarmSinkDropsAfterBoundedRetries)
+{
+    // An always-false sink: the batch waits through kMaxFlushAttempts - 1 failed flushes; the kMaxFlushAttempts-th drops it and
+    // reports dropped = n, so memory stays bounded while the sink is down. A flush that writes everything resets the count.
+    using dynamic_prewarm::DeferredRecordWriter;
+    using dynamic_prewarm::FlushResult;
+    ASSERT_EQ( 3, DeferredRecordWriter::kMaxFlushAttempts );
+    DeferredRecordWriter writer;
+    dynamic_prewarm::DeferredRecords pending;
+    for( int i = 1; i <= 66; ++i ) pending.add( numberedPass( i ) ); // 64 records and 2 folded passes
+    FakePrewarmSink sink;
+    sink.up = false;
+    const auto writeRecord = [&sink]( const PassStats &p ) { return sink.record( p ); };
+    const auto writeOverflow = [&sink]( const dynamic_prewarm::DeferredRecords &w ) { return sink.overflow( w ); };
+    for( int attempt = 1; attempt < DeferredRecordWriter::kMaxFlushAttempts; ++attempt )
+    {
+        const FlushResult r = writer.flush( pending, writeRecord, writeOverflow );
+        ASSERT_EQ( static_cast<size_t>( 0 ), r.written );
+        ASSERT_EQ( static_cast<size_t>( 66 ), r.kept );
+        ASSERT_EQ( static_cast<size_t>( 0 ), r.dropped );
+        ASSERT_EQ( static_cast<size_t>( 66 ), pending.passes() );
+    }
+    const FlushResult last = writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 0 ), last.kept );
+    ASSERT_EQ( static_cast<size_t>( 66 ), last.dropped );
+    ASSERT_TRUE( pending.empty() );
+    ASSERT_EQ( static_cast<size_t>( 66 ), writer.droppedRecords );
+
+    // A success resets the attempt count: fail once, succeed, then two failures still keep the batch.
+    pending.add( numberedPass( 100 ) );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.flush( pending, writeRecord, writeOverflow ).kept );
+    sink.up = true;
+    const FlushResult ok = writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 1 ), ok.written );
+    ASSERT_EQ( static_cast<size_t>( 0 ), ok.kept );
+    sink.up = false;
+    pending.add( numberedPass( 101 ) );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.flush( pending, writeRecord, writeOverflow ).kept );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.flush( pending, writeRecord, writeOverflow ).kept );
+    ASSERT_EQ( static_cast<size_t>( 1 ), pending.passes() );
+
+    // The dropped count is reported once, after a flush that wrote everything, and zeroed only when that line is delivered.
+    sink.up = true;
+    const FlushResult okAgain = writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 1 ), okAgain.written );
+    size_t reported = 0;
+    ASSERT_FALSE( writer.reportDropped( okAgain, []( size_t ) { return false; } ) );
+    ASSERT_EQ( static_cast<size_t>( 66 ), writer.droppedRecords );
+    ASSERT_FALSE( writer.reportDropped( last, [&reported]( size_t n ) { reported = n; return true; } ) ); // a dropping flush: no
+    ASSERT_TRUE( writer.reportDropped( okAgain, [&reported]( size_t n ) { reported = n; return true; } ) );
+    ASSERT_EQ( static_cast<size_t>( 66 ), reported );
+    ASSERT_EQ( static_cast<size_t>( 0 ), writer.droppedRecords );
+}
+
+TEST(LookAssistDynamic, PrewarmSinkFailingFlushMakesOrFreesNoList)
+{
+    // r8 allocation pin (PrewarmEndedPassListsOwnNoHeapStorage style), extended to the failure paths: a flush that fails, keeps,
+    // drops or succeeds only swaps the two lists' buffers. The pair of buffers is the same pair before and after, each keeps the
+    // whole bound, and records past the bound fold instead of growing a buffer.
+    dynamic_prewarm::DeferredRecordWriter writer;
+    dynamic_prewarm::DeferredRecords pending;
+    const PassStats *a = pending.records.data();
+    const PassStats *b = writer.spare.records.data();
+    ASSERT_TRUE( a != nullptr && b != nullptr && a != b );
+    const auto samePair = [&]() {
+        const PassStats *p = pending.records.data();
+        const PassStats *s = writer.spare.records.data();
+        return ( ( p == a && s == b ) || ( p == b && s == a ) )
+            && pending.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords
+            && writer.spare.records.capacity() >= dynamic_prewarm::DeferredRecords::kMaxRecords;
+    };
+    FakePrewarmSink sink;
+    sink.failAt = 3;
+    bool joinOnce = true;
+    const auto writeRecord = [&]( const PassStats &p ) {
+        if( joinOnce )
+        {
+            joinOnce = false;
+            for( int i = 0; i < 70; ++i ) pending.add( numberedPass( 200 + i ) ); // joins past the bound while writing
+        }
+        return sink.record( p );
+    };
+    const auto writeOverflow = [&sink]( const dynamic_prewarm::DeferredRecords &w ) { return sink.overflow( w ); };
+    for( int i = 1; i <= 64; ++i ) pending.add( numberedPass( i ) );
+    ASSERT_TRUE( samePair() );
+    const dynamic_prewarm::FlushResult kept = writer.flush( pending, writeRecord, writeOverflow ); // fails on the 4th line
+    ASSERT_EQ( static_cast<size_t>( 3 ), kept.written );
+    ASSERT_EQ( static_cast<size_t>( 61 + 70 ), kept.kept );
+    ASSERT_TRUE( samePair() );
+    ASSERT_EQ( static_cast<size_t>( 64 ), pending.records.size() );
+    sink.up = false;
+    writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_TRUE( samePair() );
+    const dynamic_prewarm::FlushResult dropped = writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 131 ), dropped.dropped );
+    ASSERT_TRUE( samePair() );
+    sink.up = true;
+    sink.failAt = -1;
+    pending.add( numberedPass( 300 ) );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.flush( pending, writeRecord, writeOverflow ).written );
+    ASSERT_TRUE( samePair() );
+}

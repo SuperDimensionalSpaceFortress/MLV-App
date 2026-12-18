@@ -1604,9 +1604,12 @@ TEST(LookAssistDynamic, PrewarmRecordFlushMakesAndFreesNoList)
     };
     std::vector<int> written;      // the tuples field carries a sequence number
     std::vector<int> overflowCounts;
-    const auto writeRecord = [&written]( const PassStats &p ) { written.push_back( p.tuples ); };
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r1: the callbacks report the sink took the line (sol r9 A1; the failure paths are pinned in
+    // test_look_assist_dynamic_prewarm_completion.cpp).
+    const auto writeRecord = [&written]( const PassStats &p ) { written.push_back( p.tuples ); return true; };
     const auto writeOverflow = [&overflowCounts]( const dynamic_prewarm::DeferredRecords &w ) {
         overflowCounts.push_back( w.overflowCount );
+        return true;
     };
     const auto record = []( int seq ) {
         PassStats p;
@@ -1654,6 +1657,7 @@ TEST(LookAssistDynamic, PrewarmRecordFlushMakesAndFreesNoList)
                           pending.add( record( 1001 ) );
                           writer.flush( pending, writeRecord, writeOverflow );
                       }
+                      return true;
                   },
                   writeOverflow );
     ASSERT_TRUE( written == std::vector<int>{ 1000 } );

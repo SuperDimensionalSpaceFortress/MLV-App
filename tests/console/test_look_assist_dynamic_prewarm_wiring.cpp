@@ -459,7 +459,7 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_EQ(1, static_cast<int>(literalSource.count(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")"))));
     const QString logBody = prewarmWiringBody(source,
         QStringLiteral("void MainWindow::logDynamicGpuConfigPrewarmPasses("),
-        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("));
+        QStringLiteral("dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords("));
     ASSERT_FALSE(logBody.isEmpty());
     // r5 pass on 5494a06f, A2: the wait does not depend on who ends the pass. The log entry point has no flag that skips it: it
     // starts with the Play test, and every pass that ends while Play is checked joins the bounded list.
@@ -484,12 +484,12 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         "\"count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8\"")));
     ASSERT_FALSE(logBody.contains(QStringLiteral("logInteractionEvent(")));
     const QString flushBody = prewarmWiringBody(literalSource,
-        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
+        QStringLiteral("dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords("),
         kPrewarmSignature);
     ASSERT_TRUE(flushBody.contains(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm\")")));
     // r8 pass on d9bc76b5, A1: the flush goes through the writer whose spare list is made once; it makes no list of its own.
     const QString flushCode = prewarmWiringBody(source,
-        QStringLiteral("void MainWindow::flushDynamicGpuConfigPrewarmRecords("),
+        QStringLiteral("dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords("),
         kPrewarmSignature);
     ASSERT_TRUE(flushCode.contains(QStringLiteral(
         "m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,")));
@@ -507,6 +507,54 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(header.contains(QStringLiteral("dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred;")));
     ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmDroppedRecords")));
     ASSERT_FALSE(header.contains(QStringLiteral("m_dynamicGpuConfigPrewarmLogPool")));
+
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1 on 9401fa92): the flush keeps what the sink failed on. Both writer callbacks
+    // (and the dropped-count line) reset the thread's CrashForensics append status, log, and return that the status is not
+    // Failed; the flush returns the writer's FlushResult.
+    ASSERT_TRUE(flushCode.contains(QStringLiteral(
+        "const dynamic_prewarm::FlushResult result = m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,")));
+    ASSERT_EQ(3, static_cast<int>(flushCode.count(QStringLiteral("CrashForensics::resetLastLogAppendStatus();"))));
+    ASSERT_EQ(3, static_cast<int>(flushCode.count(QStringLiteral(
+        "return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;"))));
+    ASSERT_EQ(3, static_cast<int>(flushCode.count(QStringLiteral("logInteractionEvent("))));
+    ASSERT_TRUE(flushCode.contains(QStringLiteral("m_dynamicGpuConfigPrewarmWriter.reportDropped( result,")));
+    ASSERT_TRUE(flushCode.contains(QStringLiteral("return result;")));
+    ASSERT_TRUE(flushBody.contains(QStringLiteral("QStringLiteral(\"look_assist.dynamic.prewarm_dropped\")")));
+    // Each status read follows its own reset and log, in that order, inside the same callback.
+    {
+        int from = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int reset = flushCode.indexOf(QStringLiteral("CrashForensics::resetLastLogAppendStatus();"), from);
+            const int log = flushCode.indexOf(QStringLiteral("logInteractionEvent("), reset);
+            const int read = flushCode.indexOf(QStringLiteral("return CrashForensics::lastLogAppendStatus()"), log);
+            ASSERT_TRUE(reset >= 0 && log > reset && read > log);
+            const int nextReset = flushCode.indexOf(QStringLiteral("CrashForensics::resetLastLogAppendStatus();"), reset + 1);
+            ASSERT_TRUE(nextReset < 0 || read < nextReset);
+            from = read;
+        }
+    }
+    // The sink sets Failed on a failed open and checks the write's byte count and the flush's result.
+    const QString forensics = readPrewarmWiringFile(QStringLiteral("platform/qt/CrashForensics.cpp"));
+    const QString sinkBody = prewarmWiringBody(forensics,
+        QStringLiteral("void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString & message)"),
+        QStringLiteral("void messageHandler("));
+    ASSERT_FALSE(sinkBody.isEmpty());
+    ASSERT_TRUE(sinkBody.contains(QRegularExpression(QStringLiteral(
+        "if \\(!file\\.open\\([^;]*\\)\\) \\{\\s*t_lastLogAppendStatus = CrashForensics::LogAppendStatus::Failed;\\s*return;\\s*\\}"))));
+    ASSERT_TRUE(sinkBody.contains(QStringLiteral(
+        "const bool wroteAll = file.write(bytes) == static_cast<qint64>(bytes.size());")));
+    ASSERT_TRUE(sinkBody.contains(QStringLiteral("const bool flushed = file.flush();")));
+    ASSERT_TRUE(sinkBody.contains(QRegularExpression(QStringLiteral(
+        "t_lastLogAppendStatus = \\(wroteAll && flushed\\) \\? CrashForensics::LogAppendStatus::Written\\s*"
+        ": CrashForensics::LogAppendStatus::Failed;"))));
+    ASSERT_FALSE(sinkBody.contains(QRegularExpression(QStringLiteral("(^|[^=(]\\s*)file\\.write\\(bytes\\);"))));
+    // The destructor writes what still waits once, before the processing objects are freed (fable r9 note).
+    const QString dtor = prewarmWiringBody(source, QStringLiteral("MainWindow::~MainWindow()"),
+        QStringLiteral("freeProcessingObject( m_pProcessingObject );"));
+    ASSERT_FALSE(dtor.isEmpty());
+    ASSERT_EQ(1, static_cast<int>(dtor.count(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();"))));
+    ASSERT_TRUE(dtor.indexOf(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();"))
+                < dtor.indexOf(QStringLiteral("freeActiveMlvObjectAfterLifecycleBarrier("))); // this view blanks the "destructor" literal's body
 
     // r5 pass on 5494a06f, A1 and on afae30e5, A2: a call that keys a pass takes the walk's LRU stamps before the step (reserved
     // ahead by the first deferring call of the identity, else now), and every walk build goes through the cache with the walk

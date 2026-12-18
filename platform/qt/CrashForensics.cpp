@@ -67,6 +67,8 @@ namespace {
 
 static QMutex g_logMutex;
 static QString g_logFilePath;
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1): what this thread's last writeLogLine did (lastLogAppendStatus()).
+thread_local CrashForensics::LogAppendStatus t_lastLogAppendStatus = CrashForensics::LogAppendStatus::NotAttempted;
 static QString g_logsDir;
 static QStringList g_commandLine;
 static std::atomic<bool> g_installed{false};
@@ -404,7 +406,10 @@ void pruneOldLogs(const QString & logsDir, int keep)
 
 void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString & message)
 {
-    if (g_logFilePath.isEmpty()) return;
+    if (g_logFilePath.isEmpty()) {
+        t_lastLogAppendStatus = CrashForensics::LogAppendStatus::NoSink;
+        return;
+    }
 
     const QString timestamp =
         QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
@@ -424,12 +429,15 @@ void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString 
     QMutexLocker locker(&g_logMutex);
     QFile file(g_logFilePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        t_lastLogAppendStatus = CrashForensics::LogAppendStatus::Failed;
         return;
     }
     const QByteArray bytes = line.toUtf8();
-    file.write(bytes);
-    file.flush();
+    const bool wroteAll = file.write(bytes) == static_cast<qint64>(bytes.size());
+    const bool flushed = file.flush();
     file.close();
+    t_lastLogAppendStatus = (wroteAll && flushed) ? CrashForensics::LogAppendStatus::Written
+                                                  : CrashForensics::LogAppendStatus::Failed;
 }
 
 void messageHandler(QtMsgType type,
@@ -580,6 +588,16 @@ QString install(int argc, char * argv[])
 QString currentLogFilePath()
 {
     return g_logFilePath;
+}
+
+void resetLastLogAppendStatus()
+{
+    t_lastLogAppendStatus = LogAppendStatus::NotAttempted;
+}
+
+LogAppendStatus lastLogAppendStatus()
+{
+    return t_lastLogAppendStatus;
 }
 
 QString logsDirectoryPath()
