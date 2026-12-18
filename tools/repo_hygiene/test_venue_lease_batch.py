@@ -539,7 +539,9 @@ $lj = Pick $env:FAKE_LEG_LJ92 $k ''
 $ljLine = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "DVE_LJ92_PREFETCH_MS=$v max=60.000 decodes=1000 decoders=4" } else { "DVE_LJ92_PREFETCH_MS=$v" } }
 # (r3, adversary-2a050564.json A2 class: 'lcdup:<v>' prints <v>'s whole line and then a second claim in lower case, `dve_lj92_prefetch_ms=45.680 ...`)
 if ($lj -like 'stderr:*') { [Console]::Error.WriteLine((& $ljLine $lj.Substring(7))) } elseif ($lj -like 'dup:*') { & $ljLine '1.000'; & $ljLine $lj.Substring(4) }
-elseif ($lj -like 'lcdup:*') { & $ljLine $lj.Substring(6); (& $ljLine '45.680').ToLowerInvariant() } elseif ($lj) { & $ljLine $lj }
+elseif ($lj -like 'lcdup:*') { & $ljLine $lj.Substring(6); (& $ljLine '45.680').ToLowerInvariant() }
+# (r3 pass 6, adversary-d1fb1bf8.json A4: 'cr:<v>' prints <v>'s whole line, then `notice<CR>DVE_OUTCOME=INVALID` and `notice<CR>dve_lj92_prefetch_ms=45.680 ...` as two stdout lines)
+elseif ($lj -like 'cr:*') { & $ljLine $lj.Substring(3); "notice`rDVE_OUTCOME=INVALID"; "notice`r" + (& $ljLine '45.680').ToLowerInvariant() } elseif ($lj) { & $ljLine $lj }
 # r4 (adversary r4 A1): FAKE_LEG_TAIL_SLEEP = the leg child's own work after its agent job ended (its receipt, its evidence), before it exits
 if ($env:FAKE_LEG_TAIL_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_LEG_TAIL_SLEEP) }
 # r6 (adversary-848f6559.json A1): FAKE_LEG_EXIT per call = the child exits with that code AFTER its agent job's result landed (a receipt write denied, Invoke-VenueLeg.ps1:314)
@@ -4250,7 +4252,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # (r3, adversary-2a050564.json A1: the batch issues no verdict from the four logged numbers, so arm A's second leg is UNKNOWN too; the pin is the cell: its reference is arm A's
         # first leg alone, refN 1, never arm B's)
         self.assertEqual(got, [("A", True, "UNKNOWN", 0), ("B", True, "UNKNOWN", 0), ("A", True, "UNKNOWN", 1)], bt["legs"])
-        self.assertEqual((bt["legs"][1]["hostSpeedReason"], bt["legs"][2]["hostSpeedRefMedianMs"]), ("no-reference-leg-in-cell", 27.43), bt["legs"])
+        self.assertEqual((bt["legs"][1]["hostSpeedRefN"], bt["legs"][1]["hostSpeedRefMedianMs"], bt["legs"][2]["hostSpeedRefMedianMs"]), (0, None, 27.43), bt["legs"])
 
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).

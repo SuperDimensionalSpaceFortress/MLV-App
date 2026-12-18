@@ -9754,23 +9754,36 @@ function Get-DvLj92PrefetchAvg {
     # `session=03` and `session=4 session=3` are claims as much as the canonical record, so two claims are ambiguous whatever their spelling; only the one canonical record
     # ($pattern) is ever read, and a lone claim that is not canonical is no reading
     # (a foreach, never a pipeline: Get-DvLogRecordBodies returns its array comma-wrapped, so a pipeline would see the whole array as ONE item)
-    $want = ([string]$measured).TrimStart('0')
+    # r3 pass 6 (adversary-d1fb1bf8.json A2, A3): the claim is judged on the RAW line (only the log prefix cut), never on the record body: the body cut drops a Qt-location-shaped
+    # tail and the quote mask hides an `=`, and a `session=4` or a second record's `session=3` sat in exactly that text. And it is INVERTED, as Test-DvRecordMentionsSession is
+    # (the r14 ruling): a raw line whose body opens with the marker (any case) is a claim UNLESS it is provably the app's own canonical record of ANOTHER session -- the case-sensitive
+    # `playback_smoke.overlap_summary session=<sign?><ASCII digits>` then a space or the end, naming the word session exactly once in the whole raw line, whose integer
+    # (ConvertTo-DvSessionKey: 04 is 4) is not the measured one. So `+3`, a full-width 3, `3x`, `3.4`, a doubled space or a second session word all count (fail closed).
+    $want = ConvertTo-DvSessionKey -Sign '' -Digits ([string]$measured)
     $marker = '\Aplayback_smoke\.overlap_summary(?!' + $script:DvNameChar + ')'
-    $word = '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')[ \t]*=[ \t]*(?<v>[0-9]+)'
-    $matched = [Collections.Generic.List[string]]::new()
-    $claims = 0
-    if ($candidates.Count -gt 0) {
-        foreach ($b in (Get-DvLogRecordBodies -LogText ($candidates -join "`n"))) {
-            $body = [regex]::Replace([string]$b, $script:DvRecordStart, '')
-            if (-not [regex]::IsMatch($body, $marker, $script:DvCi)) { continue }
-            $claim = $false
-            foreach ($w in [regex]::Matches($body, $word, $script:DvCi)) { if ([string]::Equals($w.Groups['v'].Value.TrimStart('0'), $want, [StringComparison]::Ordinal)) { $claim = $true } }
-            if ($claim) { $claims++; if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $matched.Add($b) } }
-        }
+    $sessionWord = '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')'
+    $claimed = [Collections.Generic.List[string]]::new()
+    foreach ($raw in $candidates) {
+        $rawBody = [regex]::Replace([string]$raw, $script:DvRecordStart, '')
+        if (-not [regex]::IsMatch($rawBody, $marker, $script:DvCi)) { continue }
+        $other = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<sg>[+\-]?)(?<dg>[0-9]+)(?= |\z)')
+        if ($other.Success -and [regex]::Matches($rawBody, $sessionWord, $script:DvCi).Count -eq 1 -and
+            -not [string]::Equals((ConvertTo-DvSessionKey -Sign $other.Groups['sg'].Value -Digits $other.Groups['dg'].Value), $want, [StringComparison]::Ordinal)) { continue }
+        $claimed.Add([string]$raw)
     }
-    if ($claims -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
-    if ($matched.Count -eq 0) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
-    $line = [string]$matched[0]
+    if ($claimed.Count -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
+    if ($claimed.Count -eq 0) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    # the one claim is read only when it is the canonical record of the measured session (plain digits, no sign, no leading zero), and names the word session once in the WHOLE raw
+    # line (a `session=4` in a Qt-location-shaped tail or a quoted value is a second session word: ambiguous)
+    $rawBody = [regex]::Replace($claimed[0], $script:DvRecordStart, '')
+    $canon = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[0-9]+)(?= |\z)')
+    if (-not $canon.Success -or -not [string]::Equals($canon.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    if (-not (Test-DvRecordNamesSessionOnce $rawBody)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
+    # (a foreach, never @(): Get-DvLogRecordBodies returns its array comma-wrapped)
+    $bodies = [Collections.Generic.List[string]]::new()
+    foreach ($b in (Get-DvLogRecordBodies -LogText $claimed[0])) { $bodies.Add([string]$b) }
+    if ($bodies.Count -ne 1 -or -not [regex]::IsMatch($bodies[0], $pattern, $script:DvCi)) { return (& $none 'overlap-summary-record-unreadable') }
+    $line = [string]$bodies[0]
     if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return (& $none 'overlap-summary-record-unreadable') }
     # r2 fix 1 (adversary-83bea53f.json A2): the log prefix's bracket groups before the marker ($script:DvRecordStart) are no part of the record: no field and no session word is read
     # from them (ConvertFrom-DvRecordKeyValues' rule), so `[ raw_prefetch_worker_lj92_ms_avg=45.680 ] playback_smoke.overlap_summary ...` supplies no avg
@@ -9803,8 +9816,11 @@ function Get-DvLj92PrefetchAvg {
     # r3 (adversary-2a050564.json A5): a record no run can produce is no reading HERE, where the leg prints it, not only in the batch's bound helper (VenueChain.psm1
     # Get-VenueLj92StraddleBounds, the same exact rule): the app prints avg and max to 3 decimals (each within 0.0005), so a max below the avg, or above the largest sum the avg
     # allows ((avg + 0.0005) x decodes: one decode never takes longer than all of them together), cannot exist. Exact in [decimal]: avg and max < 1e9, decodes < 1e9.
+    # r3 pass 6 (adversary-d1fb1bf8.json A1): the app prints avg and max with the SAME 3-place formatter (MainWindow.cpp :38774-38775) and a mean never exceeds its max, so the printed
+    # max is never below the printed avg (rounding is monotone): any printed max < printed avg is refused, with no half-unit tolerance (27.430 / 27.429 touched at 27.4295). (A
+    # double sum's last-ulp error could in principle lift a mean of equal decodes across a 0.0005 boundary; that is refused too: the fail-closed side.)
     $half = [decimal]0.0005
-    if ($max + $half -lt $avg - $half) { return (& $none 'lj92-max-below-avg') }
+    if ($max -lt $avg) { return (& $none 'lj92-max-below-avg') }
     if ($max - $half -gt ($avg + $half) * $decodes) { return (& $none 'lj92-max-above-the-sum-of-all-decodes') }
     [pscustomobject]@{ ms = $avg; maxMs = $max; decodes = [long]$decodes; decoders = [int]$decoders; why = '' }
 }

@@ -3057,7 +3057,8 @@ function Get-VenueLj92StraddleBounds {
         return (& $no 'lj92-bound-input-unreadable')
     }
     if ($n -le $d) { return (& $no "too-few-decodes-to-bound-the-reset-straddle: decodes=$n decoders=$d") }
-    if ($max + $half -lt $avg - $half) { return (& $no 'lj92-max-below-avg') }
+    # r3 pass 6 (adversary-d1fb1bf8.json A1 sibling): avg and max are printed by the same 3-place formatter, so a printed max below the printed avg cannot exist (no tolerance)
+    if ($max -lt $avg) { return (& $no 'lj92-max-below-avg') }
     # r2 fix 1 (adversary-83bea53f.json A5): one decode can never take longer than all n together, so a max above the largest sum the avg allows ((avg + 0.0005) x n) is a record that
     # cannot exist: no reading (it never classifies a leg or seeds the reference pool)
     if ($max - $half -gt ($avg + $half) * $n) { return (& $no 'lj92-max-above-the-sum-of-all-decodes') }
@@ -3112,7 +3113,9 @@ function Get-VenueHostSpeedTag {
     $t.lj92Ms = $Lj92Ms; $t.lj92LowMs = $own[0]; $t.lj92HighMs = $own[1]
     $ref = [Collections.Generic.List[decimal]]::new(); $refLow = [Collections.Generic.List[decimal]]::new(); $refHigh = [Collections.Generic.List[decimal]]::new()
     # (a member of a reference: a dictionary key when it is a dictionary, else a property; absent is $null)
-    $member = { param($o, [string]$k) if ($o -is [Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($null -ne $o -and $o.PSObject.Properties[$k]) { $o.PSObject.Properties[$k].Value } }
+    # r3 pass 6 (adversary-d1fb1bf8.json advisory A5): returned comma-wrapped, so a collection value (@('x'), @(25), @()) reaches the type checks as the collection it is (no
+    # [string] / [decimal], so the reference is skipped), never unrolled into a scalar or into nothing
+    $member = { param($o, [string]$k) if ($o -is [Collections.IDictionary]) { if ($o.Contains($k)) { , $o[$k] } } elseif ($null -ne $o -and $o.PSObject.Properties[$k]) { , $o.PSObject.Properties[$k].Value } }
     foreach ($r in @($Reference)) {
         if ($null -eq $r) { continue }
         $rCell = & $member $r 'cell'; $rMs = & $member $r 'lj92Ms'
@@ -3122,6 +3125,8 @@ function Get-VenueHostSpeedTag {
         }
     }
     $t.refN = $ref.Count
+    # r3 pass 6 (adversary-d1fb1bf8.json advisory A7): an unbounded window is said FIRST, on a cell's first reading too (its reference median and ratio are filled in when it has one)
+    if (-not [string]::IsNullOrEmpty($Lj92Unbounded) -and $ref.Count -eq 0) { $t.reason = "lj92-play-window-unbounded: $Lj92Unbounded"; return [pscustomobject]$t }
     if ($ref.Count -eq 0) { $t.reason = 'no-reference-leg-in-cell'; return [pscustomobject]$t }
     $mid = [int][Math]::Floor(($ref.Count - 1) / 2)
     $ref.Sort(); $refLow.Sort(); $refHigh.Sort()

@@ -986,8 +986,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         self.assertLess(src.index("$counted = ($class -ceq 'QUIET_PRELOAD_OK')"), start)
         for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "$receipt"):
             self.assertNotIn(forbidden, block)
-        self.assertIn("$legStdoutLines | Where-Object { $_ -match '^\\s*DVE_LJ92_PREFETCH_MS\\s*=' }", block)   # (r3: any spelling is a claim)
-        self.assertIn("$hsOutcomes = @($legStdoutLines | Where-Object { $_ -match '^\\s*DVE_OUTCOME\\s*=' })", block)   # (r3 A4: the stdout outcome alone)
+        self.assertIn("$hsStdoutLines = @(([string]$lp.stdout) -split '\\r\\n|\\r|\\n')", block)   # (r3 pass 6 A4: stdout alone, split on CRLF / CR / LF)
+        self.assertIn("$hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_LJ92_PREFETCH_MS\\s*=' }", block)   # (r3: any spelling is a claim)
+        self.assertIn("$hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_OUTCOME\\s*=' })", block)   # (r3 A4: the stdout outcome alone)
         # adversary-8d8a7762.json A3: no log write of its own (a guarded write can stall); the tag rides on the LEG line the batch already writes
         self.assertNotIn("HOST_SPEED", src)
         self.assertNotIn("LogBest", block)
@@ -1158,8 +1159,9 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         logs = [R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=o) + "\n" for o in openings]
         got = lj92_avgs([ps_str(l) for l in logs])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-repeated-for-the-measured-session")] * 3, got)
-        # controls: a second record of ANOTHER session (4, 30, 03 of session 30's neighbour) never makes the reading ambiguous, and the genuine record alone reads
-        others = ["playback_smoke.overlap_summary session=4", "playback_smoke.overlap_summary session=30", "playback_smoke.overlap_summary session=4 session=31"]
+        # controls: the app's own canonical record of ANOTHER session (4, 30, 04) never makes the reading ambiguous, and the genuine record alone reads. (pass 6: a record that names
+        # two sessions, `session=4 session=31`, is not provably another session's, so it is a claim: Test-DvRecordMentionsSession's inverted rule)
+        others = ["playback_smoke.overlap_summary session=4", "playback_smoke.overlap_summary session=30", "playback_smoke.overlap_summary session=04"]
         got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=o) + "\n") for o in others] + [ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n")])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, "")] * 4, got)
         # alone, a record that names the measured session only in a non-canonical spelling is no reading either
@@ -1167,8 +1169,9 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         self.assertEqual([g["ms"] for g in got], [None] * 3, got)
 
     def test_r3_a2_property_generated_session_spellings_against_the_generators_own_oracle(self) -> None:
-        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): the oracle is what the generator BUILT: a reading exists iff exactly one record names the measured session's number (any
-        # spelling: leading zeros, a doubled space, a second session token) and that record is the canonical `marker session=<m>` naming session once
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): the oracle is what the generator BUILT: a record is a claim unless it is provably ANOTHER session's canonical record (one
+        # space, one session token, a number other than the measured one: pass 6, the inverted rule); a reading exists iff exactly one record is a claim and it is the canonical
+        # `marker session=<m>` naming session once
         rng = random.Random(20261218 + 3)
         logs, want = [], []
         for _ in range(48):
@@ -1181,7 +1184,7 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
                 opening = "playback_smoke.overlap_summary" + space + " ".join(f"session={z}{t}" for z, t in zip(zeros, tokens))
                 avg = f"{rng.randint(20000, 70000) / 1000:.3f}"
                 recs.append(r3_record(avg, "200.000", "1000", opening=opening))
-                if m in tokens:
+                if not (space == " " and len(tokens) == 1 and tokens[0] != m):
                     claims += 1
                     canon = avg if (space == " " and len(tokens) == 1 and zeros[0] == "") else None
             logs.append(f"playback_smoke.measured_session id={m}\nplayback_smoke.summary session={m} presented_fps=16.100\n" + "\n".join(recs) + "\n")
@@ -1218,7 +1221,7 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
             mx = Fraction(math.floor(mx * 1000), 1000)
             a, m = f"{float(avg):.3f}", _dec(mx).rstrip("0").rstrip(".") or "0"
             cases.append(r3_record(a, m, str(n)))
-            if mx + half < avg - half:
+            if mx < avg:   # (pass 6 A1: one formatter prints both, so any printed max below the printed avg is impossible, no tolerance)
                 want.append((None, "lj92-max-below-avg"))
             elif mx - half > (avg + half) * n:
                 want.append((None, "lj92-max-above-the-sum-of-all-decodes"))
@@ -1229,6 +1232,49 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
             with self.subTest(record=c):
                 self.assertEqual((g["ms"], g["why"]), w, g)
         self.assertEqual({w[1] for w in want}, {"", "lj92-max-below-avg", "lj92-max-above-the-sum-of-all-decodes"}, "the generator must cover every outcome")
+
+    def test_r3_p6_a1_its_input_a_printed_max_below_the_printed_avg_is_no_reading(self) -> None:
+        # adversary-d1fb1bf8.json A1, its input: avg 27.430, max 27.429 over 2 decodes. The app prints both with the same 3-place formatter (MainWindow.cpp :38774-38775) and a mean
+        # never exceeds its max, so a printed max below the printed avg cannot exist (the half-unit tolerance let it through: the ranges touch at 27.4295)
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + r3_record("27.430", "27.429", "2") + "\n"), ps_str(R3_MARK + R3_SUM + r3_record("27.430", "27.430", "2") + "\n")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "lj92-max-below-avg"), (27.43, "")], got)
+        self.assertEqual([g["why"] for g in bounds([("27.430", "27.429", "2", "1"), ("27.430", "27.430", "2", "1")])], ["lj92-max-below-avg", ""])
+
+    def test_r3_p6_a2_its_input_a_claim_in_the_cut_location_or_a_quoted_value_still_counts(self) -> None:
+        # adversary-d1fb1bf8.json A2, its three inputs: a conflicting `session=4` in text the body cut discards as a Qt location; a second claim whose `session=3` sits after a cut
+        # ` (`; and one whose `session=3` follows an apostrophe (the quote mask hid its `=`). The claim count reads the RAW line, so each is ambiguous
+        loc = " diagnostic=transform (pending) session=4 (C:/build/MainWindow.cpp:7)"
+        cases = [R3_MARK + R3_SUM + R3_GOOD + loc + "\n",
+                 R3_MARK + R3_SUM + R3_GOOD + "\nplayback_smoke.overlap_summary diagnostic=transform (pending) session=3 (C:/build/MainWindow.cpp:7)\n",
+                 R3_MARK + R3_SUM + R3_GOOD + "\nplayback_smoke.overlap_summary diagnostic=O'Brien session=3\n"]
+        got = lj92_avgs([ps_str(c) for c in cases])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-names-session-more-than-once"),
+                                                              (None, "overlap-summary-record-repeated-for-the-measured-session"),
+                                                              (None, "overlap-summary-record-repeated-for-the-measured-session")], got)
+        # control: the genuine record with a real Qt location suffix still reads
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + " (C:/build/platform/qt/MainWindow.cpp:38788)\n")])
+        self.assertEqual((got[0]["ms"], got[0]["why"]), (27.43, ""), got)
+
+    def test_r3_p6_a3_its_input_every_spelling_that_is_not_provably_another_session_is_a_claim(self) -> None:
+        # adversary-d1fb1bf8.json A3, its input: a second line (avg 45.680) whose session token is +3 or a full-width 3 (U+FF13) was not counted. Both now count (ConvertTo-DvSessionKey,
+        # Test-DvRecordMentionsSession's inverted rule: only the app's own canonical record of ANOTHER session is skipped). 3x and 3.4 are not provably another session either, so they
+        # count too (fail closed: DISTINGUISH, the r14 ruling); the control session=30 (and 04) is another session's record and leaves the genuine reading intact
+        spell = ["+3", "\uff13", "3x", "3.4"]
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in spell])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-repeated-for-the-measured-session")] * 4, got)
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in ("30", "04")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, "")] * 2, got)
+
+    def test_r3_p6_a7_a_first_reading_with_an_unbounded_window_says_so(self) -> None:
+        # adversary-d1fb1bf8.json advisory A7: the first reading of a cell (no reference) carried no-reference-leg-in-cell, hiding the unbounded window; the window reason comes first
+        got = tag(LJ92_NORMAL, [], extra=" -Lj92Unbounded 'w'")
+        self.assertEqual((got["hostSpeed"], got["reason"], got["refN"]), ("UNKNOWN", "lj92-play-window-unbounded: w", 0), got)
+
+    def test_r3_p6_a5_a_dictionary_reference_with_collection_fields_is_skipped(self) -> None:
+        # adversary-d1fb1bf8.json advisory A5, its input: cell=@('x'), lj92Ms=@(25), lowMs=@(), highMs=@() (a dictionary; and the same as object properties): no reference
+        got = module_json(VENUE_CHAIN, "(Get-VenueHostSpeedTag -Cell x -Backend cpu -Lj92Ms ([decimal]39) -Reference @(@{cell=@('x');lj92Ms=@([decimal]25);lowMs=@();highMs=@()})), "
+                                       "(Get-VenueHostSpeedTag -Cell x -Backend cpu -Lj92Ms ([decimal]39) -Reference @([pscustomobject]@{cell=@('x');lj92Ms=@([decimal]25);lowMs=@();highMs=@()}))")
+        self.assertEqual([(g["hostSpeed"], g["refN"]) for g in got], [("UNKNOWN", 0), ("UNKNOWN", 0)], got)
 
     def test_r3_a8_a_dictionary_references_bounds_are_read_and_a_malformed_one_is_skipped(self) -> None:
         # advisory A8, its input: a hashtable reference with lowMs 20 / highMs 35 and a reading of 39 between the thresholds 26 and 45.5: UNKNOWN, never HOSTSLOW_PROVISIONAL;
@@ -1278,6 +1324,15 @@ class HostSlowLj92CovariateR3RunnerTests(unittest.TestCase):
         got = [(l["hostSpeed"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
         self.assertEqual(got, [("UNKNOWN", 27.43, 0), ("UNKNOWN", None, 0), ("UNKNOWN", 31.91, 1)], b["legs"])
         self.assertIn("stdout outcome", b["legs"][1]["hostSpeedReason"])
+
+    def test_r3_p6_a4_its_input_a_claim_after_a_bare_cr_on_stdout_is_ambiguous(self) -> None:
+        # adversary-d1fb1bf8.json A4, its input: leg 2's stdout carries `notice<CR>DVE_OUTCOME=INVALID` and `notice<CR>dve_lj92_prefetch_ms=45.680 ...` after its genuine lines.
+        # Split on CRLF / CR / LF (the run-log rule), both are second claims: no reading, and the leg never joins the pool (leg 3 has leg 1 alone)
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},cr:{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(27.43, 0), (None, 0), (31.91, 1)], b["legs"])
+        self.assertIn("more than one", b["legs"][1]["hostSpeedReason"])
 
     def test_r3_a2_class_a_second_reading_line_in_another_spelling_is_ambiguous(self) -> None:
         # the batch sibling of A2: leg 2 prints its canonical line and then `dve_lj92_prefetch_ms=45.680 ...` (lower case): two claims, UNKNOWN, never the first one
