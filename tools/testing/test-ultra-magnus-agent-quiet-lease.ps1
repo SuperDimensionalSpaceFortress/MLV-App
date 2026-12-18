@@ -122,7 +122,8 @@ $liftBatch = @('Get-LeaseBatchToken', 'Test-LeaseBatchCloseJobId', 'Get-QuietLea
 $liftBatchR2 = @('Register-QuietLeaseRenewOk', 'Get-QuietLeaseRenewOkGapSec', 'ConvertTo-RenewGapCeilingSec',   # the last: BACHELOR-LEASE-RENEW-MARGIN-1 r1 (adversary A2)
     'Get-AgentMonotonicSec', 'Get-RenewGapSec', 'Get-QuietLeaseRenewOkAt', 'Initialize-RenewExitStamp', 'New-RenewExitStamp',   # BACHELOR-LEASE-RENEW-MARGIN-1 r2 (pass 3 A1, A2): optional, so the r2 cases run RED on 591ea10f
     'Get-RenewRecordEpochSec', 'ConvertTo-RenewEpochSec',   # r5 (sol r4 A2): optional, so renew-gap-reverted-step-record-wall-demotes runs RED on 75fc6509
-    'Test-RenewGapFromWallUnknown')   # r6 (sol r5 B1): optional, so renew-gap-exhausted-start-pair-no-false-stop runs RED on dd5c99c5
+    'Test-RenewGapFromWallUnknown',   # r6 (sol r5 B1): optional, so renew-gap-exhausted-start-pair-no-false-stop runs RED on dd5c99c5
+    'Get-AgentMonotonicTicks')   # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (pass 2 A1): optional, so heavy-slot-cli-wait-monotonic runs RED on 2e5b40c6
 # lease-batch r3 (sol r2 B1, B2): the same, asserted by the r3 cases after they have shown the behaviour.
 $liftBatchR3 = @('Test-LeaseBatchClosePending', 'Get-LeaseBatchJobStop')
 $batchLifted = [System.Collections.Generic.List[string]]::new()
@@ -6579,6 +6580,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             & {
                 function Get-Date { return $script:WsWall }
                 function Get-AgentMonotonicSec { return $script:WsTicks / [double]$script:WsFreq }
+                function Get-AgentMonotonicTicks { return [long]$script:WsTicks }   # pass 2 A1: the same virtual clock as integer ticks
                 function Write-AgentHeartbeat([string]$Activity = '') {
                     $script:WsBeats++
                     $script:WsTicks += $script:WsHbTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsHb)
@@ -6605,9 +6607,14 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         $wsPoints = 0; $wsEarly = 0; $wsLate = 0
         # Clocks (origin tick, frequency): the default; pass 1 A1's input (327679999997 at 10 MHz); about 3.2 years of uptime at 10 MHz; an odd
         # frequency (3.579545 MHz, the ACPI PM timer's) at a large origin.
-        $wsClocks = @(@(10000000000, 10000000), @(327679999997, 10000000), @(1000000000000007, 10000000), @(123456789012345, 3579545))
+        # Pass 2 A1 (introduced major on 2e5b40c6): a rounding slack killed a call one tick (so one poll) early at origin 2e15 with a 0.9999999 s
+        # heartbeat; the agent now compares integer ticks against TimeoutSec x Stopwatch.Frequency, so every clock runs at the host's real frequency
+        # (the agent reads it; the comparison is exact at any frequency) and the origins reach 4e18 ticks. Heartbeat 0.9999999 s puts a check one
+        # tick before the bound.
+        $wsF = [long][System.Diagnostics.Stopwatch]::Frequency
+        $wsClocks = @(@(10000000000, $wsF), @(327679999997, $wsF), @(2000000000000000, $wsF), @(4000000000000000000, $wsF))
         foreach ($wsClock in $wsClocks) { $wsOrigin = [long]$wsClock[0]; $wsFreq = [long]$wsClock[1]
-        foreach ($T in @(1, 2, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.4)) {
+        foreach ($T in @(1, 2, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.4, 0.9999999)) {
             # The oracle's bound check k in EXACT integer ticks: the first i with i*poll + (i-1)*hb >= T, each duration in the clock's ticks.
             $pollT = [long][Math]::Round($poll * $wsFreq); $hbT = [long][Math]::Round($hb * $wsFreq); $boundT = [long]$T * $wsFreq
             $k = 0; $el = [long]0
