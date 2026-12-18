@@ -427,6 +427,20 @@ class GitCallsAreBoundedTests(unittest.TestCase):
         self.assertEqual(spawns, [], "the suspended child must never run, and the Process.Start fallback must not start a second git")
 
     @unittest.skipUnless(sys.platform == "win32", "the suspended start is Windows only")
+    def test_a_caller_that_requires_containment_never_gets_the_process_start_fallback(self) -> None:
+        # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A3, blocker): a start that fails before the child exists (here CreateProcessW, skipped) fell
+        # back to Process.Start, which runs git before any start gate can contain it. With $script:DvRequireSuspendedStart set (the strip-folder discovery worker sets it
+        # while its caller holds a kill job) that fallback is a typed refusal and NO git runs. Control: the same fault without the requirement still falls back (git's
+        # own result), so the row is not vacuous. RED on e4834b37: EXIT 0 and one git run.
+        fault = "$script:DvNativeFault = @{ CreateProcessW = $false }; $script:DvNativeSkipCall = @{ CreateProcessW = $true }"
+        out, spawns = self.run_native_fault("$script:DvRequireSuspendedStart = $true; " + fault, trace=True)
+        self.assert_typed_refusal(out, "DV_GIT_START_UNCONTAINED")
+        self.assertEqual(spawns, [], "no git may run outside the suspended, contained start")
+        control, control_spawns = self.run_native_fault(fault, trace=True)
+        self.assertIn("EXIT 0", control, "control: without the requirement the fallback runs git")
+        self.assertEqual(len(control_spawns), 1, control)
+
+    @unittest.skipUnless(sys.platform == "win32", "the suspended start is Windows only")
     def test_a_failed_resume_is_a_typed_refusal_and_no_second_git_starts(self) -> None:
         # I1: ResumeThread's return was dropped; 0xFFFFFFFF means the thread was never resumed and the call then waited out the whole bound.
         started = time.monotonic()

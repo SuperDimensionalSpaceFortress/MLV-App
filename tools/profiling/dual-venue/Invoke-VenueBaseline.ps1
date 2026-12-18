@@ -135,6 +135,7 @@ function Invoke-BoundedChild([string[]]$ArgList, [int]$Sec) {
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
@@ -228,6 +229,7 @@ function Invoke-BoundedFetch {
     $psi = [Diagnostics.ProcessStartInfo]::new($GitExe)
     foreach ($a in @('-C', $repo, 'fetch', '--quiet', 'fork', 'master')) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $startedAt = try { $p.StartTime } catch { $null }
     $p.StandardInput.Close()
@@ -244,8 +246,10 @@ if (-not $commit) {
         $fetchKill = try { Invoke-BoundedFetch } catch { $null }
         if ($fetchKill) { Stop-Baseline 'FETCH_TIMEOUT' "git fetch fork master was still running at the $MaxTotalSec s cap; $(Format-Termination $fetchKill)" }
     }
-    $ref = (& git -C $repo rev-parse --verify --quiet 'refs/remotes/fork/master^{commit}' 2>$null)
-    if ($LASTEXITCODE -ne 0 -or [string]$ref -cnotmatch '^[0-9a-f]{40}$') { Stop-Baseline 'SOURCE_COMMIT_UNRESOLVED' 'refs/remotes/fork/master does not resolve; pass -SourceCommit <40-hex> or fetch fork' }
+    # r5 (adversary 1e878d90 A8): Get-DvGitFirstLine (DualVenueRunner.psm1): a per-child environment with no GIT_TRACE
+    $refGit = Get-DvGitFirstLine -RepoRoot $repo -GitArgs @('rev-parse', '--verify', '--quiet', 'refs/remotes/fork/master^{commit}')
+    $ref = $refGit.line
+    if ($refGit.exitCode -ne 0 -or [string]$ref -cnotmatch '^[0-9a-f]{40}$') { Stop-Baseline 'SOURCE_COMMIT_UNRESOLVED' 'refs/remotes/fork/master does not resolve; pass -SourceCommit <40-hex> or fetch fork' }
     $commit = [string]$ref
 }
 
@@ -327,6 +331,7 @@ function Invoke-BoundedChain([string]$Backend) {
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in (Get-ChainArgs $Backend $chainRun $manifest)) { [void]$psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
+    Set-VenueGitTraceOff $psi.Environment   # r5 (adversary 1e878d90 A8): the child's OWN environment block carries no git trace or redirect target
     $p = [Diagnostics.Process]::Start($psi)
     $startedAt = try { $p.StartTime } catch { $null }
     $p.StandardInput.Close()

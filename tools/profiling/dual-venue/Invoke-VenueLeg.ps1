@@ -145,8 +145,12 @@ $generatorDefaulted = [string]::IsNullOrWhiteSpace($GeneratorScript)
 if ($generatorDefaulted) { $GeneratorScript = Join-Path $here '..\bachelor\playback-attr-3-cuda-job.ps1' }
 if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {
     # .claude-state is gitignored, so a worktree has none: resolve the MAIN checkout from the git common dir.
-    $common = (& git -C $RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null)
-    $mainRoot = if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $RepoRoot }
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A1, 1e878d90 A8): read through DualVenueRunner.psm1 Get-DvGitFirstLine, the function the chain's and
+    # the lease batch's strip-folder discovery reads it through (the same git on PATH, the same bytes, decoded as UTF-8; never PowerShell's console decoder), with a
+    # per-child environment that carries no GIT_TRACE
+    $commonGit = Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    $common = $commonGit.line
+    $mainRoot = if ($commonGit.exitCode -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $RepoRoot }
     $ReceiptRoot = Join-Path $mainRoot '.claude-state\dual-venue\receipts'
 }
 $rrCert = $(if ($OfflineTestMode) { $ReceiptRoot } else { Test-DvLocalReceiptRoot -Path $ReceiptRoot })
@@ -355,7 +359,8 @@ $visualRequest = Get-DvVisualCaptureRequest -Spec $spec
 $role = $null
 if ($null -ne $table) { $role = Get-DvVenueRole -Table $table -Card ([string]$spec.card) -Venue $Venue }
 $methodRel = 'tools/profiling/dual-venue/Invoke-VenueLeg.ps1'
-$methodBlob = (& git -C $RepoRoot hash-object (Join-Path $here 'Invoke-VenueLeg.ps1') 2>$null)
+# r5 (adversary 1e878d90 A8): a per-child environment (Get-DvGitFirstLine: no GIT_TRACE reaches this git, whatever another runspace set after the process-wide scrub)
+$methodBlob = (Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('hash-object', (Join-Path $here 'Invoke-VenueLeg.ps1'))).line
 $receipt = New-DvReceipt -Card ([string]$spec.card) -LegId ([string]$spec.legId) -DeclaredVenue $Venue -Role $role -Actor $Actor `
     -Method $methodRel -MethodBlobId ([string]$methodBlob) -Backend $Backend -LookFlavor $lookFlavor
 $receipt.subject.buildManifestSha256 = $BuildManifestSha256
@@ -577,7 +582,7 @@ try {
         $paceReceiptLook = [pscustomobject]@{ receipt = [string]$spec.generatorArgs.lookReceipt; receiptSha256 = [string]$spec.generatorArgs.lookReceiptSha256 }
     }
     if ($isLook -or $null -ne $paceReceiptLook) {
-        $receiptCommit = if ($OfflineTestMode) { [string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null) } else { [string]$sources.headCommit }
+        $receiptCommit = if ($OfflineTestMode) { [string](Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')).line } else { [string]$sources.headCommit }
         $lookReceipt = Read-DvCommittedLookReceipt -RepoRoot $RepoRoot -Commit $receiptCommit.Trim() -Look $(if ($isLook) { $spec.look } else { $paceReceiptLook })
         if (-not $lookReceipt.ok) { Stop-Refused 'LOOK_RECEIPT_UNBOUND' }
         # (a pace leg that names the keys must name a receipt: empty or null values are refused, never read as "no receipt")
@@ -590,7 +595,7 @@ try {
     # EXPORT-VENUE-LEG-1: the export leg's batch receipt (-r), read the same way: COMMITTED at the admission head (offline: HEAD), bound by export.receiptSha256.
     $exportReceiptPath = $null
     if ($isExport) {
-        $exportCommit = if ($OfflineTestMode) { [string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null) } else { [string]$sources.headCommit }
+        $exportCommit = if ($OfflineTestMode) { [string](Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')).line } else { [string]$sources.headCommit }
         $exportReceipt = Read-DvCommittedLookReceipt -RepoRoot $RepoRoot -Commit $exportCommit.Trim() -Look ([pscustomobject]@{ receipt = [string]$spec.export.receipt; receiptSha256 = [string]$spec.export.receiptSha256 })
         if (-not ($exportReceipt.ok -and $exportReceipt.present)) { Stop-Refused 'LOOK_RECEIPT_UNBOUND' }
         $exportReceiptPath = Join-Path $workDirResolved "$jobStem.export-receipt.marxml"

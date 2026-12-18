@@ -918,6 +918,9 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
         $script:DvGitExecutable = $Exe
         $script:VenueDiscoveryGitMs = [int][Math]::Min([long][int]::MaxValue, [Math]::Max(1L, [long]$Ms))
         function script:Get-DvGitTimeoutMilliseconds { $script:VenueDiscoveryGitMs }
+        # r5 (adversary e4834b37 A3): with the caller's kill job held, the git may only start suspended inside Invoke-DvGit's job (the Process.Start fallback runs it
+        # before the start gate below can join it to the kill job): a fallback is DV_GIT_START_UNCONTAINED, read as UNKNOWN (fail closed)
+        $script:DvRequireSuspendedStart = ($VenueDiscoveryKill['job'] -ne [IntPtr]::Zero)
         # r4 (adversary 1e878d90 A3): the runner's start gate runs once git exists (Start-DvGitInJob: still suspended, before its own job; the Process.Start path: just
         # started). It reads $proc and $VenueDiscoveryKill from its callers' scopes in this module instance, joins the git to the CALLER's kill job under the caller's lock,
         # and kills it at once when the caller has already answered (a throw there is a typed start failure, and the runner terminates the child with its job).
@@ -931,10 +934,11 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
                 $k['proc'] = $proc
             } finally { [Threading.Monitor]::Exit($k) }
         }
-        Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
+        # r5 (adversary e4834b37 A1): the leg reads its common dir through the SAME function (Invoke-VenueLeg.ps1), so both decode the same bytes the same way
+        Get-DvGitFirstLine -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir') -Executable $Exe
     } ([string]$exe[0].Source) $ms $repo $Kill
     if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
-    $common = ([Text.Encoding]::UTF8.GetString([byte[]]$git.bytes) -split "`r?`n")[0]
+    $common = [string]$git.line
     $mainRoot = $(if ($git.exitCode -eq 0 -and $common) { Split-Path -Parent $common } else { $repo })
     $Root = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
 }

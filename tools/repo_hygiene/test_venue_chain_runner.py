@@ -1351,7 +1351,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         # process's trace targets) comes before the first one
         leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         scrub = leg_text.index("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1')")
-        self.assertLess(scrub, leg_text.index("& git "), "the leg clears every git trace target before its first git")
+        # (r5, adversary 1e878d90 A8: the leg's gits run through Get-DvGitFirstLine, with a per-child environment, and no bare `& git` is left)
+        self.assertLess(scrub, leg_text.index("Get-DvGitFirstLine -RepoRoot"), "the leg clears every git trace target before its first git")
         module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         self.assertIn("\nSet-VenueGitTraceOff $null\n", module, "importing the preflight clears the process's git trace targets")
 
@@ -1622,30 +1623,76 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(got[0], "OK", f"a git that answers inside the room is used: {got}")
         self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
 
-    def test_poi1_r4_a5_pin_the_common_dir_is_decoded_as_the_legs_bare_git_output_is_here(self) -> None:
-        """r4 (adversary 22f3ecc5 A5, blocker, still OPEN): the claim is that the leg's bare `& git` output is decoded with [Console]::OutputEncoding (CP437 on the
-        adversary's host) while the worker decodes UTF-8, so non-UTF-8 bytes of a common dir name two folders. PIN for this host only: a git.cmd that `type`s the raw bytes
-        C:\\...\\Caf\\x82\\.git; the derived folder equals the one the leg's own bare `& git` names in the same process. (Measured in r4: in a process with no console the
-        bare git here decodes these bytes as UTF-8 while [Console]::OutputEncoding reads back as CP1252, so decoding with [Console]::OutputEncoding, the fix the finding
-        suggests, made the two DIFFER; the decoder PowerShell uses is environment-dependent, and A5 stays open for a console host.)"""
-        _repo, leg = self._poi1_repo("poi1r4fa5")
-        bin_dir = self.case / "cp437-git-bin-poi1r4fa5"
+    def test_poi1_r5_a1_the_discovery_and_the_legs_own_code_name_one_folder_under_a_cp437_console(self) -> None:
+        """r5 (adversary e4834b37 A1 = 22f3ecc5 A5, blocker): the leg read its common dir with a bare `& git`, which PowerShell decodes with [Console]::OutputEncoding
+        (CP437 on a console host: byte 0x82 is an e-acute), while the discovery worker decoded git's bytes as UTF-8 (U+FFFD): two folders. Both now read through
+        DualVenueRunner.psm1 Get-DvGitFirstLine (the same git, the same bytes, UTF-8). Input: A1's (a console set to CP437, a healthy git.cmd that `type`s the raw bytes
+        <base>/Caf\\x82/.git CRLF, the default receipt root). The row runs the leg's OWN default-receipt-root lines (cut from Invoke-VenueLeg.ps1, so the row follows the
+        leg) in the same process: the folder they derive is the folder the discovery answered. Non-vacuity: in that process the console decoder and UTF-8 read the bytes
+        differently (so a leg still on the console decoder differs). RED on e4834b37."""
+        _repo, leg = self._poi1_repo("poi1r5a1")
+        bin_dir = self.case / "cp437-git-bin-poi1r5a1"
         bin_dir.mkdir(exist_ok=True)
         base = str(self.case / "cp437-main").replace("\\", "/")
         raw = base.encode("ascii") + b"/Caf\x82/.git\r\n"
         (bin_dir / "answer.bin").write_bytes(raw)
         (bin_dir / "git.cmd").write_text(f"@type \"{bin_dir / 'answer.bin'}\"\r\n@exit /b 0\r\n", encoding="ascii")
         env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
-        # (Setting [Console]::OutputEncoding does not hold in a process with no console, where it reads back as the ANSI code page: so the row compares with what the
-        # leg's OWN bare `& git` decodes in the same process, which is the invariant, and checks that this reading is not the UTF-8 one, which makes the row non-vacuous.)
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = leg_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {\n") + len("if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {\n")
+        block = leg_text[start:leg_text.index("    $ReceiptRoot = Join-Path $mainRoot", start)]
+        self.assertIn("$mainRoot = ", block)
+        block_file = self.case / "leg-default-root-block-poi1r5a1.ps1"
+        block_file.write_text(block, encoding="utf-8")
         got, _took = self.preflight_env(
+            "try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437) } catch { $null = $_ }; "
             f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 20.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking; "
+            f"$RepoRoot = '{leg.parent.parent.parent.parent}'; . '{block_file}'; "
+            "$want = [IO.Path]::GetFullPath((Join-Path (Join-Path (Join-Path ([string]$mainRoot) '.claude-state') 'dual-venue') 'sheets')); "
             "$bare = [string](@(& git rev-parse --path-format=absolute --git-common-dir)[0]); "
-            "$want = [IO.Path]::GetFullPath((Join-Path (Join-Path (Join-Path (Join-Path (Split-Path -Parent $bare) '.claude-state') 'dual-venue') 'sheets') '.')); "
             f"$utf8 = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('{bin_dir / 'answer.bin'}')).TrimEnd(); "
             "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [string]$want, [string]$bare, [string]$utf8)", env, timeout=180)
+        self.assertNotEqual(got[3], got[4], f"non-vacuity: this process's console decoder must read the bytes differently from UTF-8: {got}")
         self.assertEqual(got[0], "OK", got)
-        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(got[2].rstrip("\\.")), "the folder is the one the leg's bare git names (the native-output decoder)")
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(got[2]), f"the discovery's folder is the folder the leg's own lines derive: {got}")
+
+    def test_poi1_r5_a8_no_bare_git_in_the_leg_or_the_baseline_and_every_baseline_child_is_scrubbed(self) -> None:
+        """r5 (adversary 1e878d90 A8, blocker): the leg's and the baseline's gits inherited the PROCESS environment, scrubbed once, so a GIT_TRACE another runspace set
+        after the scrub reached them. Each now gets its own environment block: the leg's and the baseline's gits run through Get-DvGitFirstLine (Invoke-DvGit drops
+        GIT_TRACE* and GIT_REDIRECT_* from the child's copy), and every child the baseline starts scrubs its own ProcessStartInfo.Environment. Functional half: with
+        GIT_TRACE naming a file set in the session, Get-DvGitFirstLine answers and the file stays absent. RED on e4834b37 (bare `& git` at four leg lines)."""
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueBaseline.ps1"):
+            code = [ln for ln in (DV / name).read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")]
+            bare = [ln for ln in code if re.search(r"&\s*git(\.exe)?\s", ln)]
+            self.assertEqual(bare, [], f"{name}: a bare git inherits the process environment: {bare}")
+        text = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        starts = [m.start() for m in re.finditer(re.escape("[Diagnostics.Process]::Start($psi)"), text)]
+        self.assertGreaterEqual(len(starts), 3)
+        for s in starts:
+            psi = text.rindex("[Diagnostics.ProcessStartInfo]::new(", 0, s)
+            self.assertIn("Set-VenueGitTraceOff $psi.Environment", text[psi:s], "every child the baseline starts scrubs its own environment block")
+        repo, _leg = self._poi1_repo("poi1r5a8")
+        trace = self.case / "trace-poi1r5a8.txt"
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking; $env:GIT_TRACE = '{trace}'; "
+                  f"$g = Get-DvGitFirstLine -RepoRoot '{repo}' -GitArgs @('rev-parse', '--is-inside-work-tree'); "
+                  "ConvertTo-Json -Compress -InputObject @([int]$g.exitCode, [string]$g.line)")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), [0, "true"], r.stdout)
+        self.assertFalse(trace.exists(), "the git's own environment carries no GIT_TRACE")
+
+    def test_poi1_r5_a3_the_discovery_worker_refuses_an_uncontained_git_start(self) -> None:
+        """r5 (adversary e4834b37 A3, blocker): when Invoke-DvGit's suspended start was unavailable (its own job not created, a native failure before the child exists,
+        or 32-bit) it fell back to Process.Start, which runs git BEFORE the start gate joins it to the caller's kill job. The worker now sets the runner's
+        DvRequireSuspendedStart while the caller holds a kill job, and Invoke-DvGit refuses the fallback (DV_GIT_START_UNCONTAINED, read as UNKNOWN). The runner half
+        is driven in test_dual_venue_git_calls.py (test_a_caller_that_requires_containment_never_gets_the_process_start_fallback); this pins the worker's half."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        worker = text[text.index("[void]$worker.AddScript(@'\n"):]
+        worker = worker[:worker.index("\n'@)")]
+        gate =worker.index("$script:DvRequireSuspendedStart = ($VenueDiscoveryKill['job'] -ne [IntPtr]::Zero)")
+        self.assertLess(gate, worker.index("Get-DvGitFirstLine -RepoRoot $Repo"), "the requirement is set before the git is started")
+        self.assertIn("if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }", worker)
 
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""
