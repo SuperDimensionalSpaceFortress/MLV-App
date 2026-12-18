@@ -613,6 +613,7 @@ $script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegD
 if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
 $script:DefaultStripDirOutputLeafPatterns = @()   # (strip names only, set with the -SheetCopyDir ones once the plan is built)
 $script:SheetZonesOnly = $false   # (Get-OutputZones lists only those two zones while it is set: the post-plan re-check)
+$script:AcceptedCensusOff = $false   # (r5 pass 9 A3: set only around a -LegSet's inline re-check, whose census already ran on the bounded post-plan worker)
 # (r3, pass 6 A4: the input's path AS SPELLED -> the file identity Get-RunDirOutputRefusal first saw there; pass 7 A1, A2: keyed by the spelled path, ordinal, never the resolved
 # path case-folded: a junction retargeted after the first check keeps its record, and two case-distinct files in a case-sensitive folder keep two)
 $script:FirstSeenInputIds = [hashtable]::new([StringComparer]::Ordinal)
@@ -635,17 +636,20 @@ function Get-OutputZones {
     $zones = @($(if (-not $script:SheetZonesOnly) { [pscustomobject]@{ label = '-RunDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $RunDir)); leaf = $script:RunDirOutputLeafPatterns; dirs = $script:RunDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} } }))
     if (-not $script:SheetZonesOnly) { Test-GuardReadStart 'the resolution of the claim dir' }
     if (-not $script:SheetZonesOnly -and $script:ClaimDirPath -and (Test-Path -LiteralPath $script:ClaimDirPath -PathType Container)) {
-        $zones += [pscustomobject]@{ label = '-ClaimDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:ClaimDirPath)); leaf = $script:ClaimDirOutputLeafPatterns; dirs = $script:ClaimDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} }
+        Test-GuardReadStart 'the physical path of the claim dir'   # (r5 pass 9 A2: each read of a zone starts inside the window, the one after a Test-Path too)
+        $zones +=[pscustomobject]@{ label = '-ClaimDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:ClaimDirPath)); leaf = $script:ClaimDirOutputLeafPatterns; dirs = $script:ClaimDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} }
     }
     Test-GuardReadStart 'the resolution of the sheet/strip copy folders'
     if ($script:SheetCopyDirPath -and (Test-Path -LiteralPath $script:SheetCopyDirPath -PathType Container)) {   # (r2: the sheet copies, when that folder already exists)
         # r3 (adversary-95105816.json A2): leafDirsDeep, because the leg COPIES to these names: an existing directory at one receives the copy inside it, so Get-RunDirOutputRefusal
         # treats every such directory as an owned directory of this zone (links below it, files hard-linked into it, inputs inside it)
-        $zones += [pscustomobject]@{ label = '-SheetCopyDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:SheetCopyDirPath)); leaf = $script:SheetCopyDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
+        Test-GuardReadStart 'the physical path of -SheetCopyDir'   # (r5 pass 9 A2)
+        $zones +=[pscustomobject]@{ label = '-SheetCopyDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:SheetCopyDirPath)); leaf = $script:SheetCopyDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
     }
     Test-GuardReadStart 'the resolution of the default strip folder'
     if ($script:DefaultStripDirPath -and (Test-Path -LiteralPath $script:DefaultStripDirPath -PathType Container)) {   # (r10, pass 13 A3: the leg's default strip folder)
-        $zones += [pscustomobject]@{ label = 'the leg''s default strip folder'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:DefaultStripDirPath)); leaf = $script:DefaultStripDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
+        Test-GuardReadStart 'the physical path of the leg''s default strip folder'   # (r5 pass 9 A2)
+        $zones +=[pscustomobject]@{ label = 'the leg''s default strip folder'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:DefaultStripDirPath)); leaf = $script:DefaultStripDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
     }
     $zones
 }
@@ -674,10 +678,11 @@ function Get-RunDirOutputRefusal([string]$Path) {
             }
             # a runner-owned name inside the zone that is itself a link: what the runner writes under that name lands at the link's target, so the target is the output
             $linked = @()
+            Test-GuardReadStart "the link listing of $($z.label)"   # (r5 pass 9 A2: the second enumeration starts inside the window too)
             foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
                 $owned = ($c.Name -iin $z.dirs)
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
-                if ($owned) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = (Get-PhysicalPath $c.FullName) } }
+                if ($owned) { Test-GuardReadStart "the target of $($c.FullName)"; $linked +=[pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = (Get-PhysicalPath $c.FullName) } }
             }
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
@@ -685,9 +690,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $dp = Join-Path $z.root $d
                 $top = @($linked | Where-Object { $_.isDir -and $_.name -ieq $d })
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
+                Test-GuardReadStart "the existence of $dp"   # (r5 pass 9 A2)
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
+                Test-GuardReadStart "the listing of $dp"   # (r5 pass 9 A2)
                 foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -Recurse -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
-                    $target = $(try { Get-PhysicalPath $c.FullName } catch { $null })
+                    Test-GuardReadStart "the target of $($c.FullName)"   # (r5 pass 9 A2)
+                    $target =$(try { Get-PhysicalPath $c.FullName } catch { $null })
                     if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true } }
                 }
             }
@@ -696,8 +704,9 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # r13 (Dot A2''): a final path has more than one SPELLING (\\localhost\C$\run\gate.log and C:\run\gate.log are one file, one link, no reparse point), so every location
             # below is also compared by identity (volume serial + file index), which no spelling changes. One that cannot be read refuses the input (the catch).
             $z.rootId = (Get-FileIdentity $z.root).key
-            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $z.ownedIds[$d] = (Get-FileIdentity $dp).key } }
-            foreach ($l in $z.linked) { $l | Add-Member -NotePropertyName id -NotePropertyValue (Get-FileIdentity $l.physical).key }
+            # (r5 pass 9 A2: each owned directory's existence and identity, and each link's identity, start inside the window, one read at a time)
+            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; Test-GuardReadStart "the existence of $dp"; if (Test-Path -LiteralPath $dp -PathType Container) { Test-GuardReadStart "the identity of $dp"; $z.ownedIds[$d] = (Get-FileIdentity $dp).key } }
+            foreach ($l in $z.linked) { Test-GuardReadStart "the identity of $($l.physical)"; $l | Add-Member -NotePropertyName id -NotePropertyValue (Get-FileIdentity $l.physical).key }
         }
         # r10 (adversary r10 A1): and a HARD link is a second name for the same file, with its own final path, so the paths differ while the file is the one the runner writes. Compare file
         # identity: only an input with more than one name can be one, and then only the outputs that already exist can be its other name.
@@ -709,7 +718,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
         # r13 (Dot A2''): the identity of every directory above the input, nearest first, for the zone and owned-directory comparisons below
         $aboveIds = [System.Collections.Generic.List[string]]::new()
         $a = [IO.Path]::GetDirectoryName($full)
-        try { while ($a) { $aboveIds.Add((Get-FileIdentity $a).key); $a = [IO.Path]::GetDirectoryName($a) } } catch { $script:refusalInputUnopened = $true; throw }   # r6: the input's own folders
+        # (r5 pass 9 A2: each folder's identity read starts inside the window; a GUARD_END is not an input that did not open, so it goes past the catch's typing)
+        try { while ($a) { Test-GuardReadStart "the identity of $a"; $aboveIds.Add((Get-FileIdentity $a).key); $a = [IO.Path]::GetDirectoryName($a) } } catch { if (-not ($_.Exception -is [TimeoutException] -and $_.Exception.Message.StartsWith('GUARD_END'))) { $script:refusalInputUnopened = $true }; throw }   # r6: the input's own folders
         if ($id.links -gt 1) {
             foreach ($z in $zones) {
                 Test-GuardReadStart "the hard-link scan of $($z.label)"   # (r4 pass 8 A4)
@@ -721,11 +731,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $dp = Join-Path $z.root $d
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and $_.name -ieq $d })
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
-                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -File -Recurse -ErrorAction Stop)) { $scan.Add($c) } }
+                    Test-GuardReadStart "the existence of $dp"   # (r5 pass 9 A2)
+                    if (Test-Path -LiteralPath $dp -PathType Container) { Test-GuardReadStart "the listing of $dp"; foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -File -Recurse -ErrorAction Stop)) { $scan.Add($c) } }
                 }
                 foreach ($c in $scan) {
                     Test-GuardReadStart "the identity of $($c.FullName)"   # (r4 pass 8 A4)
-                    if (((Get-FileIdentity $c.FullName).key -ceq $id.key) -and ((Get-PhysicalPath $c.FullName) -ine $full)) { $hardLinkOf = $c.FullName; $hardLinkZone = $z; break }
+                    if (((Get-FileIdentity $c.FullName).key -ceq $id.key) -and ((Test-GuardReadStart "the physical path of $($c.FullName)") -or $true) -and ((Get-PhysicalPath $c.FullName) -ine $full)) { $hardLinkOf = $c.FullName; $hardLinkZone = $z; break }
                 }
                 if ($hardLinkOf) { break }
             }
@@ -786,14 +797,21 @@ function Get-InputUnresolvedCode([string]$Path, [switch]$SkipRead) {
     # r5b (adversary r5b A1): or that is no file any more: a folder at its name opens like one (BACKUP_SEMANTICS) and reads as nothing, so it is INPUT_UNREADABLE too.
     # r5b pass 2 (adversary A2): the guard's opens ask for no access (0), so a file whose data cannot be read (FILE_READ_DATA denied) passed them: it is opened for reading here.
     # -SkipRead: a staged build manifest's bytes are the content guard's (SHARE_UNREACHABLE, r13), so only its location and kind are checked here.
+    # r5 (pass 9 A2): under a guard budget each of these reads starts inside its read window (Test-GuardAskRoom 0), one at a time; one that would start past it is not started and
+    # this answers GUARD_END (no answer about the input), which each guard caller types: the end hit, or after a listing miss the miss that stands. Inline (no budget) never.
     try {
-        $null = Get-PhysicalPath $Path; $null = Get-FileIdentity $Path
+        if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
+        $null = Get-PhysicalPath $Path
+        if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
+        $null = Get-FileIdentity $Path
+        if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
         if ([IO.Directory]::Exists($Path)) { return 'INPUT_UNREADABLE' }
-        if (-not $SkipRead) { $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); $fs.Dispose() }
+        if (-not $SkipRead) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); $fs.Dispose() }
         return ''
     } catch { }
     # r6 (adversary r6 A1): only "not found" is gone; an input whose lookup is DENIED is there and will not open (Test-NothingAtName)
-    if (Test-NothingAtName $Path) { try { $null = Get-PhysicalPath ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))); return 'INPUT_VANISHED' } catch { } }
+    if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
+    if (Test-NothingAtName $Path) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; try { $null = Get-PhysicalPath ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))); return 'INPUT_VANISHED' } catch { } }
     'INPUT_UNREADABLE'
 }
 
@@ -820,10 +838,13 @@ function Get-GuardUtcNow {
     [DateTime]::UtcNow
 }
 
-function Get-GuardWaitSliceSec([double]$WaitSec, [double]$ElapsedSec, $EndUtc, [DateTime]$NowUtc) {
+function Get-GuardWaitSliceSec([double]$WaitSec, [double]$ElapsedSec, $EndUtc, [DateTime]$NowUtc, $CutLeftSec = $null) {
     # r3 (pass 6 A2): the next slice of Invoke-InputGuard's wait: what is left of its relative wait and of the absolute end plus the 0.5 s grace (from a FRESH UTC read), at most
     # 0.1 s, so a UTC clock that moves past the end while the guard waits is seen within one slice; 0 ends the wait.
+    # r5 (pass 9 A1): and of the cutoff on the BUDGET'S clock ($CutLeftSec: $waitCutSec less the budget clock now, read fresh for each slice), so a caller stalled between
+    # its wait sample and the start of $waitClock (whose fresh Stopwatch reads 0 on resume) never waits past the budget's end plus the grace while its worker is pending
     $rem = $WaitSec - $ElapsedSec
+    if ($null -ne $CutLeftSec) { $rem = [Math]::Min([double]$rem, [double]$CutLeftSec) }
     if ($null -ne $EndUtc) { $rem = [Math]::Min([double]$rem, ([DateTime]$EndUtc).AddSeconds(0.5).Subtract($NowUtc).TotalSeconds) }
     if ($rem -le 0) { return 0.0 }
     [Math]::Min([double]$rem, 0.1)
@@ -915,6 +936,7 @@ function Get-InputOutputRefusal {
             if (-not $why -or -not $script:refusalInputUnopened) { $code = ''; break }
             if (-not (Test-GuardAskRoom 0)) { $code = 'INPUT_UNREADABLE'; break }   # (r3 pass 7 A4: the classification read is a read too; past the end the miss stands)
             $code = Get-InputUnresolvedCode $g.path
+            if ($code -ceq 'GUARD_END') { $code = 'INPUT_UNREADABLE'; break }   # (r5 pass 9 A2: a classification read past the window was not started; the miss stands, as above)
             # (r3 pass 6 A1: and checked again AFTER the pause, which can overshoot: no listing starts past the budget or its absolute end)
             if ($ask -lt 3) { if (-not (Test-GuardAskRoom)) { break }; [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break } }
         }
@@ -936,7 +958,9 @@ function Get-InputOutputRefusal {
             # (r3 pass 6 A1: the budget is checked again after the pause; pass 6 A3: an open that recovered on a re-ask is a file this pass never LISTED, so it is listed once more,
             # inside the budget, and its alias stands; with no room left for that listing it stays unresolved, fail closed)
             $retried = $false
-            for ($k = 2; $code -and $k -le 3 -and (Test-GuardAskRoom); $k++) { [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break }; $retried = $true; $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
+            for ($k = 2; $code -and $code -cne 'GUARD_END' -and $k -le 3 -and (Test-GuardAskRoom); $k++) { [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break }; $retried = $true; $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
+            # (r5 pass 9 A2: a data-open read that would have started past the window was not started: no answer about this input, so the sticky answers, then the end hit)
+            if ($code -ceq 'GUARD_END') { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the data open' -Ended)) }
             if ($retried -and -not $code) {
                 if (-not (Test-GuardAskRoom 0)) { $code = 'INPUT_UNREADABLE' }
                 else {
@@ -959,7 +983,8 @@ function Get-InputOutputRefusal {
             # (the input's path refilled meanwhile with a byte-identical one-link file) is refused there as the post-plan pass refuses it, never left to the leg's forced copy
             $copyNames = (@($script:SheetCopyDirOutputLeafPatterns | Where-Object { $_ }).Count + @($script:DefaultStripDirOutputLeafPatterns | Where-Object { $_ }).Count) -gt 0
             # (r4: not once the pass holds an output it could not inspect: that answer is the pass's, fail closed, and the census would only spend the budget on it)
-            if (-not $outputUnresolved -and ($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
+            # (r5 pass 9 A3: not in a -LegSet's inline re-check, $script:AcceptedCensusOff: its census ran on the bounded post-plan worker; the worker never sets it)
+            if (-not $script:AcceptedCensusOff -and -not $outputUnresolved -and ($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
                 $eh = Get-GuardEndHit $g 'the accepted-identity census'; if ($eh) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild $eh) }   # (r4 pass 8 A6: the sticky answers, then the end hit)   # (r3 pass 7 A4)
                 # r4 (pass 8 A4, A8): a census read past the window is the no-answer end hit; any other census read that fails (a copy-zone file gone between its listing and its
                 # identity read, a folder that will not list) is an output that could not be inspected, OUTPUT_ZONE_UNRESOLVED, never the worker's generic LEG_PLAN_INVALID
@@ -1305,6 +1330,12 @@ function Invoke-InputGuard {
                 why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left before its absolute end ($($endUtc.ToString('o'))) when its worker was to start, so no listing was started; nothing was claimed" }
         }
         $vars['guardReadEndSec'] = $(if ($noRoom) { $gb.clock.Elapsed.TotalSeconds + [double]$bound } else { [double]$gb.sec })
+        # r5 (pass 9 A6): the LAST statement before the launch samples BOTH clocks again, after every other check: a caller suspended after the relative floor above (or after
+        # the absolute one) reaches here with under $script:GuardReadMinSec left on either clock, and no worker starts then
+        if ($null -ne $endUtc -and ((($gb.sec - $gb.clock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec) -or (($endUtc - (Get-GuardUtcNow)).TotalSeconds -lt $script:GuardReadMinSec))) {
+            return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
+                why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left on its own clock or before its absolute end ($($endUtc.ToString('o'))) at its worker's launch, so no listing was started; nothing was claimed" }
+        }
         $async = $ps.BeginInvoke()
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A4): the wait is what is left of the budget NOW, on its own clock, plus the 0.5 s grace: the worker's setup above
         # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
@@ -1321,7 +1352,7 @@ function Invoke-InputGuard {
         # before it is used, as VenueChain.psm1's absolute wait does): a late answer is given up on like a stalled one
         $waitClock = [Diagnostics.Stopwatch]::StartNew()
         while (-not $async.IsCompleted) {
-            $waitSecSlice = Get-GuardWaitSliceSec $waitSec $waitClock.Elapsed.TotalSeconds $endUtc (Get-GuardUtcNow)
+            $waitSecSlice = Get-GuardWaitSliceSec $waitSec $waitClock.Elapsed.TotalSeconds $endUtc (Get-GuardUtcNow) ($waitCutSec - $gb.clock.Elapsed.TotalSeconds)   # (r5 pass 9 A1)
             if ($waitSecSlice -le 0) { break }
             [void]$async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSecSlice))
         }
@@ -1623,6 +1654,8 @@ function Get-InputContentRefusal {
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             $specBound = $(if ($null -ne $script:guardBudget) { $script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds } else { Get-SpecReadBoundSec })
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
+            # r5 (pass 9 A2 sibling): the spec read starts inside the guard's read window too (its absolute end included), or not at all: no answer, as a read past its bound
+            if (-not (Test-GuardAskRoom 0)) { $noAnswerHit.readAbandoned = $false; return $noAnswerHit }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
@@ -2162,7 +2195,9 @@ if ($script:SheetCopyDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $shee
 if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue) -SheetCopy:$false;$script:DefaultStripDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
 # (r1 adversary A2: the scalar and -LegPlan forms re-run only the LOCATION check the preflight ran on each input, against the two sheet/strip zones alone, typed as the preflight types
 # it: never Get-InputOutputRefusal's content re-read, which hashed a plan's staged artifacts a second time with no regard for -DeadlineUtc)
-if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0)) {
+# r5 (pass 9 A3): a -LegSet takes this bounded pass too: its accepted-identity census (a listing of each copy folder) runs HERE, on the bounded worker inside the room before
+# -DeadlineUtc, and the -LegSet's own inline re-check below runs with the census off ($script:AcceptedCensusOff), so no census listing of a copy folder runs unbounded on the caller
+if ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0) {
     # r2 (r1 adversary pass 3 A1, A3): the check runs on the claim guard's own bounded worker (Invoke-InputGuard: Get-InputOutputRefusal, locations only, contentOff), so a copy-zone
     # listing that stalls is given up on inside the room left before -DeadlineUtc (less $script:SheetZoneCheckReserveSec for the typed refusal, under a 120 s cap) and refused as
     # SHARE_UNREACHABLE, never waited for; and an input that did not open while it was listed (a save-as-rename's moment) is asked again, at most three times, as that guard asks,
@@ -2181,7 +2216,7 @@ if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $s
     try { $sheetZoneHit = Invoke-InputGuard } finally { $script:guardBudget = $null; $script:SheetZonesOnly = $false }
     if ($sheetZoneHit) { Stop-InputIsOutput $sheetZoneHit }
 }
-if ($LegSet) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
+if ($LegSet) { $script:AcceptedCensusOff = $true; try { $hit = Get-InputOutputRefusal } finally { $script:AcceptedCensusOff = $false }; if ($hit) { Stop-InputIsOutput $hit } }   # (r5 pass 9 A3: the census ran bounded above)
 # r5 (sol r4 B1, key3 H-B): -RunDir's physical path and file identity as the preflight found them, read ONCE here, before any claim. A guard that gave up on a location read
 # (locationUnknown) may have given up on -RunDir itself, so Test-OpenOutputAlias then never reads -RunDir again unbounded (a stalled UNC or junction would hold it). r7 (sol r6 B2):
 # after the open these only add a spelling refusal of TEMP there; they never stand in for where -RunDir is now (a re-read that does not answer fails the redirect closed).

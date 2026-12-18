@@ -773,7 +773,10 @@ function Get-VenueSheetStripLeafPattern {
             # bound it: r2 adversary A3, which DISTINGUISHES r1 adversary pass 3 A4. \d there is as broad as the leg's own '^pre-\d+$' folder match.)
             $cm = [string]$(if ($leg -is [System.Collections.IDictionary]) { $leg['commit'] } elseif ($leg.PSObject.Properties['commit']) { $leg.commit })
             $cmRx = $(if ($cm -match '^[0-9a-fA-F]{8}') { [regex]::Escape($cm.Substring(0, 8)) } else { '[0-9a-f]{8}' })
-            $stripAlts.Add($head + '(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
+            # r5 (pass 9 A4): but only an index the leg can WRITE: it sorts the folders by [int] of the index (Invoke-VenueLeg.ps1 Sort-Object { [int]$_.Name.Substring(4) }),
+            # which throws, under its Stop preference, for a '\d' that is no ASCII digit (U+0661) and for a value over Int32.MaxValue, before any copy: so the index is ASCII
+            # digits (leading zeros allowed) of a value 0..2147483647 ($script:VenueStripPreIndexPattern), never the broad \d+
+            $stripAlts.Add($head + '(?:pre-' + $script:VenueStripPreIndexPattern + '-)?(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
         }
     }
     $parts = @()
@@ -791,6 +794,10 @@ function Get-VenueSheetStripLeafPattern {
 # r2 pass 5 A1: but never a '-': no culture or calendar .NET formats writes one in yyyyMMddHHmmss (every culture x every optional calendar is formatted in
 # test_vcsse1_r2_p5_a1_no_culture_writes_a_hyphen_in_the_stamp), while '.+' read a LONGER legId's tail (fx-a vs fx-a-bachelor-cpu-aaaaaaaa) as fx-a's stamp.
 $script:VenueStripStampPattern = '[^-]+'
+# r5 (pass 9 A4): a self-heal strip's pre-<n> index the leg can write: ASCII digits whose [int] conversion succeeds (0..2147483647, any number of leading zeros). Up to 9
+# digits is always in range; a 10-digit value is bounded digit by digit at Int32.MaxValue (2147483647). Checked against the leg's own [int] conversion over generated
+# indices in test_vcsse1_r5_p9_a4_the_pre_index_is_exactly_what_the_writer_can_convert.
+$script:VenueStripPreIndexPattern = '0*(?:[0-9]{1,9}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])'
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
