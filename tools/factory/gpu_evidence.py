@@ -432,7 +432,7 @@ def check_modules(folder, binding, plan, row):
         gui.get('log', {}).get('gpuSummary'),
         gui.get('log', {}).get('summary', {}).get('gpu_summary'),
     ) if isinstance(s, dict)]
-    summary_keys = ('cpu_frames', 'gpu_recon_readback_frames',
+    summary_keys = ('cpu_frames', 'gpu_preview_frames', 'gpu_recon_readback_frames',
                     'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
     for candidate in gpu_summary_candidates:
         require(all(k in candidate and _is_strict_int(candidate[k]) and candidate[k] >= 0 for k in summary_keys),
@@ -455,10 +455,11 @@ def check_modules(folder, binding, plan, row):
             require(cpu_frames >= row['frames'] and all(v == 0 for v in gpu_counts),
                     'preview cpu-fallback used gpu')
         if row['mode'] == 'no-readback' and row['cuda_frames'] > 0:
+            gpv = gpu_summary['gpu_preview_frames']
             trb = gpu_summary['gpu_texture_readback_frames']
             rrb = gpu_summary['gpu_recon_readback_frames']
             nrb = gpu_summary['gpu_texture_no_readback_frames']
-            require(trb == 0 and rrb == 0 and nrb >= row['frames'],
+            require(gpv == 0 and trb == 0 and rrb == 0 and nrb >= row['frames'],
                     'preview no-readback used readback')
     if 'displayWidth' in validation or 'displayHeight' in validation:
         require(validation.get('displayWidth') == row['display_width']

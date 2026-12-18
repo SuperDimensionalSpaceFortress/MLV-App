@@ -229,8 +229,15 @@ $hitId = [guid]::NewGuid().ToString('N')
     'echo === building igpu_recon_cuda.dll (nvcc -shared --fmad=false, exports via .def) ===',
     "`"$nvcc`" $archArgLine -O3 --fmad=false -shared -allow-unsupported-compiler -Xcompiler `"/MD`" -Xlinker `"/DEF:$def`" -I `"$Dir`" -I `"$gpuRoot`" `"$src`" -o `"$dll`"",
     'if errorlevel 1 exit /b 11',
+$stampRepo = Split-Path -Parent (Split-Path -Parent $gpuRoot)
+$stampHead = (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim()
+if (-not $stampHead) { $stampHead = 'unknown' }
+$stampDirty = if ((& git -C $stampRepo status --porcelain 2>$null) | Where-Object { $_ }) { 1 } else { 0 }
+$stampHeader = Join-Path $Dir 'dll_test_stamp.h'
+Set-Content -LiteralPath $stampHeader -Encoding ASCII -Value "#define MLVAPP_BUILD_STAMP `"MLVAPP_BUILDSTAMP_v1|sha=$stampHead|dirty=$stampDirty`""
+
     'echo === building dll_test.exe (cl, LoadLibrary harness, no CUDA link) ===',
-    "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" opengl32.lib user32.lib gdi32.lib",
+    "cl /nologo /EHsc /O2 /FI`"$stampHeader`" /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" opengl32.lib user32.lib gdi32.lib",
     'if errorlevel 1 exit /b 12',
     'exit /b 0'
 ) | Set-Content -Encoding ASCII $cmdFile

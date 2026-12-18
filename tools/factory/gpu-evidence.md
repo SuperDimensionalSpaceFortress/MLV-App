@@ -61,7 +61,7 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    Stage igpu_amaze_debayer_cuda.dll alongside the reconstruction DLL. Build the
    two test executables before binding a mesh request. Omit the last two options
    for other requests. The binder verifies both DLLs, the clean stamped app,
-   archive and parity, and records the test binary hashes. Preserve all three
+   harness and oracle, archive and parity, and records the test binary hashes. Preserve all three
    receipts. A measurement may not author its own reference or revise these pins.
    A missing preview pin does not prevent the mesh and export checks below.
 2. For mesh, build the production scalar oracle with tools/gpu/oracle/build-oracle.ps1

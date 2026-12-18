@@ -1825,3 +1825,25 @@ Add-Content "$PSScriptRoot/calls" $Id
                 (id_dir / 'recon-manifest.json').write_text(json.dumps(rm), encoding='utf-8')
                 with self.assertRaises(ValueError):
                     gate.build_identity(plan, id_dir, HEX)
+
+            # gpu_preview_frames > 0 must be rejected in CPU fallback and no-readback modes
+            for mode, cuda_f, expected_err in (('cold', 0, 'preview cpu-fallback used gpu'),
+                                               ('no-readback', 3, 'preview no-readback used readback')):
+                gpv_dir = root / f'gpv_{mode}'
+                gpv_dir.mkdir()
+                (gpv_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+                (gpv_dir / f'preview-1-{mode}.modules.json').write_text(json.dumps(dict(
+                    observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(gpv_dir / 'binding.json'),
+                    host='ultra-magnus', attempt=1, scale=1, mode=mode, exe=HEX,
+                    dll=(HEX if cuda_f else None), debayer=(HEX if cuda_f else None))), encoding='utf-8')
+                (gpv_dir / f'preview-1-{mode}.receipt.json').write_text(json.dumps(dict(
+                    process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                    inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                    gpu_summary=dict(cpu_frames=(0 if cuda_f else 3), gpu_preview_frames=1,
+                                     gpu_recon_readback_frames=0, gpu_texture_readback_frames=0,
+                                     gpu_texture_no_readback_frames=(3 if cuda_f else 0)),
+                    validation=dict(ok=True, scale=1, presentedFrames=4))), encoding='utf-8')
+                gpv_row = dict(scale=1, mode=mode, actual_scale=1, frames=3, cuda_frames=cuda_f,
+                               display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    gate.check_modules(gpv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), gpv_row)

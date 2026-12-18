@@ -115,6 +115,7 @@ $manifest = @{ deploy = $deploy }
                     lock_src + "\n"
                     "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
                     "if (-not $l.held) { throw 'lock not held' }\n"
+                    "if ($env:RELEASING_FLAG -and -not (Test-Path -LiteralPath $env:RELEASING_FLAG)) { throw 'contender acquired before holder released' }\n"
                     "Exit-BuildPackageLock -LockState $l\n",
                     encoding="utf-8",
                 )
@@ -128,13 +129,16 @@ $manifest = @{ deploy = $deploy }
                     "if (-not $l.held) { throw 'holder failed' }\n"
                     "Set-Content -LiteralPath $env:READY_FLAG -Value 'held'\n"
                     "Start-Sleep -Milliseconds 3500\n"
+                    "Set-Content -LiteralPath $env:RELEASING_FLAG -Value 'releasing'\n"
                     "Exit-BuildPackageLock -LockState $l\n",
                     encoding="utf-8",
                 )
                 ready_flag = Path(tmp) / "held.flag"
+                releasing_flag = Path(tmp) / "releasing.flag"
                 holder = subprocess.Popen(
                     ["pwsh", "-NoProfile", "-File", str(hold_ps1)],
-                    env=dict(os.environ, LOCK_DEST=str(real_root / "pkg"), READY_FLAG=str(ready_flag)),
+                    env=dict(os.environ, LOCK_DEST=str(real_root / "pkg"),
+                             READY_FLAG=str(ready_flag), RELEASING_FLAG=str(releasing_flag)),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 try:
@@ -144,7 +148,8 @@ $manifest = @{ deploy = $deploy }
                         time.sleep(0.05)
                     self.assertTrue(ready_flag.exists(), "holder did not acquire lock")
                     subprocess.run(["pwsh", "-NoProfile", "-File", str(probe_ps1)],
-                                   env=dict(os.environ, LOCK_DEST=str(junc_root / "pkg")),
+                                   env=dict(os.environ, LOCK_DEST=str(junc_root / "pkg"),
+                                            RELEASING_FLAG=str(releasing_flag)),
                                    capture_output=True, check=True, timeout=20)
                 finally:
                     holder.wait(timeout=20)

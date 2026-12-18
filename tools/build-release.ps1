@@ -115,21 +115,14 @@ function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
     $budgetMs = 600000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)
-    $full = [IO.Path]::GetFullPath($full).TrimEnd('\', '/')
-    $suffix = [System.Collections.Generic.List[string]]::new()
-    $cur = $full
-    while ($cur -and -not (Test-Path -LiteralPath $cur)) {
-        $parent = [IO.Path]::GetDirectoryName($cur)
-        if (-not $parent -or $parent -eq $cur) { break }
-        $suffix.Insert(0, [IO.Path]::GetFileName($cur))
-        $cur = $parent
-    }
+    $full = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)).TrimEnd('\', '/')
     if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
 public static class MLVBuildReleaseFinalPath {
@@ -155,6 +148,52 @@ public static class MLVBuildReleaseFinalPath {
             if (s.StartsWith("\\\\?\\")) return s.Substring(4);
             return s;
         } finally { CloseHandle(h); }
+    }
+    public static string[] PrepareLockTarget(string rawFull, int timeoutMs, out bool timedOut) {
+        timedOut = false;
+        var task = Task.Run(() => {
+            var suffix = new List<string>();
+            string cur = rawFull;
+            while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || parent == cur) break;
+                suffix.Insert(0, Path.GetFileName(cur));
+                cur = parent;
+            }
+            if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
+                string fin = Resolve(cur);
+                if (!string.IsNullOrEmpty(fin)) {
+                    cur = fin.TrimEnd('\\', '/');
+                } else {
+                    string root = Path.GetPathRoot(cur);
+                    string rel = cur.Substring(root.Length);
+                    string resolved = root;
+                    foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                        string cand = Path.Combine(resolved, seg);
+                        var info = new DirectoryInfo(cand);
+                        var target = info.ResolveLinkTarget(true);
+                        resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                    }
+                    cur = resolved;
+                }
+            }
+            foreach (string part in suffix) cur = Path.Combine(cur, part);
+            string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
+            if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
+            byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
+            string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
+            string lockParent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(lockParent)) lockParent = full;
+            if (!Directory.Exists(lockParent)) Directory.CreateDirectory(lockParent);
+            string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
+            return new[] { lockPath, destHash };
+        });
+        if (!task.Wait(Math.Max(1, timeoutMs))) {
+            timedOut = true;
+            task.ContinueWith(t => { if (t.IsFaulted) { var _ = t.Exception; } });
+            return null;
+        }
+        return task.GetAwaiter().GetResult();
     }
     public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
         timedOut = false;
@@ -182,35 +221,20 @@ public static class MLVBuildReleaseFinalPath {
 }
 "@
     }
-    if ($cur -and (Test-Path -LiteralPath $cur)) {
-        $final = [MLVBuildReleaseFinalPath]::Resolve($cur)
-        if ($final) {
-            $cur = $final.TrimEnd('\', '/')
-        } else {
-            $root = [IO.Path]::GetPathRoot($cur)
-            $rel = $cur.Substring($root.Length)
-            $resolved = $root
-            foreach ($seg in ($rel -split '[\\/]' | Where-Object { $_ })) {
-                $cand = [IO.Path]::Combine($resolved, $seg)
-                $info = [IO.DirectoryInfo]::new($cand)
-                $target = $info.ResolveLinkTarget($true)
-                $resolved = if ($null -ne $target) { $target.FullName.TrimEnd('\', '/') } else { $cand }
-            }
-            $cur = $resolved
-        }
-    }
-    foreach ($part in $suffix) { $cur = [IO.Path]::Combine($cur, $part) }
-    $full = [IO.Path]::GetFullPath($cur).TrimEnd('\', '/')
-    if ($full -match '^[A-Za-z]:$') { $full += '\' }
-    $destBytes = [Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())
-    $destHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($destBytes)).Replace('-', '').Substring(0, 16)
     $mutex = $null
     $lockStream = $null
     $held = $false
-    $lockParent = [IO.Path]::GetDirectoryName($full)
-    if (-not $lockParent) { $lockParent = $full }
-    if (-not (Test-Path -LiteralPath $lockParent)) { New-Item -ItemType Directory -Force -Path $lockParent | Out-Null }
-    $lockPath = [IO.Path]::Combine($lockParent, ".MLVAppBuildRelease-$destHash.lock")
+    $prepTimedOut = $false
+    $remPrep = [int]($budgetMs - $sw.ElapsedMilliseconds)
+    if ($remPrep -le 0) {
+        return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+    }
+    $prep = [MLVBuildReleaseFinalPath]::PrepareLockTarget($full, $remPrep, [ref]$prepTimedOut)
+    if ($prepTimedOut -or $null -eq $prep -or ($sw.ElapsedMilliseconds -ge $budgetMs)) {
+        return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+    }
+    $lockPath = $prep[0]
+    $destHash = $prep[1]
     while ($true) {
         $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
         if ($remMs -le 0) { break }
