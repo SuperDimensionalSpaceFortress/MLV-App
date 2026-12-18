@@ -1798,3 +1798,25 @@ Add-Content "$PSScriptRoot/calls" $Id
                 mock_pub.assert_not_called()
                 self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=False), ('verified', 'all requested checks passed'))
                 mock_pub.assert_called_once()
+
+            # LR-01: build_identity refuses lying build-manifest / recon-manifest fields
+            id_dir = root / 'id_lies'
+            id_dir.mkdir()
+            bm_base = dict(head=SHA, provenanceStampSha=SHA, dirty=False, provenanceStampDirty=0,
+                           provenanceStampShaMatchesHead=True, selfContained=True, describe=SHA, sha256=HEX)
+            rm_base = dict(schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
+                           sourceArchiveSha256=HEX,
+                           reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True),
+                           files={'igpu_recon_cuda.dll': HEX, 'igpu_amaze_debayer_cuda.dll': HEX})
+            for bm_patch, rm_patch in (
+                ({'head': '1' * 40}, {}),
+                ({'provenanceStampShaMatchesHead': False}, {}),
+                ({'selfContained': False}, {}),
+                ({}, {'reconBackendScript': dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=False)}),
+            ):
+                bm = dict(bm_base, **bm_patch)
+                rm = dict(rm_base, **rm_patch)
+                (id_dir / 'build-manifest.json').write_text(json.dumps(bm), encoding='utf-8')
+                (id_dir / 'recon-manifest.json').write_text(json.dumps(rm), encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    gate.build_identity(plan, id_dir, HEX)

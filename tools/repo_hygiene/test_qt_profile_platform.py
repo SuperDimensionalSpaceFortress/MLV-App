@@ -126,7 +126,7 @@ $manifest = @{ deploy = $deploy }
                     "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
                     "if (-not $l.held) { throw 'holder failed' }\n"
                     "Set-Content -LiteralPath $env:READY_FLAG -Value 'held'\n"
-                    "Start-Sleep -Milliseconds 600\n"
+                    "Start-Sleep -Milliseconds 3500\n"
                     "Exit-BuildPackageLock -LockState $l\n",
                     encoding="utf-8",
                 )
@@ -134,7 +134,7 @@ $manifest = @{ deploy = $deploy }
                 holder = subprocess.Popen(
                     ["pwsh", "-NoProfile", "-File", str(hold_ps1)],
                     env=dict(os.environ, LOCK_DEST=str(real_root / "pkg"), READY_FLAG=str(ready_flag)),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 try:
                     for _ in range(100):
