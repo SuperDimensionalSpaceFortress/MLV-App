@@ -1168,7 +1168,11 @@ $script:ClaimRetryClockPair = {
         $c1 = [double]$Clock.Elapsed.TotalSeconds
         $u = [double](& $pairChain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $EndUtc)
         $c2 = [double]$Clock.Elapsed.TotalSeconds
-        if (-not ($u -gt 0)) { $cutEnd = [Math]::Min($cutEnd, $c1 + $u) }
+        # r3 pass 2 (adversary-3e8539b4.json A1): EVERY try bounds the end, not only one that saw u at or under 0: its wall-clock read lay between c1 and c2, so on an honest
+        # wall clock the end lies in [c1 + u, c2 + u], and no later try may place it past c2 + u (a UTC rollback after this try reads more room). An effective cutoff a
+        # try saw (the release's tail, the request's start floor, the guard's content floor, all derived from this end) is then final too. A once-only stall the re-sample
+        # got past stays uncharged: the stalled try's c2 + u is at or after the true end. A try with u at or under 0 still pins the end at c1 + u.
+        $cutEnd = [Math]::Min($cutEnd, $(if (-not ($u -gt 0)) { $c1 + $u } else { $c2 + $u }))
         $i++
     } while ($c2 - $c1 -gt $script:ClaimRetryClockSkewSec -and $i -lt $script:ClaimRetryClockTries)
     [pscustomobject]@{ endOnClock = [Math]::Min($cutEnd, $c1 + $u); now = $c2 }
@@ -1249,10 +1253,17 @@ $script:GuardWorker = {
         # otherwise the LAST try places the cut, so a once-only stall the re-sample got past is not charged (A4)
         $cutPinned = [double]::PositiveInfinity; $cutSec = 0.0
         do { $cutC1 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutNow = [DateTime]::UtcNow; $cutC2 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutTries++
-            $cutU = ($gbIn.endUtc.ToUniversalTime() - $cutNow).TotalSeconds; $cutSec = $cutC1 + $cutU; if (-not ($cutU -gt 0)) { $cutPinned = [Math]::Min($cutPinned, $cutSec) } } while ($cutC2 - $cutC1 -gt $cutSkew -and $cutTries -lt $cutMax)
+            # r3 pass 2 (adversary-3e8539b4.json A1): every try bounds the cut at its c2 + u (the helper's rule), so a content floor a try saw crossed stays crossed
+            $cutU = ($gbIn.endUtc.ToUniversalTime() - $cutNow).TotalSeconds; $cutSec = $cutC1 + $cutU; $cutPinned = [Math]::Min($cutPinned, $(if (-not ($cutU -gt 0)) { $cutSec } else { $cutC2 + $cutU })) } while ($cutC2 - $cutC1 -gt $cutSkew -and $cutTries -lt $cutMax)
         $cutSec = [Math]::Min($cutPinned, $cutSec)
         $gbW | Add-Member -NotePropertyName sec -NotePropertyValue ([Math]::Min([double]$gbIn.sec, [double]$cutSec))
         Set-Variable -Name guardBudget -Value $gbW -Scope Global
+        # r3 pass 2 (adversary-3e8539b4.json A2): a cut that leaves the budget already spent (its UTC end passed between the worker's gate and this cut) starts no read at all,
+        # the location pass included: the gate's typed refusal (every location unknown, nothing more written into -RunDir), with noRoom, as the no-room content refusal has
+        if (-not ([double]$gbW.sec - [double]$gbIn.clock.Elapsed.TotalSeconds -gt 0)) {
+            return [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'content'; item = 0; code = 'SHARE_UNREACHABLE'; locationUnknown = $true; noAnswer = $true; readAbandoned = $false; noRoom = $true
+                why = 'the guard''s reads were not started: its budget''s UTC end had passed by the time its worker cut the budget to it; an input whose location is unknown is refused, and nothing more is written into -RunDir; no leg runs on it' }; abandoned = 0 }
+        }
     }
     $hit = Get-InputOutputRefusal
     # the share reads this worker itself gave up on: the caller adds them to its own count, so Complete-VenueProcess still exits at once

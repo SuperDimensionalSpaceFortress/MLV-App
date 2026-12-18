@@ -9634,6 +9634,43 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             self.assertLessEqual(r["endOnClock"], 1e-6, f"a cutoff (or a clock that could not be read) seen by one try was cleared by a later try: {r}")
             self.assertLessEqual(r["endOnClock"] - r["now"], 0.0, r)
 
+    def test_deadline_sliced_wait_r3p2_a1_a2_an_effective_cutoff_is_final_and_a_spent_cut_reads_nothing(self) -> None:
+        # r3 pass 2 (adversary-3e8539b4.json A1): the joint sample's first try reads 0.10 s left (the release's 0.25 s tail already crossed) with its stopwatch reads 0.03 s
+        # apart, then the wall clock is rolled back and the next try reads 60 s left. On 3e8539b4 only u <= 0 latched, so the end came back 60 s ahead and the release
+        # reopened; now every try bounds the end at its c2 + u: at most 0.13 s. The same with 1.50 s first (the request's 2 s start floor crossed): at most 1.53 s.
+        # A2: the guard worker (in memory) whose budget's UTC end has passed by its cut: on 3e8539b4 it still ran the location pass; now it starts no read at all. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r3p2-", dir=self.case))
+        mark = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "foreach ($n in 'New-GuardBudget') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardWorker' }, $true).Extent.Text))\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  "$global:t0 = [DateTime]::UtcNow; $global:vt = 0.0; $global:k = 0; $global:first = 0.0\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:k++\n"
+                  "    if ($global:k -eq 1) { $t = $global:t0.AddSeconds(60.0 - $global:first); $global:vt += 0.03; return $t }\n"
+                  "    $global:t0.AddTicks([long]($global:vt * 1e7)) } }\n"
+                  "$rows = foreach ($f in @(0.10, 1.50)) { $global:vt = 0.0; $global:k = 0; $global:first = $f\n"
+                  "    $s = & $script:ClaimRetryClockPair $vc ($global:t0.AddSeconds(60.0))\n"
+                  "    [pscustomobject]@{ first = $f; endOnClock = [double]$s.endOnClock; now = [double]$s.now; lookups = $global:k } }\n"
+                  # the worker imports the stub VenueChain itself: the real one is unloaded first, so Get-Module VenueChain names one module there
+                  "Remove-Module VenueChain -Force\n"
+                  "function Get-InputOutputRefusal { [IO.File]::AppendAllText('" + mark + "', \"locations`n\"); $null }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'\n"
+                  "$gb = New-GuardBudget 60 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $gb | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(-1)) -Force\n"
+                  "$vars = @{ guardedInputs = @(); guardBudget = $gb; GuardReadMinSec = 2; guardDelaySeam = $null; legPlanMode = $false; ClaimRetryClockSkewSec = 0.02; ClaimRetryClockTries = 4 }\n"
+                  "$res = & $script:GuardWorker @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = $vars; endUtcTicks = 0L; clock = $null; clockEndSec = 0.0 }\n"
+                  "$h = @($res)[-1].hit\n"
+                  f"[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{{ rows = @($rows); io = [bool](Test-Path '{mark}'); code = $(if ($h) {{ [string]$h.code }} else {{ '' }}); unknown = [bool]$(if ($h) {{ $h.locationUnknown }}) }})); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        for r in d["rows"]:
+            self.assertGreaterEqual(r["lookups"], 2, r)
+            self.assertLessEqual(r["endOnClock"], r["first"] + 0.03 + 1e-6, f"a try's bound on the end (its c2 + u) was lifted by a later try after a UTC rollback: {r}")
+        self.assertFalse(d["io"], f"a guard worker whose cut left the budget spent still ran the location pass: {d}")
+        self.assertEqual((d["code"], d["unknown"]), ("SHARE_UNREACHABLE", True), d)
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
