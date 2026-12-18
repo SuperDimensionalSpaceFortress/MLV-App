@@ -9691,11 +9691,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) $global:bounds.Add([double]$BoundSec); [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null } }\n"
                   "$legPlanMode = $true; $script:GuardReadMinSec = 2.0\n"
                   "$script:guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 0; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) })\n"
-                  "$rows = foreach ($r0 in @(2.0, 2.2, 3.0)) { foreach ($p in @(0.0, 0.5, 1.9, 2.0, 2.1, 2.3, 3.0, 10.0)) { foreach ($q in @(0.0, 3.0)) {\n"
+                  # r5 pass 12 (adversary-4ee212ab.json A2): the read seam is the read's own duration, so the bound the read STARTS with is what is left of the allowance sized for it
+                  # (sized remainder less the seam), never the whole allowance with the read's own timer started late; both read routes (-LegPlan's Get-LegSpecRefusal, the scalar
+                  # form's Read-SpecBytesWithin)
+                  "$rows = foreach ($m in @('plan', 'scalar')) { $legPlanMode = ($m -ceq 'plan'); foreach ($r0 in @(2.0, 2.2, 3.0)) { foreach ($p in @(0.0, 0.5, 1.9, 2.0, 2.1, 2.3, 3.0, 10.0)) { foreach ($q in @(0.0, 0.35, 2.0, 3.0)) {\n"
                   "    $global:vt = 30.0 - $r0; $global:pause = $p; $global:readPause = $q; $global:bounds.Clear()\n"
                   "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = 'claim'; code = 'SHARE_UNREACHABLE'; what = 'the test budget' }\n"
                   "    $hit = Get-InputContentRefusal\n"
-                  "    [pscustomobject]@{ r0 = $r0; pause = $p; readPause = $q; bounds = @($global:bounds); code = [string]$hit.code; noRoom = [bool]$hit.noRoom } } } }\n"
+                  "    [pscustomobject]@{ mode = $m; r0 = $r0; pause = $p; readPause = $q; bounds = @($global:bounds); code = [string]$hit.code; noRoom = [bool]$hit.noRoom } } } } }\n"
+                  "$legPlanMode = $true\n"
                   # r4 pass 2: Get-LegSpecRefusal called directly with a spent (or zero) bound hands it to the read as it is, never the default
                   "$direct = foreach ($b in @(-5.0, -0.1, 0.0)) { $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu' $b; [pscustomobject]@{ given = $b; bounds = @($global:bounds) } }\n"
                   # the preflight's own call (no bound given) keeps its default: the 120 s cap with no -DeadlineUtc, -DeadlineUtc less 2 s with one
@@ -9703,7 +9707,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$deadline = [DateTime]::UtcNow.AddSeconds(50); $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu'; $withDl = @($global:bounds)\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows); direct = @($direct); noDl = $noDl; withDl = $withDl })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
         d = self._run_ps_json(script)
-        self.assertEqual(len(d["rows"]), 48, d)
+        self.assertEqual(len(d["rows"]), 192, d)
         eps = 1e-6
         for r in d["rows"]:
             left = r["r0"] - r["pause"]
@@ -9715,7 +9719,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertTrue(r["noRoom"], r)
                 continue
             self.assertEqual(len(r["bounds"]), 1, f"a spec read with room did not start: {r}")
-            self.assertAlmostEqual(r["bounds"][0], left, delta=eps, msg=f"a live remainder was not handed over as it is: {r}")
+            # r5 pass 12 A2: the read's own duration (the seam) comes out of the allowance it was sized with
+            self.assertAlmostEqual(r["bounds"][0], left - r["readPause"], delta=eps, msg=f"the read started with more than what was left of its sized allowance: {r}")
         self.assertEqual([(x["given"], x["bounds"]) for x in d["direct"]], [(-5.0, [-5.0]), (-0.1, [-0.1]), (0.0, [0.0])], f"a bound that was passed was not used as it is: {d}")
         self.assertEqual(d["noDl"], [120.0], f"the preflight's no-bound call lost its 120 s cap: {d}")
         self.assertEqual(len(d["withDl"]), 1, d)
