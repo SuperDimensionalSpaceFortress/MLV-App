@@ -70,7 +70,6 @@ _DECIMAL = re.compile(r"[0-9]+")
 _VARIABLE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _GUARDED_DIFFERENCE = re.compile(r"\[int\]\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+-\s+\$([A-Za-z_][A-Za-z0-9_]*)\s*\)", re.I)
 _MAX_WITH_DECIMAL_FLOOR = re.compile(r"(?:\[int\])?\[Math\]::Max\(", re.I)
-_RANGE_FLOOR = re.compile(r"\[ValidateRange\(\s*[0-9]+\s*,\s*[0-9]+\s*\)\]", re.I)
 # r7 pass 1 A1: `function F([int]$x)` and `filter F(...)` declare parameters too (a new variable that shadows a ranged one).
 _PARAM_BLOCK = re.compile(r"(?<![\w-])(?:param|(?:function|filter)\s+[\w-]+)\s*\(", re.I)
 _ADD_SCRIPT_OPEN = re.compile(r"\.AddScript\(\s*\{\s*$", re.I)
@@ -164,9 +163,12 @@ def _kill_recorded(code: str) -> bool:
     """r7 pass 1 A4: the Kill's catch only assigns the exception's text to $v, and the statements after it in the same block
     keep $v (an assignment that reads $v, or +=) until Write-Host/-Output/-Warning/-Error or throw writes it, with no
     return, break, continue, exit or throw before that and no branch around the write."""
-    recorded = _RECORDED_KILL.search(code)
-    if not recorded:
-        return False
+    # r7 pass 2 A8: EVERY Kill on the line is one of these, each checked on its own.
+    recorded = list(_RECORDED_KILL.finditer(code))
+    return len(recorded) == len(_KILL.findall(code)) and all(_one_kill_recorded(code, match) for match in recorded)
+
+
+def _one_kill_recorded(code: str, recorded: re.Match[str]) -> bool:
     v = re.escape(recorded.group(1))
     catch_open = code.index("} catch {", recorded.start()) + len("} catch ")
     catch_close = _closing(code, catch_open)
@@ -184,7 +186,8 @@ def _kill_recorded(code: str) -> bool:
             if kept and (kept.group(1) == "+" or re.search(rf"\${v}\b", kept.group(2), re.I)):
                 continue
             return False
-        if re.match(r"(?:return|break|continue|exit|throw)\b", text, re.I):
+        # r7 pass 2 A8: a statement in between holds no block (a branch that can leave) and no control keyword.
+        if "{" in text or re.search(r"\b(?:return|break|continue|exit|throw)\b", text, re.I):
             return False
     return False
 
@@ -214,13 +217,66 @@ def _block_tail(text: str) -> str:
 
 
 def _end_invoke_guarded(code: str, end: re.Match[str]) -> bool:
-    """r7 pass 1 A3: EndInvoke($x) sits inside the THEN block of `if ($x.AsyncWaitHandle.WaitOne(<t>)) {`."""
-    guard = rf"\bif\s*\(\s*\${re.escape(end.group(1))}\.AsyncWaitHandle\.WaitOne\([^()]*\)\s*\)\s*\{{"
+    """r7 pass 1 A3: EndInvoke($x) sits inside the THEN block of `if ($x.AsyncWaitHandle.WaitOne(<t>)) {`.
+    r7 pass 2 A5: and $x is not re-pointed at another invocation between the `{` and the EndInvoke."""
+    name = re.escape(end.group(1))
+    guard = rf"\bif\s*\(\s*\${name}\.AsyncWaitHandle\.WaitOne\([^()]*\)\s*\)\s*\{{"
+    rebound = rf"\${name}(?![\w])\s*[-+*/%]?=(?!=)|\[ref\]\s*\${name}(?![\w])|(?:\+\+|--)\s*\${name}(?![\w])"
     for match in re.finditer(guard, code, re.I):
         close = _closing(code, match.end() - 1)
-        if close is not None and match.end() <= end.start() < close:
+        if close is not None and match.end() <= end.start() < close and not re.search(rebound, code[match.end() : end.start()], re.I):
             return True
     return False
+
+
+def _code_only(code: str) -> str:
+    """code with the text of every quoted string blanked; a `$( ... )` inside double quotes is code and stays."""
+    out = list(code)
+    index = 0
+    while index < len(code):
+        char = code[index]
+        if char == "'":
+            end = code.find("'", index + 1)
+            end = len(code) - 1 if end == -1 else end
+            for blank in range(index + 1, end):
+                out[blank] = " "
+            index = end + 1
+        elif char == '"':
+            index += 1
+            while index < len(code) and code[index] != '"':
+                if code[index] == "`":
+                    out[index] = " "
+                    if index + 1 < len(code):
+                        out[index + 1] = " "
+                    index += 2
+                elif code.startswith("$(", index):
+                    close = _closing(code, index + 1)
+                    close = len(code) - 1 if close is None else close
+                    inner = _code_only(code[index + 2 : close])
+                    out[index + 2 : close] = list(inner)
+                    index = close + 1
+                else:
+                    out[index] = " "
+                    index += 1
+            index += 1
+        else:
+            index += 1
+    return "".join(out)
+
+
+# r7 pass 2 (adversary 74b9f100 A7): a wait reached without a literal call `.<Name>(` is not read, so it is refused: the method
+# taken as a value (`$p.WaitForExit` then `.Invoke()`), a member called by a computed or quoted name (`$p.'WaitForExit'()`,
+# `$p.$name()`), a member name handed to a cmdlet (`ForEach-Object -MemberName`), code built from text (Invoke-Expression), and
+# the waiting cmdlets (Wait-Process/-Job/-Event with no -Timeout, any `-Wait` switch such as Start-Process -Wait).
+_WAIT_NAMES = r"(?:WaitForExit|WaitAll|WaitAny|WaitOne|Wait|EndInvoke|GetResult|ReadToEnd(?:Async)?)"
+_UNREAD_WAIT_SHAPES = (
+    (re.compile(rf"(?:\.|::)\s*{_WAIT_NAMES}(?![\w-])(?!\s*\()", re.I), "a wait method taken as a value is not read as bounded"),
+    (re.compile(r"(?<![\w$.:-])(?:WaitForExit|WaitAll|WaitAny|WaitOne|EndInvoke|GetResult|ReadToEnd(?:Async)?)(?![\w-])", re.I), "a wait method named outside a call is not read as bounded"),
+    (re.compile(r"(?<!\.)(?:\.(?!\.)|::)\s*(?:'|\"|\$|\()", re.I), "a member reached by a computed or quoted name is not read"),
+    (re.compile(r"\.Invoke(?:Member)?\(|(?<![\w-])-MemberName(?![\w-])|(?<![\w-])(?:Invoke-Expression|iex)(?![\w-])", re.I), "a call built at run time is not read"),
+    (re.compile(r"(?<![\w-])Wait-(?:Process|Job|Event)(?![\w-])(?![^;|\n]*-Timeout\s+[0-9]+)", re.I), "a Wait- cmdlet with no -Timeout waits without a bound"),
+    (re.compile(r"(?<![\w$-])-Wait(?![\w-])", re.I), "a -Wait switch waits without a bound"),
+)
 
 
 class _Body:
@@ -308,9 +364,33 @@ class _Body:
             default = re.search(rf"\${re.escape(name)}\s*=(.*)$", entry, re.I | re.S)
             if default and not self.admitted(default.group(1), "", seen):
                 return False
-            if not (_RANGE_FLOOR.search(entry) or (value is not None and self.admitted(value, "", seen))):
+            if not (_ranged(entry, name) or (value is not None and self.admitted(value, "", seen))):
                 return False
         return True
+
+
+_ATTRIBUTE = re.compile(r"\[\s*([A-Za-z][\w.]*)\s*(?:\(([^()'\"]*)\))?\s*\]\s*")
+_INTEGER_TYPES = {"int", "long", "int32", "int64", "system.int32", "system.int64"}
+
+
+def _ranged(entry: str, name: str) -> bool:
+    """r7 pass 2 A6: the declaration is only attributes, then $name: an [int]/[long] type and a real
+    [ValidateRange(<decimal>, <decimal>)] among them (a range spelled inside a string, or on an untyped parameter, is none)."""
+    text = entry.strip()
+    attributes: list[tuple[str, str | None]] = []
+    index = 0
+    while (attribute := _ATTRIBUTE.match(text, index)) is not None:
+        attributes.append((attribute.group(1).lower(), attribute.group(2)))
+        index = attribute.end()
+    if not re.match(rf"\${re.escape(name)}(?![\w])", text[index:], re.I):
+        return False
+    typed = any(kind in _INTEGER_TYPES and arguments is None for kind, arguments in attributes)
+    ranged = any(
+        kind in ("validaterange", "validaterangeattribute", "system.management.automation.validaterangeattribute")
+        and arguments is not None and re.fullmatch(r"\s*[0-9]+\s*,\s*[0-9]+\s*", arguments)
+        for kind, arguments in attributes
+    )
+    return typed and ranged
 
 
 def unbounded_waits(body: str) -> list[str]:
@@ -334,6 +414,10 @@ def unbounded_waits(body: str) -> list[str]:
             (_SPLIT_WAIT, "a wait whose arguments are on a later line is not read as bounded"),
         ):
             if pattern.search(code):
+                found.append(f"{number}: {reason}")
+        code_text = _code_only(code)
+        for pattern, reason in _UNREAD_WAIT_SHAPES:
+            if pattern.search(code_text):
                 found.append(f"{number}: {reason}")
         for call in _WAIT_CALL.finditer(code):
             close = _closing(code, call.end() - 1)
@@ -640,6 +724,37 @@ class BoundedWaitGuardTests(unittest.TestCase):
             'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; $kill = "TIMEOUT $kill"; Write-Host $kill',
             "$left = 1\nif ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $f = 1 } }",
             "param([ValidateRange(0, 10)][int]$ms = 5)\n$p.WaitForExit($ms)",
+        )
+        for body in admitted:
+            with self.subTest(admitted=body):
+                self.assertEqual(unbounded_waits(body + "\n"), [], body)
+
+    def test_r7_pass_2_shapes_are_refused(self) -> None:
+        # r7 pass 2 (adversary 74b9f100 A5-A8): each input the iteration-1 guard admitted.
+        refused = {
+            # A5: the handle variable is re-pointed at another invocation inside the THEN block.
+            "A5 handle reassigned in the block": "if ($pending.AsyncWaitHandle.WaitOne(1)) { $pending = $slow.BeginInvoke(); $slow.EndInvoke($pending) }",
+            # A6: a ValidateRange spelled inside a string is no attribute; the range must be a real attribute on an [int]/[long].
+            "A6 range inside an Alias string": "function F { param([Alias('[ValidateRange(0, 1)]')][int]$ms) $h.WaitOne($ms) }; F -ms (- (1))",
+            "A6 untyped ranged parameter": "param([ValidateRange(0, 10)]$ms = 5)\n$p.WaitForExit($ms)",
+            # A7: a wait called by a computed or quoted name, or taken as a value and invoked later.
+            "A7 quoted method name": "$p.'WaitForExit'()",
+            "A7 variable method name": "$cmd = 'WaitFor' + 'Exit'\n$p.$cmd()",
+            "A7 method taken as a value": "$m = $p.WaitForExit\n$m.Invoke()",
+            "A7 PSMethod Invoke": "$p.WaitForExit.Invoke()",
+            "A7 ForEach-Object -MemberName": "$procs | ForEach-Object -MemberName WaitForExit",
+            "A7 Wait-Process": "Wait-Process -Id $p.Id",
+            "A7 Start-Process -Wait": "Start-Process pwsh -ArgumentList '-c', 'x' -Wait",
+            # A8: a block that can leave before the write, and a second Kill on the line whose failure is swallowed.
+            "A8 return in a block before the write": 'function F { try { $p.Kill($true) } catch { $kill = "kill=failed($($_.Exception.Message))" }; if ($true) { return }; Write-Host $kill }; F',
+            "A8 second Kill swallowed": 'try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; Write-Host $kill; try { $q.Kill($true) } catch { $x = 1 }',
+        }
+        for label, body in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(unbounded_waits(body + "\n"), [], label)
+        admitted = (
+            "param([ValidateRange(0, 10)]\n  [int]$ms = 5\n)\n$p.WaitForExit($ms)",
+            "$left = 1\nif ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $f = 1 } }",
         )
         for body in admitted:
             with self.subTest(admitted=body):

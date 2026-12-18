@@ -850,10 +850,17 @@ class PipelinePartBudgetTests(unittest.TestCase):
         for kept in ("^OtherClass\\.", "^RawLevelsPipelineX\\.", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssist$"):
             with self.subTest(kept=kept):
                 self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + kept), [], kept)
+        # r7 pass 2 (adversary 74b9f100 A9): a pattern that spells too many names is refused, not expanded (30 groups of two
+        # would be 2**30 spellings).
+        blown = solo_pattern + "|^OtherClass\\." + "(A|B)" * 30 + "$"
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(blown), [])
         # One of the six dropped is caught too: the six are solo, each by its exact name.
         dropped = solo_pattern.replace("P5_HandSetLevelsSurviveReopenAndLookAssist|", "", 1)
         self.assertNotEqual(dropped, solo_pattern)
         self.assertNotEqual(_solo_alternatives_beyond_the_six(dropped), [])
+
+
+_SOLO_SPELLINGS_CAP = 10000
 
 
 def _solo_spellings(pattern: str) -> list[str]:
@@ -864,6 +871,8 @@ def _solo_spellings(pattern: str) -> list[str]:
         while index < len(pattern) and pattern[index] == "|":
             more, index = sequence(index + 1)
             options += more
+            if len(options) > _SOLO_SPELLINGS_CAP:
+                raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
         return options, index
 
     def sequence(index: int) -> tuple[list[str], int]:
@@ -874,6 +883,9 @@ def _solo_spellings(pattern: str) -> list[str]:
                 if index >= len(pattern) or pattern[index] != ")":
                     raise ValueError("unbalanced group in the solo pattern")
                 index += 1
+                # r7 pass 2 (adversary 74b9f100 A9): refuse a pattern that spells too many names instead of expanding it.
+                if len(spelled) * len(inner) > _SOLO_SPELLINGS_CAP:
+                    raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
                 spelled = [head + tail for head in spelled for tail in inner]
             elif pattern[index] == "\\":
                 spelled = [head + pattern[index + 1] for head in spelled]
@@ -893,7 +905,11 @@ def _solo_alternatives_beyond_the_six(pattern: str) -> list[str]:
     """Why the solo pattern could admit a RawLevelsPipeline name other than the six, or miss one of them; [] if it cannot."""
     reasons: list[str] = []
     exact: set[str] = set()
-    for spelling in _solo_spellings(pattern):
+    try:
+        spellings = _solo_spellings(pattern)
+    except ValueError as error:
+        return [str(error)]
+    for spelling in spellings:
         body = spelling.lstrip("^")
         anchored = body != spelling
         literal = body.rstrip("$")
