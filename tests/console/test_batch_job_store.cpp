@@ -20,6 +20,8 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 
+#include <functional>
+#include <new>
 #include <string>
 
 #ifdef Q_OS_WIN
@@ -758,7 +760,2038 @@ TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
     ASSERT_TRUE(waited == WAIT_OBJECT_0);
     ASSERT_TRUE(pool.hasFreeSlot());
 }
+
+/* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (hosted runs 49214616812, 49186129637 at :758 above): the kernel lowers a
+ * job's ActiveProcesses before the exiting process object is signaled, so a job that counts no processes can still hold
+ * one that a zero-timeout wait sees running. The slot is free only once every process handle of the tree is signaled.
+ * The process here is a live sleeper (this executable in --batch mode) outside any job: its count says "none active"
+ * while its handle is still unsignaled, which is the race window held open. */
+TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
+{
+    struct SleeperGuard
+    {
+        QProcess process;
+        HANDLE handle = nullptr;
+        ~SleeperGuard()
+        {
+            if (process.state() != QProcess::NotRunning)
+            {
+                process.kill();
+                process.waitForFinished(30000);
+            }
+            if (handle) CloseHandle(handle);
+        }
+    } sleeper;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("MLVAPP_TEST_BATCH_SLEEPER"), QStringLiteral("1"));
+    sleeper.process.setProcessEnvironment(env);
+    sleeper.process.setProgram(QCoreApplication::applicationFilePath());
+    sleeper.process.setArguments(QStringList() << QStringLiteral("--batch"));
+    sleeper.process.start();
+    ASSERT_TRUE(sleeper.process.waitForStarted(30000));
+    sleeper.handle = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(sleeper.process.processId()));
+    ASSERT_TRUE(sleeper.handle != nullptr);
+
+    const auto never = []() { return false; };
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, never));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>(), never));
+
+    sleeper.process.kill();
+    ASSERT_TRUE(sleeper.process.waitForFinished(30000));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, never));
+    /* r8 (adversary f75cc0e5 A3): a spent wait starts no handle wait, so even a signaled handle is not confirmed */
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, []() { return true; }));
+    CloseHandle(sleeper.handle);
+    sleeper.handle = nullptr;
+}
 #endif
+
+/* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 (adversary b44b6d63 A3, the json's input): stopAndWaitAll(3000), the
+ * child's own process confirmed at 2900 ms, a tree probe starts at 2999 ms and its accounting query returns at 3025 ms.
+ * The probe is told the wait is spent and starts no further step. TB-01 sweep: a three-step probe, started at every ms
+ * from 2900 to 3100 in 5 ms steps, with step durations 0, 1, 10, 25, 50 and 100 ms: no step ever starts at or after the
+ * 3000 ms deadline, and the tree counts as gone exactly when all three steps end before it. */
+TEST(BatchWorkerPool, NoProbeStepStartsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2999;
+    int laterSteps = 0;
+    const auto clock = [&]() { return now; };
+    const bool gone = BatchWorkerPool::waitForTree(
+        3000, clock,
+        [&](const std::function<bool()> &spent) { now = 3025; if (spent()) return false; ++laterSteps; return true; },
+        [&](int ms) { now += ms; });
+    ASSERT_TRUE(!gone);
+    ASSERT_EQ(0, laterSteps);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int stepMs : { 0, 1, 10, 25, 50, 100 })
+        {
+            now = start;
+            int lateStarts = 0;
+            const bool sweptGone = BatchWorkerPool::waitForTree(
+                3000, clock,
+                [&](const std::function<bool()> &spent) {
+                    for (int s = 0; s < 3; ++s)
+                    {
+                        if (spent()) return false;
+                        if (now >= 3000) ++lateStarts;
+                        now += stepMs;
+                    }
+                    return true;
+                },
+                [&](int ms) { now += ms; });
+            ASSERT_EQ(0, lateStarts);
+            ASSERT_EQ(start + 3 * stepMs < 3000, sweptGone);
+            ++points;
+        }
+    ASSERT_EQ(41 * 6, points);
+}
+
+/* Adversary e242d87f A3 (the json's input): stopAndWaitAll(3000) and the child's own process was confirmed at 2900 ms. A
+ * tree probe at 2999 ms says pending and leaves 1 ms; the 1 ms sleep resumes at 3025 ms, after the encoder signaled at
+ * 3010 ms. The wait is spent: no probe starts after it, and the tree is not confirmed gone. Siblings: a probe begun in
+ * time that ends late does not count, and no probe starts once the process wait spent the budget. */
+TEST(BatchWorkerPool, NoTreeProbeCountsAfterTheSharedDeadline)
+{
+    qint64 now = 2900;
+    int probes = 0;
+    const auto clock = [&]() { return now; };
+    typedef const std::function<bool()> &Spent;
+    const bool gone = BatchWorkerPool::waitForTree(
+        3000, clock, [&](Spent) { ++probes; if (probes == 1) { now = 2999; return false; } return true; },
+        [&](int ms) { ASSERT_EQ(1, ms); now = 3025; });
+    ASSERT_TRUE(!gone);
+    ASSERT_EQ(1, probes);
+
+    now = 2990;
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { now = 3010; return true; }, [&](int) { now += 10; }));
+
+    now = 3000;
+    probes = 0;
+    ASSERT_TRUE(!BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { ++probes; return true; }, [&](int) { now += 10; }));
+    ASSERT_EQ(0, probes);
+
+    now = 0;
+    ASSERT_TRUE(BatchWorkerPool::waitForTree(3000, clock, [&](Spent) { now += 5; return true; }, [&](int) { now += 10; }));
+}
+
+/* Adversary b18048d4 A2 (the json's input): stopAndWaitAll(3000), and the child's own process ended at 2900 ms. The
+ * tree gets what is left of the one 3000 ms wait (100 ms), never a fresh 3000 ms of its own. */
+TEST(BatchWorkerPool, TheTreeWaitSharesOneDeadlineWithTheProcessWait)
+{
+    ASSERT_EQ(100, BatchWorkerPool::treeWaitBudgetMs(3000, 2900));
+    ASSERT_EQ(0, BatchWorkerPool::treeWaitBudgetMs(3000, 3300));
+    ASSERT_EQ(3000, BatchWorkerPool::treeWaitBudgetMs(3000, 0));
+}
+
+/* r7, adversary 1159b71c A2 (the json's input): the job answers ERROR_MORE_DATA to every read, each time holding one more
+ * process than the room it was given (64/65/64, 81/82/81, ...), and pid 9000, there before the first read, is in no
+ * slice. The census never ended whole, so it is lost, and a lost census never confirms the tree, even with no active
+ * process and every held handle signaled. Siblings: a Failed read is no census either; a Short read's pids are held
+ * before the job is asked again (nothing read is dropped); a huge NumberOfAssignedProcesses asks for no more than
+ * censusMaxCapacity. */
+TEST(BatchWorkerPool, ACensusThatNeverEndsWholeNeverConfirmsTheTree)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int reads = 0;
+    QVector<quint32> held;
+    const auto hold = [&](quint32 pid) { held.append(pid); return true; };
+    const auto never = []() { return false; };
+    QVector<quint32> owed;
+    const bool whole = BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            for (quint32 i = 0; i < capacity; ++i) pids.append(10000 + 4 * i);
+            assigned = capacity + 1;
+            return R::Short;
+        },
+        hold, never, owed);
+    ASSERT_TRUE(!whole);
+    ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
+    ASSERT_TRUE(!held.contains(9000u));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(true, false, false, QVector<void*>(), never));
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, false, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, false, true, QVector<void*>(), never));
+
+    held.clear();
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &) { return R::Failed; }, hold, never, owed));
+
+    held.clear();
+    reads = 0;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            assigned = 65;
+            if (capacity < 65)
+            {
+                for (quint32 i = 0; i < capacity; ++i) pids.append(10000 + 4 * i);
+                return R::Short;
+            }
+            for (quint32 i = 0; i < 65; ++i) pids.append(10000 + 4 * i);
+            return R::Whole;
+        },
+        hold, never, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_EQ(64 + 65, held.size());
+
+    quint32 largest = 0;
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &, quint32 &assigned) {
+            largest = qMax(largest, capacity);
+            assigned = 0xFFFFFFFFu;
+            return R::Short;
+        },
+        hold, never, owed));
+    ASSERT_TRUE(owed.isEmpty());
+    ASSERT_TRUE(largest <= (quint32)BatchWorkerPool::censusMaxCapacity);
+}
+
+/* r7, adversary 1159b71c A1 (the json's input): stopAndWaitAll(3000), the root confirmed at 2900 ms, the census read
+ * starts at 2999 ms and returns at 3025 ms listing unheld pid 9000. The wait is spent, so no hold (OpenProcess) starts,
+ * and the census does not count as whole. TB-01 sweep: a census of one whole read listing n pids (n = 1, 2, 4), started
+ * at every ms from 2900 to 3100 in 5 ms steps, with read durations 0, 1, 10, 25, 50 and 100 ms and hold (OpenProcess)
+ * durations 0 and 5 ms: no read, no hold and no membership check ever starts at or after the 3000 ms deadline. r7
+ * (adversary 2354944c A2): a hold whose OpenProcess returns after the deadline starts no membership check and answers
+ * undecided, so the census is whole exactly when every pid's open returned before the deadline. */
+TEST(BatchWorkerPool, NoCensusStepStartsOnceTheSharedWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2999;
+    int holds = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    QVector<quint32> owed;
+    const bool whole = BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) { now = 3025; pids.append(9000); assigned = 1; return R::Whole; },
+        [&](quint32) { ++holds; return true; }, spent, owed);
+    ASSERT_TRUE(!whole);
+    ASSERT_EQ(0, holds);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int readMs : { 0, 1, 10, 25, 50, 100 })
+            for (int holdMs : { 0, 5 })
+                for (int n : { 1, 2, 4 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    QVector<quint32> sweptOwed;
+                    const bool sweptWhole = BatchWorkerPool::takeCensus(
+                        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                            if (now >= 3000) ++lateStarts;
+                            now += readMs;
+                            for (int i = 0; i < n; ++i) pids.append(9000 + 4 * i);
+                            assigned = n;
+                            return R::Whole;
+                        },
+                        [&](quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            now += holdMs; /* OpenProcess */
+                            if (spent()) return false; /* r7 (2354944c A2): no membership check after the deadline */
+                            if (now >= 3000) ++lateStarts;
+                            return true;
+                        },
+                        spent, sweptOwed);
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(start < 3000 && start + readMs + n * holdMs < 3000, sweptWhole);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 2 * 3, points);
+}
+
+/* r7, adversary 2354944c A2 (the json's input): stopAndWaitAll(3000), a whole census lists pid 9000, its hold begins at
+ * 2999 ms and OpenProcess returns a handle at 3025 ms. The hold starts no membership check and answers undecided, and
+ * the census is not whole. A3 (the json's input): a whole census lists root 8000 and encoder 9000; 9000 is still in the
+ * job but denies PROCESS_QUERY_LIMITED_INFORMATION (ERROR_ACCESS_DENIED, 5). A denied open is not proof of anything, so
+ * it is undecided and the census is not whole: the tree is never confirmed while 9000 may run. pidCheck's other
+ * answers: ERROR_INVALID_PARAMETER (87) is gone; an opened pid that IsProcessInJob places outside the job is residual
+ * r2; a membership that cannot be read is undecided. */
+TEST(BatchWorkerPool, AnUndecidedOrCutShortPidCheckLeavesTheCensusNotWhole)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    typedef BatchWorkerPool::PidCheck P;
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 5, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 87, false, false) == P::Gone);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(false, 8, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, true, false) == P::Other);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, false, false) == P::Undecided);
+    ASSERT_TRUE(BatchWorkerPool::pidCheck(true, 0, true, true) == P::Held);
+
+    const auto never = []() { return false; };
+    const auto both = [](quint32, QVector<quint32> &pids, quint32 &assigned) {
+        pids << 8000u << 9000u;
+        assigned = 2;
+        return R::Whole;
+    };
+    /* r8 (adversary 5e4e1ad5 A1/A2): the denied 9000 is owed, and a tree that owes a pid is not gone */
+    QVector<quint32> owed;
+    BatchWorkerPool::takeCensus(both, [](quint32 pid) {
+        return BatchWorkerPool::pidCheck(pid != 9000u, 5, pid != 9000u, true) != P::Undecided;
+    }, never, owed);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+    owed.clear();
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(both, [](quint32 pid) {
+        return BatchWorkerPool::pidCheck(pid != 9000u, 87, pid != 9000u, true) != P::Undecided;
+    }, never, owed));
+    ASSERT_TRUE(owed.isEmpty());
+
+    qint64 now = 2999;
+    int membershipChecks = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; return R::Whole; },
+        [&](quint32) {
+            now = 3025; /* OpenProcess returned */
+            if (spent()) return false;
+            ++membershipChecks;
+            return true;
+        },
+        spent, owed));
+    ASSERT_EQ(0, membershipChecks);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u); /* cut short: owed, never dropped */
+}
+
+/* r8, adversary f75cc0e5 A2 (the json's input): concurrency 1, a paused worker with one encoder is stopped. stop()'s kill
+ * census is whole (both handles held), the kill lands and both handles signal; only finish()'s redundant kill census
+ * fails, once (ERROR_NOT_ENOUGH_MEMORY). That later census re-lists a tree already held and killed, so the tree is not
+ * lost and its slot is given back. Property over every sequence of 1 to 5 kill census outcomes (whole or not), folded
+ * as killTree folds them: the tree is lost exactly when its first kill census did not end whole (the oracle), so a
+ * census that was not whole before any whole one still loses it (r7, adversary 1159b71c A2). */
+TEST(BatchWorkerPool, ALaterKillCensusThatFailsDoesNotLoseATreeAWholeOneHeld)
+{
+    const auto never = []() { return false; };
+    bool lost = BatchWorkerPool::killCensusLatch(false, false, true); /* stop(): whole */
+    lost = BatchWorkerPool::killCensusLatch(lost, true, false);      /* finish(): out of memory */
+    ASSERT_TRUE(!lost);
+    ASSERT_TRUE(BatchWorkerPool::treeGone(lost, false, false, QVector<void*>(), never));
+
+    int sequences = 0;
+    for (int length = 1; length <= 5; ++length)
+        for (int bits = 0; bits < (1 << length); ++bits)
+        {
+            bool sequenceLost = false;
+            bool earlierWhole = false;
+            for (int k = 0; k < length; ++k)
+            {
+                const bool thisWhole = ((bits >> k) & 1) != 0;
+                sequenceLost = BatchWorkerPool::killCensusLatch(sequenceLost, earlierWhole, thisWhole);
+                if (thisWhole) earlierWhole = true;
+            }
+            ASSERT_EQ((bits & 1) == 0, sequenceLost);
+            ++sequences;
+        }
+    ASSERT_EQ(2 + 4 + 8 + 16 + 32, sequences);
+}
+
+/* r8, adversary f75cc0e5 A3 (the json's input, the handle-wait sibling): stopAndWaitAll(3000), the tree probe's first
+ * zero-time handle wait starts at 2999 ms and returns signaled at 3025 ms with another handle queued. The wait is spent,
+ * so the second handle wait never starts and the members are not confirmed signaled. TB-01 sweep, through waitForTree
+ * with its own sleeps: a probe of n member waits (n = 1, 2, 4) whose first wait starts at every ms from 2900 to 3100 in
+ * 5 ms steps, each wait taking 0, 1, 10, 25, 50 or 100 ms, with every handle signaled or the last one not: no handle
+ * wait ever starts at or after the 3000 ms deadline, and the tree counts as gone exactly when every handle answered
+ * signaled before it. */
+TEST(BatchWorkerPool, NoHandleWaitStartsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2999;
+    int waits = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::membersSignaled(2, [&](int) { ++waits; now = 3025; return true; }, spent));
+    ASSERT_EQ(1, waits);
+    /* r8, advisory 5e4e1ad5 A5 (the json's input): nothing to wait for, but the wait is spent: not confirmed */
+    ASSERT_TRUE(!BatchWorkerPool::membersSignaled(0, [](int) { return false; }, []() { return true; }));
+    ASSERT_TRUE(BatchWorkerPool::membersSignaled(0, [](int) { return false; }, []() { return false; }));
+
+    const auto clock = [&]() { return now; };
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int waitMs : { 0, 1, 10, 25, 50, 100 })
+            for (int n : { 1, 2, 4 })
+                for (bool lastSignaled : { true, false })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    const bool gone = BatchWorkerPool::waitForTree(
+                        3000, clock,
+                        [&](const std::function<bool()> &probeSpent) {
+                            return BatchWorkerPool::membersSignaled(
+                                n,
+                                [&](int i) {
+                                    if (now >= 3000) ++lateStarts;
+                                    now += waitMs; /* WaitForSingleObject(h, 0) */
+                                    return lastSignaled || i < n - 1;
+                                },
+                                probeSpent);
+                        },
+                        [&](int ms) { now += ms; });
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(lastSignaled && start + n * waitMs < 3000, gone);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 3 * 2, points);
+}
+
+/* r8, adversary 5b052375 A2 (the json's input): concurrency 1, a paused tree of worker 8000 and encoder 9000. Only the
+ * first process-id list query of stop()'s kill census fails (ERROR_NOT_ENOUGH_MEMORY); the next one lists both. The
+ * census asks again inside its censusReads reads, so it ends whole, both are held, and the tree is not lost (it no longer
+ * holds the slot forever). The same for a pid whose check is undecided once (an OpenProcess that fails once): the census
+ * asks again and holds it. Property, against an oracle, over every sequence of censusReads attempts, each a Failed read,
+ * a Whole read with an undecided pid, a Short read or a Whole read with every pid decided: the census is whole exactly
+ * when the last read that listed the job was a Whole one (r10, adversary 8077d1a0 A2). Advisory 5b052375 A3 (the json's input): a read that starts at 2999 ms and returns
+ * Whole, listing nothing, at 3025 ms ended after the wait, so the census is not whole. TB-01 sweep: f failed reads
+ * (f = 0, 1, 3), then a Whole read listing one pid, the first read starting at every ms from 2900 to 3100 in 5 ms steps,
+ * each read taking 0, 1, 10, 25, 50 or 100 ms and the hold 0 or 5 ms: no read and no hold starts at or after the 3000 ms
+ * deadline, and the census is whole exactly when the hold returned before it. */
+TEST(BatchWorkerPool, AKillCensusAsksAgainAfterAReadOrPidCheckThatFailedOnce)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int reads = 0;
+    QVector<quint32> held;
+    QVector<quint32> owed;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            if (++reads == 1) return R::Failed;
+            pids << 8000u << 9000u;
+            assigned = 2;
+            return R::Whole;
+        },
+        [&](quint32 pid) { held.append(pid); return true; }, never, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_TRUE(held.contains(8000u) && held.contains(9000u));
+    const bool lost = BatchWorkerPool::killCensusLatch(false, false, true);
+    ASSERT_TRUE(BatchWorkerPool::treeGone(lost, !owed.isEmpty(), false, QVector<void*>(), never));
+
+    int opens = 0;
+    held.clear();
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u << 9000u; assigned = 2; return R::Whole; },
+        [&](quint32 pid) {
+            if (held.contains(pid)) return true;
+            if (pid == 9000u && ++opens == 1) return false; /* OpenProcess fails once: undecided */
+            held.append(pid);
+            return true;
+        },
+        never, owed));
+    ASSERT_TRUE(held.contains(9000u));
+    ASSERT_TRUE(owed.isEmpty());
+
+    /* r8 (adversary 5e4e1ad5 A1/A2): the oracle. r10 (adversary 8077d1a0 A2): whole = the last read that listed the job
+     * (kinds 1, 2 and 3) listed it whole (kinds 1 and 3); 7000, the undecided pid of kind 1, stays owed once listed, so it
+     * is owed at the end exactly when a kind 1 read came before the first kind 3 read (the census stops at a whole read
+     * that leaves nothing owed). */
+    int sequences = 0;
+    const int kinds = 4; /* 0 Failed, 1 Whole with an undecided pid, 2 Short, 3 Whole and decided */
+    int total = 1;
+    for (int k = 0; k < BatchWorkerPool::censusReads; ++k) total *= kinds;
+    for (int code = 0; code < total; ++code)
+    {
+        int attempt = 0;
+        bool oracle = false;
+        bool oracleOwed = false;
+        for (int k = 0, c = code; k < BatchWorkerPool::censusReads; ++k, c /= kinds)
+        {
+            const int kind = c % kinds;
+            if (kind == 1) oracle = oracleOwed = true;
+            if (kind == 2) oracle = false;
+            if (kind == 3)
+            {
+                oracle = true;
+                if (!oracleOwed) break;
+            }
+        }
+        QVector<quint32> sequenceOwed;
+        const bool whole = BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                int c = code;
+                for (int k = 0; k < attempt; ++k) c /= kinds;
+                const int kind = c % kinds;
+                ++attempt;
+                assigned = 1;
+                if (kind == 0) return R::Failed;
+                pids << (kind == 1 ? 7000u : 8000u);
+                return kind == 2 ? R::Short : R::Whole;
+            },
+            [](quint32 pid) { return pid != 7000u; }, never, sequenceOwed);
+        ASSERT_EQ(oracle, whole);
+        ASSERT_EQ(oracleOwed, sequenceOwed.contains(7000u));
+        ASSERT_TRUE(!sequenceOwed.contains(8000u));
+        ++sequences;
+    }
+    ASSERT_EQ(total, sequences);
+
+    qint64 now = 2999;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &, quint32 &assigned) { now = 3025; assigned = 0; return R::Whole; },
+        [](quint32) { return true; }, spent, owed));
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int readMs : { 0, 1, 10, 25, 50, 100 })
+            for (int holdMs : { 0, 5 })
+                for (int f : { 0, 1, 3 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    int sweptReads = 0;
+                    QVector<quint32> sweptOwed;
+                    const bool sweptWhole = BatchWorkerPool::takeCensus(
+                        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                            if (now >= 3000) ++lateStarts;
+                            now += readMs;
+                            assigned = 1;
+                            if (sweptReads++ < f) return R::Failed;
+                            pids << 9000u;
+                            return R::Whole;
+                        },
+                        [&](quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            now += holdMs; /* OpenProcess */
+                            return !spent();
+                        },
+                        spent, sweptOwed);
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(start + (f + 1) * readMs + holdMs < 3000, sweptWhole);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 6 * 2 * 3, points);
+}
+
+/* r8, adversary 5e4e1ad5 A1 (the json's input): a Whole read lists worker 8000 and encoder 9000; 8000 is held, 9000's
+ * open is denied; 9000 then leaves the job's list before it is signaled, so the next read lists only 8000. 9000 stays
+ * owed (it is checked again although no read lists it), and a tree that owes a pid is not gone, also with no active
+ * process. Only a check that decides it (its freed process object, ERROR_INVALID_PARAMETER) clears it; then the tree
+ * may go. A2 (the json's input): stop()'s whole census held only 8000; 9000, created after it, appears in all four reads
+ * of a later census and denies every open. It is owed, so the slot is held even after the job counts no active process.
+ * A3 (the json's input): only the first read's allocation throws std::bad_alloc; the census asks again and ends whole.
+ * A hold that throws leaves its pid owed. */
+TEST(BatchWorkerPool, APidACensusCouldNotDecideIsOwedUntilACheckDecidesIt)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    QVector<quint32> owed;
+    QVector<quint32> held;
+    bool freed = false; /* 9000's process object */
+    const auto hold = [&](quint32 pid) {
+        if (pid == 9000u) return freed; /* denied while its object lives; Gone (87) once freed */
+        if (!held.contains(pid)) held.append(pid);
+        return true;
+    };
+    int reads = 0;
+    const auto listing = [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+        pids << 8000u;
+        if (++reads == 1) pids << 9000u; /* 9000 then leaves the job's list, still unsignaled */
+        assigned = static_cast<quint32>(pids.size());
+        return R::Whole;
+    };
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(listing, hold, never, owed));
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+    /* a later census, the job counting no active process and listing nothing: 9000 is still checked */
+    const auto empty = [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; };
+    BatchWorkerPool::takeCensus(empty, hold, never, owed);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    freed = true;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(empty, hold, never, owed));
+    ASSERT_TRUE(owed.isEmpty());
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+
+    /* A2: a later census whose four reads all list the new, denied 9000 */
+    owed.clear();
+    freed = false;
+    int laterReads = 0;
+    BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            ++laterReads;
+            pids << 8000u << 9000u;
+            assigned = 2;
+            return R::Whole;
+        },
+        hold, never, owed);
+    ASSERT_EQ((int)BatchWorkerPool::censusReads, laterReads);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+
+    /* A3: the first read's allocation throws; a hold that throws leaves its pid owed */
+    owed.clear();
+    int allocations = 0;
+    bool threw = false;
+    bool whole = false;
+    try
+    {
+        whole = BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                if (++allocations == 1) throw std::bad_alloc();
+                pids << 8000u;
+                assigned = 1;
+                return R::Whole;
+            },
+            hold, never, owed);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(whole);
+    ASSERT_EQ(2, allocations);
+    ASSERT_TRUE(owed.isEmpty());
+
+    int holdCalls = 0;
+    threw = false;
+    try
+    {
+        BatchWorkerPool::takeCensus(
+            [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u; assigned = 1; return R::Whole; },
+            [&](quint32) -> bool { if (++holdCalls == 1) throw std::bad_alloc(); return true; }, never, owed);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(!threw);
+    ASSERT_EQ(2, holdCalls); /* owed after the throw, then checked again and decided */
+    ASSERT_TRUE(owed.isEmpty());
+}
+
+/* r9, adversary 9ca82620 A1 (the json's input): owed = [9000], the held root 8000 is signaled and the job counts no active
+ * process, every process-id list read fails (ERROR_NOT_ENOUGH_MEMORY, 8) and OpenProcess(9000) would answer
+ * ERROR_INVALID_PARAMETER (87, Gone). A failed read lists nothing, but the owed pid is still checked on that attempt, so
+ * 9000 is decided and the slot is given back. Sibling: a read that throws checks it too. Property, against an oracle, over
+ * every sequence of censusReads attempts, each a Failed read, a throwing read, a Short read or a Whole read (both listing
+ * the decided 8000), with the owed 7000 decided at its k-th check (k = 1 .. censusReads + 1): every attempt checks 7000
+ * while it is owed (min(k, censusReads) checks), it is owed at the end exactly when k > censusReads, and the census is
+ * whole exactly when the last attempt that listed the job (Short or Whole) read it whole (r10, adversary 8077d1a0 A2;
+ * a Whole read that leaves nothing owed ends the census). */
+TEST(BatchWorkerPool, AnOwedPidIsCheckedAgainOnAnAttemptWhoseReadFailed)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    QVector<quint32> owed;
+    owed << 9000u;
+    int reads = 0;
+    int checks = 0;
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &, quint32 &) { ++reads; return R::Failed; },
+        [&](quint32 pid) { ++checks; return pid == 9000u; /* 87: Gone */ }, never, owed));
+    ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
+    ASSERT_EQ(1, checks);
+    ASSERT_TRUE(owed.isEmpty());
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+
+    owed.clear();
+    owed << 9000u;
+    checks = 0;
+    BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &) -> R { throw std::bad_alloc(); },
+        [&](quint32) { ++checks; return true; }, never, owed);
+    ASSERT_EQ(1, checks);
+    ASSERT_TRUE(owed.isEmpty());
+
+    const int kinds = 4; /* 0 Failed, 1 throws, 2 Short, 3 Whole */
+    int total = 1;
+    for (int k = 0; k < BatchWorkerPool::censusReads; ++k) total *= kinds;
+    int points = 0;
+    for (int code = 0; code < total; ++code)
+        for (int decideAt = 1; decideAt <= BatchWorkerPool::censusReads + 1; ++decideAt)
+        {
+            bool oracleWhole = false;
+            for (int k = 0, c = code; k < BatchWorkerPool::censusReads; ++k, c /= kinds)
+            {
+                if (c % kinds == 2) oracleWhole = false;
+                if (c % kinds == 3) oracleWhole = true;
+                if (c % kinds == 3 && k + 1 >= decideAt) break; /* 7000 decided at this attempt's check: nothing owed */
+            }
+            int attempt = 0;
+            int checks7000 = 0;
+            QVector<quint32> sequenceOwed;
+            sequenceOwed << 7000u;
+            const bool whole = BatchWorkerPool::takeCensus(
+                [&](quint32, QVector<quint32> &pids, quint32 &assigned) -> R {
+                    int c = code;
+                    for (int k = 0; k < attempt; ++k) c /= kinds;
+                    ++attempt;
+                    assigned = 1;
+                    switch (c % kinds)
+                    {
+                    case 0: return R::Failed;
+                    case 1: throw std::bad_alloc();
+                    case 2: pids << 8000u; return R::Short;
+                    default: pids << 8000u; return R::Whole;
+                    }
+                },
+                [&](quint32 pid) { return pid != 7000u || ++checks7000 >= decideAt; }, never, sequenceOwed);
+            /* r11: a copy, never qMin's reference. qMin returns a const reference to its smaller argument; when that is the
+             * temporary (int)censusReads (decideAt >= censusReads), ASSERT_EQ's `const auto &` bound a reference to a
+             * temporary that died with the full expression, and the optimised build read 0 (expected=0, actual=4). */
+            const int expectedChecks7000 = qMin(decideAt, (int)BatchWorkerPool::censusReads);
+            ASSERT_EQ(expectedChecks7000, checks7000);
+            ASSERT_EQ(decideAt > BatchWorkerPool::censusReads, sequenceOwed.contains(7000u));
+            ASSERT_TRUE(!sequenceOwed.contains(8000u));
+            ASSERT_EQ(oracleWhole, whole);
+            ++points;
+        }
+    ASSERT_EQ(total * (BatchWorkerPool::censusReads + 1), points);
+}
+
+/* r9, adversary 9ca82620 A2 (the json's input): a prior whole kill census holds worker 8000; a later census lists encoder
+ * 9000 with nothing owed, and its own bookkeeping (check.append(9000)) throws std::bad_alloc before 9000 is owed. The job
+ * then counts no active process while 9000 may still run. A census whose bookkeeping throws may have dropped a listed pid,
+ * so the tree is lost (censusLost) and never confirmed gone, also after a later whole kill census (the latch keeps it); a
+ * census that does not throw leaves censusLost as it was. */
+TEST(BatchWorkerPool, ACensusWhoseBookkeepingThrowsLosesTheTree)
+{
+    const auto never = []() { return false; };
+    bool censusLost = BatchWorkerPool::killCensusLatch(false, false, true); /* the prior whole kill census */
+    ASSERT_TRUE(!censusLost);
+    const QVector<quint32> owed; /* 9000 never reached it */
+    bool threw = false;
+    bool whole = true;
+    try
+    {
+        whole = BatchWorkerPool::censusOrLost([]() -> bool { throw std::bad_alloc(); /* check.append(9000) */ }, censusLost);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(!whole);
+    ASSERT_TRUE(censusLost);
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(censusLost, !owed.isEmpty(), false, QVector<void*>(), never));
+    ASSERT_TRUE(BatchWorkerPool::killCensusLatch(censusLost, true, true));
+
+    bool kept = false;
+    ASSERT_TRUE(BatchWorkerPool::censusOrLost([]() { return true; }, kept));
+    ASSERT_TRUE(!kept);
+    ASSERT_TRUE(!BatchWorkerPool::censusOrLost([]() { return false; }, kept));
+    ASSERT_TRUE(!kept);
+}
+
+/* r9, adversary 9ca82620 A3 (the json's input): stopAndWaitAll(3000) starts a process-id list read at 2999 ms that returns
+ * Whole with [9000] at 3025 ms. Nothing more runs: no check list, no hold; 9000 is owed and the census is not whole.
+ * Sibling (the suffix recording): a read at 2990 ms lists 8000 and 9000, and 8000's hold returns at 3025 ms. No further
+ * hold starts and nothing is recorded after it: every pid of the attempt was owed before the first hold, so owed is
+ * [8000, 9000] as it was then. TB-01 sweep: a census whose read starts at every ms from 2900 to 3100 in 5 ms steps, reads
+ * of 0, 1, 10, 25, 50 and 100 ms, holds of 0 and 5 ms, n = 1, 2, 4 listed pids, and nothing or 7000 owed before it: no
+ * read and no hold starts at or after the 3000 ms deadline, and owed is exactly, by the oracle, what was owed before the
+ * read (a read that starts too late), that plus the read's pids (a read that ends too late), every pid of the attempt (a
+ * hold that starts or ends too late), or nothing (every hold returned in time, and the census is then whole). */
+TEST(BatchWorkerPool, NoCensusBookkeepingRunsOnceTheSharedWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2999;
+    int holds = 0;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    QVector<quint32> owed;
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) { now = 3025; pids << 9000u; assigned = 1; return R::Whole; },
+        [&](quint32) { ++holds; return true; }, spent, owed));
+    ASSERT_EQ(0, holds);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+
+    now = 2990;
+    owed.clear();
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u << 9000u; assigned = 2; return R::Whole; },
+        [&](quint32) { ++holds; now = 3025; return true; }, spent, owed));
+    ASSERT_EQ(1, holds);
+    ASSERT_TRUE(owed == QVector<quint32>() << 8000u << 9000u);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int readMs : { 0, 1, 10, 25, 50, 100 })
+            for (int holdMs : { 0, 5 })
+                for (int n : { 1, 2, 4 })
+                    for (bool owedBefore : { false, true })
+                    {
+                        QVector<quint32> before;
+                        if (owedBefore) before << 7000u;
+                        QVector<quint32> listed;
+                        for (int i = 0; i < n; ++i) listed << quint32(9000 + 4 * i);
+                        QVector<quint32> expected;
+                        bool expectedWhole = false;
+                        if (start >= 3000) expected = before;
+                        else if (start + readMs >= 3000) expected = before + listed;
+                        else if (start + readMs + (before.size() + n) * holdMs >= 3000) expected = before + listed;
+                        else expectedWhole = true;
+
+                        now = start;
+                        int lateStarts = 0;
+                        QVector<quint32> sweptOwed = before;
+                        const bool sweptWhole = BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                if (now >= 3000) ++lateStarts;
+                                now += readMs;
+                                pids = listed;
+                                assigned = quint32(n);
+                                return R::Whole;
+                            },
+                            [&](quint32) {
+                                if (now >= 3000) ++lateStarts;
+                                now += holdMs; /* OpenProcess and IsProcessInJob */
+                                return true;
+                            },
+                            spent, sweptOwed);
+                        ASSERT_EQ(0, lateStarts);
+                        ASSERT_TRUE(sweptOwed == expected);
+                        ASSERT_EQ(expectedWhole, sweptWhole);
+                        ++points;
+                    }
+    ASSERT_EQ(41 * 6 * 2 * 3 * 2, points);
+}
+
+namespace {
+/* r9, adversary e59820bd A1: a census whose copy throws std::bad_alloc, the allocation libstdc++'s std::function makes for a
+ * callable over 16 bytes (trackMembers' census captures four references) */
+struct CensusWhoseCopyThrows
+{
+    bool *ran;
+    explicit CensusWhoseCopyThrows(bool *r) : ran(r) {}
+    CensusWhoseCopyThrows(const CensusWhoseCopyThrows &other) : ran(other.ran) { throw std::bad_alloc(); }
+    bool operator()() const { *ran = true; return true; }
+};
+} // namespace
+
+/* r9, adversary e59820bd A1 (the json's input, at the seam): closing the window runs a census whose setup allocation fails
+ * (std::bad_alloc while the census callable is copied into a std::function, before censusOrLost's try). Nothing reaches
+ * the kill or the shutdown: censusOrLost takes the census as it is, without a copy, and runs it. */
+TEST(BatchWorkerPool, SettingUpACensusThrowsNothingIntoAKillOrAShutdown)
+{
+    bool ran = false;
+    bool censusLost = false;
+    bool threw = false;
+    bool whole = false;
+    const CensusWhoseCopyThrows census(&ran);
+    try
+    {
+        whole = BatchWorkerPool::censusOrLost(census, censusLost);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(!threw);
+    ASSERT_TRUE(ran);
+    ASSERT_TRUE(whole);
+    ASSERT_TRUE(!censusLost);
+}
+
+/* r9, adversary e59820bd A2 (the json's input): stopAndWaitAll(3000), a whole read lists unheld encoder 9000, OpenProcess
+ * returns its handle at 2998 ms, IsProcessInJob starts at 2998 ms and answers TRUE (in the job) at 3025 ms. That check
+ * ended after the wait, so nothing joins the tree's members, the handle is closed and the pid is not decided (it stays
+ * owed). A4 (the hold sibling): the held-pid lookup starts at 2999 ms and misses at 3001 ms; no OpenProcess starts. TB-01
+ * sweep: a check starting at every ms from 2900 to 3100 in 5 ms steps, lookups of 0, 1 and 10 ms, opens of 0, 1, 10 and
+ * 25 ms and membership reads of 0, 1, 10, 25 and 50 ms: no open, no membership read and no keep starts at or after the
+ * 3000 ms deadline, the pid joins the members exactly when its membership read returned before it, and every handle
+ * opened and not kept is closed. */
+TEST(BatchWorkerPool, NoPidCheckStepRunsOnceTheSharedWaitIsSpent)
+{
+    qint64 now = 2998;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int opens = 0;
+    int kept = 0;
+    int closed = 0;
+    void *const handle = reinterpret_cast<void *>(quintptr(0x9000));
+    const auto open = [&](quint32, unsigned long &error) -> void * { ++opens; error = 0; return handle; };
+    const auto lateMembership = [&](void *, bool &in) { now = 3025; in = true; return true; };
+    const auto close = [&](void *) { ++closed; };
+    const auto keep = [&](void *, quint32) { ++kept; };
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(9000u, [](quint32) { return false; }, open, lateMembership, close, keep, spent));
+    ASSERT_EQ(0, kept);
+    ASSERT_EQ(1, closed);
+
+    now = 2999;
+    opens = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(9000u, [&](quint32) { now = 3001; return false; }, open, lateMembership, close,
+                                          keep, spent));
+    ASSERT_EQ(0, opens);
+
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int lookupMs : { 0, 1, 10 })
+            for (int openMs : { 0, 1, 10, 25 })
+                for (int membershipMs : { 0, 1, 10, 25, 50 })
+                {
+                    now = start;
+                    int lateStarts = 0;
+                    int sweptOpens = 0;
+                    int sweptKept = 0;
+                    int sweptClosed = 0;
+                    const bool decided = BatchWorkerPool::holdPid(
+                        9000u,
+                        [&](quint32) { now += lookupMs; return false; },
+                        [&](quint32, unsigned long &error) -> void * {
+                            if (now >= 3000) ++lateStarts;
+                            ++sweptOpens;
+                            now += openMs;
+                            error = 0;
+                            return handle;
+                        },
+                        [&](void *, bool &in) {
+                            if (now >= 3000) ++lateStarts;
+                            now += membershipMs;
+                            in = true;
+                            return true;
+                        },
+                        [&](void *) { ++sweptClosed; },
+                        [&](void *, quint32) {
+                            if (now >= 3000) ++lateStarts;
+                            ++sweptKept;
+                        },
+                        spent);
+                    const bool inTime = start + lookupMs + openMs + membershipMs < 3000;
+                    ASSERT_EQ(0, lateStarts);
+                    ASSERT_EQ(inTime, decided);
+                    ASSERT_EQ(inTime ? 1 : 0, sweptKept);
+                    ASSERT_EQ(sweptOpens - sweptKept, sweptClosed);
+                    ++points;
+                }
+    ASSERT_EQ(41 * 3 * 4 * 5, points);
+}
+
+/* r9, adversary e59820bd A3 (the json's input): a Short read lists the first 64 of 4096 assigned pids, the next read lists
+ * all 4096 and returns at 2998 ms, nothing owed. Uniting them (the owed, then what the read listed, without repeats) asks
+ * spent() before every pid it adds, so a deadline that passes during the union stops it at the next pid; here it does not
+ * pass, and the union asks at least 4096 times before the first hold. Sibling (the final bookkeeping): owed [8000, 9000],
+ * hold(8000) decided and hold(9000) not, both in time: spent() is asked again after the last hold's own check and before
+ * owed is published as [9000]. */
+TEST(BatchWorkerPool, TheCensusAsksTheDeadlineBeforeEachUnionStepAndBeforeItPublishes)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2990;
+    int queries = 0;
+    const auto spent = [&]() { ++queries; return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int reads = 0;
+    int queriesBeforeFirstHold = -1;
+    QVector<quint32> owed;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            assigned = 4096;
+            const quint32 n = qMin<quint32>(capacity, 4096u);
+            for (quint32 i = 0; i < n; ++i) pids << 10000u + 4u * i;
+            if (reads == 2)
+            {
+                now = 2998;
+                queries = 0;
+            }
+            return n < 4096u ? R::Short : R::Whole;
+        },
+        [&](quint32) {
+            if (reads == 2 && queriesBeforeFirstHold < 0) queriesBeforeFirstHold = queries;
+            return true;
+        },
+        spent, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_TRUE(queriesBeforeFirstHold >= 4096);
+    ASSERT_TRUE(owed.isEmpty());
+
+    now = 2990;
+    owed.clear();
+    owed << 8000u << 9000u;
+    bool lastHoldReturned = false;
+    int queriesBeforePublish = 0;
+    const QVector<quint32> both = QVector<quint32>() << 8000u << 9000u;
+    const auto watching = [&]() {
+        if (lastHoldReturned && owed == both) ++queriesBeforePublish;
+        return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0;
+    };
+    BatchWorkerPool::takeCensus(
+        [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; },
+        [&](quint32 pid) {
+            if (pid == 9000u) lastHoldReturned = true;
+            return pid == 8000u;
+        },
+        watching, owed);
+    ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    ASSERT_TRUE(queriesBeforePublish >= 2);
+}
+
+/* r9, adversary 58774617 A3 (the json's input): the first read is Short (64 of 4096 assigned), the second asks with
+ * capacity 8192, and the read's own setup (its native buffer) takes the wait. The census, not the read, gives the list
+ * room for capacity pids, before it asks spent() and calls the read, so no setup of the list starts inside the read
+ * after the deadline and collecting a list never allocates: every read is handed a list with room for its capacity. */
+TEST(BatchWorkerPool, TheCensusGivesEachReadRoomForEveryPidItMayList)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    QVector<quint32> owed;
+    int reads = 0;
+    int roomy = 0;
+    ASSERT_TRUE(BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            if (pids.capacity() >= static_cast<qsizetype>(capacity)) ++roomy;
+            assigned = 4096;
+            const quint32 n = qMin<quint32>(capacity, 4096u);
+            for (quint32 i = 0; i < n; ++i) pids << 10000u + 4u * i;
+            return n < 4096u ? R::Short : R::Whole;
+        },
+        [](quint32) { return true; }, never, owed));
+    ASSERT_EQ(2, reads);
+    ASSERT_EQ(2, roomy);
+}
+
+/* r9, adversary 58774617 A2 (the json's input): pid 9000 opens at 2997 ms, its membership read answers "in the job" at
+ * 2999 ms, and keeping its handle returns at 3025 ms. The check ended after the wait, so it does not count as decided (the
+ * pid stays owed; what keep recorded is a live member's handle, held until closeTree). Advisory 58774617 A4: a membership
+ * read that throws closes the opened handle before the exception leaves holdPid. */
+TEST(BatchWorkerPool, APidCheckWhoseKeepEndsAfterTheWaitIsNotDecided)
+{
+    qint64 now = 2997;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    void *const handle = reinterpret_cast<void *>(quintptr(0x9000));
+    int kept = 0;
+    int closed = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(
+        9000u, [](quint32) { return false; },
+        [&](quint32, unsigned long &error) -> void * { error = 0; return handle; },
+        [&](void *, bool &in) { now = 2999; in = true; return true; },
+        [&](void *) { ++closed; },
+        [&](void *, quint32) { ++kept; now = 3025; },
+        spent));
+    ASSERT_EQ(1, kept);
+
+    now = 2990;
+    closed = 0;
+    bool threw = false;
+    try
+    {
+        BatchWorkerPool::holdPid(
+            9000u, [](quint32) { return false; },
+            [&](quint32, unsigned long &error) -> void * { error = 0; return handle; },
+            [](void *, bool &) -> bool { throw std::bad_alloc(); },
+            [&](void *) { ++closed; },
+            [&](void *, quint32) { ++kept; },
+            spent);
+    }
+    catch (...)
+    {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+    ASSERT_EQ(1, closed);
+}
+
+namespace {
+/* r10, adversary cb701453 A1: trackMembers' hold captures three values (24 bytes), so turning it into a std::function
+ * allocates in libstdc++. This hold's copy throws std::bad_alloc the way that allocation can, once. */
+struct HoldWhoseCopyThrows
+{
+    int *copies;
+    explicit HoldWhoseCopyThrows(int *c) : copies(c) {}
+    HoldWhoseCopyThrows(const HoldWhoseCopyThrows &other) : copies(other.copies) { ++*copies; throw std::bad_alloc(); }
+    bool operator()(quint32) const { return true; }
+};
+/* the read sibling: a read whose copy throws, listing worker 8000 and encoder 9000 whole */
+struct ReadWhoseCopyThrows
+{
+    int *copies;
+    explicit ReadWhoseCopyThrows(int *c) : copies(c) {}
+    ReadWhoseCopyThrows(const ReadWhoseCopyThrows &other) : copies(other.copies) { ++*copies; throw std::bad_alloc(); }
+    BatchWorkerPool::CensusRead operator()(quint32, QVector<quint32> &pids, quint32 &assigned) const
+    {
+        pids << 8000u << 9000u;
+        assigned = 2;
+        return BatchWorkerPool::CensusRead::Whole;
+    }
+};
+} // namespace
+
+/* r10, adversary cb701453 A1 (the json's input): a paused job runs worker 8000 and encoder 9000, and only the allocation
+ * that turns the census's hold into a std::function throws std::bad_alloc. Nothing has been read, so nothing may be lost:
+ * the census hands read and hold to takeCensus by reference (a std::function made from a std::reference_wrapper never
+ * throws), never copies either, and ends whole with both decided. Both processes then end, the next census lists nothing
+ * whole, and the tree is gone, so the slot is freed. The read sibling: a read whose copy throws, the same. */
+TEST(BatchWorkerPool, ACensusWhoseSetupFailsOnceDoesNotLoseTheTree)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    const auto nothingListed = [](quint32, QVector<quint32> &, quint32 &assigned) { assigned = 0; return R::Whole; };
+    for (int sibling = 0; sibling < 2; ++sibling)
+    {
+        int copies = 0;
+        bool censusLost = false;
+        QVector<quint32> owed;
+        bool threw = false;
+        bool whole = false;
+        try
+        {
+            if (sibling == 0)
+                whole = BatchWorkerPool::censusOf(
+                    [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 8000u << 9000u; assigned = 2; return R::Whole; },
+                    HoldWhoseCopyThrows(&copies), never, owed, censusLost);
+            else
+                whole = BatchWorkerPool::censusOf(ReadWhoseCopyThrows(&copies), [](quint32) { return true; }, never, owed,
+                                                  censusLost);
+        }
+        catch (...)
+        {
+            threw = true;
+        }
+        ASSERT_TRUE(!threw);
+        ASSERT_EQ(0, copies);
+        ASSERT_TRUE(whole);
+        ASSERT_TRUE(!censusLost);
+        ASSERT_TRUE(owed.isEmpty());
+        ASSERT_TRUE(BatchWorkerPool::censusOf(nothingListed, [](quint32) { return true; }, never, owed, censusLost));
+        ASSERT_TRUE(BatchWorkerPool::treeGone(censusLost, !owed.isEmpty(), false, QVector<void*>(), never));
+    }
+}
+
+/* r10, adversary cb701453 A1 (the class): nothing the census records after its read allocates, so an allocation that fails
+ * once fails a read that is asked again (before anything is read), never a census that may have dropped a listed pid.
+ * Every attempt gives owed (a late read's hand-over), the union and the undecided room for every pid it may hold, before it
+ * asks spent() and reads: seen from the read (owed's own room), from each hold (owed is then the union) and after the
+ * census (owed is then the undecided). Swept over 0, 1 and 3 pids owed before, Whole reads of 1, 2 and 64 pids and a Short
+ * read of 64 of 100 assigned, and holds that decide every pid, none, or every other one. owed ends exactly as the oracle
+ * says: the undecided, the owed first, then what was listed, without repeats. */
+TEST(BatchWorkerPool, TheCensusRecordsNothingAfterItsReadThatCouldAllocate)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int points = 0;
+    for (int before : { 0, 1, 3 })
+        for (int n : { 1, 2, 64, 100 })
+            for (int decide : { 0, 1, 2 })
+            {
+                const auto decides = [decide](quint32 pid) { return decide == 0 || (decide == 2 && (pid / 4u) % 2u == 0u); };
+                QVector<quint32> owed;
+                QVector<quint32> expected;
+                for (int i = 0; i < before; ++i)
+                {
+                    const quint32 pid = quint32(7000 + 4 * i);
+                    owed << pid;
+                    if (!decides(pid)) expected << pid;
+                }
+                for (int i = 0; i < n; ++i)
+                {
+                    const quint32 pid = quint32(9000 + 4 * i);
+                    if (!decides(pid) && !expected.contains(pid)) expected << pid;
+                }
+                qsizetype need = 0;
+                int roomless = 0;
+                BatchWorkerPool::takeCensus(
+                    [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+                        need = owed.size() + qsizetype(capacity);
+                        if (owed.capacity() < need) ++roomless;
+                        assigned = quint32(n);
+                        const quint32 m = qMin<quint32>(capacity, quint32(n));
+                        for (quint32 i = 0; i < m; ++i) pids << quint32(9000 + 4 * i);
+                        return m < quint32(n) ? R::Short : R::Whole;
+                    },
+                    [&](quint32 pid) {
+                        if (owed.capacity() < need) ++roomless;
+                        return decides(pid);
+                    },
+                    never, owed);
+                if (owed.capacity() < need) ++roomless;
+                ASSERT_EQ(0, roomless);
+                ASSERT_TRUE(owed == expected);
+                ++points;
+            }
+    ASSERT_EQ(3 * 4 * 3, points);
+}
+
+/* r10, adversary 8077d1a0 A1 (the json's input): stopAndWaitAll(3000), one child, nothing owed; the first pids.reserve(64)
+ * starts at 2999 ms and returns at 3025 ms. No further setup step starts: spent() is asked before each reserve, so owed's
+ * reserve does not run (owed keeps its capacity) and nothing is read. TB-01 sweep over the query at which the deadline is
+ * first seen (the 1st to the 60th), nothing or 7000 owed before, reads listing 1 or 2 pids: once spent() has said true, no
+ * read, no hold and no reserve of owed starts (owed's capacity is what it was at that query), and owed is what was owed
+ * before, that plus what was listed, or the undecided (nothing here: every hold decides). At least five queries (the top,
+ * one before each of the three reserves of owed, the union and the undecided, and one after the setup) precede the read. */
+TEST(BatchWorkerPool, NoCensusSetupStepStartsOnceTheSharedWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        int queries = 0;
+        int reads = 0;
+        QVector<quint32> owed;
+        const qsizetype capacityBefore = owed.capacity();
+        ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) { ++reads; pids << 9000u; assigned = 1; return R::Whole; },
+            [](quint32) { return true; },
+            [&]() { return ++queries >= 2; /* the wait passed during pids.reserve(64) */ }, owed));
+        ASSERT_EQ(0, reads);
+        ASSERT_EQ(capacityBefore, owed.capacity());
+        ASSERT_TRUE(owed.isEmpty());
+    }
+    {
+        int queries = 0;
+        int queriesBeforeRead = -1;
+        QVector<quint32> owed;
+        ASSERT_TRUE(BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                if (queriesBeforeRead < 0) queriesBeforeRead = queries;
+                pids << 9000u;
+                assigned = 1;
+                return R::Whole;
+            },
+            [](quint32) { return true; }, [&]() { ++queries; return false; }, owed));
+        ASSERT_TRUE(queriesBeforeRead >= 5);
+    }
+    int points = 0;
+    for (int flipAt = 1; flipAt <= 60; ++flipAt)
+        for (bool owedBefore : { false, true })
+            for (int n : { 1, 2 })
+            {
+                QVector<quint32> before;
+                if (owedBefore) before << 7000u;
+                QVector<quint32> listed;
+                for (int i = 0; i < n; ++i) listed << quint32(9000 + 4 * i);
+                QVector<quint32> owed = before;
+                owed.detach();
+                int queries = 0;
+                int lateSteps = 0;
+                bool flipped = false;
+                qsizetype capacityAtFlip = -1;
+                const bool whole = BatchWorkerPool::takeCensus(
+                    [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                        if (flipped) ++lateSteps;
+                        pids << listed;
+                        assigned = quint32(n);
+                        return R::Whole;
+                    },
+                    [&](quint32) {
+                        if (flipped) ++lateSteps;
+                        return true;
+                    },
+                    [&]() {
+                        if (++queries >= flipAt && !flipped)
+                        {
+                            flipped = true;
+                            capacityAtFlip = owed.capacity();
+                        }
+                        return flipped;
+                    },
+                    owed);
+                ASSERT_EQ(0, lateSteps);
+                if (flipped) ASSERT_EQ(capacityAtFlip, owed.capacity());
+                ASSERT_TRUE(owed == before || owed == before + listed || owed.isEmpty());
+                ASSERT_EQ(!flipped, whole);
+                ++points;
+            }
+    ASSERT_EQ(60 * 2 * 2, points);
+}
+
+/* r10, advisory 8077d1a0 A4 (the json's input): owed = [8000] with room reserved for 65 pids and a live shared copy (the
+ * flag Qt keeps for a reserved list makes a later reserve keep sharing); a Whole read of [9000] ends at 3025 ms. Handing
+ * 9000 to owed must not allocate, so owed is the census's own (detached) list before the read. */
+TEST(BatchWorkerPool, ALateReadsHandOverNeverSharesOwed)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    qint64 now = 2990;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    QVector<quint32> owed;
+    owed.reserve(65);
+    owed << 8000u;
+    const QVector<quint32> copy = owed;
+    bool detachedAtRead = false;
+    ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+        [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            detachedAtRead = owed.isDetached();
+            pids << 9000u;
+            assigned = 1;
+            now = 3025;
+            return R::Whole;
+        },
+        [](quint32) { return true; }, spent, owed));
+    ASSERT_TRUE(detachedAtRead);
+    ASSERT_TRUE(owed == QVector<quint32>() << 8000u << 9000u);
+    ASSERT_TRUE(copy == QVector<quint32>() << 8000u);
+}
+
+/* r10, adversary 8077d1a0 A2 (the json's input): the first kill census reads Whole (2 of 64: worker 8000 and encoder
+ * 9000, whose open is denied once, so the job is asked again), then Short three times as the tree grows (65 of 64, 131 of
+ * 130, 263 of 262; the last leaves out 12000, which already runs). A later Short read proves the list the earlier Whole
+ * one gave is no longer whole, so the census is not whole: the first kill census then loses the tree (killCensusLatch)
+ * and it is never confirmed gone, though accounting reads zero and every held handle is signaled while 12000 runs. A
+ * census is whole only when its last read that listed the job, Whole or Short, was Whole (a Failed read lists nothing). */
+TEST(BatchWorkerPool, AShortReadAfterAWholeOneLeavesTheCensusNotWhole)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int reads = 0;
+    int opens9000 = 0;
+    QVector<quint32> owed;
+    bool listed12000 = false;
+    const bool whole = BatchWorkerPool::takeCensus(
+        [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            ++reads;
+            if (reads == 1)
+            {
+                pids << 8000u << 9000u;
+                assigned = 2;
+                return R::Whole;
+            }
+            assigned = capacity + 1;
+            pids << 8000u << 9000u;
+            for (quint32 i = 0; pids.size() < qsizetype(capacity); ++i)
+                if (10000u + 4u * i != 12000u) pids << 10000u + 4u * i;
+            listed12000 = listed12000 || pids.contains(12000u);
+            return R::Short;
+        },
+        [&](quint32 pid) { return pid != 9000u || ++opens9000 > 1; }, never, owed);
+    ASSERT_EQ((int)BatchWorkerPool::censusReads, reads);
+    ASSERT_TRUE(!listed12000);
+    ASSERT_TRUE(!whole);
+    const bool lost = BatchWorkerPool::killCensusLatch(false, false, whole);
+    ASSERT_TRUE(lost);
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(lost, !owed.isEmpty(), false, QVector<void*>(), never));
+
+    /* the rule, over every sequence of censusReads reads, each Failed, Short (8000), Whole listing 8000 and the never
+     * decided 7000, or Whole listing 8000 alone: whole exactly when the last read that listed the job was Whole (a Whole
+     * read that leaves nothing owed ends the census; 7000, once listed, stays owed) */
+    const int kinds = 4; /* 0 Failed, 1 Short, 2 Whole with 7000 undecided, 3 Whole */
+    int total = 1;
+    for (int k = 0; k < BatchWorkerPool::censusReads; ++k) total *= kinds;
+    int sequences = 0;
+    for (int code = 0; code < total; ++code)
+    {
+        bool oracle = false;
+        bool owes7000 = false;
+        for (int k = 0, c = code; k < BatchWorkerPool::censusReads; ++k, c /= kinds)
+        {
+            const int kind = c % kinds;
+            if (kind == 1) oracle = false;
+            if (kind == 2) oracle = owes7000 = true;
+            if (kind == 3)
+            {
+                oracle = true;
+                if (!owes7000) break;
+            }
+        }
+        int attempt = 0;
+        QVector<quint32> sequenceOwed;
+        const bool sequenceWhole = BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                int c = code;
+                for (int k = 0; k < attempt; ++k) c /= kinds;
+                ++attempt;
+                const int kind = c % kinds;
+                assigned = kind == 2 ? 2 : 1;
+                if (kind == 0) return R::Failed;
+                pids << 8000u;
+                if (kind == 2) pids << 7000u;
+                return kind == 1 ? R::Short : R::Whole;
+            },
+            [](quint32 pid) { return pid != 7000u; }, never, sequenceOwed);
+        ASSERT_EQ(oracle, sequenceWhole);
+        ++sequences;
+    }
+    ASSERT_EQ(total, sequences);
+}
+
+/* r11, adversary f6ae05a8 A2 (the json's input): stopAndWaitAll(3000), pid 9000 confirmed (Held) at 2998 ms, both member
+ * lists empty; the handle's append starts at 2999 ms and returns at 3025 ms. The pid's append does not start: keepMember
+ * asks spent() before each append, takes the handle back out and closes it, and holdPid answers not decided, so 9000 stays
+ * owed and the census is not whole. The clock is a seam: it reads 3025 ms from the moment the step it names has ended.
+ * TB-01 sweep over the step during which the wait passes (before the keep, the handle's append, the pid's append, never)
+ * and the members already held (0, 1, 5): no append starts once spent() has said true, a pid is recorded exactly when its
+ * handle is, and a handle that is not kept is closed once. */
+TEST(BatchWorkerPool, AKeepWhoseHandleAppendEndsAfterTheWaitStartsNoPidAppend)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    void *const handle = reinterpret_cast<void *>(quintptr(0x9000));
+    {
+        QVector<void *> members;
+        QVector<quint32> memberPids;
+        bool late = false;
+        const auto spent = [&]() {
+            if (!members.isEmpty()) late = true; /* the handle's append ended at 3025 ms */
+            return BatchWorkerPool::treeWaitBudgetMs(3000, late ? 3025 : 2998) <= 0;
+        };
+        int closed = 0;
+        QVector<quint32> owed;
+        const bool whole = BatchWorkerPool::takeCensus(
+            [](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; return R::Whole; },
+            [&](quint32 pid) {
+                return BatchWorkerPool::holdPid(
+                    pid, [&](quint32 p) { return memberPids.contains(p); },
+                    [&](quint32, unsigned long &error) -> void * { error = 0; return handle; },
+                    [](void *, bool &in) { in = true; return true; }, [&](void *) { ++closed; },
+                    [&](void *h, quint32 p) {
+                        BatchWorkerPool::keepMember(members, memberPids, h, p, [&](void *) { ++closed; }, spent);
+                    },
+                    spent);
+            },
+            spent, owed);
+        ASSERT_TRUE(memberPids.isEmpty());
+        ASSERT_TRUE(members.isEmpty());
+        ASSERT_EQ(1, closed);
+        ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+        ASSERT_TRUE(!whole);
+    }
+    int points = 0;
+    for (int crossAt = 0; crossAt < 4; ++crossAt) /* 0 before the keep, 1 the handle's append, 2 the pid's append, 3 never */
+        for (int pre : { 0, 1, 5 })
+        {
+            QVector<void *> members;
+            QVector<quint32> memberPids;
+            for (int i = 0; i < pre; ++i)
+            {
+                members << reinterpret_cast<void *>(quintptr(0x1000 + 4 * i));
+                memberPids << quint32(1000 + 4 * i);
+            }
+            bool late = crossAt == 0;
+            int queries = 0;
+            int queriesWhenLate = -1;
+            const auto spent = [&]() {
+                ++queries;
+                if (crossAt == 1 && members.size() > pre) late = true;
+                if (crossAt == 2 && memberPids.size() > pre) late = true;
+                if (late && queriesWhenLate < 0) queriesWhenLate = queries;
+                return late;
+            };
+            int closed = 0;
+            BatchWorkerPool::keepMember(members, memberPids, handle, 9000u, [&](void *h) { ASSERT_TRUE(h == handle); ++closed; },
+                                        spent);
+            const bool kept = crossAt >= 2; /* the oracle: spent() said false before each append that ran */
+            ASSERT_EQ(members.size(), memberPids.size());
+            ASSERT_EQ(qsizetype(pre + (kept ? 1 : 0)), members.size());
+            ASSERT_EQ(kept ? 0 : 1, closed);
+            if (kept) ASSERT_TRUE(members.last() == handle && memberPids.last() == 9000u);
+            for (int i = 0; i < pre; ++i) ASSERT_EQ(quint32(1000 + 4 * i), memberPids.at(i));
+            if (!kept) ASSERT_EQ(queries, queriesWhenLate); /* nothing was asked, so nothing started, after the first true */
+            ++points;
+        }
+    ASSERT_EQ(4 * 3, points);
+}
+
+/* r11, adversary f6ae05a8 A2 sibling (takeCensus's setup, owed.detach() then owed.reserve()): owed = [7000] shared with a
+ * live copy; spent() says false before the detach, and the detach (an allocation) returns after the wait. owed's reserve
+ * does not start: spent() is asked between the two, so owed keeps the capacity the detach gave it, and nothing is read.
+ * TB-01 sweep over the setup step during which the wait passes (the detach, owed's reserve, never), owed before (1 or 3
+ * pids) and the read listing 1 or 2: no setup step and no read starts after it, and owed is what it was. */
+TEST(BatchWorkerPool, ACensusSetupWhoseDetachEndsAfterTheWaitStartsNoReserve)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int points = 0;
+    for (int crossAt = 0; crossAt < 3; ++crossAt) /* 0 the detach, 1 owed's reserve, 2 never */
+        for (int before : { 1, 3 })
+            for (int n : { 1, 2 })
+            {
+                QVector<quint32> owed;
+                for (int i = 0; i < before; ++i) owed << quint32(7000 + 4 * i);
+                const QVector<quint32> copy = owed; /* shared, so the census's detach allocates */
+                const qsizetype most = owed.size() + qsizetype(BatchWorkerPool::censusFirstCapacity);
+                ASSERT_TRUE(owed.capacity() < most);
+                bool late = false;
+                const auto spent = [&]() {
+                    if (crossAt == 0 && owed.isDetached()) late = true;
+                    if (crossAt == 1 && owed.capacity() >= most) late = true;
+                    return late;
+                };
+                int reads = 0;
+                const bool whole = BatchWorkerPool::takeCensus(
+                    [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                        ++reads;
+                        for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+                        assigned = quint32(n);
+                        return R::Whole;
+                    },
+                    [](quint32) { return true; }, spent, owed);
+                if (crossAt == 2)
+                {
+                    ASSERT_EQ(1, reads);
+                    ASSERT_TRUE(whole);
+                    ASSERT_TRUE(owed.isEmpty());
+                }
+                else
+                {
+                    ASSERT_EQ(0, reads);
+                    ASSERT_TRUE(!whole);
+                    ASSERT_TRUE(owed == copy);
+                }
+                if (crossAt == 0) ASSERT_TRUE(owed.capacity() < most); /* owed's reserve never started */
+                ++points;
+            }
+    ASSERT_EQ(3 * 2 * 2, points);
+}
+
+/* r11, advisory f6ae05a8 A3 (the json's input): holdPid(9000) at 2999 ms, not held; OpenProcess advances to 3025 ms and
+ * fails with ERROR_INVALID_PARAMETER (87). That open ended after the wait, so it decides nothing (the pid stays owed), as
+ * an open that returns a handle late already did. TB-01 sweep: an open starting at every ms from 2900 to 3100 in 5 ms
+ * steps, opens of 0, 1, 10 and 25 ms, failing with 87 (Gone) or 5 (access denied, undecided): the pid is decided exactly
+ * when the open returned before the 3000 ms deadline and said Gone; no handle is ever closed (none was opened). */
+TEST(BatchWorkerPool, APidCheckWhoseFailedOpenEndsAfterTheWaitIsNotDecided)
+{
+    qint64 now = 2999;
+    const auto spent = [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; };
+    int closed = 0;
+    int kept = 0;
+    ASSERT_TRUE(!BatchWorkerPool::holdPid(
+        9000u, [](quint32) { return false; },
+        [&](quint32, unsigned long &error) -> void * { now = 3025; error = 87; return nullptr; },
+        [](void *, bool &in) { in = true; return true; }, [&](void *) { ++closed; }, [&](void *, quint32) { ++kept; },
+        spent));
+    ASSERT_EQ(0, closed);
+    ASSERT_EQ(0, kept);
+    int points = 0;
+    for (qint64 start = 2900; start <= 3100; start += 5)
+        for (int openMs : { 0, 1, 10, 25 })
+            for (unsigned long openError : { 87ul, 5ul })
+            {
+                now = start;
+                int opens = 0;
+                const bool decided = BatchWorkerPool::holdPid(
+                    9000u, [](quint32) { return false; },
+                    [&](quint32, unsigned long &error) -> void * {
+                        ++opens;
+                        now += openMs;
+                        error = openError;
+                        return nullptr;
+                    },
+                    [](void *, bool &in) { in = true; return true; }, [&](void *) { ++closed; },
+                    [&](void *, quint32) { ++kept; }, spent);
+                ASSERT_EQ(start < 3000 ? 1 : 0, opens);
+                ASSERT_EQ(start + openMs < 3000 && openError == 87ul, decided);
+                ++points;
+            }
+    ASSERT_EQ(0, closed);
+    ASSERT_EQ(0, kept);
+    ASSERT_EQ(41 * 4 * 2, points);
+}
+
+/* r11, adversary 6a4baf9a A1 sibling (the union, BatchWorkerPool.cpp:291): a Short read of 64 then a Whole read of 4096
+ * distinct pids; the last lookup for a repeat ends at 3025 ms. Its append must not start: spent() is asked between each
+ * lookup that finds a new pid and its append, as well as before each pid. Lookups are not seams, so this is pinned by the
+ * queries: from the end of a read to its first hold, the census asks spent() 3 + u + f times, u the pids it unites (the
+ * owed, then the listed) and f the new ones among them (one more query per new pid than per repeat). Scaling pin over
+ * listed n = 1, 2, 4, 64, 256, each listed once or twice, nothing or [7000] owed before. */
+TEST(BatchWorkerPool, TheUnionAsksTheDeadlineBetweenEachLookupAndItsAppend)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int points = 0;
+    for (int n : { 1, 2, 4, 64, 256 })
+        for (bool twice : { false, true })
+            for (bool owedBefore : { false, true })
+            {
+                QVector<quint32> owed;
+                if (owedBefore) owed << 7000u;
+                int queries = 0;
+                int queriesAtRead = -1;
+                int queriesAtFirstHold = -1;
+                BatchWorkerPool::takeCensus(
+                    [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                        for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+                        if (twice)
+                            for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+                        assigned = quint32(n);
+                        if (queriesAtRead < 0) queriesAtRead = queries;
+                        return R::Whole;
+                    },
+                    [&](quint32) {
+                        if (queriesAtFirstHold < 0) queriesAtFirstHold = queries;
+                        return true;
+                    },
+                    [&]() { ++queries; return false; }, owed);
+                const int united = (owedBefore ? 1 : 0) + n * (twice ? 2 : 1);
+                const int fresh = (owedBefore ? 1 : 0) + n;
+                ASSERT_EQ(3 + united + fresh, queriesAtFirstHold - queriesAtRead);
+                ++points;
+            }
+    ASSERT_EQ(5 * 2 * 2, points);
+}
+
+/* r12, adversary a3864a6e A1 (the json's input: stopAndWaitAll(3000), the budget sampled at 2990 ms, the thread
+ * descheduled until 3005 ms before its wait starts). No code can stop a call its thread starts late, so the bound is on
+ * what a late call may cost: each process wait is handed at most waitSliceMs, sampled right before it, so a wait that
+ * starts late ends at most waitSliceMs after the thread resumed. The old single wait was handed all that was left: a
+ * deschedule right after a sample at 0 ms ran it to twice the budget. TB-01 sweep: waitMs 100 and 3000; the clock at the
+ * first sample 0, 50, waitMs-10 or waitMs-1; a deschedule of 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs or waitMs+100 ms
+ * before the 1st, 2nd or 5th wait; the process ending never, at 5 ms, at waitMs-1 or at waitMs+5. Every wait asks at most
+ * waitSliceMs and starts only after a sample that left budget; the last ends no later than waitSliceMs past the later of
+ * the deadline and the thread's last resume; the answer is whether a wait saw the process end. */
+TEST(BatchWorkerPool, AProcessWaitStartedLateEndsWithinOneSliceOfItsResume)
+{
+    int points = 0;
+    for (int waitMs : { 100, 3000 })
+        for (qint64 start : { qint64(0), qint64(50), qint64(waitMs - 10), qint64(waitMs - 1) })
+            for (int desched : { 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs, waitMs + 100 })
+                for (int at : { 1, 2, 5 })
+                    for (qint64 endsAt : { qint64(-1), qint64(5), qint64(waitMs - 1), qint64(waitMs + 5) })
+                    {
+                        qint64 now = start;
+                        int calls = 0;
+                        qint64 resumed = start;
+                        bool sawEnd = false;
+                        bool sampledLate = false;
+                        int widest = 0;
+                        const auto elapsed = [&]() { return now; };
+                        const auto waitFor = [&](int ms) {
+                            ++calls;
+                            if (now >= waitMs) sampledLate = true; /* the sample right before this call left nothing */
+                            if (calls == at) now += desched;       /* descheduled between that sample and the call */
+                            resumed = now;
+                            widest = qMax(widest, ms);
+                            if (endsAt >= 0 && now + ms >= endsAt)
+                            {
+                                if (endsAt > now) now = endsAt;
+                                sawEnd = true;
+                                return true;
+                            }
+                            now += ms;
+                            return false;
+                        };
+                        const bool finished = BatchWorkerPool::waitProcess(waitMs, elapsed, waitFor);
+                        const int slice = BatchWorkerPool::waitSliceMs;
+                        ASSERT_TRUE(widest <= slice);
+                        ASSERT_TRUE(!sampledLate);
+                        ASSERT_TRUE(now <= qMax(qint64(waitMs), resumed) + slice);
+                        ASSERT_EQ(sawEnd, finished);
+                        ++points;
+                    }
+    ASSERT_EQ(2 * 4 * 11 * 3 * 4, points);
+}
+
+/* r12, adversary a3864a6e A2 (the json's input: worker 8000 has finished, owedPids [9000], the job counts no active
+ * process, each census read is Whole and empty, each OpenProcess(9000) is denied after 25 ms). settle() is a timer on the
+ * UI thread; with no deadline its census asked the job censusReads times and opened 9000 each time: 100 ms per tick. A
+ * tick now has settleTickMs (settleTickSpent): no census step starts once it is spent. TB-01 sweep and scaling pin: a
+ * census as settle() takes it (takeCensus over holdPid, spent = settleTickSpent on the tick's clock); opens of 0, 1, 3,
+ * 9, 10, 11, 25 and 100 ms that are denied (5), find the object freed (87) or give a member's handle; reads that are Whole
+ * and empty, Failed, or Whole listing the owed, taking 0, 3 or 25 ms; n = 1, 2, 4, 8, 16 or 64 pids owed. No call starts
+ * once the tick has run settleTickMs, so the tick ends before settleTickMs plus its longest call, whatever n is; no owed
+ * pid leaves owed undecided; and a tick whose read and checks fit in settleTickMs decides every freed or held pid. */
+TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const int tickMs = BatchWorkerPool::settleTickMs;
+    int points = 0;
+    for (int openMs : { 0, 1, 3, 9, 10, 11, 25, 100 })
+        for (unsigned long kind : { 5ul, 87ul, 0ul }) /* 0: the open gives a handle to a member */
+            for (int readKind : { 0, 1, 2 })           /* Whole and empty, Failed, Whole listing the owed */
+                for (int readMs : { 0, 3, 25 })
+                    for (int n : { 1, 2, 4, 8, 16, 64 })
+                    {
+                        QVector<quint32> owed;
+                        for (int i = 0; i < n; ++i) owed << quint32(9000 + 4 * i);
+                        const QVector<quint32> owedAtStart = owed;
+                        const qint64 tickStart = 1000;
+                        qint64 now = tickStart;
+                        bool lateStart = false;
+                        int longest = 0;
+                        QVector<quint32> held;
+                        const auto spent = [&]() { return BatchWorkerPool::settleTickSpent(now - tickStart); };
+                        const auto call = [&](int ms) {
+                            if (now - tickStart >= tickMs) lateStart = true;
+                            longest = qMax(longest, ms);
+                            now += ms;
+                        };
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                call(readMs);
+                                assigned = 0;
+                                if (readKind == 1) return R::Failed;
+                                if (readKind == 2)
+                                {
+                                    for (quint32 p : owedAtStart) pids << p;
+                                    assigned = quint32(n);
+                                }
+                                return R::Whole;
+                            },
+                            [&](quint32 pid) {
+                                return BatchWorkerPool::holdPid(
+                                    pid, [&](quint32 p) { return held.contains(p); },
+                                    [&](quint32, unsigned long &error) -> void * {
+                                        call(openMs);
+                                        error = kind;
+                                        return kind == 0ul ? reinterpret_cast<void *>(quintptr(0x1000)) : nullptr;
+                                    },
+                                    [](void *, bool &in) { in = true; return true; }, [](void *) {},
+                                    [&](void *, quint32 p) { held << p; }, spent);
+                            },
+                            spent, owed);
+                        ASSERT_TRUE(!lateStart);
+                        ASSERT_TRUE(now - tickStart < tickMs + longest || now == tickStart);
+                        for (quint32 p : owedAtStart)
+                            ASSERT_TRUE(owed.contains(p) || held.contains(p) || kind == 87ul);
+                        if (kind != 5ul && readMs + n * openMs < tickMs) ASSERT_TRUE(owed.isEmpty());
+                        ++points;
+                    }
+    ASSERT_EQ(8 * 3 * 3 * 3 * 6, points);
+}
+
+/* r12, adversary ab7a74ac A1 (the json's input: a settle tick whose JobObjectBasicProcessIdList query starts at 8 ms and
+ * returns Whole at 12 ms listing [8000, 9000]; the shutdown analogue returns at 3005 of 3000 ms). What the Windows read
+ * collects from a returned query goes through listedPids, which asks spent() before each append: a query that ended after
+ * the wait collects nothing and answers Failed. TB-01 sweep: the wait passing before the 1st to the (count+2)th query of
+ * spent(), lists of 0, 1, 2, 64 and 65 pids with room for 64, the query whole, short (ERROR_MORE_DATA) or failed (5): no
+ * append starts once spent() has said true, an answer given after it is Failed, and one given before it is the list. */
+TEST(BatchWorkerPool, ACensusReadCollectsNothingOnceTheWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        const quintptr ids[] = { 8000u, 9000u };
+        qint64 tickMs = 12;
+        QVector<quint32> pids;
+        pids.reserve(64);
+        quint32 assigned = 0;
+        ASSERT_TRUE(R::Failed == BatchWorkerPool::listedPids(true, 0, 2, ids, 2, 64, pids, assigned,
+                                                             [&]() { return BatchWorkerPool::settleTickSpent(tickMs); }));
+        ASSERT_TRUE(pids.isEmpty());
+        qint64 now = 3005;
+        ASSERT_TRUE(R::Failed == BatchWorkerPool::listedPids(true, 0, 2, ids, 2, 64, pids, assigned,
+                                                             [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; }));
+        ASSERT_TRUE(pids.isEmpty());
+    }
+    int points = 0;
+    for (int count : { 0, 1, 2, 64, 65 })
+        for (int flipAt = 1; flipAt <= count + 2; ++flipAt)
+            for (int how : { 0, 1, 2 }) /* whole, short (234), failed (5) */
+            {
+                QVector<quintptr> ids;
+                for (int i = 0; i < count; ++i) ids << quintptr(9000 + 4 * i);
+                QVector<quint32> pids;
+                pids.reserve(64);
+                quint32 assigned = 77;
+                int queries = 0;
+                bool flipped = false;
+                qsizetype sizeAtFlip = -1;
+                const auto spent = [&]() {
+                    if (++queries >= flipAt && !flipped)
+                    {
+                        flipped = true;
+                        sizeAtFlip = pids.size();
+                    }
+                    return flipped;
+                };
+                const R answer = BatchWorkerPool::listedPids(how == 0, how == 1 ? 234ul : 5ul, quint32(count), ids.constData(),
+                                                             quint32(count), 64, pids, assigned, spent);
+                const int listedNow = count < 64 ? count : 64;
+                if (how == 2)
+                    ASSERT_TRUE(answer == R::Failed);
+                else
+                {
+                    ASSERT_TRUE(queries >= 1); /* asked before any append, also of an empty list */
+                    if (flipped)
+                    {
+                        /* r12, adversary b321b1b4 A2: what was collected before the wait passed is kept (Short), so
+                         * takeCensus hands it to owed; only a list cut before its first append answers Failed */
+                        ASSERT_TRUE(answer == (sizeAtFlip == 0 ? R::Failed : R::Short));
+                        ASSERT_EQ(sizeAtFlip, pids.size());
+                    }
+                    else
+                    {
+                        ASSERT_TRUE(answer == (how == 0 ? R::Whole : R::Short));
+                        ASSERT_EQ(listedNow, int(pids.size()));
+                        ASSERT_EQ(quint32(count), assigned);
+                    }
+                }
+                ++points;
+            }
+    ASSERT_EQ(3 * (2 + 3 + 4 + 66 + 67), points);
+}
+
+/* r12, adversary b321b1b4 A2 (the json's input: a whole kill census held 8004; a settle census queries the job, which
+ * lists [9000] (assigned 1); 9000 is appended at 8.8 ms and the next check is at 12 ms). The collected 9000 was dropped
+ * (the cut list answered Failed and takeCensus clears a Failed read), so a later tick with accounting at zero and 8004
+ * signaled released the slot while 9000 ran. A pid collected before the wait passes now stays owed. Sweep: lists of 1, 2,
+ * 3, 64 and 65 pids with room for 64, the wait passing at the 1st to the (count+2)th check inside the collecting, nothing
+ * or [7000] owed before: every pid collected is owed afterwards, owed holds at most its distinct pids plus the one list
+ * (r13, adversary ba7e2e4d A1: the hand-over makes no lookup), what was owed stays owed, and a tree that owes a pid is not
+ * gone. */
+TEST(BatchWorkerPool, APidCollectedBeforeTheWaitPassesStaysOwed)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int points = 0;
+    for (int count : { 1, 2, 3, 64, 65 })
+        for (int flipAt = 1; flipAt <= count + 2; ++flipAt)
+            for (bool owedBefore : { false, true })
+            {
+                QVector<quintptr> ids;
+                for (int i = 0; i < count; ++i) ids << quintptr(9000 + 4 * i);
+                QVector<quint32> owed;
+                if (owedBefore) owed << 7000u;
+                bool flipped = false;
+                int checks = 0;
+                QVector<quint32> collected;
+                const auto readSpent = [&]() {
+                    if (++checks >= flipAt) flipped = true;
+                    return flipped;
+                };
+                BatchWorkerPool::takeCensus(
+                    [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+                        const R answer = BatchWorkerPool::listedPids(true, 0, quint32(count), ids.constData(), quint32(count),
+                                                                     capacity, pids, assigned, readSpent);
+                        collected = pids;
+                        return answer;
+                    },
+                    [](quint32) { return false; }, [&]() { return flipped; }, owed);
+                for (quint32 p : collected) ASSERT_TRUE(owed.contains(p));
+                /* r13 (adversary ba7e2e4d A1): a late hand-over appends with no lookup, so a pid an earlier attempt left
+                 * owed may be owed twice until the next census's setup; owed holds at most its distinct pids plus one list */
+                QVector<quint32> distinct;
+                for (quint32 p : owed)
+                    if (!distinct.contains(p)) distinct << p;
+                ASSERT_TRUE(owed.size() <= distinct.size() + collected.size());
+                if (owedBefore) ASSERT_TRUE(owed.contains(7000u));
+                if (!collected.isEmpty())
+                    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+                ++points;
+            }
+    ASSERT_EQ(2 * (3 + 4 + 5 + 66 + 67), points);
+}
+
+/* r12, adversary ab7a74ac A2 (the json's input: owed = [9000]; on each settle tick the only listed pid is 9000, and the
+ * Whole read listing it ends after the tick's budget). The late read's pids were handed to owed with no lookup, so after N
+ * ticks 9000 was owed N+1 times and every later census sized its room and walked its union on that length. r13 (adversary
+ * ba7e2e4d A1): the hand-over still appends with no lookup (nothing searches owed after the deadline), and the next
+ * census's setup removes the repeats before its read (dedupOwed), so owed no longer grows: here it is [9000, 9000] after
+ * every tick, the one owed pid plus one list. Property sweep over every step a census can be cut at (the wait first seen
+ * at the 1st to the 40th query of spent()), on 1 to 4 successive censuses cut at the same step, owed before [], [9000] or
+ * [9000, 7000], a read listing [9000], [9000, 9004] or [9000, 9000], every hold undecided: owed holds at most its distinct
+ * pids plus one list; it keeps every pid it owed before; and once a read ran it holds every pid that read listed. */
+TEST(BatchWorkerPool, ACensusCutAtTheSameStepNeverGrowsOwed)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        QVector<quint32> owed;
+        owed << 9000u;
+        for (int tick = 1; tick <= 5; ++tick)
+        {
+            qint64 now = 8;
+            ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+                [&](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; now = 12; return R::Whole; },
+                [](quint32) { return false; }, [&]() { return BatchWorkerPool::settleTickSpent(now); }, owed));
+            ASSERT_TRUE(owed == QVector<quint32>() << 9000u << 9000u);
+        }
+    }
+    int points = 0;
+    for (int flipAt = 1; flipAt <= 40; ++flipAt)
+        for (int censuses = 1; censuses <= 4; ++censuses)
+            for (int before : { 0, 1, 2 })
+                for (int listing : { 0, 1, 2 })
+                {
+                    QVector<quint32> owedBefore;
+                    if (before >= 1) owedBefore << 9000u;
+                    if (before >= 2) owedBefore << 7000u;
+                    QVector<quint32> listed;
+                    listed << 9000u;
+                    if (listing == 1) listed << 9004u;
+                    if (listing == 2) listed << 9000u;
+                    QVector<quint32> owed = owedBefore;
+                    bool readRan = false;
+                    for (int c = 0; c < censuses; ++c)
+                    {
+                        int queries = 0;
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                readRan = true;
+                                pids << listed;
+                                assigned = quint32(listed.size());
+                                return R::Whole;
+                            },
+                            [](quint32) { return false; }, [&]() { return ++queries >= flipAt; }, owed);
+                    }
+                    QVector<quint32> distinct;
+                    for (quint32 p : owedBefore + listed)
+                        if (!distinct.contains(p)) distinct << p;
+                    ASSERT_TRUE(owed.size() <= distinct.size() + listed.size());
+                    for (quint32 p : owedBefore) ASSERT_TRUE(owed.contains(p));
+                    if (readRan)
+                        for (quint32 p : listed) ASSERT_TRUE(owed.contains(p));
+                    ++points;
+                }
+    ASSERT_EQ(40 * 4 * 3 * 3, points);
+}
+
+/* r12, adversary ab7a74ac A3 (POSIX sibling, BatchWorkerPool.cpp treeSettled): a settle tick whose kill(-pid, 0) answers
+ * ESRCH after the tick's budget must not release the slot on that answer; treeSettled ignored spent() off Windows. On every
+ * platform, nothing is settled once the wait is spent, also with no handle to wait for; before it, an empty tree with no
+ * active process is. treeGone follows. */
+TEST(BatchWorkerPool, ATreeIsNeverSettledOnceTheWaitIsSpent)
+{
+    const auto always = []() { return true; };
+    const auto never = []() { return false; };
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), always));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, false, false, QVector<void*>(), always));
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, false, QVector<void*>(), never));
+    qint64 tickMs = 12;
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), [&]() { return BatchWorkerPool::settleTickSpent(tickMs); }));
+}
+
+/* r13, adversary ba7e2e4d A1 (the json's input: a settle tick, owed = [7000], a query listing [9000] (assigned 1) whose
+ * append ends at 8.8 ms, the next check at 12 ms). The read ended after the tick's budget, so its pids are handed to owed.
+ * That hand-over looked each pid up in owed first, so disjoint lists cost |pids| x |owed| visits after the cut. It now
+ * appends the list as it is: no lookup starts once the wait is spent (the dedup runs before the next read, see
+ * ACensusDedupsOwedBeforeItsReadAndStopsAtTheDeadline). Property over every owed and every list of 0 to 3 pids drawn from
+ * {7000, 9000, 9004} (repeats and overlaps included): owed afterwards is exactly owed before followed by the list, and
+ * with room for the list its room and storage are unchanged (no allocation). Through takeCensus, a late read's list is
+ * handed over the same way, also when it repeats a pid already owed. */
+TEST(BatchWorkerPool, AHandOverAfterTheWaitMakesNoLookup)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        QVector<quint32> owed;
+        owed << 7000u;
+        qint64 tickMs = 8;
+        const auto late = [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+            pids << 9000u;
+            assigned = 1;
+            tickMs = 12;
+            return R::Whole;
+        };
+        const auto spent = [&]() { return BatchWorkerPool::settleTickSpent(tickMs); };
+        ASSERT_TRUE(!BatchWorkerPool::takeCensus(late, [](quint32) { return false; }, spent, owed));
+        ASSERT_TRUE(owed == QVector<quint32>() << 7000u << 9000u);
+        owed.clear();
+        owed << 9000u;
+        tickMs = 8;
+        ASSERT_TRUE(!BatchWorkerPool::takeCensus(late, [](quint32) { return false; }, spent, owed));
+        ASSERT_TRUE(owed == QVector<quint32>() << 9000u << 9000u); /* appended as it is: no lookup ran */
+    }
+    const quint32 pool[] = { 7000u, 9000u, 9004u };
+    QVector<QVector<quint32>> lists;
+    for (int len = 0; len <= 3; ++len)
+    {
+        int total = 1;
+        for (int k = 0; k < len; ++k) total *= 3;
+        for (int code = 0; code < total; ++code)
+        {
+            QVector<quint32> l;
+            for (int k = 0, c = code; k < len; ++k, c /= 3) l << pool[c % 3];
+            lists << l;
+        }
+    }
+    ASSERT_EQ(40, int(lists.size()));
+    int points = 0;
+    for (const QVector<quint32> &before : lists)
+        for (const QVector<quint32> &pids : lists)
+        {
+            QVector<quint32> owed = before;
+            owed.reserve(before.size() + pids.size());
+            const qsizetype room = owed.capacity();
+            const quint32 *data = owed.constData();
+            BatchWorkerPool::handOver(owed, pids);
+            ASSERT_TRUE(owed == before + pids);
+            ASSERT_EQ(room, owed.capacity());
+            if (room > 0) ASSERT_TRUE(data == owed.constData());
+            ++points;
+        }
+    ASSERT_EQ(40 * 40, points);
+}
+
+/* r13, adversary ba7e2e4d A1 (the class: no lookup once the wait is spent). With the hand-over a plain append, a census
+ * cut after its read may leave a pid owed twice; the next census's setup (dedupOwed, before its read) leaves owed holding
+ * each pid once. It asks spent() before each pid's lookup and between a lookup that finds a new pid and its write, so no
+ * step starts once the wait is spent, and it compacts in place: it never allocates, and a cut leaves owed as long as it
+ * was, every pid still in it. Property against an oracle (the pids in first-seen order) over every owed of 0 to 5 pids
+ * drawn from {7000, 9000, 9004} and the wait passing at the 1st to the (2n+3)th query (that is, never): once spent() has
+ * said true it is not asked again; a cut answers false with owed as long as before and holding every pid it held; a run
+ * to the end answers true with owed equal to the oracle; owed's room and storage never change. */
+TEST(BatchWorkerPool, ACensusDedupsOwedBeforeItsReadAndStopsAtTheDeadline)
+{
+    {
+        QVector<quint32> owed;
+        owed << 9000u << 9000u;
+        owed.detach();
+        ASSERT_TRUE(BatchWorkerPool::dedupOwed(owed, []() { return false; }));
+        ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+    }
+    const quint32 pool[] = { 7000u, 9000u, 9004u };
+    int points = 0;
+    int expectedPoints = 0;
+    for (int len = 0; len <= 5; ++len)
+    {
+        int total = 1;
+        for (int k = 0; k < len; ++k) total *= 3;
+        expectedPoints += total * (2 * len + 3);
+        for (int code = 0; code < total; ++code)
+            for (int flipAt = 1; flipAt <= 2 * len + 3; ++flipAt)
+            {
+                QVector<quint32> before;
+                for (int k = 0, c = code; k < len; ++k, c /= 3) before << pool[c % 3];
+                QVector<quint32> oracle;
+                for (quint32 p : before)
+                    if (!oracle.contains(p)) oracle << p;
+                QVector<quint32> owed = before;
+                owed.detach();
+                const qsizetype room = owed.capacity();
+                const quint32 *data = owed.constData();
+                int queries = 0;
+                int afterTrue = 0;
+                bool flipped = false;
+                const bool ran = BatchWorkerPool::dedupOwed(owed, [&]() {
+                    if (flipped) ++afterTrue;
+                    if (++queries >= flipAt) flipped = true;
+                    return flipped;
+                });
+                ASSERT_EQ(0, afterTrue);
+                ASSERT_EQ(!flipped, ran);
+                if (ran)
+                    ASSERT_TRUE(owed == oracle);
+                else
+                {
+                    ASSERT_EQ(before.size(), owed.size());
+                    for (quint32 p : before) ASSERT_TRUE(owed.contains(p));
+                }
+                ASSERT_EQ(room, owed.capacity());
+                if (len > 0) ASSERT_TRUE(data == owed.constData());
+                ++points;
+            }
+    }
+    ASSERT_EQ(expectedPoints, points);
+}
+
+/* r13, adversary ba7e2e4d A1 (the bound; a control that holds before and after the change): with the hand-over a plain
+ * append and the dedup in the setup, censuses cut at the same step any number of times never grow owed past its distinct
+ * pids plus one read's list. Scaling pin over 1, 2, 4, 8 and 16 successive censuses, each cut at the 1st to the 40th query
+ * of spent(), owed before [], [9000] or [9000, 7000], a read listing [9000], [9000, 9004] or [9000, 9000], every hold
+ * undecided: owed's length after every census is at most the distinct pids of owed before and the list plus the list's
+ * length (the same bound at 16 censuses as at 1), every pid owed before is still owed, and once a read ran every pid it
+ * listed is owed. */
+TEST(BatchWorkerPool, ACutCensusNeverGrowsOwedPastItsDistinctPidsPlusOneList)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    int points = 0;
+    for (int flipAt = 1; flipAt <= 40; ++flipAt)
+        for (int censuses : { 1, 2, 4, 8, 16 })
+            for (int before : { 0, 1, 2 })
+                for (int listing : { 0, 1, 2 })
+                {
+                    QVector<quint32> owedBefore;
+                    if (before >= 1) owedBefore << 9000u;
+                    if (before >= 2) owedBefore << 7000u;
+                    QVector<quint32> listed;
+                    listed << 9000u;
+                    if (listing == 1) listed << 9004u;
+                    if (listing == 2) listed << 9000u;
+                    QVector<quint32> distinct;
+                    for (quint32 p : owedBefore + listed)
+                        if (!distinct.contains(p)) distinct << p;
+                    const int bound = int(distinct.size() + listed.size());
+                    QVector<quint32> owed = owedBefore;
+                    bool readRan = false;
+                    int longest = 0;
+                    for (int c = 0; c < censuses; ++c)
+                    {
+                        int queries = 0;
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                readRan = true;
+                                pids << listed;
+                                assigned = quint32(listed.size());
+                                return R::Whole;
+                            },
+                            [](quint32) { return false; }, [&]() { return ++queries >= flipAt; }, owed);
+                        longest = qMax(longest, int(owed.size()));
+                    }
+                    ASSERT_TRUE(longest <= bound);
+                    for (quint32 p : owedBefore) ASSERT_TRUE(owed.contains(p));
+                    if (readRan)
+                        for (quint32 p : listed) ASSERT_TRUE(owed.contains(p));
+                    ++points;
+                }
+    ASSERT_EQ(40 * 5 * 3 * 3, points);
+}
 
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
