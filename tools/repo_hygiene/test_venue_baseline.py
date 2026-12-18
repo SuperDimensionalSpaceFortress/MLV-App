@@ -55,6 +55,8 @@ FAKE_CHAIN = r"""
 param([string]$Venue, [string]$LegSpec, [string]$Backend = '', [string]$RunDir, [string]$SourceCommit, [string]$BuildManifestSha256, [switch]$PreferQuietWindows,
       [int]$QuietMaxWaitSec = 0, [string]$DeadlineUtc = '', [string]$Purpose = '')
 $mode = $(if ($env:FAKE_CHAIN_MODE) { $env:FAKE_CHAIN_MODE } else { 'ok' })
+# legfailtranscript (r5, adversary pass 8 A1): the cuda chain's leg fails (exit 7), then the cpu chain stops TRANSCRIPT_PATH_REFUSED (exit 2)
+if ($mode -ceq 'legfailtranscript') { $mode = $(if ($Backend -ceq 'cuda') { 'legfail' } else { 'transcript' }) }
 Add-Content -LiteralPath $env:FAKE_CHAIN_LOG -Value ("CALL backend=$Backend venue=$Venue commit=$SourceCommit manifest=$BuildManifestSha256 prefer=$($PreferQuietWindows.IsPresent) deadline=$DeadlineUtc legspec=$LegSpec pid=$PID")
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $specs = @($LegSpec -split ',' | Where-Object { $_ })
@@ -130,6 +132,8 @@ switch ($mode) {
     'deadline' { Emit $legs 3 'DEADLINE' }
     'gate' { Emit $legs 4 'GATE_UNREADABLE' }
     'transcript' { Emit $legs 2 'TRANSCRIPT_PATH_REFUSED' }
+    # transcriptskipped (r5, adversary pass 8 A7): exit 2 TRANSCRIPT_PATH_REFUSED whose only refusal-shaped row is no NOT_RUN row (a SKIPPED row naming another run's path)
+    'transcriptskipped' { Emit @([pscustomobject]@{ name = 'x'; spec = 'x'; backend = $Backend; status = 'SKIPPED'; verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = 'path=D:\other-run\gate.log kind=directory' }) 2 'TRANSCRIPT_PATH_REFUSED' }
     'noresult' { 'the chain died'; exit 0 }
     'sleep' { Start-Sleep -Seconds 300; exit 0 }
 }
@@ -287,6 +291,25 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertNotIn("CHAIN_USAGE", res["detail"])
         self.assertRegex(p.stdout, r"BASELINE_EXIT code=2 reason=USAGE rows=0 detail=TRANSCRIPT_PATH_REFUSED path=.*gate\.log kind=directory")
         self.assertEqual([c["stopReason"] for c in res["chains"]], ["TRANSCRIPT_PATH_REFUSED"], res)
+
+    def test_tdr5_p8_a1_a_later_chains_transcript_refusal_after_a_failed_leg_keeps_its_cause_and_path(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A1): the r5 branch ran only while nothing was typed, so a cpu chain's TRANSCRIPT_PATH_REFUSED after the cuda chain's LEG_FAILED
+        (which lets the next backend run) was dropped with its path. The first cause still decides the exit (LEG_FAILED, 25); the later refusal and its path are kept in the detail."""
+        p = self.run_baseline(mode="legfailtranscript")
+        self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(res["reason"], "LEG_FAILED", res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], "old: the cpu chain's refusal and its path were dropped\n" + p.stdout)
+        self.assertRegex(res["detail"], r"chain-cpu[\\/]+gate\.log kind=directory")
+        self.assertEqual([c["stopReason"] for c in res["chains"]], [None, "TRANSCRIPT_PATH_REFUSED"], res)
+
+    def test_tdr5_p8_a7_only_a_not_run_row_names_the_refused_path(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A7, minor): the path was taken from ANY row with the verdict (a SKIPPED row naming another run's folder). Only a NOT_RUN refusal row counts."""
+        p = self.run_baseline(mode="transcriptskipped")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=unknown", res["detail"], res)
+        self.assertNotIn("other-run", res["detail"], "old: a SKIPPED row's path was published as this chain's refusal\n" + p.stdout)
 
     def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
         """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout

@@ -591,14 +591,16 @@ foreach ($b in $StandardBackends) {
     switch ($c.exit) {
         0 { }
         2 {
-            if ($null -eq $typed) {
-                # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5 (adversary pass 7 A8): exit 2 is also the chain's TRANSCRIPT_PATH_REFUSED stop. It keeps reason USAGE (as the baseline's own
-                # transcript refusal) but carries the chain's record and the refused name (its NOT_RUN row's reason), never 'refused its arguments (CHAIN_USAGE)'.
-                if ($stop -ceq 'TRANSCRIPT_PATH_REFUSED') {
-                    $tpr = @($c.result.legs | Where-Object { $_ -and $_.PSObject.Properties['verdict'] -and [string]$_.verdict -ceq 'TRANSCRIPT_PATH_REFUSED' -and $_.PSObject.Properties['reason'] -and [string]$_.reason } | Select-Object -First 1)
-                    $typed = @{ reason = 'USAGE'; detail = "TRANSCRIPT_PATH_REFUSED $(if ($tpr.Count -gt 0) { [string]$tpr[0].reason } else { 'path=unknown (the chain named no refused leg)' }) (the $b chain refused a transcript name in its run folder; no leg was measured past it)" }
-                } else { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }
-            }
+            # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5 (adversary pass 7 A8): exit 2 is also the chain's TRANSCRIPT_PATH_REFUSED stop. It keeps reason USAGE (as the baseline's own
+            # transcript refusal) but carries the chain's record and the refused name (its NOT_RUN row's reason), never 'refused its arguments (CHAIN_USAGE)'.
+            # r5 (pass 8 A7): the path comes only from a NOT_RUN refusal row. r5 (pass 8 A1): after an earlier backend's LEG_FAILED (the one typed cause that lets the next
+            # backend run) the first cause still decides the exit, and this chain's refusal and its path are added to that detail, never dropped.
+            if ($stop -ceq 'TRANSCRIPT_PATH_REFUSED') {
+                $tpr = @(@($c.result.legs) | Where-Object { $_ -and $_.PSObject.Properties['status'] -and [string]$_.status -ceq 'NOT_RUN' -and $_.PSObject.Properties['verdict'] -and [string]$_.verdict -ceq 'TRANSCRIPT_PATH_REFUSED' -and $_.PSObject.Properties['reason'] -and [string]$_.reason } | Select-Object -First 1)
+                $tprDetail = "TRANSCRIPT_PATH_REFUSED $(if ($tpr.Count -gt 0) { [string]$tpr[0].reason } else { 'path=unknown (the chain named no NOT_RUN refusal row)' }) (the $b chain refused a transcript name in its run folder; no leg was measured past it)"
+                if ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = $tprDetail } }
+                else { $typed.detail = "$($typed.detail); then $tprDetail" }
+            } elseif ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }
             break
         }
         3 {
