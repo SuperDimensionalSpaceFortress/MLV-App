@@ -7,238 +7,398 @@
 
 #include "FocusPixelMapManager.h"
 #include <QByteArray>
-#include <QPointer>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QFileInfo>
 
 namespace {
-// Shared helper: waits for DownloadManager's downloadsFinished(bool) signal,
-// starting the given URL's download only after the wait's connection is
-// live (see SyncDownloadWaiter.h for why that ordering matters). On timeout
-// or on the sender being destroyed mid-wait, aborts and reports failure --
-// this bounds what used to be an unbounded polling loop that repeatedly
-// pumped the Qt event queue with a finite deadline, ordered completion/cancel
-// semantics, and destroyed-sender safety. It does NOT prove immunity to
-// reentrancy from unrelated Qt event sources during the wait (see
-// SyncDownloadWaiter.h).
-bool waitForDownload(DownloadManager *manager, const QUrl &url, int timeoutMs)
-{
-    // Watched via QPointer, not the raw `manager` pointer: a synchronous
-    // ready notification during startOp followed by the sender being
-    // destroyed before startOp returns still latches result.senderDestroyed
-    // (see SyncDownloadWaiter.h), and this guard is what stops the
-    // downloadSuccess() call below from dereferencing a dead manager.
-    QPointer<DownloadManager> guarded(manager);
-    SyncDownloadWaiter waiter;
-    SyncDownloadWaiter::Result result = waiter.wait(
-        manager,
-        [manager](std::function<void()> notify) {
-            return QObject::connect(manager, &DownloadManager::downloadsFinished,
-                                     [notify](bool) { notify(); });
-        },
-        [manager, url]() { manager->doDownload(url); },
-        [manager]() { return manager->isDownloadReady(); },
-        [manager]() { manager->abortDownloads(); },
-        timeoutMs);
-    if (result.senderDestroyed || guarded.isNull()) {
-        return false;
-    }
-    return result.finished && guarded->downloadSuccess();
-}
+const char *kFocusPixelCatalogUrl = "https://api.github.com/repos/ilia3101/MLV-App/contents/pixel_maps";
 }
 
-//Constructor
-FocusPixelMapManager::FocusPixelMapManager(QObject *parent) : QObject(parent)
+FocusPixelMapManager::FocusPixelMapManager(QObject *parent,
+                                           QNetworkAccessManager *externalManager,
+                                           const QString &appDirOverride,
+                                           int downloadTimeoutMs)
+    : QObject(parent)
+    , manager(new DownloadManager(externalManager, this))
+    , m_timeoutTimer(this)
+    , m_downloadTimeoutMs(downloadTimeoutMs)
+    , m_appDirOverride(appDirOverride)
 {
-    manager = new DownloadManager();
-    m_operationInProgress = false;
-    m_downloadTimeoutMs = 30000;
+    m_timeoutTimer.setSingleShot(true);
+    connect(&m_timeoutTimer, &QTimer::timeout,
+            this, &FocusPixelMapManager::onRequestTimeout);
+    connect(manager, &DownloadManager::downloadsFinished,
+            this, &FocusPixelMapManager::onDownloadsFinished);
 }
 
-//Destructor
 FocusPixelMapManager::~FocusPixelMapManager()
 {
-    delete manager;
+    cancel();
+}
+
+QString FocusPixelMapManager::baseDir() const
+{
+    return m_appDirOverride.isEmpty()
+        ? QCoreApplication::applicationDirPath()
+        : m_appDirOverride;
 }
 
 bool FocusPixelMapManager::isDownloaded(mlvObject_t *pMlvObject)
 {
-    QString searchName = getMapName( pMlvObject );
-    QString fileName = QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( searchName );
+    if( !pMlvObject ) return false;
+    const QString searchName = getMapName( pMlvObject );
+    const QString fileName = QString( "%1/%2" ).arg( baseDir(), searchName );
     return QFileInfo( fileName ).exists();
 }
 
-//Check for fpm in repos online
-bool FocusPixelMapManager::isMapAvailable(mlvObject_t *pMlvObject)
+void FocusPixelMapManager::cancel()
 {
-    SyncDownloadWaiter::ScopedOperationGuard guard(&m_operationInProgress);
-    if( !guard.acquired() )
+    m_cancelled = true;
+    ++m_generation;
+    m_timeoutTimer.stop();
+    const bool wasActive = m_operationInProgress;
+    resetOperation();
+    if( wasActive && manager )
     {
-        return false;
+        manager->abortDownloads();
     }
-
-    QString searchName = getMapName( pMlvObject );
-    QJsonArray files = getMapList();
-    if( files.empty() )
-    {
-        return false;
-    }
-    foreach( QJsonValue entry, files )
-    {
-        if( entry.toObject().value( "name" ).toString() == searchName ) return true;
-    }
-    return false;
 }
 
-//Download and install fpm from repos in application
-bool FocusPixelMapManager::downloadMap(mlvObject_t *pMlvObject)
+void FocusPixelMapManager::resetOperation()
 {
-    SyncDownloadWaiter::ScopedOperationGuard guard(&m_operationInProgress);
-    if( !guard.acquired() )
+    m_operationInProgress = false;
+    m_mode = Mode::Idle;
+    m_step = Step::None;
+    m_targetExactName.clear();
+    m_targetCameraPrefix.clear();
+    m_pendingUrls.clear();
+    m_expectedCount = 0;
+    m_installedCount = 0;
+}
+
+void FocusPixelMapManager::checkMapAvailabilityAsync(mlvObject_t *pMlvObject)
+{
+    if( m_operationInProgress ) cancel();
+    if( !pMlvObject )
     {
-        return false;
+        emit mapAvailabilityChecked( false, false );
+        return;
+    }
+    m_targetExactName = getMapName( pMlvObject );
+    startCatalogStep( Mode::CheckAvailability );
+}
+
+void FocusPixelMapManager::downloadMapAsync(mlvObject_t *pMlvObject)
+{
+    if( m_operationInProgress ) cancel();
+    if( !pMlvObject )
+    {
+        emit downloadFinished( false );
+        return;
+    }
+    m_targetExactName = getMapName( pMlvObject );
+    startCatalogStep( Mode::DownloadSingle );
+}
+
+void FocusPixelMapManager::downloadAllMapsAsync(mlvObject_t *pMlvObject)
+{
+    if( m_operationInProgress ) cancel();
+    if( !pMlvObject )
+    {
+        emit downloadFinished( false );
+        return;
+    }
+    m_targetCameraPrefix = QString( "%1" ).arg( pMlvObject->IDNT.cameraModel, 0, 16 );
+    startCatalogStep( Mode::DownloadAll );
+}
+
+void FocusPixelMapManager::checkUpdatesAsync()
+{
+    if( m_operationInProgress ) cancel();
+    startCatalogStep( Mode::CheckUpdates );
+}
+
+void FocusPixelMapManager::installUpdatesAsync()
+{
+    if( m_operationInProgress ) cancel();
+    startCatalogStep( Mode::InstallUpdates );
+}
+
+void FocusPixelMapManager::startCatalogStep( Mode mode )
+{
+    m_cancelled = false;
+    m_operationInProgress = true;
+    m_mode = mode;
+    m_step = Step::FetchingCatalog;
+    m_pendingUrls.clear();
+    m_expectedCount = 0;
+    m_installedCount = 0;
+    ++m_generation;
+    startDownloadUrl( QUrl( QString::fromLatin1( kFocusPixelCatalogUrl ) ) );
+}
+
+void FocusPixelMapManager::startDownloadUrl( const QUrl &url )
+{
+    if( m_downloadTimeoutMs > 0 )
+    {
+        m_timeoutTimer.start( m_downloadTimeoutMs );
+    }
+    manager->doDownload( url );
+}
+
+void FocusPixelMapManager::onRequestTimeout()
+{
+    if( !m_operationInProgress || m_cancelled )
+    {
+        return;
+    }
+    const Mode mode = m_mode;
+    const int installed = m_installedCount;
+    const int expected = m_expectedCount;
+    ++m_generation;
+    resetOperation();
+    if( manager )
+    {
+        manager->abortDownloads();
+    }
+    switch( mode )
+    {
+    case Mode::CheckAvailability:
+        emit mapAvailabilityChecked( false, false );
+        break;
+    case Mode::DownloadSingle:
+    case Mode::DownloadAll:
+        emit downloadFinished( false );
+        break;
+    case Mode::CheckUpdates:
+        emit updateCheckFinished( 0, false );
+        break;
+    case Mode::InstallUpdates:
+        emit updatesInstalled( installed, expected, false );
+        break;
+    case Mode::Idle:
+        break;
+    }
+}
+
+void FocusPixelMapManager::finishWithFailure()
+{
+    const Mode mode = m_mode;
+    const int installed = m_installedCount;
+    const int expected = m_expectedCount;
+    resetOperation();
+    switch( mode )
+    {
+    case Mode::CheckAvailability:
+        emit mapAvailabilityChecked( false, false );
+        break;
+    case Mode::DownloadSingle:
+    case Mode::DownloadAll:
+        emit downloadFinished( false );
+        break;
+    case Mode::CheckUpdates:
+        emit updateCheckFinished( 0, false );
+        break;
+    case Mode::InstallUpdates:
+        emit updatesInstalled( installed, expected, false );
+        break;
+    case Mode::Idle:
+        break;
+    }
+}
+
+void FocusPixelMapManager::onDownloadsFinished( bool success )
+{
+    if( !m_operationInProgress || m_cancelled )
+    {
+        return;
+    }
+    m_timeoutTimer.stop();
+
+    if( !success )
+    {
+        finishWithFailure();
+        return;
     }
 
-    QString searchName = getMapName( pMlvObject );
-    QJsonArray files = getMapList();
-    if( files.empty() )
+    if( m_step == Step::FetchingCatalog )
     {
-        return false;
-    }
-    foreach( QJsonValue entry, files )
-    {
-        if( entry.toObject().value( "name" ).toString() == searchName )
+        bool parsedOk = false;
+        const QJsonArray files = parseMapList( &parsedOk );
+        if( !parsedOk )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
-            return waitForDownload( manager, url, m_downloadTimeoutMs );
+            finishWithFailure();
+            return;
         }
-    }
-    return false;
-}
 
-//Download and install all fpm for current camera from repos in application
-bool FocusPixelMapManager::downloadAllMaps(mlvObject_t *pMlvObject)
-{
-    SyncDownloadWaiter::ScopedOperationGuard guard(&m_operationInProgress);
-    if( !guard.acquired() )
-    {
-        return false;
-    }
-
-    bool installed = false;
-    QString searchName = QString( "%1" ).arg( pMlvObject->IDNT.cameraModel, 0, 16 );
-    QJsonArray files = getMapList();
-    if( files.empty() )
-    {
-        return false;
-    }
-    foreach( QJsonValue entry, files )
-    {
-        if( entry.toObject().value( "name" ).toString().startsWith( searchName ) )
+        if( m_mode == Mode::CheckAvailability )
         {
-            QUrl url( entry.toObject().value( "download_url" ).toString() );
-            if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed = true;
-            else return false;
+            bool found = false;
+            for( const QJsonValue &entry : files )
+            {
+                if( entry.toObject().value( "name" ).toString() == m_targetExactName )
+                {
+                    found = true;
+                    break;
+                }
+            }
+            resetOperation();
+            emit mapAvailabilityChecked( found, true );
+            return;
         }
+
+        if( m_mode == Mode::DownloadSingle )
+        {
+            QUrl foundUrl;
+            for( const QJsonValue &entry : files )
+            {
+                if( entry.toObject().value( "name" ).toString() == m_targetExactName )
+                {
+                    foundUrl = QUrl( entry.toObject().value( "download_url" ).toString() );
+                    break;
+                }
+            }
+            if( !foundUrl.isValid() )
+            {
+                finishWithFailure();
+                return;
+            }
+            m_pendingUrls.append( foundUrl );
+            m_expectedCount = 1;
+            m_step = Step::DownloadingFile;
+            advanceDownloadQueue();
+            return;
+        }
+
+        if( m_mode == Mode::DownloadAll )
+        {
+            for( const QJsonValue &entry : files )
+            {
+                if( entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) )
+                {
+                    m_pendingUrls.append( QUrl( entry.toObject().value( "download_url" ).toString() ) );
+                }
+            }
+            if( m_pendingUrls.isEmpty() )
+            {
+                resetOperation();
+                emit downloadFinished( false );
+                return;
+            }
+            m_expectedCount = m_pendingUrls.size();
+            m_step = Step::DownloadingFile;
+            advanceDownloadQueue();
+            return;
+        }
+
+        if( m_mode == Mode::CheckUpdates )
+        {
+            const QList<QUrl> outdated = collectOutdatedMapUrls( files );
+            resetOperation();
+            emit updateCheckFinished( outdated.size(), true );
+            return;
+        }
+
+        if( m_mode == Mode::InstallUpdates )
+        {
+            m_pendingUrls = collectOutdatedMapUrls( files );
+            m_expectedCount = m_pendingUrls.size();
+            if( m_pendingUrls.isEmpty() )
+            {
+                resetOperation();
+                emit updatesInstalled( 0, 0, true );
+                return;
+            }
+            m_step = Step::DownloadingFile;
+            advanceDownloadQueue();
+            return;
+        }
+        return;
     }
 
-    return installed;
+    if( m_step == Step::DownloadingFile )
+    {
+        ++m_installedCount;
+        advanceDownloadQueue();
+    }
 }
 
-//Update all the downloaded maps
-int FocusPixelMapManager::updateAllMaps( bool justCheck )
+void FocusPixelMapManager::advanceDownloadQueue()
 {
-    SyncDownloadWaiter::ScopedOperationGuard guard(&m_operationInProgress);
-    if( !guard.acquired() )
+    if( !m_pendingUrls.isEmpty() )
     {
-        return 0;
+        const QUrl nextUrl = m_pendingUrls.takeFirst();
+        startDownloadUrl( nextUrl );
+        return;
     }
 
-    int installed = 0;
-    QJsonArray files = getMapList();
-    if( files.empty() )
+    const Mode mode = m_mode;
+    const int installed = m_installedCount;
+    const int expected = m_expectedCount;
+    resetOperation();
+    if( mode == Mode::InstallUpdates )
     {
-        return 0;
+        emit updatesInstalled( installed, expected, installed == expected );
     }
-    foreach( QJsonValue entry, files )
+    else
     {
-        QString fileName = entry.toObject().value( "name" ).toString();
-        QByteArray shaJson = entry.toObject().value( "sha" ).toString().toUtf8();
-        QByteArray shaFile;
+        emit downloadFinished( installed > 0 );
+    }
+}
 
-        QFile f( QString( "%1/%2" ).arg( QCoreApplication::applicationDirPath() ).arg( fileName ) );
-        if( f.open(QFile::ReadOnly ) )
+QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files ) const
+{
+    QList<QUrl> urls;
+    for( const QJsonValue &entry : files )
+    {
+        const QJsonObject obj = entry.toObject();
+        const QString fileName = obj.value( "name" ).toString();
+        const QByteArray shaJson = obj.value( "sha" ).toString().toUtf8();
+        QFile f( QString( "%1/%2" ).arg( baseDir(), fileName ) );
+        if( f.open( QFile::ReadOnly ) )
         {
-            QCryptographicHash hash(QCryptographicHash::Sha1);
-            QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
+            QCryptographicHash hash( QCryptographicHash::Sha1 );
+            const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
             hash.addData( header.data(), header.size() + 1 );
             hash.addData( f.readAll() );
-            shaFile = hash.result().toHex();
-
-            //qDebug() << "File" << shaFile;
-            //qDebug() << "Json" << shaJson;
-
+            const QByteArray shaFile = hash.result().toHex();
             if( shaFile != shaJson )
             {
-                if( justCheck )
-                {
-                    installed++;
-                }
-                else
-                {
-                    QUrl url( entry.toObject().value( "download_url" ).toString() );
-                    if( waitForDownload( manager, url, m_downloadTimeoutMs ) ) installed++;
-                    else return installed;
-                }
+                urls.append( QUrl( obj.value( "download_url" ).toString() ) );
             }
         }
     }
-
-    return installed;
+    return urls;
 }
 
-//Get map list online from repos
-QJsonArray FocusPixelMapManager::getMapList()
+QJsonArray FocusPixelMapManager::parseMapList( bool *ok ) const
 {
-    // NOTE: intentionally callable while a guard from an outer function
-    // (isMapAvailable/downloadMap/downloadAllMaps/updateAllMaps) is held --
-    // this helper does not try to re-acquire the mutually-exclusive guard.
-    QUrl url( "https://api.github.com/repos/ilia3101/MLV-App/contents/pixel_maps" );
-    bool ok = waitForDownload( manager, url, m_downloadTimeoutMs );
-    if( !ok )
-    {
-        // Timeout, destroyed sender, or a failed request: return an empty
-        // list. Do NOT fall back to a previously-downloaded/cached catalog
-        // as if it were a fresh success.
-        QJsonArray a;
-        return a;
-    }
-
-    QString fileName = QString( "%1/pixel_maps" ).arg( QCoreApplication::applicationDirPath() );
+    if( ok ) *ok = false;
+    const QString fileName = QString( "%1/pixel_maps" ).arg( baseDir() );
     QFile file( fileName );
     if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
     {
         qDebug() << "open paths json file failed.";
-        QJsonArray a;
-        return a;
+        return QJsonArray();
     }
-    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson( file.readAll(), &parseError );
     file.close();
 
-    /* JSON is invalid */
-    if (doc.isNull()) {
+    if( parseError.error != QJsonParseError::NoError || doc.isNull() || !doc.isArray() )
+    {
         qDebug() << "paths json file invalid.";
-        QJsonArray a;
-        return a;
+        return QJsonArray();
     }
 
+    if( ok ) *ok = true;
     return doc.array();
 }
 
-//Get the map name for the current clip
-QString FocusPixelMapManager::getMapName(mlvObject_t *pMlvObject)
+QString FocusPixelMapManager::getMapName(mlvObject_t *pMlvObject) const
 {
-    QString searchName = QString( "%1_%2x%3.fpm" ).arg( pMlvObject->IDNT.cameraModel, 0, 16 )
+    return QString( "%1_%2x%3.fpm" ).arg( pMlvObject->IDNT.cameraModel, 0, 16 )
             .arg( pMlvObject->RAWI.raw_info.width )
             .arg( pMlvObject->RAWI.raw_info.height );
-
-    return searchName;
 }
