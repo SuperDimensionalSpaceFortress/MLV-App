@@ -657,7 +657,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
             foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
                 $owned = ($c.Name -iin $z.dirs)
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
-                if ($owned) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = (Get-PhysicalPath $c.FullName) } }
+                # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a link entry listed and gone before its resolve names nothing (skipped); one still there that will not resolve throws
+                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName; if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; entry = $c.FullName } } }
             }
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
@@ -666,17 +667,20 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $top = @($linked | Where-Object { $_.isDir -and $_.name -ieq $d })
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
-                foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -Recurse -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
+                foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -Recurse -MayVanish | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (VANISHED-NAME-ZONE-1: a folder gone mid-walk is skipped)
                     $target = $(try { Get-PhysicalPath $c.FullName } catch { $null })
-                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true } }
+                    if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName } }
                 }
             }
             $z.linked = $linked
             # r13 (Dot A2''): a final path has more than one SPELLING (\\localhost\C$\run\gate.log and C:\run\gate.log are one file, one link, no reparse point), so every location
             # below is also compared by identity (volume serial + file index), which no spelling changes. One that cannot be read refuses the input (the catch).
             $z.rootId = (Get-FileIdentity $z.root).key
-            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $z.ownedIds[$d] = (Get-FileIdentity $dp).key } }
-            foreach ($l in $z.linked) { $l | Add-Member -NotePropertyName id -NotePropertyValue (Get-FileIdentity $l.physical).key }
+            # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
+            # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
+            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp; if ($oid) { $z.ownedIds[$d] = $oid.key } } }
+            foreach ($l in $z.linked) { $lid = $(try { (Get-FileIdentity $l.physical).key } catch { if (-not (Test-NothingAtName $l.entry)) { throw }; $null }); $l | Add-Member -NotePropertyName id -NotePropertyValue $lid }
+            $z.linked = @($z.linked | Where-Object { $_.id })
         }
         # r10 (adversary r10 A1): and a HARD link is a second name for the same file, with its own final path, so the paths differ while the file is the one the runner writes. Compare file
         # identity: only an input with more than one name can be one, and then only the outputs that already exist can be its other name.
@@ -695,10 +699,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $dp = Join-Path $z.root $d
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and $_.name -ieq $d })
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
-                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -File -Recurse -ErrorAction Stop)) { $scan.Add($c) } }
+                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -MayVanish)) { $scan.Add($c) } }
                 }
                 foreach ($c in $scan) {
-                    if (((Get-FileIdentity $c.FullName).key -ceq $id.key) -and ((Get-PhysicalPath $c.FullName) -ine $full)) { $hardLinkOf = $c.FullName; $hardLinkZone = $z; break }
+                    # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file listed and gone before its identity (or its path) is read names nothing, so it is no second name of the input
+                    $ci = Get-ListedIdentity $c.FullName
+                    if ($ci -and $ci.key -ceq $id.key) { $cp = Get-ListedPhysicalPath $c.FullName; if ($cp -and $cp -ine $full) { $hardLinkOf = $c.FullName; $hardLinkZone = $z; break } }
                 }
                 if ($hardLinkOf) { break }
             }
@@ -772,6 +778,33 @@ function Test-NothingAtName([string]$Path) {
     # r6 (adversary r6 A1): $true only when the file system says nothing is at $Path (file or folder not found). Access denied, a sharing violation or any other error is an entry
     # that is there but will not answer, never "gone" (Get-Item and Test-Path said gone for a lookup that was denied). A link is the entry itself: its target is not followed.
     try { $null = [IO.File]::GetAttributes($Path); $false } catch [IO.FileNotFoundException] { $true } catch [IO.DirectoryNotFoundException] { $true } catch { $false }
+}
+
+# VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 (PR #1000 r3 owed): a name a zone listing returned (or a check saw present) that is GONE when it is resolved -- nothing at the name any more,
+# Test-NothingAtName -- names no existing file, so it is skipped, as the preflight census skips one (VenueLegSpecPreflight.psm1 Gone(), AddOutput, Guarded skipGone, FilesUnder).
+# It is not OUTPUT_ZONE_UNRESOLVED. Fail closed: every other failure, and an entry that is still there (a dangling link included), still throws to the caller's refusal.
+function Get-ListedPhysicalPath([string]$Path) {
+    try { Get-PhysicalPath $Path } catch { if (Test-NothingAtName $Path) { return $null }; throw }
+}
+
+function Get-ListedIdentity([string]$Path) {
+    try { Get-FileIdentity $Path } catch { if (Test-NothingAtName $Path) { return $null }; throw }
+}
+
+function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recurse, [switch]$MayVanish) {
+    # Get-ChildItem -Force -ErrorAction Stop [-File] [-Recurse], listing one folder at a time (the census's FilesUnder shape), so a SUBFOLDER listed and gone before its descent is
+    # skipped; with -MayVanish so is the top folder (one a check just saw present). A folder that is there and will not list still throws. As Get-ChildItem -Recurse does without
+    # -FollowSymlink, a linked folder (junction, symlink) is returned but never descended.
+    $dirs = [System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath); $mayGo = [bool]$MayVanish
+    while ($dirs.Count -gt 0) {
+        $d = $dirs.Pop()
+        try { $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop) } catch { if (-not ($mayGo -and (Test-NothingAtName $d))) { throw }; $items = @() }
+        $mayGo = $true
+        foreach ($c in $items) {
+            if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $dirs.Push($c.FullName) }
+            if (-not ($File -and $c.PSIsContainer)) { $c }
+        }
+    }
 }
 
 function Get-InputOutputRefusal {
@@ -1072,6 +1105,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
@@ -1187,7 +1221,18 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
     # path resolves now; a name that will not resolve is refused, since where the write lands is unknown. -Directory: a folder the write creates files in (an input under it is the hit).
     # r6 pass 3 (adversary r6 pass 2 A1) compared an unresolved input by its accepted identity only and let a one-name destination through. r7 (sol r6 B2; RPF-09): a one-name destination
     # proves nothing about the INPUT side (a junction above the input retargeted at -RunDir reaches the destination with one name), so an input that is there and will not resolve refuses.
-    if (Test-NothingAtName $Path) {
+    # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a destination there at this test and gone at its resolve (nothing at the name now, Test-NothingAtName) is the new-file case below, never
+    # OUTPUT_ZONE_UNRESOLVED; one still there that will not resolve (a dangling link, a denied lookup) still is. The name is asked once more, never in a loop.
+    $nothingAt = Test-NothingAtName $Path
+    if (-not $nothingAt) {
+        try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
+        catch {
+            $err = $_
+            if (-not (Test-NothingAtName $Path)) { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($err.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
+            $nothingAt = $true
+        }
+    }
+    if ($nothingAt) {
         # r7 pass 3 (adversary r7 pass 2 A2): a new file is no accepted input, unless an input that is there will not resolve: a link on its side may name this very file once written
         foreach ($g in $script:guardedInputs) {
             if (Test-NothingAtName $g.path) { continue }
@@ -1198,8 +1243,6 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
         }
         return $null
     }
-    try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
-    catch { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($_.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
     $inputKeys = @{}   # r7 pass 2: file identity -> input, for the files already under a -Directory destination
     # r9 (adversary r9 A1, the RPF-10 class): an input that will not resolve is kept, not returned at once, so a LATER input the destination demonstrably is (its accepted identity, or
     # its path now) still names the hit: an alias outranks an unresolved input, and an unresolved input outranks an output that will not resolve, as Get-InputOutputRefusal ranks them
@@ -1222,8 +1265,10 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
         # r7 pass 2 (adversary r7 A2): a folder's writer (Wait-VenueQuiet in quiet\, the job files) opens names inside it, and a file already there under such a name (a hard link or a
         # link to an input) is written through: every file under it is compared by identity with every input. One that will not identify: where a write lands is unknown.
         try {
-            foreach ($c in @(Get-ChildItem -LiteralPath $Path -Force -Recurse -File -ErrorAction Stop)) {
-                $ci = Get-FileIdentity $c.FullName
+            # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file or folder listed under it and gone before it is read names nothing (skipped); one there that will not list or identify throws
+            foreach ($c in @(Get-ListedChildItem -LiteralPath $Path -File -Recurse -MayVanish)) {
+                $ci = Get-ListedIdentity $c.FullName
+                if (-not $ci) { continue }
                 if ($inputKeys.ContainsKey($ci.key)) { $g = $inputKeys[$ci.key]; return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' is '$($c.FullName)' (another name for it) inside '$Path', a folder this run writes into" } }
             }
         } catch {

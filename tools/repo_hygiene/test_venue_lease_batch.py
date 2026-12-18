@@ -5397,7 +5397,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # (a dangling runner-owned link in -RunDir, a link that will not resolve, a zone that will not list, an output that will not identify) was caught as "the input cannot be resolved" and
     # labelled an input alias: both writable receipts suppressed, stop LEG_*_IS_RUN_OUTPUT, though no input aliased an output. It is OUTPUT_ZONE_UNRESOLVED now, exit 2, the receipts written.
     _RPF06_ZONE_LIST = "            foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {\n"
-    _RPF06_SCAN_ID = "                    if (((Get-FileIdentity $c.FullName).key -ceq $id.key)"
+    _RPF06_SCAN_ID = "                    if ($ci -and $ci.key -ceq $id.key)"
     _RPF06_RESOLVE = "[VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))"
 
     def _rpf06_dangling(self, at: Path) -> str:
@@ -12060,6 +12060,179 @@ class LeaseEndUtcTimezoneTests(unittest.TestCase):
         for shape in ("null", "garbage", "number", "array"):
             with self.subTest(shape=shape):
                 self.assertIsNone(got[shape], f"{shape} is no instant: {got}")
+
+
+@requires_windows_pwsh
+class VanishedNameZoneTests(unittest.TestCase):
+    """VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 (PR #1000 r3 owed): a name a zone listing returned (or a check saw present) that is GONE when the guard resolves it names no existing
+    file, so it is skipped, as the preflight census skips one (VenueLegSpecPreflight.psm1 Gone(), AddOutput, Guarded skipGone). On 8c6e586b every such name was read as
+    OUTPUT_ZONE_UNRESOLVED (RPF-06), which is for an output that cannot be inspected: a dangling link, a zone that will not list, an entry there that will not identify. Those still
+    refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
+
+    LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="vanish-")
+        self.addCleanup(tmp.cleanup)
+        self.case = Path(tmp.name)
+        self.run_dir = self.case / "run"
+        (self.run_dir / "quiet" / "sub").mkdir(parents=True)
+        (self.run_dir / "batch-jobs").mkdir()
+        (self.run_dir / "batch-01.json").write_text("{}", encoding="utf-8")
+        (self.run_dir / "quiet" / "q1.out.txt").write_text("q", encoding="utf-8")
+        (self.run_dir / "quiet" / "sub" / "deep.txt").write_text("d", encoding="utf-8")
+        self.spec = self.case / "spec.json"
+        self.spec.write_text("{}", encoding="utf-8")
+        os.link(self.spec, self.case / "spec-second-name.json")   # links > 1, so the hard-link scan (every runner-owned file's identity) runs
+
+    def _junction(self, at: Path, target: Path, dangling: bool = False) -> None:
+        target.mkdir(parents=True, exist_ok=True)
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(target)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        if dangling:
+            shutil.rmtree(target)
+
+    def _quiet_as_junction(self) -> Path:
+        target = self.case / "quiet-target"
+        shutil.move(str(self.run_dir / "quiet"), str(target))
+        self._junction(self.run_dir / "quiet", target)
+        return target
+
+    def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False) -> dict:
+        """The guard on the fixture with ONE seam armed: the first `at` read (identity | physical | list) of `trigger` first removes every path in `remove` (or, with deny, throws
+        access denied without removing anything). dest: Get-WriteDestinationHit on it instead of Get-RunDirOutputRefusal on the spec."""
+        names = ", ".join(f"'{n}'" for n in self.LIFT)
+        rm = ", ".join(f"'{psq(p)}'" for p in remove)
+        call = (f"$h = Get-WriteDestinationHit -Path '{psq(dest)}' -Directory:${'true' if directory else 'false'}\n"
+                "$out = [pscustomobject]@{ why = $(if ($h) { [string]$h.why } else { '' }); code = $(if ($h -and $h.PSObject.Properties['code']) { [string]$h.code } else { '' }); unresolved = $false }\n"
+                if dest else
+                f"$why = Get-RunDirOutputRefusal '{psq(self.spec)}'\n"
+                "$out = [pscustomobject]@{ why = $why; code = ''; unresolved = [bool]$script:refusalOutputUnresolved }\n")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  f"foreach ($n in {names}) {{ $d = $ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true); if ($d) {{ . ([scriptblock]::Create($d.Extent.Text)) }} }}\n"
+                  "foreach ($v in '$script:RunDirOutputLeafPatterns', '$script:RunDirOutputDirs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
+                  "function Wait-GuardReadSeam { param($r) }\n"
+                  f"$RunDir = '{psq(self.run_dir)}'; $script:ClaimDirPath = ''; $script:SheetCopyDirPath = ''; $script:DefaultStripDirPath = ''\n"
+                  f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 1; path = '{psq(self.spec)}'; accepted = $null }})\n"
+                  "$realPhys = ${function:Get-PhysicalPath}; $realId = ${function:Get-FileIdentity}\n"
+                  "$null = & $realPhys $env:TEMP\n"
+                  # the trigger as the guard spells it: its folder's physical path plus its own name (a listing's FullName under the physical zone root)
+                  f"$t = '{psq(trigger) if trigger else ''}'; if ($t) {{ $t = Join-Path (& $realPhys (Split-Path -Parent $t)) (Split-Path -Leaf $t) }}\n"
+                  f"$script:seam = @{{ at = '{at}'; trigger = $t.TrimEnd('\\'); remove = @({rm}); deny = ${'true' if deny else 'false'}; fired = $false }}\n"
+                  "function Invoke-Seam([string]$At, [string]$P) {\n"
+                  "    $s = $script:seam\n"
+                  "    if ($s.fired -or -not $s.trigger -or $s.at -cne $At -or ([IO.Path]::GetFullPath($P).TrimEnd('\\') -ine $s.trigger)) { return }\n"
+                  "    $s.fired = $true\n"
+                  "    if ($s.deny) { throw [UnauthorizedAccessException]::new(\"injected: access to '$P' is denied\") }\n"
+                  "    foreach ($r in $s.remove) { $i = Get-Item -LiteralPath $r -Force; if ($i.LinkType) { [IO.Directory]::Delete($r) } elseif ($i.PSIsContainer) { [IO.Directory]::Delete($r, $true) } else { [IO.File]::Delete($r) } }\n"
+                  "}\n"
+                  "function Get-PhysicalPath([string]$Path) { Invoke-Seam 'physical' $Path; & $realPhys $Path }\n"
+                  "function Get-FileIdentity([string]$Path) { Invoke-Seam 'identity' $Path; & $realId $Path }\n"
+                  "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
+                  "    Invoke-Seam 'list' $LiteralPath; Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
+                  + call +
+                  "$out | Add-Member fired $script:seam.fired\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $out))\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        if trigger:
+            self.assertTrue(got["fired"], f"the seam never reached '{trigger}' at its {at} read (the name is not resolved one by one): {got}")
+        return got
+
+    def _assert_skipped(self, got: dict) -> None:
+        self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a vanished name was refused, though it names no existing file: {got}")
+
+    def _assert_unresolved(self, got: dict, dest: bool = False) -> None:
+        if dest:
+            self.assertEqual(got["code"], "OUTPUT_ZONE_UNRESOLVED", got)
+        else:
+            self.assertTrue(got["why"] and got["unresolved"], f"an output that cannot be inspected must still refuse as OUTPUT_ZONE_UNRESOLVED: {got}")
+
+    # ---- RED rows: each fails on 8c6e586b (OUTPUT_ZONE_UNRESOLVED, or the name never resolved one by one) and passes here
+
+    def test_vanished_runner_owned_file_at_the_hard_link_scan_is_skipped(self) -> None:
+        self._assert_skipped(self._run("identity", self.run_dir / "batch-01.json", (self.run_dir / "batch-01.json",)))
+
+    def test_vanished_file_under_an_owned_directory_at_the_hard_link_scan_is_skipped(self) -> None:
+        q1 = self.run_dir / "quiet" / "q1.out.txt"
+        self._assert_skipped(self._run("identity", q1, (q1,)))
+
+    def test_vanished_owned_directory_between_its_check_and_its_listing_is_skipped(self) -> None:
+        quiet = self.run_dir / "quiet"
+        self._assert_skipped(self._run("list", quiet, (quiet,)))
+
+    def test_vanished_subfolder_between_its_listing_and_its_descent_is_skipped(self) -> None:
+        sub = self.run_dir / "quiet" / "sub"
+        self._assert_skipped(self._run("list", sub, (sub,)))
+
+    def test_vanished_runner_owned_link_entry_before_its_resolve_is_skipped(self) -> None:
+        self._quiet_as_junction()
+        quiet = self.run_dir / "quiet"
+        self._assert_skipped(self._run("physical", quiet, (quiet,)))
+
+    def test_vanished_runner_owned_link_and_its_target_before_the_target_identity_is_skipped(self) -> None:
+        target = self._quiet_as_junction()
+        self._assert_skipped(self._run("identity", target, (self.run_dir / "quiet", target)))
+
+    def test_vanished_write_destination_between_its_check_and_its_resolve_is_a_new_file(self) -> None:
+        dest = self.run_dir / "batch-01.json"
+        self._assert_skipped(self._run("physical", dest, (dest,), dest=dest))
+
+    def test_vanished_file_inside_a_directory_destination_is_skipped(self) -> None:
+        q1 = self.run_dir / "quiet" / "q1.out.txt"
+        self._assert_skipped(self._run("identity", q1, (q1,), dest=self.run_dir / "quiet", directory=True))
+
+    def test_vanished_subfolder_inside_a_directory_destination_is_skipped(self) -> None:
+        sub = self.run_dir / "quiet" / "sub"
+        self._assert_skipped(self._run("list", sub, (sub,), dest=self.run_dir / "quiet", directory=True))
+
+    # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
+
+    def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:
+        self._junction(self.run_dir / "gate.log", self.case / "nowhere", dangling=True)
+        self._assert_unresolved(self._run("identity", None))
+
+    def test_contrast_owned_link_whose_target_vanished_still_refuses(self) -> None:
+        target = self._quiet_as_junction()
+        self._assert_unresolved(self._run("identity", target, (target,)))
+
+    def test_contrast_zone_that_will_not_list_still_refuses(self) -> None:
+        self._assert_unresolved(self._run("list", self.run_dir, deny=True))
+
+    def test_contrast_zone_gone_at_its_listing_still_refuses(self) -> None:
+        self._assert_unresolved(self._run("list", self.run_dir, (self.run_dir,)))
+
+    def test_contrast_owned_directory_there_that_will_not_list_still_refuses(self) -> None:
+        self._assert_unresolved(self._run("list", self.run_dir / "quiet", deny=True))
+
+    def test_contrast_runner_owned_file_there_that_will_not_identify_still_refuses(self) -> None:
+        self._assert_unresolved(self._run("identity", self.run_dir / "batch-01.json", deny=True))
+
+    def test_contrast_owned_link_there_that_will_not_resolve_still_refuses(self) -> None:
+        self._quiet_as_junction()
+        self._assert_unresolved(self._run("physical", self.run_dir / "quiet", deny=True))
+
+    def test_contrast_dangling_write_destination_still_refuses(self) -> None:
+        dest = self.run_dir / "gate.log"
+        self._junction(dest, self.case / "nowhere", dangling=True)
+        self._assert_unresolved(self._run("identity", None, dest=dest), dest=True)
+
+    def test_contrast_write_destination_there_that_will_not_resolve_still_refuses(self) -> None:
+        dest = self.run_dir / "batch-01.json"
+        self._assert_unresolved(self._run("physical", dest, deny=True, dest=dest), dest=True)
+
+    def test_contrast_file_inside_a_directory_destination_that_will_not_identify_still_refuses(self) -> None:
+        q1 = self.run_dir / "quiet" / "q1.out.txt"
+        self._assert_unresolved(self._run("identity", q1, deny=True, dest=self.run_dir / "quiet", directory=True), dest=True)
+
+    def test_contrast_an_alias_beside_a_vanished_name_is_still_an_alias(self) -> None:
+        os.link(self.spec, self.run_dir / "batch-02.json")   # the spec IS a runner-owned file; batch-01.json, listed before it, vanishes at its identity read
+        got = self._run("identity", self.run_dir / "batch-01.json", (self.run_dir / "batch-01.json",))
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("is a hard link to", got["why"])
+        self.assertIn("batch-02.json", got["why"])
 
 
 if __name__ == "__main__":
