@@ -2141,7 +2141,9 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         log = work / "gate.log"
         seed = "PRIOR line\r\n".encode("utf-8")
         log.write_bytes(seed)
-        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=3)).replace(microsecond=0)
+        # adversary-02232594.json A6: 6 s, not 3 s (the stamp is cut to whole seconds, so 3 s could leave 2.001 s and a slow child start then refuses at startup, before any GATE
+        # line); at least 5 s is room for the start and the first GATE line, and under the 10 s um-run admission floor, so the run still ends GATE_CUTOFF phase=um-run-waits
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=6)).replace(microsecond=0)
         argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
                 "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
                 "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
@@ -2172,14 +2174,43 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)\n", fn, fn)
         # the one stderr write is the base's own, in the catch of a failed launch (pre-existing, adversary-fc8b0d70.json A5's :335 sibling); r3's note added a second
         self.assertEqual(len(re.findall(r"\[Console\]::Error", fn)), 1, fn)
+        # adversary-02232594.json A5: a token list cannot see a NEW read (a [IO.File]::ReadAllBytes($GateLog) before the launch passed it), so the code of both gate-log writers
+        # is pinned line for line to the base's (comments aside): any added statement on the caller's thread fails here
+        wg = src[src.index("function Write-Gate("):]
+        wg = wg[:wg.index("\n}\n") + 3]
+        code_lines = lambda body: [l.strip() for l in body.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual(code_lines(wg), [
+            "function Write-Gate([string]$Line) {",
+            "Write-Output $Line",
+            "if ($GateLog -and $null -ne $hardCutoff) { Add-GateLogLineByHardCutoff $Line; return }",
+            "if ($GateLog) { $Line | Add-Content -LiteralPath $GateLog }",
+            "}"])
+        self.assertEqual(code_lines(fn), [
+            "function Add-GateLogLineByHardCutoff([string]$Line) {",
+            "if ($script:GateLogGivenUp) { return }",
+            "try {",
+            "if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }",
+            "$ps = $script:GateLogPs",
+            "$ps.Commands.Clear(); $ps.Streams.Error.Clear()",
+            "[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)",
+            "if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }",
+            "$h = $ps.BeginInvoke()",
+            "$leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))",
+            "if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }",
+            "try { [void]$ps.EndInvoke($h) } catch { }",
+            "} catch { try { [Console]::Error.WriteLine(\"gate log line not written: $($_.Exception.Message)\") } catch { } }",
+            "}"])
 
     # r4 DISTINGUISH (the premise the base's UTF-8 hard-cutoff append rests on): the only script under tools/ that passes -HardCutoffUtc/-HardCutoffTs to the probe is the lease batch,
     # and the -GateLog it passes is its own run output <RunDir>\gate.log, named in its output census and pinned before the probe (Lock-VenueChainOutputName creates it empty when
     # absent). A new hard-cutoff caller fails here and must hand the probe a log it owns (or no log).
     def test_encoding_preserve_1_r4_the_only_hard_cutoff_caller_hands_the_probe_its_own_run_gate_log(self) -> None:
+        # adversary-02232594.json A4: any spelling of the parameter in code counts (quoted in an argument list, or bare as in `& $quiet -HardCutoffUtc $c`), comment lines do not
+        def code_of(p: Path) -> str:
+            return "\n".join(l for l in p.read_text(encoding="utf-8", errors="replace").splitlines() if not l.lstrip().startswith("#"))
         tools = QUIET.parents[2]
         callers = sorted(p.relative_to(tools).as_posix() for p in list(tools.rglob("*.ps1")) + list(tools.rglob("*.psm1"))
-                         if p.resolve() != QUIET.resolve() and re.search(r"['\"]-HardCutoff(?:Utc|Ts)['\"]", p.read_text(encoding="utf-8", errors="replace")))
+                         if p.resolve() != QUIET.resolve() and re.search(r"(?i)-HardCutoff(?:Utc|Ts)\b", code_of(p)))
         self.assertEqual(callers, ["profiling/dual-venue/Invoke-VenueLeaseBatch.ps1"], callers)
         batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertIn("'-GateLog', (Join-Path $RunDir 'gate.log'),", batch)
@@ -2194,13 +2225,14 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         argv0 = ["-Venue", "bachelor", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1", "-ReadBackoffSec", "0",
                  "-ForeignFloorProbes", "0", "-AllowShareOverride"]
 
+        # adversary-02232594.json A1: the probe binds -GateLog to its -WorkDir or a .claude-state directory (GATELOG_OUT_OF_SCOPE, exit 2), and a test temp dir is neither, so
+        # each probe works in the log's own run dir (both probes of a cell share it, as the batch's probes share <RunDir>)
         def probe(name: str, log: Path, hard: bool) -> None:
             quiet, _root = self.fake_umrun_tree(f"r4-owned-{name}", [{"samples": [1, 1, 1]}])
             share = self.case / f"share-r4-owned-{name}"
             (share / "inbox").mkdir(parents=True)
             (share / "running").mkdir()
-            work = self.case / f"quiet-work-r4-owned-{name}"
-            work.mkdir()
+            work = log.parent
             extra = ["-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=150))] if hard else []
             p = subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-WorkDir", str(work), "-GateLog", str(log), "-AgentShare", str(share),
                                   *argv0, *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

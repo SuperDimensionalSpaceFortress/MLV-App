@@ -277,7 +277,8 @@ function Write-Gate([string]$Line) {
 # an existing file's encoding. That is a contract on the caller, not an encoding check: the only caller that passes -HardCutoffUtc/-HardCutoffTs is Invoke-VenueLeaseBatch.ps1,
 # and the -GateLog it passes is its own run output <RunDir>\gate.log (its output census, its name pin, created empty when absent), which only this script writes, Add-Content and
 # this appender alike, so it is UTF-8 from its first byte. r1-r3 read the file's mark to keep a UTF-16 log's encoding here; every form of that read (per line, once at startup,
-# waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log.
+# waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log. A run dir
+# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing).
 $script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
