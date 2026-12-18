@@ -287,7 +287,10 @@ function Write-Gate([string]$Line) {
 # r2 (A1): that read handle is UNBUFFERED (bufferSize 1), so it reads bytes 0..3 only: the default 4096-byte buffer read on past the mark into another handle's byte-range lock.
 # r2 (A4): a new or empty file (the write handle's append position is 0, known from the open with no further I/O) has no mark, so it is not read at all; any other extra I/O is one
 # open and one read of at most four bytes, the same open-and-read Add-Content (Write-Gate's base writer without a hard cutoff) makes on every line it appends.
-$script:GateLogAppender = { param($path, $text) $fs = [IO.FileStream]::new($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read); try { $enc = [Text.UTF8Encoding]::new($false); if ($fs.Position -gt 0) { $rs = $null; try { $rs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1); $p = [byte[]]::new(4); $n = 0; while ($n -lt 4) { $k = $rs.Read($p, $n, 4 - $n); if ($k -le 0) { break }; $n += $k }; if ($n -gt 0) { $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($p, 0, $n), $enc, $true); [void]$sr.Peek(); $enc = $sr.CurrentEncoding } } catch { $enc = [Text.UTF8Encoding]::new($false) } finally { if ($null -ne $rs) { $rs.Dispose() } } }; $b = $enc.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() } }
+# r2 pass 4 (adversary-2267c3be.json A4): the mark is ONE Read of at most four bytes (a file shorter than that answers with what it holds; no second Read at the end of the file).
+# r2 pass 4 (A2): the caller passes its hard cutoff as a MONOTONIC Stopwatch timestamp ($readBy, rounded down, so a read is started only while Get-WaitNowUtc is still before the cutoff),
+# and the read handle is neither opened nor read once it has passed: the line then gets UTF-8, the base's bytes, and the mark read starts no share I/O after the cutoff.
+$script:GateLogAppender = { param($path, $text, $readBy) $fs = [IO.FileStream]::new($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read); try { $enc = [Text.UTF8Encoding]::new($false); if ($fs.Position -gt 0 -and ($null -eq $readBy -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy)) { $rs = $null; try { $rs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1); $p = [byte[]]::new(4); $n = 0; if ($null -eq $readBy -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy) { $n = $rs.Read($p, 0, 4) }; if ($n -gt 0) { $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($p, 0, $n), $enc, $true); [void]$sr.Peek(); $enc = $sr.CurrentEncoding } } catch { $enc = [Text.UTF8Encoding]::new($false) } finally { if ($null -ne $rs) { $rs.Dispose() } } }; $b = $enc.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() } }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
 function Add-GateLogLineByHardCutoff([string]$Line) {
@@ -296,7 +299,7 @@ function Add-GateLogLineByHardCutoff([string]$Line) {
         if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
         $ps = $script:GateLogPs
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
-        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
+        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine).AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))
         # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
         # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
         if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }

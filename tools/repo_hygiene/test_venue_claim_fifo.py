@@ -2025,12 +2025,15 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     APPEND_STALL = ("if ($env:WVQ_APPEND_STALL_PATTERN -and $text -match $env:WVQ_APPEND_STALL_PATTERN) { $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, "
                     "[Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds; if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) } }; ")
     APPENDER_ANCHOR = "$script:GateLogAppender = { param($path, $text) "
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r2 pass 4 (adversary-2267c3be.json A2): the appender takes the caller's cutoff as a third parameter
+    APPENDER_ANCHOR_R2 = "$script:GateLogAppender = { param($path, $text, $readBy) "
 
     def append_stall_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
         text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
-        if self.APPENDER_ANCHOR in text:
-            self.assertEqual(text.count(self.APPENDER_ANCHOR), 1)
-            text = text.replace(self.APPENDER_ANCHOR, self.APPENDER_ANCHOR + self.APPEND_STALL)
+        anchor = next((a for a in (self.APPENDER_ANCHOR_R2, self.APPENDER_ANCHOR) if a in text), None)
+        if anchor is not None:
+            self.assertEqual(text.count(anchor), 1)
+            text = text.replace(anchor, anchor + self.APPEND_STALL)
         else:
             self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1)
             text = text.replace(self.LOCK_AFTER_ANCHOR, "    if ($GateLog) { $text = $Line; " + self.APPEND_STALL + "$Line | Add-Content -LiteralPath $GateLog }\n")
@@ -2292,7 +2295,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     # is pinned by its shape, and the bytes by a new file and an empty file: each gets UTF-8 with no BOM, as the base wrote.
     def test_encoding_preserve_1_r2_a4_a_new_or_empty_log_is_not_read(self) -> None:
         appender = self._lift_gate_log_appender()
-        self.assertRegex(appender, r"if \(\$fs\.Position -gt 0\) \{ \$rs = \$null; try \{ \$rs = \[IO\.FileStream\]::new\(", appender)
+        self.assertRegex(appender, r"if \(\$fs\.Position -gt 0 -and [^{]*\) \{ \$rs = \$null; try \{ \$rs = \[IO\.FileStream\]::new\(", appender)
         self.assertRegex(appender, r"\[IO\.FileStream\]::new\(\$path, \[IO\.FileMode\]::Open, \[IO\.FileAccess\]::Read, \(\[IO\.FileShare\]::ReadWrite -bor \[IO\.FileShare\]::Delete\), 1\)", appender)
         new_log, empty_log = self.case / "gate-r2-a4-new.log", self.case / "gate-r2-a4-empty.log"
         empty_log.write_bytes(b"")
@@ -2304,6 +2307,58 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(new_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
         self.assertEqual(empty_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
+
+    # r2 pass 4 (adversary-2267c3be.json A4, introduced by 2267c3be): the mark read looped until four bytes, so a log of exactly EF BB BF (three bytes) took a second Read at the
+    # end of the file. The mark is ONE Read call: pinned by its shape (one .Read( in the appender, no loop), and by the bytes for every log shorter than, equal to and longer than
+    # the mark (each BOM prefix length 1..4 of each mark, and an exact mark): the line lands in the encoding .NET's StreamReader detects from those bytes.
+    def test_encoding_preserve_1_r2_pass4_a4_the_mark_is_one_read(self) -> None:
+        appender = self._lift_gate_log_appender()
+        self.assertEqual(appender.count(".Read("), 1, appender)
+        self.assertNotRegex(appender, r"\bwhile\b|\bfor\b|\bdo\s*\{", appender)
+        line = "PROBE é\r\n"
+        rows = {"utf8bom-exact": (b"\xef\xbb\xbf", "utf-8"), "utf16le-exact": (b"\xff\xfe", "utf-16-le"), "utf16be-exact": (b"\xfe\xff", "utf-16-be"),
+                "utf8bom-1": (b"\xef", "utf-8"), "utf8bom-2": (b"\xef\xbb", "utf-8"), "plain-1": (b"P", "utf-8"), "plain-3": (b"PRI", "utf-8"),
+                "utf16le-text": (b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"), "utf-16-le"), "utf8bom-text": (b"\xef\xbb\xbf" + "PRIOR\r\n".encode("utf-8"), "utf-8")}
+        for name, (seed, codec) in rows.items():
+            with self.subTest(seed=name):
+                log = self.case / f"gate-r2p4-a4-{name}.log"
+                log.write_bytes(seed)
+                script = "$ErrorActionPreference = 'Stop'\n" + appender + "\n" + f"& $script:GateLogAppender '{ps_quote(log)}' \"PROBE é`r`n\"; 'ok'\n"
+                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(log.read_bytes(), seed + line.encode(codec), name)
+
+    # r2 pass 4 (adversary-2267c3be.json A2, introduced by 2267c3be): the worker opened and read the mark with no cutoff input, so a write open that returned just after the cutoff
+    # was followed by NEW share I/O (the read open) after it. The caller now passes the cutoff as a monotonic Stopwatch timestamp ($readBy); the read handle is opened, and read,
+    # only while GetTimestamp() is before it, else the line gets UTF-8 (the base's bytes). Sweep (TIMING-BOUND-SWEEP): $readBy from 2 s in the past to 2 s in the future, in 50 ms
+    # steps relative to the call, plus the bound itself (0 and Int64.MaxValue), on a UTF-16LE log: every past or present $readBy gives UTF-8 with no read (no read handle: a holder
+    # that denies READ sharing would otherwise not matter, so the bytes are the observable), every future one past the call's own duration gives UTF-16LE. The future side is set
+    # far enough past the call (>= 1 s; the call itself takes well under that) to be deterministic, and the past side is all deterministic. Plus the caller's wiring: the third
+    # argument is the hard cutoff converted with Floor (never later than Get-WaitNowUtc's cutoff).
+    def test_encoding_preserve_1_r2_pass4_a2_no_mark_read_after_the_cutoff_sweep(self) -> None:
+        appender = self._lift_gate_log_appender()
+        offsets_ms = list(range(-2000, 1, 50)) + list(range(1000, 2001, 50))
+        seed = b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le")
+        logs = []
+        lines = ["$ErrorActionPreference = 'Stop'", appender, "$f = [double][Diagnostics.Stopwatch]::Frequency", "$res = [ordered]@{}"]
+        for i, off in enumerate(offsets_ms + ["min", "max"]):
+            log = self.case / f"gate-r2p4-a2-{i}.log"
+            log.write_bytes(seed)
+            logs.append((off, log))
+            rb = "[long]0" if off == "min" else ("[long]::MaxValue" if off == "max" else f"([Diagnostics.Stopwatch]::GetTimestamp() + [long]({off} / 1000.0 * $f))")
+            lines.append(f"$rb = {rb}; & $script:GateLogAppender '{ps_quote(log)}' \"PROBE é`r`n\" $rb")
+        lines.append("'ok'")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        for off, log in logs:
+            with self.subTest(readBy_offset_ms=off):
+                past = off == "min" or (off != "max" and off <= 0)
+                codec = "utf-8" if past else "utf-16-le"
+                self.assertEqual(log.read_bytes(), seed + "PROBE é\r\n".encode(codec), f"readBy offset {off} ms: expected the line in {codec}")
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        wiring = ".AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))"
+        self.assertTrue(wiring in src, "the caller does not pass its hard cutoff (Floor of the monotonic timestamp) as the appender's third argument")
+        self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::GetTimestamp\(\) -lt \$readBy", appender)), 2, "the read open and the read are each asked against $readBy")
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
