@@ -937,7 +937,15 @@ function Get-VenueSupplementarySpecSkip {
     # alias of Get-VenueSupplementaryBlockSkip answering $null made an unusable block (criteria.supplementary.cpu = null) an offer and the chain's census then listed
     # ultra-magnus's claim file. (The membership helper is already the proved object, r8 pass 17 A4.)
     $spec = $null
-    try { $spec = & ${function:ConvertFrom-VenueLegSpecText} -Text $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) } catch { return 'SPEC_UNREADABLE' }
+    # r12 (adversary pass 25 A1 on e05110b3): the spec is ALSO read the way the leg grades it. The leg's readers (Invoke-VenueLeg.ps1, the receipt validator) use plain
+    # ConvertFrom-Json, which reads a date-shaped string as a [DateTime], and Test-DvCriteria looks a metric up by [string]$c.metric (a culture-formatted date), so a metric
+    # NAMED "2026-11-01T01:30:00-05:00" is never found there ('metric absent'). Such a criterion is no criteria list for the offer (below): it could only FAIL on ultra-magnus.
+    $gradeSpec = $null
+    try {
+        $specRead = $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) })
+        $spec = & ${function:ConvertFrom-VenueLegSpecText} -Text $specRead
+        $gradeSpec = $specRead | & $script:VenueCmdletConvertFromJson -ErrorAction Stop
+    } catch { return 'SPEC_UNREADABLE' }
     # (r11 pass 24 A1: a foreach loop, never Where-Object by any name; it unrolls one level and drops falsy members exactly as the pipeline did)
     $backends = [System.Collections.Generic.List[object]]::new()
     foreach ($bm in @($spec.backends)) { if ($bm) { $backends.Add($bm) } }
@@ -963,6 +971,11 @@ function Get-VenueSupplementarySpecSkip {
     # r8 (adversary pass 17 A2 on 40b35857): "a block" is a USABLE criteria list. The block's verdict (Get-VenueSupplementaryBlockSkip, no helper needed) is judged first, so a
     # present but unusable block (criteria.supplementary.cpu = null) is a skip a missing helper cannot turn into a throw. BACKEND_NOT_IN_SPEC keeps its precedence.
     $blockSkip = & ${function:Get-VenueSupplementaryBlockSkip} -Block $block
+    # (r12 pass 25 A1: a usable block is usable only when the grader's reading of each criterion's metric is that same JSON string; the same block, read without -DateKind)
+    if ($null -eq $blockSkip -and $null -ne $gradeSpec.criteria -and $null -ne $gradeSpec.criteria.supplementary) {
+        $gradeBlock = $gradeSpec.criteria.supplementary.PSObject.Properties[$b]
+        if ($null -ne $gradeBlock) { foreach ($gc in @($gradeBlock.Value)) { if ($null -eq $gc -or $gc.PSObject.Properties['metric'].Value -isnot [string]) { $blockSkip = 'NO_SUPPLEMENTARY_CRITERIA' } } }
+    }
     $listed = $null
     try {
         # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
@@ -1018,6 +1031,8 @@ function Get-VenueSupplementaryBlockSkip {
     # never list the scalar types.
     # r3 (adversary pass 5 A2 on 91cbc8d2): likewise a date-shaped METRIC name ("2026-11-01T01:30:00-05:00") is a JSON string. ConvertFrom-VenueLegSpecText keeps it a [string]
     # where the host can, and a [DateTime] / [DateTimeOffset] read on an older host is the JSON string it came from (DualVenueRunner.psm1 reads both as a JSON string the same way).
+    # r12 (adversary pass 25 A1 on e05110b3): for the TYPE check only. The grader's metric LOOKUP is by [string]$c.metric, which a [DateTime] does not round-trip, so
+    # Get-VenueSupplementarySpecSkip also refuses a block whose metric names the grader's reader (no -DateKind) does not keep as strings.
     foreach ($c in @($Block.Value)) {
         $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
         $mIsString = ($null -ne $m -and ($m.Value -is [string] -or $m.Value -is [datetime] -or $m.Value -is [datetimeoffset]))

@@ -3114,10 +3114,30 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                         "& (Get-Module VenueChain) { (Get-Command Test-DvLegSpecBackend).Module.Path }")
         self.assertEqual(Path(got).name, "DualVenueRunner.psm1")
 
+    def _grader_finds(self, names: list[str]) -> list[bool]:
+        """r12 (adversary pass 25 A1 on e05110b3): the GRADER's answer per metric name. The leg's own readers (Invoke-VenueLeg.ps1, DualVenueRunner.psm1's validator) read the
+        spec with plain ConvertFrom-Json (no -DateKind), and Test-DvCriteria looks the metric up by [string]$c.metric. True when a criterion {metric: name, op: eq, value: 42}
+        read that way passes against the metrics {name: 42} (also read that way)."""
+        batch = len(list(self.case.glob("grader-*.ps1")))
+        lines = [f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force -DisableNameChecking"]
+        for i, n in enumerate(names):
+            ps = self.case / f"grader-{batch}-{i}-spec.json"
+            pm = self.case / f"grader-{batch}-{i}-metrics.json"
+            ps.write_text(json.dumps({"criteria": {"supplementary": {"cpu": [{"metric": n, "op": "eq", "value": 42}]}}}), encoding="utf-8")
+            pm.write_text(json.dumps({n: 42}), encoding="utf-8")
+            lines.append(f"$s = [IO.File]::ReadAllText('{ps}') | ConvertFrom-Json; $m = [IO.File]::ReadAllText('{pm}') | ConvertFrom-Json; "
+                         "if ((Test-DvCriteria -Criteria $s.criteria.supplementary.cpu -Metrics $m).pass) { 'FOUND' } else { 'ABSENT' }")
+        got = self._pwsh_script(f"grader-{batch}.ps1", "\n".join(lines) + "\n")
+        self.assertEqual(len(got), len(names), got)
+        return [g == "FOUND" for g in got]
+
     def test_r3_adv_a2_a_date_shaped_metric_name_is_a_string_and_is_offered(self) -> None:
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A2 on 91cbc8d2): ConvertFrom-Json read the metric "2026-11-01T01:30:00-05:00" as a [DateTime], so the
         non-blank-string check refused the list (NO_SUPPLEMENTARY_CRITERIA) that base offered. The spec is read with strings kept strings, and a nonblank JSON string is a
-        metric name whatever its shape: generated date-, time- and offset-shaped names, each with eq/ne/ordered ops, are offered; non-string metrics still are not."""
+        metric name whatever its shape: generated date-, time- and offset-shaped names, each with eq/ne/ordered ops, are offered; non-string metrics still are not.
+        r12 (adversary pass 25 A1 on e05110b3): offered only where the GRADER can find the name. The leg grades with plain ConvertFrom-Json and looks the metric up by
+        [string]$c.metric, so a name it reads as a [DateTime] is never found ('11/01/2026 01:30:00: metric absent'): such a leg is a sure FAIL on ultra-magnus and is no
+        criteria list for the offer. Each generated name is offered exactly when the grader finds it (_grader_finds, the oracle)."""
         def spec(*crits: dict) -> dict:
             return {**SUPP_SPEC_BASE, "legId": "r3a2", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": list(crits)}}}
         names = ["2026-11-01T01:30:00-05:00"]
@@ -3125,10 +3145,34 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             for t in ("", "T00:00:00", "T01:30:00", "T23:59:59.999"):
                 for z in (("",) if not t else ("", "Z", "+00:00", "-05:00", "+14:00")):
                     names.append(date + t + z)
+        found = self._grader_finds(names)
+        self.assertIn(True, found, "the oracle finds some date-shaped names (a date alone stays a string)")
+        self.assertIn(False, found, "the oracle loses some date-shaped names (the adversary's input)")
         rows = [(spec({"metric": n, "op": op, "value": v}), "'cpu'") for n in names for op, v in (("eq", 42), ("ne", "x"), ("gt", 0))]
         rows += [(spec({"metric": n, "op": "eq", "value": 1}), "'cpu'") for n in (7, True, None, [], {}, "", " ")]
-        want = ["NONE"] * (3 * len(names)) + ["NO_SUPPLEMENTARY_CRITERIA"] * 7
+        want = [("NONE" if f else "NO_SUPPLEMENTARY_CRITERIA") for f in found for _ in range(3)] + ["NO_SUPPLEMENTARY_CRITERIA"] * 7
         self.assertEqual(self._skip_many(rows), want)
+
+    def test_r12_p25_a1_the_offer_judges_a_metric_name_as_the_grader_finds_it(self) -> None:
+        """r12 (adversary pass 25 A1 on e05110b3): the offer read the spec with -DateKind String, so the metric "2026-11-01T01:30:00-05:00" was a usable name, while the
+        grader (plain ConvertFrom-Json, then a [string] lookup) read it as a [DateTime] and reported it absent: an eligible offer that can only FAIL. The adversary's input
+        (criteria.supplementary.cpu [{metric: that name, op: eq, value: true}]) is NO_SUPPLEMENTARY_CRITERIA, and a differential over generated names (date, time, offset and
+        fraction shapes, near misses and plain names) checks offer-eligible == the grader finds it, row by row."""
+        adv = {**SUPP_SPEC_BASE, "legId": "p25a1", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": [{"metric": "2026-11-01T01:30:00-05:00", "op": "eq", "value": True}]}}}
+        self.assertEqual(self._skip_many([(adv, "'cpu'")]), ["NO_SUPPLEMENTARY_CRITERIA"])
+        rng = random.Random(25)
+        names = ["fps", "frameMs", "2026", "T01:30", "01:30:00", "2026-11-01x", "x2026-11-01T01:30:00Z", "2026-11-01 01:30:00", "2026-13-01T00:00:00", "2026/11/01",
+                 "2026-11-01T01:30", "2026-11-01T01:30:00.1234567+05:30", "été-2026-11-01T01:30:00Z"]
+        for _ in range(24):
+            y, mo, d = rng.randint(1900, 2099), rng.randint(1, 12), rng.randint(1, 28)
+            t = rng.choice(["", f"T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}", f"T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}"])
+            z = rng.choice(["", "Z", f"+{rng.randint(0, 14):02d}:00", f"-{rng.randint(0, 12):02d}:30"]) if t else ""
+            names.append(f"{y:04d}-{mo:02d}-{d:02d}{t}{z}")
+        found = self._grader_finds(names)
+        rows = [({**SUPP_SPEC_BASE, "legId": "p25a1d", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": [{"metric": n, "op": "eq", "value": 42}]}}}, "'cpu'")
+                for n in names]
+        got = self._skip_many(rows)
+        self.assertEqual([(n, g) for n, g in zip(names, got)], [(n, "NONE" if f else "NO_SUPPLEMENTARY_CRITERIA") for n, f in zip(names, found)])
 
     def test_r1c_adv_a1_a_chain_never_claims_ultra_magnus_for_a_boolean_backend(self) -> None:
         """The chain-level form of A1: a cpu chain over backends:[true] runs its Bachelor leg as before (the leg's own -notin is out of this card) but takes no ultra-magnus
@@ -4323,6 +4367,34 @@ $out | ConvertTo-Json -Compress -Depth 3
                 got = [l for l in r.stdout.splitlines() if l.startswith(("NULL=", "EMPTY=", "USABLE="))]
                 self.assertEqual(got, ["NULL=NO_SUPPLEMENTARY_CRITERIA", "EMPTY=NO_SUPPLEMENTARY_CRITERIA", "USABLE="],
                                  " ".join(l for l in r.stdout.splitlines() if l.startswith("PRE=")) + "\n" + r.stdout[-2000:] + r.stderr[-2000:])
+
+    def test_r12_p25_a2_the_chain_imports_its_offer_helper_from_the_path_it_proves(self) -> None:
+        """r12 (adversary pass 25 A2 on e05110b3): the chain imported VenueChain.psm1 through Join-Path BY NAME and then proved the helper against [IO.Path]::Combine of the
+        same leaf, so a caller's global Join-Path alias that answered a byte-identical mirror (siblings beside it) made the import load the mirror, the proof refuse it, and an
+        eligible offer read VENUE_HELPER_MISSING (a SUPPLEMENTARY_ERROR at run time) where base offered it. The import now uses the path the proof uses. The adversary's input
+        (a Join-Path alias answering the mirror only for <runner dir> + VenueChain.psm1), the qualified spelling of the alias, and no alias (control, first): the same starts
+        and supplementary statuses as the control, no VENUE_HELPER_MISSING, and the alias never answers the chain's own module path."""
+        mirror = copy_with_siblings(MODULE, Path(tempfile.mkdtemp(prefix="p25a2-", dir=self.case)) / "dv-mirror")
+        self.assertEqual(mirror.read_bytes(), MODULE.read_bytes())
+        join = ("function global:Get-P25Join { param([Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$ChildPath) "
+                f"if ([string]$ChildPath -ceq 'VenueChain.psm1' -and [string]$Path -ieq '{DV}') {{ $global:p20n++; '{mirror}' }} "
+                "else { [IO.Path]::Combine([string]$Path, [string]$ChildPath) } }")
+        control = None
+        for i, alias in enumerate(("", "Join-Path", "Microsoft.PowerShell.Management\\Join-Path")):
+            with self.subTest(alias=alias or "none"):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                prelude = f"{join}\nSet-Alias -Name '{alias}' -Value Get-P25Join -Scope Global\n" if alias else ""
+                r = self._p20_inproc(RUNNER, [self.specs[0]], prelude, "-Backend", "cpu", rd=self.case / f"lane-P25A2-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertNotIn("VENUE_HELPER_MISSING", r.stdout + r.stderr)
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], out)
+                res = chain_result(r.stdout)
+                got = ([(l, v) for l, v, _ in self.starts()], [(s["status"], s.get("reason")) for s in res["supplementary"]])
+                if control is None:
+                    self.assertIn(("sp-a.json", "ultra-magnus"), got[0], out)
+                    control = got
+                self.assertEqual(got, control, out)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

@@ -235,12 +235,14 @@ if ($null -ne $dTable) {
 }
 $PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
-Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# (r12 adversary pass 25 A2 on e05110b3: the module whose helper is proved below is imported from the SAME path the proof combines, never through Join-Path by name: a
+# caller's alias of it loaded a mirror, the proof refused it and every eligible offer read VENUE_HELPER_MISSING)
+Import-Module ([IO.Path]::Combine($here, 'VenueChain.psm1')) -Force -DisableNameChecking
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
 # the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
 # of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
 # function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "never offered" (r10 pass 21 A2) and
-# the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The import line above keeps its shape: the fixtures derive a runner's sibling modules from it, venue_fixture_modules.py.)
+# the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The fixtures derive a runner's sibling modules from the import line above, venue_fixture_modules.py, which reads its [IO.Path]::Combine form too.)
 $suppSkipCommand = $null
 # (r12 adversary pass 24 A1/A2 on 5ac93861: the path is [IO.Path]::Combine and Get-Module is a CmdletInfo object invoked as an object, never a command name a caller can
 # alias: a qualified name such as 'Microsoft.PowerShell.Core\Get-Module' is aliasable too)

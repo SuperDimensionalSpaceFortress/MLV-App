@@ -15,7 +15,10 @@ import re
 import shutil
 from pathlib import Path
 
-_SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\(Join-Path\s+\$(?:PSScriptRoot|here)\s+'([^']+\.psm1)'\)", re.MULTILINE)
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 25 A2): an import may also build its path with [IO.Path]::Combine($here, 'X.psm1') (Invoke-VenueChain.ps1's
+# VenueChain.psm1 import, so a caller's Join-Path alias never chooses the module the chain proves)
+_SIBLING_IMPORT = re.compile(r"^\s*Import-Module\s+\((?:Join-Path\s+\$(?:PSScriptRoot|here)\s+|\[IO\.Path\]::Combine\(\$(?:PSScriptRoot|here),\s*)'([^']+\.psm1)'\)",
+                             re.MULTILINE)
 # a module of a NEIGHBOURING folder, by a relative path that climbs one level: '..\<folder>\<name>.psm1' (imported or read as text)
 _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+\.psm1)'")
 # a JSON data file a module reads from its OWN folder ('venues.json': DualVenueRunner.psm1 Test-DvLocalReceiptRoot). VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r13 (adversary
