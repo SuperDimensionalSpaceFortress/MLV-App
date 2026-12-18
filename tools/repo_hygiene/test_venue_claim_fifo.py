@@ -2269,6 +2269,8 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
                 return
         problems = stop_children([p])
         if problems:   # adversary 97fbcc38 A4: a late child that could not be stopped is reported to whoever is still waiting on the launch, never discarded
+            import sys   # adversary a407c540 A3: and to the test's stderr, which nothing can swallow (a launch given up at its deadline no longer reads its result)
+            print(f"FIFO_RACE_ORPHAN a child started after tearDown could not be stopped: {problems}", file=sys.stderr)
             raise AssertionError(f"a child started after tearDown could not be stopped: {problems}")
 
     def sleeper(self) -> subprocess.Popen:
@@ -2901,6 +2903,7 @@ $res | ConvertTo-Json -Compress -Depth 5
         "enter-venueticketlock": "E425C91F0EEE744B", "exit-venueticketlock": "9FA4E4D6C96719BC", "find-venueownticket": "C32D6539A05F6012",
         "get-venuebackoffms": "33D45D6D16F164D5", "get-venueclaim": "BEDD75EB17A8A637", "get-venueclaimpath": "632554A6B176EFBE",
         "get-venueclaimstalereason": "866B809F9D27DA8F", "get-venuemainroot": "5955D6E135240C4D", "get-venueprocessstartutc": "613169F2DB4C86E5",
+        "get-venueprocesstreehelpersource": "25AC35C10B62F9A3",   # called by the import (adversary a407c540 A1)
         "get-venuerowphase": "24F1F2953230D197", "get-venuesettledlive": "87E6C35ED79DDC7F", "get-venueticketdir": "80D2AC74211F3FBF",
         "get-venueticketnamekey": "C6A176FF21875857", "get-venuetickets": "BCC844717F28B803", "get-venueticketstalereason": "868ED9B3B43B5683",
         "invoke-venueclaimattempt": "A09889FD0369F92F", "new-venueticket": "A4216AE141AF5082", "read-venueclaimfile": "923079C163AF1970",
@@ -2908,9 +2911,12 @@ $res | ConvertTo-Json -Compress -Depth 5
         "remove-venueticketfile": "D3E5D2AB5F0B8327", "request-venueclaim": "C0F8C2EC28E988D9", "resolve-venuenow": "8C22BF2A2EF5B31D",
         "select-venuehead": "28E1E578443C3EC1", "test-venueadoptedbyname": "8CA037859DCB5396", "test-venueownticketrow": "44E7E982EDFACDCB",
         "test-venueticketphaseready": "8BBBEBA8CE70027D", "update-venueticket": "DE873FB6D4552663", "write-venueticketatomic": "F73101C5E355A0F1",
-        "<top level>": "5F837A952BB5343D",
+        "<top level>": "7F5D86049C1496A4",
     }
-    REVIEWED_RACE_CLOSURE_SHA256 = "F6C4CEAB97DF0611607B8F0576FC97E86043BA59D439A54E2070EAA2CC4AF187"
+    REVIEWED_RACE_CLOSURE_SHA256 = "FA2CF24592B4364E1F79E9DA5720FE327225BE291065B9E2ADC9DC3475720995"
+    # adversary a407c540 A1: the import dot-sources text that a pinned reader takes from a sibling file (AttrCudaArtifacts.psm1); that TEXT is pinned too, checked in each
+    # race child after its import (reader -> first 16 hex of the SHA-256 of its output joined by newlines)
+    REVIEWED_IMPORT_TEXT = {"get-venueprocesstreehelpersource": "31DE893C2C07C614"}
     CLOSURE_PROBE = r"""
 $bytes = [IO.File]::ReadAllBytes(@@FILE@@); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
@@ -2928,6 +2934,10 @@ $defs = @{}
 foreach ($f in $ast.FindAll($isFn, $true)) { $k = $f.Name.ToLowerInvariant(); if (-not $defs.ContainsKey($k)) { $defs[$k] = [System.Collections.Generic.List[object]]::new() }; $defs[$k].Add($f) }
 $closure = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal); $queue = [System.Collections.Generic.Queue[string]]::new()
 foreach ($r in @@ROOTS@@) { $queue.Enqueue($r.ToLowerInvariant()) }
+# adversary a407c540 A1: what runs at IMPORT is a root too. Every command named outside every function definition (a top-level statement, any named block) is followed, so
+# a function the import calls (Get-VenueProcessTreeHelperSource at the dot-source) is pinned like the race's own.
+function Test-InFunction($a) { for ($p = $a.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $true } }; $false }
+foreach ($c in $ast.FindAll($isCmd, $true)) { if (-not (Test-InFunction $c)) { $cn = $c.GetCommandName(); if ($cn) { $queue.Enqueue($cn.ToLowerInvariant()) } } }
 $external = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal); $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 while ($queue.Count) {
     $n = $queue.Dequeue(); if (-not $defs.ContainsKey($n)) { [void]$external.Add($n); continue }; if (-not $closure.Add($n)) { continue }
@@ -2943,13 +2953,13 @@ foreach ($n in $closure) {
     $code = Get-Code $defs[$n][0].Extent.StartOffset $defs[$n][0].Extent.EndOffset
     $res.closure[$n] = (Get-Sha $code).Substring(0, 16); [void]$all.Append($n).Append([char]0).Append($code).Append([char]0)
 }
-$top = [System.Collections.Generic.List[string]]::new()
-if ($ast.ParamBlock) { $top.Add((Get-Code $ast.ParamBlock.Extent.StartOffset $ast.ParamBlock.Extent.EndOffset)) }
-foreach ($u in $ast.UsingStatements) { $top.Add((Get-Code $u.Extent.StartOffset $u.Extent.EndOffset)) }
-foreach ($block in $ast.BeginBlock, $ast.ProcessBlock, $ast.EndBlock, $ast.DynamicParamBlock) {
-    if ($null -eq $block) { continue }
-    foreach ($s in $block.Statements) {
-        if (& $isFn $s) { continue }
+# adversary a407c540 A2: the top level is the WHOLE file minus what is provably left out (a clean {} block, a param block, a using statement or any block kind a later
+# PowerShell adds is code like any other), never a walk of the blocks this probe knows. Left out: each function defined as a statement of a top-level block (the pinned ones
+# are hashed on their own above; one the import calls is a root, so it is pinned too), and the inert statements below.
+$skip = [System.Collections.Generic.List[object]]::new()
+$tops = @($ast.FindAll({ param($a) $a.Parent -is [System.Management.Automation.Language.NamedBlockAst] -and $a.Parent.Parent -eq $ast }, $true))
+foreach ($s in $tops) {
+        if (& $isFn $s) { $skip.Add($s.Extent); continue }
         # adversary 97fbcc38 A1/A2: a statement is left out ONLY when it can run nothing: every node of it is of an inert kind (an ALLOWLIST of node types, so a $(...) in an
         # export list or an assignment nested in an assignment is never inert). (1) Export-ModuleMember -Function <bare names>; (2) $Venue<Name> = <literal> (a constant, a
         # single-quoted string, $null/$true/$false, or an array of those), for a name no pinned function names (a preference variable such as $ErrorActionPreference or $OFS
@@ -2959,19 +2969,20 @@ foreach ($block in $ast.BeginBlock, $ast.ProcessBlock, $ast.EndBlock, $ast.Dynam
         if ($s -is [System.Management.Automation.Language.PipelineAst] -and $s.PipelineElements.Count -eq 1 -and (& $isCmd $s.PipelineElements[0]) -and $s.PipelineElements[0].InvocationOperator -eq 'Unknown' -and
             [string]$s.PipelineElements[0].GetCommandName() -ceq 'Export-ModuleMember' -and @($kinds | Where-Object { $_ -notin 'PipelineAst', 'CommandAst', 'CommandParameterAst', 'StringConstantExpressionAst', 'ArrayLiteralAst' }).Count -eq 0 -and
             @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -cne 'Function' }).Count -eq 0 -and
-            @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -ne 'BareWord' }).Count -eq 0) { continue }
+            @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -ne 'BareWord' }).Count -eq 0) { $skip.Add($s.Extent); continue }
         if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Operator -eq 'Equals' -and $s.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
             ($s.Left.VariablePath.UserPath -replace '^script:', '') -match '^Venue[A-Za-z0-9]+$' -and -not $names.Contains(($s.Left.VariablePath.UserPath -replace '^script:', ''))) {
             $rnodes = @($s.Right.FindAll({ param($a) $true }, $true))
             $inert = @($rnodes | Where-Object { $_.GetType().Name -notin 'CommandExpressionAst', 'PipelineAst', 'StatementBlockAst', 'ArrayExpressionAst', 'ArrayLiteralAst', 'ConstantExpressionAst', 'StringConstantExpressionAst', 'VariableExpressionAst' }).Count -eq 0 -and
                       @($rnodes | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.VariablePath.UserPath -notin 'null', 'true', 'false' }).Count -eq 0 -and
                       @($rnodes | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -notin 'SingleQuoted', 'SingleQuotedHereString' }).Count -eq 0
-            if ($inert) { continue }
+            if ($inert) { $skip.Add($s.Extent) }
         }
-        $top.Add((Get-Code $s.Extent.StartOffset $s.Extent.EndOffset))
-    }
 }
-$topCode = $top -join "`n---`n"
+$top = [System.Collections.Generic.List[string]]::new(); $pos = 0
+foreach ($x in @($skip | Sort-Object StartOffset)) { if ($x.StartOffset -gt $pos) { $top.Add((Get-Code $pos $x.StartOffset)) }; $pos = [Math]::Max($pos, $x.EndOffset) }
+$top.Add((Get-Code $pos $text.Length))
+$topCode = @($top | Where-Object { $_ }) -join "`n---`n"
 $res.closure['<top level>'] = (Get-Sha $topCode).Substring(0, 16); [void]$all.Append('<top level>').Append([char]0).Append($topCode)
 $res.digest = Get-Sha $all.ToString()
 $res | ConvertTo-Json -Compress -Depth 5
@@ -3021,7 +3032,11 @@ $res | ConvertTo-Json -Compress -Depth 5
         return (
             f"$fifoMod = @(Get-Module -Name {self.psq(MODULE.stem)})\n"
             "if ($fifoMod.Count -ne 1) { throw \"FIFO_RACE_RESOLVE $($fifoMod.Count) modules named VenueChain are loaded\" }\n"
-            "$fifoBad = @(& $fifoMod[0] { param($Fns, $Ext)\n"
+            "$fifoBad = @(& $fifoMod[0] { param($Fns, $Ext, $Imports)\n"
+            "    foreach ($kv in $Imports.GetEnumerator()) {   # adversary a407c540 A1: the text the import dot-sourced (read through its pinned reader) is the reviewed text\n"
+            "        $h = 'UNREADABLE'; try { $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes(((& $kv.Key) -join \"`n\")))).Substring(0, 16) } catch { $h = 'UNREADABLE' }\n"
+            "        if ($h -cne $kv.Value) { \"import $($kv.Key) $h\" }\n"
+            "    }\n"
             "    $file = $ExecutionContext.SessionState.Module.Path; $t = $null; $e = $null\n"
             "    $a = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$t, [ref]$e)\n"
             "    foreach ($n in $Fns) {\n"
@@ -3034,7 +3049,7 @@ $res | ConvertTo-Json -Compress -Depth 5
             "        if ($n -ceq 'git') { if ($c.Count -lt 1 -or $c[0].CommandType -ne 'Application') { \"command $n\" } }\n"
             "        elseif ($c.Count -ne 1 -or $c[0].CommandType -ne 'Cmdlet' -or [string]$c[0].ModuleName -notlike 'Microsoft.PowerShell.*') { \"command $n\" }\n"
             "    }\n"
-            f"}} @({fns}) @({ext}))\n"
+            f"}} @({fns}) @({ext}) @{{ {'; '.join(f'{self.psq(k)} = {self.psq(v)}' for k, v in sorted(self.REVIEWED_IMPORT_TEXT.items()))} }})\n"
             f"foreach ($n in @({roots})) {{ $c = @(Get-Command -Name $n -ErrorAction SilentlyContinue); if ($c.Count -ne 1 -or $c[0].CommandType -ne 'Function' -or $c[0].ScriptBlock.File -cne $fifoMod[0].Path) {{ $fifoBad += \"root $n\" }} }}\n"
             "if ($fifoBad.Count) { throw \"FIFO_RACE_RESOLVE the race would run other code than the pinned: $($fifoBad -join ', ')\" }\n")
 
@@ -3294,6 +3309,11 @@ $res | ConvertTo-Json -Compress -Depth 5
             "97fbcc38 A2 a pinned variable set inside another assignment": (src + "\n$fifoUnused = ($script:TicketSchema = 'mlv-app/venue-ticket/not-reviewed')\n", "<top level>"),
             "97fbcc38 A2 (sibling) the same inside a Venue* assignment": (src + "\n$script:VenueFifoUnused = @(($script:TicketSchema = 'x'))\n", "<top level>"),
             "97fbcc38 A2 (sibling) a preference variable the pinned code obeys": (src + "\n$script:ErrorActionPreference = 'SilentlyContinue'\n", "<top level>"),
+            # adversary a407c540 A1/A2, the findings' own inputs: a write inside a function the IMPORT calls, and a clean {} block (code outside every block the probe walked)
+            "a407c540 A1 a write in the function the import calls": (src.replace("    param([string]$Path = $script:VenueProcessTreeModulePath)\n",
+                                                                                 "    param([string]$Path = $script:VenueProcessTreeModulePath)\n    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'unreviewed.txt'), 'ran')\n", 1),
+                                                                     "get-venueprocesstreehelpersource"),
+            "a407c540 A2 a clean {} block": ("end {\n" + src + "\n}\nclean { [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'unreviewed-clean.txt'), 'ran') }\n", "<top level>"),
         }
         for name, (mut, changed) in mutants.items():
             with self.subTest(name):
@@ -3316,6 +3336,18 @@ $res | ConvertTo-Json -Compress -Depth 5
         self.assertNotEqual(r.returncode, 0, f"a shadowed Test-Path passed the resolve check:\n{r.stdout}")
         self.assertIn("FIFO_RACE_RESOLVE", r.stdout + r.stderr)
         self.assertIn("command test-path", r.stdout + r.stderr)
+        # adversary a407c540 A1 (the import's dot-sourced text): a helper text other than the reviewed one fails the child (here the reviewed hash is changed instead of the file)
+        saved = self.REVIEWED_IMPORT_TEXT
+        self.REVIEWED_IMPORT_TEXT = {k: "0" * 16 for k in saved}
+        try:
+            wrong = self.resolve_check(shipped)
+        finally:
+            self.REVIEWED_IMPORT_TEXT = saved
+        f = self.scenario("[pscustomobject]@{ ok = $true } | ConvertTo-Json -Compress")
+        f.write_text(f.read_text(encoding="utf-8").replace("$d = ", wrong + "$d = ", 1), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0, f"a dot-sourced helper text other than the reviewed one passed the resolve check:\n{r.stdout}")
+        self.assertIn("import get-venueprocesstreehelpersource", r.stdout + r.stderr)
 
     def test_each_launch_result_and_teardown_of_the_race_is_refused_or_owned_past_its_deadline(self) -> None:
         # adversary e5e14112 A05-A09, A11, A14, each finding's own input on fake clocks and fake children (RED on e5e14112: red_harness_r7.py)
