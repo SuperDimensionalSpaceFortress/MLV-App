@@ -191,6 +191,21 @@ public:
      * started in time. A census it cuts short keeps every pid it had not decided owed (takeCensus), and the next tick
      * asks again (public for tests). */
     static bool settleTickSpent( qint64 tickElapsedMs );
+    /* r12 (adversary ab7a74ac A1): what the Windows census read collects once its JobObjectBasicProcessIdList query has
+     * returned. queried: the query succeeded (the list is whole); else error is its GetLastError() (ERROR_MORE_DATA: the
+     * list is short). count and ids are the list (NumberOfProcessIdsInList, ProcessIdList), assignedNow its
+     * NumberOfAssignedProcesses. At most capacity pids are appended to pids, and spent() is asked before each append: a
+     * query that ended after the wait collects nothing, and a list cut short answers Failed (takeCensus then drops what
+     * it holds), so no append starts once the wait is spent (public for tests). */
+    static CensusRead listedPids( bool queried, unsigned long error, quint32 count, const quintptr *ids, quint32 assignedNow,
+                                  quint32 capacity, QVector<quint32> &pids, quint32 &assigned,
+                                  const std::function<bool()> &spent );
+    /* r12 (adversary ab7a74ac A2): takeCensus's hand-over of a read's pids to owed once the wait is spent (a late read, a
+     * union cut short or out of memory). Each pid joins owed only if owed does not already hold it, so owed never holds a
+     * pid twice and cannot grow across censuses cut short at the same step; its lookups are the ones the union would have
+     * made. Its room was set up before the read (takeCensus), so it allocates only where that setup failed (public for
+     * tests). */
+    static void handOver( QVector<quint32> &owed, const QVector<quint32> &pids );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.

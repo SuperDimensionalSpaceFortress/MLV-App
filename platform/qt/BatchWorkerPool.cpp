@@ -268,7 +268,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
         if( answer == CensusRead::Failed ) pids = QVector<quint32>();
         if( spent() )
         {
-            owed += pids; /* r9 (adversary 9ca82620 A3): a read that ended after the wait: its pids are owed, nothing more */
+            handOver( owed, pids ); /* r9 (adversary 9ca82620 A3): a read that ended after the wait: its pids are owed, nothing more */
             return false;
         }
         /* r10 (adversary 8077d1a0 A2): the census is whole only when its last read that listed the job did so whole; a
@@ -287,7 +287,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             {
                 if( spent() )
                 {
-                    owed += pids;
+                    handOver( owed, pids ); /* r12 (adversary ab7a74ac A2): no pid owed twice */
                     return false;
                 }
                 if( i == toUnite ) break;
@@ -295,7 +295,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
                 if( check.contains( pid ) ) continue;
                 if( spent() ) /* r11 (adversary 6a4baf9a A1 sibling): no append after a lookup that took the wait */
                 {
-                    owed += pids;
+                    handOver( owed, pids ); /* r12 (adversary ab7a74ac A2): no pid owed twice */
                     return false;
                 }
                 check.append( pid );
@@ -306,7 +306,7 @@ bool BatchWorkerPool::takeCensus( const std::function<CensusRead( quint32 capaci
             /* r10 (adversary cb701453 A1): out of memory in the union (its setup failed, so it had no room): owed is still
              * what it was, so the read's pids are handed to it and the job is asked again; only a hand-over that throws
              * as well may drop a listed pid (censusOrLost) */
-            owed += pids;
+            handOver( owed, pids ); /* r12 (adversary ab7a74ac A2): no pid owed twice */
             continue;
         }
         owed = check; /* r9 (adversary 9ca82620 A3): all owed before the first hold, so a check cut short records nothing */
@@ -362,11 +362,10 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
         auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
         const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
                                                       static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
-        if( !whole && GetLastError() != ERROR_MORE_DATA ) return CensusRead::Failed;
-        for( DWORD i = 0; i < list->NumberOfProcessIdsInList && i < capacity; ++i )
-            pids.append( static_cast<quint32>( list->ProcessIdList[i] ) );
-        assigned = list->NumberOfAssignedProcesses;
-        return whole ? CensusRead::Whole : CensusRead::Short;
+        const unsigned long error = whole ? 0 : GetLastError();
+        /* r12 (adversary ab7a74ac A1): through listedPids, which asks spent() before each append */
+        return listedPids( whole, error, list->NumberOfProcessIdsInList, reinterpret_cast<const quintptr *>( list->ProcessIdList ),
+                           list->NumberOfAssignedProcesses, capacity, pids, assigned, spent );
     };
     const auto hold = [&child, job, &spent]( quint32 pid ) {
         return holdPid(
@@ -567,6 +566,22 @@ bool BatchWorkerPool::waitProcess( int waitMs, const std::function<qint64()> &el
 bool BatchWorkerPool::settleTickSpent( qint64 tickElapsedMs )
 {
     return tickElapsedMs >= settleTickMs; /* r12 (adversary a3864a6e A2) */
+}
+
+BatchWorkerPool::CensusRead BatchWorkerPool::listedPids( bool queried, unsigned long error, quint32 count, const quintptr *ids,
+                                                         quint32 assignedNow, quint32 capacity, QVector<quint32> &pids,
+                                                         quint32 &assigned, const std::function<bool()> &spent )
+{
+    Q_UNUSED( spent ); /* RED (r12): the old collecting, which appended after a query that ended after the wait */
+    if( !queried && error != 234 /* ERROR_MORE_DATA */ ) return CensusRead::Failed;
+    for( quint32 i = 0; i < count && i < capacity; ++i ) pids.append( static_cast<quint32>( ids[i] ) );
+    assigned = assignedNow;
+    return queried ? CensusRead::Whole : CensusRead::Short;
+}
+
+void BatchWorkerPool::handOver( QVector<quint32> &owed, const QVector<quint32> &pids )
+{
+    owed += pids; /* RED (r12): the old hand-over, which owed a pid again each time it was handed over */
 }
 
 void BatchWorkerPool::closeTree( Child &child )

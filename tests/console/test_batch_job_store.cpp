@@ -2416,6 +2416,151 @@ TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
     ASSERT_EQ(8 * 3 * 3 * 3 * 6, points);
 }
 
+/* r12, adversary ab7a74ac A1 (the json's input: a settle tick whose JobObjectBasicProcessIdList query starts at 8 ms and
+ * returns Whole at 12 ms listing [8000, 9000]; the shutdown analogue returns at 3005 of 3000 ms). What the Windows read
+ * collects from a returned query goes through listedPids, which asks spent() before each append: a query that ended after
+ * the wait collects nothing and answers Failed. TB-01 sweep: the wait passing before the 1st to the (count+2)th query of
+ * spent(), lists of 0, 1, 2, 64 and 65 pids with room for 64, the query whole, short (ERROR_MORE_DATA) or failed (5): no
+ * append starts once spent() has said true, an answer given after it is Failed, and one given before it is the list. */
+TEST(BatchWorkerPool, ACensusReadCollectsNothingOnceTheWaitIsSpent)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        const quintptr ids[] = { 8000u, 9000u };
+        qint64 tickMs = 12;
+        QVector<quint32> pids;
+        pids.reserve(64);
+        quint32 assigned = 0;
+        ASSERT_TRUE(R::Failed == BatchWorkerPool::listedPids(true, 0, 2, ids, 2, 64, pids, assigned,
+                                                             [&]() { return BatchWorkerPool::settleTickSpent(tickMs); }));
+        ASSERT_TRUE(pids.isEmpty());
+        qint64 now = 3005;
+        ASSERT_TRUE(R::Failed == BatchWorkerPool::listedPids(true, 0, 2, ids, 2, 64, pids, assigned,
+                                                             [&]() { return BatchWorkerPool::treeWaitBudgetMs(3000, now) <= 0; }));
+        ASSERT_TRUE(pids.isEmpty());
+    }
+    int points = 0;
+    for (int count : { 0, 1, 2, 64, 65 })
+        for (int flipAt = 1; flipAt <= count + 2; ++flipAt)
+            for (int how : { 0, 1, 2 }) /* whole, short (234), failed (5) */
+            {
+                QVector<quintptr> ids;
+                for (int i = 0; i < count; ++i) ids << quintptr(9000 + 4 * i);
+                QVector<quint32> pids;
+                pids.reserve(64);
+                quint32 assigned = 77;
+                int queries = 0;
+                bool flipped = false;
+                qsizetype sizeAtFlip = -1;
+                const auto spent = [&]() {
+                    if (++queries >= flipAt && !flipped)
+                    {
+                        flipped = true;
+                        sizeAtFlip = pids.size();
+                    }
+                    return flipped;
+                };
+                const R answer = BatchWorkerPool::listedPids(how == 0, how == 1 ? 234ul : 5ul, quint32(count), ids.constData(),
+                                                             quint32(count), 64, pids, assigned, spent);
+                const int listedNow = count < 64 ? count : 64;
+                if (how == 2)
+                    ASSERT_TRUE(answer == R::Failed);
+                else
+                {
+                    ASSERT_TRUE(queries >= 1); /* asked before any append, also of an empty list */
+                    if (flipped)
+                    {
+                        ASSERT_TRUE(answer == R::Failed);
+                        ASSERT_EQ(sizeAtFlip, pids.size());
+                    }
+                    else
+                    {
+                        ASSERT_TRUE(answer == (how == 0 ? R::Whole : R::Short));
+                        ASSERT_EQ(listedNow, int(pids.size()));
+                        ASSERT_EQ(quint32(count), assigned);
+                    }
+                }
+                ++points;
+            }
+    ASSERT_EQ(3 * (2 + 3 + 4 + 66 + 67), points);
+}
+
+/* r12, adversary ab7a74ac A2 (the json's input: owed = [9000]; on each settle tick the only listed pid is 9000, and the
+ * Whole read listing it ends after the tick's budget). The late read's pids were handed to owed with no lookup, so after N
+ * ticks 9000 was owed N+1 times and every later census sized its room and walked its union on that length. handOver now
+ * owes a pid only once. Property sweep over every step a census can be cut at (the wait first seen at the 1st to the 40th
+ * query of spent()), on 1 to 4 successive censuses cut at the same step, owed before [], [9000] or [9000, 7000], a read
+ * listing [9000], [9000, 9004] or [9000, 9000], every hold undecided: owed never holds a pid twice; it keeps every pid it
+ * owed before; and once a read ran it holds every pid that read listed. */
+TEST(BatchWorkerPool, AHandOverNeverOwesAPidTwice)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    {
+        QVector<quint32> owed;
+        owed << 9000u;
+        for (int tick = 1; tick <= 5; ++tick)
+        {
+            qint64 now = 8;
+            ASSERT_TRUE(!BatchWorkerPool::takeCensus(
+                [&](quint32, QVector<quint32> &pids, quint32 &assigned) { pids << 9000u; assigned = 1; now = 12; return R::Whole; },
+                [](quint32) { return false; }, [&]() { return BatchWorkerPool::settleTickSpent(now); }, owed));
+            ASSERT_TRUE(owed == QVector<quint32>() << 9000u);
+        }
+    }
+    int points = 0;
+    for (int flipAt = 1; flipAt <= 40; ++flipAt)
+        for (int censuses = 1; censuses <= 4; ++censuses)
+            for (int before : { 0, 1, 2 })
+                for (int listing : { 0, 1, 2 })
+                {
+                    QVector<quint32> owedBefore;
+                    if (before >= 1) owedBefore << 9000u;
+                    if (before >= 2) owedBefore << 7000u;
+                    QVector<quint32> listed;
+                    listed << 9000u;
+                    if (listing == 1) listed << 9004u;
+                    if (listing == 2) listed << 9000u;
+                    QVector<quint32> owed = owedBefore;
+                    bool readRan = false;
+                    for (int c = 0; c < censuses; ++c)
+                    {
+                        int queries = 0;
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                readRan = true;
+                                pids << listed;
+                                assigned = quint32(listed.size());
+                                return R::Whole;
+                            },
+                            [](quint32) { return false; }, [&]() { return ++queries >= flipAt; }, owed);
+                    }
+                    for (int i = 0; i < owed.size(); ++i)
+                        ASSERT_EQ(1, int(owed.count(owed.at(i))));
+                    for (quint32 p : owedBefore) ASSERT_TRUE(owed.contains(p));
+                    if (readRan)
+                        for (quint32 p : listed) ASSERT_TRUE(owed.contains(p));
+                    ++points;
+                }
+    ASSERT_EQ(40 * 4 * 3 * 3, points);
+}
+
+/* r12, adversary ab7a74ac A3 (POSIX sibling, BatchWorkerPool.cpp treeSettled): a settle tick whose kill(-pid, 0) answers
+ * ESRCH after the tick's budget must not release the slot on that answer; treeSettled ignored spent() off Windows. On every
+ * platform, nothing is settled once the wait is spent, also with no handle to wait for; before it, an empty tree with no
+ * active process is. treeGone follows. */
+TEST(BatchWorkerPool, ATreeIsNeverSettledOnceTheWaitIsSpent)
+{
+    const auto always = []() { return true; };
+    const auto never = []() { return false; };
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), always));
+    ASSERT_TRUE(BatchWorkerPool::treeSettled(false, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(true, QVector<void*>(), never));
+    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, false, false, QVector<void*>(), always));
+    ASSERT_TRUE(BatchWorkerPool::treeGone(false, false, false, QVector<void*>(), never));
+    qint64 tickMs = 12;
+    ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>(), [&]() { return BatchWorkerPool::settleTickSpent(tickMs); }));
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
