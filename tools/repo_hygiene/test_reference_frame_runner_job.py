@@ -324,7 +324,14 @@ class GeneratorTests(_GeneratorCase):
                  ("a1-untyped", with_param("$Environment = $null"), capture_text, True),
                  ("a1-other-parameter-attribute", with_param("[hashtable]$Environment = $null, [Parameter(Mandatory = $false)][string]$Venue = ''"), capture_text, True),
                  ("a1-other-parameter-code-default", with_param("[hashtable]$Environment = $null, [string]$Venue = (Get-Date)"), capture_text, True),
-                 ("control-mandatory-environment", with_param("[Parameter(Mandatory)][hashtable]$Environment"), capture_text, False),
+                 # r15, adversary r15 pass A2 on 600d8ea2: the job also makes the capture's no-argument call, so a mandatory -Environment is refused
+                 ("a2-600d8ea2-mandatory-environment", with_param("[Parameter(Mandatory)][hashtable]$Environment"), capture_text, True),
+                 ("control-environment-explicitly-optional", with_param("[Parameter(Mandatory = $false)][hashtable]$Environment = $null"), capture_text, False),
+                 # r15, adversary r15 pass A4 on 600d8ea2, its own inputs: a scope prefix still names the command the job calls
+                 ("a4-600d8ea2-second-local-declaration", gate_text + newline + "function local:Test-GuiSmokeParentEnvironment { param([ValidateSet('fixture')][string]$Environment) "
+                  "[pscustomobject]@{ verdict = 'OK'; message = 'OK' } }" + newline, capture_text, True),
+                 ("control-a4-600d8ea2-script-qualified-only", gate_text.replace("function Test-GuiSmokeParentEnvironment {", "function script:Test-GuiSmokeParentEnvironment {", 1),
+                  capture_text, False),
                  ("control-other-parameter-optional", with_param("[hashtable]$Environment = $null, [ValidateSet('a', 'b')][string]$Venue = 'a'"), capture_text, False),
                  # r15, adversary r15 pass A4 on eabe7234, its own input: an 'on' job never calls the guard, so its tooling is not held to it
                  ("a4-on-job-renamed", gate_text.replace("Test-GuiSmokeParentEnvironment", renamed), capture_text.replace("Test-GuiSmokeParentEnvironment", renamed), False))
@@ -2571,15 +2578,18 @@ class GeneratorTests(_GeneratorCase):
                      "            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, "
                      "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n",
                      # r15 (r14 adversary pass A2 on d9749c9e): the scrub records each removed name's REAL value for the guard, read before the removal
-                     "                $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)\n"
-                     "                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)\n            }\n        }\n",
+                     "                $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)\n            }\n        }\n",
+                     # r15 (r15 adversary pass A2 on 600d8ea2): the names are removed only after the guard has judged them, still inherited
+                     "        foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }\n",
                      # r14 (r13 adversary pass-2 A1 on b3b1a1c5; r14 pass A1 on ec0bd66e named this seam): the names the scrub removed are judged by the verified
                      # bundle's own guard in the job's process, and a refusal is the capture's, decided before anything launches
                      "        if ($scrubbedNames.Count -gt 0) {\n"
                      "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n",
-                     # r15 (r15 adversary pass A2 on eabe7234): the guard's output is read exactly as the capture reads its own call's
-                     "            $envGate = & { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames }\n"
-                     "            if ($envGate.verdict -ne 'OK') { $captureRefusal = \"CAPTURE: REFUSED - $($envGate.message)\" }\n        }\n",
+                     # r15 (r15 adversary pass A2 on eabe7234; A1, A2 on 600d8ea2): both of the capture's calls, read exactly as the capture reads them, and the
+                     # script's load output is not a guard record
+                     "            $envGates = & { $null = . $scrubGuardPath; , @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $scrubbedNames)) }\n"
+                     "            foreach ($envGate in $envGates) {\n"
+                     "                if ($envGate.verdict -ne 'OK') { $captureRefusal = \"CAPTURE: REFUSED - $($envGate.message)\"; break }\n            }\n        }\n",
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "    if ($null -ne $captureRefusal) {\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
@@ -3700,6 +3710,34 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
             self.assertEqual(ran.returncode, 44, "adversary r15 A2 on eabe7234: a refusal record followed by an OK record was admitted: " + ran.stdout + ran.stderr + said)
             self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE reason=two-records)", said)
             self.assertFalse(args_file.exists(), "a2-two-records: the app was launched")
+        # r15, adversary r15 pass on 600d8ea2, their own inputs. A1: the gate script writes a record while it LOADS (outside the guard); the capture's dot-source
+        # line stands outside its calls, so a benign inherited name still runs. A2: the guard refuses only on its NO-argument call, reading the process
+        # environment (a label the capture's own no-argument call would see when nothing is scrubbed); the job now makes that call too, before the names are
+        # removed, so the refusal is kept.
+        param_line = "    param([hashtable]$Environment = $null)"
+        cases = (("a1-600d8ea2-load-record", "function Test-GuiSmokeParentEnvironment {",
+                  "[pscustomobject]@{ verdict = 'INFO'; message = 'gate loaded' }\nfunction Test-GuiSmokeParentEnvironment {", {"MLVAPP_UNUSED": "1"}, False),
+                 ("a2-600d8ea2-no-argument-call", param_line,
+                  param_line + "\n    if ($null -eq $Environment -and $env:MLVAPP_TEST_LABEL -ceq 'busy') { return [pscustomobject]@{ verdict = 'PASS_THROUGH_REFUSED'; "
+                  "message = 'PASS_THROUGH_REFUSED (env=MLVAPP_TEST_LABEL reason=fixture-busy)' } }", {"MLVAPP_TEST_LABEL": "busy"}, True),
+                 ("control-a2-600d8ea2-other-label", param_line,
+                  param_line + "\n    if ($null -eq $Environment -and $env:MLVAPP_TEST_LABEL -ceq 'busy') { return [pscustomobject]@{ verdict = 'PASS_THROUGH_REFUSED'; "
+                  "message = 'PASS_THROUGH_REFUSED (env=MLVAPP_TEST_LABEL reason=fixture-busy)' } }", {"MLVAPP_TEST_LABEL": "idle"}, False))
+        for label, case_anchor, replacement, inherited, refused in cases:
+            with self.subTest(label=label):
+                self.agent = self.tmp / f"agent-scrub-value-{label}"
+                (self.agent / "cache").mkdir(parents=True)
+                (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+                ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"scrub-value-{label}", more_edits=(self.guard_swap(case_anchor, replacement),),
+                                                                                      inherited_env=inherited)
+                captured = pub / "capture-stdout.txt"
+                said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"{label}: the capture's refusal was lost: " + ran.stdout + ran.stderr + said)
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_TEST_LABEL reason=fixture-busy)", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"{label}: a request the capture accepts was refused: " + ran.stdout + ran.stderr + said)
         value_rule = ("        $paceValue = if ($null -ne $Environment) { [string]$Environment[$name] } else { [string][System.Environment]::GetEnvironmentVariable([string]$name) }\n"
                       "        if (([string]$name).ToUpperInvariant() -eq $script:GuiSmokePaceModeEnvironment -and $paceValue -ceq '1') {")
         for label, value, refused in (("value-one-refused", "1", True), ("control-value-zero-accepted", "0", False)):
