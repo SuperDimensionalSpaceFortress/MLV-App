@@ -4339,7 +4339,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "control-switch": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:$true\n", []),
         }
         self.assert_rows(rows, "attr3-r13-p16a4-")
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand"]) + (
+        # r14 (sol r13 pass 3 A6): the switch-value rule lives in Test-SwitchValueConvertible, which Get-BoundOperands calls.
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
@@ -4558,7 +4559,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         emits 7) and `Out-Null -Verbose:(- 1)` (the stock sink still discards). Sibling: the common-parameter alias `Out-Null -db:(+ 1)`.
         Controls: `(- 1n)` (a BigInteger, CannotConvertArgument) and `(- 'x')` stay binding problems."""
         rows = {
-            "unary-minus": ("Invoke-Command -NoNewScope:(- 1) -ScriptBlock { 7 }\n", []),
+            # r14: no label is a suffix of another (call_tokens matches a file by its name's ending).
+            "e4-minus": ("Invoke-Command -NoNewScope:(- 1) -ScriptBlock { 7 }\n", []),
             "s1-unary-minus": ("Get-Command Get-Date | Out-Null -Verbose:(- 1)\n", []),
             "s1-alias-plus": ("Get-Command Get-Date | Out-Null -db:(+ 1)\n", []),
             "nested-minus": ("Invoke-Command -NoNewScope:(- (- 2)) -ScriptBlock { 7 }\n", []),
@@ -4575,7 +4577,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return "if (Get-Variable -Name " + ", ".join(f"'q*{i:04d}Z?'" for i in range(count)) + " -ErrorAction SilentlyContinue) {}\n"
         root_call = "$r = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Extractor.psm1')\n"
         rows = {
-            "root-over": (listing(65) + root_call, ["unproven-binding"]),
+            # Each row's file also ends with the default-module call (scan_rows appends CALL), so a root row holds two calls.
+            "root-over": (listing(65) + root_call, ["unproven-binding", "unproven-binding"]),
             "defaults-over": (listing(65), ["unproven-binding"]),
             "root-within": (listing(64) + root_call, []),
             "defaults-within": (listing(64), []),

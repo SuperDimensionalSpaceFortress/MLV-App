@@ -1158,6 +1158,24 @@ function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
     return @($found)
 }
 
+function Test-SwitchValueConvertible($Value) {
+    # True when PowerShell's binder converts the explicit switch value $Value (-NoNewScope:<value>) to a switch.
+    # r13 pass 2 A1: only a constant of a convertible primitive type (IConvertible: int, long, double, decimal...) converts; a BigInteger
+    # literal (1n) is refused by the binder (CannotConvertArgument), so it is a binding problem too. $true, $false and $null convert.
+    # r14 (sol r13 pass 3 A6): a unary minus or plus over such a value (`(- 1)`, `(+ 1)`, `(- (- 2))`, `(- $true)`) is the number it makes,
+    # which converts too. The sign is followed level by level (one AST level each, so the cost is the size of the value). Anything else
+    # (a string, `(- 'x')`, `(- 1n)`, a value the scan cannot read) is not proven convertible.
+    $node = Get-GroupedOperand $Value
+    while ($node -is [System.Management.Automation.Language.UnaryExpressionAst] -and
+           ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -or $node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Plus)) {
+        $node = Get-GroupedOperand $node.Child
+    }
+    return (($node -is [System.Management.Automation.Language.ConstantExpressionAst] -and $node -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
+             $node.Value -is [System.IConvertible] -and $node.Value -isnot [string]) -or
+            ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $node.Splatted -and
+             @('true', 'false', 'null') -contains $node.VariablePath.UserPath.ToLowerInvariant()))
+}
+
 function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
     # How PowerShell binds $Command's elements to $Cmdlet's parameters: @{ named = @{ <parameter> = <ast> }; problem = '' }. A parameter is
     # read by its exact name, an alias or a unique prefix, a switch takes no value, and the positional values go to the positional
@@ -1191,14 +1209,7 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
             # (CannotConvertArgument). r13 pass 1 A1: it converts a number, $true, $false and $null (also in parentheses: -NoNewScope:2,
             # :($true), Out-Null -Verbose:0), so those bind; any other value (a string, or one the scan cannot read) is a binding problem.
             if ($null -ne $value) {
-                $switchValue = Get-GroupedOperand $value
-                # r13 pass 2 A1: only a constant of a convertible primitive type (IConvertible: int, long, double, decimal...) converts;
-                # a BigInteger literal (1n) is refused by the binder (CannotConvertArgument), so it is a binding problem too.
-                $convertible = ($switchValue -is [System.Management.Automation.Language.ConstantExpressionAst] -and $switchValue -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
-                                $switchValue.Value -is [System.IConvertible] -and $switchValue.Value -isnot [string]) -or
-                               ($switchValue -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $switchValue.Splatted -and
-                                @('true', 'false', 'null') -contains $switchValue.VariablePath.UserPath.ToLowerInvariant())
-                if (-not $convertible) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
+                if (-not (Test-SwitchValueConvertible $value)) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
             }
             $switchesNamed.Add($parameter.Name); continue
         }
@@ -2019,6 +2030,12 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             foreach ($argument in (Get-AliasNameArguments $n 'Set-Variable')) { $nameArguments.Add($argument) }
             foreach ($argument in (Get-NamedArguments $n @('Include') 'Get-Variable')) { if ($null -ne $argument) { $nameArguments.Add($argument) } }
             if ($nameArguments.Count -eq 0) { return "$commandName with no variable name (it reaches every variable)" }
+            # r14 (sol r13 pass 3 A2): the width rule of the census (Get-ConstantVariableCommandNames) holds in this proof too, so the root
+            # and defaults proofs, which call it directly, fail closed as the engine census does: a variable command listing more than
+            # $script:routeInfixLimit name patterns may reach any name, and its patterns are not compared one by one.
+            $patternCount = 0
+            foreach ($argument in $nameArguments) { $patternCount += @(Expand-Operands $argument).Count }
+            if ($patternCount -gt $script:routeInfixLimit) { return "$commandName with more than $($script:routeInfixLimit) name patterns (it may reach $Name)" }
             foreach ($argument in $nameArguments) {
                 foreach ($operand in @(Expand-Operands $argument)) {
                     # r13 pass 1 A4: each name pattern compared is charged, not only the command that lists it.
@@ -2108,7 +2125,23 @@ $script:mergedPrefixes = [System.Collections.Generic.Dictionary[object, object]]
 $script:censusModulePrefixes = @()
 $script:censusModuleIndex = $null
 $script:censusModuleIndexFor = $null
-$script:topLevelFunctionEnds = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:namedBlockFunctionDefinitions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-NamedBlockFunctionDefinitions($Top) {
+    # r14 (sol r13 pass 3 A4 = pass 2 A3): every function definition of tree $Top that is a DIRECT statement of a named block (the file's,
+    # or a function's begin/process/end block), by bare name, in tree order; one walk per tree, cached. The S2 recipient lookup reads it.
+    $index = $null
+    if ($script:namedBlockFunctionDefinitions.TryGetValue($Top, [ref]$index)) { return , $index }
+    $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($definition in @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Parent -is [System.Management.Automation.Language.NamedBlockAst] }, $true))) {
+        $script:scanCost.treeWalkWork++
+        $key = Get-BareCommandName $definition.Name
+        if (-not $index.ContainsKey($key)) { $index[$key] = [System.Collections.Generic.List[object]]::new() }
+        $index[$key].Add($definition)
+    }
+    $script:namedBlockFunctionDefinitions[$Top] = $index
+    return , $index
+}
 $script:otherBindingIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:engineRouteMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:definedFunctionNames = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -2144,46 +2177,49 @@ function Get-TreeTop($Ast) {
     return $top
 }
 
-$script:enclosingParameterMemo = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
-$script:treeParameterNames = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:treeParameterScopes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
-function Get-TreeParameterNameSet($Top) {
-    # r13 pass 1 A5: every parameter name a script block or function of tree $Top declares, by one walk, cached per tree.
-    $set = $null
-    if ($script:treeParameterNames.TryGetValue($Top, [ref]$set)) { return , $set }
-    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+function Test-ExtentEncloses($Outer, $Inner) {
+    # True when $Outer is a strict ancestor of $Inner in one parsed tree: its extent covers $Inner's (every node of one parse shares the
+    # text's offsets, and a tree's extents nest), and it is not $Inner itself.
+    return (-not [object]::ReferenceEquals($Outer, $Inner) -and $Outer.Extent.StartOffset -le $Inner.Extent.StartOffset -and
+            $Inner.Extent.EndOffset -le $Outer.Extent.EndOffset)
+}
+
+function Get-TreeParameterScopes($Top) {
+    # r13 pass 1 A5; r14 (sol r13 pass 3 A3 = pass 2 A2): every parameter name a script block or function of tree $Top declares, with the
+    # scopes that declare it (the ScriptBlockAst of a param() block, or the FunctionDefinitionAst of `function f($p)`), by one walk, cached
+    # per tree.
+    $scopes = $null
+    if ($script:treeParameterScopes.TryGetValue($Top, [ref]$scopes)) { return , $scopes }
+    $scopes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($parameter in @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] }, $true))) {
         $script:scanCost.treeWalkWork++
-        [void]$set.Add((Get-VariableName $parameter.Name).name)
+        $scope = if ($parameter.Parent -is [System.Management.Automation.Language.ParamBlockAst]) { $parameter.Parent.Parent } else { $parameter.Parent }
+        $name = (Get-VariableName $parameter.Name).name
+        if (-not $scopes.ContainsKey($name)) { $scopes[$name] = [System.Collections.Generic.List[object]]::new() }
+        $list = $scopes[$name]
+        if ($list.Count -eq 0 -or -not [object]::ReferenceEquals($list[$list.Count - 1], $scope)) { $list.Add($scope) }
     }
-    $script:treeParameterNames[$Top] = $set
-    return , $set
+    $script:treeParameterScopes[$Top] = $scopes
+    return , $scopes
 }
 
 function Test-EnclosingParameter($Ast, [string]$Name) {
-    # r13 (sol r12 pass 3 A7 sibling): true when a script block or function that encloses $Ast declares a parameter named $Name. Memoized
-    # per name: memo[x] says whether x or one of its ancestors declares it, so the walk stops at the first answered ancestor (or at a
-    # declaring scope) and files its answer under every node it passed: n uses nested n blocks deep cost n links, not n(n+1)/2.
-    if (-not $script:enclosingParameterMemo.ContainsKey($Name)) {
-        $script:enclosingParameterMemo[$Name] = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
-    }
-    # r13 pass 1 A5: a name no parameter of the tree declares has no enclosing one: answered from the tree's parameter-name set (read once
-    # per tree), with no walk, so n distinct undeclared destination names nested n blocks deep cost n lookups, not n(n+1)/2 links.
-    if (-not (Get-TreeParameterNameSet (Get-TreeTop $Ast)).Contains($Name)) { return $false }
-    $memo = $script:enclosingParameterMemo[$Name]
-    $walked = [System.Collections.Generic.List[object]]::new()
-    $answer = $false
-    for ($scope = $Ast.Parent; $null -ne $scope; $scope = $scope.Parent) {
-        if ($memo.TryGetValue($scope, [ref]$answer)) { break }
+    # r13 (sol r12 pass 3 A7 sibling): true when a script block or function that encloses $Ast declares a parameter named $Name.
+    # r13 pass 1 A5: a name no parameter of the tree declares has no enclosing one: answered from the tree's index (read once per tree).
+    # r14 (sol r13 pass 3 A3 = pass 2 A2): a declared name is answered from the scopes that declare it, not by walking $Ast's ancestors:
+    # each declaring scope encloses $Ast or not by its extent, so a name declared only by an unrelated function, used n blocks deep, costs
+    # one comparison per declaring scope, not n links per distinct name. Past $script:routeInfixLimit declaring scopes for one name the
+    # answer is true (fail closed: the destination is not proven), so n declarations of one name next to n uses cannot cost n*n either.
+    $scopes = $null
+    if (-not (Get-TreeParameterScopes (Get-TreeTop $Ast)).TryGetValue($Name, [ref]$scopes)) { return $false }
+    if ($scopes.Count -gt $script:routeInfixLimit) { return $true }
+    foreach ($scope in $scopes) {
         $script:scanCost.treeWalkWork++
-        $walked.Add($scope)
-        $parameters = @()
-        if ($scope -is [System.Management.Automation.Language.ScriptBlockAst] -and $null -ne $scope.ParamBlock) { $parameters += @($scope.ParamBlock.Parameters) }
-        if ($scope -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $null -ne $scope.Parameters) { $parameters += @($scope.Parameters) }
-        if (@($parameters | Where-Object { (Get-VariableName $_.Name).name -ieq $Name }).Count -gt 0) { $answer = $true; break }
+        if (Test-ExtentEncloses $scope $Ast) { return $true }
     }
-    foreach ($passed in $walked) { $memo[$passed] = $answer }
-    return $answer
+    return $false
 }
 
 function Test-InsideFunctionDefinition($Ast) {
@@ -2826,6 +2862,9 @@ function Get-RouteCandidates($Root) {
                  # r13 pass 1 A4: the PATTERNS filed in each head, tail or infix bucket (one command may file several in one bucket), which
                  # the per-name cap counts; and wide, set when one variable command lists more names than the cap.
                  patternCounts = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+                 # r14 (sol r13 pass 3 A1): the name patterns of the general candidates (every name reads them all) and of every candidate
+                 # (a name outside the bucket alphabet reads them all), which the per-name cap bounds as it bounds a bucket.
+                 generalPatterns = 0; patternTotal = 0
                  wide = '' }
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
@@ -2842,9 +2881,20 @@ function Get-RouteCandidates($Root) {
         $candidate = $false
         # r13 (sol r12 pass 3 A2): the filings of a candidate (Get-RoutePatternFiling, one per name pattern it can bind), or $null: general.
         $filings = $null
+        # r14 (sol r13 pass 3 A1): how many name patterns the route proof compares at this node for each name it reads: a variable command
+        # compares each name operand (at most one per value it lists), a variable: string or $variable: path one tail, any other route
+        # command one parameter or path; a name-blind node (the session-state API, a type, a member) compares none (it answers every name).
+        $weight = 0
         if ($n -is [System.Management.Automation.Language.CommandAst]) {
             $names = @(Get-ResolvedCommandNames $n)
-            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) { $candidate = $true; $filings = Get-ConstantVariableCommandNames $n $names }
+            if (@($names | Where-Object { $script:variableCommands -contains $_ -or $renameCommands -contains $_ }).Count -gt 0) {
+                $candidate = $true; $filings = Get-ConstantVariableCommandNames $n $names
+                # The name operands Get-VariableRouteBinding compares one by one (the same arguments it reads), at least one.
+                $weight = 0
+                foreach ($argument in (Get-AliasNameArguments $n 'Set-Variable')) { if ($null -ne $argument) { $weight += @(Expand-Operands $argument).Count } }
+                foreach ($argument in (Get-NamedArguments $n @('Include') 'Get-Variable')) { if ($null -ne $argument) { $weight += @(Expand-Operands $argument).Count } }
+                if ($weight -lt 1) { $weight = 1 }
+            }
             if (-not $candidate) {
                 $own = @(foreach ($resolved in $names) { Get-VariableParameterSpellings $resolved })
                 if (@($n.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and (Test-VariableParameterElement $n $_ $own) }).Count -gt 0) { $candidate = $true }
@@ -2862,9 +2912,11 @@ function Get-RouteCandidates($Root) {
                     if ($candidate) { break }
                 }
             }
+            if ($candidate -and $weight -lt 1) { $weight = 1 }
         }
         elseif ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
             if (([string]$n.Value) -match $script:variableRoute -or $script:sessionMemberNames -icontains ([string]$n.Value).Trim()) { $candidate = $true }
+            if (([string]$n.Value) -match $script:variableRoute) { $weight = 1 }
             # r5 (pass 6 A2): a string node is a route for a name only through Test-VariableTailReaches on its own tail (or, name-blind, as a
             # session member name). A tail of letters, digits and '_' alone has no wildcard, separator or computed part, so it reaches
             # exactly the name it spells: the node is filed under that name, and n quoted 'variable:unrelated<i>' strings no longer sit in
@@ -2881,6 +2933,7 @@ function Get-RouteCandidates($Root) {
         }
         elseif ($n -is [System.Management.Automation.Language.VariableExpressionAst]) {
             if ($n.VariablePath.UserPath -match '^(?i:variable):' -or (Get-ProviderLeaf $n.VariablePath.UserPath) -ieq 'ExecutionContext') { $candidate = $true }
+            if ($n.VariablePath.UserPath -match '^(?i:variable):') { $weight = 1 }
         }
         elseif ($n -is [System.Management.Automation.Language.MemberExpressionAst]) {
             $memberName = Get-MemberNameValue $n.Member
@@ -2892,7 +2945,8 @@ function Get-RouteCandidates($Root) {
         if (-not $candidate) { continue }
         $census.order[$n] = $census.nodes.Count
         $census.nodes.Add($n)
-        if ($null -eq $filings) { $census.general.Add($n); continue }
+        $census.patternTotal += $(if ($null -ne $filings) { [Math]::Max($weight, $filings.Count) } else { $weight })
+        if ($null -eq $filings) { $census.general.Add($n); $census.generalPatterns += $weight; continue }
         # r13 (sol r12 pass 3 A2): a node with several name patterns (Get-Variable -Name 'z*', 'q0*') is filed under each; a name that reads
         # two of its buckets meets it twice, and the merge (Get-RouteBucketNodes) keeps it once.
         foreach ($filing in $filings) {
@@ -2957,6 +3011,12 @@ function Get-RouteCandidates($Root) {
         $infixBucket = $census.byInfix[$best]
         if ($infixBucket.Count -eq 0 -or -not [object]::ReferenceEquals($infixBucket[$infixBucket.Count - 1], $pending[0])) { $infixBucket.Add($pending[0]) }
         $census.patternCounts[$infixBucket] = 1 + $(if ($census.patternCounts.ContainsKey($infixBucket)) { $census.patternCounts[$infixBucket] } else { 0 })
+    }
+    # r14 (sol r13 pass 3 A1): the general candidates are read by EVERY name, so their name patterns count toward the per-name cap as a
+    # bucket's do: past $script:routeInfixLimit (n `Get-Variable -Name '[z]'`, a class pattern with no literal key, or n '<U+03A9>*') every
+    # name's route is unreadable (fail closed), read once, instead of each of n names comparing all n patterns.
+    if ($census.generalPatterns -gt $script:routeInfixLimit -and -not $census.wide) {
+        $census.wide = "more than $($script:routeInfixLimit) variable name patterns the census cannot file (each name would read all of them)"
     }
     Complete-RouteInfixAutomaton $census.infixTrie
     return $census
@@ -3055,6 +3115,12 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     $plainName = $Name -cmatch '^[\x00-\x7F]*$'
     if (-not $script:engineRouteMemo.ContainsKey($Root)) { $script:engineRouteMemo[$Root] = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase) }
     $memo = $script:engineRouteMemo[$Root]
+    # r14 (sol r13 pass 3 A1): a name outside the bucket alphabet reads EVERY candidate (census.nodes), so the per-name cap bounds all the
+    # name patterns of the tree for it: past the cap its route is unreadable (fail closed), so n such names cannot each compare n patterns.
+    if (-not $memo.ContainsKey($Name) -and -not $plainName -and -not $census.global -and $census.patternTotal -gt $script:routeInfixLimit) {
+        $memo[$Name] = "more than $($script:routeInfixLimit) variable name patterns that may reach $Name (a name the census cannot file)"
+        return $memo[$Name]
+    }
     if (-not $memo.ContainsKey($Name) -and $plainName -and -not $census.global) {
         $script:routeInfixOverflow = $false
         $own = Get-RouteBucketNodes $census $Name
@@ -3704,23 +3770,19 @@ function Test-EngineS2($Node, $Root) {
             # r2 pass 4 A2: the recipient is defined as a DIRECT statement of a named block that encloses the call (the file's, or the
             # enclosing function's), BEFORE the call -- a definition in a branch, in another function's body or after the call may not
             # exist when the call runs, and then a session command of that name receives it. (pass 4 A8: a helper function defined in
-            # the same function body as the call counts.) Each block's name -> earliest end offset is read once (cached per block).
+            # the same function body as the call counts.)
+            # r14 (sol r13 pass 3 A4 = pass 2 A3): answered from the tree's index of such definitions by name (one walk per tree), not by
+            # walking the call's ancestors: a definition counts when it ends before the call and its named block encloses the call (by
+            # extent), so n S2 reads nested n blocks deep cost one comparison per definition of the recipient's name, not n links each.
+            # Past $script:routeInfixLimit direct definitions of one name the recipient is not proven (fail closed).
             $definedBefore = $false
-            for ($scope = $parent.Parent; $null -ne $scope -and -not $definedBefore; $scope = $scope.Parent) {
-                # r14 (sol r13 pass 3 A4): each ancestor this lookup visits is charged (counter only; the RED scaling pin reads it).
-                $script:scanCost.treeWalkWork++
-                if ($scope -isnot [System.Management.Automation.Language.NamedBlockAst]) { continue }
-                if (-not $script:topLevelFunctionEnds.ContainsKey($scope)) {
-                    $ends = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)
-                    foreach ($statement in @($scope.Statements)) {
-                        if ($statement -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }
-                        $key = Get-BareCommandName $statement.Name
-                        if (-not $ends.ContainsKey($key) -or $statement.Extent.EndOffset -lt $ends[$key]) { $ends[$key] = $statement.Extent.EndOffset }
-                    }
-                    $script:topLevelFunctionEnds[$scope] = $ends
+            $definitions = $null
+            if ((Get-NamedBlockFunctionDefinitions (Get-TreeTop $parent)).TryGetValue($bare, [ref]$definitions)) {
+                if ($definitions.Count -gt $script:routeInfixLimit) { return $false }
+                foreach ($definition in $definitions) {
+                    $script:scanCost.treeWalkWork++
+                    if ($definition.Extent.EndOffset -le $parent.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $parent)) { $definedBefore = $true; break }
                 }
-                $definedEnd = 0
-                if ($script:topLevelFunctionEnds[$scope].TryGetValue($bare, [ref]$definedEnd) -and $definedEnd -le $parent.Extent.StartOffset) { $definedBefore = $true }
             }
             if (-not $definedBefore) { return $false }
             # r11 (sol r10 pass 12 A1): a recipient the file writes, renames, removes or clears through the function: drive (or a function:
@@ -3767,10 +3829,12 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                 # stray positional value is a binding problem. Every value or switch argument must still be a constant and no parameter
                 # may bind a variable.
                 $inertTail = $false
+                # r14 (sol r13 pass 3 A6): a switch value the binder converts (Test-SwitchValueConvertible: `-Verbose:(- 1)`, `-db:(+ 1)`) is
+                # an inert constant too, though it has no string form.
                 if ($next -is [System.Management.Automation.Language.CommandAst] -and -not (Get-BoundOperands $next 'Out-Null').problem) {
                     $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
                         if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) {
-                            (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument))
+                            (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument) -and -not (Test-SwitchValueConvertible $_.Argument))
                         } else { $null -eq (Get-ConstantString $_) } }).Count -eq 0
                 }
                 if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
@@ -4358,6 +4422,19 @@ function ConvertFrom-DevicePathSpelling([string]$Full) {
     return $null
 }
 
+function ConvertFrom-LoopbackAdminShare([string]$Full) {
+    # r14 (sol r13 pass 2 A5): the drive spelling of a path on THIS host's administrative share of a drive ('\\localhost\C$\x',
+    # '\\127.0.0.1\c$\x', '\\<this computer's name>\C$\x' are 'C:\x': the share X$ is the root of drive X), or $Full itself otherwise.
+    # Any other server (another host, an address or name the scan does not know as this host) keeps its UNC spelling: two spellings of
+    # one file the scan cannot prove one stay two modules (refused, never merged).
+    if ($Full -notmatch '^\\\\([^\\]+)\\([A-Za-z])\$(\\.*)?$') { return $Full }
+    $server = $Matches[1]; $drive = $Matches[2].ToUpperInvariant(); $rest = $Matches[3]
+    $loopback = @('localhost', '127.0.0.1')
+    if (-not [string]::IsNullOrEmpty($env:COMPUTERNAME)) { $loopback += $env:COMPUTERNAME }
+    if (@($loopback | Where-Object { [string]::Equals($_, $server, [StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { return $Full }
+    return ($drive + ':' + $(if ([string]::IsNullOrEmpty($rest)) { '\' } else { $rest }))
+}
+
 function Read-AllStreamBytes($Stream) {
     # Every byte of $Stream from its current position, as one array.
     $buffer = [IO.MemoryStream]::new()
@@ -4379,6 +4456,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
     $win32 = ConvertFrom-DevicePathSpelling $full
     if ($null -eq $win32) { return $null }
     if ($win32 -cne $full) { try { $full = [IO.Path]::GetFullPath($win32) } catch { return $null } }
+    # r14 (sol r13 pass 2 A5): '\\localhost\C$\x' (this host's administrative share of drive C) is C:\x, so the two spellings are one file.
+    $local = ConvertFrom-LoopbackAdminShare $full
+    if ($local -cne $full) { try { $full = [IO.Path]::GetFullPath($local) } catch { return $null } }
     if (-not [IO.File]::Exists($full)) { return $null }
     $root = [IO.Path]::GetPathRoot($full)
     if ($root -cmatch '^[A-Za-z]:\\$') { $root = $root.ToUpperInvariant() }
