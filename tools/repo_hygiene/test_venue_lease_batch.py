@@ -9711,6 +9711,74 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertGreater(d["withDl"][0], 47.0, d)
         self.assertLessEqual(d["withDl"][0], 48.0 + eps, f"the preflight's no-bound call did not take -DeadlineUtc less 2 s: {d}")
 
+    def test_deadline_sliced_wait_r4p1_a1_a_content_read_never_starts_past_the_budgets_utc_content_end_sweep(self) -> None:
+        # r4 pass 1 (adversary-af437ef2.json A1): the guard worker cut its budget to the UTC content end ONCE; a forward wall-clock step after the cut still let a spec or build read
+        # START past that end (the stopwatch said 30 s were left). Swept: the wall clock's room before .endUtc L {-5, -0.5, 0, 0.5, 1.5, 1.9, 2.1, 2.5, 5, 29, 31, 100} s against a
+        # stopwatch remainder of 30 s, for a spec read and a staged-build read (-LegPlan). Under the 2 s floor no read starts (the typed no-room refusal); otherwise the read is
+        # bounded by the lesser of the two rooms. A budget with no .endUtc keeps the stopwatch alone. Virtual stopwatch; ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r4p1-a1-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        names = "'Get-InputContentRefusal', 'Get-LegSpecRefusal', 'Get-SpecReadBoundSec'"
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  f"foreach ($n in {names}) {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}\n"
+                  f"Import-Module '{psq(stub)}\\VenueChain.psm1' -Force -DisableNameChecking\n"
+                  "$global:vt = 0.0; $global:reads = [Collections.Generic.List[double]]::new()\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "function Set-GuardProgress { param($g, $what, $kind, $sub) }\n"
+                  "function Wait-GuardReadSeam { param($k) }\n"
+                  "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) $global:reads.Add([double]$BoundSec); [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null } }\n"
+                  "function Get-VenueStagedBuildManifest { param($AgentShare, $SourceCommit, $TimeoutSec, [switch]$VerifyArtifacts, $ArtifactMinSec, $ProbeScript, $ArtifactProbeScript, $CallBudgetClock, $CallBudgetEndSec)\n"
+                  "    $global:reads.Add([double]$TimeoutSec); [pscustomobject]@{ state = 'STAGED'; sha256 = ('a' * 64); path = 'm'; contentProblem = $null; artifactProblem = $null; artifactsUnhashed = $false } }\n"
+                  "$legPlanMode = $true; $script:GuardReadMinSec = 2.0; $AgentShare = 's'; $stagedBuildProbe = $null; $artifactProbe = $null; $script:receiptGuardActive = $false\n"
+                  "$inputs = @{ spec = [pscustomobject]@{ kind = 'spec'; item = 0; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) }\n"
+                  "    build = [pscustomobject]@{ kind = 'build'; item = 0; path = 'm'; commit = ('c' * 40); sha256 = ('a' * 64) } }\n"
+                  "$rows = foreach ($k in @('spec', 'build')) { foreach ($L in @(-5.0, -0.5, 0.0, 0.5, 1.5, 1.9, 2.1, 2.5, 5.0, 29.0, 31.0, 100.0, 'none')) {\n"
+                  "    $script:guardedInputs = @($inputs[$k]); $global:reads.Clear(); $global:vt = 0.0\n"
+                  "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = 'claim'; code = 'SHARE_UNREACHABLE'; what = 'the test budget' }\n"
+                  "    if ($L -isnot [string]) { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds($L)) }\n"
+                  "    $hit = Get-InputContentRefusal\n"
+                  "    [pscustomobject]@{ kind = $k; L = $(if ($L -is [string]) { $null } else { $L }); reads = @($global:reads); code = $(if ($hit) { [string]$hit.code } else { '' }); noRoom = [bool]$(if ($hit) { $hit.noRoom }) } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual(len(d["rows"]), 26, d)
+        slack = 0.5   # the real wall clock runs between the row's end and the read (a loaded host): rows from 1.95 s to 5 s may land either side of the floor
+        for r in d["rows"]:
+            L = r["L"]
+            room = 30.0 if L is None else min(30.0, L)
+            if L is not None and L < 2.0 - 0.05:
+                self.assertEqual(r["reads"], [], f"a content read STARTED with the wall clock past the floor before the budget's UTC content end: {r}")
+                self.assertEqual((r["code"], r["noRoom"]), ("SHARE_UNREACHABLE", True), r)
+                continue
+            if L is None or L >= 5.0:
+                self.assertEqual(len(r["reads"]), 1, f"a content read with room on both clocks did not start: {r}")
+                self.assertGreater(r["reads"][0], room - slack, f"the read lost room it had: {r}")
+            self.assertLessEqual(len(r["reads"]), 1, r)
+            for b in r["reads"]:
+                self.assertLessEqual(b, room + 1e-6, f"the read was bounded past the lesser of the stopwatch and the UTC content end: {r}")
+
+    def test_deadline_sliced_wait_r4p1_a2_a_cutoff_the_request_caller_saw_is_published_before_its_answer_sample(self) -> None:
+        # r4 pass 1 (adversary-af437ef2.json A2): Invoke-ClaimRetryRequest's slice loop saw the cutoff, then took the answer sample and only published abandoned in its finally, so a
+        # worker whose import ended in between (after a UTC rollback) read abandoned=false and its own clocks as open, and sent the request. The joint sample is replaced by a
+        # scripted one (room, launch, CUT, answer): at the answer sample the cutoff must already be published. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r4p1-a2-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [Threading.Thread]::Sleep(600000) }\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-ClaimRetryRequest' }, $true).Extent.Text))\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  f"$here = '{psq(stub)}'; $deadline = [DateTime]::UtcNow.AddSeconds(60)\n"
+                  "$global:calls = 0; $global:seenAtAnswer = $null\n"
+                  # the scripted joint sample: 1 room (60 s), 2 launch, 3 the slice loop's CUT, 4 the answer sample (records what the worker would read now)
+                  "$script:ClaimRetryClockPair = { param($Clock, $EndUtc) $global:calls++\n"
+                  "    switch ($global:calls) { 1 { [pscustomobject]@{ endOnClock = 60.0; now = 0.0 } } 2 { [pscustomobject]@{ endOnClock = 58.0; now = 0.0 } } 3 { [pscustomobject]@{ endOnClock = 0.0; now = 0.1 } }\n"
+                  "        default { if ($null -eq $global:seenAtAnswer) { $global:seenAtAnswer = [bool]$state.abandoned }; [pscustomobject]@{ endOnClock = 0.0; now = 0.2 } } } }\n"
+                  "$r = Invoke-ClaimRetryRequest -DeadlineUtc $deadline -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                  "[Console]::Out.WriteLine(([pscustomobject]@{ state = $r.state; calls = $global:calls; seenAtAnswer = $global:seenAtAnswer } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertGreaterEqual(d["calls"], 4, d)
+        self.assertIs(d["seenAtAnswer"], True, f"the cutoff the caller saw was not yet published to the worker when the caller took its answer sample: {d}")
+        self.assertEqual(d["state"], "REQUEST_NO_ANSWER", d)
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
