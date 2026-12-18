@@ -534,8 +534,10 @@ if ($hlMode -eq 'expshape') { Set-Content -LiteralPath $rp -Value ('{"schema":"m
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the value the leg prints as DVE_LJ92_PREFETCH_MS on STDOUT (what the real leg reads from its bound run log; 'stderr:<v>' prints it on
 # STDERR instead, which the batch must ignore); absent prints no such line
 $lj = Pick $env:FAKE_LEG_LJ92 $k ''
-# ('dup:<v>' prints 1.000 and then <v>: two lines)
-if ($lj -like 'stderr:*') { [Console]::Error.WriteLine('DVE_LJ92_PREFETCH_MS=' + $lj.Substring(7)) } elseif ($lj -like 'dup:*') { 'DVE_LJ92_PREFETCH_MS=1.000'; "DVE_LJ92_PREFETCH_MS=$($lj.Substring(4))" } elseif ($lj) { "DVE_LJ92_PREFETCH_MS=$lj" }
+# ('dup:<v>' prints 1.000 and then <v>: two lines). r2 (adversary-66e6f9e7.json A2): a plain number <v> prints the real leg's whole line, `<v> max=60.000 decodes=1000 decoders=4`;
+# any other text (a whole line, `UNKNOWN`) is printed as it is
+$ljLine = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "DVE_LJ92_PREFETCH_MS=$v max=60.000 decodes=1000 decoders=4" } else { "DVE_LJ92_PREFETCH_MS=$v" } }
+if ($lj -like 'stderr:*') { [Console]::Error.WriteLine((& $ljLine $lj.Substring(7))) } elseif ($lj -like 'dup:*') { & $ljLine '1.000'; & $ljLine $lj.Substring(4) } elseif ($lj) { & $ljLine $lj }
 # r4 (adversary r4 A1): FAKE_LEG_TAIL_SLEEP = the leg child's own work after its agent job ended (its receipt, its evidence), before it exits
 if ($env:FAKE_LEG_TAIL_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_LEG_TAIL_SLEEP) }
 # r6 (adversary-848f6559.json A1): FAKE_LEG_EXIT per call = the child exits with that code AFTER its agent job's result landed (a receipt write denied, Invoke-VenueLeg.ps1:314)

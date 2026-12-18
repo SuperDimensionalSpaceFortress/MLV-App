@@ -161,6 +161,8 @@
 #      hostSpeedRefN=<n>. The cell is the PLANNED identity (venue, the judged spec's legId and the sha256 of its bytes, Get-LegRunBackend, source commit, build manifest); the reference is this
 #      run's earlier COUNTED, untagged PASS/FAIL legs of it; a cell's first leg, a leg that is no PASS/FAIL, and one whose child printed zero or several values are UNKNOWN.
 #      The tag is a provisional MARKER for readers (goal watch, regression guard, lever-line stop rule): it never changes class, counted, outcome or exit code, and never drops a leg.
+#      r2: the child's line is `DVE_LJ92_PREFETCH_MS=<avg> max=<ms> decodes=<n> decoders=<D>`, and each reading is the interval lj92PrefetchLowMs..lj92PrefetchHighMs that holds the measured
+#      Play's own mean whatever the (at most D) decodes straddling the session reset took (VenueChain.psm1 Get-VenueLj92StraddleBounds); a leg whose interval straddles the limit is UNKNOWN.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -3405,17 +3407,25 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r1 fix 2 (adversary-8d8a7762.json advisory A7): exactly ONE such line, or the reading is ambiguous (UNKNOWN), never last-wins; (A1 sibling) and only a PASS or FAIL leg is a measurement
                 $hsLines = @($legStdoutLines | Where-Object { $_ -cmatch '^DVE_LJ92_PREFETCH_MS=' })
                 $hsLine = $(if ($hsLines.Count -eq 1) { [string]$hsLines[0] } else { $null })
-                $hsMs = $null; $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
+                $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
                 if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { $hsLine = $null; $hsWhy = "outcome $outcome is not a measurement" }
                 if ($hsLine) {
-                    $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length); $hsD = [decimal]0
-                    if ($hsText -cmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9})?\z' -and [decimal]::TryParse($hsText, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$hsD) -and $hsD -gt 0) { $hsMs = $hsD; $hsWhy = '' }
-                    else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal' }) }
+                    # r2 (adversary-66e6f9e7.json A2): the line is `<avg> max=<ms> decodes=<n> decoders=<D>` (the overlap record's four values), and the reading is the straddle INTERVAL
+                    # Get-VenueLj92StraddleBounds derives from them: a decode started before the session reset is in the avg, so the avg alone is never judged
+                    $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length)
+                    $hsNum = { param([string]$s) $x = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { $x } else { $null } }
+                    $hsM = [regex]::Match($hsText, '\A(?<avg>[0-9]{1,9}(?:\.[0-9]{1,9})?) max=(?<max>[0-9]{1,9}(?:\.[0-9]{1,9})?) decodes=(?<n>[0-9]{1,9}) decoders=(?<d>[0-9]{1,4})\z')
+                    $hsAvg = $(if ($hsM.Success) { & $hsNum $hsM.Groups['avg'].Value })
+                    if ($null -ne $hsAvg -and $hsAvg -gt 0) {
+                        $hsB = Get-VenueLj92StraddleBounds -AvgMs $hsAvg -MaxMs (& $hsNum $hsM.Groups['max'].Value) -Decodes (& $hsNum $hsM.Groups['n'].Value) -Decoders (& $hsNum $hsM.Groups['d'].Value)
+                        if ($hsB.why) { $hsWhy = "the leg's lj92 record bounds no clean mean: $($hsB.why)" } else { $hsMs = $hsAvg; $hsLow = $hsB.lowMs; $hsHigh = $hsB.highMs; $hsWhy = '' }
+                    }
+                    else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal with its max, decodes and decoders' }) }
                 }
-                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool)
-                $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['hostSpeedRefMedianMs'] = $hs.refMedianMs
-                $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
-                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms }) }
+                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool) -Lj92LowMs $hsLow -Lj92HighMs $hsHigh
+                $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['lj92PrefetchLowMs'] = $hs.lj92LowMs; $row['lj92PrefetchHighMs'] = $hs.lj92HighMs
+                $row['hostSpeedRefMedianMs'] = $hs.refMedianMs; $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
+                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms; lowMs = $hs.lj92LowMs; highMs = $hs.lj92HighMs }) }
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)

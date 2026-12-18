@@ -18,11 +18,14 @@ Offline only (the runner tests reuse test_venue_lease_batch.py's fakes and seams
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -639,13 +642,13 @@ LJ92_NORMAL, LJ92_NORMAL_WINDOWED, LJ92_SLOW = "27.430", "31.910", "45.680"
 CELL = "bachelor|m16-s1-cpu-windowed|cpu|" + "59e54abd" + "0" * 32 + "|" + "b454b25b" + "0" * 56
 
 
-def module_json(module: Path, body: str):
+def module_json(module: Path, body: str, *, parse_float=None):
     r = subprocess.run([tvlb.PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
                         f"$ErrorActionPreference='Stop'; Import-Module '{module}' -Force -DisableNameChecking; ConvertTo-Json -Depth 6 -Compress -InputObject @({body})"],
                        capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise AssertionError(r.stdout + r.stderr)
-    return json.loads(r.stdout)
+    return json.loads(r.stdout, parse_float=parse_float)
 
 
 def ps_str(s: str) -> str:
@@ -663,8 +666,49 @@ def tag(lj92: str | None, refs: list[tuple[str, str]], *, cell: str = CELL, back
     return module_json(VENUE_CHAIN, f"Get-VenueHostSpeedTag -Cell {ps_str(cell)} -Backend {ps_str(backend)} -Lj92Ms {ms} -Reference {ref}{extra}")[0]
 
 
-def overlap(avg: str, session: int = 0) -> str:
-    return f"[2026-11-29T01:44:00Z] [INFO] [0x1a2b] playback_smoke.overlap_summary session={session} render_starts=453 raw_prefetch_worker_lj92_ms_avg={avg} raw_prefetch_worker_lj92_ms_max=150.900"
+def overlap(avg: str, session: int = 0, *, mx: str = "150.900", decodes: str = "1000", decoders: str = "4") -> str:
+    # r2 (adversary-66e6f9e7.json A2): the app's field order (MainWindow.cpp rawPrefetchFields): decoders, ..., worker_decodes, lj92 avg, lj92 max
+    return (f"[2026-11-29T01:44:00Z] [INFO] [0x1a2b] playback_smoke.overlap_summary session={session} render_starts=453 raw_prefetch_decoders={decoders} raw_prefetch_admitted=1200 "
+            f"raw_prefetch_lookahead_max=8 raw_prefetch_worker_decodes={decodes} raw_prefetch_worker_lj92_ms_avg={avg} raw_prefetch_worker_lj92_ms_max={mx}")
+
+
+def bounds(cases: list[tuple[str, str, str, str]]) -> list[dict]:
+    """Get-VenueLj92StraddleBounds over (avg, max, decodes, decoders) cases, each given as decimal text."""
+    # (each [decimal] is handed back as its invariant text: ConvertTo-Json writes a decimal through a double, which keeps 17 digits)
+    # (and each input is [decimal]::Parse'd: PowerShell's [decimal]'<text>' cast goes through a double, so 467277642.763604844 became 467277642.763605)
+    # (the cases travel as one `a m n d|...` string, so a long list stays inside the command-line limit)
+    packed = ps_str("|".join(" ".join(c) for c in cases))
+    ic = "[Globalization.CultureInfo]::InvariantCulture"
+    text = "$(if ($null -ne $b.{0}) {{ ([decimal]$b.{0}).ToString(" + ic + ") }})"
+    got = module_json(VENUE_CHAIN, f"{packed}.Split('|') | ForEach-Object {{ $p = @($_.Split(' ') | ForEach-Object {{ [decimal]::Parse($_, {ic}) }}); "
+                                   f"$b = Get-VenueLj92StraddleBounds -AvgMs $p[0] -MaxMs $p[1] -Decodes $p[2] -Decoders $p[3]; "
+                                   f"[pscustomobject]@{{ lowMs = {text.format('lowMs')}; highMs = {text.format('highMs')}; why = $b.why }} }}")
+    return [{"lowMs": None if g["lowMs"] is None else Fraction(g["lowMs"]), "highMs": None if g["highMs"] is None else Fraction(g["highMs"]), "why": g["why"]} for g in got]
+
+
+def _dec(f: Fraction) -> str:
+    """A Fraction with at most 9 decimals as exact decimal text."""
+    v = f * 10 ** 9
+    assert v.denominator == 1, f
+    v = v.numerator
+    return f"{v // 10 ** 9}.{v % 10 ** 9:09d}"
+
+
+def oracle_bounds(avg: str, mx: str, n: int, d: int) -> tuple[Fraction, Fraction]:
+    """The exact interval (fractions.Fraction), low rounded down and high up to 9 decimals, as Get-VenueLj92StraddleBounds documents it."""
+    half, scale = Fraction(1, 2000), 10 ** 9
+    low = max(Fraction(0), (max(Fraction(0), Fraction(avg) - half) * n - d * (Fraction(mx) + half)) / (n - d))
+    high = (Fraction(avg) + half) * n / (n - d)
+    return Fraction(math.floor(low * scale), scale), Fraction(math.ceil(high * scale), scale)
+
+
+def judge(log: str, refs: list[tuple[str, str]]) -> dict:
+    """The leg's whole path on one log (a PowerShell string expression): the child's read (Get-DvLj92PrefetchAvg), the batch's bound (Get-VenueLj92StraddleBounds) and the tag."""
+    ref = "@(" + ", ".join(f"[pscustomobject]@{{ cell = {ps_str(c)}; lj92Ms = [decimal]{ps_str(v)} }}" for c, v in refs) + ")"
+    body = (f"$(Import-Module '{DV_RUNNER}' -Force -DisableNameChecking; $r = Get-DvLj92PrefetchAvg -LogText ({log}); "
+            f"$b = Get-VenueLj92StraddleBounds -AvgMs $r.ms -MaxMs $r.maxMs -Decodes $r.decodes -Decoders $r.decoders; "
+            f"Get-VenueHostSpeedTag -Cell {ps_str(CELL)} -Backend 'cpu' -Lj92Ms $(if ($b.why) {{ $null }} else {{ $r.ms }}) -Lj92Why $b.why -Reference {ref} -Lj92LowMs $b.lowMs -Lj92HighMs $b.highMs)")
+    return module_json(VENUE_CHAIN, body)[0]
 
 
 # r1 fix 2 (adversary-8d8a7762.json A2): the value is the MEASURED session's (Get-DvSmokeSummaryFields: the measured_session marker, else the first summary record)
@@ -767,9 +811,130 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
     def test_the_leg_child_prints_the_value_from_its_bound_log_before_the_receipt_lines(self) -> None:
         leg = (tvtg.DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
         # adversary-8d8a7762.json A1: only a receipt WRITTEN as PASS or FAIL (the writer re-derived it from the launcher-bound log) prints a value
-        self.assertIn("$lj92 = $(if (Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) { Get-DvLj92PrefetchAvg -LogText $script:runLogText }", leg)
+        self.assertIn("$lj92Text = $(if ((Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) -and $null -ne $lj92 -and $null -ne $lj92.ms)", leg)
         self.assertLess(leg.index('Write-Output "DVE_LJ92_PREFETCH_MS='), leg.index('Write-Output "DVE_RECEIPT_PATH=$path"'))
         self.assertIn("$runLogText = [Text.Encoding]::UTF8.GetString($logBytes)", leg)   # the bytes evidence.logSha256 hashes
+
+    def test_r2_a4_the_leg_child_parses_no_log_after_its_receipt_write(self) -> None:
+        # adversary-66e6f9e7.json A4: the read ran inside Complete-Receipt, AFTER Write-DvReceipt, adding its parse to a child that may finish tens of ms inside the parent's bound.
+        # It now runs in the evidence phase with the other run-log readers, BEFORE the receipt write, on the measured session those readers already derived; Complete-Receipt prints only.
+        leg = (tvtg.DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = leg.index("function Complete-Receipt(")
+        body = "\n".join(l for l in leg[start:leg.index("\nfunction ", start + 1)].splitlines() if not l.lstrip().startswith("#"))   # code only, never its comments
+        self.assertNotIn("Get-DvLj92PrefetchAvg", body)
+        self.assertNotIn("Get-DvLogRecordBodies", body)
+        self.assertIn("$lj92 = $script:lj92Reading", body)
+        read = leg.index("$script:lj92Reading = Get-DvLj92PrefetchAvg -LogText $runLogText -Session $(if ($null -ne $playback) { [string]$playback.summarySession } else { '' })")
+        self.assertLess(leg.index("$playback = Get-DvPlaybackEvidence"), read)   # the session it reuses is derived first
+        self.assertLess(leg.index("$receipt.lookLabel = Get-DvLookLabelEvidence -LogText $runLogText"), read)
+        code = "\n".join(l for l in leg.splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual(code.count("Get-DvLj92PrefetchAvg"), 1, "one read, in the evidence phase")
+
+    def test_r2_a4_a_passed_session_is_the_same_reading_without_a_second_summary_parse(self) -> None:
+        # the -Session the leg passes (its playback evidence's summarySession) reads what the derived session reads; an empty one is no session
+        marker = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.measured_session id=3\n"
+        s3 = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.summary session=3 presented_fps=16.100\n"
+        log = ps_str(marker + s3 + overlap("27.430", 3) + "\n" + overlap("45.680", 4) + "\n")
+        got = module_json(DV_RUNNER, f"(Get-DvLj92PrefetchAvg -LogText ({log})), (Get-DvLj92PrefetchAvg -LogText ({log}) -Session '3'), (Get-DvLj92PrefetchAvg -LogText ({log}) -Session '')")
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, ""), (27.43, ""), (None, "no-measured-session")], got)
+        self.assertEqual((got[0]["maxMs"], got[0]["decodes"], got[0]["decoders"]), (150.9, 1000, 4), got)
+
+    def test_r2_a1_a_record_naming_another_session_supplies_no_value_on_any_reader(self) -> None:
+        # adversary-66e6f9e7.json A1, its input verbatim: measured session 3, a genuine session=3 overlap record, then `overlap_summary session=3 session=4 ...=45.680`
+        marker = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.measured_session id=3\n"
+        s3 = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.summary session=3 presented_fps=16.100\n"
+        doubled = [overlap("45.680", 3).replace("session=3", "session=3 session=4"), overlap("45.680", 3).replace("session=3", "session=3 SESSION=4"),
+                   overlap("45.680", 3).replace("render_starts=453", "render_starts=453 x(session=4)")]
+        got = lj92_avgs([ps_str(marker + s3 + overlap("27.430", 3) + "\n" + d + "\n") for d in doubled] + [ps_str(marker + s3 + overlap("27.430", 3) + "\n")])
+        self.assertEqual([g["ms"] for g in got], [None, None, None, 27.43], got)
+        self.assertEqual({g["why"] for g in got[:3]}, {"overlap-summary-record-names-session-more-than-once"}, got)
+
+    def test_r2_a1_siblings_the_summary_conform_and_session_line_readers_refuse_it_too(self) -> None:
+        marker = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.measured_session id=3\n"
+        s3 = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.summary session=3 presented_fps=16.100\n"
+        # siblings in DualVenueRunner.psm1 (the adversary's :1222, :1237, :3138): the LAST summary, the conform record and a session line (pace_summary) refuse such a record whole
+        pace = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.pace_summary session=3 session=4 pace_fps=24.000\n"
+        conform = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.conform session=3 session=4 clip_fps=24.000 playback_fps=23.976 conform_active=1\n"
+        last = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.summary session=3 session=4 presented_fps=99.000\n"
+        r = module_json(DV_RUNNER, f"(Get-DvSmokeSummaryFields -LogText {ps_str(marker + s3 + last)}).fields.Count, "
+                                   f"(Get-DvSmokeSessionLineRead -LogText {ps_str(marker + s3 + pace)} -Marker 'pace_summary').unreadable, "
+                                   f"(Get-DvSmokeSessionLineFields -LogText {ps_str(marker + s3 + pace)} -Marker 'pace_summary').Count, "
+                                   f"(Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $null -ResultJson $null -LogText {ps_str(marker + s3 + conform)} -LogSha256 '' -ExpectedClipId 'x').conformActive")
+        self.assertEqual(r, [0, True, 0, None], r)
+        # controls: the same records naming session once read as before
+        r = module_json(DV_RUNNER, f"(Get-DvSmokeSummaryFields -LogText {ps_str(marker + last.replace(' session=4', ''))}).fields['presented_fps'], "
+                                   f"(Get-DvSmokeSessionLineRead -LogText {ps_str(marker + s3 + pace.replace(' session=4', ''))} -Marker 'pace_summary').unreadable, "
+                                   f"(Get-DvSmokeSessionLineFields -LogText {ps_str(marker + s3 + pace.replace(' session=4', ''))} -Marker 'pace_summary')['pace_fps'], "
+                                   f"(Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $null -ResultJson $null -LogText {ps_str(marker + s3 + conform.replace(' session=4', ''))} -LogSha256 '' -ExpectedClipId 'x').conformActive")
+        self.assertEqual(r, ["99.000", False, "24.000", 1], r)
+
+    def test_r2_a2_a_decode_straddling_the_session_reset_never_tags_the_leg(self) -> None:
+        # adversary-66e6f9e7.json A2, its input: one worker decode of 1200 ms (started 1100 ms before the reset) charged to the measured Play's 100 decodes of 27.430 ms: the logged avg is
+        # (100 x 27.430 + 1200) / 101 = 39.040, max 1200.000. The Play's own mean (27.430) is not slow, so the leg is never HOSTSLOW_PROVISIONAL (the interval straddles the limit: UNKNOWN)
+        s0 = SESSION0
+        got = judge(ps_str(s0 + overlap("39.040", mx="1200.000", decodes="101", decoders="1") + "\n"), [(CELL, LJ92_NORMAL)])
+        self.assertEqual(got["hostSpeed"], "UNKNOWN", got)
+        self.assertTrue(got["reason"].startswith("reset-straddle-ambiguous"), got)
+        self.assertLessEqual(got["lj92LowMs"], 27.43, got)
+        # controls: the slow host leg 87b7612e (every decode slow, n large) is still tagged, and the normal twin is still normal, through the same path
+        self.assertEqual(judge(ps_str(s0 + overlap(LJ92_SLOW) + "\n"), [(CELL, LJ92_NORMAL)])["hostSpeed"], "HOSTSLOW_PROVISIONAL")
+        self.assertEqual(judge(ps_str(s0 + overlap(LJ92_NORMAL_WINDOWED) + "\n"), [(CELL, LJ92_NORMAL)])["hostSpeed"], "NORMAL")
+        # too few decodes to know any is the Play's: no reading
+        got = judge(ps_str(s0 + overlap("45.680", decodes="4", decoders="4") + "\n"), [(CELL, LJ92_NORMAL)])
+        self.assertEqual(got["hostSpeed"], "UNKNOWN", got)
+        self.assertIn("too-few-decodes-to-bound-the-reset-straddle", got["reason"])
+
+    def test_r2_a2_the_bounds_match_an_exact_fraction_oracle(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against fractions.Fraction (the documented formula, floor/ceil at 9 decimals)
+        rng = random.Random(20261218)
+        cases = [("27.430", "150.900", "1000", "4"), ("39.040", "1200.000", "101", "1"), ("0.001", "0.001", "2", "1"), ("999999999.999999999", "999999999.999999999", "999999999", "9999"),
+                 ("0.000000001", "999999999.999999999", "999999999", "1"), ("123456789.123456789", "123456789.123456790", "999999998", "9999"),
+                 ("45.680", "1200.000", "10", "4")]   # (the last: the straddle can explain every ms, so low is 0, never below it)
+        for _ in range(60):
+            n = rng.randint(2, 999999999); d = rng.randint(1, min(9999, n - 1)); avg = Fraction(rng.randint(1, 10 ** 18 - 1), 10 ** 9); mx = avg + Fraction(rng.randint(0, 10 ** 12), 10 ** 9)
+            if mx >= 10 ** 9:
+                mx = avg
+            cases.append((_dec(avg), _dec(mx), str(n), str(d)))
+        for _ in range(30):   # the app's own shape: 3 decimals, a few thousand decodes, 1-4 decoders
+            n = rng.randint(2, 50000); d = rng.randint(1, min(4, n - 1)); avg = Fraction(rng.randint(1, 120000), 1000); mx = avg + Fraction(rng.randint(0, 2000000), 1000)
+            cases.append((_dec(avg), _dec(mx), str(n), str(d)))
+        got = bounds(cases)
+        for (a, m, n, d), g in zip(cases, got):
+            with self.subTest(case=(a, m, n, d)):
+                lo, hi = oracle_bounds(a, m, int(n), int(d))
+                self.assertEqual(g["why"], "", g)
+                self.assertEqual((Fraction(str(g["lowMs"])), Fraction(str(g["highMs"]))), (lo, hi), g)
+
+    def test_r2_a2_the_interval_holds_the_plays_own_mean_whatever_the_straddling_decodes_took(self) -> None:
+        # property: draw the Play's own decodes and up to D straddling decodes (any length up to the max), print avg / max as the app does (3 decimals), and the Play's own mean lies inside
+        rng = random.Random(1218)
+        cases, truth = [], []
+        for _ in range(60):
+            d = rng.randint(1, 4); own = [Fraction(rng.randint(5000, 90000), 1000) for _ in range(rng.randint(d + 1, 400))]
+            straddle = [Fraction(rng.randint(0, 3000000), 1000) for _ in range(rng.randint(0, d))]
+            every = own + straddle
+            avg, mx = sum(every) / len(every), max(every)
+            cases.append((f"{float(avg):.3f}", f"{float(mx):.3f}", str(len(every)), str(d)))
+            truth.append(sum(own) / len(own))
+        for case, g, t in zip(cases, bounds(cases), truth):
+            with self.subTest(case=case):
+                self.assertEqual(g["why"], "", g)
+                self.assertLessEqual(Fraction(str(g["lowMs"])), t, g)
+                self.assertGreaterEqual(Fraction(str(g["highMs"])), t, g)
+
+    def test_r2_a2_the_tag_is_decided_on_the_intervals(self) -> None:
+        def itag(lo: str, v: str, hi: str, refs: list[tuple[str, str, str]]) -> dict:
+            ref = "@(" + ", ".join(f"[pscustomobject]@{{ cell = {ps_str(CELL)}; lj92Ms = [decimal]{ps_str(rv)}; lowMs = [decimal]{ps_str(rl)}; highMs = [decimal]{ps_str(rh)} }}" for rl, rv, rh in refs) + ")"
+            return module_json(VENUE_CHAIN, f"Get-VenueHostSpeedTag -Cell {ps_str(CELL)} -Backend 'cpu' -Lj92Ms ([decimal]{ps_str(v)}) -Lj92LowMs ([decimal]{ps_str(lo)}) "
+                                            f"-Lj92HighMs ([decimal]{ps_str(hi)}) -Reference {ref}")[0]
+        ref = [("20.000", "25.400", "25.400")]   # low 20, high 25.4: HOSTSLOW needs low > 33.020, NORMAL needs high <= 26.000
+        self.assertEqual(itag("33.020", "40.000", "50.000", ref)["hostSpeed"], "UNKNOWN")
+        self.assertEqual(itag("33.021", "40.000", "50.000", ref)["hostSpeed"], "HOSTSLOW_PROVISIONAL")
+        self.assertEqual(itag("10.000", "20.000", "26.000", ref)["hostSpeed"], "NORMAL")
+        self.assertEqual(itag("10.000", "20.000", "26.001", ref)["hostSpeed"], "UNKNOWN")
+        # a bound on one side only, or an interval that does not hold its value, is no reading
+        self.assertEqual(tag(LJ92_SLOW, [(CELL, LJ92_NORMAL)], extra=" -Lj92LowMs ([decimal]40)")["reason"], "lj92-bounds-unreadable")
+        self.assertEqual(tag(LJ92_SLOW, [(CELL, LJ92_NORMAL)], extra=" -Lj92LowMs ([decimal]46) -Lj92HighMs ([decimal]50)")["reason"], "lj92-bounds-unreadable")
 
     def test_the_runner_wiring_reads_no_file_and_is_a_marker_only(self) -> None:
         # adversary-ae54ac49.json A1/A5/A6/A7: no read at all (nothing can hold the batch); the tag never assigns class, counted or outcome
@@ -878,6 +1043,25 @@ class HostSlowLj92CovariateRunnerTests(unittest.TestCase):
         [b] = self.batches()
         self.assertEqual([l["hostSpeed"] for l in b["legs"]], ["NOT_APPLICABLE", "NOT_APPLICABLE"], b["legs"])
         self.assertTrue(all(l.endswith(" hostSpeed=NOT_APPLICABLE lj92Ms=UNKNOWN hostSpeedRefMedianMs=NA hostSpeedRefN=0") for l in self.leg_lines()), self.leg_lines())
+
+    def test_r2_a2_a_straddled_reading_is_unknown_and_the_row_carries_its_interval(self) -> None:
+        # adversary-66e6f9e7.json A2 through the batch: leg 2's line is the adversary's record (avg 39.040 over 101 decodes, one 1200 ms decode straddling the reset, 1 decoder)
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0",
+                           FAKE_LEG_LJ92=f"{LJ92_NORMAL},39.040 max=1200.000 decodes=101 decoders=1,{LJ92_SLOW} max=1200.000 decodes=4 decoders=4")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["counted"], l["hostSpeed"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(got, [(True, "UNKNOWN", 27.43, 0), (True, "UNKNOWN", 39.04, 1), (True, "UNKNOWN", None, 0)], b["legs"])
+        self.assertTrue(b["legs"][1]["hostSpeedReason"].startswith("reset-straddle-ambiguous"), b["legs"][1])
+        self.assertIn("too-few-decodes-to-bound-the-reset-straddle", b["legs"][2]["hostSpeedReason"])
+        self.assertEqual((b["legs"][0]["lj92PrefetchLowMs"], b["legs"][0]["lj92PrefetchHighMs"]), (27.298692771, 27.540662651), b["legs"][0])
+
+    def test_r2_a2_an_avg_without_its_max_decodes_and_decoders_is_no_reading(self) -> None:
+        # the r1 line shape (a bare avg, or an avg with only some of the four values): the batch never judges an avg it cannot bound
+        r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW} max=60.000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        b = self.batches()[-1]
+        self.assertEqual([(l["hostSpeed"], l["lj92PrefetchMs"]) for l in b["legs"]], [("UNKNOWN", 27.43), ("UNKNOWN", None)], b["legs"])
 
     def test_a_value_on_stderr_is_no_reading(self) -> None:
         r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},stderr:{LJ92_SLOW}")

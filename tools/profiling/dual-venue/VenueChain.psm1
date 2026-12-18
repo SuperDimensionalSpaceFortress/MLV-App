@@ -3006,9 +3006,12 @@ function Get-VenueDriverScriptMissing {
 
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 (design-CPU-S1-WINDOWED-IDEA-SWEEP-1-20261129T0920Z, NO_GO): a host-speed covariate per CPU leg. The windowed s1 cpu drop on leg 87b7612e was the host,
 # not the code: every CPU stage slowed 1.4-1.7x, including the single-threaded LJ92 decode on the raw prefetch workers (raw_prefetch_worker_lj92_ms_avg 45.68 ms against 27.43 ms on the
-# fullscreen twin a4e7e2f1, same build manifest b454b25b; normal-state legs read 27-32 ms, slow-state legs 45-68 ms). No windowed or fullscreen code path can slow that decode, so its
-# per-leg average is a measure of the host's speed while the leg ran. The leg child reads it from the run log its receipt binds (DualVenueRunner.psm1 Get-DvLj92PrefetchAvg) and prints
-# DVE_LJ92_PREFETCH_MS; the caller passes that value here, so this function reads no file.
+# fullscreen twin a4e7e2f1, same build manifest b454b25b; normal-state legs read 27-32 ms, slow-state legs 45-68 ms). The reading is WALL-CLOCK decode time, so preemption counts in
+# it, the app's own render threads included (r2, adversary-66e6f9e7.json A3: an earlier "no code path can slow that decode" is withdrawn). What holds is narrower: within one CELL the
+# code and the spec are the same, so a reading that moves between two legs of a cell is not a code change between them; it is the host (or that build's own run-to-run spread, which is
+# no code regression either). That is why a leg is compared ONLY with earlier legs of its own cell: a build that slows the decode, directly or by preempting it, moves every leg of its
+# cell, and none is tagged. The leg child reads the record from the run log its receipt binds (DualVenueRunner.psm1 Get-DvLj92PrefetchAvg) and prints DVE_LJ92_PREFETCH_MS; the caller
+# passes the values here, so this function reads no file.
 # RULE: a leg is HOSTSLOW_PROVISIONAL when its lj92 avg is more than -Factor (1.3) times the LOWER median of the lj92 avg of its CELL's reference legs, compared exactly in decimal. The cell is
 # the caller's PLANNED identity of the leg (Invoke-VenueLeaseBatch.ps1: venue, the judged spec's full legId, the backend the leg runs, sourceCommit and buildManifestSha256), so an A/B arm on
 # another build is never this leg's reference and a real LJ92 change in the code moves every leg of its build together (it is never tagged). The reference legs are the caller's: the batch
@@ -3016,6 +3019,48 @@ function Get-VenueDriverScriptMissing {
 # The tag is a provisional MARKER only: it never changes a leg's class, counted flag or outcome (a FAIL stays a FAIL, no leg is dropped).
 # UNKNOWN is typed, never NORMAL: no cell, no single positive lj92 avg, or a cell with no reference leg. NOT_APPLICABLE: a leg whose backend is not cpu (decided before anything else is read).
 $script:VenueHostSlowLj92Factor = [decimal]1.3
+# r2 (adversary-66e6f9e7.json A2): the logged avg is not only the measured Play's decodes. A decode a worker started BEFORE the session reset is charged after it, at its full duration
+# (video_mlv.c: the stats block after the decode returns), so up to one decode per prefetch worker (raw_prefetch_decoders) straddles the reset. Each reading is therefore an INTERVAL
+# that holds the measured Play's own mean whatever those decodes took (Get-VenueLj92StraddleBounds), and the tag is decided on the intervals: HOSTSLOW_PROVISIONAL only when the
+# leg's LOW bound is above factor x the reference's HIGH bound, NORMAL only when its HIGH bound is at or below factor x the reference's LOW bound, else UNKNOWN (straddle-ambiguous).
+
+function Get-VenueLj92StraddleBounds {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A2): bounds on the mean LJ92 decode time of the measured Play's OWN prefetch-worker decodes, from one overlap_summary record:
+    -AvgMs (raw_prefetch_worker_lj92_ms_avg), -MaxMs (_ms_max), -Decodes (raw_prefetch_worker_decodes, n) and -Decoders (raw_prefetch_decoders, D). The app prints avg and max to 3
+    decimals, so each is within 0.0005 of its value. At most k <= D of the n counted decodes straddle the session reset (one in flight per worker), each charged at most max. The n - k
+    decodes of the Play itself then sum to at least (avg - 0.0005) x n - D x (max + 0.0005) and at most (avg + 0.0005) x n, so their mean lies in
+      low  = max(0, ((avg - 0.0005) x n - D x (max + 0.0005)) / (n - D))   (the worst case is k = D: the bound falls as k grows)
+      high = (avg + 0.0005) x n / (n - D)
+    low is rounded DOWN and high UP to 9 decimals, so rounding never narrows the interval. Returns { lowMs; highMs; why }: why is '' on a bound, else the reason and both are $null:
+    a value that is no [decimal] of the right sign, n <= D (no decode is known to be the Play's), a max below the avg (no such record exists), or a decimal overflow.
+    #>
+    param([AllowNull()][object]$AvgMs, [AllowNull()][object]$MaxMs, [AllowNull()][object]$Decodes, [AllowNull()][object]$Decoders)
+    $no = { param([string]$Why) [pscustomobject]@{ lowMs = $null; highMs = $null; why = $Why } }
+    foreach ($v in @($AvgMs, $MaxMs, $Decodes, $Decoders)) { if ($null -eq $v -or -not ($v -is [decimal] -or $v -is [long] -or $v -is [int])) { return (& $no 'lj92-bound-input-unreadable') } }
+    $avg = [decimal]$AvgMs; $max = [decimal]$MaxMs; $n = [decimal]$Decodes; $d = [decimal]$Decoders
+    $half = [decimal]0.0005; $scale = [decimal]1000000000
+    # the domain the leg's line can carry (avg and max: 9 integer and 9 fractional digits; decodes: 9 digits; decoders: 4), where every product below fits [decimal]'s 28 digits exactly
+    $plain = { param([decimal]$x) $x -ge 0 -and $x -lt $scale -and ($x * $scale) -eq [decimal]::Truncate($x * $scale) }
+    if ($avg -le 0 -or -not (& $plain $avg) -or -not (& $plain $max) -or $n -le 0 -or $n -ge $scale -or $d -le 0 -or $d -gt 9999 -or $n -ne [decimal]::Truncate($n) -or $d -ne [decimal]::Truncate($d)) {
+        return (& $no 'lj92-bound-input-unreadable')
+    }
+    if ($n -le $d) { return (& $no "too-few-decodes-to-bound-the-reset-straddle: decodes=$n decoders=$d") }
+    if ($max + $half -lt $avg - $half) { return (& $no 'lj92-max-below-avg') }
+    try {
+        # numerators are exact (their digits fit); only the division rounds, so each result is then checked EXACTLY against its numerator and moved one 1e-9 step outward if the
+        # rounding put it on the wrong side: low x (n - D) <= lowNum and high x (n - D) >= highNum hold exactly
+        $lowNum = [Math]::Max([decimal]0, $avg - $half) * $n - $d * ($max + $half)
+        $highNum = ($avg + $half) * $n
+        $den = $n - $d
+        $low = $(if ($lowNum -le 0) { [decimal]0 } else { [decimal]::Floor(($lowNum / $den) * $scale) / $scale })
+        if ($lowNum -gt 0) { if ($low * $den -gt $lowNum) { $low -= 1 / $scale } elseif (($low + 1 / $scale) * $den -le $lowNum) { $low += 1 / $scale } }
+        $high = [decimal]::Ceiling(($highNum / $den) * $scale) / $scale
+        if ($high * $den -lt $highNum) { $high += 1 / $scale } elseif (($high - 1 / $scale) * $den -ge $highNum) { $high -= 1 / $scale }
+    } catch { return (& $no 'arithmetic-overflow') }
+    [pscustomobject]@{ lowMs = $low; highMs = $high; why = '' }
+}
 
 function Get-VenueHostSpeedTag {
     <#
@@ -3025,27 +3070,46 @@ function Get-VenueHostSpeedTag {
     lj92Ms; refMedianMs; refN; ratio; factor }. Only references of the SAME cell (ordinal) with a positive [decimal] lj92Ms count; the reference is their LOWER median. HOSTSLOW_PROVISIONAL iff
     lj92Ms > factor x refMedianMs (decimal: equality is NORMAL). -Factor must be a positive decimal; anything else throws (a factor that cannot judge is no rule).
     #>
+    # r2 (adversary-66e6f9e7.json A2): -Lj92LowMs / -Lj92HighMs are the reading's straddle interval (Get-VenueLj92StraddleBounds), and a reference may carry lowMs / highMs the same way.
+    # Omitted (both), a reading is exact (low = high = lj92Ms) and the rule is the r1 rule unchanged. The tag is decided on the intervals: HOSTSLOW_PROVISIONAL iff low > factor x the lower
+    # median of the references' highs; NORMAL iff high <= factor x the lower median of their lows; else UNKNOWN (reset-straddle-ambiguous). The lower median is monotone in each value, so
+    # the clean reference median lies between those two medians, and each verdict holds whatever the straddling decodes took. One bound without the other, or bounds that are not
+    # 0 <= low <= lj92Ms <= high, is no reading (UNKNOWN); such a reference is skipped.
     param([AllowNull()][AllowEmptyString()][string]$Cell, [AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][object]$Lj92Ms, [AllowNull()][AllowEmptyString()][string]$Lj92Why = '',
-        [AllowNull()][AllowEmptyCollection()][object[]]$Reference = @(), [object]$Factor = $script:VenueHostSlowLj92Factor)
+        [AllowNull()][AllowEmptyCollection()][object[]]$Reference = @(), [object]$Factor = $script:VenueHostSlowLj92Factor, [AllowNull()][object]$Lj92LowMs = $null, [AllowNull()][object]$Lj92HighMs = $null)
     if (-not ($Factor -is [decimal]) -or $Factor -le 0) { throw "Get-VenueHostSpeedTag: -Factor must be a positive [decimal] (got '$Factor')" }
-    $t = [ordered]@{ hostSpeed = 'UNKNOWN'; reason = ''; lj92Ms = $null; refMedianMs = $null; refN = 0; ratio = $null; factor = $Factor }
+    $t = [ordered]@{ hostSpeed = 'UNKNOWN'; reason = ''; lj92Ms = $null; lj92LowMs = $null; lj92HighMs = $null; refMedianMs = $null; refN = 0; ratio = $null; factor = $Factor }
     if (-not [string]::Equals([string]$Backend, 'cpu', [StringComparison]::Ordinal)) { $t.hostSpeed = 'NOT_APPLICABLE'; $t.reason = "backend=$(if ([string]::IsNullOrEmpty($Backend)) { 'unknown' } else { $Backend })"; return [pscustomobject]$t }
     if ([string]::IsNullOrEmpty($Cell)) { $t.reason = 'no-cell'; return [pscustomobject]$t }
     if (-not ($Lj92Ms -is [decimal]) -or $Lj92Ms -le 0) { $t.reason = 'lj92-unreadable' + $(if ($Lj92Why) { ": $Lj92Why" }); return [pscustomobject]$t }
-    $t.lj92Ms = $Lj92Ms
-    $ref = [Collections.Generic.List[decimal]]::new()
+    # (a reading's interval: exact when neither bound is given, else both, each a [decimal], 0 <= low <= value <= high; $null when it is no interval)
+    $interval = {
+        param($Value, $Low, $High)
+        if ($null -eq $Low -and $null -eq $High) { return , @([decimal]$Value, [decimal]$Value) }
+        if (-not ($Low -is [decimal]) -or -not ($High -is [decimal]) -or $Low -lt 0 -or $Low -gt $Value -or $High -lt $Value) { return $null }
+        , @([decimal]$Low, [decimal]$High)
+    }
+    $own = & $interval $Lj92Ms $Lj92LowMs $Lj92HighMs
+    if ($null -eq $own) { $t.reason = 'lj92-bounds-unreadable'; return [pscustomobject]$t }
+    $t.lj92Ms = $Lj92Ms; $t.lj92LowMs = $own[0]; $t.lj92HighMs = $own[1]
+    $ref = [Collections.Generic.List[decimal]]::new(); $refLow = [Collections.Generic.List[decimal]]::new(); $refHigh = [Collections.Generic.List[decimal]]::new()
     foreach ($r in @($Reference)) {
-        if ($null -ne $r -and $r.cell -is [string] -and [string]::Equals([string]$r.cell, $Cell, [StringComparison]::Ordinal) -and $r.lj92Ms -is [decimal] -and $r.lj92Ms -gt 0) { $ref.Add([decimal]$r.lj92Ms) }
+        if ($null -ne $r -and $r.cell -is [string] -and [string]::Equals([string]$r.cell, $Cell, [StringComparison]::Ordinal) -and $r.lj92Ms -is [decimal] -and $r.lj92Ms -gt 0) {
+            $ri = & $interval $r.lj92Ms $(if ($r.PSObject.Properties['lowMs']) { $r.lowMs }) $(if ($r.PSObject.Properties['highMs']) { $r.highMs })
+            if ($null -ne $ri) { $ref.Add([decimal]$r.lj92Ms); $refLow.Add($ri[0]); $refHigh.Add($ri[1]) }
+        }
     }
     $t.refN = $ref.Count
     if ($ref.Count -eq 0) { $t.reason = 'no-reference-leg-in-cell'; return [pscustomobject]$t }
-    $ref.Sort()
-    $t.refMedianMs = $ref[[int][Math]::Floor(($ref.Count - 1) / 2)]
+    $mid = [int][Math]::Floor(($ref.Count - 1) / 2)
+    $ref.Sort(); $refLow.Sort(); $refHigh.Sort()
+    $t.refMedianMs = $ref[$mid]
     # r1 fix 2 (adversary-8d8a7762.json advisory A5): a ratio or threshold past [decimal]'s range is no judgement (UNKNOWN), never a throw out of the tagger
-    try { $ratio = $Lj92Ms / $t.refMedianMs; $limit = $Factor * $t.refMedianMs } catch { $t.reason = 'arithmetic-overflow'; return [pscustomobject]$t }
+    try { $ratio = $Lj92Ms / $t.refMedianMs; $limitHigh = $Factor * $refHigh[$mid]; $limitLow = $Factor * $refLow[$mid] } catch { $t.reason = 'arithmetic-overflow'; return [pscustomobject]$t }
     $t.ratio = [Math]::Round($ratio, 4)
-    $t.hostSpeed = $(if ($Lj92Ms -gt $limit) { 'HOSTSLOW_PROVISIONAL' } else { 'NORMAL' })
-    $t.reason = "lj92-avg-$($Lj92Ms)ms-vs-$($Factor)x-lower-median-$($t.refMedianMs)ms-of-$($ref.Count)-reference-legs"
+    $t.hostSpeed = $(if ($own[0] -gt $limitHigh) { 'HOSTSLOW_PROVISIONAL' } elseif ($own[1] -le $limitLow) { 'NORMAL' } else { 'UNKNOWN' })
+    $t.reason = $(if ($t.hostSpeed -ceq 'UNKNOWN') { "reset-straddle-ambiguous: lj92 $($own[0])..$($own[1])ms vs $($Factor)x reference $($refLow[$mid])..$($refHigh[$mid])ms of $($ref.Count) legs" }
+        else { "lj92-avg-$($Lj92Ms)ms-vs-$($Factor)x-lower-median-$($t.refMedianMs)ms-of-$($ref.Count)-reference-legs" + $(if ($own[0] -ne $own[1] -or $refLow[$mid] -ne $refHigh[$mid]) { "-bounds-$($own[0])..$($own[1])-vs-$($refLow[$mid])..$($refHigh[$mid])" }) })
     [pscustomobject]$t
 }
 
@@ -3053,5 +3117,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness
