@@ -273,9 +273,12 @@ function Write-Gate([string]$Line) {
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
 # that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
-# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 (the #1000 pass-7 A9 class): the appender is Add-Content, Write-Gate's own writer without a hard cutoff, which appends in an existing file's
-# BOM encoding. [IO.File]::AppendAllText wrote UTF-8 into a UTF-16 gate.log, and the BOM-aware reader (ConvertFrom-VenueGateLog) then missed the PROBE lines.
-$script:GateLogAppender = { param($path, $text) Add-Content -LiteralPath $path -Value $text -NoNewline }
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 (the #1000 pass-7 A9 class): the line is appended in an existing file's BOM encoding (.NET's StreamReader detection, the one Add-Content,
+# Write-Gate's writer without a hard cutoff, uses; no mark or an empty file: UTF-8 with no BOM). [IO.File]::AppendAllText wrote UTF-8 into a UTF-16 gate.log, and the BOM-aware
+# reader (ConvertFrom-VenueGateLog) then missed the PROBE lines. r1 (adversary-5ce9bd15.json A1, A2): the file is opened read/write sharing READ only, as AppendAllText shared it, so
+# no other writer can open it between the mark read, the seek to the end and the write (Add-Content shared write, and a concurrent append could land at the same offset); a file
+# that cannot be opened for reading (a reader that shares write only, a write-only ACL) is appended exactly as the base did ([IO.File]::AppendAllText), so no line is lost to it.
+$script:GateLogAppender = { param($path, $text) $fs = $null; try { $fs = [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read) } catch { [IO.File]::AppendAllText($path, $text); return }; try { $enc = [Text.UTF8Encoding]::new($false); if ($fs.Length -gt 0) { $sr = [IO.StreamReader]::new($fs, $enc, $true, 16, $true); try { [void]$sr.Peek(); $enc = $sr.CurrentEncoding } finally { $sr.Dispose() } }; [void]$fs.Seek(0, [IO.SeekOrigin]::End); $b = $enc.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() } }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
 function Add-GateLogLineByHardCutoff([string]$Line) {
