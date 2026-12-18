@@ -12814,6 +12814,30 @@ class VanishedNameZoneTests(unittest.TestCase):
               f"[IO.Directory]::Move('{psq(quiet)}', '{psq(self.case / 'quiet-aside')}'); $null = [IO.Directory]::CreateDirectory('{psq(quiet)}')")
         self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\retired-cache", ps)))
 
+    # ---- r6 pass 2 (adversary 1af4e60e A1, A2)
+
+    def test_r6_p2_a1_a_nested_link_named_like_a_later_owned_folder_is_not_that_folders_walk_top(self) -> None:
+        # r6 pass 2 (adversary 1af4e60e A1): a one-name input. run\batch-jobs\quiet is a healthy junction to an empty cache folder; run\quiet is an ordinary folder. batch-jobs is
+        # walked first, so its nested junction joined the link list, and the later owned quiet took it as its own walk top: the cache was walked and recorded under quiet, and
+        # quiet's recheck threw (OUTPUT_ZONE_UNRESOLVED for an unrelated input). Only a link at the zone root names an owned folder: clear. RED on 1af4e60e.
+        (self.case / "spec-second-name.json").unlink()
+        self._junction(self.run_dir / "batch-jobs" / "quiet", self.case / "cache")
+        self._assert_skipped(self._run("identity", None))
+
+    def test_r6_p2_a2_an_exact_ordinary_folder_outranks_a_case_folded_junction(self) -> None:
+        # r6 pass 2 (adversary 1af4e60e A2): case-sensitive -SheetCopyDir; sheet-Review-...png is a junction to an empty cache folder, sheet-review-...png an ordinary folder. No
+        # link has the lower-case name exactly, so the case-folded fallback took the junction as the ordinary folder's walk top, and its recheck threw: OUTPUT_ZONE_UNRESOLVED.
+        # The fold applies only when no entry at the zone root has the very name: clear (the input has a second name, so the hard-link scan's selector runs too). RED on 1af4e60e.
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        made = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(sheets), "enable"], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest(f"no per-directory case sensitivity on this host: {made.stdout} {made.stderr}")
+        self._junction(sheets / "sheet-Review-bachelor-cpu-baseline.png", self.case / "cache")
+        (sheets / "sheet-review-bachelor-cpu-baseline.png").mkdir()
+        self.assertEqual(len(list(sheets.iterdir())), 2)
+        self._assert_skipped(self._run("identity", None, pre=self._sheets_pre(sheets)))
+
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
     def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:

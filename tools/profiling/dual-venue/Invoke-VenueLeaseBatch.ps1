@@ -719,7 +719,13 @@ function Get-RunDirOutputRefusal([string]$Path) {
             $zoneAt = New-ListedAnchor -Name $(if ($z.PSObject.Properties['given'] -and $z.given) { [string]$z.given } else { $z.root }) -Phys $z.root -Key ([string]$z.rootId)
             # a runner-owned name inside the zone that is itself a link: what the runner writes under that name lands at the link's target, so the target is the output
             $linked = @()
-            foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
+            # (r6 pass 2, adversary 1af4e60e A2: every name at the zone root, exactly as listed, so an owned name is matched to a link by case folding only when no entry has that
+            # very name: in a case-sensitive folder an ordinary sheet-review-x.png is its own folder, never the junction sheet-Review-x.png)
+            $rootItems = @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)
+            $rootNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($c in $rootItems) { [void]$rootNames.Add([string]$c.Name) }
+            $z | Add-Member -NotePropertyName rootNames -NotePropertyValue $rootNames -Force
+            foreach ($c in @($rootItems | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
                 # (r4, adversary af5c3aff A3 sibling: names compared ordinally, case folded only; -iin is culture-aware and ignores U+00AD and the like)
                 $owned = [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::OrdinalIgnoreCase)
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
@@ -730,11 +736,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
             # (r6, adversary a4040282 A1: keyed ordinally, as ownedIds; and a link is matched to its owned name exactly first, case folded only when no entry has that very name)
+            # (r6 pass 2, adversary 1af4e60e A1: only a link AT THE ZONE ROOT names an owned folder; a nested link met in an earlier walk (batch-jobs\quiet) is never quiet's top)
             $walkKeys = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
             foreach ($d in $z.dirs) {
                 $dp = Join-Path $z.root $d
-                $top = @($linked | Where-Object { $_.isDir -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
-                if ($top.Count -eq 0) { $top = @($linked | Where-Object { $_.isDir -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
+                $top = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
+                if ($top.Count -eq 0 -and -not $rootNames.Contains([string]$d)) { $top = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
                 # r5 pass 2 (adversary 9b86919c A1 sibling): the owned folder's identity is read BEFORE its walk, which lists it only while it is still that folder (an empty
@@ -793,7 +800,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $dp = Join-Path $z.root $d
                     # (r6, adversary a4040282 A1 sibling: the link with this very name first, case folded only when none has it; ownedIds is keyed ordinally)
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
-                    if ($lk.Count -eq 0) { $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
+                    if ($lk.Count -eq 0 -and -not $z.rootNames.Contains([string]$d)) { $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
                     # (pass 2 A4; r2 A2, A3: the zone root stays, and a link's target vanishes only with its entry)
                     # (r5 pass 2, adversary 9b86919c A1 sibling: listed only while it is still the folder identified above, the link's target or the owned folder)
