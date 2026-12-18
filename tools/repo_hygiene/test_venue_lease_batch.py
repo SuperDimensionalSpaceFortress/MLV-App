@@ -8878,7 +8878,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) " + release + "[IO.File]::AppendAllText('" + log + "\\releases.log', \"worker:$Nonce`n\"); 'RELEASED' }\n", encoding="utf-8")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "$loop = $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.WhileStatementAst] -and $x.Body.Extent.Text.Contains('Request-VenueClaim') }, $true) | Select-Object -Last 1\n"
-                  "foreach ($n in 'Test-ClaimWaitRetryRoom', 'Get-ClaimWaitUnfinishedText', 'Invoke-ClaimRetryRequest', 'Invoke-ClaimRetryRelease') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "foreach ($n in 'Test-ClaimWaitRetryRoom', 'Get-ClaimWaitUnfinishedText', 'Invoke-ClaimRetryRequest', 'Invoke-ClaimRetryRelease', 'Get-ClaimReleaseWording') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
                   # r7: every $script:ClaimRetry* value (the workers, the grace and tail) and the guard's read minimum, as the runner sets them
                   "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -clike '$script:ClaimRetry*' -or $a.Left.Extent.Text -ceq '$script:GuardReadMinSec')) { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
                   "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
@@ -8958,6 +8958,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-ClaimRetryRequest' }, $true)\n"
                   "$anchor = 'lateAfterUtc = $DeadlineUtc'; if (([regex]::Matches($f.Extent.Text, [regex]::Escape($anchor))).Count -ne 1) { throw 'the late cutoff anchor moved' }\n"
                   ". ([scriptblock]::Create($f.Extent.Text.Replace($anchor, 'lateAfterUtc = [DateTime]::UtcNow.AddDays(-1)')))\n"
+                  "$w = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-ClaimReleaseWording' }, $true); if ($w) { . ([scriptblock]::Create($w.Extent.Text)) }\n"
                   "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetryRequest*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
                   "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
                   f"$here = '{psq(stub)}'\n"
@@ -9011,7 +9012,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(d["releases"], ["worker:g-n"], f"the grant was not released (bounded, on its worker): {d}")
         self.assertEqual(d["abandoned"], 0, d)
         self.assertTrue(d["refused"].startswith("WHY (the claim was then granted with "), d)
-        self.assertIn("so it was released and no guard ran) (no answer on 1 read in a row while no claim was held)", d["refused"])
+        # r2 (adversary-061458d7.json A3): whether the grant was released is said by its release's own answer, after the release ran
+        self.assertIn("so no guard ran) (no answer on 1 read in a row while no claim was held) (that claim is released (RELEASED))", d["refused"])
+
+    def test_deadline_sliced_wait_adv3_a3_a_retry_grant_with_no_room_whose_release_is_busy_is_not_called_released(self) -> None:
+        # r2 (adversary-061458d7.json A3, sibling :2770): the same no-room grant, its release answering BUSY (a reader holds the claim file). The refusal said "so it was released"
+        # whatever the release answered; now it says the claim is NOT known to be released, with the answer. ~4 s.
+        d = self._retry_request_loop(self.GRANT_AT, 4, extra=self.RETRY_GUARD + self._sleep_until_left(3.5, grant_left=1.2), release="return 'BUSY'; ")
+        self.assertEqual((d["requests"], d["workerRequests"], d["claim"], d["thrown"], d["guards"]), (2, 1, None, "", 1), d)
+        self.assertNotIn("released and no guard ran", d["refused"], f"a release that answered BUSY was reported as done: {d}")
+        self.assertNotIn("that claim is released", d["refused"], d)
+        self.assertIn("(that claim is NOT known to be released (BUSY): it still names this process", d["refused"], d)
 
     def test_artifact_preflight_claim_wait_r7_a_retry_granted_with_room_runs_its_guard_cut_and_releases_by_the_deadline(self) -> None:
         # granted at once with about 3.7 s left: its guard is cut to that room less 0.5 s and 1 s (it was the whole room, waited for plus 0.5 s: 0.5 s past the deadline before the
@@ -9153,7 +9164,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     def _lift(self, names: tuple[str, ...], stub: Path, extra: str = "") -> str:
         return (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
-                "foreach ($n in @(" + ", ".join(f"'{n}'" for n in names) + ")) { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                "foreach ($n in @(" + ", ".join(f"'{n}'" for n in names + ("Get-ClaimReleaseWording",)) + ")) { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
                 "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
                 "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
                 f"$here = '{psq(stub)}'; $Venue = 'bachelor'; $ClaimDir = 'c'; $legPlanMode = $false; $script:claimWait = $null; $script:guardDelaySeam = $null\n" + self.STEP_SEAM + extra)
@@ -9268,6 +9279,104 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((d["requests"], d["guards"], d["thrown"]), (2, 2, ""), d)
         self.assertIsNotNone(d["guardEndLeft"], d)
         self.assertAlmostEqual(d["guardEndLeft"], 1.5, delta=0.01, msg=f"the guard of a claim granted on a retry was not handed -DeadlineUtc less 1.5 s as its end: {d}")
+
+    # r2 (adversary-061458d7.json A1, TIMING_SWEEP): each worker's own gate (the retry's request, its release, the deadline-ended guard) driven directly, in memory, across BOTH of its
+    # ends: the absolute UTC end (endUtcTicks) and the caller's stopwatch end (clock, clockEndSec), each swept from 30 s past to 30 s ahead. The worker must do its I/O exactly when
+    # neither end has passed. startByUtc is handed an hour ahead on every point, as an instant rebuilt from a remainder after a backward wall-clock step (or a stale remainder rebased
+    # after a suspension) makes it: on 061458d7 the gate read only that instant, so every point with a passed end still did the I/O. ~10 s.
+    GATE_OFFSETS = (-30.0, -1.0, -0.25, -0.01, 1.0, 2.0, 30.0)
+
+    def test_deadline_sliced_wait_adv3_a1_worker_gates_refuse_on_either_end_sweep(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-adv3-a1-", dir=self.case))
+        mark = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text(
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [IO.File]::AppendAllText('" + mark + "', \"request`n\"); " + self.DENIED + " }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + mark + "', \"release`n\"); 'RELEASED' }\n", encoding="utf-8")
+        offs = "@(" + ", ".join(str(o) for o in self.GATE_OFFSETS) + ")"
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($v in '$script:ClaimRetryRequestWorker', '$script:ClaimRetryReleaseWorker', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
+                  "function Get-InputOutputRefusal { [IO.File]::AppendAllText('" + mark + "', \"guard`n\"); $null }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'; $rows = [Collections.Generic.List[object]]::new()\n"
+                  f"foreach ($du in {offs}) {{ foreach ($dc in {offs}) {{ foreach ($w in 'request', 'release', 'guard') {{\n"
+                  f"    if (Test-Path '{mark}') {{ Remove-Item -LiteralPath '{mark}' }}\n"
+                  "    $now = [DateTime]::UtcNow; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "    $gate = @{ endUtcTicks = $now.AddSeconds($du).Ticks; clock = $sw; clockEndSec = [double]$dc; startByUtc = $now.AddSeconds(3600) }\n"
+                  "    $state = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; result = $null; error = $null; release = $null })\n"
+                  "    $A = $(switch ($w) { 'request' { @{ chainModule = $mod; request = @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }; lateAfterUtc = $now.AddSeconds(3600); state = $state } }\n"
+                  "        'release' { @{ chainModule = $mod; venue = 'bachelor'; nonce = 'n'; claimDir = 'c' } } 'guard' { @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = @{} } } }) + $gate\n"
+                  "    $null = & $(switch ($w) { 'request' { $script:ClaimRetryRequestWorker } 'release' { $script:ClaimRetryReleaseWorker } 'guard' { $script:GuardWorker } }) $A\n"
+                  f"    $rows.Add([pscustomobject]@{{ w = $w; du = $du; dc = $dc; io = [bool](Test-Path '{mark}') }}) }} }} }}\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        got = self._run_ps_json(script, timeout=300)
+        rows = got["rows"]
+        self.assertEqual(len(rows), 3 * len(self.GATE_OFFSETS) ** 2, got)
+        wrong = [r for r in rows if r["io"] != (r["du"] > 0 and r["dc"] > 0)]
+        self.assertEqual(wrong, [], f"a worker gate did its I/O past an end (or refused with both ends ahead): {wrong}")
+
+    def test_deadline_sliced_wait_adv3_a2_a_denial_or_throw_seen_after_the_wait_ended_is_no_answer(self) -> None:
+        # r2 (adversary-061458d7.json A2): the worker steps the wall clock past the end and THEN answers with a denial (a real foreign claim: 'held') or throws. On 061458d7 only a late
+        # GRANT was filtered: the denial came back to the claim loop as an answer (another guard pass followed) and the throw was rethrown. Both are the typed REQUEST_NO_ANSWER. ~2 s.
+        for name, body in (("denied", self.DENIED), ("threw", "throw 'the claim share went'")):
+            with self.subTest(answer=name):
+                stub = Path(tempfile.mkdtemp(prefix=f"sliced-adv3-a2-{name}-", dir=self.case))
+                (stub / "VenueChain.psm1").write_text(
+                    "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [Threading.Thread]::Sleep(300); [Environment]::SetEnvironmentVariable('MLV_TEST_STEP', '1'); " + body + " }\n", encoding="utf-8")
+                script = (self._lift(("Invoke-ClaimRetryRequest", "Invoke-ClaimRetryRelease"), stub)
+                          + "$r = try { Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' } } catch { [pscustomobject]@{ granted = $false; state = 'THREW'; why = $_.Exception.Message } }\n"
+                          "[Console]::Out.WriteLine(([pscustomobject]@{ granted = [bool]$r.granted; state = [string]$r.state; why = [string]$r.why } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+                d = self._run_ps_json(script)
+                self.assertEqual((d["granted"], d["state"]), (False, "REQUEST_NO_ANSWER"), f"an answer decided after the wait ended was used: {d}")
+
+    def test_deadline_sliced_wait_adv3_a3_a_late_grant_whose_release_is_not_confirmed_is_not_called_released(self) -> None:
+        # r2 (adversary-061458d7.json A3): a grant seen after the wait ended is let go through Invoke-ClaimRetryRelease. When that answers BUSY (a reader holds the claim file) or NO_ROOM
+        # (the wall clock is past -DeadlineUtc), the refusal said "that claim is released (...)". Only RELEASED / NOT_OURS / ABSENT read as released now. ~2 s per row.
+        for name, extra, want in (("busy", "function Invoke-ClaimRetryRelease { 'BUSY' }\n", "that claim is NOT known to be released (BUSY)"),
+                                  ("no-room", "", "that claim is NOT known to be released (NO_ROOM "),
+                                  ("released", "function Invoke-ClaimRetryRelease { 'RELEASED' }\n", "that claim is released (RELEASED)")):
+            with self.subTest(release=name):
+                stub = Path(tempfile.mkdtemp(prefix=f"sliced-adv3-a3-{name}-", dir=self.case))
+                (stub / "VenueChain.psm1").write_text(
+                    "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [Threading.Thread]::Sleep(300); [Environment]::SetEnvironmentVariable('MLV_TEST_STEP', '1'); [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'a3-n' }; state = 'TAKEN' } }\n"
+                    "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) 'RELEASED' }\n", encoding="utf-8")
+                script = (self._lift(("Invoke-ClaimRetryRequest", "Invoke-ClaimRetryRelease"), stub, extra)
+                          + "$script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                          "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                          "[Console]::Out.WriteLine(([pscustomobject]@{ granted = [bool]$r.granted; state = [string]$r.state; why = [string]$r.why } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+                d = self._run_ps_json(script)
+                self.assertEqual((d["granted"], d["state"]), (False, "REQUEST_LATE_GRANT"), d)
+                self.assertIn(want, d["why"], f"the late grant's release was reported by more than its answer says: {d}")
+
+    def test_deadline_sliced_wait_adv3_d3930a4c_a3_guard_content_reads_honor_the_budget_utc_end_sweep(self) -> None:
+        # r2 (adversary-d3930a4c.json A3, TIMING_SWEEP): the guard worker itself (in memory) on a budget of `sec` s whose UTC end (.endUtc, a claim granted on a retry) is `du` s out, with
+        # one spec input to re-read. Get-InputContentRefusal measures its room as sec less the budget's stopwatch only, so on 061458d7 a UTC end under the 2 s read minimum still started
+        # the read. Swept: du from 1 s past to 30 s ahead against sec 1.5 and 60. The read starts exactly when both leave at least 2 s; otherwise it is the typed no-room refusal. ~3 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-adv3-d3a3-", dir=self.case))
+        mark = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'Get-InputContentRefusal', 'Set-GuardProgress', 'Wait-GuardReadSeam', 'New-GuardBudget') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardWorker' }, $true).Extent.Text))\n"
+                  "function Get-InputOutputRefusal { Get-InputContentRefusal }\n"
+                  "function Read-SpecBytesWithin { param($Path, $Sec) [IO.File]::AppendAllText('" + mark + "', \"spec`n\"); [pscustomobject]@{ state = 'OK'; bytes = [byte[]]@(1) } }\n"
+                  "function Get-BytesSha256 { param($b) 'abc' }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'; $rows = [Collections.Generic.List[object]]::new()\n"
+                  "foreach ($sec in @(1.5, 60.0)) { foreach ($du in @(-1.0, 0.5, 1.5, 2.6, 4.0, 30.0)) {\n"
+                  f"    if (Test-Path '{mark}') {{ Remove-Item -LiteralPath '{mark}' }}\n"
+                  "    $gb = New-GuardBudget $sec 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $gb | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds($du)) -Force\n"
+                  "    $prog = [hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })\n"
+                  "    $vars = @{ guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 1; path = 's.json'; specSha256 = 'abc' }); guardBudget = $gb; guardProgress = $prog; GuardReadMinSec = 2; guardDelaySeam = $null; legPlanMode = $false }\n"
+                  "    $res = & $script:GuardWorker @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = $vars; endUtcTicks = 0L; clock = $null; clockEndSec = 0.0 }\n"
+                  "    $h = @($res)[-1].hit\n"
+                  f"    $rows.Add([pscustomobject]@{{ sec = $sec; du = $du; io = [bool](Test-Path '{mark}'); code = $(if ($h) {{ [string]$h.code }} else {{ '' }}); noRoom = [bool]$(if ($h) {{ $h.noRoom }}); callerSec = [double]$gb.sec }}) }} }}\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        got = self._run_ps_json(script, timeout=120)
+        rows = got["rows"]
+        self.assertEqual(len(rows), 12, got)
+        for r in rows:
+            reads = min(r["sec"], r["du"]) >= 2.0
+            self.assertEqual(r["io"], reads, f"a guard content read started against its budget's UTC end (or was refused with room): {r} in {rows}")
+            self.assertEqual((r["code"], r["noRoom"]), ("", False) if reads else ("SHARE_UNREACHABLE", True), r)
+            self.assertEqual(r["callerSec"], r["sec"], f"the caller's budget object was changed: {r}")
 
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
