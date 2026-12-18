@@ -20,6 +20,9 @@
 # the gate-profile arguments). -ToolsCommit (default: HEAD of -RepoRoot) is the commit whose committed bytes supply the capture
 # script, its dependency and the gate spec. A -ToolsCommit whose capture script predates -StartFrame / -DisableLookAssist /
 # -PlaybackProcessing is refused (REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE) rather than failing at parameter binding on a venue.
+# So is a -ToolsCommit whose gui-smoke-length-gate.ps1 does not declare the guard the job calls in its own process (r15, adversary r14 pass A3 on ec0bd66e:
+# Test-GuiSmokeParentEnvironment, judging the inherited names the job scrubs, with an -Environment table): REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD,
+# rather than exit 227 at captureSetup on a venue, which lost the capture's own acceptance or exit 44.
 #
 # THE BUNDLE IS AN EXPLICIT, PINNED MANIFEST -- the pattern of attr3-stage-smoke-runner-job.ps1. The capture script is not
 # launchable alone: it dot-sources gui-smoke-length-gate.ps1 through $PSScriptRoot. The closure (below, $CaptureClosure) is a
@@ -780,66 +783,98 @@ $admissionMode = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
 function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string]$ClipId) {
     $kind = [System.Text.Json.JsonValueKind]
     $document = $null
+    # r15 (adversary r14 pass A1 on d9749c9e, and its class): EVERY STRING THE READER COMPARES IS DECODED FROM ITS RAW JSON TEXT, never by System.Text.Json's
+    # decoder. A JSON string may escape a lone UTF-16 surrogate ("\uD800"); Python's loader keeps it (a str holds one), so it is canonical, while JsonProperty.Name
+    # gives two different lone surrogates the same name (a false duplicate) and GetString, ValueEquals, NameEquals and TryGetProperty throw on one. The token
+    # is the raw text between its quotes (the document has already parsed, so every escape in it is valid), and each escape is replaced by the one UTF-16 code
+    # unit or character it names: two strings are the same exactly when Python's are (a surrogate pair is one code point there and the same two units here).
+    function ConvertFrom-ReferenceFrameJsonStringToken([string]$Token) {
+        $inner = $Token.Substring(1, $Token.Length - 2)
+        if ($inner.IndexOf([char]0x5C) -lt 0) { return $inner }
+        return [regex]::Replace($inner, '\\(?:u([0-9A-Fa-f]{4})|(.))', [System.Text.RegularExpressions.MatchEvaluator]{
+            param($escape)
+            if ($escape.Groups[1].Success) { return [string][char][Convert]::ToUInt16($escape.Groups[1].Value, 16) }
+            $plain = [int][char]$escape.Groups[2].Value
+            foreach ($pair in @(@(0x22, 0x22), @(0x5C, 0x5C), @(0x2F, 0x2F), @(0x62, 0x08), @(0x66, 0x0C), @(0x6E, 0x0A), @(0x72, 0x0D), @(0x74, 0x09))) {
+                if ($plain -eq $pair[0]) { return [string][char]$pair[1] }
+            }
+            throw 'REFERENCE_FRAME_GATE_SPEC_ESCAPE_INVALID'
+        })
+    }
     try {
         # r14 (adversary r14 pass on da9ee82f A5): no depth limit narrower than the document itself. The default MaxDepth (64) refused canonical JSON the
-        # canonical loader accepts (arrays nested 65 deep in a field the job does not read); a document cannot nest deeper than it has bytes, and the walk below
-        # is an explicit stack, not recursion.
+        # canonical loader accepts (arrays nested 65 deep in a field the job does not read); a document cannot nest deeper than it has bytes, and the scan
+        # below keeps an explicit list of open containers, not recursion.
+        $jsonText = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
         $documentOptions = [System.Text.Json.JsonDocumentOptions]::new()
         $documentOptions.MaxDepth = [Math]::Max(64, $Bytes.Length + 1)
-        $document = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString($Bytes), $documentOptions)
-        $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
-        $pending.Push($document.RootElement)
-        while ($pending.Count -gt 0) {
-            $element = $pending.Pop()
-            if ($element.ValueKind -eq $kind::Object) {
-                # an EXACT duplicate key is refused anywhere (load_json's _pairs refuses it at every depth); a case variant only below, where the canonical
-                # validator's key checks refuse it (r14, adversary r14 pass A2 on ec0bd66e: {"a":null,"A":null} inside clip evidenceStatus is canonical)
-                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-                foreach ($property in $element.EnumerateObject()) {
-                    if (-not $names.Add($property.Name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
-                    $pending.Push($property.Value)
+        $document = [System.Text.Json.JsonDocument]::Parse($jsonText, $documentOptions)
+        # The member names, read by ONE linear scan of the parsed text's tokens (a string, or a brace, bracket or comma; numbers and literals carry neither):
+        # an EXACT duplicate key is refused anywhere (load_json's _pairs refuses it at every depth); a CASE VARIANT only in the root and in every row of its
+        # profiles and clips arrays, where the canonical validator admits only its exact key set (exact_keys for the root and each profile, the allowed set for
+        # each clip), so two keys equal ignoring case are never canonical there and the reader's ordinal lookups must not pick one of them. Deeper objects are
+        # free-form for the canonical validator (r14, adversary r14 pass A2 on ec0bd66e: {"a":null,"A":null} inside clip evidenceStatus is canonical).
+        # rowNames[table] holds, in document order, the names of each OBJECT row of the root's profiles / clips array (the receipt-key check below).
+        $open = [System.Collections.Generic.List[hashtable]]::new()
+        $rowNames = @{ profiles = [System.Collections.Generic.List[object]]::new(); clips = [System.Collections.Generic.List[object]]::new() }
+        $expectName = $false
+        foreach ($token in [regex]::Matches($jsonText, '"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],]')) {
+            $top = if ($open.Count -gt 0) { $open[$open.Count - 1] } else { $null }
+            $first = [int]$token.Value[0]
+            if ($first -eq 0x22) {
+                if ($null -ne $top -and $top.isObject -and $expectName) {
+                    $name = ConvertFrom-ReferenceFrameJsonStringToken $token.Value
+                    if (-not $top.names.Add($name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+                    if ($null -ne $top.caseless -and -not $top.caseless.Add($name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+                    $top.last = $name
+                    $expectName = $false
                 }
-            } elseif ($element.ValueKind -eq $kind::Array) {
-                foreach ($item in $element.EnumerateArray()) { $pending.Push($item) }
+            } elseif ($first -eq 0x7B) {
+                $caseless = $null
+                if ($null -eq $top -or (-not $top.isObject -and $null -ne $top.rowsOf)) {
+                    $caseless = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    if ($null -ne $top) { $rowNames[$top.rowsOf].Add($caseless) }
+                }
+                $open.Add(@{ isObject = $true; names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal); caseless = $caseless; last = $null })
+                $expectName = $true
+            } elseif ($first -eq 0x5B) {
+                $rowsOf = $null
+                if ($open.Count -eq 1 -and $top.isObject) {
+                    foreach ($keyedTable in @('profiles', 'clips')) { if ([string]::Equals([string]$top.last, $keyedTable, [StringComparison]::Ordinal)) { $rowsOf = $keyedTable } }
+                }
+                $open.Add(@{ isObject = $false; rowsOf = $rowsOf })
+                $expectName = $false
+            } elseif ($first -eq 0x7D -or $first -eq 0x5D) {
+                $open.RemoveAt($open.Count - 1)
+                $expectName = $false
+            } else {
+                $expectName = $null -ne $top -and $top.isObject
             }
         }
         $root = $document.RootElement
         if ($root.ValueKind -ne $kind::Object) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
-        # A CASE VARIANT of a key is refused in the root and in every row of its profiles and clips arrays: the canonical validator admits only its exact
-        # key set there (exact_keys for the root and each profile, the allowed set for each clip), so two keys equal ignoring case are never canonical in
-        # those objects, and the reader's ordinal lookups must not pick one of them. Deeper objects are free-form for the canonical validator.
-        $keyedObjects = [System.Collections.Generic.List[System.Text.Json.JsonElement]]::new()
-        $keyedObjects.Add($root)
-        foreach ($keyedTable in @('profiles', 'clips')) {
-            $keyedRows = New-Object System.Text.Json.JsonElement
-            if ($root.TryGetProperty($keyedTable, [ref]$keyedRows) -and $keyedRows.ValueKind -eq $kind::Array) {
-                foreach ($keyedRow in $keyedRows.EnumerateArray()) { if ($keyedRow.ValueKind -eq $kind::Object) { $keyedObjects.Add($keyedRow) } }
-            }
-        }
-        foreach ($keyedObject in $keyedObjects) {
-            $keyedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            foreach ($keyedProperty in $keyedObject.EnumerateObject()) {
-                if (-not $keyedNames.Add($keyedProperty.Name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
-            }
-        }
         $selected = @{}
         foreach ($table in @(@('profiles', $ProfileId, 'REFERENCE_FRAME_GATE_PROFILE_UNKNOWN'), @('clips', $ClipId, 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC'))) {
             $rows = New-Object System.Text.Json.JsonElement
             if (-not $root.TryGetProperty($table[0], [ref]$rows) -or $rows.ValueKind -ne $kind::Array) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+            $objectIndex = -1
             $found = @(foreach ($row in $rows.EnumerateArray()) {
+                if ($row.ValueKind -ne $kind::Object) { continue }
+                $objectIndex++
                 $id = New-Object System.Text.Json.JsonElement
-                if ($row.ValueKind -eq $kind::Object -and $row.TryGetProperty('id', [ref]$id) -and $id.ValueKind -eq $kind::String -and [string]::Equals($id.GetString(), [string]$table[1], [StringComparison]::Ordinal)) { $row }
+                if ($row.TryGetProperty('id', [ref]$id) -and $id.ValueKind -eq $kind::String -and
+                    [string]::Equals((ConvertFrom-ReferenceFrameJsonStringToken $id.GetRawText()), [string]$table[1], [StringComparison]::Ordinal)) { , @($row, $objectIndex) }
             })
             if ($found.Count -eq 0) { return [pscustomobject]@{ ok = $false; code = [string]$table[2] } }
             if ($found.Count -ne 1) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
-            $selected[$table[0]] = $found[0]
+            $selected[$table[0]] = $found[0][0]
             # the profile's receipt check comes before the clip is selected, as it always has
             if ($table[0] -ceq 'profiles') {
-                $profile = $found[0]
+                $profile = $found[0][0]
                 $processing = New-Object System.Text.Json.JsonElement
                 $hasProcessing = $profile.TryGetProperty('playbackProcessing', [ref]$processing) -and $processing.ValueKind -eq $kind::String
-                $receiptKey = @(foreach ($property in $profile.EnumerateObject()) { if ([string]::Equals($property.Name, 'receipt', [StringComparison]::OrdinalIgnoreCase)) { $property } }).Count -ne 0
-                if ($receiptKey -or ($hasProcessing -and [string]::Equals($processing.GetString(), 'receipt', [StringComparison]::Ordinal))) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED' } }
+                $receiptKey = $rowNames['profiles'][$found[0][1]].Contains('receipt')
+                if ($receiptKey -or ($hasProcessing -and [string]::Equals((ConvertFrom-ReferenceFrameJsonStringToken $processing.GetRawText()), 'receipt', [StringComparison]::Ordinal))) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED' } }
             }
         }
         $profile = $selected['profiles']
@@ -848,10 +883,10 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
         $startFrame = 0
         if (-not $clip.TryGetProperty('startFrame', [ref]$field) -or $field.ValueKind -ne $kind::Number -or -not $field.TryGetInt32([ref]$startFrame) -or $startFrame -lt 0) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_START_FRAME_INVALID' } }
         if (-not $profile.TryGetProperty('playbackProcessing', [ref]$field) -or $field.ValueKind -ne $kind::String) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' } }
-        $processingValue = $field.GetString()
+        $processingValue = ConvertFrom-ReferenceFrameJsonStringToken $field.GetRawText()
         if (-not (Test-ReferenceFrameOrdinalMember $processingValue @('', 'auto', 'subset'))) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_PROCESSING_INVALID' } }
         if (-not $profile.TryGetProperty('qualityMode', [ref]$field) -or $field.ValueKind -ne $kind::String) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' } }
-        $qualityValue = $field.GetString()
+        $qualityValue = ConvertFrom-ReferenceFrameJsonStringToken $field.GetRawText()
         if ($qualityValue -cnotmatch '^[0-9]{0,2}\z') { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_QUALITY_MODE_INVALID' } }
         if (-not $profile.TryGetProperty('disableLookAssist', [ref]$field) -or ($field.ValueKind -ne $kind::True -and $field.ValueKind -ne $kind::False)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_LOOK_ASSIST_INVALID' } }
         return [pscustomobject]@{ ok = $true; code = ''; startFrame = [int]$startFrame; processing = [string]$processingValue; qualityMode = [string]$qualityValue; disableLookAssist = ($field.ValueKind -eq $kind::True) }
@@ -1220,6 +1255,37 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
     }
     return $true
 }
+# r15 (adversary r14 pass A3 on ec0bd66e): the job dot-sources the bundle's gui-smoke-length-gate.ps1 and calls Test-GuiSmokeParentEnvironment -Environment <the
+# scrubbed names and values> in its own process, so the tooling commit must declare that guard in a form that call binds to; one that renamed it (or its
+# parameter) made the job fail at captureSetup (227) on a venue. Read by the parser, like the capture's parameters, never run: the script parses with no
+# error; exactly one function of that name (compared ignoring case, as command lookup does), at the script's top level; no dynamicparam block; its
+# parameters declare Environment exactly once, untyped or typed [hashtable] (the exact-name table above), and no OTHER parameter is mandatory.
+function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0) { return $false }
+    $guards = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        [string]::Equals($node.Name, 'Test-GuiSmokeParentEnvironment', [StringComparison]::OrdinalIgnoreCase) }, $true))
+    if ($guards.Count -ne 1 -or $guards[0].Parent -ne $scriptAst.EndBlock -or $null -ne $guards[0].Body.DynamicParamBlock) { return $false }
+    $parameters = if ($null -ne $guards[0].Body.ParamBlock) { @($guards[0].Body.ParamBlock.Parameters) } else { @($guards[0].Parameters) }
+    $environment = @($parameters | Where-Object { [string]::Equals([string]$_.Name.VariablePath.UserPath, 'Environment', [StringComparison]::OrdinalIgnoreCase) })
+    if ($environment.Count -ne 1) { return $false }
+    $types = @($environment[0].Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
+    if ($types.Count -gt 1 -or ($types.Count -eq 1 -and (Get-ReferenceFrameNamedType $types[0].TypeName) -ne [hashtable])) { return $false }
+    foreach ($other in @($parameters | Where-Object { $_ -ne $environment[0] })) {
+        foreach ($attribute in @($other.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.AttributeAst] })) {
+            if ((Get-ReferenceFrameNamedType $attribute.TypeName -Attribute) -ne [System.Management.Automation.ParameterAttribute]) { continue }
+            foreach ($named in @($attribute.NamedArguments | Where-Object { [string]::Equals($_.ArgumentName, 'Mandatory', [StringComparison]::OrdinalIgnoreCase) })) {
+                # only an explicit Mandatory = $false is admitted (anything else is, or may be, mandatory: the job never passes that parameter)
+                $isFalse = -not $named.ExpressionOmitted -and $named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                           [string]::Equals($named.Argument.VariablePath.UserPath, 'false', [StringComparison]::OrdinalIgnoreCase)
+                if (-not $isFalse) { return $false }
+            }
+        }
+    }
+    return $true
+}
 
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
 $bundleLines = @()
@@ -1253,6 +1319,11 @@ try {
             foreach ($loaded in [regex]::Matches($entryText, "Join-Path \`$PSScriptRoot '([^']+)'")) {
                 if (@($closure | Where-Object { $_.name -ceq $loaded.Groups[1].Value }).Count -eq 0) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_INCOMPLETE' }
             }
+        }
+        # the guard the job itself calls must be there, in a form its call binds to (r15, adversary r14 pass A3 on ec0bd66e; Test-ReferenceFrameParentEnvironmentGuard)
+        if ($entry.name -ceq 'gui-smoke-length-gate.ps1') {
+            $guardText = [IO.StreamReader]::new([IO.MemoryStream]::new($entryBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
+            if (-not (Test-ReferenceFrameParentEnvironmentGuard -Text $guardText)) { Stop-Refused 'REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD' }
         }
         $bundleLines += "    [pscustomobject]@{ name = $(ConvertTo-ReferenceFramePsLiteral $entry.name); sha256 = '$($entry.sha256)'; base64 = '$([Convert]::ToBase64String($entryBytes))' }"
     }
@@ -1371,7 +1442,9 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         $scrubbedNames = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
             if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {
-                $scrubbedNames[$inheritedName] = ''
+                # the REAL inherited value, read before it is removed (r15, adversary r14 pass A2 on d9749c9e: a pinned guard that judges a value, not only a
+                # name, was handed '' and said OK); it stays in this process, in the table the guard is handed, and reaches no command line or file
+                $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)
                 [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)
             }
         }
