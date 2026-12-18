@@ -1120,7 +1120,9 @@ function Get-ReferenceFrameNamedType($TypeName, [switch]$Attribute) {
     }
     return $null
 }
-function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing, [int]$Seconds, [int]$PresentedFrames, [string]$Commit, [string]$ProfileId) {
+# -OtherCallArguments (r15, adversary r15 pass A1 on eabe7234) replaces the eleven with another call's arguments, in the same (name, type, value) rows: the guard
+# the off job calls (Test-ReferenceFrameParentEnvironmentGuard) is judged by these same rules, not by a weaker copy of them.
+function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [string]$PlaybackProcessing, [int]$Seconds, [int]$PresentedFrames, [string]$Commit, [string]$ProfileId, [object[]]$OtherCallArguments = $null) {
     $parseTokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
@@ -1140,6 +1142,7 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
     $passed = @(@('Exe', [string], $null), @('Clip', [string], $null), @('OutDir', [string], $null), @('Commit', [string], $Commit), @('ProfileId', [string], $ProfileId),
                 @('Seconds', [int], $Seconds), @('StartFrame', [int], $StartFrame), @('PresentedFrames', [int], $PresentedFrames), @('DisableLookAssist', [switch], $null),
                 @('PlaybackProcessing', [string], $PlaybackProcessing), @('ExtraEnv', [hashtable], $null))
+    if ($null -ne $OtherCallArguments) { $passed = $OtherCallArguments }
     $common = @('Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ProgressAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable',
                 'OutVariable', 'OutBuffer', 'PipelineVariable', 'WhatIf', 'Confirm', 'vb', 'db', 'ea', 'wa', 'infa', 'proga', 'ev', 'wv', 'iv', 'ov', 'ob', 'pv', 'wi', 'cf')
     $declared = @($scriptAst.ParamBlock.Parameters)
@@ -1258,8 +1261,11 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
 # r15 (adversary r14 pass A3 on ec0bd66e): the job dot-sources the bundle's gui-smoke-length-gate.ps1 and calls Test-GuiSmokeParentEnvironment -Environment <the
 # scrubbed names and values> in its own process, so the tooling commit must declare that guard in a form that call binds to; one that renamed it (or its
 # parameter) made the job fail at captureSetup (227) on a venue. Read by the parser, like the capture's parameters, never run: the script parses with no
-# error; exactly one function of that name (compared ignoring case, as command lookup does), at the script's top level; no dynamicparam block; its
-# parameters declare Environment exactly once, untyped or typed [hashtable] (the exact-name table above), and no OTHER parameter is mandatory.
+# error; exactly one function of that name (compared ignoring case, as command lookup does), at the script's top level; no dynamicparam block; and its
+# parameters pass EVERY rule the capture's parameters pass (Test-ReferenceFrameCaptureParameters, with the one argument the job hands it, -Environment, a
+# [hashtable] whose value is known only on the venue): r15, adversary r15 pass A1 on eabe7234, a [ValidateScript()] on -Environment was admitted and refused
+# the job's one-entry table at binding (227). So -Environment has exactly one type constraint, [hashtable], and besides it only [Parameter()] (Mandatory or
+# not); every other parameter is optional with a constant default and no attribute but a well-formed ValidateSet / ValidateRange.
 function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $parseTokens = $null
     $parseErrors = $null
@@ -1268,23 +1274,9 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $guards = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
         [string]::Equals($node.Name, 'Test-GuiSmokeParentEnvironment', [StringComparison]::OrdinalIgnoreCase) }, $true))
     if ($guards.Count -ne 1 -or $guards[0].Parent -ne $scriptAst.EndBlock -or $null -ne $guards[0].Body.DynamicParamBlock) { return $false }
-    $parameters = if ($null -ne $guards[0].Body.ParamBlock) { @($guards[0].Body.ParamBlock.Parameters) } else { @($guards[0].Parameters) }
-    $environment = @($parameters | Where-Object { [string]::Equals([string]$_.Name.VariablePath.UserPath, 'Environment', [StringComparison]::OrdinalIgnoreCase) })
-    if ($environment.Count -ne 1) { return $false }
-    $types = @($environment[0].Attributes | Where-Object { $_ -is [System.Management.Automation.Language.TypeConstraintAst] })
-    if ($types.Count -gt 1 -or ($types.Count -eq 1 -and (Get-ReferenceFrameNamedType $types[0].TypeName) -ne [hashtable])) { return $false }
-    foreach ($other in @($parameters | Where-Object { $_ -ne $environment[0] })) {
-        foreach ($attribute in @($other.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.AttributeAst] })) {
-            if ((Get-ReferenceFrameNamedType $attribute.TypeName -Attribute) -ne [System.Management.Automation.ParameterAttribute]) { continue }
-            foreach ($named in @($attribute.NamedArguments | Where-Object { [string]::Equals($_.ArgumentName, 'Mandatory', [StringComparison]::OrdinalIgnoreCase) })) {
-                # only an explicit Mandatory = $false is admitted (anything else is, or may be, mandatory: the job never passes that parameter)
-                $isFalse = -not $named.ExpressionOmitted -and $named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and
-                           [string]::Equals($named.Argument.VariablePath.UserPath, 'false', [StringComparison]::OrdinalIgnoreCase)
-                if (-not $isFalse) { return $false }
-            }
-        }
-    }
-    return $true
+    # the function's parameters as the param block of a script of their own (a param() block keeps its own attributes; function F($a) {} has none)
+    $paramText = if ($null -ne $guards[0].Body.ParamBlock) { $guards[0].Body.ParamBlock.Extent.Text } else { 'param(' + (@($guards[0].Parameters | ForEach-Object { $_.Extent.Text }) -join ', ') + ')' }
+    return (Test-ReferenceFrameCaptureParameters -Text $paramText -OtherCallArguments @(, @('Environment', [hashtable], $null)))
 }
 
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
@@ -1320,8 +1312,9 @@ try {
                 if (@($closure | Where-Object { $_.name -ceq $loaded.Groups[1].Value }).Count -eq 0) { Stop-Refused 'REFERENCE_FRAME_BUNDLE_INCOMPLETE' }
             }
         }
-        # the guard the job itself calls must be there, in a form its call binds to (r15, adversary r14 pass A3 on ec0bd66e; Test-ReferenceFrameParentEnvironmentGuard)
-        if ($entry.name -ceq 'gui-smoke-length-gate.ps1') {
+        # the guard the job itself calls must be there, in a form its call binds to (r15, adversary r14 pass A3 on ec0bd66e; Test-ReferenceFrameParentEnvironmentGuard).
+        # Only an 'off' job calls it (its scrub); an 'on' job's -ExtraEnv fragment never does, so its tooling is not held to it (r15, adversary r15 pass A4 on eabe7234).
+        if ($entry.name -ceq 'gui-smoke-length-gate.ps1' -and $GpuPlaybackRecon -ceq 'off') {
             $guardText = [IO.StreamReader]::new([IO.MemoryStream]::new($entryBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
             if (-not (Test-ReferenceFrameParentEnvironmentGuard -Text $guardText)) { Stop-Refused 'REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD' }
         }
@@ -1455,8 +1448,11 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # scrubbed name or value is written into any command line (r14 pass on da9ee82f: 500 long names overflowed it, A2; a U+2019 name broke its parse, A3).
         if ($scrubbedNames.Count -gt 0) {
             $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
-            $scrubVerdict = @(& { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames })[-1]
-            if (-not [string]::Equals([string]$scrubVerdict.verdict, 'OK', [StringComparison]::Ordinal)) { $captureRefusal = 'CAPTURE: REFUSED - ' + [string]$scrubVerdict.message }
+            # the guard's output is read EXACTLY as the capture reads its own call's (capture-reference-frame.ps1: one element per call, `$envGate.verdict -ne 'OK'`
+            # refuses, the line is "CAPTURE: REFUSED - $($envGate.message)"): r15, adversary r15 pass A2 on eabe7234, a guard that wrote a refusal and then an
+            # OK record was refused by the capture and admitted here, where only the last record was read
+            $envGate = & { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames }
+            if ($envGate.verdict -ne 'OK') { $captureRefusal = "CAPTURE: REFUSED - $($envGate.message)" }
         }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
