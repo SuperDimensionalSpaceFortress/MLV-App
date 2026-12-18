@@ -363,9 +363,15 @@ class VenueChainRunnerTests(unittest.TestCase):
     # ---------------------------------------------------------------- helpers
     def env(self, **extra: str) -> dict:
         e = dict(os.environ)
-        e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case)})
+        e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
+                  "VC_TEST_CLAIM_ATTEMPTS": str(self.case / "claim-attempts.log")})
         e.update(extra)
         return e
+
+    def claim_attempts(self) -> list[str]:
+        """The venue of every claim attempt a MUTATED runner made (its copied VenueChain.psm1 counts them; the unmutated runner records none)."""
+        p = self.case / "claim-attempts.log"
+        return p.read_text(encoding="utf-8").split() if p.exists() else []
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> list[str]:
         return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Venue", "bachelor",
@@ -394,6 +400,13 @@ class VenueChainRunnerTests(unittest.TestCase):
             self.assertEqual(found, count, f"mutation anchor count changed: {old!r}")
         copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r2 (adversary pass 2 A6 siblings): the copied VenueChain.psm1 counts every claim attempt, so "no claim" also sees one taken and
+        # released before the end state is read (the supplementary rows' counter, VenueChainSupplementaryTests.CLAIM_ATTEMPT_*)
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        anchor, counter = VenueChainSupplementaryTests.CLAIM_ATTEMPT_ANCHOR, VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER
+        self.assertEqual(vtext.count(anchor), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(anchor, anchor + counter), encoding="utf-8")
         return d / RUNNER.name
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
@@ -479,6 +492,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(self.quiet_calls(), [], "no quiet probe may run before the leg's own spec check")
         self.assertEqual(self.leg_calls(), [], "no leg may start (not even the good first one)")
         self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
         self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
 
     def test_efvls_r3_a8_r1_a2_a_spec_the_leg_refuses_is_refused_before_any_probe_or_claim(self) -> None:
@@ -536,6 +550,29 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
         self.assertEqual(self.quiet_calls(), [])
         self.assertFalse(self.claim_path.exists())
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
+
+    def test_reread_class_r2_a6_the_claim_attempt_counter_is_wired_and_sees_a_silent_claim(self) -> None:
+        """Adversary pass 2 A6 siblings (control for the rows above): a mutated runner's claim-attempt counter records the Bachelor leg's own claim on a normal run, and a
+        ticketless claim taken and released at once inside the plan read's TIMEOUT branch, which leaves no claim file, is still seen."""
+        rd = self.case / "lane-A6-control"
+        r = self.run_chain(rd, [self.specs[0]], runner=self.mutated_runner("$specReadCapSec = 120.0\n", "$specReadCapSec = 120.0\n", count=1))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("bachelor", self.claim_attempts(), "the counter did not see the leg's own claim, so it proves nothing")
+        (self.case / "claim-attempts.log").unlink()
+        branch = "    if ($planRead.state -ceq 'TIMEOUT') {\n"
+        silent = (branch + "        $q6 = Request-VenueClaim -Venue 'bachelor' -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
+                  "if ($q6.granted) { $null = Release-VenueClaim -Venue 'bachelor' -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }\n")
+        rd = self.case / "lane-A6-silent"
+        mut = self.mutated_runner(self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE
+                                  + "    $deadline = $dvSaved\n", count=1)
+        text = mut.read_text(encoding="utf-8")
+        self.assertEqual(text.count(branch), 1, "the plan read's TIMEOUT branch anchor changed")
+        mut.write_text(text.replace(branch, silent), encoding="utf-8")
+        r = self.run_chain(rd, [self.specs[0]], "-TestSpecReadDelaySec", "60", runner=mut, deadline_sec=300)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the silent claim was released: the end state cannot see it")
+        self.assertIn("bachelor", self.claim_attempts(), "the counter missed a claim taken and released inside the TIMEOUT branch")
 
     def test_reread_class_a1_a_plan_read_cut_by_a_clock_that_stepped_back_is_the_deadlines(self) -> None:
         """Read-PlanSpec: the function-local deadline is 1 s out for the read (the wall clock jumped toward -DeadlineUtc) and back to ~300 s before the room check."""
@@ -1154,6 +1191,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(self.quiet_calls(), [], "no quiet probe may run")
         self.assertEqual(self.leg_calls(), [], "no leg may start")
         self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be attempted (r2 A6: one taken and released leaves no file)")
         self.assertFalse((rd / "chain.log").exists() and "CHAIN_START" in (rd / "chain.log").read_text(encoding="utf-8"), "refused before CHAIN_START")
 
     def test_r13_a1_a_sheet_copy_dir_of_only_white_space_is_refused_before_any_venue_work(self) -> None:
