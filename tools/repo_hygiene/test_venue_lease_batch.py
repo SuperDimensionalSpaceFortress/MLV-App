@@ -12070,7 +12070,7 @@ class VanishedNameZoneTests(unittest.TestCase):
     refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
-            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone")
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Test-DirectoryThere")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12100,7 +12100,7 @@ class VanishedNameZoneTests(unittest.TestCase):
         return target
 
     def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False, pre: str = "",
-             skip: int = 0, must_fire: bool = True) -> dict:
+             skip: int = 0, must_fire: bool = True, post: str = "") -> dict:
         """The guard on the fixture with ONE seam armed: the first `at` read (identity | physical | list) of `trigger` first removes every path in `remove` (or, with deny, throws
         access denied without removing anything). dest: Get-WriteDestinationHit on it instead of Get-RunDirOutputRefusal on the spec."""
         names = ", ".join(f"'{n}'" for n in self.LIFT)
@@ -12133,7 +12133,7 @@ class VanishedNameZoneTests(unittest.TestCase):
                   "function Get-FileIdentity([string]$Path) { Invoke-Seam 'identity' $Path; & $realId $Path }\n"
                   "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
                   "    Invoke-Seam 'list' $LiteralPath; Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
-                  + pre + call +
+                  + pre + call + post +
                   "$out | Add-Member fired $script:seam.fired\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $out))\n")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
@@ -12303,6 +12303,44 @@ class VanishedNameZoneTests(unittest.TestCase):
         # the junction stays (a dangling link now): refused at the walk, as test_p2_a4 refuses it at the scan
         target = self._quiet_as_junction()
         self._assert_unresolved(self._run("list", target, (target,)))
+
+    def test_r2_p2_a1_a_junction_destination_whose_target_is_deleted_before_a_child_identity_still_refuses(self) -> None:
+        # r2 pass 2 (adversary a05435a0 A1): quiet is a junction to quiet-target; only the target is deleted, after the listing and right before q1.out.txt's identity read. The
+        # junction ENTRY survives, so "something at the name" held for the destination, and the child's Win32 3 was skipped: no hit, the write permitted. The destination is a
+        # dangling link now (no directory there): OUTPUT_ZONE_UNRESOLVED, as the base. RED on a05435a0.
+        target = self._quiet_as_junction()
+        quiet = self.run_dir / "quiet"
+        child = quiet / "q1.out.txt"
+        pre = f"$script:seam.trigger = '{psq(child)}'\n"   # the listing's own spelling (through the junction), not the trigger's physical one
+        self._assert_unresolved(self._run("identity", child, (target,), dest=quiet, directory=True, pre=pre), dest=True)
+
+    def test_r2_p2_a1_contrast_a_junction_destination_whose_child_alone_is_deleted_is_skipped(self) -> None:
+        # the target stays (a real directory under the junction): the child gone alone names nothing, skipped
+        self._quiet_as_junction()
+        quiet = self.run_dir / "quiet"
+        child = quiet / "q1.out.txt"
+        pre = f"$script:seam.trigger = '{psq(child)}'\n"
+        self._assert_skipped(self._run("identity", child, (self.case / "quiet-target" / "q1.out.txt",), dest=quiet, directory=True, pre=pre))
+
+    def test_r2_p2_a2_a_kept_scan_failure_is_published_before_the_next_read(self) -> None:
+        # r2 pass 2 (adversary a05435a0 A2): batch-01.json will not identify (denied); the ranked scan keeps that and reads on. The base THREW there, so its refusal was the pass's
+        # answer before any later read; a later read that stalls the bounded worker must find the failure already published (guardProgress.answeredFailure), or the poll reads
+        # it as no answer (SHARE_UNREACHABLE noAnswer, retried). Captured at the very next read (quiet\q1.out.txt). RED on a05435a0 (nothing published).
+        pre = ("$script:guardProgress = [pscustomobject]@{ answeredFailure = '' }; $script:atNextRead = '<never>'\n"
+               "$idSeam = ${function:Get-FileIdentity}\n"
+               "function Get-FileIdentity([string]$Path) { if ($Path -like '*q1.out.txt' -and $script:atNextRead -ceq '<never>') { $script:atNextRead = [string]$script:guardProgress.answeredFailure }; & $idSeam $Path }\n")
+        post = "$out | Add-Member atNextRead $script:atNextRead\n"
+        got = self._run("identity", self.run_dir / "batch-01.json", deny=True, pre=pre, post=post)
+        self.assertTrue(got["unresolved"], got)
+        self.assertTrue(got["atNextRead"].startswith("OUTPUT_ZONE_UNRESOLVED "), f"the kept failure was not published before the next read: {got}")
+        self.assertIn("spec.json", got["atNextRead"])
+
+    def test_r2_p2_a2_contrast_nothing_is_published_when_every_read_answers(self) -> None:
+        pre = "$script:guardProgress = [pscustomobject]@{ answeredFailure = '' }\n"
+        post = "$out | Add-Member answered ([string]$script:guardProgress.answeredFailure)\n"
+        got = self._run("identity", None, pre=pre, post=post)
+        self._assert_skipped(got)
+        self.assertEqual(got["answered"], "", got)
 
     def test_vanished_file_inside_a_directory_destination_is_skipped(self) -> None:
         q1 = self.run_dir / "quiet" / "q1.out.txt"

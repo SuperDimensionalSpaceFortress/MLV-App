@@ -717,7 +717,15 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     try {
                         $ci = Get-ListedIdentity $s.item.FullName $s.scope
                         if ($ci -and $ci.key -ceq $id.key) { $cp = Get-ListedPhysicalPath $s.item.FullName $s.scope; if ($cp -and $cp -ine $full) { $hardLinkOf = $s.item.FullName; $hardLinkZone = $z } }
-                    } catch { if (-not $scanFail) { $scanFail = $_ } }
+                    } catch {
+                        if (-not $scanFail) {
+                            $scanFail = $_
+                            # r2 pass 2 (adversary a05435a0 A2): the kept failure is this input's answer unless an alias is found, so it is published at once, as the base's thrown
+                            # refusal was (Get-InputOutputRefusal :893): a read that then stalls the bounded worker still ends on an ANSWERED failure (noAnswer off), refused on this
+                            # poll, never a no-answer retried. An alias found later still returns the alias; the worker reads answeredFailure only on a stall or no room.
+                            if ($script:guardProgress) { $script:guardProgress.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $Path" }
+                        }
+                    }
                     if ($hardLinkOf) { break }
                 }
                 if ($hardLinkOf) { break }
@@ -817,11 +825,20 @@ function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
     #   mayVanish -- the top is a name a check just saw present (an owned directory under the zone root);
     #   entry -- the top was reached through this link entry: it may vanish only when nothing is at the entry either (A3: junction and target both gone name nothing; the
     #            entry still there with no target is a dangling link, refused).
+    # r2 pass 2 (adversary a05435a0 A1): "still there" for keep and top is a DIRECTORY there with its links followed (Test-DirectoryThere), never just an entry at the name: a
+    # destination that is a junction whose target was deleted is a dangling link with nothing under it, so a child gone with that target is the destination lost, refused.
     if (-not ((Test-GoneError $ErrorRecord) -and (Test-NothingAtName $Name))) { return $false }
     if ($null -eq $Scope) { return $true }
-    foreach ($k in @($Scope.keep)) { if ($k -and (Test-NothingAtName $k)) { return $false } }
+    foreach ($k in @($Scope.keep)) { if ($k -and -not (Test-DirectoryThere $k)) { return $false } }
     if (-not $Scope.top) { return $true }
-    (-not (Test-NothingAtName $Scope.top)) -or [bool]$Scope.mayVanish -or ([bool]$Scope.entry -and (Test-NothingAtName $Scope.entry))
+    (Test-DirectoryThere $Scope.top) -or [bool]$Scope.mayVanish -or ([bool]$Scope.entry -and (Test-NothingAtName $Scope.entry))
+}
+
+function Test-DirectoryThere([string]$Path) {
+    # r2 pass 2 (adversary a05435a0 A1): a directory at $Path with every link on the way followed. GetFileAttributes ([IO.Directory]::Exists, Test-Path) reads a junction's OWN entry,
+    # so a dangling junction looks like a directory; Get-PhysicalPath opens the name (links followed) and throws when it cannot. Any failure (a denied open, a dangling link) is
+    # $false: an anchor that cannot be seen is lost (fail closed).
+    try { [IO.Directory]::Exists((Get-PhysicalPath $Path)) } catch { $false }
 }
 
 function Get-ListedPhysicalPath([string]$Path, $Scope) {
@@ -1153,7 +1170,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Test-DirectoryThere',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
