@@ -1512,8 +1512,10 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     // r8 (adversary 301908d5:A1): no lookup in the loader calls GetProcAddress itself (spaced or not): each goes through the
     // gated lookup, whose body reads the deadline first, and the resolver goes through it too. A lookup refused there
     // abandons the module once the lookups end.
-    static const QRegularExpression rawLookup(QStringLiteral("GetProcAddress\\s*\\("));
-    const QRegularExpressionMatch raw = rawLookup.match(body);
+    // r8 pass 13 (adversary 8c37fd5a:A5): any use of the name in code (comments and strings blanked, length kept), so a
+    // parenthesized (GetProcAddress)(...) or a function-pointer use is a raw lookup too.
+    static const QRegularExpression rawLookup(QStringLiteral("\\bGetProcAddress\\b"));
+    const QRegularExpressionMatch raw = rawLookup.match(codeOnly(body));
     if (raw.hasMatch())
         problems << QStringLiteral("a lookup with no deadline read of its own: %1")
                         .arg(body.mid(body.lastIndexOf(QLatin1Char('\n'), raw.capturedStart()) + 1,
@@ -1529,7 +1531,7 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
         problems << QStringLiteral("the lookup does not read the deadline before its GetProcAddress");
     const QString resolver = functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_resolve("));
     if (!resolver.contains(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"))
-        || rawLookup.match(resolver).hasMatch())
+        || rawLookup.match(codeOnly(resolver)).hasMatch())
         problems << QStringLiteral("the resolver does not go through the gated lookup");
     const QString refusedGate = QStringLiteral("    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }");
     const int refusedAt = body.indexOf(refusedGate);
@@ -1616,6 +1618,12 @@ TEST(GpuFieldTelemetry, EveryLoaderLookupPrecedesTheFirstDllCallback)
     QString spacedSequence = llrawproc;
     spacedSequence.replace(gatedSequence, QStringLiteral("GetProcAddress (g->dll, \"igpu_recon_cuda_error_sequence_word\")"));
     ASSERT_TRUE(loaderLookupOrderProblems(spacedSequence).join(QStringLiteral("; ")).contains(QStringLiteral("no deadline read of its own")));
+    // r8 pass 13 (adversary 8c37fd5a:A5): the adversary's input, a parenthesized lookup after the preupload callback.
+    QString parenthesized = llrawproc;
+    parenthesized.replace(lastCallback, lastCallback + QStringLiteral("        (void)(GetProcAddress)(g->dll, \"igpu_recon_describe\");\n"));
+    ASSERT_TRUE(parenthesized != llrawproc);
+    ASSERT_EQ(std::string("a lookup with no deadline read of its own: (void)(GetProcAddress)(g->dll, \"igpu_recon_describe\");"),
+              loaderLookupOrderProblems(parenthesized).join(QStringLiteral("; ")).toStdString());
     const QString lookupGate = QStringLiteral("    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }\n");
     ASSERT_EQ(1, (int)llrawproc.count(lookupGate));
     QString ungatedLookup = llrawproc;
