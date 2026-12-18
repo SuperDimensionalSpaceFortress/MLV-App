@@ -2677,6 +2677,44 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertIn("ultra-magnus", attempts, f"the counter missed a claim taken and released inside the TIMEOUT branch: {attempts}")
         self.assertIn("bachelor", attempts, attempts)
 
+    def test_supp_reread_timeout_class_sweep_over_the_wall_end_and_the_room_left(self) -> None:
+        """TIMING-BOUND sweep (r2) of the re-read's TIMEOUT class over both of its timing inputs, with the cap cut to 1 s and the re-read stalled 6 s:
+        (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
+            the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
+            because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
+        (2) the room left when the full-cap TIMEOUT is judged, r s: r <= the 2 s reserve is DEADLINE_NEAR, more is SPEC_READ_TIMEOUT (points 0.3 s clear of 2 s).
+        RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT); GREEN on 15b360c5 and later."""
+        timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
+        stalled = self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
+        cap = ("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 ")
+        wall_points = [(0, "DEADLINE_NEAR"), (100, "DEADLINE_NEAR"), (300, "DEADLINE_NEAR"), (500, "DEADLINE_NEAR"), (700, "DEADLINE_NEAR"),
+                       (1300, "SPEC_READ_TIMEOUT"), (2000, "SPEC_READ_TIMEOUT"), (None, "SPEC_READ_TIMEOUT")]
+        room_points = [(0.3, "DEADLINE_NEAR"), (1.0, "DEADLINE_NEAR"), (1.7, "DEADLINE_NEAR"), (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"),
+                       (30.0, "SPEC_READ_TIMEOUT")]
+        got: list[tuple[str, object, set]] = []
+
+        def fresh_logs() -> None:   # one chain run per point: the fixture's leg and probe logs are per case, so each point starts them empty
+            self.leg_log.unlink(missing_ok=True)
+            self.quiet_log.unlink(missing_ok=True)
+
+        for o, want in wall_points:
+            with self.subTest(wall_end_ms=o):
+                fresh_logs()
+                read = stalled if o is None else (f"    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddMilliseconds({o})\n" + stalled + "    $deadline = $dvSaved\n")
+                sup = self.supp_reread_rows(self.multi_mutated_runner([cap, (self.SUPP_REREAD_LINE, read)]), f"sweep-wall-{o}")
+                reasons = {(s["status"], s["reason"]) for s in sup}
+                got.append(("wall", o, reasons))
+                self.assertEqual(reasons, {("SKIPPED", want)}, sup)
+        for r, want in room_points:
+            with self.subTest(room_sec=r):
+                fresh_logs()
+                room = timeout_branch + f"        $deadline = [DateTime]::UtcNow.AddSeconds({r})\n"
+                sup = self.supp_reread_rows(self.multi_mutated_runner([cap, (self.SUPP_REREAD_LINE, stalled), (timeout_branch, room)]), f"sweep-room-{r}")
+                reasons = {(s["status"], s["reason"]) for s in sup}
+                got.append(("room", r, reasons))
+                self.assertEqual(reasons, {("SKIPPED", want)}, sup)
+        self.assertEqual(len(got), len(wall_points) + len(room_points), got)
+
     def test_supp_reread_open_a1_wall_cut_then_a_late_resume_is_still_read_as_a_full_cap_wait(self) -> None:
         """PINNED RESIDUAL, OPEN A1 (adversary-15b360c5.json, introduced=true major; base 8c6e586b gives the same answer on this input). The native wait is cut by the wall-clock
         end, the clock is restored, and the caller resumes only after its Stopwatch passed the cap: every measurement outside the native reader reads that as a whole-cap wait,
