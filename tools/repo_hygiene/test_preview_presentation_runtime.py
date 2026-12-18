@@ -1463,6 +1463,36 @@ class AppWiringContractTests(unittest.TestCase):
         for got in (via_evidence, via_output, nested):
             self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
 
+    # r14 (adversary 57fe0914 A3): a SUBST drive is an alias with no LinkTarget, so R:/result.json and
+    # C:/scratch/result.json compared unequal and the app's evidence could overwrite the runner's -Output
+    def test_r14_a3_a_subst_drive_spelling_of_the_output_is_refused_both_ways(self):
+        if os.name != "nt":
+            self.skipTest("SKIP SUBST drives are a Windows feature")
+        import string
+        used = set(os.listdrives()) if hasattr(os, "listdrives") else set()
+        free = [d for d in reversed(string.ascii_uppercase[3:])
+                if f"{d}:\\" not in used and not os.path.exists(f"{d}:\\")]
+        if not free:
+            self.skipTest("SKIP no free drive letter for a SUBST alias")
+        letter = free[0] + ":"
+        with tempfile.TemporaryDirectory() as t:
+            real = Path(t) / "scratch"
+            real.mkdir()
+            made = subprocess.run(["subst", letter, str(real)], capture_output=True, text=True,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if made.returncode != 0:
+                self.skipTest(f"SKIP subst refused: {made.stdout} {made.stderr}")
+            try:
+                via_evidence = self._runner_guard(str(real / "result.json"), letter + "\\result.json")
+                via_output = self._runner_guard(letter + "\\result.json", str(real / "result.json"))
+                admitted = self._runner_guard(str(real / "result.json"), letter + "\\evidence.jsonl")
+            finally:
+                subprocess.run(["subst", letter, "/D"], capture_output=True,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for got in (via_evidence, via_output):
+            self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+        self.assertEqual(admitted, "ADMITTED")
+
     # r7 (adversary 8b07f68d A5 residue): an 8.3 short-name spelling of a directory on the way is the same file too.
     # GetFullPath keeps the short spelling, so the guard must expand it (GetLongPathNameW on the longest existing prefix).
     def test_r7_a5_an_8dot3_short_name_spelling_of_the_output_is_refused_both_ways(self):

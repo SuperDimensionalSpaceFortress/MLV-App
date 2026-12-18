@@ -1708,10 +1708,36 @@ if ($AdditionalArgs.Count -gt 0) {
     if (-not [string]::IsNullOrWhiteSpace($TracePath)) { $runnerOwnedOutputs += [IO.Path]::GetFullPath($TracePath) }
     # r5 (adversary 8b07f68d A5): two spellings of one file compare equal. Each existing junction or symlink on the path
     # is replaced by its target (at most 64 hops) before the compare, so an alias directory cannot hide a shared file.
+    # r14 (adversary 57fe0914 A3): a SUBST drive is an alias with no LinkTarget on its way, so its letter is replaced by
+    # the directory QueryDosDevice names for it (\??\C:\scratch, or \??\UNC\server\share) before the link walk.
+    if ($IsWindows -and -not ('MlvSmokeDosDevice' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MlvSmokeDosDevice {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint QueryDosDeviceW(string name, StringBuilder target, uint max);
+    public static string Query(string drive) {
+        var sb = new StringBuilder(32768);
+        return QueryDosDeviceW(drive, sb, (uint)sb.Capacity) == 0 ? "" : sb.ToString();
+    }
+}
+'@
+    }
     $resolvePreviewEvidencePath = {
         param([string]$Path)
         $full = [IO.Path]::GetFullPath($Path)
         for ($hop = 0; $hop -le 64; $hop++) {
+            if ($IsWindows -and $full -match '^[A-Za-z]:') {
+                $dos = [MlvSmokeDosDevice]::Query($full.Substring(0, 2))
+                $substRoot = $null
+                if ($dos -match '^\\\?\?\\UNC\\(.+)$') { $substRoot = '\\' + $Matches[1] }
+                elseif ($dos -match '^\\\?\?\\([A-Za-z]:.*)$') { $substRoot = $Matches[1] }
+                if ($null -ne $substRoot) {
+                    $full = [IO.Path]::GetFullPath($substRoot.TrimEnd('\') + '\' + $full.Substring(2).TrimStart('\'))
+                    continue
+                }
+            }
             $probe = $full; $tail = ''; $relinked = $false
             while (-not [string]::IsNullOrEmpty($probe)) {
                 $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
