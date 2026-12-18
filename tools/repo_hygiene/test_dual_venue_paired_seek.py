@@ -2111,7 +2111,8 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
     def test_r15_p11_a1_a3_the_planner_refuses_a_null_frame_list_and_still_plans_a_speed_spec_with_a_stray_look_block(self) -> None:
         """r15 (adversary pass 11 A1, A3). A1: legs/m16-1243-speed.json plus look {pairedSeek: true} passes schema and preflight, and the runner ignores a speed
         leg's look block, so the planner must still plan it. A3: the M16-1456 corpus spec with look.pairedSeek false and look.pairedSeekFrames null was admitted
-        while execution preflight refuses it (the frame list is not a list); a pairedSeekFrames member counts whatever its value."""
+        while execution preflight refuses it (the frame list is not a list); a pairedSeekFrames member counts whatever its value. r16 (pass 12 A1): the same
+        speed spec with NO legType member is a speed leg at runtime and plans too; a present legType that is not exactly 'speed' still fails closed."""
         import shutil
         from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
         speed = json.loads((DV / "legs" / "m16-1243-speed.json").read_text(encoding="utf-8"))
@@ -2122,6 +2123,14 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             "corpus-frames-no-flag": dict(corpus, legId="m16-1456-grade-corpus-frames-no-flag",
                                           look={k: v for k, v in corpus["look"].items() if k != "pairedSeek"}),
             "corpus-null-flag-null-frames": dict(corpus, legId="m16-1456-grade-corpus-null-both", look=dict(corpus["look"], pairedSeek=None, pairedSeekFrames=None)),
+            # r16 (adversary pass 12 A1): the shape gate and Invoke-VenueLeg read an ABSENT legType as speed, so this spec plans as the speed spec does
+            "speed-no-legtype-stray-look": dict({k: v for k, v in speed.items() if k != "legType"}, legId="m16-1243-speed-no-legtype-stray-look",
+                                                look={"contactSheetFrames": 6, "lookFlavor": "classic", "pairedSeek": True}),
+            # r16 controls: a PRESENT legType other than exactly 'speed' still fails closed (null and 'Speed' are refused by the shape gate too)
+            "speed-null-legtype-stray-look": dict(speed, legId="m16-1243-speed-null-legtype-stray-look", legType=None,
+                                                  look={"contactSheetFrames": 6, "lookFlavor": "classic", "pairedSeek": True}),
+            "speed-recased-legtype-stray-look": dict(speed, legId="m16-1243-speed-recased-legtype-stray-look", legType="Speed",
+                                                     look={"contactSheetFrames": 6, "lookFlavor": "classic", "pairedSeek": True}),
         }
         with tempfile.TemporaryDirectory(prefix="dve-paired-p11-") as tmp:
             root = Path(tmp) / "dual-venue"
@@ -2139,9 +2148,11 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             by = {r["set"][len("p11-"):]: r for r in got}
             self.assertEqual(sorted(by), sorted(variants))
             self.assertEqual(by["speed-stray-look"]["planned"], len(speed["backends"]), f"A1: a speed spec's look block is ignored by the runner: {by['speed-stray-look']['why']}")
-            for name in ("corpus-null-frames", "corpus-frames-no-flag", "corpus-null-flag-null-frames"):
+            self.assertEqual(by["speed-no-legtype-stray-look"]["planned"], len(speed["backends"]),
+                             f"pass 12 A1: an absent legType is a speed leg at runtime, so its look block is ignored: {by['speed-no-legtype-stray-look']['why']}")
+            for name in ("corpus-null-frames", "corpus-frames-no-flag", "corpus-null-flag-null-frames", "speed-null-legtype-stray-look", "speed-recased-legtype-stray-look"):
                 with self.subTest(variant=name):
-                    self.assertEqual(by[name]["planned"], 0, "A3: a look leg with a pairedSeekFrames member is never a matrix speed cell")
+                    self.assertEqual(by[name]["planned"], 0, "A3 (a pairedSeekFrames member) and r16 (a present legType that is not exactly 'speed'): never a matrix speed cell")
                     self.assertIn("paired-seek", by[name]["why"])
 
     @requires_windows_pwsh
@@ -2190,6 +2201,74 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                     self.assertIn("paired-seek", by[case]["note"])
             self.assertEqual(got["pred"], [False, False, True, True, True, False, False, True, True, False],
                              "false/null are not paired; true, 0, a string and any pairedSeekFrames member are (dictionary and object alike)")
+            # r16 (adversary pass 12 A2): ConvertFrom-Json objects resolve a member name in any letter case, ConvertFrom-Json -AsHashtable dictionaries do not.
+            # A receipt naming "PairedSeek", "Look" or "PairedSeekFrames" was refused as an object and published 24.0 fps as a dictionary. Each receipt text
+            # is parsed both ways and the two verdicts must agree; a dictionary can also hold two casings of one member (the object parse refuses that text),
+            # and then any paired casing refuses the row.
+            base = {"outcome": "PASS", "receiptId": "r", "legId": "m16-1456-grade-corpus-look-seek", "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}}
+            paired = {"inner-PairedSeek": {"look": {"PairedSeek": {"count": 6}}}, "outer-Look": {"Look": {"pairedSeek": {"count": 6}}},
+                      "frames-PairedSeekFrames": {"look": {"PairedSeekFrames": None}}, "all-caps": {"LOOK": {"PAIREDSEEK": True}}}
+            controls = {"recased-null": {"Look": {"PairedSeek": None}}, "recased-false": {"look": {"PairedSeek": False}}}
+            dict_only = {"two-look-casings": {"look": {"pairedSeek": None}, "Look": {"pairedSeek": {"count": 6}}},
+                         "two-paired-casings": {"look": {"pairedSeek": False, "PairedSeek": True}}}
+            recased = {name: json.dumps(dict(base, **extra)) for name, extra in {**paired, **controls, **dict_only}.items()}
+            # the validator sibling (DualVenueRunner.psm1 Test-DvReceiptValid's look.pairedSeek read): offline mode, no spec bytes, so any paired block it
+            # sees is PAIRED_SEEK_NOT_FROM_EVIDENCE; a recased block must be seen in both forms, and two casings in a dictionary are ambiguous
+            vbase = {"outcome": "PASS", "admission": {"mode": "offline-test"}}
+            valid_cases = {"v-outer-Look": {"Look": {"pairedSeek": {"count": 0, "files": []}}}, "v-inner-PairedSeek": {"look": {"PairedSeek": {"count": 0, "files": []}}},
+                           "v-control-null": {"look": {"pairedSeek": None}}, "v-two-look-casings": {"look": {"pairedSeek": None}, "Look": {"pairedSeek": {"count": 0, "files": []}}}}
+            vtexts = {name: json.dumps(dict(vbase, **extra)) for name, extra in valid_cases.items()}
+            cases_path = Path(tmp) / "recased.json"
+            cases_path.write_text(json.dumps({"rows": recased, "valid": vtexts}), encoding="utf-8")
+            proc2, got2 = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_RECASED | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1456-grade-corpus-look-seek' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "function Read-Form([string]$text, [string]$form) { if ($form -eq 'dict') { , ($text | ConvertFrom-Json -AsHashtable) } else { , ($text | ConvertFrom-Json) } }\n"
+                "$rows = foreach ($k in $all['rows'].Keys) { foreach ($form in 'dict', 'obj') {\n"
+                "  $rc = $null; try { $rc = Read-Form ([string]$all['rows'][$k]) $form } catch { $rc = $null }\n"
+                "  if ($null -eq $rc) { [ordered]@{ case = $k; form = $form; parsed = $false; presentedFps = $null; measured = $false; note = '' }; continue }\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl\n"
+                "  [ordered]@{ case = $k; form = $form; parsed = $true; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note } } }\n"
+                "$vrows = foreach ($k in $all['valid'].Keys) { foreach ($form in 'dict', 'obj') {\n"
+                "  $rc = $null; try { $rc = Read-Form ([string]$all['valid'][$k]) $form } catch { $rc = $null }\n"
+                "  if ($null -eq $rc) { [ordered]@{ case = $k; form = $form; parsed = $false; reasons = '' }; continue }\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode\n"
+                "  [ordered]@{ case = $k; form = $form; parsed = $true; reasons = (@($v.reasons) -join ' | ') } } }\n"
+                "[ordered]@{ rows = @($rows); valid = @($vrows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_RECASED=str(cases_path))
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            rows = {(r["case"], r["form"]): r for r in got2["rows"]}
+            for case in paired:
+                with self.subTest(recased=case):
+                    for form in ("dict", "obj"):
+                        self.assertTrue(rows[(case, form)]["parsed"], (case, form))
+                        self.assertIsNone(rows[(case, form)]["presentedFps"], f"{case} ({form}): a recased paired-seek member still refuses the rate")
+                        self.assertFalse(rows[(case, form)]["measured"], (case, form))
+                        self.assertIn("paired-seek", rows[(case, form)]["note"], (case, form))
+            for case in controls:
+                with self.subTest(recased_control=case):
+                    for form in ("dict", "obj"):
+                        self.assertEqual(rows[(case, form)]["presentedFps"], 24.0, f"{case} ({form}): a recased null/false pairedSeek is no paired leg ({rows[(case, form)]['note']})")
+                        self.assertTrue(rows[(case, form)]["measured"], (case, form))
+            for case in {**paired, **controls}:
+                self.assertEqual((rows[(case, "dict")]["presentedFps"], rows[(case, "dict")]["measured"]), (rows[(case, "obj")]["presentedFps"], rows[(case, "obj")]["measured"]),
+                                 f"{case}: the dictionary and object verdicts agree")
+            for case in dict_only:
+                with self.subTest(two_casings=case):
+                    self.assertFalse(rows[(case, "obj")]["parsed"], "ConvertFrom-Json refuses two casings of one member as an object")
+                    self.assertTrue(rows[(case, "dict")]["parsed"])
+                    self.assertIsNone(rows[(case, "dict")]["presentedFps"], f"{case}: any paired casing refuses the dictionary row")
+                    self.assertFalse(rows[(case, "dict")]["measured"])
+            vrows = {(r["case"], r["form"]): r for r in got2["valid"]}
+            for case in ("v-outer-Look", "v-inner-PairedSeek"):
+                with self.subTest(validator=case):
+                    for form in ("dict", "obj"):
+                        self.assertIn("PAIRED_SEEK_NOT_FROM_EVIDENCE", vrows[(case, form)]["reasons"], f"{case} ({form}): the validator sees a recased paired block")
+            for form in ("dict", "obj"):
+                self.assertNotIn("PAIRED_SEEK_", vrows[("v-control-null", form)]["reasons"], f"v-control-null ({form}): a null pairedSeek is no paired block")
+            self.assertFalse(vrows[("v-two-look-casings", "obj")]["parsed"])
+            self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", vrows[("v-two-look-casings", "dict")]["reasons"], "two casings of look in a dictionary receipt fail closed")
 
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while

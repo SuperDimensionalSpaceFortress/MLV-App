@@ -2981,13 +2981,18 @@ function Test-DvPairedSeekLook {
       * a look.pairedSeek member counts unless it is null or the Boolean false (true, an object, a string, a number all count). Null is NOT paired: the receipt writer
         (Invoke-VenueLeg.ps1, receipt.look.pairedSeek = $pairedSeekInfo) writes null for every look leg that took no paired stills, and the runner pauses only on a true.
     The caller decides whether the leg's type reads its look block at all (pass 11 A1: a speed leg ignores it). Pure.
+    r16 (adversary pass 12 A2): members are found in ANY letter case (Get-DvObjectMembersNamed, ordinal), as a ConvertFrom-Json object resolves them; a
+    ConvertFrom-Json -AsHashtable dictionary is case-sensitive, so `PairedSeek` / `PairedSeekFrames` escaped an exact-key lookup there. A dictionary can hold two
+    casings of one member: any frame-list casing counts, and any pairedSeek casing that is paired counts.
     #>
     param([AllowNull()]$Look)
     if ($null -eq $Look) { return $false }
-    $has = $(if ($Look -is [System.Collections.IDictionary]) { $Look.Contains('pairedSeekFrames') } else { $null -ne $Look.PSObject.Properties['pairedSeekFrames'] })
-    if ($has) { return $true }
-    $paired = Get-DvProp $Look 'pairedSeek'
-    ($null -ne $paired) -and -not ($paired -is [bool] -and -not $paired)
+    if (@(Get-DvObjectMembersNamed $Look 'pairedSeekFrames').Count -gt 0) { return $true }
+    foreach ($member in @(Get-DvObjectMembersNamed $Look 'pairedSeek')) {
+        $paired = $member.Value
+        if (($null -ne $paired) -and -not ($paired -is [bool] -and -not $paired)) { return $true }
+    }
+    $false
 }
 
 function Test-DvPathHasLinkBelow {
@@ -3061,7 +3066,11 @@ function Get-DvLegSetPlan {
         # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): a paired-seek still leg (the grade corpus, the q1 paired and same-frame legs) is refused.
         # (Get-DvProp: a speed spec has no look member, and this module runs StrictMode Latest.) Pass 11 A1: only a leg whose type reads its look block -- every type
         # but speed, which ignores it (fails closed on an unknown type) -- so a speed spec carrying a stray look block still plans.
-        if (-not [string]::Equals([string](Get-DvProp $spec 'legType'), 'speed', [StringComparison]::Ordinal) -and (Test-DvPairedSeekLook (Get-DvProp $spec 'look'))) {
+        # r16 (adversary pass 12 A1): an ABSENT legType is a speed leg too (Get-DvLegSpecShapeRefusal and Invoke-VenueLeg.ps1 read it so), judged by the member's
+        # presence, never its value: a PRESENT legType that is not exactly the string 'speed' (null, 'Speed', an array) still fails closed.
+        $legTypeMembers = @(Get-DvObjectMembersNamed $spec 'legType')
+        $readsLook = -not ($legTypeMembers.Count -eq 0 -or ($legTypeMembers.Count -eq 1 -and $legTypeMembers[0].Value -is [string] -and [string]::Equals($legTypeMembers[0].Value, 'speed', [StringComparison]::Ordinal)))
+        if ($readsLook -and (Test-DvPairedSeekLook (Get-DvProp $spec 'look'))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a paired-seek still leg: it grabs in-pass partner stills during Play, so its fps is capture-perturbed and never a measured matrix speed cell"
         }
         # r11 (adversary r10 pass 3 A1, A2): the name the set reached is bound to the bytes read. Every committed spec under legs/ is named <legId>.json (pinned by
@@ -3463,8 +3472,11 @@ function Get-DvMatrixRow {
         $row.note = 'a visual twin (capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
     }
     # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
-    if (Test-DvPairedSeekLook (Get-DvProp $Receipt 'look')) {
-        $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
+    # r16 (adversary pass 12 A2): every casing of `look` (an -AsHashtable receipt is case-sensitive and can hold two), so a dictionary and an object agree
+    foreach ($lookMember in @(Get-DvObjectMembersNamed $Receipt 'look')) {
+        if (Test-DvPairedSeekLook $lookMember.Value) {
+            $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
+        }
     }
     $display = Get-DvProp $Receipt 'display'
     if ($null -ne $display) {
@@ -7259,7 +7271,13 @@ function Test-DvReceiptValid {
     # Every file it lists must still be in <evidence>\paired-seek\contact-sheet\raw with its listed bytes, and a look.pairedSeekFrames verdict must be what
     # Get-DvPairedSeekVerdict -- the runner's own reader -- derives from them now, so a paired still deleted or replaced after collection cannot leave a
     # PASS/FAIL. (Production: the requested frames are the committed spec's, and a committed paired leg whose receipt has no block is incomplete.)
-    $pairedSeek = Get-DvProp (Get-DvProp $Receipt 'look') 'pairedSeek'
+    # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r16 (adversary pass 12 A2 sibling): look and look.pairedSeek are found in ANY letter case, as an object receipt resolves them,
+    # so a recased block in a ConvertFrom-Json -AsHashtable receipt (case-sensitive keys) is still checked; two casings of either member are ambiguous and fail closed.
+    $receiptLooks = @(Get-DvObjectMembersNamed $Receipt 'look')
+    $pairedMembers = @(foreach ($lookMember in $receiptLooks) { Get-DvObjectMembersNamed $lookMember.Value 'pairedSeek' })
+    if ($receiptLooks.Count -gt 1 -or $pairedMembers.Count -gt 1) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt names look, or look.pairedSeek, in more than one letter case, so no one paired block is the receipt''s') }
+    $pairedSeek = $null
+    if ($pairedMembers.Count -ge 1) { $pairedSeek = $pairedMembers[0].Value }
     # r8 (adversary r7 A1 / A2, Dot on #721 16:25:15Z): the paired-still CONTRACT -- how many stills, and which frames when listed -- is read from the
     # committed leg spec only, never from the receipt (r7 took receipt requestedFrames when the spec listed none, so a receipt naming one frame narrowed
     # validation to frame-00). Production: the spec committed at admission.headCommit. Offline test mode: the spec bytes the runner ran
