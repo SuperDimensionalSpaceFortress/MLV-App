@@ -2288,8 +2288,10 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # r10 (adversary-eadb2531.json A2): and the exit code such a why prints is the one this line publishes as wrapperRc: both are the same exited Process's ExitCode
     # (Update-QuietLeaseRequest's "rc=$($p.ExitCode)" or Get-LeaseBatchJobStop's, and Stop-QuietLease's [string]$p.ExitCode). The rc group of an exited why matches only
     # the line's own wrapperRc text ($wrcRx; nothing when wrapperRc is not one whole-number string), so "rc=5" beside wrapperRc "2" is no writer's line
+    # r12 (adversary-aec1ca1c.json A1): and only the text the writer prints for an Int32 ExitCode ([string] of an [int]: Test-AgentNumberText int), never a lexical number:
+    # "2147483648" (no Int32), "000" and "-0" (no [int] prints them) are no writer's wrapperRc, so the fixed lease-ended text, which has no rc group of its own, refuses them too
     $wrcText = Get-JsonRawStringMember $Line 'wrapperRc'
-    $wrcRx = $(if ($null -ne $wrcText -and $wrcText -cmatch '\A-?[0-9]{1,10}\z') { [regex]::Escape($wrcText) } else { '(?!)' })
+    $wrcRx = $(if ($null -ne $wrcText -and $wrcText -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wrcText 'int')) { [regex]::Escape($wrcText) } else { '(?!)' })
     if ($why -isnot [string]) { $ok = $false }
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why '' $ex
@@ -2395,7 +2397,17 @@ function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     # r10 (adversary-eadb2531.json A3): each one a value the writer writes (Write-LeaseBatchReceipt: ConvertTo-LeaseBatchReceiptB64 strings, the CurrentCulture name,
     # [Environment]::Version's text), read from the line's own text: base64 that decodes to whole code units, a culture this runtime builds under that name, a version
     foreach ($k in 'whyB64', 'gateExemptJobPatternB64', 'gateStageJobPatternB64') { if ($null -eq (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line $k))) { return $false } }
-    if ($null -eq (Get-AgentReceiptCulture $Rec $Line)) { return $false }
+    $cul = Get-AgentReceiptCulture $Rec $Line
+    if ($null -eq $cul) { return $false }
+    # r12 (adversary-aec1ca1c.json A3): and each published pattern is one the agent can RUN with, whatever the reason (a reason that names no job never reads them): the light
+    # pattern is the regex its Get-GateExemptClass builds ignoring case, and -GateStageJobPattern's validator refuses a blank pattern and one that does not compile. A
+    # pattern that does not compile under the published culture (the stage "(" never compiled when the id was outside the stage grammar) is no writer's line
+    $st = ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateStageJobPatternB64')
+    if ([string]::IsNullOrWhiteSpace($st)) { return $false }
+    try {
+        [void](Test-AgentRegexMatch (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateExemptJobPatternB64')) '' ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul)
+        [void](Test-AgentRegexMatch $st '' ([Text.RegularExpressions.RegexOptions]::None) $cul)
+    } catch { return $false }
     # r11 (adversary-e1b95135.json A5): and the version text exactly as [Version]::ToString writes it: each part a whole number with no leading zero ("00.00" is no writer's)
     (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,3}\z'
 }

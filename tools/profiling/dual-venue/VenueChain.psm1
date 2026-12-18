@@ -1326,10 +1326,13 @@ function Invoke-VenueBoundedRead {
         if ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0) {
             return [pscustomobject]@{ answered = $false; value = @(); error = "the caller's absolute end passed during the worker's setup; nothing was started" }
         }
+        # adversary-677afe0a.json A1: -TimeoutSec is measured on this clock, started before any sample, so no stall between a sample and the wait is ever granted again
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A5): and started BEFORE the worker, never after BeginInvoke. Started after it, a caller descheduled
+        # between the two found the worker done and an elapsed of ~0 on resuming, so a read window longer than -TimeoutSec (31 s under 30 s) was acted on, and the read's
+        # stamp (Read-VenueLeaseBatchReceipt) lowered a release by more than the bound. Every moment the worker can run lies on this clock now
+        $waitClock = [Diagnostics.Stopwatch]::StartNew()
         $async = $ps.BeginInvoke()
         if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
-        # adversary-677afe0a.json A1: -TimeoutSec is measured on this clock, started before any sample, so no stall between a sample and the wait is ever granted again
-        $waitClock = [Diagnostics.Stopwatch]::StartNew()
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
         # r13 (Grok G20 on #814): $endCut = the caller's end, not -TimeoutSec, set the wait (as the nightly's capCut), so the message reports the wait actually given
         $waitSec = $TimeoutSec; $endCut = $false
@@ -1495,6 +1498,10 @@ function Get-VenueJobResult {
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = $r.error } }
     $text = [string](@($r.value) -join "`n")
     if ($text -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; result = $null; error = $null } }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A4): a result that names a member twice (any object, any depth, ignoring case) is no result, as a
+    # receipt line that does is no record (Read-VenueLeaseBatchReceipt): ConvertFrom-Json keeps the LAST value, so "leaseStop": {"reason": "lease-end", "reason": "demoted"}
+    # read "demoted" and the stop took precedence over the lease's own receipt. VenueRawJson checks only the identity names. UNKNOWN, as an unparsable result is
+    if (Test-VenueJsonMemberNamedTwice $text) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'result.json names a member twice (or System.Text.Json cannot read it): no result' } }
     try { return [pscustomobject]@{ state = 'FOUND'; result = (ConvertFrom-VenueJsonRawIdentity -Text $text); error = $null } }
     catch { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = "result.json does not parse: $($_.Exception.Message)" } }
 }

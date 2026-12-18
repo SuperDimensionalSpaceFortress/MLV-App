@@ -593,7 +593,9 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
                       self.text)
         classify = self.code[self.code.index("function Get-GateExemptClass"):]
         classify = classify[:classify.index("\n}\n")]
-        self.assertIn("$JobId -match $GateExemptJobPattern", classify)
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A2): ignoring case through a regex built fresh under the current culture (PowerShell's
+        # -match cache keeps the culture of its first use)
+        self.assertIn("[regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($JobId)", classify)
         self.assertIn("$JobId -cmatch $GateStageJobPattern", classify)
         queued = self.code[self.code.index("function Invoke-QueuedJob"):]
         queued = queued[:queued.index("\n}\n")]
@@ -655,7 +657,8 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         helper = self.code[self.code.index("function Invoke-ExemptJobsDuringWait"):]
         helper = helper[:helper.index("\n}\n")]
         self.assertIn("$eid -eq $WaitingJobId", helper)
-        self.assertIn("-notmatch $GateExemptJobPattern", helper)
+        # r12 (adversary-aec1ca1c.json A2): the light pattern as Get-GateExemptClass matches it, never through the cached -notmatch
+        self.assertIn("if (-not [regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($eid)) { continue }", helper)
         self.assertIn("$null = Invoke-QueuedJob -Job $ej", helper)
         # The waiting job's holder is the wait's local: the helper must never release a slot.
         self.assertNotIn("Exit-HeavySlot", helper)

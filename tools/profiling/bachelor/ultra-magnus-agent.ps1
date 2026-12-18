@@ -3204,7 +3204,10 @@ function Get-GateExemptClass {
     # build-artifact staging steps), or $null (gated). Both classes skip the gate and the lease; only "light" may also run
     # from inside another job's gate-wait (Invoke-ExemptJobsDuringWait reads GateExemptJobPattern alone).
     param([Parameter(Mandatory = $true)][string]$JobId)
-    if ($JobId -match $GateExemptJobPattern) { return "light" }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A2): the ignore-case regex is built FRESH, under the culture this agent runs (and publishes as
+    # cultureName) now. PowerShell's -match keeps one compiled regex per pattern text, built under the culture of its FIRST use in the session: a session that had matched
+    # the pattern under tr-TR classified I-render gated under en-US, while the receipt said en-US. (The stage match below is case-sensitive: no culture enters it.)
+    if ([regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($JobId)) { return "light" }
     # STAGE-JOB-LEASE-EXEMPT-HARDENING-1 r2: stage = the immutable default grammar AND the effective pattern, so an override can only
     # NARROW. The load-time check on -GateStageJobPattern is a sampled guard; this AND is the bound that holds for any override.
     # r3: fail CLOSED. An empty or missing default grammar matches every id (-cmatch '' is true), which would leave the override alone deciding.
@@ -3222,7 +3225,8 @@ function Invoke-ExemptJobsDuringWait {
     foreach ($ej in $exemptJobs) {
         $eid = $ej.BaseName -replace '\.job$', ''
         if ($eid -eq $WaitingJobId) { continue }
-        if ($eid -notmatch $GateExemptJobPattern) { continue }
+        # r12 (adversary-aec1ca1c.json A2): a fresh ignore-case regex under the current culture, as Get-GateExemptClass (never the session's cached one)
+        if (-not [regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($eid)) { continue }
         if ($script:RecoveryQuarantine.ContainsKey($eid)) { continue }
         if (Get-JobRecoveryPending -JobId $eid) { continue }
         Add-AgentLogLine "heavy-slot-gate: maint-dispatch exempt job=$eid during gate-wait of job=$WaitingJobId waited=$([int]$WaitedSec)s"
@@ -4299,7 +4303,7 @@ function Write-LeaseBatchReceipt {
     # RECEIPT (item 5): one line per released batch lease, logs\lease-batch-<token>.jsonl. Logging never stops the agent.
     param([Parameter(Mandatory = $true)]$Batch, [string]$Reason, [string]$Why, $Stop)
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4): the line's shape is this writer's, never a caller's: an empty $PSDefaultParameterValues in
-    # this scope hides any the agent's caller set (ConvertTo-Json:EscapeHandling=EscapeNonAscii wrote "café" where the reader expects the printable "caf?", and
+    # this scope hides any the agent's caller set (ConvertTo-Json:EscapeHandling=EscapeNonAscii wrote "caf<U+00E9>" as its JSON escape where the reader expects the printable "caf?", and
     # ConvertTo-Json:AsArray wrapped the line in a JSON array no reader takes as one object). Windows PowerShell 5.1 has neither parameter, so they are not named
     $PSDefaultParameterValues = @{}
     $l = $Batch.lease

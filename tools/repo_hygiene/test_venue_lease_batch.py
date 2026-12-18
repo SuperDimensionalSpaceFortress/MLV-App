@@ -3987,8 +3987,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         got = self._r6_classes(rows)
         want = {f"rc[{t}]": ("LEASE_AGENT_ENDED" if self._r12_int32_text_oracle(t) else None) for t in texts}
         self.assertEqual({k: v for k, v in got.items() if v != want[k]}, {}, "the reader disagrees with the Int32-text oracle")
-        self.assertGreater(sum(1 for v in want.values() if v), 20)
-        self.assertGreater(sum(1 for v in want.values() if v is None), 20)
+        self.assertGreater(sum(1 for v in want.values() if v), 10)
+        self.assertGreater(sum(1 for v in want.values() if v is None), 30)
         foreign = ln("other-job", "job=foreign-a")
         files = {f"a1_then_genuine[{t}]": [ln("lease-ended", left, wrapperRc=t), foreign] for t in ("2147483648", "000", "-0")}
         files["ok_a1_first_line_answers"] = [ln("lease-ended", left, wrapperRc="1"), foreign]
