@@ -43,8 +43,11 @@ PARKED_NOTE_WIDTHS entry that fits) and docs/roadmap.md keeps the heading with o
 parked backlog. The tier is the single file's (render()), so docs/roadmap.md above that heading is the single file's text. `--check`
 then compares both files. Without --parked-out, an existing <out stem>-parked<out suffix> beside --out is used as the parked file
 (a split pair stays split); with none, the output is the single file it always was (the hub's untracked live copy). --out and
---parked-out must be distinct files with a relative path between them, and neither may be the --card-queue file (exit 2). Both
-files are written in place, or a failed write restores the old bytes and says which file, if any, it could not restore.
+--parked-out must be distinct files with a relative path between them, and neither may be the --card-queue file (exit 2). Every
+write, and every restore after a failed write, replaces the directory entry (_put: a temp file made exclusively in the output's own
+folder, fsynced, then os.replace), never writes through an existing file, so a hard link made to the --card-queue file between a check
+and the write cannot receive rendered bytes (r4 pass 7 A1). A failed write restores the old bytes and says which file, if any, it
+could not restore. The cost: another hard link to an output name keeps the OLD bytes (the name written is the renderer's).
 
 Single-writer contract (hub ruling, HUB-TICK 20261216T1900Z): ONE renderer process writes a docs/roadmap.md + docs/roadmap-parked.md
 pair at a time (the hub tick, or a lane in its own worktree). There is no lock. A second writer interleaving its reads and writes with
@@ -84,7 +87,9 @@ import hashlib
 import json
 import re
 import signal
+import stat
 import sys
+import tempfile
 import calendar
 from datetime import date, datetime, timedelta
 from fractions import Fraction   # exact instants: a rational number has no precision context to round in
@@ -752,10 +757,45 @@ def _is_queue(target: Path, queue: "Path | None") -> bool:
         return False
 
 
+def _put(target: Path, data: bytes) -> None:
+    """Make `target` hold exactly `data` by replacing the directory ENTRY, never by writing through the file the name points at (r4 pass 7
+    A1): `data` goes to a new temp file created exclusively (mkstemp: O_CREAT|O_EXCL) in target's own folder, is fsynced, and os.replace
+    swaps the name. A check of the name followed by an open of the name always leaves a window; a rename has none to exploit, because
+    whatever inode the old name reached (a hard link to the --card-queue file made a moment ago, say) is not written. The temp file is
+    removed on every failure path. The old file's permission bits are kept (a new file gets the process's default)."""
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".render_roadmap-", suffix=".tmp")
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(name, mode)
+        except OSError:
+            pass   # the permission bits are a courtesy; the bytes are the contract
+        os.replace(name, target)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
+
+
 def _write_all(files: list, queue: "Path | None" = None) -> None:
-    """Write every (shown path, resolved path, text) in place, or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7;
-    pass 4 A2, A3, A6, A7). In place, as the single-file write always was: no staging file, and a hard or symbolic link keeps pointing at
-    the written file. The paths are main()'s resolved ones, so the old bytes, the write and the restore act on the file behind a link: a
+    """Write every (shown path, resolved path, text), or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7; pass 4 A2,
+    A3, A6, A7). Each write and each restore is _put (r4 pass 7 A1): the directory entry is replaced, so a hard link to another file, the
+    queue included, is never written through (and another hard link to an output keeps the old bytes). The paths are main()'s resolved
+    ones, so the old bytes, the write and the restore act on the file behind a symbolic link: a
     dangling link's new target is removed on failure and the link itself is never unlinked. Before each write the file is checked against
     the outputs already written (an alias that only exists once they do) and against the `queue` file (resolved; r3 pass 6 A1), and a
     restore never writes into the queue either. When a write fails, or the run is interrupted, every file the
@@ -806,7 +846,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
             if _is_queue(target, queue):   # (r3 pass 6 A1) a hard link to the queue made after main()'s checks
                 raise _Collision("%s is the --card-queue file %s" % (files[i][0], queue))
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
-            target.write_bytes(data)
+            _put(target, data)
     except BaseException as exc:
         interrupts = [] if isinstance(exc, OSError) else [exc]   # an interrupt the handler could not hold (not the main thread)
         changed, unverified, foreign = [], [], []
@@ -823,7 +863,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
                         except FileNotFoundError:
                             pass
                     else:
-                        target.write_bytes(before)
+                        _put(target, before)
             except BaseException as again:   # an OSError, or an interrupt the handler did not hold: the others are still restored
                 if not isinstance(again, OSError):
                     interrupts.append(again)

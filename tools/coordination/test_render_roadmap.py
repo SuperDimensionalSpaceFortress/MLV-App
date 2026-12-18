@@ -2021,7 +2021,7 @@ class ParkedSplitTests(unittest.TestCase):
         before = (out.read_bytes(), parked.read_bytes())
         for failure in (PermissionError("denied (test)"), KeyboardInterrupt()):   # (pass 2 A3) an interrupt is restored too
             with self.subTest(failure=type(failure).__name__):
-                with mock.patch.object(Path, "write_bytes", self.failing_write(parked, failure)):
+                with mock.patch.object(render_roadmap, "_put", self.failing_write(parked, failure)):
                     if isinstance(failure, KeyboardInterrupt):
                         with self.assertRaises(KeyboardInterrupt):
                             self.cli_again_code(out, parked)
@@ -2034,8 +2034,9 @@ class ParkedSplitTests(unittest.TestCase):
 
     @staticmethod
     def failing_write(target: Path, failure: BaseException, restore_fails: Path = None):
-        """A Path.write_bytes that raises `failure` on the first write to `target` (and on every write to `restore_fails`)."""
-        real, state = Path.write_bytes, {"failed": False}
+        """A render_roadmap._put (the one write and restore seam) that raises `failure` on the first write to `target` (and on every
+        write to `restore_fails`)."""
+        real, state = render_roadmap._put, {"failed": False}
 
         def write_bytes(self_path, data):
             if self_path == restore_fails:
@@ -2053,7 +2054,7 @@ class ParkedSplitTests(unittest.TestCase):
         newer = self.board(152)
         newer["generated_utc"] = "2026-12-16T15:00:00Z"
         (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
-        real, calls = Path.write_bytes, []
+        real, calls = render_roadmap._put, []
 
         def write_bytes(self_path, data):
             calls.append(self_path)
@@ -2061,15 +2062,17 @@ class ParkedSplitTests(unittest.TestCase):
                 raise PermissionError("denied (test)")
             return real(self_path, data)
 
-        with mock.patch.object(Path, "write_bytes", write_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertNotIn("no output file was changed", err)
         # (r3 A6) the parked write failed before it changed a byte, so only the main file is named
         self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(out))
 
-    def test_a6_pass2_a_linked_output_is_written_through_the_link(self) -> None:
-        """r2 pass 2 A6: the single-file write updated the file behind a hard link; a replace would have cut the link."""
+    def test_a6_pass2_a_linked_output_is_replaced_not_written_through(self) -> None:
+        """r2 pass 2 A6 (superseded by r4 pass 7 A1, hub route rule E): the single-file write used to update the file behind a hard
+        link. A write through an existing name can reach a file that name was linked to a moment after the check (the queue), so the
+        output name is now REPLACED: it holds the render, and another hard link to the old file keeps the old bytes."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         published, out = Path(tmp.name) / "published.md", Path(tmp.name) / "roadmap.md"
@@ -2077,7 +2080,9 @@ class ParkedSplitTests(unittest.TestCase):
         os.link(published, out)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(render_roadmap.main(["--card-queue", str(FIXTURE), "--out", str(out)]), 0)
-        self.assertEqual(published.read_bytes(), render_roadmap.render(load_fixture()).encode("utf-8"))
+        self.assertEqual(out.read_bytes(), render_roadmap.render(load_fixture()).encode("utf-8"))
+        self.assertEqual(published.read_bytes(), b"old\n")
+        self.assertEqual(sorted(p.name for p in Path(tmp.name).iterdir()), ["published.md", "roadmap.md"], "no temp file left")
 
     def test_a7_pass2_an_empty_output_name_is_a_typed_refusal(self) -> None:
         """r2 pass 2 A7: '--out=' is Path('.'), and with_name() raised ValueError (a traceback, exit 1)."""
@@ -2248,7 +2253,7 @@ class ParkedSplitTests(unittest.TestCase):
         except (OSError, NotImplementedError) as exc:
             self.skipTest("no symlink here: %s" % exc)
         parked.write_bytes(b"old parked\n")
-        with mock.patch.object(Path, "write_bytes", self.failing_write(parked, PermissionError("denied (test)"))):
+        with mock.patch.object(render_roadmap, "_put", self.failing_write(parked, PermissionError("denied (test)"))):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2, err)
         self.assertIn("no output file was changed", err)
@@ -2259,7 +2264,7 @@ class ParkedSplitTests(unittest.TestCase):
     def interrupted(self, out: Path, parked: Path, restore_failure: BaseException) -> tuple:
         """The parked write stores the first 7 bytes of its text (a write cut off) then raises KeyboardInterrupt; the parked restore raises
         restore_failure; the main restore succeeds. (raised exception, stderr)."""
-        real, state = Path.write_bytes, {"parked": 0}
+        real, state = render_roadmap._put, {"parked": 0}
 
         def write_bytes(self_path, data):
             if self_path == parked:
@@ -2270,7 +2275,7 @@ class ParkedSplitTests(unittest.TestCase):
                 raise restore_failure
             return real(self_path, data)
         err = io.StringIO()
-        with mock.patch.object(Path, "write_bytes", write_bytes), contextlib.redirect_stderr(err), \
+        with mock.patch.object(render_roadmap, "_put", write_bytes), contextlib.redirect_stderr(err), \
                 self.assertRaises(KeyboardInterrupt) as raised:
             render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
         return raised.exception, err.getvalue()
@@ -2297,13 +2302,13 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
         before = (out.read_bytes(), parked.read_bytes())
-        real = Path.write_bytes
+        real = render_roadmap._put
 
         def write_bytes(self_path, data):
             if self_path == parked:
                 raise PermissionError("read-only (test)")
             return real(self_path, data)
-        with mock.patch.object(Path, "write_bytes", write_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertIn("no output file was changed", err)
@@ -2324,13 +2329,13 @@ class ParkedSplitTests(unittest.TestCase):
         code, out, parked, err = self.run_main(a)
         self.assertEqual(code, 0, err)
         b_main = render_roadmap.render_split(b)[0].encode("utf-8")
-        real = Path.write_bytes
+        real = render_roadmap._put
 
         def write_bytes(self_path, data):
             real(self_path, data)
             if self_path == parked:   # the other writer's main lands after this run's parked write
                 real(out, b_main)
-        with mock.patch.object(Path, "write_bytes", write_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertIn("changed after this run wrote it", err)
@@ -2454,7 +2459,7 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         (out.parent / "q.json").write_text(json.dumps(a), encoding="utf-8")
         b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
-        real = Path.write_bytes
+        real = render_roadmap._put
 
         def write_bytes(self_path, data):
             if self_path == parked and b"PARK-A" in data:   # A's parked write: B has finished first, then A's open is refused
@@ -2462,7 +2467,7 @@ class ParkedSplitTests(unittest.TestCase):
                 real(parked, b_parked)
                 raise PermissionError("sharing violation (test)")
             return real(self_path, data)
-        with mock.patch.object(Path, "write_bytes", write_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertEqual((out.read_bytes(), parked.read_bytes()), (b_main, b_parked))
@@ -2473,7 +2478,7 @@ class ParkedSplitTests(unittest.TestCase):
         output file was changed'; and a byte-identical file that could not be read back was reported CHANGED."""
         root = self.tmp_root()
         out, parked = root / "roadmap.md", root / "roadmap-parked.md"
-        real_write, real_read = Path.write_bytes, Path.read_bytes
+        real_write, real_read = render_roadmap._put, Path.read_bytes
 
         def write_bytes(self_path, data):   # case 1: main is created; the parked write is refused
             if self_path == parked:
@@ -2484,7 +2489,7 @@ class ParkedSplitTests(unittest.TestCase):
             if self_path == out and out.exists():   # once created, the main file cannot be read
                 raise PermissionError("read denied (test)")
             return real_read(self_path)
-        with mock.patch.object(Path, "write_bytes", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertIn("could not write", err)
@@ -2498,7 +2503,7 @@ class ParkedSplitTests(unittest.TestCase):
             calls["reads"] += self_path == parked
             return real_read(self_path)
         calls = {"reads": 0}
-        with mock.patch.object(Path, "write_bytes", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes2):
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes2):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertNotIn("CHANGED", err)
@@ -2512,7 +2517,7 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
         old_main, old_parked = out.read_bytes(), parked.read_bytes()
-        real, state = Path.write_bytes, {"parked": 0}
+        real, state = render_roadmap._put, {"parked": 0}
 
         def write_bytes(self_path, data):
             if self_path == parked:
@@ -2523,7 +2528,7 @@ class ParkedSplitTests(unittest.TestCase):
                 signal.raise_signal(signal.SIGINT)   # the second Ctrl+C, during the first restore
             return real(self_path, data)
         err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
-        with mock.patch.object(Path, "write_bytes", write_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(render_roadmap, "_put", write_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
             render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
         self.assertEqual(state["parked"], 2, "the second interrupt arrived during the parked restore")
         self.assertEqual((out.read_bytes(), parked.read_bytes()), (old_main, old_parked))
@@ -2648,7 +2653,7 @@ class ParkedSplitTests(unittest.TestCase):
         """r3 pass 6 A1: the alias check before each write compared the target only with the outputs already written. A hard link from an
         output name to the queue, made after main()'s identity checks (or after the backups), got the Markdown and the queue was lost.
         Every write first compares its target with the queue too; the outputs already written are rolled back."""
-        real_split, real_render, real_write = render_roadmap.render_split, render_roadmap.render, Path.write_bytes
+        real_split, real_render, real_write = render_roadmap.render_split, render_roadmap.render, render_roadmap._put
         for when in ("after the checks", "after the backups", "single file"):
             with self.subTest(when=when):
                 root = self.tmp_root()
@@ -2671,7 +2676,7 @@ class ParkedSplitTests(unittest.TestCase):
                     with mock.patch.object(render_roadmap, "render_split", split):
                         code, err = self.cli_again_code(out, parked)
                 elif when == "after the backups":
-                    with mock.patch.object(Path, "write_bytes", write_bytes):
+                    with mock.patch.object(render_roadmap, "_put", write_bytes):
                         code, err = self.cli_again_code(out, parked)
                 else:
                     with mock.patch.object(render_roadmap, "render", render):
@@ -2688,15 +2693,15 @@ class ParkedSplitTests(unittest.TestCase):
         root = self.tmp_root()
         out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
         out.write_bytes(b"OLD-M\n")
-        real_write = Path.write_bytes
+        real_put = render_roadmap._put
 
         def write_bytes(self_path, data):
             if self_path == parked:
                 self.link_to_queue(out)
-                real_write(q, b"")
+                q.write_bytes(b"")   # the test's own cut of the queue, not the renderer's write seam
                 raise PermissionError("denied (test)")
-            return real_write(self_path, data)
-        with mock.patch.object(Path, "write_bytes", write_bytes):
+            return real_put(self_path, data)
+        with mock.patch.object(render_roadmap, "_put", write_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2, err)
         self.assertEqual(q.read_bytes(), b"", "the queue is never restored into")
@@ -2724,6 +2729,111 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(self.cli_again_code(out, Path(parked))[0], 0)
         self.assertIn("Listed in [parking.md](parking.md)", out.read_text(encoding="utf-8"))
         self.assertEqual(self.cli_again_code(out, Path(parked), "--check")[0], 0)
+
+    @contextlib.contextmanager
+    def race_after(self, name: str, victim: Path, q: Path):
+        """Patch render_roadmap.<name> (an identity check or a content check) so that, right after it answers for `victim` the first time,
+        a second process that is not a renderer hard-links the queue to the victim's name; the answer is returned unchanged, as the
+        check saw it before the link (r4 pass 7 A1: a check by name, then an open by name, keeps a window between them)."""
+        real, state = getattr(render_roadmap, name), {"fired": False}
+
+        def checked(target, *rest):
+            result = real(target, *rest)
+            if Path(target) == victim and not state["fired"]:
+                state["fired"] = True
+                self.link_to_queue(victim)
+            return result
+        with mock.patch.object(render_roadmap, name, checked):
+            yield state
+
+    @contextlib.contextmanager
+    def write_then_fail(self, victim: Path):
+        """The write of `victim` lands in full, then raises PermissionError (so a rollback has `victim` to restore)."""
+        real, state = render_roadmap._put, {"failed": False}
+
+        def put(target, data):
+            real(target, data)
+            if Path(target) == victim and not state["failed"]:
+                state["failed"] = True
+                raise PermissionError("denied (test)")
+        with mock.patch.object(render_roadmap, "_put", put):
+            yield
+
+    @contextlib.contextmanager
+    def fail_before_write(self, victim: Path):
+        """The identity check of `victim` raises PermissionError the first time: every file before it was written, `victim` not."""
+        real, state = render_roadmap._is_queue, {"failed": False}
+
+        def checked(target, queue):
+            if Path(target) == victim and not state["failed"]:
+                state["failed"] = True
+                raise PermissionError("denied (test)")
+            return real(target, queue)
+        with mock.patch.object(render_roadmap, "_is_queue", checked):
+            yield
+
+    def test_r5_a1_a_hard_link_made_between_the_check_and_the_write_never_reaches_the_queue(self) -> None:
+        """r4 pass 7 A1: _is_queue (and _this_run_wrote) ran, then the output was opened by NAME; a hard link queue <-> output made by a
+        non-renderer process in between made the open write through to the queue, for the main write and for the rollback's restore, for
+        --out and for --parked-out. Every write and every restore now replaces the directory entry (a temp file in the same folder, then
+        os.replace), so the new name never reaches the inode behind the old one. The queue keeps its bytes in all four timings."""
+        for when in ("write", "restore"):
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(when=when, flag=flag):
+                    root = self.tmp_root()
+                    out, parked, q = root / "roadmap.md", root / "roadmap-parked.md", root / "q.json"
+                    victim = out if flag == "--out" else parked
+                    if when == "restore":
+                        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+                        q.write_text(json.dumps(self.board(12)), encoding="utf-8")
+                    old = {p: p.read_bytes() for p in (out, parked) if p.exists()}
+                    queue_before = q.read_bytes()
+                    if when == "write":
+                        with self.race_after("_is_queue", victim, q) as state:
+                            code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 0, err)
+                        self.assertNotEqual(victim.read_bytes(), queue_before, "the output holds the render")
+                    else:
+                        failing = self.write_then_fail(parked) if victim == parked else self.fail_before_write(parked)
+                        with failing, self.race_after("_this_run_wrote", victim, q) as state:
+                            code, err = self.cli_again_code(out, parked)
+                        self.assertEqual(code, 2, err)
+                        self.assertIn("no output file was changed", err)
+                        self.assertEqual({p: p.read_bytes() for p in old}, old, "both outputs are restored")
+                    self.assertTrue(state["fired"], "the second process got its window")
+                    self.assertEqual(q.read_bytes(), queue_before, "the queue keeps its bytes")
+                    self.assertFalse(os.path.samefile(victim, q), "the output is its own file, not the queue's")
+                    self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"], "no temp file left")
+
+    def test_r5_a1_the_single_file_write_is_closed_too(self) -> None:
+        """r4 pass 7 A1 sibling: the single file (no --parked-out) was written through the same open-by-name."""
+        root = self.tmp_root()
+        out, q = root / "roadmap.md", root / "q.json"
+        queue_before = q.read_bytes()
+        with self.race_after("_is_queue", out, q) as state:
+            code, err = self.bare(out)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(state["fired"])
+        self.assertEqual(q.read_bytes(), queue_before)
+        self.assertFalse(os.path.samefile(out, q))
+
+    def test_r5_a1_a_write_that_fails_leaves_no_temp_file_and_the_old_bytes(self) -> None:
+        """r4 pass 7 A1 route: the temp file is removed on every failure path (a failed os.replace, a failed write)."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        before = (out.read_bytes(), parked.read_bytes())
+        for seam in ("replace", "fsync"):
+            with self.subTest(seam=seam):
+                real = getattr(os, seam)
+
+                def failing(*args, real=real, **kwargs):
+                    raise PermissionError("denied (test)")
+                with mock.patch.object(render_roadmap.os, seam, failing):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
 
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
