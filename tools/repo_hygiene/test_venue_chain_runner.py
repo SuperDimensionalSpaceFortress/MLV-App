@@ -1776,7 +1776,7 @@ $global:ParseMemo = @{}
     $script:SweepOrigParse = ${function:ConvertTo-VenueGeneratorContract}
     # the fake reader: answers after its row's read time on the fake clock, or gives up at its bound / its absolute end (whichever is sooner), as the native reader does
     Set-Item function:script:Read-VenueLegSpecBytesWithin {
-        param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0)
+        param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '')
         $fc = $global:FC; $i = [int]$fc.i; $fc.i = $i + 1; $fc.cur = $i
         $na = $(if ($null -eq $NotAfterUtc) { $null } else { ([datetime]$NotAfterUtc - $fc.w0).TotalSeconds })
         # r4 (adversary pass 6 A2): mono = the read carries a monotonic end that has not passed yet (a real Stopwatch instant: the fake clock does not move it)
@@ -2016,7 +2016,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
     $a = & $m { param($planned)
         $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null
         $orig = ${function:Read-VenueLegSpecBytesWithin}
-        Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) $global:Opened.Add([IO.Path]::GetFileName($Path)); $mono = @{}; if ($MonoEndTimestamp) { $mono['MonoEndTimestamp'] = $MonoEndTimestamp }; & $orig -Path $Path -BoundSec $BoundSec -NotAfterUtc $NotAfterUtc @mono }.GetNewClosure()
+        Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') $global:Opened.Add([IO.Path]::GetFileName($Path)); $mono = @{}; if ($MonoEndTimestamp) { $mono['MonoEndTimestamp'] = $MonoEndTimestamp }; & $orig -Path $Path -BoundSec $BoundSec -NotAfterUtc $NotAfterUtc @mono }.GetNewClosure()
         try { @(Get-VenueGeneratorShaArgs -PlannedLegType $planned) } finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig } } ([string]$row.planned)
     $res.Add([pscustomobject]@{ args = @($a); opened = @($global:Opened) })
 }
@@ -2393,7 +2393,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { $global:FC.walls += 1; $r = [datetime]$global:FC.w; "
                 "if ($global:FC.walls -eq 1) { $global:FC.w = $global:FC.w0.AddSeconds($global:FC.step) }; $r } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
-                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
                 "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(10) } "
                 "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
@@ -2486,6 +2486,96 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 else:
                     self.assertEqual(res["state"], "OK", res)
 
+
+    def test_vpgvp1_r13_46688500_a1_a_pause_inside_the_rooms_second_wall_reading_starts_no_step_after_the_cap(self) -> None:
+        """adversary pass 46688500 A1 (blocker, introduced by r13's second wall reading): the room judged expiry and what was left on the elapsed reading taken BEFORE
+        its second wall reading, so a caller paused inside that reading was granted a read, a parse or the digest after its cap. The room now reads the elapsed clock
+        once more after the second wall reading and judges on it. Swept on the load's fake clock (cap 30 s, the caller's end 90 s away): the elapsed clock jumps to
+        0, 15, 29.9, 30.1 or 45 s inside the FIRST room's second wall reading. Exact oracle: a jump at or past the cap starts no read and is the cap's timeout; a
+        smaller one loads every file."""
+        jumps = (0.0, 15.0, 29.9, 30.1, 45.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($jump in @(" + ", ".join(repr(j) for j in jumps) + ")) { "
+                "$s = & $m { param($jump) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ m = 0.0; w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); jump = [double]$jump; walls = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; if ($global:FC.walls -eq 2) { $global:FC.m = $global:FC.jump }; $global:FC.w0 } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $jump; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(jumps))
+        for jump, res in zip(jumps, got):
+            with self.subTest(jump_s=jump):
+                if Fraction(jump).limit_denominator(1000) >= 30:
+                    self.assertEqual(res["reads"], 0, f"a read started after the cap the room's last reading saw: {res}")
+                    self.assertTrue(res["timeout"], res)
+                    self.assertFalse(res["deadline"], f"a cap-bound stop (the deadline 88 s away) was labelled the deadline's: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+
+    def test_vpgvp1_r13_46688500_a4_a2_a_wall_end_seen_passed_before_the_granted_end_labels_the_stop(self) -> None:
+        """adversary pass 46688500 A4 (major, introduced): a room that had run out took its label from the room granted earlier (the cap's), even when the SAME
+        judgement's wall readings put the caller's deadline at or before that granted end (a forward step seen while the cap was live): a deadline stop was the
+        cap's (chain exit 2, not 3). The sticky room now names the deadline when this judgement's deadline end is at or before the granted end (a tie is the
+        wall's). Swept on the load's fake clock: a cap-bound room is granted (cap 30 s, the caller's end 90 s away, 2 s reserve); after the first read the room
+        reads elapsed 29.9 s, the wall clock stepped to s seconds after the start, then elapsed 30.1 s, for s = 10, 60, 87, 89, 92, 120. Exact oracle: the stop is
+        the deadline's exactly when 29.9 + (90 - s) - 2 <= 30. A2 (the same-snapshot rollback; a clock step inside one bracket cannot be scheduled from a test:
+        pinned on the code): the label's wall estimate is never below the first wall reading."""
+        steps = (10.0, 60.0, 87.0, 89.0, 92.0, 120.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(s) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; armed = $false; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { if ($global:FC.armed) { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.9 } else { 30.1 } } else { 0.0 } }; "
+                "utcNow = { if ($global:FC.armed) { $global:FC.w0.AddSeconds($global:FC.s) } else { $global:FC.w0 } } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; $global:FC.armed = $true; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=st):
+                self.assertTrue(res["timeout"], f"a room past its granted end answered: {res}")
+                self.assertEqual(res["reads"], 1, res)
+                by_deadline = Fraction(299, 10) + (90 - Fraction(st).limit_denominator(1000)) - 2 <= 30
+                self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        self.assertIn("long wallEst = left > 0 ? wallNow : Math.Max(wall1, wall1 + (wall2 - wall1) / 2);", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a6_a_contract_path_through_a_link_is_refused_by_the_preflight(self) -> None:
+        """adversary pass 2d0dc447 A6 (major, introduced; = 47e72337 A4): the preflight read the generator contract through a FileStream, which follows links, while
+        the leg holds the same files with OpenNoFollow and refuses a path through a reparse point (DVE_GENERATOR_CHANGED), so a contract file reached through a
+        link passed the preflight and the leg refused it after the probe, the claim or the lease. The contract reads now open each file the way the leg does
+        (-NoFollowRoot: no link followed from the volume's root down). Rows: a file reached through a junction (FAILED), the same file by its plain path (OK),
+        and through the junction without -NoFollowRoot (OK: a spec read, which the leg reads by name too, keeps following)."""
+        root = self.case / "r13-a6"
+        real = root / "real" / "sub"
+        real.mkdir(parents=True)
+        (real / "gen.ps1").write_text("param()\n", encoding="utf-8")
+        got = self.preflight(
+            f"$j = New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'; $o = [ordered]@{{}}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -BoundSec 10 -NoFollowRoot '{root}'; $o['link'] = $r.state; $o['linkWhy'] = [string]$r.error; "
+            f"$o['plain'] = (Read-VenueLegSpecBytesWithin -Path '{real / 'gen.ps1'}' -BoundSec 10 -NoFollowRoot '{root}').state; "
+            f"$o['followed'] = (Read-VenueLegSpecBytesWithin -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -BoundSec 10).state; "
+            "[pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertEqual(got["link"], "FAILED", got)
+        self.assertIn("link", got["linkWhy"], got)
+        self.assertEqual(got["plain"], "OK", got)
+        self.assertEqual(got["followed"], "OK", got)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        load = native[native.index("function Get-VenueGeneratorContractSet {"):native.index("function Get-VenueGeneratorContractDigest {")]
+        self.assertIn("-MonoEndTimestamp $r.monoEnd -NoFollowRoot $noFollow", load)
+        self.assertIn("if ($k -cne 'smokeRunner') {", load)
 
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
@@ -2865,7 +2955,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
                 "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
-                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "$global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp); "
                 "[pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (sweep)'; identity = ''; byDeadline = $false } }; "
                 "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
@@ -2901,7 +2991,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; back = [double]$back; mode = $mode; done = $false }; "
                 "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
-                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "if (-not $global:FC.done) { $global:FC.done = $true; $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp - $global:FC.back) }; "
                 "if ($global:FC.mode -ceq 'FAILED') { [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (r7 sweep)'; identity = ''; byDeadline = $false } } "
                 "else { [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } } }; "
@@ -2945,7 +3035,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 # reading is call 3 with an end and call 2 without one
                 "if ($global:FC.walls -eq $(if ($null -ne $na) { 3 } else { 2 })) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
-                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "$global:FC.reads += 1; if ($global:FC.reads -eq 1) { $global:FC.m = 9.0; $global:FC.w = $global:FC.w0.AddSeconds(9.0) }; "
                 "[pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
                 "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $global:FC.w0.AddSeconds([double]$na) }) } "
@@ -3162,7 +3252,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
                 "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; reads = 0; work = 0 }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
                 "$global:FCo = @{ read = ${function:Read-VenueLegSpecBytesWithin}; parse = ${function:ConvertTo-VenueGeneratorContract}; sha = ${function:Get-VenueLegSpecSha256} }; "
-                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "$res = & $global:FCo.read -Path $Path -BoundSec 30 -MonoEndTimestamp 0; "
                 "if ($global:FC.reads -eq 0) { $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp) }; $global:FC.reads++; $res }; "
                 "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes) $global:FC.work++; & $global:FCo.parse -Path $Path -Bytes $Bytes }; "
