@@ -114,7 +114,8 @@ public static class VenueLegSpecNative {
         Bound b = new Bound(0L, capMs, wallEndMs > 0 ? wallBase + wallEndMs * TimeSpan.TicksPerMillisecond : 0L,
             () => next() * freq / 1000L, () => wallBase + next() * TimeSpan.TicksPerMillisecond, ms => { armedAt = next(); armMs = ms; });
         bool over = b.Over();
-        return new long[] { over ? 1L : 0L, b.WallFirst ? 1L : 0L, armMs <= 0 ? -1L : armedAt + armMs };
+        // (r10 fix 1: and the timeline when Over answered, so a caller checks the answer against both ends as of that instant)
+        return new long[] { over ? 1L : 0L, b.WallFirst ? 1L : 0L, armMs <= 0 ? -1L : armedAt + armMs, t };
     }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {
@@ -158,20 +159,30 @@ public static class VenueLegSpecNative {
         // r9 fix 1 (adversary a4991426 A3): set when the bound was first seen over on the wall end ALONE (the cap still ahead at that look); sticky like expired
         volatile bool wallFirst;
         public bool WallFirst { get { return wallFirst; } }
-        // r10 (adversary 6c007f2d A1): the WALL is read FIRST and the cap AFTER it. A wall end seen passed while the cap is still ahead at the LATER sample really came
-        // first (the wall's end is at or before the first sample, the cap's after the second); r9 read the cap first, so a pause between the two samples named the
-        // wall end on a stale cap sample. Both seen at one look claims no order.
-        public bool Over() {
-            if (expired) { return true; }
-            bool wallOver = notAfter > 0 && wall() >= notAfter;
-            bool capOver = ElapsedMs(mono()) >= capMs;
-            if (capOver || wallOver) { if (wallOver && !capOver) { wallFirst = true; } expired = true; return true; }
-            return false;
+        // r10 fix 1 (adversary 6c007f2d A1, then 0819556b A1, A2): ONE look at both ends, judged as of its LAST read. Any order of one wall and one cap read leaves the
+        // first of them stale by the pause between them (r9 read the cap first, r10 the wall first: either answered not-over after an end had passed). The look reads
+        // the monotonic clock, the wall, and the monotonic clock again: the cap is judged at that last read, and the wall end too, its sample moved on by the whole
+        // bracket (the wall read is inside it), so a look that answers not-over saw neither end passed as of its last read. Every look LATCHES what it saw (expired,
+        // and WallFirst), Over and LeftMs alike, so a wall end LeftMs saw is never lost to a wall clock stepped back before the next look (0819556b A2). WallFirst is
+        // claimed only when the wall end, placed as LATE as the bracket allows, is still before the cap's end.
+        double Look() {
+            if (expired) { return 0; }
+            long m1 = mono(); long w = wall(); long m2 = mono();
+            double at = ElapsedMs(m2);
+            double width = at - ElapsedMs(m1);
+            double capLeft = capMs - at;
+            double wallRaw = notAfter > 0 ? (notAfter - w) / (double)TimeSpan.TicksPerMillisecond : double.PositiveInfinity;
+            double wallLeft = wallRaw - width;
+            if (capLeft <= 0 || wallLeft <= 0) {
+                if (wallLeft <= 0 && at + wallRaw < capMs) { wallFirst = true; }
+                expired = true; return 0;
+            }
+            return Math.Min(capLeft, wallLeft);
         }
+        public bool Over() { return Look() <= 0; }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            double left = capMs - ElapsedMs(mono());
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - wall()) / (double)TimeSpan.TicksPerMillisecond); }
+            double left = Look();
             // (a fraction of a ms left is a 1 ms slice, still ended at the cap by the timer: only no room at all is 0)
             return left <= 0 ? 0 : (int)Math.Max(1.0, Math.Min((double)int.MaxValue, Math.Floor(left)));
         }
@@ -571,6 +582,10 @@ function Import-VenueLegSetPlanHostWithin {
                 # module published over the earlier host left that host's commands in place for the plan, and this load answered LOADED
                 $hostLacks = @(@($script:VenueLegSetPlanHostCommands) | Where-Object { -not $mod.ExportedFunctions.ContainsKey($_) })
                 if ($hostLacks.Count -gt 0) { throw "the module does not export $($hostLacks -join ', ')" }
+                # r10 fix 1 (adversary 0819556b A5, A4 alias variant): the host exports FUNCTIONS only. An alias it exports wins a module-qualified call over the function
+                # of that name (so the checked function was not the command the planner ran) and is left behind by Remove-Module on a rollback.
+                $hostExtra = @(@($mod.ExportedAliases.Keys) + @($mod.ExportedCmdlets.Keys) + @($mod.ExportedVariables.Keys) | Where-Object { $_ })
+                if ($hostExtra.Count -gt 0) { throw "the module exports more than functions ($($hostExtra -join ', '))" }
                 # (r9 fix 1, adversary a4991426 A5: the host this publication replaces, re-published if this one is taken back)
                 $prevHost = @(Get-Module -Name 'DvLegSetPlanHost') | Select-Object -Last 1
                 # r10 (adversary 6c007f2d A5): every function this publication will overwrite, as it is NOW (a caller's own function included), put back if it is taken back
@@ -581,7 +596,7 @@ function Import-VenueLegSetPlanHostWithin {
                 $globalView = New-Module -Name 'VenueLegSpecGlobalView' -ScriptBlock { } -ReturnResult:$false
                 foreach ($fnName in @($mod.ExportedFunctions.Keys)) {
                     $fnNow = & $globalView { param($n) Get-Item -LiteralPath ('Function:\' + $n) -ErrorAction Ignore } $fnName
-                    $prevFns[$fnName] = $(if ($null -ne $fnNow) { [pscustomobject]@{ ModuleName = [string]$fnNow.ModuleName; ScriptBlock = $fnNow.ScriptBlock } } else { $null })
+                    $prevFns[$fnName] = $(if ($null -ne $fnNow) { [pscustomobject]@{ ModuleName = [string]$fnNow.ModuleName; ScriptBlock = $fnNow.ScriptBlock; Options = $fnNow.Options } } else { $null })
                 }
                 # r8 pass 2 (adversary 6bd99af6 A3): asked again after the decode and the construction, right before the GLOBAL publication: a load that became late
                 # here is never published. r10 (adversary 6c007f2d A12): and NOTHING runs between this look and the publication (the lookups above ran before it)
@@ -608,7 +623,8 @@ function Import-VenueLegSetPlanHostWithin {
                 foreach ($fnName in @($prevFns.Keys)) {
                     $fnWas = $prevFns[$fnName]
                     if ($null -ne $fnWas -and -not [string]::Equals([string]$fnWas.ModuleName, 'DvLegSetPlanHost', [StringComparison]::Ordinal)) {
-                        try { Set-Item -LiteralPath ('Function:\global:' + $fnName) -Value $fnWas.ScriptBlock -Force -ErrorAction Stop } catch { }
+                        # (r10 fix 1, adversary 0819556b A4: with the options it had, ReadOnly or Constant included)
+                        try { Set-Item -LiteralPath ('Function:\global:' + $fnName) -Value $fnWas.ScriptBlock -Options $fnWas.Options -Force -ErrorAction Stop } catch { }
                     }
                 }
             }

@@ -1401,7 +1401,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: the cap is still monotonic, counted from a fixed Stopwatch TIMESTAMP -- the caller's clock start,
         # or the bound's own construction -- never from a stopwatch a caller could stop)
         self.assertIn("System.Diagnostics.Stopwatch.GetTimestamp", bound)
-        self.assertIn("ElapsedMs(mono()) >= capMs", bound)
+        self.assertIn("double capLeft = capMs - at;", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
@@ -1470,9 +1470,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: still sticky; r10 reads the wall end BEFORE the cap, so WallFirst is set only when it really came first)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool wallOver = notAfter > 0 && wall\(\) >= notAfter;\s*"
-                                r"bool capOver = ElapsedMs\(mono\(\)\) >= capMs;\s*if \(capOver \|\| wallOver\) \{[^\n]*expired = true; return true; \}")
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: still sticky; r10 judges both ends in ONE latching look, as of its last read)
+        self.assertRegex(bound, r"double Look\(\) \{\s*if \(expired\) \{ return 0; \}\s*long m1 = mono\(\); long w = wall\(\); long m2 = mono\(\);")
+        self.assertRegex(bound, r"if \(capLeft <= 0 \|\| wallLeft <= 0\) \{[^}]*\}\s*expired = true; return 0;")
+        self.assertRegex(bound, r"public bool Over\(\) \{ return Look\(\) <= 0; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ Over\(\); expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
