@@ -2620,8 +2620,13 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # ---------------------------------------------------------------- VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8)
     SUPP_REREAD_LINE = "    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline\n"
 
+    # r2 (adversary pass 2 A6): the end state and the chain log cannot see a claim taken and released silently inside the TIMEOUT branch, so the copied VenueChain.psm1 counts
+    # every claim attempt. Invoke-VenueClaimAttempt is the one place a claim file is written (the ticketless and the ticketed Request-VenueClaim both reach it).
+    CLAIM_ATTEMPT_ANCHOR = "        [string]$ClaimDir = '', [int]$OwnerPid = $PID)\n    $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir\n"
+    CLAIM_ATTEMPT_COUNTER = "    if ($env:VC_TEST_CLAIM_ATTEMPTS) { [IO.File]::AppendAllText($env:VC_TEST_CLAIM_ATTEMPTS, \"$Venue`n\") }\n"
+
     def multi_mutated_runner(self, edits: list[tuple[str, str]]) -> Path:
-        """The real runner with each (old, new) applied once (each anchor must occur exactly once)."""
+        """The real runner with each (old, new) applied once (each anchor must occur exactly once), beside a VenueChain.psm1 copy that counts every claim attempt."""
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         for old, new in edits:
@@ -2629,11 +2634,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             text = text.replace(old, new)
         copy_with_siblings(RUNNER, d)
         (d / RUNNER.name).write_text(text, encoding="utf-8")
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        self.assertEqual(vtext.count(self.CLAIM_ATTEMPT_ANCHOR), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(self.CLAIM_ATTEMPT_ANCHOR, self.CLAIM_ATTEMPT_ANCHOR + self.CLAIM_ATTEMPT_COUNTER), encoding="utf-8")
         return d / RUNNER.name
 
-    def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
+    def supp_reread_run(self, runner: Path, label: str) -> tuple[list[dict], list[str]]:
+        """One chain run of the re-read rows: the end-state and chain-log checks, then (supplementary rows, the venue of every claim attempt in order)."""
         rd = self.case / f"lane-REREAD-{label}"
-        r = self.run_chain(rd, [self.specs[0]], runner=runner)
+        attempts = self.case / f"claim-attempts-{label}.log"
+        r = self.run_chain(rd, [self.specs[0]], runner=runner, env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(attempts)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "a supplementary leg ran on a re-read that never answered")
         self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "ultra-magnus was probed on a re-read that never answered")
@@ -2643,7 +2654,41 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual([l for l in log if "SUPPLEMENTARY_CLAIM_" in l or ("CLAIM" in l and "ultra-magnus" in l and "SUPPLEMENTARY_SKIPPED" not in l)], [], log)
         sup = chain_result(r.stdout)["supplementary"]
         self.assertGreaterEqual(len(sup), 1, r.stdout)
+        return sup, (attempts.read_text(encoding="utf-8").split() if attempts.exists() else [])
+
+    def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
+        sup, attempts = self.supp_reread_run(runner, label)
+        # r2 (adversary pass 2 A6): no ultra-magnus claim was even attempted; the Bachelor leg's own claim is the control that the counter is wired
+        self.assertIn("bachelor", attempts, f"the claim-attempt counter never fired, so it proves nothing: {attempts}")
+        self.assertNotIn("ultra-magnus", attempts, f"an ultra-magnus claim was attempted on a re-read that never answered: {attempts}")
         return sup
+
+    def test_supp_reread_rows_see_a_claim_taken_and_released_inside_the_timeout_branch(self) -> None:
+        """Adversary pass 2 A6 (introduced minor): a ticketless ultra-magnus claim taken and released at once inside the TIMEOUT branch leaves no claim file and no chain-log
+        line, so the end-state and log checks pass on it. The claim-attempt counter sees it. Seam: the cap is cut to 1 s and the re-read stalls 6 s (SPEC_READ_TIMEOUT)."""
+        timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
+        silent = (timeout_branch + "        $q6 = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
+                  "if ($q6.granted) { $null = Release-VenueClaim -Venue $suppVenue -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }\n")
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")),
+                                         (timeout_branch, silent)])
+        sup, attempts = self.supp_reread_run(mut, "a6-silent-claim")   # the end-state and chain-log checks cannot see it
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+        self.assertIn("ultra-magnus", attempts, f"the counter missed a claim taken and released inside the TIMEOUT branch: {attempts}")
+        self.assertIn("bachelor", attempts, attempts)
+
+    def test_supp_reread_open_a1_wall_cut_then_a_late_resume_is_still_read_as_a_full_cap_wait(self) -> None:
+        """PINNED RESIDUAL, OPEN A1 (adversary-15b360c5.json, introduced=true major; base 8c6e586b gives the same answer on this input). The native wait is cut by the wall-clock
+        end, the clock is restored, and the caller resumes only after its Stopwatch passed the cap: every measurement outside the native reader reads that as a whole-cap wait,
+        so the re-read is still SPEC_READ_TIMEOUT. Only the reader knows which end stopped it: VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 (#1107) adds that signal
+        (byDeadline). When it lands, classify on it and flip this row to DEADLINE_NEAR. Seam: cap 1 s, a wall end 0.3 s out for the read, restored, then a 1.5 s late resume."""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddMilliseconds(300)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
+                                          + "    $deadline = $dvSaved; [Threading.Thread]::Sleep(1500)\n")])
+        sup = self.supp_reread_rows(mut, "a1-late-resume")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")},
+                         f"OPEN A1 changed: if this is now DEADLINE_NEAR, A1 is closed; flip the row and close A1 in the card: {sup}")
 
     def test_supp_reread_cut_by_the_wall_clock_end_is_the_deadline_class(self) -> None:
         """PR #1000 pass-7 A8: the supplementary re-read classified a TIMEOUT by its original bound only, so a re-read handed the full 30 s cap and then cut early by the
