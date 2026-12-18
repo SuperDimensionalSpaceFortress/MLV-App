@@ -212,17 +212,17 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "[ValidateRange(0, 3600000)]",
     "[int]$WaitMilliseconds = 240000",
     ")",
+    # r4 (adversary r3 pass 3 A1, A4): one call judges a whole batch. Each child's verdict is a wait that began by its own
+    # deadline on the monotonic launch Clock (no wall-clock ExitTime); an overdue child is killed as its wait ends, and the job
+    # log has the timeout and the kill outcome (r3 pass 2 A6) before any child's grace, drain or read wait.
+    "$kids = @($Child)",
+    "$kills = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; $kill = ''; if (-not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)))) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; Write-Host \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\" }; $kill })",
+    "for ($i = 0; $i -lt $kids.Count; $i++) {",
+    "$Child = $kids[$i]",
     "$process = $Child.Process",
-    # r3 pass 2 A1: a child that exited after its budget, but before it was collected, timed out too.
-    "$timedOut = -not $process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - [long]$Child.Clock.ElapsedMilliseconds)) -or ($process.ExitTime -and ($process.ExitTime - $process.StartTime).TotalMilliseconds -gt $WaitMilliseconds)",
+    "$timedOut = [bool]$kills[$i]",
     "$note = ''",
-    "if ($timedOut) {",
-    "$kill = 'kill=requested'",
-    "try { $process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }",
-    # r3 pass 2 A6: the job log has the timeout and the kill outcome before the two grace waits.
-    "Write-Host \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill\"",
-    "$note += \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $kill exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))\"",
-    "}",
+    "if ($timedOut) { $note = \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $($kills[$i]) exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))\" }",
     "$drained = $false",
     "try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
     "$drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
@@ -233,7 +233,8 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "if ($note) { Write-Host $note }",
     "$box = [hashtable]::Synchronized(@{})",
     "$watch = [Diagnostics.Stopwatch]::StartNew()",
-    "$reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $LogPath, $Box, $Watch) try { if ($Note) { [IO.File]::WriteAllText($Path, \"$Note`n\"); if ($LogPath) { [IO.File]::AppendAllText($LogPath, \"$Note`n\") } } } catch { $Box.Note = \"note=unwritten($($_.Exception.GetBaseException().Message))\" }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open(\"$Path.$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box[\"$stream-fault\"] = \"$stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding).AddArgument($note).AddArgument($LogPath).AddArgument($box).AddArgument($watch)",
+    # r4 (A3): the note file and the suite log each get their own try; (A5) the reader closes the spools it was handed.
+    "$reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $LogPath, $Box, $Watch) foreach ($target in @($Path, $LogPath) -ne '') { if ($Note) { try { [IO.File]::AppendAllText($target, \"$Note`n\") } catch { $Box.Note += \"note=unwritten($($_.Exception.GetBaseException().Message)) \" } } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open(\"$Path.$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box[\"$stream-fault\"] = \"$stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; foreach ($sink in $Box.Close) { $sink.Dispose() } }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding).AddArgument($note).AddArgument($LogPath).AddArgument($box).AddArgument($watch)",
     "$pending = $reader.BeginInvoke()",
     # r3 pass 2 A3: the caller waits only for what is left of the read deadline on the reader's own clock.
     "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)",
@@ -241,13 +242,15 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     # r3 pass 1 A1 / pass 2 A4: the spools stay open (shared for reading only) until the read is over; never while it runs on.
     "$closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0",
     "$done = $box.Done",
-    "if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }",
+    # r4 (A5): with every pump closed the sinks go to the reader too; whichever of the two sees the read done closes them.
+    "if ($closed) { $box.Close = $Child.Sinks; if ($null -ne $box.Done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } }",
     # r3 (adversary r2 A1): an unwritten note, an unreadable spool or an unfinished or late read makes the result incomplete.
     "$faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { \"spool=read-timeout(readMs=$ReadMilliseconds)\" } elseif ($done -gt $ReadMilliseconds) { \"spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)\" }) | Where-Object { $_ })",
     "if ($faults.Count -ne 0) { $drained = $false; $note = \"$note $($faults -join ' ')\".Trim() }",
     "$combined = \"$($box['stdout'])$($box['stderr'])\"",
     "if ($note) { $combined += \"`n$note`n\" }",
-    "return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
+    "[pscustomobject]@{ Name = $Child.Name; ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
+    "}",
     "}",
     "foreach ($shard in $myShards) {",
     "$shardOutput = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $shard.Name)",
@@ -324,19 +327,19 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$attempt = (($batch - 1) * $stressBatchSize) + $run",
     "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
     # Adversary r2 pass 2 A2: a launch that fails stops the batch's launches; the children already started are still waited on.
-    "try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name)) } catch { $batchFailures += \"$($name):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\"; Add-Content -Path $suiteOutput -Value \"STRESS-START-FAILED $($batchFailures[-1])\" -ErrorAction Continue; break }",
+    "try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name)) } catch { $batchFailures += \"$($name):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\"; break }",
     "}",
-    "foreach ($stress in $stressProcesses) {",
-    "$stressResult = Wait-BoundedPipelineChild -Child $stress -LogPath $suiteOutput",
+    # r4 (A4, A2): the batch is judged in one call, and nothing before it writes a file (STRESS-ABORT carries a launch failure).
+    "foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses -LogPath $suiteOutput) {",
     "$stressOutput = $stressResult.Output",
     "$stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { \"$($stressResult.ExitCode)-undrained\" })",
-    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
     "Add-Content -Path $suiteOutput -Value $stressOutput",
-    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
     "Write-Output $stressOutput",
     "$stressAchievedAttempts++",
     "if ($stressExit -ne 0) {",
-    "$batchFailures += \"$($stress.Name):$stressExit\"",
+    "$batchFailures += \"$($stressResult.Name):$stressExit\"",
     "}",
     "}",
     "if ($batchFailures.Count -ne 0) {",
@@ -1122,7 +1125,10 @@ PWSH = shutil.which("pwsh")
 # r3: re-pinned for the same runner's r3 shape in the Display parity step (bounded spool read in its own runspace, note
 # before the read, incomplete on an unreadable spool, spools closed on a failed launch; adversary r2 A1-A4). Same filter,
 # same 900 s bound, a few milliseconds of added work per child, so the seeds are not re-measured.
-PART_JOB_SHA256 = "1438b828fa7c14962447857cd5283347fedc38974326664bff357635ea1a9c6b"
+# r4: re-pinned for the runner's r4 shape in the Display parity step (monotonic verdict with no wall-clock ExitTime, batch
+# judging, a try per note write, the reader closing late spools; adversary r3 pass 3 A1-A5). The parity step passes one
+# child, so it does the same waits in the same order as r3; the seeds are not re-measured.
+PART_JOB_SHA256 = "a090a6952815815a244a83ade64ec4c90c30641af88d26145bf0c2bccef1c64a"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
