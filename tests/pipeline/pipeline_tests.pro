@@ -12,7 +12,7 @@ isEmpty(MLV_SHA): MLV_SHA = unknown
 MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul)
 isEmpty(MLV_DIRTY_OUT): MLV_DIRTY = 0
 else: MLV_DIRTY = 1
-DEFINES += "MLVAPP_BUILD_STAMP=\\\"MLVAPP_BUILDSTAMP_v1|sha=$${MLV_SHA}|dirty=$${MLV_DIRTY}\\\""
+DEFINES += "MLVAPP_BUILD_SHA=$${MLV_SHA}" "MLVAPP_BUILD_DIRTY=$${MLV_DIRTY}"
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than

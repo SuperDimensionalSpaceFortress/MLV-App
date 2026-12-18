@@ -431,6 +431,15 @@ function Get-Process {
                 self.assertEqual(kw['stdout'], subprocess.PIPE)
                 return subprocess.CompletedProcess(command, 0, stdout=text.replace('\n', '\r\n').encode())
             with patch.object(gate.platform, 'node', return_value='BACHELOR'), patch.object(
+                    gate.subprocess, 'run', side_effect=subprocess.TimeoutExpired(
+                        ['dll_test.exe'], 600, output=b'partial mesh stdout\n')) as child:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    gate.capture_mesh(root, dll, harness, oracle, root)
+                child.assert_called_once()
+                self.assertEqual((root / 'mesh.log').read_text(), 'partial mesh stdout\n')
+            (root / 'mesh.log').unlink()
+            (root / 'mesh.stderr.txt').unlink()
+            with patch.object(gate.platform, 'node', return_value='BACHELOR'), patch.object(
                     gate.subprocess, 'run', side_effect=execute) as child:
                 gate.capture_mesh(root, dll, harness, oracle, root)
                 self.assertEqual(child.call_count, 2)

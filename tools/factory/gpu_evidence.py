@@ -609,8 +609,14 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
             with log.open('xb') as out, err_path.open('xb') as err:
                 # Both commands have small, fixed outputs. Hash the child bytes directly,
                 # so a replacement log cannot supply its own digest after the process exits.
-                child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                       stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                try:
+                    child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
+                                           stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                except subprocess.TimeoutExpired as exc:
+                    if exc.stdout:
+                        out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
+                                  else exc.stdout.encode('utf-8', errors='replace'))
+                    raise
                 out.write(child.stdout)
                 child.check_returncode()
                 record[name] = hashlib.sha256(child.stdout).hexdigest()
