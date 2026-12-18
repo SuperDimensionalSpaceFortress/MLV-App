@@ -6559,21 +6559,29 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # that exits at or before check k is collected (done, rc 0, no Kill, k'-1 heartbeats); otherwise it is killed AT check k (done=$false, why
     # "did not return within <T> s", one Kill, k-1 heartbeats), whatever the wall clock did, so never later than TimeoutSec + poll + hb.
     # Every poll is WaitForExit(1000). A heartbeat that throws stops the call (one Kill) and the exception goes on. RED on 8c6e586b (wall deadline).
+    # r1 pass 1 A1: also swept over 4 monotonic clocks (origin tick x frequency), the oracle in exact integer ticks; RED on 2a2f8520 (100 points
+    # one poll late: absolute doubles exactly TimeoutSec apart subtract to just under it). Pass 1 A7: the at-bound row (the call exits during the
+    # poll that crosses the bound) pins the base behaviour, collected; whether such a completion should count is pre-existing advisory A2, kept
+    # unchanged by this card and named as its successor.
     if (Test-Case 'heavy-slot-cli-wait-monotonic') {
         $wsRows = [System.Collections.Generic.List[object]]::new()
         $wsFail = [System.Collections.Generic.List[string]]::new()
         $wsWall0 = [datetime]::new(2026, 11, 1, 1, 30, 0, [DateTimeKind]::Local)
+        # r1 pass 1 A1 (introduced blocker): the virtual monotonic clock is the real helper's shape, integer Stopwatch ticks divided by the frequency,
+        # read from a swept origin and frequency, so two absolute readings exactly TimeoutSec apart can subtract to just under it (origin 327679999997
+        # at 10 MHz: 29.999999999996 s). The oracle is exact integer tick arithmetic, never the float sums the agent sees.
         $wsRun = {
-            param([int]$T, [double]$Poll, [double]$Hb, [double]$Step, [int]$StepAt, [int]$ExitAt, [int]$ThrowAtBeat)
+            param([int]$T, [double]$Poll, [double]$Hb, [double]$Step, [int]$StepAt, [int]$ExitAt, [int]$ThrowAtBeat, [long]$Origin = 10000000000, [long]$Freq = 10000000)
+            $script:WsTicks = $Origin; $script:WsFreq = $Freq; $script:WsPollTicks = [long][Math]::Round($Poll * $Freq); $script:WsHbTicks = [long][Math]::Round($Hb * $Freq)
             $script:WsWall = $wsWall0; $script:WsMono = 1000.0; $script:WsPolls = 0; $script:WsBeats = 0; $script:WsKills = 0; $script:WsDisposes = 0
             $script:WsKilled = $false; $script:WsStepped = $false; $script:WsPollArgs = [System.Collections.Generic.List[int]]::new()
             $script:WsPoll = $Poll; $script:WsHb = $Hb; $script:WsStep = $Step; $script:WsStepAt = $StepAt; $script:WsExitAt = $ExitAt; $script:WsThrowAtBeat = $ThrowAtBeat
             & {
                 function Get-Date { return $script:WsWall }
-                function Get-AgentMonotonicSec { return $script:WsMono }
+                function Get-AgentMonotonicSec { return $script:WsTicks / [double]$script:WsFreq }
                 function Write-AgentHeartbeat([string]$Activity = '') {
                     $script:WsBeats++
-                    $script:WsMono += $script:WsHb; $script:WsWall = $script:WsWall.AddSeconds($script:WsHb)
+                    $script:WsTicks += $script:WsHbTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsHb)
                     if ($script:WsThrowAtBeat -gt 0 -and $script:WsBeats -ge $script:WsThrowAtBeat) { throw 'injected heartbeat failure (heavy-slot-cli-wait-monotonic)' }
                 }
                 $proc = [pscustomobject]@{ ExitCode = 0 }
@@ -6582,7 +6590,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                     if ($null -eq $Ms -or $script:WsKilled) { return $true }   # Receive-HeavySlotCli's unbounded wait, or Stop-HeavySlotCli's wait after Kill
                     $script:WsPollArgs.Add([int]$Ms)
                     $script:WsPolls++
-                    $script:WsMono += $script:WsPoll; $script:WsWall = $script:WsWall.AddSeconds($script:WsPoll)
+                    $script:WsTicks += $script:WsPollTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsPoll)
                     if (-not $script:WsStepped -and $script:WsPolls -ge $script:WsStepAt) { $script:WsWall = $script:WsWall.AddSeconds($script:WsStep); $script:WsStepped = $true }
                     return ($script:WsPolls -ge $script:WsExitAt)
                 }
@@ -6595,32 +6603,37 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             }
         }
         $wsPoints = 0; $wsEarly = 0; $wsLate = 0
+        # Clocks (origin tick, frequency): the default; pass 1 A1's input (327679999997 at 10 MHz); about 3.2 years of uptime at 10 MHz; an odd
+        # frequency (3.579545 MHz, the ACPI PM timer's) at a large origin.
+        $wsClocks = @(@(10000000000, 10000000), @(327679999997, 10000000), @(1000000000000007, 10000000), @(123456789012345, 3579545))
+        foreach ($wsClock in $wsClocks) { $wsOrigin = [long]$wsClock[0]; $wsFreq = [long]$wsClock[1]
         foreach ($T in @(1, 2, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.4)) {
-            # The oracle's bound check k, summed exactly as the virtual monotonic clock sums it.
-            $m = 1000.0; $k = 0
-            while ($true) { $k++; $m += $poll; if (($m - 1000.0) -ge $T) { break }; $m += $hb }
+            # The oracle's bound check k in EXACT integer ticks: the first i with i*poll + (i-1)*hb >= T, each duration in the clock's ticks.
+            $pollT = [long][Math]::Round($poll * $wsFreq); $hbT = [long][Math]::Round($hb * $wsFreq); $boundT = [long]$T * $wsFreq
+            $k = 0; $el = [long]0
+            while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
             foreach ($step in @(-3600.0, -61.0, 0.0, 61.0, 3600.0)) { foreach ($stepAt in @(@(1, [Math]::Max(1, $k - 1), $k) | Select-Object -Unique)) { foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
                 $exitAt = switch ($exitKind) { 'never' { $k + 100 } 'at-bound' { $k } default { $k + 1 } }   # never: a hang guard, k+100 checks
-                $o = & $wsRun $T $poll $hb $step $stepAt $exitAt 0
+                $o = & $wsRun $T $poll $hb $step $stepAt $exitAt 0 $wsOrigin $wsFreq
                 $wsPoints++
                 $collected = $exitKind -ceq 'at-bound'
                 $wantPolls = $k; $wantBeats = $k - 1
                 $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wantPolls -and $o.beats -eq $wantBeats -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
                 if ($ok -and $collected) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
                 elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
-                $line = "T=$T poll=$poll hb=$hb step=$step stepAt=$stepAt exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
+                $line = "origin=$wsOrigin freq=$wsFreq T=$T poll=$poll hb=$hb step=$step stepAt=$stepAt exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
                 if (-not $ok) {
                     $wsFail.Add($line)
                     if ($o.polls -lt $wantPolls) { $wsEarly++ } elseif ($o.polls -gt $wantPolls) { $wsLate++ }
                 }
             } } }
-        } } }
+        } } } }
         # A heartbeat that throws (on the 2nd beat, a call that never returns) stops the call and the exception goes on.
         $oT = & $wsRun 30 1.0 0.0 0.0 1 1000 2
         $wsThrowOk = ($oT.thrown -match 'injected heartbeat failure' -and $oT.kills -eq 1 -and $oT.polls -eq 2 -and $null -eq $oT.r)
         if (-not $wsThrowOk) { $wsFail.Add("throw-row: thrown=[$($oT.thrown)] kills=$($oT.kills) polls=$($oT.polls)") }
         $wsPoints++
-        $wsShown = @(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3)) -join ' | '
+        $wsShown = @(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
         Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
         $results.heavySlotCliWaitMonotonic = [ordered]@{ points = $wsPoints; failures = $wsFail.Count; early = $wsEarly; late = $wsLate }
     }

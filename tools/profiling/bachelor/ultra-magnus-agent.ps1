@@ -3582,10 +3582,15 @@ function Complete-HeavySlotCli {
     # (Get-AgentMonotonicSec), never on Get-Date: a wall step (NTP, a manual set, a DST-sensitive local time) used to stretch the wait far past
     # TimeoutSec (step back) or kill a healthy call early (step forward). The call is killed at the first poll whose monotonic elapsed time reaches
     # TimeoutSec, so never later than TimeoutSec plus one poll and one heartbeat.
+    # r1 pass 1 A1 (introduced): each reading is an absolute double (ticks / frequency), so two readings exactly TimeoutSec apart can subtract to
+    # just under it (start tick 327679999997 at 10 MHz: 29.999999999996 s) and the call would run one more poll. The bound therefore allows the
+    # readings' own rounding, waitSlack: each rounds by at most 1.2e-16 of its size, so 1e-15 x (|start| + TimeoutSec + 1) covers both readings
+    # and the subtraction with margin. It is sub-microsecond for any uptime under about 30 years: never a poll early.
     try {
         $waitStartMono = Get-AgentMonotonicSec
+        $waitSlack = ([Math]::Abs($waitStartMono) + $TimeoutSec + 1.0) * 1e-15
         while (-not $Call.proc.WaitForExit(1000)) {
-            if (((Get-AgentMonotonicSec) - $waitStartMono) -ge $TimeoutSec) {
+            if (((Get-AgentMonotonicSec) - $waitStartMono) -ge ($TimeoutSec - $waitSlack)) {
                 Stop-HeavySlotCli -Call $Call
                 return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = "did not return within $TimeoutSec s" }
             }
