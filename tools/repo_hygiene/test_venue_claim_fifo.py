@@ -2244,7 +2244,8 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         got = json.loads(out.stdout.strip().splitlines()[-1])
         return [got] if isinstance(got, str) else list(got)
 
-    FAR = "[long]::MaxValue"
+    # parenthesized: a bare [long]::MaxValue in a command's argument position is the STRING '[long]::MaxValue'
+    FAR = "([long]::MaxValue)"
 
     # r2 (adversary-7eeef4f1.json A1), carried to r3's startup mark read: a buffered 4-byte read filled a 4096-byte buffer and ran into another handle's byte-range lock past the
     # mark. The reader reads bytes 0..3 only: with a lock at each offset past the mark of a UTF-16LE log it still answers utf-16 (the log is given up, never appended in UTF-8), and a
@@ -2286,7 +2287,8 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertNotIn("GateLogMark", wg, wg)
         calls = [m.start() for m in re.finditer(r"(?m)^if \(\$GateLog -and \$null -ne \$hardCutoff\) \{ Test-GateLogMarkByHardCutoff \}$", src)]
         self.assertEqual(len(calls), 1, "the mark is read from exactly one top-level call")
-        self.assertEqual(len(re.findall(r"\bTest-GateLogMarkByHardCutoff\b", src)), 2, "one definition and one call")
+        code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+        self.assertEqual(len(re.findall(r"\bTest-GateLogMarkByHardCutoff\b", code)), 2, "one definition and one call")
         startup_ask = src.index("if (Test-HardCutoffPassed) { Write-GateRefusal \"GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=startup")
         workdir = src.index("New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null")
         first_gate_line = src.index("\nwhile ($true) {\n    Wait-QueueGate 'quiet-probe'")
@@ -2404,7 +2406,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         offsets_ms = list(range(-2000, 1, 50)) + list(range(1000, 2001, 50))
         log = self.case / "gate-r3-sweep.log"
         log.write_bytes(b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"))
-        exprs = ["[long]0" if off == "min" else ("[long]::MaxValue" if off == "max" else f"([Diagnostics.Stopwatch]::GetTimestamp() + [long]({off} / 1000.0 * $f))")
+        exprs = ["([long]0)" if off == "min" else (self.FAR if off == "max" else f"([Diagnostics.Stopwatch]::GetTimestamp() + [long]({off} / 1000.0 * $f))")
                  for off in offsets_ms + ["min", "max"]]
         got = self._run_mark_reader([f"'{ps_quote(log)}' {e}" for e in exprs])
         for off, answer in zip(offsets_ms + ["min", "max"], got):
