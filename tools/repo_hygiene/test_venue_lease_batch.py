@@ -9927,6 +9927,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             else:
                 self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"an answer that came back after the sized end was taken: {r}")
 
+    def test_deadline_sliced_wait_r6p14_a2_a_staged_build_answer_after_its_stopwatch_end_is_not_taken_sweep(self) -> None:
+        # r6 pass 14 (adversary-c70bb815.json A2): the staged-build answer was checked against the UTC content end only, so an answer VenueChain returned after the share's
+        # STOPWATCH end (an inner answer seen at 28.95 s, returned at 29.15 s of a 29 s end) was taken. Swept: the read's duration D across a 10 s stopwatch share with the UTC
+        # end far. Taken iff it came back by the end; otherwise the typed no-room refusal.
+        body = "$rows = foreach ($dd in @(0.0, 5.0, 9.9, 10.1, 12.0, 20.0)) { Invoke-Row 'build' 10.0 1000.0 0.0 $dd $true }\n"
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 6, d)
+        for r in d["rows"]:
+            self.assertEqual(len(r["reads"]), 1, f"the read did not start: {r}")
+            if r["D"] <= 10.0:
+                self.assertEqual(r["code"], "", f"a staged-build answer that came back by the end was not taken: {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a staged-build answer that came back after the share's stopwatch end was taken: {r}")
+
+    def test_deadline_sliced_wait_r6p14_a4_a_spent_spec_bound_is_no_room_and_the_scalar_open_guard_skips_it_sweep(self) -> None:
+        # r6 pass 14 (adversary-c70bb815.json A4): a spec read whose sized allowance was spent before the read (the read seam, a suspension) is handed a bound at or under 0, and
+        # the native reader answers TIMEOUT before it starts anything. That TIMEOUT was taken as a read given up on (SHARE_UNREACHABLE, location unknown), so a clean scalar open
+        # could end in exit 2. Swept: route {scalar at the open guard, scalar at the claim guard, plan at the claim guard} x a 2.75 s allowance x the time spent before the read
+        # Q {0.5, 2.0, 2.75, 3.0, 5.0} s. A spent bound (Q >= 2.75) is the typed no-room refusal (nothing was read, nothing abandoned), skipped by the scalar form at the open
+        # guard; a TIMEOUT with a bound left is still a read given up on.
+        body = ("function Wait-GuardReadSeam { param($k) $global:vt += $global:Q }\n"
+                "$rows = foreach ($rs in @(@('spec-scalar', 'open'), @('spec-scalar', 'claim'), @('spec-plan', 'claim'))) { foreach ($q in @(0.5, 2.0, 2.75, 3.0, 5.0)) {\n"
+                "    $global:Q = $q; $o = Invoke-Row $rs[0] 2.75 1000.0 0.0 0.0 $false $rs[1]; $o | Add-Member -NotePropertyName seam -NotePropertyValue $rs[1]; $o | Add-Member -NotePropertyName Q -NotePropertyValue $q; $o } }\n")
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 15, d)
+        for r in d["rows"]:
+            self.assertEqual(len(r["reads"]), 1, f"the sized read was not handed over: {r}")
+            if r["Q"] < 2.75:
+                self.assertEqual(r["code"], "SHARE_UNREACHABLE", f"a TIMEOUT with a bound left is a read given up on: {r}")
+            elif r["route"] == "spec-scalar" and r["seam"] == "open":
+                self.assertEqual(r["code"], "", f"the scalar form at the open guard did not skip a read whose bound was spent (it skips a read it has no room for): {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a spent spec bound was taken as a read given up on, not the typed no-room refusal: {r}")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
