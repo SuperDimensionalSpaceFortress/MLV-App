@@ -3707,6 +3707,8 @@ function Test-EngineS2($Node, $Root) {
             # the same function body as the call counts.) Each block's name -> earliest end offset is read once (cached per block).
             $definedBefore = $false
             for ($scope = $parent.Parent; $null -ne $scope -and -not $definedBefore; $scope = $scope.Parent) {
+                # r14 (sol r13 pass 3 A4): each ancestor this lookup visits is charged (counter only; the RED scaling pin reads it).
+                $script:scanCost.treeWalkWork++
                 if ($scope -isnot [System.Management.Automation.Language.NamedBlockAst]) { continue }
                 if (-not $script:topLevelFunctionEnds.ContainsKey($scope)) {
                     $ends = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::OrdinalIgnoreCase)

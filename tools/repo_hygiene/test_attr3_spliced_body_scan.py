@@ -4553,6 +4553,146 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, counts)
         self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, counts)
 
+    def test_r14_q3_a6_a_signed_number_switch_value_binds(self) -> None:
+        """r13 pass 3 A6 verbatim: `-NoNewScope:(- 1)` (a unary minus over a number, which the binder converts to a switch: the literal job
+        emits 7) and `Out-Null -Verbose:(- 1)` (the stock sink still discards). Sibling: the common-parameter alias `Out-Null -db:(+ 1)`.
+        Controls: `(- 1n)` (a BigInteger, CannotConvertArgument) and `(- 'x')` stay binding problems."""
+        rows = {
+            "unary-minus": ("Invoke-Command -NoNewScope:(- 1) -ScriptBlock { 7 }\n", []),
+            "s1-unary-minus": ("Get-Command Get-Date | Out-Null -Verbose:(- 1)\n", []),
+            "s1-alias-plus": ("Get-Command Get-Date | Out-Null -db:(+ 1)\n", []),
+            "nested-minus": ("Invoke-Command -NoNewScope:(- (- 2)) -ScriptBlock { 7 }\n", []),
+            "big-minus": ("Invoke-Command -NoNewScope:(- 1n) -ScriptBlock { 7 }\n", ["unproven-binding"]),
+            "string-minus": ("Invoke-Command -NoNewScope:(- 'x') -ScriptBlock { 7 }\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r14-q3a6-")
+
+    def test_r14_q3_a2_the_name_pattern_cap_binds_every_route_proof(self) -> None:
+        """r13 pass 3 A2 verbatim: ONE Get-Variable lists 65 patterns 'q*<i>Z?' and there is no carrier; the extractor call names its
+        module through $PSScriptRoot (the root proof) or not at all (the defaults proof). Those proofs compared all 65 patterns directly and
+        bound the call; past the cap the route is unreadable in every proof (fail closed). Control: 64 patterns bind."""
+        def listing(count):
+            return "if (Get-Variable -Name " + ", ".join(f"'q*{i:04d}Z?'" for i in range(count)) + " -ErrorAction SilentlyContinue) {}\n"
+        root_call = "$r = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Extractor.psm1')\n"
+        rows = {
+            "root-over": (listing(65) + root_call, ["unproven-binding"]),
+            "defaults-over": (listing(65), ["unproven-binding"]),
+            "root-within": (listing(64) + root_call, []),
+            "defaults-within": (listing(64), []),
+        }
+        self.assert_rows(rows, "attr3-r14-q3a2-")
+
+    def test_r14_q3_a1_patterns_the_census_cannot_file_are_capped(self) -> None:
+        """r13 pass 3 A1 correctness rows: a pattern whose classes reduce to '?' only ('[z]') or that is not ASCII ('Ω*') cannot be filed;
+        it still reaches every name it matches ('?????' reaches $q0001), and past the per-name cap (65 such patterns, none matching) the
+        route is unreadable (fail closed), as for the filed patterns. Sibling: quoted 'variable:[z]' strings. 64 bind."""
+        rows = {
+            "matches": ("if (Get-Variable -Name '?????' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "class-over": ("if (Get-Variable -Name '[z]' -ErrorAction SilentlyContinue) {}\n" * 65 + self.CARRIER, ["unproven-binding"]),
+            "class-within": ("if (Get-Variable -Name '[z]' -ErrorAction SilentlyContinue) {}\n" * 64 + self.CARRIER, []),
+            "unicode-over": ("if (Get-Variable -Name '\u03a9*' -ErrorAction SilentlyContinue) {}\n" * 65 + self.CARRIER, ["unproven-binding"]),
+            "string-over": ("$s = 'variable:[z]'\n" * 65 + self.CARRIER, ["unproven-binding"]),
+            "string-within": ("$s = 'variable:[z]'\n" * 64 + self.CARRIER, []),
+        }
+        self.assert_rows(rows, "attr3-r14-q3a1-")
+
+    def test_r14_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins (counts at n, 2n, 4n through -CostCounters). Q3-A1: n copies of `Get-Variable -Name '[z]'` (a pattern the census
+        cannot file) next to n distinct carriers, and n filed 'z*' patterns next to n carriers with a non-ASCII name (which read every
+        candidate). Q3-A4 = Q2-A3: n `Sink ${function:X}` S2 reads nested n `if ($true) {` blocks deep (the recipient lookup walked every
+        enclosing block per read)."""
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def class_commands(size):
+            return ("if (Get-Variable -Name '[z]' -ErrorAction SilentlyContinue) {}\n" * size
+                    + "".join(f"$q{i:04d} = Get-Command Get-Date\nif ($null -ne $q{i:04d}) {{}}\n" for i in range(1, size + 1)))
+
+        def unicode_names(size):
+            return ("if (Get-Variable -Name 'z*' -ErrorAction SilentlyContinue) {}\n" * size
+                    + "".join(f"${{q\u03a9{i:04d}}} = Get-Command Get-Date\nif ($null -ne ${{q\u03a9{i:04d}}}) {{}}\n" for i in range(1, size + 1)))
+
+        def nested_s2(size):
+            if not size:
+                return ""
+            return ("function X { 7 }\nfunction Sink { param([scriptblock]$Block) }\n" + "if ($true) {\n" * size
+                    + "Sink ${function:X}\n" * size + "}\n" * size)
+
+        self.assert_linear({
+            "q3-a1-class-commands": (one_source(class_commands), ("routeNodes", "routeChars")),
+            "q3-a1-unicode-names": (one_source(unicode_names), ("routeNodes", "routeChars")),
+            "q3-a4-nested-s2": (one_source(nested_s2), ("treeWalkWork",)),
+        })
+
+    def test_r14_q3_a3_destination_names_declared_elsewhere_stay_linear(self) -> None:
+        """r13 pass 3 A3 = pass 2 A2 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): the template declares every destination name as a
+        parameter of an unrelated `function Unused`, then n nested `if ($true) { $d<i> = $Work; Write-Output 7 > $d<i>` blocks. Every name
+        is in the tree's parameter set, so each walked its whole ancestor chain to learn no enclosing block declares it."""
+        counts = []
+        with tempfile.TemporaryDirectory(prefix="attr3-r14-q3a3-") as tmp:
+            td = _long_path(Path(tmp))
+            empty = None
+            for size in (0, ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N):
+                template = td / f"T{size}.ps1"
+                names = [f"$d{i:04d}" for i in range(1, size + 1)]
+                unused = ("function Unused { param(" + ", ".join(names) + ") }\n") if size else ""
+                body = "".join(f"if ($true) {{\n{n} = $Work\nWrite-Output 7 > {n}\n" for n in names) + "}\n" * size
+                template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + unused + body, encoding="utf-8")
+                total = int(run_scan(templates=[template], cost_counters=True)["costCounters"]["treeWalkWork"])
+                if empty is None:
+                    empty = total
+                else:
+                    counts.append(total - empty)
+        print(f"SCALING r14-q3a3-declared-destination-parameters: counts at n, 2n, 4n = {counts}")
+        self.assertGreater(counts[0], 0, counts)
+        self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, counts)
+        self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, counts)
+
+    def test_r14_q3_a3_an_enclosing_parameter_still_makes_the_destination_unprovable(self) -> None:
+        """Q3-A3 correctness control: the destination names a parameter of a script block that ENCLOSES the write (`& { param($d) ... }`), so
+        the write goes wherever the caller says (R6); the same name declared only by an unrelated function does not (clean)."""
+        verdicts = {}
+        with tempfile.TemporaryDirectory(prefix="attr3-r14-q3a3c-") as tmp:
+            td = _long_path(Path(tmp))
+            shapes = {
+                "enclosing": "& { param($d)\n$d = $Work\nif ($true) {\nWrite-Output 7 > $d\n}\n} 'x'\n",
+                "unrelated": "function Unused { param($d) }\nif ($true) {\n$d = $Work\nWrite-Output 7 > $d\n}\n",
+            }
+            for label, body in shapes.items():
+                template = td / f"{label}.ps1"
+                template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + body, encoding="utf-8")
+                result = run_scan(templates=[template])
+                verdicts[label] = sorted({v.get("rule") for v in result.get("violations", []) if v.get("rule") == "R6"})
+        self.assertEqual(verdicts, {"enclosing": ["R6"], "unrelated": []})
+
+    def test_r14_q2_a5_an_admin_share_spelling_of_a_drive_path_is_one_module(self) -> None:
+        """r13 pass 2 A5 verbatim: the module is supplied as 'C:\\...\\Extractor.psm1' and the call names '\\\\localhost\\C$\\...' (and the
+        reverse, and '\\\\?\\UNC\\LOCALHOST\\c$\\...'): the administrative share of this host's drive C is that drive, so all are one file and
+        bind. Skipped when this host has no administrative share."""
+        if not os.path.exists("\\\\localhost\\C$\\Windows"):
+            self.skipTest("this host has no \\\\localhost\\C$ administrative share")
+        with tempfile.TemporaryDirectory(prefix="attr3-r14-q2a5-") as tmp:
+            td = _long_path(Path(tmp))
+            local = td / "Extractor.psm1"
+            local.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            if not str(local)[:2].upper() == "C:":
+                self.skipTest("the temporary directory is not on drive C")
+            tail = str(local)[2:]
+            spellings = {"share": "\\\\localhost\\C$" + tail, "device": "\\\\?\\UNC\\LOCALHOST\\c$" + tail, "drive": "C:" + tail}
+            for label, spelled in spellings.items():
+                (td / f"{label}.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{spelled}'\n", encoding="utf-8")
+            from_drive = run_scan(modules=[local], splice_sources=[td / f"{label}.ps1" for label in spellings])
+            from_share = run_scan(modules=["\\\\localhost\\C$" + tail], splice_sources=[td / f"{label}.ps1" for label in spellings])
+            both = run_scan(modules=[local, "\\\\localhost\\C$" + tail], splice_sources=[td / "drive.ps1"])
+        got = {f"{supplied}-{label}": self.call_tokens(result, f"{label}.ps1")
+               for supplied, result in (("drive", from_drive), ("share", from_share)) for label in spellings}
+        self.assertEqual(got, {k: [] for k in got}, describe(from_drive["splicedViolations"] + from_share["splicedViolations"]))
+        self.assertEqual(([s["name"] for s in both["spliced"]], self.call_tokens(both, "drive.ps1")), (["Probe"], []), describe(both["splicedViolations"]))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
