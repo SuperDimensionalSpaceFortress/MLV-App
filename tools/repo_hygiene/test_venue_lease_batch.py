@@ -12099,7 +12099,7 @@ class VanishedNameZoneTests(unittest.TestCase):
         self._junction(self.run_dir / "quiet", target)
         return target
 
-    def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False) -> dict:
+    def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False, pre: str = "") -> dict:
         """The guard on the fixture with ONE seam armed: the first `at` read (identity | physical | list) of `trigger` first removes every path in `remove` (or, with deny, throws
         access denied without removing anything). dest: Get-WriteDestinationHit on it instead of Get-RunDirOutputRefusal on the spec."""
         names = ", ".join(f"'{n}'" for n in self.LIFT)
@@ -12131,7 +12131,7 @@ class VanishedNameZoneTests(unittest.TestCase):
                   "function Get-FileIdentity([string]$Path) { Invoke-Seam 'identity' $Path; & $realId $Path }\n"
                   "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
                   "    Invoke-Seam 'list' $LiteralPath; Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
-                  + call +
+                  + pre + call +
                   "$out | Add-Member fired $script:seam.fired\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $out))\n")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
@@ -12176,9 +12176,24 @@ class VanishedNameZoneTests(unittest.TestCase):
         target = self._quiet_as_junction()
         self._assert_skipped(self._run("identity", target, (self.run_dir / "quiet", target)))
 
-    def test_vanished_write_destination_between_its_check_and_its_resolve_is_a_new_file(self) -> None:
+    def test_contrast_write_destination_gone_between_its_check_and_its_resolve_still_refuses(self) -> None:
+        # r1 pass 1 (adversary A4): DISTINGUISHED, not skipped. The destination is the name this run is about to write, not a listed one; it may be back as another name of an
+        # accepted input before the write, so it stays OUTPUT_ZONE_UNRESOLVED (base behaviour)
         dest = self.run_dir / "batch-01.json"
-        self._assert_skipped(self._run("physical", dest, (dest,), dest=dest))
+        self._assert_unresolved(self._run("physical", dest, (dest,), dest=dest), dest=True)
+
+    def test_a2_a_session_default_get_childitem_file_hides_no_nested_alias(self) -> None:
+        # r1 pass 1 (adversary A2): with $PSDefaultParameterValues['Get-ChildItem:File'] = $true the per-folder listing returned no folder, so quiet\sub was never descended and a
+        # hard link of the input there was missed by both guards. RED on e8ea8ec7.
+        os.link(self.spec, self.run_dir / "quiet" / "sub" / "spec-alias.txt")
+        pre = "$PSDefaultParameterValues['Get-ChildItem:File'] = $true\n"
+        got = self._run("identity", None, pre=pre)
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("is a hard link to", got["why"])
+        self.assertIn("spec-alias.txt", got["why"])
+        dest = self._run("identity", None, pre=pre, dest=self.run_dir / "quiet", directory=True)
+        self.assertIn("spec-alias.txt", dest["why"], f"the folder destination guard missed the nested alias: {dest}")
+        self.assertEqual(dest["code"], "", dest)
 
     def test_vanished_file_inside_a_directory_destination_is_skipped(self) -> None:
         q1 = self.run_dir / "quiet" / "q1.out.txt"

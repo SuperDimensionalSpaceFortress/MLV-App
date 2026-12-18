@@ -642,6 +642,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
     # r6 (sol r5b B1 = Dot A1; card LEASE-BATCH-ZONE-UNRESOLVED-LABEL-1; RPF-06): $script:refusalOutputUnresolved says the input opened but an OUTPUT could not be inspected (a dangling
     # runner-owned link, a zone that will not list or identify): the guard has no answer about this input, which is OUTPUT_ZONE_UNRESOLVED, never "the input is a runner output"
     $hardLinkOf = ''; $hardLinkZone = $null; $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false
+    $PSDefaultParameterValues = @{}   # VANISHED-NAME-ZONE-1 r1 pass 1 (adversary A2, the class): no caller default bends a listing or a check below (Get-ChildItem:File, :Filter ...)
     try {
         try { $full = Get-PhysicalPath $Path } catch { $script:refusalInputUnopened = $true; throw }
         $zones = @(Get-OutputZones)
@@ -795,7 +796,10 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
     # Get-ChildItem -Force -ErrorAction Stop [-File] [-Recurse], listing one folder at a time (the census's FilesUnder shape), so a SUBFOLDER listed and gone before its descent is
     # skipped; with -MayVanish so is the top folder (one a check just saw present). A folder that is there and will not list still throws. As Get-ChildItem -Recurse does without
     # -FollowSymlink, a linked folder (junction, symlink) is returned but never descended.
-    $dirs = [System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath); $mayGo = [bool]$MayVanish
+    # r1 pass 1 (adversary A2): a caller's $PSDefaultParameterValues (Get-ChildItem:File = $true) would hide every subfolder from a per-folder listing, so none is descended; this
+    # scope's empty table shadows it (and reaches every cmdlet called from here)
+    $PSDefaultParameterValues = @{}
+    $dirs =[System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath); $mayGo = [bool]$MayVanish
     while ($dirs.Count -gt 0) {
         $d = $dirs.Pop()
         try { $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop) } catch { if (-not ($mayGo -and (Test-NothingAtName $d))) { throw }; $items = @() }
@@ -1221,18 +1225,8 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
     # path resolves now; a name that will not resolve is refused, since where the write lands is unknown. -Directory: a folder the write creates files in (an input under it is the hit).
     # r6 pass 3 (adversary r6 pass 2 A1) compared an unresolved input by its accepted identity only and let a one-name destination through. r7 (sol r6 B2; RPF-09): a one-name destination
     # proves nothing about the INPUT side (a junction above the input retargeted at -RunDir reaches the destination with one name), so an input that is there and will not resolve refuses.
-    # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a destination there at this test and gone at its resolve (nothing at the name now, Test-NothingAtName) is the new-file case below, never
-    # OUTPUT_ZONE_UNRESOLVED; one still there that will not resolve (a dangling link, a denied lookup) still is. The name is asked once more, never in a loop.
-    $nothingAt = Test-NothingAtName $Path
-    if (-not $nothingAt) {
-        try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
-        catch {
-            $err = $_
-            if (-not (Test-NothingAtName $Path)) { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($err.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
-            $nothingAt = $true
-        }
-    }
-    if ($nothingAt) {
+    $PSDefaultParameterValues = @{}   # VANISHED-NAME-ZONE-1 r1 pass 1 (adversary A2, the class): no caller default bends the listing below
+    if (Test-NothingAtName $Path) {
         # r7 pass 3 (adversary r7 pass 2 A2): a new file is no accepted input, unless an input that is there will not resolve: a link on its side may name this very file once written
         foreach ($g in $script:guardedInputs) {
             if (Test-NothingAtName $g.path) { continue }
@@ -1243,6 +1237,10 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
         }
         return $null
     }
+    # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r1 pass 1 (adversary A4): a destination there at the test above and gone at this resolve stays refused. It is the name this run is about
+    # to write, not a listed one: it may be back as another name of an accepted input before the write, so a flicker costs a typed stop, never a write that lands in an input.
+    try { $phys = (Get-PhysicalPath $Path).TrimEnd('\'); $di = Get-FileIdentity $Path }
+    catch { return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "'$Path' cannot be resolved ($($_.Exception.Message -replace '\s+', ' ')), so where a write to it lands is unknown" } }
     $inputKeys = @{}   # r7 pass 2: file identity -> input, for the files already under a -Directory destination
     # r9 (adversary r9 A1, the RPF-10 class): an input that will not resolve is kept, not returned at once, so a LATER input the destination demonstrably is (its accepted identity, or
     # its path now) still names the hit: an alias outranks an unresolved input, and an unresolved input outranks an output that will not resolve, as Get-InputOutputRefusal ranks them
