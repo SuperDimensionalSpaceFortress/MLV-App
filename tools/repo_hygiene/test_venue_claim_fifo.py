@@ -2052,8 +2052,11 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     def test_r10_adv_fbf2a25e_a1_no_gate_log_append_holds_the_caller_past_the_hard_cutoff(self) -> None:
         # first-gate-line: A1's own input (an empty queue, the gate's first GATE append blocks from the start until 30 s past a cutoff 3 s out). probe-line: a sibling (:1797), the
         # probe answered at once well before a cutoff 20 s out, then its PROBE append blocks past it. Each must return within 6 s of the cutoff, exit 3, no verdict published.
-        cases = (("first-gate-line", 3, r"^GATE quiet-probe ", 0, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-write"),
-                 ("probe-line", 20, r"^PROBE ", 1, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict"))
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r3 (adversary-42996713.json A1): a line logged before the startup mark read answers is queued and appended with the next line in
+        # ONE append, so the stall patterns match any line of the appended text ((?m)), and the first GATE line, when still queued at the um-run admission refusal (no later
+        # append), ends at phase=um-run-waits instead of phase=before-write: no append ran, so none could hold the caller (both are exit 3 with no verdict)
+        cases = (("first-gate-line", 3, r"(?m)^GATE quiet-probe ", 0, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=(?:before-write|um-run-waits)"),
+                 ("probe-line", 20, r"(?m)^PROBE ", 1, r"(?m)^GATE_CUTOFF quiet-probe bachelor waitedSec=\d+ phase=before-verdict"))
         for name, cutoff_sec, pattern, want_calls, want_line in cases:
             with self.subTest(case=name):
                 share = self.case / f"share-fbf2a25e-{name}"
