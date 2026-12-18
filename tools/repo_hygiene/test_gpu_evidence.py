@@ -749,6 +749,11 @@ Add-Content "$PSScriptRoot/calls" $Id
                 reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True)))
             with self.assertRaisesRegex(ValueError, 'distinct'):
                 gate.bind(mroot, exe, dll, HEX, harness, harness)
+            with self.assertRaisesRegex(ValueError, 'missing clean stamp in harness'):
+                gate.bind(mroot, exe, dll, HEX, harness, oracle)
+            harness.write_bytes(b'harness|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            with self.assertRaisesRegex(ValueError, 'missing clean stamp in oracle'):
+                gate.bind(mroot, exe, dll, HEX, harness, oracle)
 
             # A6: reparse point under state rejected
             jroot = root / 'state'

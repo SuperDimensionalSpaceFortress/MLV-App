@@ -539,6 +539,8 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     if 'mesh' in plan['cases']:
         require(harness and oracle, 'mesh needs both harness and oracle')
         require(harness.resolve() != oracle.resolve(), 'mesh harness and oracle must be distinct')
+        require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+        require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
         binding.update(harness=digest(harness), oracle=digest(oracle))
         if vectors is not None:
             binding['vectors'] = vectors_digest(vectors)
@@ -582,6 +584,9 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
     require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+    require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+    require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
     require(not any((folder / name).exists() for name in
                     ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
     cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
