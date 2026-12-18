@@ -612,7 +612,10 @@ if ((Pick $env:FAKE_LEG_ADM_WRAP $k 'none') -eq 'array') { $res['admission'] = @
 # r5b: FAKE_LEG_MODES 'unresolved' = um-run said UNRESOLVED for the leg's job (um-run.ps1:480-501): no agent result lands by name, and Invoke-VenueLeg still
 # writes its receipt (DVE_OUTCOME=UNRESOLVED) and exits 0
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: 'retracted' = um-run RETRACTED the leg's job (no started marker ever, the job withdrawn): no agent result either, DVE_OUTCOME=RETRACTED
-if ($legMode -notin 'unresolved', 'retracted') { $res | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $outbox "$jobId.result.json") }
+$resText = $res | ConvertTo-Json -Depth 5
+# r12 (adversary-aec1ca1c.json A4): FAKE_LEG_STOP_SHAPE=dupreason names the stop's reason TWICE in the result's text, "lease-end" first and the stop's own last (ConvertFrom-Json keeps the last)
+if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'dupreason') { $resText = $resText.Replace('"reason": "' + $stop + '"', '"reason": "lease-end", "reason": "' + $stop + '"') }
+if ($legMode -notin 'unresolved', 'retracted') { $resText | Set-Content -LiteralPath (Join-Path $outbox "$jobId.result.json") }
 $id = [guid]::NewGuid().ToString()
 # LEASE-BATCH-RECEIPT-ROOT-1: like the real leg, the receipt goes under -ReceiptRoot when given and its evidence in the directory beside the root (the default root is <case>\receipts)
 $rroot = $(if ($ReceiptRoot) { $ReceiptRoot } else { Join-Path $env:FAKE_LEG_ROOT 'receipts' })
@@ -3933,6 +3936,200 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "ok_a5_runtime_zero_part": (ln("agent-exit", stop, regexRuntime="10.0.0"), "LEASE_AGENT_ENDED"),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    # ---------------------------------------------------------------- r12: adversary-aec1ca1c.json (pass 24) A1-A5
+    def _r12_scan_classes(self, files: dict[str, list[str]], tok: str = "0123456789ab") -> dict[str, str | None]:
+        # each receipt FILE (its lines in order) through the reader seam (-All: every line, record and raw text), Get-LeaseAgentEnd's scan and Get-LeaseAgentEndClass
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "files.json"
+        lf.write_text(json.dumps(files), encoding="ascii")
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}{self.R6_LOAD}"
+            f"$files = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json\n"
+            "$AgentShare = 'X:\\none'; $out = [ordered]@{}\n"
+            "foreach ($p in $files.PSObject.Properties) { $script:lines = @($p.Value | ForEach-Object { [string]$_ })\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $rs = @(foreach ($x in $script:lines) { [pscustomobject]@{ record = ($x | ConvertFrom-Json); line = $x } });"
+            " [pscustomobject]@{ state = 'FOUND'; record = $rs[0].record; records = $rs; error = $null } }\n"
+            f"  $ae = Get-LeaseAgentEnd '{tok}' 'L1'\n"
+            "  $out[$p.Name] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae }) }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(sorted(got), sorted(files), out.stderr)
+        return got
+
+    @staticmethod
+    def _r12_int32_text_oracle(s: str) -> bool:
+        # the exact oracle for the agent's [string] of an Int32 exit code: optional '-', no leading zero, no "-0", within [-2^31, 2^31-1]
+        if re.fullmatch(r"-?(0|[1-9][0-9]*)", s) is None or s == "-0":
+            return False
+        return -(2 ** 31) <= int(s) <= 2 ** 31 - 1
+
+    def test_foreign_job_admit_r12_adv24_a1_the_fixed_lease_ended_text_takes_only_the_writers_int32_text(self) -> None:
+        # adversary-aec1ca1c.json A1: lease-ended's fixed text "the batch job left without a normal end, or the wrapper exited" took ANY lexically numeric wrapperRc
+        # ("2147483648", "000", "-0"), none of which is the [string] of an Int32 ExitCode, so a line the agent cannot write ended the batch LEASE_AGENT_ENDED and hid the
+        # genuine other-job line after it. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated wrapperRc texts against the exact Int32-text oracle; the line is
+        # evidence exactly when the oracle says the writer can print it. Sibling (Get-LeaseAgentEnd's scan, Invoke-VenueLeaseBatch.ps1:2177, and the attached-record scan
+        # at the close): a rejected first line never hides the later genuine one.
+        import random
+        ln = self._r6_line
+        left = "the batch job left without a normal end, or the wrapper exited"
+        rnd = random.Random(20261218)
+        texts = {"2147483648", "000", "-0", "+1", "01", "-01", " 1", "1 ", "1.0", "1e3", "0x1", "", "-", "--1", "2147483647", "-2147483648", "-2147483649",
+                 "4294967295", "99999999999", "0", "1", "-1", "75", "124", "-1073741510", "3221225786", "00", "0001", "+0", "1_000"}
+        for _ in range(30):
+            v = rnd.randint(-(2 ** 33), 2 ** 33)
+            texts.add(str(v))
+            texts.add(("0" if v >= 0 else "-0") + str(abs(v)))
+        texts = sorted(texts)
+        rows = {f"rc[{t}]": ln("lease-ended", left, wrapperRc=t) for t in texts}
+        got = self._r6_classes(rows)
+        want = {f"rc[{t}]": ("LEASE_AGENT_ENDED" if self._r12_int32_text_oracle(t) else None) for t in texts}
+        self.assertEqual({k: v for k, v in got.items() if v != want[k]}, {}, "the reader disagrees with the Int32-text oracle")
+        self.assertGreater(sum(1 for v in want.values() if v), 20)
+        self.assertGreater(sum(1 for v in want.values() if v is None), 20)
+        foreign = ln("other-job", "job=foreign-a")
+        files = {f"a1_then_genuine[{t}]": [ln("lease-ended", left, wrapperRc=t), foreign] for t in ("2147483648", "000", "-0")}
+        files["ok_a1_first_line_answers"] = [ln("lease-ended", left, wrapperRc="1"), foreign]
+        self.assertEqual(self._r12_scan_classes(files), {**{k: "FOREIGN_JOB_IN_LEASE" for k in files}, "ok_a1_first_line_answers": "LEASE_AGENT_ENDED"})
+
+    def test_foreign_job_admit_r12_adv24_a2_the_agent_classifies_under_its_current_culture_never_a_cached_one(self) -> None:
+        # adversary-aec1ca1c.json A2: PowerShell's -match keeps a compiled regex per pattern text, built under the culture of its FIRST use. A session that matched
+        # '\Ai-r11-cache-' under tr-TR and then ran the agent under en-US had the agent judge I-r11-cache-render gated (the cached tr-TR regex) while the line published en-US,
+        # under which the reader (a fresh regex) reads the job light and drops the genuine other-job end. The agent now builds its ignore-case regex fresh, under its current
+        # culture, at each classification (Get-GateExemptClass and the during-wait dispatcher). Both directions: warmed under tr-TR then en-US, and the reverse.
+        agent_path = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        script = (
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(agent_path)}', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'Get-GateExemptClass') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "$script:StageGrammarDefault = '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\\z'\n"
+            "$GateStageJobPattern = $script:StageGrammarDefault; $out = [ordered]@{}\n"
+            "foreach ($c in @(@('tr-TR', 'en-US', 'r12a'), @('en-US', 'tr-TR', 'r12b'))) {\n"
+            "  $pat = '\\Ai-' + $c[2] + '-cache-'; $GateExemptJobPattern = $pat; $id = 'I-' + $c[2] + '-cache-render'\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($c[0]); $null = $id -match $pat\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($c[1])\n"
+            "  $fresh = [regex]::new($pat, [Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($id)\n"
+            "  $out[$c[0] + '->' + $c[1]] = [ordered]@{ agent = [string](Get-GateExemptClass -JobId $id); fresh = $fresh } }\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::InvariantCulture\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(got, {"tr-TR->en-US": {"agent": "light", "fresh": True}, "en-US->tr-TR": {"agent": "", "fresh": False}}, got)
+        # the class sweep: no ignore-case match of the light pattern goes through PowerShell's cached -match / -notmatch anywhere in the agent
+        text = agent_path.read_text(encoding="ascii")
+        self.assertEqual(re.findall(r"-(?:not)?match \$GateExemptJobPattern", text), [])
+
+    def test_foreign_job_admit_r12_adv24_a3_a_published_pattern_that_does_not_compile_is_no_writers_line(self) -> None:
+        # adversary-aec1ca1c.json A3: the published stage pattern "(" decoded but was never compiled, and an id outside the default stage grammar returned before it was read,
+        # so an other-job line carrying it was a foreign-job end. The agent cannot publish it (its -GateStageJobPattern validator compiles the pattern and refuses a blank one;
+        # the light pattern is the regex its -match runs). Every reason's line is judged whole (Test-AgentReceiptFieldsWhole): both published patterns compile under the
+        # published culture and the stage pattern is not blank, else the line is no evidence. Controls: the same lines with usable patterns.
+        ln = self._r6_line
+        b = self._b64
+        stop = "the agent is stopping"
+        left = "the batch job left without a normal end, or the wrapper exited"
+        rows = {
+            "a3_input": (ln("other-job", "job=foreign-a", gateExemptJobPatternB64=b("(?!)"), gateStageJobPatternB64=b("(")), None),
+            "a3_stage_open_paren_agent_exit": (ln("agent-exit", stop, gateStageJobPatternB64=b("(")), None),
+            "a3_stage_open_paren_lease_ended": (ln("lease-ended", left, wrapperRc="1", gateStageJobPatternB64=b("(")), None),
+            "a3_stage_blank": (ln("other-job", "job=foreign-a", gateStageJobPatternB64=b("")), None),
+            "a3_stage_spaces": (ln("agent-exit", stop, gateStageJobPatternB64=b("  ")), None),
+            "a3_exempt_open_paren_agent_exit": (ln("agent-exit", stop, gateExemptJobPatternB64=b("[")), None),
+            "a3_exempt_bad_group_demoted": (ln("demoted", "130.5s between successful renews > 120s", gateExemptJobPatternB64=b("(?<")), None),
+            "ok_a3_never_matching_light": (ln("other-job", "job=foreign-a", gateExemptJobPatternB64=b("(?!)")), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a3_agent_exit": (ln("agent-exit", stop), "LEASE_AGENT_ENDED"),
+            "ok_a3_demoted": (ln("demoted", "130.5s between successful renews > 120s"), "LEASE_AGENT_ENDED"),
+            "ok_a3_legacy": (ln("agent-exit", stop, legacy=True), "LEASE_AGENT_ENDED"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r12_adv24_a4_a_result_that_names_a_member_twice_is_no_admission(self) -> None:
+        # adversary-aec1ca1c.json A4: the leg's result.json carried "leaseStop": {"reason": "lease-end", "reason": "demoted"}. ConvertFrom-Json keeps the LAST member
+        # ("demoted"), VenueRawJson checks duplicates only for the identity names, and the stop took precedence over this lease's genuine other-job receipt: LEASE_DEMOTED.
+        # The receipt reader already refuses a line that names a member twice (Test-VenueJsonMemberNamedTwice); the result reader now does too (Get-VenueJobResult: UNKNOWN),
+        # so the leg is withdrawn, read off this lease, and its genuine receipt types the end. Control: the same stop named once keeps LEASE_DEMOTED.
+        cases = [("dupreason", "FOREIGN_JOB_IN_LEASE"), ("object", "LEASE_DEMOTED")]
+        for shape, want in cases:
+            with self.subTest(shape=shape):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", FAKE_LEG_STOP_SHAPE=shape)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r12_adv24_a4_sibling_the_result_reader_refuses_any_member_named_twice(self) -> None:
+        # the class at the shared reader (VenueChain.psm1 Get-VenueJobResult, every caller: the open's result, each leg's, the cancel reconcile): a result.json that names a
+        # member twice at any depth (compared ignoring case, as member access is) is UNKNOWN, never the last value. Controls: the same results with each member once are FOUND.
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "outbox").mkdir()
+        docs = {
+            "dup_stop_reason": '{"admission":{"leaseBatch":{"leaseId":"L","token":"0123456789ab"},"slotContinuity":"lost","leaseStop":{"reason":"lease-end","reason":"demoted"}}}',
+            "dup_root": '{"exitCode":0,"exitCode":1,"admission":{"label":"clear"}}',
+            "dup_gap": '{"admission":{"leaseRenew":{"okMaxGapSec":3,"okMaxGapSec":300}}}',
+            "dup_in_array": '{"admission":{"leaseRefusals":[{"rc":"75","rc":"0"}]}}',
+            "ok_stop": '{"admission":{"leaseBatch":{"leaseId":"L","token":"0123456789ab"},"slotContinuity":"lost","leaseStop":{"reason":"demoted"}}}',
+            "ok_plain": '{"exitCode":0,"admission":{"label":"clear","leaseRefusals":[{"rc":"75"},{"rc":"75"}]}}',
+        }
+        for k, v in docs.items():
+            (case / "outbox" / f"j-{k.replace('_', '-')}.result.json").write_text(v, encoding="ascii")
+        script = (
+            f"Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking\n"
+            "$out = [ordered]@{}\n"
+            + "".join(f"$out['{k}'] = (Get-VenueJobResult -AgentShare '{psq(case)}' -JobId 'j-{k.replace('_', '-')}').state\n" for k in docs)
+            + "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {k: ("FOUND" if k.startswith("ok_") else "UNKNOWN") for k in docs})
+
+    def test_foreign_job_admit_r12_adv24_a5_the_read_bound_covers_a_caller_descheduled_after_the_worker_starts_sweep(self) -> None:
+        # adversary-aec1ca1c.json A5 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): Invoke-VenueBoundedRead started its worker (BeginInvoke) BEFORE its -TimeoutSec clock, so a
+        # caller descheduled right after BeginInvoke found the worker done and an elapsed of ~0 on resuming: a 31 s read window was accepted under a 30 s bound, and the read
+        # stamp lowered a genuine release by more than the bound. The clock now starts before BeginInvoke. Seam: VenueTestPostBeginDelayMs (a deschedule right after
+        # BeginInvoke). Swept: TimeoutSec T in {1, 2} s; the deschedule D in {0, ~0.6 T, T + 0.3 s, 2 T} (1 s: 0, 600, 1300, 2000 ms; 2 s: 0, 1500, 2300, 3000 ms); the
+        # worker's own work W in {0, 300} ms; with and without the caller's -Clock/-EndSec; plus the adversary's public-minimum point (T 1 s, W 2 s, D 3 s): 33 points.
+        # Oracle: an answer is acted on only when the window from the worker's first statement to the call's return is within T (plus 250 ms for the return itself),
+        # and a deschedule past T + 0.3 s is never answered. Control: T 2 s with no deschedule and no work answers.
+        import itertools
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        points = []
+        for t, ds in ((1, (0, 600, 1300, 2000)), (2, (0, 1500, 2300, 3000))):
+            for d, w, p in itertools.product(ds, (0, 300), ("plain", "clock")):
+                points.append([t, d, w, p])
+        points.append([1, 3000, 2000, "plain"])
+        pf = case / "points.json"
+        pf.write_text(json.dumps(points), encoding="ascii")
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            f"$points = @([IO.File]::ReadAllText('{psq(pf)}') | ConvertFrom-Json)\n"
+            "$f = [double][Diagnostics.Stopwatch]::Frequency\n"
+            "$out = @(foreach ($p in $points) {\n"
+            "  & $m { $script:VenueTestPostBeginDelayMs = $args[0] } ([int]$p[1])\n"
+            "  $c0 = [Diagnostics.Stopwatch]::GetTimestamp()\n"
+            "  $r = & $m { param($p) $a = @{ ScriptText = '[Diagnostics.Stopwatch]::GetTimestamp(); [Threading.Thread]::Sleep([int]$args[0])'; Argument = [int]$p[2]; TimeoutSec = [double]$p[0] }\n"
+            "    if ($p[3] -ceq 'clock') { $a.Clock = [Diagnostics.Stopwatch]::StartNew(); $a.EndSec = 600.0 }\n"
+            "    Invoke-VenueBoundedRead @a } $p\n"
+            "  $c1 = [Diagnostics.Stopwatch]::GetTimestamp()\n"
+            "  $ws = @(@($r.value) | Where-Object { $_ -is [long] })\n"
+            "  [ordered]@{ p = @($p); answered = [bool]$r.answered; error = [string]$r.error; workerStartMs = $(if ($ws.Count -gt 0) { ($ws[0] - $c0) * 1000.0 / $f } else { $null }); returnMs = ($c1 - $c0) * 1000.0 / $f } })\n"
+            "& $m { $script:VenueTestPostBeginDelayMs = 0 }\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=400)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(len(got), len(points), got)
+        bad = []
+        for g in got:
+            t, d, w, _p = g["p"]
+            if g["answered"] and (g["workerStartMs"] is None or g["returnMs"] - g["workerStartMs"] > t * 1000 + 250):
+                bad.append(("window", g))
+            if d >= t * 1000 + 300 and g["answered"]:
+                bad.append(("answered-past-bound", g))
+        self.assertEqual(bad, [], f"{len(bad)} of {len(points)} points act on an answer whose read window exceeds the bound")
+        self.assertTrue(all(g["answered"] for g in got if g["p"][0] == 2 and g["p"][1] == 0 and g["p"][2] == 0), got)
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return

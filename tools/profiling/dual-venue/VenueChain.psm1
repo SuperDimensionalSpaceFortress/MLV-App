@@ -1241,6 +1241,9 @@ $script:VenueTestFileReadDelayMs = 0
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-6596e055.json A3): Invoke-VenueBoundedRead sleeps this many ms after it created the worker and gave it its script and
 # argument, right before the budget is looked at again and BeginInvoke runs, as a caller descheduled during worker setup does. Production leaves it 0.
 $script:VenueTestPreBeginDelayMs = 0
+# Test-only (BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12, adversary-aec1ca1c.json A5): Invoke-VenueBoundedRead sleeps this many ms IMMEDIATELY after BeginInvoke, as a caller descheduled
+# the instant its worker started does (the worker runs on meanwhile). Production leaves it 0.
+$script:VenueTestPostBeginDelayMs = 0
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-d10f5241.json A2): Read-VenueFileBytesBounded sleeps this many ms after its read answered and before it judges the answer against
 # -EndUtc, as a caller suspended (or a wall clock stepped) inside the read does. Production leaves it 0.
 $script:VenueTestPostReadDelayMs = 0
@@ -1324,6 +1327,7 @@ function Invoke-VenueBoundedRead {
             return [pscustomobject]@{ answered = $false; value = @(); error = "the caller's absolute end passed during the worker's setup; nothing was started" }
         }
         $async = $ps.BeginInvoke()
+        if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         # adversary-677afe0a.json A1: -TimeoutSec is measured on this clock, started before any sample, so no stall between a sample and the wait is ever granted again
         $waitClock = [Diagnostics.Stopwatch]::StartNew()
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
