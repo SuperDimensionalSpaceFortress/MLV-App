@@ -336,6 +336,7 @@ $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one bud
 $script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
+$script:SpecJudgedText = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: spec digest key -> the judged bytes as the leg decodes them
 $script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
 $script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
 # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
@@ -591,7 +592,11 @@ $script:ClaimDirOutputDirs = @("$Venue.tickets")
 $script:ClaimDirPath = $(try { [string](Split-Path -Parent (Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir)) } catch { '' })
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 (r1 adversary pass 3 A8, the batch sibling): -SheetCopyDir is a third zone. Invoke-VenueLeg copies a look leg's contact sheet there with -Force as
 # sheet-<legId>-<venue>-<backend>-<flavor>.png, so an input that IS one of those names (or a link of one) would be overwritten after the lease opened.
-$script:SheetCopyDirOutputLeafPatterns = @('^(sheet|strip)-.+\.png\z')   # (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
+# (r2 adversary pass 2 A2: the visual strip, strip-<legId>-<venue>-<backend>-<commit>-<stamp>.png, too)
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): '^(sheet|strip)-.+\.png\z' refused every such name, those of legs that can write neither file and those of a
+# legId that merely starts with a planned one. The names are now the ones the PLANNED legs can write (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern, the chain's rule),
+# known only once the plan is built: they stay empty while it is built and are set, and every input checked against them, after it (Set-SheetStripLeafPatterns), before any claim.
+$script:SheetCopyDirOutputLeafPatterns = @()
 # (r7, adversary c329548b A6 sibling: VenueLegSpecPreflight.psm1 Resolve-VenueFileSystemPath, the chain's rule: only a FileSystem answer is a folder; another provider's internal
 # path, Env:TEMP -> TEMP, is never retargeted to a relative folder. The leg writes no file through another provider, so that -SheetCopyDir is no file zone.)
 # r13 (adversary r12 A1, the batch sibling): a -SheetCopyDir of only white space (U+00A0 included) is ABSENT to the leg ([string]::IsNullOrWhiteSpace), which then copies its strip
@@ -605,7 +610,7 @@ $script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegD
 # r13 (adversary r12 A2, the batch sibling): '' is UNKNOWN, not "no folder" (a refused root and a root that could not be inspected, such as a venues.json held open, read the same),
 # and the cached '' kept the zone out of every later guard while the leg could still certify the root and copy its strip. It is refused before any claim (fail closed).
 if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
-$script:DefaultStripDirOutputLeafPatterns = @('^strip-.+\.png\z')
+$script:DefaultStripDirOutputLeafPatterns = @()   # (strip names only, set with the -SheetCopyDir ones once the plan is built)
 
 function Remove-TrailingSeparator([string]$Path) {
     # r12 (adversary r12 A2): TrimEnd('\') turns the drive root C:\ into C:, which every file API reads as the drive's CURRENT directory, so a guard that listed a root zone looked at the
@@ -1655,6 +1660,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
     # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
     $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
+    $script:SpecJudgedText[$digestKey] = [Text.Encoding]::UTF8.GetString($specBytes)   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names come from these bytes (the leg runs no other)
     try { $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop }
     catch { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec no longer parses on the export budget preflight's read ($($_.Exception.Message -replace '\s+', ' ')), so its job budget is unchecked; no claim or lease is taken on it" }
     if ($spec -isnot [System.Management.Automation.PSCustomObject]) { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the leg spec is no longer one JSON object on the export budget preflight's read, so its job budget is unchecked; no claim or lease is taken on it" }
@@ -1927,7 +1933,12 @@ foreach ($g in $script:guardedInputs) {
         Stop-InputIsOutput ([pscustomobject]@{ kind = 'unresolved'; input = $g.kind; item = $g.item; code = $code; path = $g.path; why = "$label '$($g.path)' could not be identified as it was accepted (no destination could be compared with it)" })
     }
 }
-if ($LegSet) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names this plan's legs can write, from each entry's JUDGED bytes (the leg's -ExpectSpecSha256 runs no other) and its backend;
+# an entry with no judged text keeps the broad pattern (fail closed). Every input is then checked against them here, before any claim, as a -LegSet's always is.
+$sheetStripLegs = @($plan | ForEach-Object { $k = Get-SpecDigestKey ([string]$_.spec); [pscustomobject]@{ specText = $(if ($script:SpecJudgedText.ContainsKey($k)) { [string]$script:SpecJudgedText[$k] } else { '' }); backend = [string]$_.backend } })
+if ($script:SheetCopyDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue) -SheetCopy; $script:SheetCopyDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
+if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue); $script:DefaultStripDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
+if ($LegSet -or $script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
 # r5 (sol r4 B1, key3 H-B): -RunDir's physical path and file identity as the preflight found them, read ONCE here, before any claim. A guard that gave up on a location read
 # (locationUnknown) may have given up on -RunDir itself, so Test-OpenOutputAlias then never reads -RunDir again unbounded (a stalled UNC or junction would hold it). r7 (sol r6 B2):
 # after the open these only add a spelling refusal of TEMP there; they never stand in for where -RunDir is now (a re-read that does not answer fails the redirect closed).

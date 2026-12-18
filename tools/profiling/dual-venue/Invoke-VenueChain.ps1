@@ -375,18 +375,14 @@ if (-not $planDeadlineHit) {
         # r8 (adversary pass 12 A1): the backend was `[^-]+`, so a -Backend cpu run refused a spec linked from sheet-<legId>-<venue>-cuda-...png, a name its leg never writes. Each plan
         # entry's ids (the plan's and the spec's own legId) now pair with THAT entry's backend as the leg resolves it (Invoke-VenueLeg.ps1: a blank -Backend is the spec's first listed
         # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
-        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
-        $legAlts = @($plan | ForEach-Object {
-            $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
-            $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
-            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }) } }
-        })
-        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        if ($legAlts.Count -gt 0) {
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): a name is this plan's output only when a planned leg CAN write it: the sheet only on a look leg, the
+        # strip only on a leg whose visual capture is requested, the legId matched whole. The rule is VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern, the lease
+        # batch's too; an entry whose spec text cannot be read keeps the broad pattern (fail closed).
+        $sheetLeaf = Get-VenueSheetStripLeafPattern -Venues (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() })) -SheetCopy:(-not $stripOnly) `
+            -Legs @($plan | ForEach-Object { [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId) } })
+        if ($sheetLeaf) {
             $topDirs += $sheetFs
-            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+            $topPatterns += $sheetLeaf
         }
     }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0

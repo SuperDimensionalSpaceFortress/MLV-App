@@ -46,6 +46,8 @@ MANIFEST = "b" * 64
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: VALID_SPEC is a SPEED leg (no legType), which copies a strip and never a sheet; a sheet name is an output of a LOOK leg only
+LOOK_SPEC = {**VALID_SPEC, "legType": "look", "look": {"lookFlavor": "cinematic", "contactSheetFrames": 4}}
 SUPP_SPEC_BASE = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "backends": ["cpu"], "scaleFactor": 1}
 
 # r4 (adversary pass 6 A1): the job generators whose own parameter ranges the shared preflight must match, and the numeric generatorArgs members
@@ -857,7 +859,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"spec-p8a4-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a4"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if leaf.startswith("sheet-") else VALID_SPEC), "legId": "fx-p8a4"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p8a4-{label}"
                 sheets.mkdir()
                 os.link(spec, sheets / leaf)
@@ -900,7 +902,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         for label, (leg_id, leaf) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"safe-r7a3-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": leg_id}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if label.endswith("-sheet") else VALID_SPEC), "legId": leg_id}), encoding="utf-8")
                 sheets = self.case / f"sheets-r7a3-{label}"
                 sheets.mkdir()
                 if leaf:
@@ -926,7 +928,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         for label, (extra, leaf, refused) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"spec-p12a1-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p12a1"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if leaf.lower().startswith("sheet-") else VALID_SPEC), "legId": "fx-p12a1"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p12a1-{label}"
                 sheets.mkdir()
                 os.link(spec, sheets / leaf)
@@ -1573,7 +1575,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         for label in ("strip-name", "directory-at-sheet-name"):
             with self.subTest(label):
                 spec = self.case / f"spec-p2a2-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-p2a2-{label}"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(VALID_SPEC if label == "strip-name" else LOOK_SPEC), "legId": f"fx-p2a2-{label}"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p2a2-{label}"
                 sheets.mkdir()
                 if label == "strip-name":
@@ -1630,7 +1632,7 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_r1_adv3_a8_a_sheet_copy_destination_that_is_the_spec_is_refused(self) -> None:
         """r1 adversary pass 3 A8: -SheetCopyDir was left out of the identity census, so a sheet destination the look leg copies over with -Force could be the spec."""
         spec = self.case / "spec-a8.json"
-        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a8"}), encoding="utf-8")
+        spec.write_text(json.dumps({**LOOK_SPEC, "legId": "fx-a8"}), encoding="utf-8")
         sheets = self.case / "sheets"
         sheets.mkdir()
         os.link(spec, sheets / "sheet-fx-a8-bachelor-cuda-cinematic.png")   # (r8: the blank -Backend runs cuda, VALID_SPEC's first listed backend)
@@ -1639,6 +1641,42 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
         self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
         self.assertEqual(spec.read_bytes(), before)
+
+    def test_vcsse1_a_sheet_or_strip_name_no_planned_leg_can_write_is_not_refused(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): the census took sheet-<legId>-... for EVERY planned leg and the flavor as `.+`, though Invoke-VenueLeg
+        copies the sheet only on a look leg (its own flavor) and the strip only when the leg's visual capture is requested. A spec hard-linked under a name no planned leg can
+        write is not refused (fail-closed over-refusal); the names the legs do write stay refused (test_r1_adv3_a8..., test_r2_p2_a2..., test_r6_pass8_a4...)."""
+        strip_leaf = "strip-{}-bachelor-cuda-a669e33e-20261204121530.png"
+        opt_out = {**VALID_SPEC, "visualCapture": False, "visualCaptureOptOutReason": "fixture: no window captures"}
+        cases = {   # label: ([(spec dict, legId)], leaf linked to the FIRST spec)
+            "speed-leg-sheet-name": ([(VALID_SPEC, "fx-e1")], "sheet-fx-e1-bachelor-cuda-cinematic.png"),
+            "look-leg-strip-name": ([(LOOK_SPEC, "fx-e2")], strip_leaf.format("fx-e2")),
+            "opted-out-speed-leg-strip-name": ([(opt_out, "fx-e3")], strip_leaf.format("fx-e3")),
+            "look-leg-other-flavor": ([(LOOK_SPEC, "fx-e4")], "sheet-fx-e4-bachelor-cuda-classic.png"),
+            # legId taken WHOLE: the sheet of a leg fx-e5-bachelor-cuda is no name of leg fx-e5 (the old `-.+` flavor took it)
+            "look-leg-longer-id-sheet": ([(LOOK_SPEC, "fx-e5")], "sheet-fx-e5-bachelor-cuda-bachelor-cuda-cinematic.png"),
+            # two planned legs fx-e6 (look) and fx-e6-extra (speed): the sheet name of fx-e6-extra is neither's (fx-e6 does not claim it, fx-e6-extra writes no sheet)
+            "two-leg-prefix-collision": ([(LOOK_SPEC, "fx-e6"), (VALID_SPEC, "fx-e6-extra")], "sheet-fx-e6-extra-bachelor-cuda-cinematic.png"),
+        }
+        for label, (legs, leaf) in cases.items():
+            with self.subTest(label):
+                specs = []
+                for i, (base, leg_id) in enumerate(legs):
+                    spec = self.case / f"spec-vcsse1-{label}-{i}.json"
+                    spec.write_text(json.dumps({**base, "legId": leg_id}), encoding="utf-8")
+                    specs.append(spec)
+                sheets = self.case / f"sheets-vcsse1-{label}"
+                sheets.mkdir()
+                os.link(specs[0], sheets / leaf)
+                rd = self.case / f"lane-vcsse1-{label}"
+                r = self.run_chain(rd, specs, "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""
+        self.assertIn("Get-VenueSheetStripLeafPattern", RUNNER.read_text(encoding="utf-8"))
+        self.assertIn("Get-VenueSheetStripLeafPattern", (RUNNER.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8"))
 
     def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
         """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed

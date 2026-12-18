@@ -706,6 +706,62 @@ function Get-VenueLegDefaultStripDir {
     } catch { '' }
 }
 
+function Get-VenueSheetStripLeafPattern {
+    <#
+    .SYNOPSIS
+    VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the ONE leaf-name regex of the sheet and strip copies the planned legs CAN write into one folder, by the leg's own rules: the
+    look sheet sheet-<legId>-<venue>-<backend>-<flavor>.png only on a look leg (legType 'look') and only when the folder is -SheetCopyDir (-SheetCopy); the visual strip
+    strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png only when the leg asks for its visual capture (a legType that is neither look nor export, and no
+    visualCapture false: the runner's Get-DvVisualCaptureRequest). legId is the spec's own (plus any id the caller plans under), matched WHOLE between the prefix and the
+    venue, so one legId never claims another's names (fx never takes sheet-fx-extra-...). The venue chain and the lease batch both build their folder census from this.
+    Fail closed (refuse, never widen): an entry whose spec text is missing or is not one JSON object keeps the broad '^(sheet|strip)-.+\.png\z' ('^strip-.+\.png\z'
+    without -SheetCopy); a legType or visualCapture the leg would refuse counts as able to write; a backend or flavor that cannot be read is any. '' when no planned leg
+    can write into the folder. Each entry: specText (string), backend ('' = the spec's first listed, as the leg resolves it), ids (extra plan ids, optional).
+    #>
+    param([object[]]$Legs = @(), [Parameter(Mandatory)][string[]]$Venues, [switch]$SheetCopy)
+    $broad = $(if ($SheetCopy) { '^(sheet|strip)-.+\.png\z' } else { '^strip-.+\.png\z' })
+    $venueAlt = (@($Venues) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+    $sheetAlts = [System.Collections.Generic.List[string]]::new()
+    $stripAlts = [System.Collections.Generic.List[string]]::new()
+    foreach ($leg in @($Legs)) {
+        if ($null -eq $leg) { return $broad }
+        $j = $null
+        try { $t = [string]$leg.specText; if ($t) { $j = $t.TrimStart([char]0xFEFF) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } } catch { $j = $null }
+        if ($j -isnot [System.Management.Automation.PSCustomObject]) { return $broad }
+        $ltp = $j.PSObject.Properties['legType']
+        $lt = $(if ($null -ne $ltp) { $ltp.Value } else { $null })
+        $typeUnknown = ($null -ne $lt -and $lt -isnot [string])
+        $vcp = $j.PSObject.Properties['visualCapture']
+        $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value)
+        $canSheet = $SheetCopy -and ($typeUnknown -or ($lt -is [string] -and $lt -ceq 'look'))
+        $canStrip = $typeUnknown -or ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
+        if (-not $canSheet -and -not $canStrip) { continue }
+        $lidp = $j.PSObject.Properties['legId']
+        $ids = @(@("$(if ($null -ne $lidp) { $lidp.Value })") + @(@($leg.ids) | Where-Object { $_ } | ForEach-Object { [string]$_ }) | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique -CaseSensitive)
+        $be = [string]$leg.backend
+        if ([string]::IsNullOrWhiteSpace($be)) { $bp = $j.PSObject.Properties['backends']; $be = $(if ($null -ne $bp) { [string]@($bp.Value)[0] } else { '' }) }
+        $beRx = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) })
+        $head = '(?:' + ($ids -join '|') + ')-'
+        if ($canSheet) {
+            # the leg's flavor: [string]$spec.look.lookFlavor, 'classic' when blank; a look block that is not one object (the leg refuses it) is any flavor
+            $flRx = '.+'
+            $lkp = $j.PSObject.Properties['look']
+            if ($null -ne $lkp -and $lkp.Value -is [System.Management.Automation.PSCustomObject]) {
+                $lfp = $lkp.Value.PSObject.Properties['lookFlavor']
+                $lf = $(if ($null -ne $lfp) { [string]$lfp.Value } else { '' })
+                $flRx = [regex]::Escape($(if ([string]::IsNullOrWhiteSpace($lf)) { 'classic' } else { $lf }))
+            }
+            $sheetAlts.Add($head + '(?:' + $venueAlt + ')-' + $beRx + '-' + $flRx)
+        }
+        if ($canStrip) { $stripAlts.Add($head + '(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $beRx) }
+    }
+    $parts = @()
+    if ($sheetAlts.Count -gt 0) { $parts += 'sheet-(?:' + ($sheetAlts -join '|') + ')' }
+    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-[0-9a-f]{8}-\d{14}' }
+    if ($parts.Count -eq 0) { return '' }
+    '^(?:' + ($parts -join '|') + ')\.png\z'
+}
+
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern

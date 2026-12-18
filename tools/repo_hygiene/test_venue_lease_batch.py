@@ -6305,6 +6305,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def _valid_leg_spec_text(self) -> str:
         return json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-a", "backends": ["cpu"], "scaleFactor": 1})
 
+    def _valid_look_spec_text(self, leg_id: str = "fx-a") -> str:
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the default fixture is a SPEED leg (strip, never a sheet); a sheet name is an output of a LOOK leg only
+        return json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": leg_id, "backends": ["cpu"], "scaleFactor": 1,
+                           "legType": "look", "look": {"lookFlavor": "cinematic", "contactSheetFrames": 4}})
+
     def test_r9_a_leg_spec_at_any_runner_output_path_is_refused_before_the_claim(self) -> None:
         for leaf in self.RUN_OUTPUT_PATHS:
             with self.subTest(output=leaf):
@@ -7117,9 +7122,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     # r10 second pass (adversary A1): a HARD link to a runner output has its own final path and is not a reparse point, so a path comparison, however physical, accepts it
     # while the runner overwrites the same file through the output's name. The guard also compares file identity (volume + file index).
-    def _hard_linked(self, output: Path, name: Path) -> str:
+    def _hard_linked(self, output: Path, name: Path, text: str | None = None) -> str:
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+        output.write_text(text if text is not None else self._valid_leg_spec_text(), encoding="utf-8")
         name.parent.mkdir(parents=True, exist_ok=True)
         os.link(output, name)
         return output.read_text(encoding="utf-8")
@@ -7162,7 +7167,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         shutil.rmtree(sheets, ignore_errors=True)
         safe = self.case / "safe" / "fx-a.json"
         safe.unlink(missing_ok=True)
-        before = self._hard_linked(sheets / "sheet-fx-a-bachelor-cpu-cinematic.png", safe)
+        before = self._hard_linked(sheets / "sheet-fx-a-bachelor-cpu-cinematic.png", safe, self._valid_look_spec_text())
         r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
         self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
 
@@ -7170,21 +7175,23 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r3 (adversary-95105816.json A2, major): the -SheetCopyDir zone matched only FILES at a sheet/strip name. An ordinary directory at
         such a name is where Invoke-VenueLeg's Copy-Item writes (inside it), so a spec hard-linked to a file in it, or a spec stored in it, was accepted and could be overwritten
         after the lease opened. Both are refused before any claim, open, probe or leg."""
-        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-abc-1.png", "hardlink"),
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: a sheet name is a LOOK leg's, so those rows plan a look spec; the strip row a speed spec under the leg's exact strip layout)
+        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-a669e33e-20261204121530.png", "hardlink"),
                            ("sheet-fx-a-bachelor-cpu-cinematic.png", "inside"), ("SHEET-fx-a-bachelor-cpu-cinematic.PNG", "nested-inside")):
             with self.subTest(leaf=leaf, kind=kind):
                 self._fresh_run_dir()
                 sheets = self.case / "sheets-vcpp-r3"
                 shutil.rmtree(sheets, ignore_errors=True)
                 folder = sheets / leaf
+                text = self._valid_look_spec_text() if leaf.lower().startswith("sheet-") else self._valid_leg_spec_text()
                 if kind == "hardlink":
                     safe = self.case / "safe" / "fx-a.json"
                     safe.unlink(missing_ok=True)
-                    before = self._hard_linked(folder / "sheet.png", safe)
+                    before = self._hard_linked(folder / "sheet.png", safe, text)
                 else:
                     safe = (folder / "deeper" / "fx-a.json") if kind == "nested-inside" else (folder / "fx-a.json")
                     safe.parent.mkdir(parents=True, exist_ok=True)
-                    safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
+                    safe.write_text(text, encoding="utf-8")
                     before = safe.read_text(encoding="utf-8")
                 r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
                 self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
@@ -7199,6 +7206,67 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         safe.write_text(self._valid_leg_spec_text(), encoding="utf-8")
         r = self.run_batch([safe], "-SheetCopyDir", str(sheets))
         self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+
+    def test_vcsse1_a_sheet_or_strip_name_no_planned_leg_can_write_is_not_refused(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): the -SheetCopyDir zone took '^(sheet|strip)-.+\\.png\\z' and the default strip folder
+        '^strip-.+\\.png\\z', so a spec hard-linked under a name NO planned leg can write was refused: a sheet name of a speed leg (Invoke-VenueLeg copies the sheet only on a
+        look leg), a strip name of a look leg (the strip only when the leg's visual capture is requested), and a name of ANOTHER legId that starts with a planned one
+        (fx-a never writes strip-fx-a-extra-...). The zone's names are now the planned legs' own (Get-VenueSheetStripLeafPattern, the chain's rule)."""
+        strip = "strip-{}-bachelor-cpu-a669e33e-20261204121530.png"
+        speed, look = self._valid_leg_spec_text(), self._valid_look_spec_text()
+        cases = {   # label: (spec texts, leaf linked to the FIRST spec, extra args)
+            "speed-leg-sheet-name": ([speed], "sheet-fx-a-bachelor-cpu-cinematic.png", ("-SheetCopyDir",)),
+            "look-leg-strip-name": ([look], strip.format("fx-a"), ("-SheetCopyDir",)),
+            "speed-leg-longer-id-strip": ([speed], strip.format("fx-a-extra"), ("-SheetCopyDir",)),
+            "two-leg-prefix-collision": ([look, json.dumps({**json.loads(speed), "legId": "fx-a-extra"})], "sheet-fx-a-extra-bachelor-cpu-cinematic.png", ("-SheetCopyDir",)),
+            "default-strip-folder-look-leg": ([look], strip.format("fx-a"), ("-ReceiptRoot",)),
+            "default-strip-folder-longer-id": ([speed], strip.format("fx-a-extra"), ("-ReceiptRoot",)),
+        }
+        for label, (texts, leaf, extra) in cases.items():
+            with self.subTest(label):
+                self._fresh_run_dir()
+                base = self.case / f"vcsse1-{label}" / ".claude-state" / "dv"
+                shutil.rmtree(base.parent.parent, ignore_errors=True)
+                (base / "receipts").mkdir(parents=True)
+                folder = base / "sheets"
+                specs = []
+                for i, text in enumerate(texts):
+                    p = self.case / f"vcsse1-{label}" / f"spec-{i}.json"
+                    p.write_text(text, encoding="utf-8")
+                    specs.append(p)
+                folder.mkdir(parents=True, exist_ok=True)
+                os.link(specs[0], folder / leaf)
+                arg = str(folder) if extra[0] == "-SheetCopyDir" else str(base / "receipts")
+                r = self.run_batch(specs, extra[0], arg)
+                self.assertNotIn("IS_RUN_OUTPUT", r.stderr, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_vcsse1_the_names_the_planned_legs_do_write_stay_refused_on_every_route(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 control: the narrowed zone still refuses the names the planned legs write, before any claim: a look leg's sheet and a speed
+        leg's strip on the scalar route, a look leg's sheet named by the SECOND leg of a -LegSpec list, and a look leg's sheet on the -LegPlan route (typed per item)."""
+        sheet = "sheet-fx-a-bachelor-cpu-cinematic.png"
+        for label in ("scalar-look-sheet", "scalar-second-leg-sheet", "plan-look-sheet"):
+            with self.subTest(label):
+                self._fresh_run_dir()
+                folder = self.case / f"vcsse1-ctl-{label}"
+                shutil.rmtree(folder, ignore_errors=True)
+                safe = self.case / "safe-vcsse1" / f"{label}.json"
+                safe.unlink(missing_ok=True)
+                if label == "scalar-second-leg-sheet":
+                    # the linked spec is the FIRST, a speed leg; the sheet name is the SECOND (look) leg's, which is only known once the plan is built
+                    before = self._hard_linked(folder / "sheet-fx-z-bachelor-cpu-cinematic.png", safe)
+                    other = self.case / "safe-vcsse1" / "look-z.json"
+                    other.write_text(self._valid_look_spec_text("fx-z"), encoding="utf-8")
+                    r = self.run_batch([safe, other], "-SheetCopyDir", str(folder))
+                    self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+                elif label == "scalar-look-sheet":
+                    before = self._hard_linked(folder / sheet, safe, self._valid_look_spec_text())
+                    r = self.run_batch([safe], "-SheetCopyDir", str(folder))
+                    self._assert_alias_refused(r, safe, before, "BATCH_USAGE LEG_SPEC_IS_RUN_OUTPUT")
+                else:
+                    before = self._hard_linked(folder / sheet, safe, self._valid_look_spec_text())
+                    r = self.run_plan(self.write_plan([self.item(safe, "A", self.commit_a)]), "-SheetCopyDir", str(folder))
+                    self._assert_alias_refused(r, safe, before, "LEG_PLAN_REFUSED reason=LEG_SPEC_IS_RUN_OUTPUT item=1 ")
 
     def test_vcpp_r10_p13_a3_a_spec_hard_linked_to_a_strip_name_in_the_default_strip_folder_is_refused(self) -> None:
         """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg still copies its visual strip with -Force into
