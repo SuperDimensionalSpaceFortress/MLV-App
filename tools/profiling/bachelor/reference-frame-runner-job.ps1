@@ -781,7 +781,12 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
     $kind = [System.Text.Json.JsonValueKind]
     $document = $null
     try {
-        $document = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString($Bytes))
+        # r14 (adversary r14 pass on da9ee82f A5): no depth limit narrower than the document itself. The default MaxDepth (64) refused canonical JSON the
+        # canonical loader accepts (arrays nested 65 deep in a field the job does not read); a document cannot nest deeper than it has bytes, and the walk below
+        # is an explicit stack, not recursion.
+        $documentOptions = [System.Text.Json.JsonDocumentOptions]::new()
+        $documentOptions.MaxDepth = [Math]::Max(64, $Bytes.Length + 1)
+        $document = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString($Bytes), $documentOptions)
         $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
         $pending.Push($document.RootElement)
         while ($pending.Count -gt 0) {
@@ -1344,10 +1349,22 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # Every OTHER inherited MLVAPP_* variable is removed from this process first (adversary A1 on ecf8ffd5): the app reads more of its environment than
         # the two switches (MLVAPP_AUTOMATION_SETTINGS_DIR points it at a settings store whose CUDA preset it applies after launch, over the '0'; a quality mode
         # or scale factor changes the frame; a knob added tomorrow is ambient too). Only the hub's CI-fixture guard (the capture's and the app's hub-host guards) is kept.
+        $scrubbedNames = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
             if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {
+                $scrubbedNames[$inheritedName] = ''
                 [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)
             }
+        }
+        # The capture REFUSES some inherited names (exit 44, its parent-environment guard: an MLVAPP_AUTOPLAY_* hook, MLVAPP_PLAY_PACE_MODE, a range-changing
+        # variable; r14, adversary r13 pass-2 A1 on b3b1a1c5), and the scrub above removed them before the capture could see them, so a request the capture
+        # refuses ran. The names the scrub removed are judged here, in this process, by the VERIFIED bundle's own guard (the Test-GuiSmokeParentEnvironment the
+        # capture runs, from the same bytes, dot-sourced into a child scope), and a refusal is the capture's: its line, exit 44, and nothing launched. No
+        # scrubbed name or value is written into any command line (r14 pass on da9ee82f: 500 long names overflowed it, A2; a U+2019 name broke its parse, A3).
+        if ($scrubbedNames.Count -gt 0) {
+            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
+            $scrubVerdict = @(& { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames })[-1]
+            if (-not [string]::Equals([string]$scrubVerdict.verdict, 'OK', [StringComparison]::Ordinal)) { $captureRefusal = 'CAPTURE: REFUSED - ' + [string]$scrubVerdict.message }
         }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
@@ -1796,6 +1813,8 @@ try {
         try { $onDisk = Get-ShaLower (Join-Path $BundleDir $entry.name) } catch { $onDisk = 'unreadable' }
         if ($onDisk -ne $entry.sha256) { Complete-Failed 219 'bundleReverify' "bundle file $($entry.name) changed on disk after it was verified ($onDisk)" }
     }
+    # a refusal the job decides for the capture before anything launches (an 'off' job's scrubbed names, r14 r13p2-A1); null for every other job
+    $captureRefusal = $null
     try {
         $captureOut = Join-Path $Pub 'capture'__GPU_RECON_STAGE__
         [void](New-AttrCudaDirectory -Path $captureOut)
@@ -1812,8 +1831,14 @@ try {
     } catch {
         Complete-Failed 227 'captureSetup' $_.Exception.Message
     }
-    $captureOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $captureCommand 2>&1 | ForEach-Object { "$_" })
-    $captureRc = $LASTEXITCODE
+    if ($null -ne $captureRefusal) {
+        # the capture's own refusal, decided by its own guard above: its line is the capture's output and 44 its exit code, and nothing was launched
+        $captureOutput = @($captureRefusal)
+        $captureRc = 44
+    } else {
+        $captureOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $captureCommand 2>&1 | ForEach-Object { "$_" })
+        $captureRc = $LASTEXITCODE
+    }
     # The views must still be the ones built and hashed above: a view that changed while the app read it voids the capture.
     try { Assert-AttrCudaOwnerFootageViewsIntact -Views @($ownerViews); $viewsIntactAfterCapture = $true } catch { $viewsIntactAfterCapture = $false }
 } finally {

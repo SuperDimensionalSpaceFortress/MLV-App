@@ -4376,7 +4376,9 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
                     self.assertTrue(got["ok"], f"adversary r14 A5: the canonical loader admits this nesting and the reader refused it: {got}")
                     self.assertEqual({k: got[k] for k in expected}, expected)
                     accepted += 1
-        self.assertGreater(accepted, 30, "the oracle admitted too few of the depth inputs for the comparison to mean anything")
+        # every clip case (9 depths x arrays and objects) is canonical; a root key the job does not know is refused by the canonical validator, so the
+        # root cases pin only that the reader never crashes on them
+        self.assertGreaterEqual(accepted, 18, "the oracle admitted too few of the depth inputs for the comparison to mean anything")
 
     def test_the_blob_proof_is_git_s_own_object_id_over_the_bytes_read(self) -> None:
         # adversary A3 on cc0944cb (FIX-ROUND-CLASS-SWEEP-1 item 4): the proof that the bytes in memory ARE the committed blob is git's object id, so it is checked
