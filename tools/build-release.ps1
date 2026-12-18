@@ -175,7 +175,11 @@ public static class MLVBuildReleaseFinalPath {
     }
     public static string[] PrepareLockTarget(string rawFull, int timeoutMs, out bool timedOut) {
         timedOut = false;
+        int waitMs = Math.Max(1, timeoutMs);
+        DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
+        var cts = new System.Threading.CancellationTokenSource();
         var task = Task.Run(() => {
+            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
             var suffix = new List<string>();
             string cur = rawFull;
             while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
@@ -208,30 +212,42 @@ public static class MLVBuildReleaseFinalPath {
             string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
             string lockParent = Path.GetDirectoryName(full);
             if (string.IsNullOrEmpty(lockParent)) lockParent = full;
+            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
             if (!Directory.Exists(lockParent)) Directory.CreateDirectory(lockParent);
             string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
             return new[] { lockPath, destHash };
-        });
-        if (!task.Wait(Math.Max(1, timeoutMs))) {
+        }, cts.Token);
+        if (!task.Wait(waitMs)) {
+            cts.Cancel();
             timedOut = true;
-            task.ContinueWith(t => { if (t.IsFaulted) { var _ = t.Exception; } });
+            task.ContinueWith(t => { cts.Dispose(); if (t.IsFaulted) { var _ = t.Exception; } });
             return null;
         }
+        cts.Dispose();
         return task.GetAwaiter().GetResult();
     }
     public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
         timedOut = false;
-        var task = Task.Run(() => File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None));
+        int waitMs = Math.Max(1, timeoutMs);
+        DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
+        var cts = new System.Threading.CancellationTokenSource();
+        var task = Task.Run(() => {
+            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
+            return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }, cts.Token);
         bool completed;
         try {
-            completed = task.Wait(Math.Max(1, timeoutMs));
+            completed = task.Wait(waitMs);
         } catch (AggregateException ex) {
+            cts.Dispose();
             if (ex.InnerException != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
             throw;
         }
         if (!completed) {
+            cts.Cancel();
             timedOut = true;
             task.ContinueWith(t => {
+                cts.Dispose();
                 if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
                     try { t.Result.Dispose(); } catch {}
                 } else if (t.IsFaulted) {
@@ -240,6 +256,7 @@ public static class MLVBuildReleaseFinalPath {
             });
             return null;
         }
+        cts.Dispose();
         return task.GetAwaiter().GetResult();
     }
 }

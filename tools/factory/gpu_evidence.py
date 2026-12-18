@@ -446,9 +446,9 @@ def check_modules(folder, binding, plan, row):
         if row['cuda_frames'] > 0:
             cpu_frames = gpu_summary['cpu_frames']
             require(cpu_frames == 0, 'preview used cpu fallback')
-            gpu_counts = [gpu_summary[k] for k in summary_keys[1:]]
-            gpu_total = sum(gpu_counts)
-            require(gpu_total >= row['frames'], 'preview missing cuda frames')
+            recon_counts = [gpu_summary[k] for k in summary_keys[2:]]
+            recon_total = sum(recon_counts)
+            require(recon_total >= row['frames'], 'preview missing cuda reconstruction frames')
         else:
             cpu_frames = gpu_summary['cpu_frames']
             gpu_counts = [gpu_summary[k] for k in summary_keys[1:]]

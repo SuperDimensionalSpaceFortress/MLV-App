@@ -30,7 +30,21 @@ def reject_reparse_ancestors(path, label='path'):
     return abs_path
 
 
-def _verify_nt_handle_path(fd, abs_p, label):
+def _nt_preopen_expected_path(abs_p):
+    """Expand 8.3 short names before os.open without following reparse points."""
+    raw = str(abs_p)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    buf_len = 32768
+    buf = ctypes.create_unicode_buffer(buf_len)
+    kernel32.GetLongPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.GetLongPathNameW.restype = ctypes.c_uint32
+    n = kernel32.GetLongPathNameW(raw, buf, buf_len)
+    if 0 < n < buf_len:
+        return os.path.normcase(buf.value)
+    return os.path.normcase(os.path.abspath(raw))
+
+
+def _verify_nt_handle_path(fd, abs_p, label, expected=None):
     """Fail closed if the opened Windows handle resolved outside abs_p (e.g. parent junction race)."""
     import msvcrt
     handle = msvcrt.get_osfhandle(fd)
@@ -47,8 +61,8 @@ def _verify_nt_handle_path(fd, abs_p, label):
         final = '\\\\' + final[8:]
     elif final.startswith('\\\\?\\'):
         final = final[4:]
-    expected = os.path.normcase(os.path.realpath(str(abs_p)))
-    if os.path.normcase(final) != expected:
+    exp = expected if expected is not None else _nt_preopen_expected_path(abs_p)
+    if os.path.normcase(final) != exp:
         raise ValueError(f'reparse point race under {label}: {abs_p} -> {final}')
 
 
@@ -56,11 +70,12 @@ def read_no_reparse(path, label='path'):
     """Read file bytes without following symlinks or junctions, verifying handle identity after open."""
     p = Path(path)
     abs_p = reject_reparse_ancestors(p, label=label)
+    preopen_expected = _nt_preopen_expected_path(abs_p) if os.name == 'nt' else None
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(abs_p, flags)
     try:
         if os.name == 'nt':
-            _verify_nt_handle_path(fd, abs_p, label)
+            _verify_nt_handle_path(fd, abs_p, label, expected=preopen_expected)
         st_fd = os.fstat(fd)
         st_lstat = os.lstat(abs_p)
         if getattr(st_lstat, 'st_file_attributes', 0) & 0x400:

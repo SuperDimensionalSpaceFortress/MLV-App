@@ -7,9 +7,14 @@ TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
 
-MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul)
+win32 {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul)
+} else {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>/dev/null)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>/dev/null)
+}
 isEmpty(MLV_SHA): MLV_SHA = unknown
-MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul)
 isEmpty(MLV_DIRTY_OUT): MLV_DIRTY = 0
 else: MLV_DIRTY = 1
 DEFINES += "MLVAPP_BUILD_SHA=$${MLV_SHA}" "MLVAPP_BUILD_DIRTY=$${MLV_DIRTY}"

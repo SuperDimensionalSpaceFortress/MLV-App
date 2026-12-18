@@ -439,7 +439,7 @@ if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
 function ConvertTo-PsSingleQuoted([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 $archArrayLiteral = '@(' + ((@($CudaArchitectures) | ForEach-Object { ConvertTo-PsSingleQuoted ([string]$_) }) -join ',') + ')'
 
-$reconCommand = "& $(ConvertTo-PsSingleQuoted $ReconScript) -Dir $(ConvertTo-PsSingleQuoted $Backend) -CudaArchitectures $archArrayLiteral"
+$reconCommand = "& $(ConvertTo-PsSingleQuoted $ReconScript) -Dir $(ConvertTo-PsSingleQuoted $Backend) -CudaArchitectures $archArrayLiteral -SourceSha $(ConvertTo-PsSingleQuoted $SourceCommit) -SourceDirty 0"
 if (-not [string]::IsNullOrWhiteSpace($ParityVectors)) {
     $reconCommand += " -Vectors $(ConvertTo-PsSingleQuoted $ParityVectors)"
 }

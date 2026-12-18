@@ -23,10 +23,13 @@ param(
     [string[]]$CudaArchitectures = @(),
     [switch]$RunGlTexture,
     [string]$CudaRoot = '',
-    [switch]$SkipHarness
+    [switch]$SkipHarness,
+    [string]$SourceSha = '',
+    [int]$SourceDirty = 0
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = 'G:\Temp\mlv-gpu-profile\backend' }
+if ($SourceSha -and $SourceSha -notmatch '^[0-9a-fA-F]{40}$') { throw "Invalid -SourceSha: $SourceSha" }
 
 $src     = Join-Path $Dir 'igpu_recon_cuda.cu'
 $dll     = Join-Path $Dir 'igpu_recon_cuda.dll'
@@ -199,10 +202,15 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
 # from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
 # expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
-$stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
-$stampHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
-if (-not $stampHead) { $stampHead = 'unknown' }
-$stampDirty = if ($stampRepo -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
+if ($SourceSha) {
+    $stampHead = $SourceSha.ToLowerInvariant()
+    $stampDirty = if ($SourceDirty -ne 0) { 1 } else { 0 }
+} else {
+    $stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
+    $stampHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
+    if (-not $stampHead) { $stampHead = 'unknown' }
+    $stampDirty = if ($stampRepo -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
+}
 
 $hitId = [guid]::NewGuid().ToString('N')
 @(

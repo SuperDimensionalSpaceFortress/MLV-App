@@ -1870,3 +1870,57 @@ Add-Content "$PSScriptRoot/calls" $Id
                                display_width=1920, display_height=1080, readbacks=0, trace=['a'])
                 with self.assertRaisesRegex(ValueError, expected_err):
                     gate.check_modules(gpv_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), gpv_row)
+
+    def test_r56_sol_and_grok_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binding = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)
+            for mode in ('cold', 'warm', 'seek', 'pause', 'aba'):
+                d = root / f'recon_zero_{mode}'
+                d.mkdir()
+                (d / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+                (d / f'preview-1-{mode}.modules.json').write_text(json.dumps(dict(
+                    observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(d / 'binding.json'),
+                    host='ultra-magnus', attempt=1, scale=1, mode=mode, exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+                (d / f'preview-1-{mode}.receipt.json').write_text(json.dumps(dict(
+                    process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                    inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                    gpu_summary=dict(cpu_frames=0, gpu_preview_frames=3,
+                                     gpu_recon_readback_frames=0, gpu_texture_readback_frames=0,
+                                     gpu_texture_no_readback_frames=0),
+                    validation=dict(ok=True, scale=1, presentedFrames=3))), encoding='utf-8')
+                row = dict(scale=1, mode=mode, actual_scale=1, frames=3, cuda_frames=3,
+                           display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+                with self.assertRaisesRegex(ValueError, 'preview missing cuda reconstruction frames'):
+                    gate.check_modules(d, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
+
+            # Archive provenance: playback-attr-3-cuda-dll-job.ps1 passes -SourceSha $SourceCommit to build-backend-dll.ps1
+            repo_root = Path(__file__).resolve().parents[2]
+            job_text = (repo_root / 'tools' / 'profiling' / 'ultramagnus' / 'playback-attr-3-cuda-dll-job.ps1').read_text(encoding='utf-8')
+            self.assertIn('-SourceSha $(ConvertTo-PsSingleQuoted $SourceCommit) -SourceDirty 0', job_text)
+            backend_text = (repo_root / 'tools' / 'gpu' / 'backend' / 'build-backend-dll.ps1').read_text(encoding='utf-8')
+            self.assertIn('[string]$SourceSha', backend_text)
+            self.assertIn('[int]$SourceDirty', backend_text)
+
+            # Grok G2: _verify_nt_handle_path uses pre-open expected path even if realpath later resolves to redirected target
+            if os.name == 'nt':
+                import ctypes
+                import unittest.mock as _mock
+                sample = root / 'sample.txt'
+                sample.write_text('ok', encoding='utf-8')
+                redirected = str(root / 'redirected.txt')
+                from tools.factory import gpu_export_check as gec
+                preopen = gec._nt_preopen_expected_path(sample)
+                fd = os.open(sample, os.O_RDONLY)
+                try:
+                    def fake_final(handle, buf, buf_len, flags):
+                        buf.value = redirected
+                        return len(redirected)
+                    with _mock.patch.object(os.path, 'realpath', return_value=redirected), \
+                         _mock.patch.object(ctypes, 'WinDLL') as mock_dll:
+                        k32 = mock_dll.return_value
+                        k32.GetFinalPathNameByHandleW.side_effect = fake_final
+                        with self.assertRaisesRegex(ValueError, 'reparse point race'):
+                            gec._verify_nt_handle_path(fd, sample, 'test', expected=preopen)
+                finally:
+                    os.close(fd)
