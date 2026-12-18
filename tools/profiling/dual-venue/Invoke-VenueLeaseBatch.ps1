@@ -992,9 +992,11 @@ function Test-ListedGoneHeld([string]$Name, $Scope) {
         if ((Get-AnchorState $f) -ceq 'lost') { return $false }
     }
     if (-not $Scope.top) { return $true }
-    $ta = $(if ($Scope.topAnchor) { $Scope.topAnchor } elseif ($Scope.entry) { New-ListedAnchor -Name $Scope.entry -Phys $Scope.top } else { New-ListedAnchor -Name $Scope.top })
+    $ta = $(if ($Scope.topAnchor) { $Scope.topAnchor } elseif ($Scope.entry) { New-ListedAnchor -Name $Scope.entry -Phys $Scope.top -ViaEntry $true } else { New-ListedAnchor -Name $Scope.top })
     $ts = Get-AnchorState $ta
-    if ($ts -ceq 'there') { return $true }
+    # r7 (adversary 6924cc95 A2): when the gone name IS the walk's top, a top that is there again (renamed away for the read and put back) was never gone: refused
+    $nameIsTop = [string]::Equals((Remove-TrailingSeparator ([IO.Path]::GetFullPath($Name))), (Remove-TrailingSeparator ([IO.Path]::GetFullPath([string]$Scope.top))), [StringComparison]::OrdinalIgnoreCase)
+    if ($ts -ceq 'there') { return (-not $nameIsTop) }
     # (the top anchor's name is the link entry when the walk was reached through one, else the top itself)
     if ($Scope.entry) { return ($ts -ceq 'gone') }
     $Scope.mayVanish -and $ts -ceq 'gone'
@@ -1008,10 +1010,11 @@ function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVan
     [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder; topKey = $TopKey; outer = @($Outer | Where-Object { $null -ne $_ }) }
 }
 
-function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '', $Parent = $null, [bool]$IsTop = $false) {
+function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '', $Parent = $null, [bool]$IsTop = $false, [bool]$ViaEntry = $false) {
     # r2 pass 3 (adversary 3c2c703d A1, A2): a folder a walk must not lose: the name it was reached by, and (when known) the physical path and identity it had then.
     # r3: a listed folder's record also names the folder that listed it (parent) and whether it is the walk's top
-    [pscustomobject]@{ name = $Name; phys = $Phys; key = $Key; parent = $Parent; isTop = $IsTop }
+    # r7 (adversary 6924cc95 A2): viaEntry, the name is a LINK ENTRY and the identity its target's (the entry may go while the target stays: the link is gone, Get-AnchorState)
+    [pscustomobject]@{ name = $Name; phys = $Phys; key = $Key; parent = $Parent; isTop = $IsTop; viaEntry = $ViaEntry }
 }
 
 function Get-AnchorState($Anchor) {
@@ -1019,8 +1022,14 @@ function Get-AnchorState($Anchor) {
     # r4 (adversary af5c3aff A2): 'gone' only when that very read failed not-found (Test-GoneError) and nothing is at the name; any other failure, or another folder, is 'lost'.
     # r4 (adversary af5c3aff A3): the physical paths are compared ORDINALLY (case only folded): -ieq is culture-aware and ignores characters such as U+00AD, so a folder renamed
     # run -> ru<U+00AD>n behind a junction at run read as the same path.
+    # r7 (adversary 6924cc95 A2, the class of r5 A1): nothing at the name is 'gone' only when the folder's identity (when known) no longer exists on its volume: a folder renamed
+    # or moved aside keeps its identity and every name in it, so it is 'lost', never gone. A link entry's identity is its target's, and an entry removed is the link gone.
     try { $a = Get-DirectoryAnchor $Anchor.name } catch {
-        if ((Test-GoneError $_) -and (Test-NothingAtName $Anchor.name)) { return 'gone' }
+        if ((Test-GoneError $_) -and (Test-NothingAtName $Anchor.name)) {
+            $viaEntry = $Anchor.PSObject.Properties['viaEntry'] -and $Anchor.viaEntry
+            if (-not $viaEntry -and $Anchor.key -and (Test-AnchorStillOnVolume $Anchor)) { return 'lost' }
+            return 'gone'
+        }
         return 'lost'
     }
     $samePhys = (-not $Anchor.phys) -or [string]::Equals($a.phys.TrimEnd('\'), ([string]$Anchor.phys).TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)
@@ -1084,12 +1093,16 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
         # r5 pass 2 (adversary 9b86919c A1): the top is listed only while it is still the folder its caller resolved (topKey): an empty folder swapped in for that listing and
         # restored after it is another folder, which throws (not a gone name)
         try { $held = Get-HeldListing $d.path -Key $(if ($null -eq $d.parent) { $topKey } else { '' }); $k = $held.key; $items = @($held.items) } catch {
-            if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $d.parent -Outer $outer))) { throw }
+            # r7 (adversary 6924cc95 A2): the TOP's own listing failing has no topAnchor yet: its anchor is the identity its caller resolved it with (topKey), so a top renamed
+            # away (its name empty, its identity still on the volume) is a location lost (Get-AnchorState), never a gone top
+            $failAnchor = $topAnchor
+            if ($null -eq $failAnchor -and $null -eq $d.parent -and $topKey) { $failAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $topKey -IsTop $true -ViaEntry $true } else { New-ListedAnchor -Name $LiteralPath -Key $topKey -IsTop $true }) }
+            if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $failAnchor -Folder $d.parent -Outer $outer))) { throw }
             continue
         }
         $isTop = ($null -eq $d.parent)
         $rec = New-ListedAnchor -Name $d.path -Phys $held.phys -Key $k -Parent $d.parent -IsTop $isTop
-        if ($isTop) { $topAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $k -IsTop $true } else { New-ListedAnchor -Name $LiteralPath -Phys $held.phys -Key $k -IsTop $true }) }
+        if ($isTop) { $topAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $k -IsTop $true -ViaEntry $true } else { New-ListedAnchor -Name $LiteralPath -Phys $held.phys -Key $k -IsTop $true }) }
         $at = New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $rec -Outer $outer
         $subs = [System.Collections.Generic.List[string]]::new()
         foreach ($c in $items) {

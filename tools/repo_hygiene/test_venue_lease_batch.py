@@ -5402,7 +5402,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # (a dangling runner-owned link in -RunDir, a link that will not resolve, a zone that will not list, an output that will not identify) was caught as "the input cannot be resolved" and
     # labelled an input alias: both writable receipts suppressed, stop LEG_*_IS_RUN_OUTPUT, though no input aliased an output. It is OUTPUT_ZONE_UNRESOLVED now, exit 2, the receipts written.
     # (VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r4, adversary af5c3aff A1: the zone root is listed while held, Get-HeldListing)
-    _RPF06_ZONE_LIST = "            foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {\n"
+    # (VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r7, adversary 6924cc95 A1: r6 pass 2 lists the zone root once into $rootItems, so the injected throw stands before that listing)
+    _RPF06_ZONE_LIST = "            $rootItems = @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)\n"
     _RPF06_SCAN_ID = "                    if ($ci -and $ci.key -ceq $id.key)"
     _RPF06_RESOLVE = "[VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))"
 
@@ -12837,6 +12838,57 @@ class VanishedNameZoneTests(unittest.TestCase):
         (sheets / "sheet-review-bachelor-cpu-baseline.png").mkdir()
         self.assertEqual(len(list(sheets.iterdir())), 2)
         self._assert_skipped(self._run("identity", None, pre=self._sheets_pre(sheets)))
+
+    # ---- r7 (adversary 6924cc95 A2)
+
+    def _rename_at_nth_listing(self, like: str, at: Path, to: Path, nth: int = 1, back: bool = False) -> tuple[str, str]:
+        # a `pre` and `post`: right before the nth held listing of a folder matching `like`, `at` is RENAMED to `to` (not deleted: the folder and every name in it still exist);
+        # with back, it is put back at the next anchor read
+        pre = ("$script:renN = 0; $script:renamed = $false; $script:renBack = $false; $hl9 = ${function:Get-HeldListing}; $anchor9 = ${function:Get-DirectoryAnchor}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '{like}') {{ $script:renN++; if ($script:renN -eq {nth}) {{ [IO.Directory]::Move('{psq(at)}', '{psq(to)}'); $script:renamed = $true }} }}\n"
+               "    & $hl9 @PSBoundParameters }\n"
+               "function Get-DirectoryAnchor([string]$Path) { if ($script:renamed -and -not $script:renBack -and $" + ("true" if back else "false") + ") { $script:renBack = $true; "
+               f"[IO.Directory]::Move('{psq(to)}', '{psq(at)}') }}; & $anchor9 $Path }}\n")
+        post = "$out | Add-Member renamed $script:renamed; $out | Add-Member renBack $script:renBack\n"
+        return pre, post
+
+    def test_r7_a2_an_owned_walk_top_renamed_away_before_its_first_listing_is_no_gone_folder(self) -> None:
+        # r7 (adversary 6924cc95 A2): quiet holds alias.json, a hard link of the input. After quiet's identity read (before its walk) and right before its first held listing,
+        # quiet is renamed to quiet-archive. The top's listing failed not-found, its failure scope had no identity for the top (no topAnchor yet), so the empty name read as gone,
+        # the recheck and the scan skipped the absent folder, and the guard came back clear though quiet-archive still holds the alias. A top whose name is empty but whose
+        # identity (read before its walk) still exists on the volume is moved, not gone: OUTPUT_ZONE_UNRESOLVED. RED on 6924cc95.
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._rename_at_nth_listing("*\\run\\quiet", self.run_dir / "quiet", self.case / "quiet-archive")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["renamed"], got)
+        self.assertTrue((self.case / "quiet-archive" / "alias.json").exists())
+        self._assert_unresolved(got)
+
+    def test_r7_a2_sibling_the_unrelated_input_of_the_finding_is_refused_too(self) -> None:
+        # the finding's own input: a one-name spec outside every zone, quiet (holding old.txt) renamed to quiet-archive before its first listing and never put back. Clear on
+        # 6924cc95; a folder moved aside is a location lost: OUTPUT_ZONE_UNRESOLVED. RED on 6924cc95.
+        (self.case / "spec-second-name.json").unlink()
+        (self.run_dir / "quiet" / "old.txt").write_text("o", encoding="utf-8")
+        pre, post = self._rename_at_nth_listing("*\\run\\quiet", self.run_dir / "quiet", self.case / "quiet-archive")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["renamed"], got)
+        self._assert_unresolved(got)
+
+    def test_r7_a2_sibling_a_scan_walk_top_renamed_away_and_put_back_hides_no_alias(self) -> None:
+        # the hard-link scan's walk of quiet (listing 2; listing 1 is the nested-link walk): quiet renamed away right before it and put back at the next anchor read, so the
+        # recheck between them saw it. The scan's top failure scope had no identity either: the alias in quiet was skipped as gone, clear. Refused now. RED on 6924cc95.
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._rename_at_nth_listing("*\\run\\quiet", self.run_dir / "quiet", self.case / "quiet-archive", nth=2, back=True)
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["renamed"], got)
+        self.assertTrue(got["why"], f"a scan walk top renamed away and put back hid the alias: {got}")
+
+    def test_r7_a2_contrast_an_owned_walk_top_deleted_before_its_first_listing_is_still_gone(self) -> None:
+        # the folder DELETED at the same instant: its identity no longer exists on the volume, so it names nothing (skipped), as before
+        quiet = self.run_dir / "quiet"
+        self._assert_skipped(self._run("list", quiet, (quiet,)))
+        self.assertFalse(quiet.exists())
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
