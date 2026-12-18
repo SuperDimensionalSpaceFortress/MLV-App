@@ -37,7 +37,7 @@ $env:Path = "$QtBin;$MingwBin;$env:Path"
 $head  = (& git -C $SourceRoot rev-parse HEAD).Trim()
 $porcelain = (& git -C $SourceRoot status --porcelain)
 $dirty = [bool]($porcelain -and ($porcelain | Where-Object { $_ }).Count -gt 0)
-$describe = (& git -C $SourceRoot describe --always --abbrev=40 $head).Trim() + $(if ($dirty) { '-dirty' } else { '' })
+$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head).Trim() + $(if ($dirty) { '-dirty' } else { '' })
 if ($dirty -and -not $AllowDirty) {
     Write-Host "ABORT: working tree is dirty (use -AllowDirty to build a -dirty artifact):" -ForegroundColor Red
     $porcelain | ForEach-Object { Write-Host "  $_" }
