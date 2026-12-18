@@ -2979,7 +2979,7 @@ function Test-DvPairedSeekLook {
       * a look.pairedSeekFrames member counts WHATEVER its value, null included (pass 11 A3: execution preflight refuses a non-list frame list, so the planner must not
         admit the spec either);
       * a look.pairedSeek member counts unless it is null or the Boolean false (true, an object, a string, a number all count). Null is NOT paired: the receipt writer
-        (Invoke-VenueLeg.ps1, receipt.look.pairedSeek = $pairedSeekInfo) writes null for every look leg that took no paired stills, and the runner pauses only on a true.
+        (the Invoke-VenueLeg leg script, receipt.look.pairedSeek = $pairedSeekInfo) writes null for every look leg that took no paired stills, and the runner pauses only on a true.
     The caller decides whether the leg's type reads its look block at all (pass 11 A1: a speed leg ignores it). Pure.
     r16 (adversary pass 12 A2): members are found in ANY letter case (Get-DvObjectMembersNamed, ordinal), as a ConvertFrom-Json object resolves them; a
     ConvertFrom-Json -AsHashtable dictionary is case-sensitive, so `PairedSeek` / `PairedSeekFrames` escaped an exact-key lookup there. A dictionary can hold two
