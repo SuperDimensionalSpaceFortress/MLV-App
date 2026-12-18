@@ -112,6 +112,8 @@ $legs = foreach ($s in $specs) {
             if ($env:FAKE_CHAIN_HL_REFUSED -ceq '1') { $row['class'] = 'HOSTLOAD_PROVISIONAL'; $row['hostLoadState'] = 'unknown'; $row['hostLoadProvisional'] = $true }
             [pscustomobject]$row
         }
+        # transcript (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5, adversary pass 7 A8): the row the real chain writes when it stops TRANSCRIPT_PATH_REFUSED (its gate.log is a directory)
+        { $_ -ceq 'transcript' } { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'NOT_RUN'; verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = "path=$(Join-Path $RunDir 'gate.log') kind=directory" } }
         { $_ -ceq 'legfail' -or ($_ -ceq 'ranfail' -and $n -gt 1) } { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'LEG_FAILED'; verdict = 'QUIET'; outcome = 'INVALID'; printedOutcome = 'PASS'; legExit = 5; receipt = $null } }
         default { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'NOT_RUN'; verdict = 'DEADLINE'; reason = 'deadline-before-leg' } }
     }
@@ -127,6 +129,7 @@ switch ($mode) {
     'emptyok' { Emit $legs 0 $null }
     'deadline' { Emit $legs 3 'DEADLINE' }
     'gate' { Emit $legs 4 'GATE_UNREADABLE' }
+    'transcript' { Emit $legs 2 'TRANSCRIPT_PATH_REFUSED' }
     'noresult' { 'the chain died'; exit 0 }
     'sleep' { Start-Sleep -Seconds 300; exit 0 }
 }
@@ -271,6 +274,19 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertFalse((self.case / "hub-count.txt").exists(), "the hub load was sampled")
                 self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8"))["reason"], "USAGE")
                 self.assertTrue((self.run_dir / f"chain-{b}.out.txt").is_dir())
+
+    def test_tdr5_p7_a8_a_chains_own_transcript_refusal_keeps_its_cause_and_its_path(self) -> None:
+        """r5 (adversary pass 7 on 30283798, A8): a chain that stopped TRANSCRIPT_PATH_REFUSED (exit 2, an agreeing CHAIN_RESULT) was labelled 'refused its arguments (CHAIN_USAGE)'
+        and the refused name was dropped. It keeps reason USAGE (exit 2, as the baseline's own transcript refusal) with the chain's TRANSCRIPT_PATH_REFUSED record and path."""
+        p = self.run_baseline(mode="transcript")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual((res["exitCode"], res["reason"]), (2, "USAGE"), res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], "old: 'the cuda chain refused its arguments (CHAIN_USAGE)'\n" + p.stdout)
+        self.assertIn("gate.log kind=directory", res["detail"])
+        self.assertNotIn("CHAIN_USAGE", res["detail"])
+        self.assertRegex(p.stdout, r"BASELINE_EXIT code=2 reason=USAGE rows=0 detail=TRANSCRIPT_PATH_REFUSED path=.*gate\.log kind=directory")
+        self.assertEqual([c["stopReason"] for c in res["chains"]], ["TRANSCRIPT_PATH_REFUSED"], res)
 
     def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
         """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout

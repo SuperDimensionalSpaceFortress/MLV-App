@@ -590,7 +590,17 @@ foreach ($b in $StandardBackends) {
     if (-not $chainComplete) { if ($null -eq $typed) { $typed = @{ reason = 'CHAIN_FAILED'; detail = "the $b chain exit ($($c.exit)) and its CHAIN_RESULT (exitCode $resultExit) are not a documented, agreeing pair; its legs are recorded as EVIDENCE_INCOMPLETE" } }; break }
     switch ($c.exit) {
         0 { }
-        2 { if ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }; break }
+        2 {
+            if ($null -eq $typed) {
+                # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5 (adversary pass 7 A8): exit 2 is also the chain's TRANSCRIPT_PATH_REFUSED stop. It keeps reason USAGE (as the baseline's own
+                # transcript refusal) but carries the chain's record and the refused name (its NOT_RUN row's reason), never 'refused its arguments (CHAIN_USAGE)'.
+                if ($stop -ceq 'TRANSCRIPT_PATH_REFUSED') {
+                    $tpr = @($c.result.legs | Where-Object { $_ -and $_.PSObject.Properties['verdict'] -and [string]$_.verdict -ceq 'TRANSCRIPT_PATH_REFUSED' -and $_.PSObject.Properties['reason'] -and [string]$_.reason } | Select-Object -First 1)
+                    $typed = @{ reason = 'USAGE'; detail = "TRANSCRIPT_PATH_REFUSED $(if ($tpr.Count -gt 0) { [string]$tpr[0].reason } else { 'path=unknown (the chain named no refused leg)' }) (the $b chain refused a transcript name in its run folder; no leg was measured past it)" }
+                } else { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }
+            }
+            break
+        }
         3 {
             if ($null -eq $typed) {
                 if ($rows.Count -gt 0) { $typed = @{ reason = 'BASELINE_CAP_EXCEEDED'; detail = "the $b chain hit its deadline after $($rows.Count) leg(s) had run" } }
