@@ -9415,6 +9415,67 @@ exit 0
                 bad.append(("in the band", r))
         self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} points wrong")
 
+    def test_legset_planner_r11b_a1_a2_a_host_defines_only_its_own_commands_in_its_own_scope(self) -> None:
+        """RED on bea4fc37d (adversary bea4fc37 A1: a function definition with a scope prefix, function global:ReviewOnlyMarker, was allowed at the top level, so building
+        the host defined a GLOBAL function that no rollback took back; A2: a host exporting a ninth function, Test-DvLegSetPlanHostImported, passed the export check and
+        its copy overwrote the runner's own presence predicate, so the plan answered 'not loaded'). A top-level function name with a scope or drive prefix is refused
+        unbuilt, and a host must export EXACTLY the planner's eight commands; only those eight are ever copied into the runner. Each copy: FAILED, DVE_LEGSET_UNREADABLE,
+        no marker left; then the stock host loads and the plan is made."""
+        dv = self.mutated_runner([])
+        stock = (dv / "DvLegSetPlanHost.psm1").read_text(encoding="utf-8")
+        q = lambda p: str(p).replace("'", "''")
+        only = dv / "r11b-only-global.psm1"
+        only.write_text("function global:ReviewOnlyMarker { 'marker' }\n", encoding="utf-8")
+        withg = dv / "r11b-stock-global.psm1"
+        withg.write_text(stock + "\nfunction global:ReviewOnlyMarker { 'marker' }\n", encoding="utf-8")
+        extra = dv / "r11b-ninth.psm1"
+        extra.write_text(stock + "\nfunction Test-DvLegSetPlanHostImported { $false }\n", encoding="utf-8")
+        row = ("$rows += $( $r = " + self.R8_HOST_LOADER + " -Path '{p}' -CapSec 30 -NotAfterUtc $null -DelayMs 0\n"
+               "[ordered]@{{ label = '{l}'; state = [string]$r.state; refusal = [string]$r.refusal; marker = [bool](Get-Command ReviewOnlyMarker -ErrorAction Ignore) }} )\n")
+        script = (f"Import-Module '{q(dv / 'DualVenueRunner.psm1')}' -Force\nImport-Module '{q(dv / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking -Force\n$rows = @()\n"
+                  + row.format(p=q(only), l="only-global") + row.format(p=q(withg), l="stock-global") + row.format(p=q(extra), l="ninth-export")
+                  + row.format(p=q(dv / "DvLegSetPlanHost.psm1"), l="stock")
+                  + "$plan = try { 'planned ' + @((Get-DvLegSetPlan -LegSetPath '" + q(dv / "legsets" / "display-matrix.json") + "' -Backend cpu -ReadCapSec 60).plan).Count } catch { [string]$_.Exception.Message }\n"
+                  "$rows += [ordered]@{ label = 'plan'; state = $plan }\nConvertTo-Json -Compress -Depth 3 -InputObject @($rows)")
+        rows, out = self.run_r11_rows(script, timeout=300)
+        self.assertEqual([r.get("label") for r in rows], ["only-global", "stock-global", "ninth-export", "stock", "plan"], out[-3000:])
+        for r in rows[:3]:
+            self.assertEqual(r.get("state"), "FAILED", r)
+            self.assertTrue(str(r.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE "), r)
+            self.assertFalse(r.get("marker"), r)
+        self.assertEqual(rows[3].get("state"), "LOADED", rows[3])
+        self.assertTrue(str(rows[4].get("state", "")).startswith("planned ") and rows[4].get("state") != "planned 0", rows[4])
+
+    def test_legset_planner_r11b_a3_a4_a6_the_cap_clock_starts_first_and_its_start_and_first_end_are_exact(self) -> None:
+        """RED on bea4fc37d. A3 (adversary bea4fc37 A3: the chain and the batch started the cap's clock only at their set route, after their startup imports, so a
+        first import held 121 s still planned): every planner caller starts it before its FIRST module import. A4 (bea4fc37 A4: the loader derived the clock's start
+        from one timestamp and one elapsed read; a pause between them moved the cap 20 ms early, and a cap seen first was named although the wall end came first): the
+        start comes from a bracket (elapsed, timestamp, elapsed) retaken while wider than 0.5 ms, checked here against a clock whose elapsed time is SET (no real
+        wait). A6 (bea4fc37 A6: the native bound's worker and waiter could each claim a first end, and the later wall claim won the mapping): the first end is ONE
+        compare-exchange claim, never overwritten."""
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            with self.subTest(caller=name):
+                code = "\n".join(l for l in (DV / name).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+                clock_at = code.find("$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()")
+                first_import = code.find("Import-Module ")
+                self.assertTrue(0 <= clock_at < first_import, f"{name}: a module import runs before the cap's clock starts")
+        q = lambda p: str(p).replace("'", "''")
+        script = (f"Import-Module '{q(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking -Force\n"
+                  "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance')\n$rows = @()\n"
+                  "foreach ($e in 0, 20, 980, 5000) { $c = [Diagnostics.Stopwatch]::new(); $f.SetValue($c, [long]($e * [Diagnostics.Stopwatch]::Frequency / 1000)); $c.Start()\n"
+                  "  $s = & (Get-Module VenueLegSpecPreflight) { param($k) ConvertTo-VenueClockStartTimestamp -Clock $k } $c\n"
+                  "  $now = [Diagnostics.Stopwatch]::GetTimestamp(); $el = $c.ElapsedTicks\n"
+                  "  $rows += [ordered]@{ e = $e; errMs = [double](($now - $el) - $s) * 1000.0 / [Diagnostics.Stopwatch]::Frequency } }\n"
+                  "ConvertTo-Json -Compress -InputObject @($rows)")
+        rows, out = self.run_r11_rows(script, timeout=120)
+        self.assertEqual(len(rows), 4, out[-3000:])
+        for r in rows:
+            self.assertLess(abs(float(r.get("errMs"))), 1.0, r)
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("System.Threading.Interlocked.CompareExchange(ref firstEnd, claim, 0);", text)
+        self.assertNotIn("volatile bool wallFirst;", text)
+        self.assertNotIn("volatile bool capFirst;", text)
+
     def test_legset_planner_r5b_a5_a_latch_published_during_a_look_grants_no_room(self) -> None:
         """RED on f4231a8cf (adversary f4231a8c A5: the waiter read an empty latch, paused; the worker latched DEADLINE; the wall stepped back 60 s; the waiter's look then
         granted about 60 s of room and Test-DvLegSetPlanGate answered open). A fake wall publishes DEADLINE on the latch at its read and answers 60 s before the end."""
