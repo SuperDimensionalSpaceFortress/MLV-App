@@ -5377,6 +5377,113 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         imprecise = sorted(case for case, (scanner, emitted, safe) in got.items() if safe and emitted == 0 and not scanner)
         self.assertEqual((unsound, imprecise), ([], []))
 
+    def test_r17_a1_import_module_as_a_custom_object_is_a_carrier(self) -> None:
+        """sol r17 pass 1 A1 verbatim: `foreach ($m in (Import-Module 'C:\\fixture\\Probe.psm1' -AsCustomObject -PassThru:$false)) { $member =
+        'Get-ProbeValue'; $null = $m.$member }`. -AsCustomObject emits the module's custom object whatever -PassThru says (probed on
+        PowerShell 7.6), and its script methods reach the module, so the r16 false-PassThru exemption dropped a carrier the base refused.
+        Siblings: -AsCustomObject alone, its prefix -Asc, and -AsCustomObject:$null (the binder reads $null as present). Controls: both
+        switches proven false, and a false -PassThru alone, emit nothing."""
+        head = "foreach ($m in (Import-Module 'C:\\fixture\\Probe.psm1' {args})) {{ $member = 'Get-ProbeValue'; $null = $m.$member }}\n"
+        rows = {
+            "verbatim": (head.format(args="-AsCustomObject -PassThru:$false"), ["unproven-binding"]),
+            "as-only": (head.format(args="-AsCustomObject"), ["unproven-binding"]),
+            "asc-prefix": (head.format(args="-Asc -PassThru:$false"), ["unproven-binding"]),
+            "as-null": (head.format(args="-AsCustomObject:$null -PassThru:$false"), ["unproven-binding"]),
+            "control-both-false": (head.format(args="-AsCustomObject:$false -PassThru:$false"), []),
+            "control-passthru-false": (head.format(args="-PassThru:$false"), []),
+        }
+        self.assert_rows(rows, "attr3-r17-a1-")
+
+    def test_r17_a1_import_module_output_agrees_with_the_binder(self) -> None:
+        """Differential (the binder is the oracle): every pairing of generated -PassThru and -AsCustomObject values (absent, bare, $true, $false,
+        $null, numbers, casts, a string, a list; full names and prefixes) on `Import-Module <a script module> -Force <switches>`.
+        Test-ImportModuleMayEmit false must mean the command emits nothing (soundness); a pairing whose values the safe evaluator reads on
+        which the command emits nothing (and does not fail) must be read as emitting nothing (precision)."""
+        values = ["", ":$true", ":$false", ":$null", ":0", ":1", ":([int]0)", ":([bool]1)", ":'x'", ":(0, 0)"]
+        cases = []
+        for passthru in [None] + values:
+            for custom in [None] + values:
+                parts = ([f"-PassThru{passthru}"] if passthru is not None else []) + ([f"-AsCustomObject{custom}"] if custom is not None else [])
+                cases.append(" ".join(parts))
+        cases += ["-Pas -Asc:$false", "-Pas:$false -Asc", "-Pas:$false -AsC:$false", "-AsCustom:0 -PassT:0"]
+        with tempfile.TemporaryDirectory(prefix="attr3-r17-a1d-") as tmp:
+            module = _long_path(Path(tmp)) / "Probe.psm1"
+            module.write_text("function Get-ProbeValue { 42 }\nfunction Probe { 7 }\n", encoding="utf-8")
+            script = self.scanner_function_script(["Test-ImportModuleMayEmit", "Test-SwitchValueProvenFalse", "Test-SwitchValueConvertible",
+                                                   "Get-SafeConstantValue", "Get-GroupedOperand"]) + (
+                "$out = [ordered]@{}\n"
+                f"foreach ($case in (ConvertFrom-Json '{json.dumps(cases).replace(chr(39), chr(39) * 2)}')) {{\n"
+                f"  $text = \"Import-Module '{module}' -Force $case\"\n"
+                "  $t = $null; $e = $null\n"
+                "  $cmd = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$t, [ref]$e).Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)\n"
+                "  $safe = $true\n"
+                "  foreach ($p in @($cmd.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $null -ne $_.Argument })) {\n"
+                "    try { $null = $p.Argument.SafeGetValue() } catch { $safe = $false }\n"
+                "  }\n"
+                "  $emitted = -1; try { $emitted = @(& ([scriptblock]::Create($text))).Count } catch { $emitted = -1 }\n"
+                "  $out[$case] = @([bool](Test-ImportModuleMayEmit $cmd), $emitted, $safe)\n"
+                "}\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r17-a1dp-"))
+        self.assertEqual(len(got), len(set(cases)))
+        unsound = sorted(case for case, (scanner, emitted, _) in got.items() if not scanner and emitted >= 1)
+        imprecise = sorted(case for case, (scanner, emitted, safe) in got.items() if safe and emitted == 0 and scanner)
+        self.assertEqual((unsound, imprecise), ([], []))
+
+    def test_r17_a2_nested_engine_values_stay_linear(self) -> None:
+        """sol r17 pass 1 A2 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n lines `$(` and `Get-Command Get-Date`, n-1 lines `)` and
+        `) | Out-Null`. Get-EngineFlow walked every carrier up through every enclosing sub-expression (positionWork 152 / 560 / 2144 at 16 /
+        32 / 64). Sibling input classes, fixed by class (each upward walk answers from a per-node memo; flowWalkWork counts the parent links
+        the walks read): nested reads of one carrier variable (the S3 read flows), nested ${function:X} reads handed to a function the file
+        defines (the S2 walk), nested parenthesised carriers under -and in an if condition (Test-CarrierValueFlowsOn), and a member chain
+        whose names the scan cannot fold (the receiver walk of Test-MemberReceiverMayBeSession)."""
+        def nested(prefix, item, tail="", wrap=""):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                body = (wrap + f"$(\n{item}\n" * size + ")\n" * (size - 1) + ")" + tail + "\n") if size else ""
+                (run_dir / "src.ps1").write_text(prefix + body + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def paren_carriers(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            expr = "(Get-Command Get-Date)"
+            for _ in range(size):
+                expr = f"((Get-Command Get-Date) -and {expr})"
+            body = (f"if ({expr}) {{}}\n" if size else "") + "$x = 1\n$mm = 'a'\n$null = $x.$mm\n"
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        def member_chain(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = "$x = 1\n$mm = 'a'\n$null = $x" + ".$mm" * max(size, 1) + "\n"
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        both = ("positionWork", "flowWalkWork")
+        self.assert_linear({
+            "r17-a2-nested-subexpression-carriers": (nested("", "Get-Command Get-Date", " | Out-Null"), both),
+            "r17-a2-nested-variable-reads": (nested("$c = Get-Command Get-Date\n", "$c", " | Out-Null"), both),
+            "r17-a2-nested-s2-reads": (nested("function X { 7 }\nfunction W { param($b) }\n", "${function:X}", "", "W "), both),
+            "r17-a2-nested-paren-carriers": (paren_carriers, both),
+            "r17-a2-member-chain": (member_chain, both),
+        })
+
+    def test_r17_a2_a_shared_walk_keeps_each_verdict(self) -> None:
+        """The per-node flow memo must not change a verdict. Nested carriers discarded by `| Out-Null` are contained, the same nest piped into
+        Write-Output escapes, an escape inside the nest still escapes, and a walk shared by a carrier (S3 target, contained) and a later read
+        of another carrier variable (a read handed to an assignment escapes) keeps the read's own verdict whichever walk ran first. Controls:
+        the carrier alone in the shared sub-expression is contained."""
+        nest = "$(\nGet-Command Get-Date\n" * 3 + ")\n" * 2
+        rows = {
+            "nested-discarded": (nest + ") | Out-Null\n", []),
+            "nested-emitted": (nest + ") | Write-Output\n", ["unproven-binding"]),
+            "inner-escape": ("$(\nGet-Command Get-Date\n$(\nGet-Command Get-Date\n$y = $(Get-Command Get-Date)\n$y | Write-Output\n)\n) | Out-Null\n", ["unproven-binding"]),
+            "read-after-origin": ("$d = $(\nGet-Command Get-Date\n$c\n)\n$c = Get-Command Get-Date\n", ["unproven-binding"]),
+            "control-origin-only": ("$d = $(\nGet-Command Get-Date\n)\n", []),
+        }
+        self.assert_rows(rows, "attr3-r17-a2-")
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
