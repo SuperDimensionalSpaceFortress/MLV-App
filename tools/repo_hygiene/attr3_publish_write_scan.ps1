@@ -3015,7 +3015,7 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
     # `Get-Variable -Name 'z*'` no longer sit in the uncapped general list every carrier reads). Any other name keeps the node general.
     $filings = [System.Collections.Generic.List[object]]::new()
     # r13 pass 2 A6: the width check comes FIRST, before any name can send the command to the general list: a first name the census cannot
-    # file ('Ω*') no longer lets 65+ names skip it and sit in the uncapped general list every carrier reads.
+    # file ('<U+03A9>*', a non-ASCII head) no longer lets 65+ names skip it and sit in the uncapped general list every carrier reads.
     $operandCount = 0
     foreach ($argument in $arguments) { $operandCount += @(Expand-Operands $argument).Count }
     if ($operandCount -gt $script:routeInfixLimit) {
