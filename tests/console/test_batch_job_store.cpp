@@ -2470,7 +2470,9 @@ TEST(BatchWorkerPool, ACensusReadCollectsNothingOnceTheWaitIsSpent)
                     ASSERT_TRUE(queries >= 1); /* asked before any append, also of an empty list */
                     if (flipped)
                     {
-                        ASSERT_TRUE(answer == R::Failed);
+                        /* r12, adversary b321b1b4 A2: what was collected before the wait passed is kept (Short), so
+                         * takeCensus hands it to owed; only a list cut before its first append answers Failed */
+                        ASSERT_TRUE(answer == (sizeAtFlip == 0 ? R::Failed : R::Short));
                         ASSERT_EQ(sizeAtFlip, pids.size());
                     }
                     else
@@ -2483,6 +2485,51 @@ TEST(BatchWorkerPool, ACensusReadCollectsNothingOnceTheWaitIsSpent)
                 ++points;
             }
     ASSERT_EQ(3 * (2 + 3 + 4 + 66 + 67), points);
+}
+
+/* r12, adversary b321b1b4 A2 (the json's input: a whole kill census held 8004; a settle census queries the job, which
+ * lists [9000] (assigned 1); 9000 is appended at 8.8 ms and the next check is at 12 ms). The collected 9000 was dropped
+ * (the cut list answered Failed and takeCensus clears a Failed read), so a later tick with accounting at zero and 8004
+ * signaled released the slot while 9000 ran. A pid collected before the wait passes now stays owed. Sweep: lists of 1, 2,
+ * 3, 64 and 65 pids with room for 64, the wait passing at the 1st to the (count+2)th check inside the collecting, nothing
+ * or [7000] owed before: every pid collected is owed afterwards, none twice, what was owed stays owed, and a tree that
+ * owes a pid is not gone. */
+TEST(BatchWorkerPool, APidCollectedBeforeTheWaitPassesStaysOwed)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const auto never = []() { return false; };
+    int points = 0;
+    for (int count : { 1, 2, 3, 64, 65 })
+        for (int flipAt = 1; flipAt <= count + 2; ++flipAt)
+            for (bool owedBefore : { false, true })
+            {
+                QVector<quintptr> ids;
+                for (int i = 0; i < count; ++i) ids << quintptr(9000 + 4 * i);
+                QVector<quint32> owed;
+                if (owedBefore) owed << 7000u;
+                bool flipped = false;
+                int checks = 0;
+                QVector<quint32> collected;
+                const auto readSpent = [&]() {
+                    if (++checks >= flipAt) flipped = true;
+                    return flipped;
+                };
+                BatchWorkerPool::takeCensus(
+                    [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+                        const R answer = BatchWorkerPool::listedPids(true, 0, quint32(count), ids.constData(), quint32(count),
+                                                                     capacity, pids, assigned, readSpent);
+                        collected = pids;
+                        return answer;
+                    },
+                    [](quint32) { return false; }, [&]() { return flipped; }, owed);
+                for (quint32 p : collected) ASSERT_TRUE(owed.contains(p));
+                for (int i = 0; i < owed.size(); ++i) ASSERT_EQ(1, int(owed.count(owed.at(i))));
+                if (owedBefore) ASSERT_TRUE(owed.contains(7000u));
+                if (!collected.isEmpty())
+                    ASSERT_TRUE(!BatchWorkerPool::treeGone(false, !owed.isEmpty(), false, QVector<void*>(), never));
+                ++points;
+            }
+    ASSERT_EQ(2 * (3 + 4 + 5 + 66 + 67), points);
 }
 
 /* r12, adversary ab7a74ac A2 (the json's input: owed = [9000]; on each settle tick the only listed pid is 9000, and the
