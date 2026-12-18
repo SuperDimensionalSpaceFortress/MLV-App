@@ -205,7 +205,8 @@ if ($null -ne $setPlan) {
             # (a receipt that is not the bytes the child wrote binds no host load: the read below gets '' and is unknown)
             # adversary-b3d61554.json A5: bytes that are not the ones the child published are not this leg's receipt at all (as the baseline refuses them in Get-RowFigures): no figures and no
             # outcome are taken from them, so the row reads as a leg with no receipt, never the replacement's PASS and presented fps
-            if (-not [string]::Equals($legReceiptSha, $childReceiptSha, [StringComparison]::OrdinalIgnoreCase)) { $legReceiptSha = ''; $legReceipt = $null; $legReceiptText = '' }
+            # (r18: $legReceiptText is left as read; Get-DvMatrixRow returns before reading it when the receipt is $null)
+            if (-not [string]::Equals($legReceiptSha, $childReceiptSha, [StringComparison]::OrdinalIgnoreCase)) { $legReceiptSha = ''; $legReceipt = $null }
         }
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r3 (sol r2 B1): the leg's host-load standing, from its own hash-bound smoke result (the reader the lease batch and the chain
         # use); a provisional or unknown leg is printed as REFERENCE_PROVISIONAL, its row carries hostLoadState / hostLoadProvisional, and it is never measured.
