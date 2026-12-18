@@ -4043,6 +4043,75 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         self.assertEqual(got["physical"], str(td / "A" / "Fixture.psm1"))
         self.assertIn("Write-Output 1", got["text"])
 
+    def test_r12b_a1_a_module_path_crossing_more_than_32_links_is_never_read(self) -> None:
+        """r12 pass 1 A1 verbatim: the 33-link chain J00 -> ... -> J32 -> Real, and -ModulePath J00\\Extractor.psm1 itself. The module has no
+        physical identity, so it is not read through its spelling: nothing is spliced and the run carries a finding. -ModulePath
+        J01\\Extractor.psm1 (32 links) is the control and binds the default call."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r12b-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Real").mkdir()
+            (td / "Real" / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            links = [td / f"J{i:02d}" for i in range(33)]
+            made = []
+            try:
+                for i in reversed(range(33)):
+                    self.make_junction(links[i], links[i + 1] if i + 1 < 33 else td / "Real")
+                    made.append(links[i])
+                (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
+                far = run_scan(modules=[links[0] / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+                near = run_scan(modules=[links[1] / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+            finally:
+                for link in made:
+                    os.rmdir(link)
+        self.assertEqual(far["spliced"], [], describe(far["splicedViolations"]))
+        self.assertNotEqual(far["splicedViolations"], [])
+        self.assertEqual(([s["name"] for s in near["spliced"]], self.call_tokens(near, "src.ps1")), (["Probe"], []), describe(near["splicedViolations"]))
+
+    def test_r12b_a2_a_module_labelled_values_or_keys_does_not_hide_the_others(self) -> None:
+        """r12 pass 1 A2 verbatim: a copy of the scanner rooted at <td>/Repo, modules Repo/Values (FirstProbe) and Repo/Helpers.psm1
+        (OtherProbe), and a template that calls OtherProbe after the canonical $Work line. The repo-relative label 'Values' must not stand
+        in for the module map's Values (R1 knows OtherProbe, no violation); the same with a module labelled 'Keys'."""
+        verdicts = {}
+        for label in ("Values", "Keys"):
+            with tempfile.TemporaryDirectory(prefix=f"attr3-r12b-a2-{label}-") as tmp:
+                td = _long_path(Path(tmp))
+                scanner_copy = td / "Repo" / "tools" / "repo_hygiene" / SCANNER.name
+                scanner_copy.parent.mkdir(parents=True)
+                scanner_copy.write_bytes(SCANNER.read_bytes())
+                (td / "Repo" / label).write_text("function FirstProbe {\n    Get-Date\n}\n", encoding="utf-8")
+                (td / "Repo" / "Helpers.psm1").write_text("function OtherProbe {\n    Get-Date\n}\n", encoding="utf-8")
+                (td / "T.ps1").write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\nOtherProbe\n", encoding="utf-8")
+                proc = run_bounded([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(scanner_copy), "-TemplateFile", str(td / "T.ps1"),
+                                    "-ModulePath", f"{td / 'Repo' / label};{td / 'Repo' / 'Helpers.psm1'}"], SCAN_TIMEOUT_SECONDS)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            verdicts[label] = [(v["rule"], v["text"]) for v in json.loads(proc.stdout)["violations"]]
+        self.assertEqual(verdicts, {"Values": [], "Keys": []})
+
+    def test_r12b_a4_the_module_inventory_is_read_from_the_captured_trees(self) -> None:
+        """r12 pass 1 A4 (a module replaced between its read and a second read): the scanner's run-level code never re-reads a module file
+        for its function names; every inventory goes through Get-AstFunctionNames on the tree the module loop captured. Pinned on the
+        scanner's own AST: outside function definitions, no call of Get-ModuleFunctionNames (which parses the file again) remains."""
+        script = ("$t = $null; $e = $null\n"
+                  f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCANNER}', [ref]$t, [ref]$e)\n"
+                  "$calls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-ModuleFunctionNames' }, $true) | Where-Object {\n"
+                  "  $inside = $false; for ($p = $_.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inside = $true; break } }; -not $inside })\n"
+                  "@{ runLevel = $calls.Count; inventory = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -eq 'Get-AstFunctionNames' }, $true)).Count } | ConvertTo-Json -Compress\n")
+        got = json.loads(SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r12b-a4-"))
+        self.assertEqual(got["runLevel"], 0, got)
+        self.assertGreaterEqual(got["inventory"], 2, got)
+
+    def test_r12b_a3_a_character_class_route_reaches_only_the_names_it_matches(self) -> None:
+        """r12 pass 1 A3 correctness rows: 'variable:q[0-9]00[1]' can bind $q0001 (a route; the carrier is refused); 'variable:z[0-9]' and
+        'variable:q[a-z]*' cannot (no carrier here matches), so the carrier binds. A malformed class stays general and is still compared."""
+        carrier = "$q0001 = Get-Command Get-Date\nif ($null -ne $q0001) {}\n"
+        rows = {
+            "hit": ("$null = 'variable:q[0-9]00[1]'\n" + carrier, ["unproven-binding"]),
+            "miss-head": ("$null = 'variable:z[0-9]'\n" + carrier, []),
+            "miss-class": ("$null = 'variable:q[a-z]*'\n" + carrier, []),
+            "hit-tail": ("$null = 'variable:*[0-9]1'\n" + carrier, ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r12b-a3-")
+
     def test_r12_work_grows_linearly_in_each_input_class(self) -> None:
         """TB-01 scaling pins (counts at n, 2n, 4n through -CostCounters). P14-A2: one module whose top-level code aliases an unread name
         ($n) to Get-Date n times (each alias command walked every earlier wildcard target), and the same with n case spellings. P14-A3: n
@@ -4086,6 +4155,9 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
             "p14-a2-unread-alias-name": (module_body(a2_unread_name), ("aliasWork",)),
             "p14-a2-unread-alias-name-cases": (module_body(a2_unread_name_cases), ("aliasWork",)),
             "p14-a3-shared-head": (one_source(a3_shared_head), ("routeNodes", "routeChars")),
+            "r12b-a3-character-class": (one_source(lambda size: "$null = 'variable:z[0-9]'\n" * size
+                                                   + "".join(f"$q{i:04d} = Get-Command Get-Date\nif ($null -ne $q{i:04d}) {{}}\n" for i in range(1, size + 1))),
+                                        ("routeNodes", "routeChars")),
             "p13-a3-elseif-clauses": (one_source(p13_a3_elseif), ("positionWork",)),
             "p13-a3-pipeline-elements": (one_source(p13_a3_pipeline), ("positionWork",)),
             "p13-a3-command-arguments": (one_source(p13_a3_arguments), ("positionWork",)),

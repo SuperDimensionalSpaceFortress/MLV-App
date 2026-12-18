@@ -739,7 +739,13 @@ function Get-ShadowKind($Node, [string[]]$Names) {
 function Get-ModuleFunctionNames([string]$Path) {
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).Path, [ref]$tokens, [ref]$errors)
-    @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+    Get-AstFunctionNames $ast
+}
+
+function Get-AstFunctionNames($Ast) {
+    # The functions a parsed module defines (Get-ModuleFunctionNames on a tree already read). r12 (sol r12 pass 1 A4): the run's module
+    # inventory is read from the trees the module loop captured, never from a second read of the file that may hold other bytes by then.
+    @($Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
 }
 
 function Get-VariableName($VariableAst) {
@@ -2727,28 +2733,34 @@ function Get-RouteCandidates($Root) {
             # the general list every carrier's proof reads.
             if ($candidate -and $script:sessionMemberNames -inotcontains ([string]$n.Value).Trim() -and ([string]$n.Value) -match $script:variableRoute) {
                 $tail = Get-ProviderLeaf $Matches[1]
+                # r12 (sol r12 pass 1 A3): a character class ('variable:z[0-9]') matches exactly ONE character, as '?' does, so for filing a
+                # tail whose classes are all well formed (one or more characters, no bracket inside) reads as the same tail with each class
+                # turned into '?': 'z[0-9]' is filed under its head 'z', not in the general list every name reads. Filing only narrows the
+                # candidates a name reads; the route itself still compares the real pattern. A malformed class stays general.
+                $shape = $tail
+                if ($tail -match '[\[\]]' -and $tail -match '^(?:[^\[\]]|\[[^\[\]]+\])*$' -and $tail -notmatch '[`$(\\/]') { $shape = $tail -replace '\[[^\[\]]+\]', '?' }
                 # r5 (pass 7 A9): any printable-ASCII tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters
                 # Test-VariableTailReaches reads as computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
                 if ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[*?\[\]`$(\\/]') { $bucketKeys = @($tail) }
                 # r8 (sol r7 P9-A5): a tail of printable ASCII whose only wildcards are '*' and '?' (no class, escape or computed part) after a
                 # literal head matches exactly the names that start with that head, so it is filed under the head (byPrefix) and a name reads
                 # it only when the name starts with the head. A tail that starts with a wildcard has no head and stays general.
-                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '^([^*?]+)[*?]') {
+                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '^([^*?]+)[*?]') {
                     $prefixKey = $Matches[1]
                     # r12 pass 14 A3: its literal tail, when it ends with one, is the other key it may be filed under.
-                    if ($tail -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
+                    if ($shape -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
                 }
                 # r10 (sol r9 pass 10 A3): a tail that STARTS with a wildcard but ends with a literal run ('variable:*z0001') matches exactly
                 # names that end with that run (a '?' only narrows it), so it is filed under the run (bySuffix) and a name reads it only
                 # when the name ends with it. Only a pattern with neither a literal head nor a literal tail ('*z*', '*') stays general.
-                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
+                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '[*?]([^*?]+)$') { $suffixKey = $Matches[1] }
                 # r11 (sol r10 pass 11 A7, pass 12 A4): a tail with wildcards at both ends ('variable:*z0001*') still holds literal runs, and
                 # it matches only names that CONTAIN each of them, so it is filed under one run (byInfix) and a name reads it only when the
                 # name contains that run (one Aho-Corasick walk of the name, Get-RouteBucketNodes). pass 13 A5: the run is the one the
                 # FEWEST patterns share (filed after the walk, below), so n patterns '*commonpart*bad<i>*' are filed under their own
                 # 'bad<i>', not all under 'commonpart'. Only a pattern with no literal character at all ('*', '*?*') stays general.
-                elseif ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[\[\]`$(\\/]' -and $tail -match '[^*?]') {
-                    $infixKey = @($tail -split '[*?]' | Where-Object { $_ } | Sort-Object -Unique)
+                elseif ($shape -cmatch '^[!-~]+$' -and $shape -notmatch '[\[\]`$(\\/]' -and $shape -match '[^*?]') {
+                    $infixKey = @($shape -split '[*?]' | Where-Object { $_ } | Sort-Object -Unique)
                 }
             }
         }
@@ -3428,8 +3440,12 @@ function Get-S4Void {
     if ($asts.Count -eq 0) {
         $asts = @($ModulePath | ForEach-Object {
             $t = $null; $e = $null
-            [System.Management.Automation.Language.Parser]::ParseInput((Read-ModuleFile $_).text, [ref]$t, [ref]$e)
+            $read = Read-ModuleFile $_
+            # r12 (sol r12 pass 1 A1 sibling): a module with no physical identity cannot be read, so S4 is void (fail closed).
+            if ($null -eq $read.text) { $script:s4Void = "the -ModulePath '$_' crosses more than 32 links or reaches no file" }
+            else { [System.Management.Automation.Language.Parser]::ParseInput($read.text, [ref]$t, [ref]$e) }
         })
+        if ($script:s4Void) { return $script:s4Void }
     }
     foreach ($moduleAst in $asts) {
         foreach ($assignment in @(Get-AssignmentsTo $moduleAst 'AttrCudaModulePath')) {
@@ -4231,9 +4247,11 @@ function Read-ModuleFile([string]$Path) {
     # A -ModulePath module: @{ physical = the file its identity names (Get-PhysicalPath); text = its bytes }.
     # r12 (sol r11 pass 13 A8): the bytes are read through the PHYSICAL path (every link already resolved), never through the spelling
     # again: a junction on the spelled path retargeted between the two reads would hand one file's identity another file's body.
+    # r12 (sol r12 pass 1 A1): a path no file answers to through at most 32 links has NO identity, and is never read through its spelling
+    # instead: physical and text are both $null, and the caller reports the module as unreadable (fail closed).
     $full = (Resolve-Path -LiteralPath $Path).Path
     $physical = Get-PhysicalPath $full
-    if ($null -eq $physical) { $physical = [IO.Path]::GetFullPath($full) }
+    if ($null -eq $physical) { return [pscustomobject]@{ physical = $null; text = $null } }
     return [pscustomobject]@{ physical = $physical; text = [IO.File]::ReadAllText($physical) }
 }
 
@@ -4248,6 +4266,12 @@ foreach ($modulePath in $ModulePath) {
     # directory) is that module again, not a second one that makes every default call and every name it defines ambiguous.
     $moduleFile = Read-ModuleFile $modulePath
     $physical = $moduleFile.physical
+    # r12 (sol r12 pass 1 A1): a module with no physical identity (more than 32 links, or no file answers) is never read or bound; it is
+    # reported like a module that does not parse, so the run cannot pass on it.
+    if ($null -eq $physical) {
+        $moduleParseErrors.Add([pscustomobject]@{ source = $key; line = 0; text = "the -ModulePath '$modulePath' crosses more than 32 links or reaches no file, so the scan cannot read the module it names" })
+        continue
+    }
     if (-not $modulePhysicalPaths.Add($physical)) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
@@ -4268,14 +4292,18 @@ foreach ($modulePath in $ModulePath) {
     foreach ($moduleError in @($moduleErrors)) { $moduleParseErrors.Add([pscustomobject]@{ source = $key; line = $moduleError.Extent.StartLineNumber; text = $moduleError.Message }) }
 }
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1: the modules' -Prefix values (E5) and their AttrCudaModulePath bindings (S4) are read from these trees.
-$script:prefixModuleAsts = @($moduleAsts.Values)
+# r12 (sol r12 pass 1 A2): every Keys / Values read of a module map goes through PSBase: PowerShell's member lookup on a dictionary
+# answers a KEY before the property, so a module labelled 'Values' or 'Keys' (a file of that name at the repository root) would stand in
+# for the whole collection.
+$script:prefixModuleAsts = @($moduleAsts.PSBase.Values)
 # r10: a [string[]], so Invoke-Scan's [string[]] parameter receives this same object and Get-KnownCommandSet builds its set once per run.
-$moduleFunctions = [string[]]@($moduleFullPaths.Values | ForEach-Object { Get-ModuleFunctionNames $_ })
+# r12 (pass 1 A4): from the captured trees (Get-AstFunctionNames), the bytes the module's text, tree and identity came from.
+$moduleFunctions = [string[]]@($moduleAsts.PSBase.Values | ForEach-Object { Get-AstFunctionNames $_ })
 # r10: the aliases the modules' top-level code defines, read together until nothing is added (adversary A1: an alias of Set-Alias
 # one module defines can define the alias another module uses), so a chain across modules is followed like one inside a file.
 for ($pass = 0; $pass -lt 8; $pass++) {
     $before = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
-    foreach ($moduleKey in @($moduleAsts.Keys)) {
+    foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) {
         # r10 (sol r9 pass 10 A2 sibling): read as an overlay and merged in place, so n modules of one alias each copy n entries in all,
         # not the whole imported map per module.
         $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly -Overlay
@@ -4292,7 +4320,7 @@ for ($pass = 0; $pass -lt 8; $pass++) {
 }
 $script:importedAliasesFinal = $true
 # r2 (r1 pass 3 A8): the modules' -Prefix values, read once the aliases they import with are known; each tree's alias census reads them.
-$script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard)).list })
+$script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard)).list })
 
 foreach ($generator in $GeneratorPath) {
     $text = [IO.File]::ReadAllText($generator)
@@ -4320,7 +4348,7 @@ if ($SpliceSource.Count -eq 0) {
     foreach ($moduleError in $moduleParseErrors) {
         $violations.Add([ordered]@{ source = $moduleError.source; line = $moduleError.line; rule = 'parse'; text = $moduleError.text; reason = 'a -ModulePath module does not parse; its partial tree cannot prove the bindings a template reads' })
     }
-    foreach ($key in @($moduleAsts.Keys)) {
+    foreach ($key in @($moduleAsts.PSBase.Keys)) {
         $null = Get-AliasContext $moduleAsts[$key] -Imported
         $moduleDefaults = Get-DefaultParameterValuesReference $moduleAsts[$key]
         if ($null -ne $moduleDefaults) {
@@ -4537,7 +4565,7 @@ function Get-SpliceCallSites([string]$Path) {
         if ($script:moduleReplacementMemo.ContainsKey($replacementKey)) { $importedReplacement = $script:moduleReplacementMemo[$replacementKey]; $replacementKey = $null }
     }
     if (-not $importedReplacement -and $null -ne $replacementKey) {
-        foreach ($moduleKey in @($moduleAsts.Keys)) {
+        foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) {
             # r12 adversary pass 2 (A2): the extractor too (`Set-Item function:global:Get-AttrCudaEmbeddedFunctionSource -Value { ... }`);
             # only its own `function` definition is the extractor module, judged by the default-module rule.
             # r9 (sol r7 P9-A6): read per NAME and merged by walk position (Get-ModuleReplacementForName), so a source whose own prefixes
@@ -4622,7 +4650,7 @@ if ($SpliceSource.Count -gt 0) {
     foreach ($moduleError in $moduleParseErrors) {
         Add-SpliceFinding $moduleError.source $moduleError.line '' $moduleError.text 'a -ModulePath module does not parse; its partial tree cannot prove the bindings and bodies the splice calls read' 'parse'
     }
-    foreach ($key in @($moduleAsts.Keys)) {
+    foreach ($key in @($moduleAsts.PSBase.Keys)) {
         $null = Get-AliasContext $moduleAsts[$key] -Imported
         $moduleDefaults = Get-DefaultParameterValuesReference $moduleAsts[$key]
         if ($null -ne $moduleDefaults) {
@@ -4633,12 +4661,12 @@ if ($SpliceSource.Count -gt 0) {
     # The module the extractor reads when a call names no -ModulePath is the module that defines the extractor
     # ($script:AttrCudaModulePath). When no -ModulePath module defines it (a fixture), every module is a candidate.
     # Found by parsing, not by text, so a comment or a here-string that merely contains the definition does not count.
-    $extractorModules = @($moduleTexts.Keys | Where-Object { @(Get-ModuleFunctionNames $moduleFullPaths[$_]) -contains 'Get-AttrCudaEmbeddedFunctionSource' })
+    $extractorModules = @($moduleTexts.PSBase.Keys | Where-Object { @(Get-AstFunctionNames $moduleAsts[$_]) -contains 'Get-AttrCudaEmbeddedFunctionSource' })
     foreach ($spliceSource in $SpliceSource) {
         foreach ($site in @(Get-SpliceCallSites $spliceSource)) {
             # Bind the call to the module(s) the extractor will really read, so a same-named helper in another
             # module is never scanned in its place. A call whose binding cannot be proven is a finding.
-            $candidates = @($moduleTexts.Keys)
+            $candidates = @($moduleTexts.PSBase.Keys)
             $bindingFailure = ''
             switch ($site.bind.kind) {
                 'unsupported' { $bindingFailure = $site.bind.reason }
@@ -4651,7 +4679,7 @@ if ($SpliceSource.Count -gt 0) {
                     # r10 (sol r9 pass 10 A1, A8): by the file the path opens (Get-PhysicalPath), so another spelling of a supplied module
                     # binds it, and a spelling no file answers to (a.psm1 beside only A.psm1 in a case-sensitive directory) binds nothing.
                     $physical = Get-PhysicalPath ([string]$site.bind.path)
-                    $candidates = @(if ($null -ne $physical) { Select-ModuleKeysByFullPath @($moduleTexts.Keys) $moduleFullPaths $physical })
+                    $candidates = @(if ($null -ne $physical) { Select-ModuleKeysByFullPath @($moduleTexts.PSBase.Keys) $moduleFullPaths $physical })
                     if ($candidates.Count -gt 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which matches more than one scanner -ModulePath module ($($candidates -join ', ')) when case is ignored, so the file it reads is ambiguous" }
                     elseif ($candidates.Count -ne 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which is not a scanner -ModulePath module" }
                 }
@@ -4693,7 +4721,7 @@ if ($SpliceSource.Count -gt 0) {
             }
         }
     }
-    foreach ($entry in $entries.Values) {
+    foreach ($entry in $entries.PSBase.Values) {
         $bytes = [Text.Encoding]::UTF8.GetBytes([string]$entry.body)
         $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
         $spliced.Add([ordered]@{ module = $entry.module; name = $entry.name; line = $entry.line; bodyLength = $bytes.Length; bodySha256 = $sha; callers = @($entry.callers) })
