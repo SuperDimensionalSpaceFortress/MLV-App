@@ -5541,7 +5541,6 @@ if ($SpliceSource.Count -gt 0) {
             $definersByName[$definedName].Add($moduleKey)
         }
     }
-    $candidateSets = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($spliceSource in $SpliceSource) {
         foreach ($site in @(Get-SpliceCallSites $spliceSource)) {
             # Bind the call to the module(s) the extractor will really read, so a same-named helper in another
