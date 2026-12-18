@@ -9,6 +9,7 @@
 #include "DynamicGpuConfigPrewarmSlicer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -876,7 +877,7 @@ TEST(LookAssistDynamic, PrewarmWorkerQueueDedupesPutsRenderMissesFirstAndStops)
     ASSERT_FALSE( queue.submit( job, source, true ) );          // finished, not installed yet
     ASSERT_TRUE( queue.take( taken, src ) );
     ASSERT_TRUE( taken.tuple == distinctTuple( 2 ) );
-    ASSERT_EQ( static_cast<uint64_t>( 12 ), taken.walkStamp ); // the queued copy keeps its walk stamp
+    ASSERT_EQ( static_cast<uint64_t>( 0 ), taken.walkStamp ); // A5: the render miss made the queued walk build a render build
     ASSERT_TRUE( queue.takeWorkerMs() == 1.0 );
     ASSERT_TRUE( queue.takeWorkerMs() == 0.0 );
     // cancel (a lifecycle end of the cache): queued and finished go, the job in flight finishes, later submits are accepted.
@@ -892,6 +893,167 @@ TEST(LookAssistDynamic, PrewarmWorkerQueueDedupesPutsRenderMissesFirstAndStops)
     ASSERT_EQ( static_cast<size_t>( 0 ), queue.outstanding( 1, 1 ) );
     ASSERT_FALSE( queue.submit( job, source, false ) );
     ASSERT_FALSE( queue.waitTake( taken, src ) );               // the worker loop ends
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerRenderDemandRanksABuildTheWalkQueued)
+{
+    // Adversary pass on a86c7e0b, A5, its literal input: P=(0,9000,0) queued by the walk with stamp 1001 and requested by a render
+    // lookup before it finishes; the cache holds 256 entries stamped 1000 and 1249..1503, useCounter 1503; then Q=(0,9025,0) with
+    // walk stamp 1002. A synchronous render build of P would stamp it 1504, keep it, and refuse Q. The worker install must agree.
+    for( int stage = 0; stage < 3; ++stage ) // the render miss meets P queued, in flight, or finished
+    {
+        AsyncFakeQueue queue;
+        const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+        std::vector<AsyncFakeEntry> cache;
+        AsyncFakeEntry filler;
+        filler.baseConfigGen = 1;
+        filler.temperature = 3000;
+        filler.lastUse = 1000;
+        filler.exposure = -1;
+        cache.push_back( filler );
+        for( int i = 0; i < 255; ++i )
+        {
+            filler.exposure = -2 - i;
+            filler.lastUse = 1249 + static_cast<uint64_t>( i );
+            cache.push_back( filler );
+        }
+        uint64_t useCounter = 1503;
+        dynamic_prewarm::BuildJob p;
+        p.tuple.exposure = 0;
+        p.tuple.temperature = 9000;
+        p.baseGen = 1;
+        p.epoch = 1;
+        p.walkStamp = 1001;
+        dynamic_prewarm::BuildJob q = p;
+        q.tuple.temperature = 9025;
+        q.walkStamp = 1002;
+        ASSERT_TRUE( queue.submit( p, source, false ) );
+        ASSERT_TRUE( queue.submit( q, source, false ) );
+        dynamic_prewarm::BuildJob render = p;
+        render.walkStamp = 0;
+        dynamic_prewarm::BuildJob taken;
+        AsyncFakeQueue::SourcePtr src;
+        if( stage == 0 ) ASSERT_FALSE( queue.submit( render, source, true ) );
+        ASSERT_TRUE( queue.take( taken, src ) );
+        if( stage == 1 ) ASSERT_FALSE( queue.submit( render, source, true ) );
+        queue.finish( 1, 68.0 );
+        if( stage == 2 ) ASSERT_FALSE( queue.submit( render, source, true ) );
+        ASSERT_TRUE( queue.take( taken, src ) );
+        queue.finish( 2, 68.0 );
+        std::vector<uint64_t> stamps;
+        queue.drain( 1, 1, [&]( const dynamic_prewarm::BuildJob &job, int &&payload ) {
+            AsyncFakeEntry e;
+            e.baseConfigGen = job.baseGen;
+            e.exposure = job.tuple.exposure;
+            e.temperature = job.tuple.temperature;
+            e.tint = job.tuple.tint;
+            e.payload = payload;
+            const AsyncFakeEntry *in = dynamic_prewarm::installEntry( cache, 256, std::move( e ), job.walkStamp, useCounter );
+            stamps.push_back( in ? in->lastUse : 0 );
+        } );
+        ASSERT_EQ( static_cast<size_t>( 2 ), stamps.size() );
+        ASSERT_EQ( static_cast<uint64_t>( 1504 ), stamps[0] ); // P ranked as a render lookup
+        ASSERT_EQ( static_cast<uint64_t>( 0 ), stamps[1] );    // Q refused: every resident stamp is above 1002
+        bool pResident = false;
+        for( const AsyncFakeEntry &e : cache ) pResident = pResident || ( e.exposure == 0 && e.temperature == 9000 );
+        ASSERT_TRUE( pResident );
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
+{
+    // Adversary pass on a86c7e0b, A1: a build in flight reads clip memory through its snapshot's clone, so the clip free waits
+    // for it (cancelAndWaitIdle) and drops the queued and finished work. The waiter returns only after the build finished.
+    AsyncFakeQueue queue;
+    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    std::atomic<bool> release( false );
+    std::atomic<int> seq( 0 );
+    int finishedAt = 0;
+    int returnedAt = 0;
+    std::thread workerThread( [&]() {
+        dynamic_prewarm::BuildJob job;
+        AsyncFakeQueue::SourcePtr src;
+        while( queue.waitTake( job, src ) )
+        {
+            while( !release.load() ) std::this_thread::yield();
+            finishedAt = ++seq;
+            queue.finish( 1, 68.0 );
+        }
+    } );
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 2;
+    job.epoch = 2;
+    for( int i = 0; i < 3; ++i )
+    {
+        job.tuple = distinctTuple( i );
+        ASSERT_TRUE( queue.submit( job, source, false ) );
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 20 );
+    while( queue.idle() && std::chrono::steady_clock::now() < deadline ) std::this_thread::yield();
+    ASSERT_FALSE( queue.idle() ); // the worker holds the first job
+    std::thread freer( [&]() {
+        queue.cancelAndWaitIdle();
+        returnedAt = ++seq;
+    } );
+    release.store( true );
+    freer.join();
+    ASSERT_TRUE( finishedAt > 0 );
+    ASSERT_TRUE( returnedAt > finishedAt );
+    ASSERT_EQ( static_cast<size_t>( 0 ), queue.outstanding( 2, 2 ) ); // the two queued jobs and the finished result are gone
+    queue.stop();
+    workerThread.join();
+}
+
+TEST(LookAssistDynamic, PrewarmRecordAddedAfterAFoldFollowsTheFoldedPasses)
+{
+    // Adversary pass on a86c7e0b, A9: R1..R66 wait (R65, R66 folded); a flush writes R1..R64 and fails on the overflow line;
+    // R67 then ends. It must be written after the R65/R66 aggregate, never before it.
+    dynamic_prewarm::DeferredRecords pending;
+    dynamic_prewarm::DeferredRecordWriter writer;
+    for( int i = 1; i <= 66; ++i ) pending.add( numberedPass( i ) );
+    ASSERT_EQ( 1, pending.overflowCount == 2 ? 1 : 0 );
+    std::vector<int> written;
+    bool overflowUp = false;
+    const auto writeRecord = [&written]( const PassStats &p ) { written.push_back( p.tuples ); return true; };
+    const auto writeOverflow = [&written, &overflowUp]( const dynamic_prewarm::DeferredRecords &w ) {
+        if( !overflowUp ) return false;
+        written.push_back( -w.overflowCount );
+        return true;
+    };
+    const dynamic_prewarm::FlushResult first = writer.flush( pending, writeRecord, writeOverflow );
+    ASSERT_EQ( static_cast<size_t>( 64 ), first.written );
+    pending.add( numberedPass( 67 ) );
+    overflowUp = true;
+    writer.flush( pending, writeRecord, writeOverflow );
+    // R1..R64, then the aggregate (R65, R66 and R67 folded in order behind it), and nothing written before it out of order.
+    ASSERT_EQ( static_cast<size_t>( 65 ), written.size() );
+    for( int i = 0; i < 64; ++i ) ASSERT_EQ( numberedPass( i + 1 ).tuples, written[static_cast<size_t>( i )] );
+    ASSERT_EQ( -3, written[64] );
+}
+
+TEST(LookAssistDynamic, PrewarmDroppedCountIsReportedByAnEmptyCleanFlush)
+{
+    // Adversary pass on a86c7e0b, A11: R1 dropped at the bound; the next flush writes R2 but the dropped-count line fails; the
+    // last flush (shutdown, or a paused redraw) holds nothing. It must still report the count.
+    dynamic_prewarm::DeferredRecords pending;
+    dynamic_prewarm::DeferredRecordWriter writer;
+    const auto writeFail = []( const PassStats & ) { return false; };
+    const auto overflowFail = []( const dynamic_prewarm::DeferredRecords & ) { return false; };
+    const auto writeOk = []( const PassStats & ) { return true; };
+    const auto overflowOk = []( const dynamic_prewarm::DeferredRecords & ) { return true; };
+    pending.add( numberedPass( 1 ) );
+    for( int i = 0; i < dynamic_prewarm::DeferredRecordWriter::kMaxFlushAttempts; ++i ) writer.flush( pending, writeFail, overflowFail );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.droppedRecords );
+    pending.add( numberedPass( 2 ) );
+    const dynamic_prewarm::FlushResult wrote = writer.flush( pending, writeOk, overflowOk );
+    ASSERT_FALSE( writer.reportDropped( wrote, []( size_t ) { return false; } ) );
+    ASSERT_EQ( static_cast<size_t>( 1 ), writer.droppedRecords );
+    const dynamic_prewarm::FlushResult empty = writer.flush( pending, writeOk, overflowOk );
+    ASSERT_EQ( static_cast<size_t>( 0 ), empty.written );
+    size_t reported = 0;
+    ASSERT_TRUE( writer.reportDropped( empty, [&reported]( size_t n ) { reported = n; return true; } ) );
+    ASSERT_EQ( static_cast<size_t>( 1 ), reported );
+    ASSERT_EQ( static_cast<size_t>( 0 ), writer.droppedRecords );
 }
 
 TEST(LookAssistDynamic, PrewarmWorkerThreadBuildsEveryJobAndJoins)

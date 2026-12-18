@@ -5514,7 +5514,11 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
     ++m_dynamicGpuConfigCacheEpoch;
-    m_dynamicGpuConfigBuildQueue.cancel(); // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: no worker build outlives the clip
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2 (adversary pass on a86c7e0b, A1): no worker build outlives the clip. The snapshot and the
+    // worker's clones borrow the clip's dual-ISO state (setMlvProcessing), so the build in flight finishes before the free below,
+    // and the snapshot goes with the clip. Every free of the active clip comes through here.
+    m_dynamicGpuConfigBuildQueue.cancelAndWaitIdle();
+    m_dynamicGpuConfigBuildSnapshot.reset();
     abandonDynamicGpuConfigPrewarmPass();
 
     logInteractionEvent(
@@ -9006,7 +9010,8 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
         prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw, false );
     }
     // Prewarm records that waited while playing are written by the first paused draw (adversary r2 pass 4, A2).
-    if( !ui->actionPlay->isChecked() && !m_dynamicGpuConfigPrewarmDeferred.empty() )
+    if( !ui->actionPlay->isChecked()
+     && ( !m_dynamicGpuConfigPrewarmDeferred.empty() || m_dynamicGpuConfigPrewarmWriter.droppedRecords > 0 ) )
     {
         flushDynamicGpuConfigPrewarmRecords();
     }
@@ -26561,7 +26566,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         ov.temperature = effTemp;
         ov.tint = effTint;
         if( const DynamicGpuConfigCacheEntry *entry =
-                dynamicOverrideCacheEntry( effExp, effTemp, effTint ) )
+                dynamicOverrideCacheEntry( effExp, effTemp, effTint, nullptr, 0, true, false ) )
         {
             ov.processingClone = entry->processingClone;
         }
@@ -26598,7 +26603,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                 ov.temperature = targetTemp;
                 ov.tint = targetTint;
                 if( const DynamicGpuConfigCacheEntry *entry =
-                        dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint ) )
+                        dynamicOverrideCacheEntry( targetExp, targetTemp, targetTint, nullptr, 0, true, true ) )
                 {
                     ov.processingClone = entry->processingClone;
                 }
@@ -26609,7 +26614,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 }
 
 const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEntry(
-    int exposure, int temperature, int tint, bool *builtOut, uint64_t walkStamp )
+    int exposure, int temperature, int tint, bool *builtOut, uint64_t walkStamp, bool installFinished, bool syncBuild )
 {
     // walkStamp != 0: a prewarm lookup, ranked as the one-shot pass ranked it (dynamic_prewarm residency rules; adversary r5
     // pass on 5494a06f, A1). 0: a render lookup, stamped from the counter as before.
@@ -26627,8 +26632,9 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
         ++m_dynamicGpuConfigCacheEpoch;
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
     }
-    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the entries the worker finished since the last call join the cache first.
-    installDynamicGpuConfigBuilds( baseGen );
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the entries the worker finished join the cache first, at the first lookup of a frame
+    // request only (A3: the request's preview-config lookup then sees the same cache as its clone lookup).
+    if( installFinished ) installDynamicGpuConfigBuilds( baseGen );
     for( DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )
     {
         if( entry.baseConfigGen == baseGen
@@ -26669,7 +26675,7 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
     // pass waits for its install), a render miss first in the queue; the render miss is served the entry the last render lookup
     // applied under this base generation. With none (the first dynamic frames of a base generation) it gets no clone, so the
     // frame renders with the base grade, as the frames before the curve landed did, until the worker's entry is installed.
-    if( ui->actionPlay->isChecked() )
+    if( ui->actionPlay->isChecked() && !syncBuild )
     {
         dynamic_prewarm::BuildJob job;
         job.tuple.exposure = exposure;
@@ -26678,10 +26684,10 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
         job.baseGen = baseGen;
         job.epoch = m_dynamicGpuConfigCacheEpoch;
         job.walkStamp = walkStamp;
-        submitDynamicGpuConfigBuild( job, walkStamp == 0 );
+        const bool accepted = submitDynamicGpuConfigBuild( job, walkStamp == 0 );
         if( walkStamp != 0 )
         {
-            if( builtOut ) *builtOut = true; // a miss handed to the worker (the record's built count)
+            if( builtOut ) *builtOut = accepted; // a miss the worker took (A12: a duplicate or a failed snapshot is not counted)
             return nullptr;
         }
         if( m_dynamicGpuConfigHeldValid && m_dynamicGpuConfigHeldGen == baseGen )
@@ -26756,16 +26762,18 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
 
 // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: GUI thread. The job carries the snapshot it is built from: a clone of the processing object
 // taken once per base generation and cache epoch (the identity every cache entry is keyed on), which nothing mutates; the worker
-// reads only it, never m_pProcessingObject. The worker starts on the first submit.
-void MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front )
+// reads only it, never m_pProcessingObject. The clone still borrows the clip's dual-ISO state, so the clip free waits for the
+// build in flight (freeActiveMlvObjectAfterLifecycleBarrier, A1). The worker starts on the first submit. Returns whether the
+// worker took the job (false: a duplicate of a build it already has, or no snapshot).
+bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front )
 {
-    if( !m_pProcessingObject ) return;
+    if( !m_pProcessingObject ) return false;
     if( !m_dynamicGpuConfigBuildSnapshot
      || m_dynamicGpuConfigBuildSnapshotGen != job.baseGen
      || m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch )
     {
         processingObject_t *snapshot = processingCloneForRenderOverride( m_pProcessingObject );
-        if( !snapshot ) return;
+        if( !snapshot ) return false;
         m_dynamicGpuConfigBuildSnapshot.reset( snapshot, []( const processingObject_t *p ) {
             processingFreeClone( const_cast<processingObject_t *>( p ) );
         } );
@@ -26799,7 +26807,7 @@ void MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &j
             }
         } );
     }
-    m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front );
+    return m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front );
 }
 
 // GUI thread: the worker's finished entries of this base generation and cache epoch join the cache under the install rules of a
@@ -26822,6 +26830,15 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )
             dynamic_prewarm::installEntry( m_dynamicGpuConfigCache, kDynamicGpuConfigCacheCapacity, std::move( entry ),
                                            job.walkStamp, m_dynamicGpuConfigCacheUseCounter );
         } );
+    // Not playing (Stop, pause, export): every lookup builds synchronously and exactly again, so the queued builds go and the
+    // pass stops waiting for them (adversary pass on a86c7e0b, A6: a paused lookup and the worker would both build the same
+    // entry); the not-playing prewarm then completes the pass in one call, as before the worker.
+    if( !ui->actionPlay->isChecked() )
+    {
+        m_dynamicGpuConfigBuildQueue.cancel();
+        m_dynamicGpuConfigInstallWait.drop();
+        return;
+    }
     if( m_dynamicGpuConfigInstallWait.settle( m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch ), baseGen, epoch ) )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = m_dynamicGpuConfigInstallWait.digest();
@@ -26871,17 +26888,18 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
 {
     const dynamic_prewarm::FlushResult result = m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
         [this]( const dynamic_prewarm::PassStats &pass ) {
-            // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2, trailing fields only: worker=1 (a playing miss is built on the worker; built
-            // counts the misses handed to it), gui_ms (the pass's GUI time, = total_ms), and since the previous record the
-            // worker's build time (worker_ms) and the render misses served the held entry (held).
-            const double workerMs = m_dynamicGpuConfigBuildQueue.takeWorkerMs();
+            // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2, trailing fields only: worker (1: the pass played, so its misses went to the
+            // worker and built counts the misses the worker took; 0: a not-playing pass built them here), gui_ms (the pass's GUI
+            // time, = total_ms), and since the previous delivered record the worker's build time (worker_ms) and the render
+            // misses served the held entry (held). Both are consumed only when the line is delivered (A8: a retried record
+            // reports the same figures).
+            const double workerMs = m_dynamicGpuConfigBuildQueue.peekWorkerMs();
             const int held = m_dynamicGpuConfigHeldServed;
-            m_dynamicGpuConfigHeldServed = 0;
             CrashForensics::resetLastLogAppendStatus();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.prewarm"),
                 QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8"
-                               " worker=1 gui_ms=%9 worker_ms=%10 held=%11")
+                               " worker=%9 gui_ms=%10 worker_ms=%11 held=%12")
                     .arg( QString::fromLatin1( dynamic_prewarm::siteName( pass.site ) ) )
                     .arg( bool01( pass.playing ) )
                     .arg( pass.tuples )
@@ -26890,10 +26908,17 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
                     .arg( pass.totalMs, 0, 'f', 3 )
                     .arg( pass.maxSliceMs, 0, 'f', 3 )
                     .arg( bool01( pass.done ) )
+                    .arg( bool01( pass.playing ) )
                     .arg( pass.totalMs, 0, 'f', 3 )
                     .arg( workerMs, 0, 'f', 3 )
                     .arg( held ) );
-            return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
+            const bool delivered = CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
+            if( delivered )
+            {
+                m_dynamicGpuConfigBuildQueue.consumeWorkerMs( workerMs );
+                m_dynamicGpuConfigHeldServed -= held;
+            }
+            return delivered;
         },
         [this]( const dynamic_prewarm::DeferredRecords &waiting ) {
             const dynamic_prewarm::PassStats &folded = waiting.overflow;

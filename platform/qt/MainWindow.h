@@ -2323,11 +2323,15 @@ private:
     uint64_t m_dynamicGpuConfigHeldGen = 0;
     bool m_dynamicGpuConfigHeldValid = false;
     int m_dynamicGpuConfigHeldServed = 0; // render misses served the held entry since the last prewarm record (telemetry)
-    void submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
+    bool submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
     void installDynamicGpuConfigBuilds( uint64_t baseGen );
     void stopDynamicGpuConfigBuildWorker( void );
+    // installFinished: the first lookup of a frame request (dynamicLookOverrideForFrame) installs the worker's finished entries;
+    // the request's later lookups (its preview config) do not, so one request never mixes two grades (adversary pass on
+    // a86c7e0b, A3). syncBuild: the reopened-CinemaDNG metadata grade is always built exactly, playing or not (A4).
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0 );
+        int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0,
+        bool installFinished = false, bool syncBuild = false );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
     // While Play is checked the records only join m_dynamicGpuConfigPrewarmDeferred, whoever ends the pass (adversary r5 pass
     // on 5494a06f, A2); otherwise they are written now, after any that waited, in order.

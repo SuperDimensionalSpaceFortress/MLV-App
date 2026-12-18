@@ -432,9 +432,16 @@ void writeLogLine(QtMsgType type, const QMessageLogContext & ctx, const QString 
         t_lastLogAppendStatus = CrashForensics::LogAppendStatus::Failed;
         return;
     }
+    const qint64 sizeBefore = file.size();
     const QByteArray bytes = line.toUtf8();
     const bool wroteAll = file.write(bytes) == static_cast<qint64>(bytes.size());
     const bool flushed = file.flush();
+    if (!(wroteAll && flushed)) {
+        // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2 (adversary pass on a86c7e0b, A10): a failed append leaves no torn prefix for a
+        // retry to run on into; the file goes back to its size before this append (best effort: a resize that fails too
+        // leaves the prefix, and the status still says Failed).
+        file.resize(sizeBefore);
+    }
     file.close();
     t_lastLogAppendStatus = (wroteAll && flushed) ? CrashForensics::LogAppendStatus::Written
                                                   : CrashForensics::LogAppendStatus::Failed;

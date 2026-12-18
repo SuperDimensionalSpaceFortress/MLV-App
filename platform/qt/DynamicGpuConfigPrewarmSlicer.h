@@ -132,7 +132,9 @@ struct DeferredRecords
 
     void add( const PassStats &pass )
     {
-        if( records.size() < kMaxRecords )
+        // Once passes are folded, every later pass folds too (adversary pass on a86c7e0b, A9): a failed flush can leave the
+        // aggregate behind a shortened list, and a record added there would be written before passes that ended earlier.
+        if( records.size() < kMaxRecords && overflowCount == 0 )
         {
             records.push_back( pass );
             return;
@@ -248,12 +250,13 @@ struct DeferredRecordWriter
         return result;
     }
 
-    // One line for the passes dropped so far, tried only after a flush that wrote everything (the sink just took lines); the
-    // count is zeroed only when writeDropped reports that line delivered.
+    // One line for the passes dropped so far, tried after a flush that failed on nothing (it wrote everything it held, or held
+    // nothing: adversary pass on a86c7e0b, A11, a last flush with an empty list must still report); the count is zeroed only
+    // when writeDropped reports that line delivered.
     template <typename WriteDropped>
     bool reportDropped( const FlushResult &last, const WriteDropped &writeDropped )
     {
-        if( droppedRecords == 0 || last.written == 0 || last.kept != 0 || last.dropped != 0 ) return false;
+        if( droppedRecords == 0 || last.kept != 0 || last.dropped != 0 ) return false;
         if( !writeDropped( droppedRecords ) ) return false;
         droppedRecords = 0;
         return true;
@@ -667,18 +670,28 @@ public:
     // GUI thread. Queues job (built from source) unless the same build (tuple, base generation, epoch) is already queued, in
     // flight, or finished and not installed yet. front=true (a render miss: the frame on screen wants it) puts it, or its queued
     // copy, first. Returns true when the job was newly queued.
+    // A render miss (walkStamp 0) of a build already queued, in flight or finished as a walk build makes that build a render
+    // build: it is installed with the next counter value, as a render lookup ranks it, not with its walk stamp (adversary pass
+    // on a86c7e0b, A5).
     bool submit( const BuildJob &job, const SourcePtr &source, bool front )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         if( m_stopped ) return false;
-        if( m_inFlight && sameBuild( m_current, job ) ) return false;
-        for( const Done &d : m_done )
+        if( m_inFlight && sameBuild( m_current, job ) )
         {
-            if( sameBuild( d.job, job ) ) return false;
+            if( job.walkStamp == 0 ) m_current.walkStamp = 0;
+            return false;
+        }
+        for( Done &d : m_done )
+        {
+            if( !sameBuild( d.job, job ) ) continue;
+            if( job.walkStamp == 0 ) d.job.walkStamp = 0;
+            return false;
         }
         for( auto it = m_queue.begin(); it != m_queue.end(); ++it )
         {
             if( !sameBuild( it->job, job ) ) continue;
+            if( job.walkStamp == 0 ) it->job.walkStamp = 0;
             if( front && it != m_queue.begin() )
             {
                 Queued kept = *it;
@@ -716,6 +729,7 @@ public:
         if( !m_inFlight ) return;
         m_inFlight = false;
         m_workerMs += workerMs;
+        m_idle.notify_all();
         if( m_stopped ) return;
         Done d;
         d.job = m_current;
@@ -776,6 +790,23 @@ public:
         m_done.clear();
     }
 
+    // cancel, then wait until no job is in flight (adversary pass on a86c7e0b, A1): a snapshot, and every clone the worker makes
+    // of it, borrows clip memory (setMlvProcessing points the processing object at the clip's dual-ISO state), so the clip may be
+    // freed only once no build is running. Waits for at most the one build in flight.
+    void cancelAndWaitIdle( void )
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        m_queue.clear();
+        m_done.clear();
+        m_idle.wait( lock, [this]() { return !m_inFlight; } );
+        m_done.clear(); // the result of that build, if it finished in between
+    }
+    bool idle( void ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        return !m_inFlight;
+    }
+
     // Drops every queued job and every finished result and refuses later submits; the job in flight is dropped when it finishes.
     // The owner calls it, then joins the worker (waitTake returns false), before freeing what the worker could still use.
     void stop( void )
@@ -794,6 +825,18 @@ public:
         const double ms = m_workerMs;
         m_workerMs = 0.0;
         return ms;
+    }
+    // Read without consuming, and consume what a delivered record reported (adversary pass on a86c7e0b, A8: a record whose
+    // append failed must report the same figure on its retry).
+    double peekWorkerMs( void ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        return m_workerMs;
+    }
+    void consumeWorkerMs( double ms )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_workerMs = std::max( 0.0, m_workerMs - ms );
     }
 
 private:
@@ -816,6 +859,7 @@ private:
 
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
+    std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)
     std::deque<Queued> m_queue;
     std::deque<Done> m_done;
     BuildJob m_current;
