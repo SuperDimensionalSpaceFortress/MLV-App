@@ -2624,6 +2624,25 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual((self.quiet_calls(), self.starts()), ([], []), r.stdout + r.stderr)
                 self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
                 self.assertFalse((self.claims / "bachelor.claim.json").exists())
+        with self.subTest("made-after-the-preflight"):
+            # the ultra-magnus probe's name turns into a directory after the preflight (made here during the Bachelor pre-claim probe): the offer's open fails before that
+            # probe, and that is one final typed TRANSCRIPT_PATH_REFUSED skip (never UM_NOT_QUIET); the Bachelor leg and the exit code are untouched
+            self.setUp()
+            rd = self.case / "lane-tdr1-supp-late"
+            leaf = "quiet-01-sp-a-spec-um-suppl-after-leg.out.txt"
+            wrap = self.case / "late-dir-quiet-v.ps1"
+            wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+            args = [str(wrap) if a == str(self.fake_quiet) else a for a in self.chain_args(rd, [self.specs[0]])]
+            r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            res = chain_result(r.stdout)
+            self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+            self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
+            self.assertIn(leaf, res["supplementary"][0]["detail"])
+            self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "the ultra-magnus probe ran")
+            self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"])
+            self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         with self.subTest("-NoSupplementary"):
             self.setUp()
             rd = self.case / "lane-tdr1-nosupp"
