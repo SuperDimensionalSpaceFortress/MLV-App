@@ -264,7 +264,9 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # r12 (sol r11 pass 13 A3): sibling entries read to find a node's position among its siblings.
                                positionWork = 0L
                                # r13 (sol r12 pass 3 A7): parent links read to find a node's tree top or whether a function encloses it.
-                               treeWalkWork = 0L }
+                               treeWalkWork = 0L
+                               # r15 (sol r15 pass 1 A3): characters a finding's text snippet reads from the script (Get-AstSnippet).
+                               textChars = 0L }
 $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
 function Get-ChildPosition($List, $Node) {
@@ -368,9 +370,42 @@ $violations = [System.Collections.Generic.List[object]]::new()
 $scanned = [System.Collections.Generic.List[string]]::new()
 $script:bodyMode = $false
 
+function Get-AstSnippet($Ast, [int]$Max = 160, [switch]$FirstLine) {
+    # r15 (sol r15 pass 1 A3): the first $Max characters of $Ast's text with every whitespace run collapsed to one space (what
+    # `($Ast.Extent.Text -replace '\s+', ' ').Substring(0, $Max)` gives), or with -FirstLine the first $Max characters of its first line
+    # as written. It is read from the script text from the node's start offset and stops after $Max characters (or 16 x $Max characters
+    # read), so n nested nodes cost n x $Max characters, not the sum of their whole extents (Extent.Text copies the whole extent).
+    $extent = $Ast.Extent
+    $full = $null
+    try { $full = $extent.StartScriptPosition.GetFullScript() } catch { $full = $null }
+    $start = $extent.StartOffset
+    $end = $extent.EndOffset
+    if ($null -eq $full -or $start -lt 0 -or $end -gt $full.Length -or $end -lt $start) { $full = [string]$extent.Text; $start = 0; $end = $full.Length }
+    $out = [System.Text.StringBuilder]::new()
+    $budget = 16 * $Max
+    $inSpace = $false
+    $i = $start
+    for (; $i -lt $end -and $out.Length -lt $Max -and $budget -gt 0; $i++) {
+        $budget--
+        $ch = $full[$i]
+        if ($FirstLine) {
+            if ($ch -eq "`n") { break }
+            [void]$out.Append($ch); continue
+        }
+        if ([char]::IsWhiteSpace($ch)) {
+            if (-not $inSpace) { [void]$out.Append(' '); $inSpace = $true }
+            continue
+        }
+        $inSpace = $false
+        [void]$out.Append($ch)
+    }
+    # Charged once per snippet (a probe that loads this function alone has no counter table).
+    if ($null -ne (Get-Variable -Name scanCost -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) { $script:scanCost.textChars += ($i - $start) }
+    return $out.ToString()
+}
+
 function Add-Violation([string]$Source, $Ast, [string]$Rule, [string]$Reason, [string]$Origin = '', [string]$Token = '') {
-    $text = ($Ast.Extent.Text -replace '\s+', ' ')
-    if ($text.Length -gt 160) { $text = $text.Substring(0, 160) }
+    $text = Get-AstSnippet $Ast 160
     $record = [ordered]@{ source = $Source; line = $Ast.Extent.StartLineNumber; rule = $Rule; text = $text; reason = $Reason }
     if ($script:bodyMode) { $record['token'] = if ($Token) { $Token } else { Get-ViolationToken $Ast }; $record['origin'] = $Origin }
     $violations.Add($record)
@@ -1229,7 +1264,8 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
             # (CannotConvertArgument). r13 pass 1 A1: it converts a number, $true, $false and $null (also in parentheses: -NoNewScope:2,
             # :($true), Out-Null -Verbose:0), so those bind; any other value (a string, or one the scan cannot read) is a binding problem.
             if ($null -ne $value) {
-                if (-not (Test-SwitchValueConvertible $value)) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
+                # r15 (sol r15 pass 1 A3 sibling): the value is named by a bounded snippet (a nested value would copy its whole extent per level).
+                if (-not (Test-SwitchValueConvertible $value)) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($(Get-AstSnippet $value 160))"; return $result }
             }
             $switchesNamed.Add($parameter.Name); $result.switchElements.Add($element); continue
         }
@@ -1291,30 +1327,78 @@ function Get-ArgumentBindingProblem($Parameter, $Value) {
     # 2147483647)], so -OutBuffer:(- 1) converts to an Int32 and is still refused). Read for a number under any signs and parentheses
     # (Get-SignedNumber) and for a quoted constant ('-1', '2147483648', 'x'); any other value is not read here (''). The parameter's
     # argument transformations run first, in order, as the binder runs them (a transformation that throws is a binding problem).
+    # r15 (sol r15 pass 1 A1): $null, $true, $false and a list of constants (@(1), 1, 2) are values too (Get-BindingConstant): the binder
+    # refuses $null for a value-type parameter (-OutBuffer:$null) and an object[] where a scalar is required (-OutBuffer:@(1)); a mandatory
+    # parameter refuses $null, '' and an empty list unless it allows them ([AllowNull], [AllowEmptyString], [AllowEmptyCollection]).
     if ($null -eq $Parameter -or $null -eq $Parameter.ParameterType -or $null -eq $Value) { return '' }
-    $number = Get-SignedNumber $Value
-    $node = Get-GroupedOperand $Value
-    $raw = $null
-    if ($null -ne $number) { $raw = $number.value }
-    elseif ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $raw = [string]$node.Value }
-    else { return '' }
+    $constant = Get-BindingConstant $Value 0
+    if ($null -eq $constant) { return '' }
+    $raw = $constant.value
     $label = "-$($Parameter.Name) has a value"
     $attributes = @($Parameter.Attributes)
     foreach ($transform in @($attributes | Where-Object { $_ -is [System.Management.Automation.ArgumentTransformationAttribute] })) {
         try { $raw = $transform.Transform($ExecutionContext, $raw) }
-        catch { return "$label its argument transformation refuses ($($Value.Extent.Text))" }
+        catch { return "$label its argument transformation refuses ($(Get-AstSnippet $Value 160))" }
+    }
+    $type = $Parameter.ParameterType
+    if ($null -eq $raw -and $type.IsValueType -and $null -eq [Nullable]::GetUnderlyingType($type)) { return "$label of `$null, which its value type ($($type.Name)) refuses" }
+    $mandatory = @($attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] -and $_.Mandatory }).Count -gt 0
+    if ($mandatory) {
+        $allows = @($attributes | ForEach-Object { $_.GetType().Name })
+        if ($null -eq $raw -and $allows -notcontains 'AllowNullAttribute') { return "$label of `$null, which the mandatory parameter refuses" }
+        if ($raw -is [string] -and $raw.Length -eq 0 -and $allows -notcontains 'AllowEmptyStringAttribute') { return "$label of '', which the mandatory parameter refuses" }
+        if ($raw -is [array] -and $raw.Count -eq 0 -and $allows -notcontains 'AllowEmptyCollectionAttribute') { return "$label of an empty list, which the mandatory parameter refuses" }
     }
     $converted = $null
     try { $converted = [System.Management.Automation.LanguagePrimitives]::ConvertTo($raw, $Parameter.ParameterType, [cultureinfo]::InvariantCulture) }
-    catch { return "$label its type ($($Parameter.ParameterType.Name)) cannot hold ($($Value.Extent.Text))" }
+    catch { return "$label its type ($($Parameter.ParameterType.Name)) cannot hold ($(Get-AstSnippet $Value 160))" }
     $validators = [System.Collections.ObjectModel.Collection[Attribute]]::new()
     foreach ($attribute in $attributes) { if ($attribute -is [System.Management.Automation.ValidateArgumentsAttribute]) { $validators.Add($attribute) } }
     if ($validators.Count -eq 0) { return '' }
     # A PSVariable runs its validation attributes on the value it is created with (and on every later one), as the binder runs the
     # parameter's; the constructor throws when one refuses it.
     try { [void][System.Management.Automation.PSVariable]::new('attr3BindingProbe', $converted, [System.Management.Automation.ScopedItemOptions]::None, $validators) }
-    catch { return "$label its validation refuses ($($Value.Extent.Text))" }
+    catch { return "$label its validation refuses ($(Get-AstSnippet $Value 160))" }
     return ''
+}
+
+function Get-BindingConstant($Ast, [int]$Depth) {
+    # r15 (sol r15 pass 1 A1): @{ value = <what the binder receives> } when $Ast is fixed by the source text: a number under any signs
+    # (Get-SignedNumber), a quoted or bare string, $true / $false / $null, or a list of such values (a comma list, @( ) of one statement of
+    # them, or of nothing), under parentheses; $null when the scan does not read it. A list is an object[] (nested lists nest). The depth of
+    # list nesting read is at most 32 (past it the value is not read).
+    if ($null -eq $Ast -or $Depth -gt 32) { return $null }
+    $number = Get-SignedNumber $Ast
+    if ($null -ne $number) { return @{ value = $number.value } }
+    $node = Get-GroupedOperand $Ast
+    if ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { return @{ value = [string]$node.Value } }
+    if ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $node.Splatted) {
+        switch ($node.VariablePath.UserPath.ToLowerInvariant()) {
+            'true' { return @{ value = $true } }
+            'false' { return @{ value = $false } }
+            'null' { return @{ value = $null } }
+        }
+        return $null
+    }
+    $elements = $null
+    if ($node -is [System.Management.Automation.Language.ArrayLiteralAst]) { $elements = @($node.Elements) }
+    elseif ($node -is [System.Management.Automation.Language.ArrayExpressionAst]) {
+        $statements = @($node.SubExpression.Statements)
+        if ($statements.Count -eq 0) { $elements = @() }
+        elseif ($statements.Count -eq 1) {
+            $inner = Get-GroupedOperand $statements[0]
+            $elements = if ($inner -is [System.Management.Automation.Language.ArrayLiteralAst]) { @($inner.Elements) } else { @($statements[0]) }
+        }
+        else { return $null }
+    }
+    if ($null -eq $elements) { return $null }
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($element in $elements) {
+        $part = Get-BindingConstant $element ($Depth + 1)
+        if ($null -eq $part) { return $null }
+        $list.Add($part.value)
+    }
+    return @{ value = [object[]]$list.ToArray() }
 }
 
 function Get-SingleConstant($Ast) {
@@ -1721,12 +1805,19 @@ function Get-LiteralCommandName($Command) {
 function Get-ResolvedCommandNames($Command) {
     # Every name a CommandAst may run as (Resolve-CommandNames through its tree's aliases); empty when it has no literal name.
     $name = Get-LiteralCommandName $Command
+    $script:lastResolveOverflow = $false
     if ([string]::IsNullOrEmpty($name)) { return @() }
     return @(Resolve-NameThroughContext $Command $name)
 }
 
+# r15 (sol r15 pass 1 A2): set by Resolve-NameThroughContext (and cleared by Get-ResolvedCommandNames for a name it does not resolve) when
+# the names it returned are a PARTIAL closure (the aliases reach past $script:aliasClosureLimit), so a caller that looks for one command
+# among them (the extractor) knows the answer is unreadable instead of reading a miss.
+$script:lastResolveOverflow = $false
+
 function Resolve-NameThroughContext($Command, [string]$Name) {
     # Every name $Name may run as in the tree that holds $Command: its aliases (Resolve-CommandNames), then its -Prefix values (E5).
+    $script:lastResolveOverflow = $false
     $name = $Name
     $context = Get-AliasContext $Command
     $script:aliasClosureOverflow = $false
@@ -1745,6 +1836,7 @@ function Resolve-NameThroughContext($Command, [string]$Name) {
     # binding the tree could reach is unproven), as the alias census itself does for each command it reads.
     if ($script:aliasClosureOverflow) {
         $script:aliasClosureOverflow = $false
+        $script:lastResolveOverflow = $true
         if (-not $context.problem) { $context.problem = "$Name, a name its aliases resolve into more than $($script:aliasClosureLimit) names" }
     }
     return @($all)
@@ -3300,8 +3392,7 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
     foreach ($argument in $arguments) { $operandCount += @(Expand-Operands $argument).Count }
     if ($operandCount -gt $script:routeInfixLimit) {
         $wide = [System.Collections.Generic.List[object]]::new()
-        $firstLine = ($Command.Extent.Text -split "`n")[0]
-        $wide.Add(@{ wide = "a variable command with more than $($script:routeInfixLimit) name patterns ($($firstLine.Substring(0, [Math]::Min(60, $firstLine.Length))))" })
+        $wide.Add(@{ wide = "a variable command with more than $($script:routeInfixLimit) name patterns ($(Get-AstSnippet $Command 60 -FirstLine))" })
         return , $wide
     }
     foreach ($argument in $arguments) {
@@ -3756,6 +3847,8 @@ function Get-EngineRuntimeSite($Node, $Root) {
                 $label = $reducedName.value
                 # r3 (r2 pass 5 A1): a reduced name the -Prefix values peel past the limit may run any command.
                 if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; return "runtime code (a command name the -Prefix values peel into more than $($script:prefixPeelLimit) names)" }
+                # r15 (sol r15 pass 1 A2 sibling): a reduced name whose alias closure is past the limit may run any command.
+                if ($script:lastResolveOverflow) { return "runtime code (a command name built at run time whose aliases resolve into more than $($script:aliasClosureLimit) names)" }
                 # r3 (r2 pass 4 A4): E1 and E5 read a command by its literal name only, so a reduced name that is a carrier, an item or
                 # alias command, a variable command or Import-Module (`$cmd = 'Get-' + 'Command'; & $cmd Get-Date`) is an engine use
                 # the scan cannot contain: it fails closed here.
@@ -4786,7 +4879,21 @@ $moduleTexts = New-ModuleMap
 $moduleFullPaths = New-ModuleMap
 $moduleAsts = New-ModuleMap
 $moduleParseErrors = [System.Collections.Generic.List[object]]::new()
-$modulePhysicalPaths = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$modulePhysicalPaths = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+
+function Test-ModuleReadSeen($Seen, [string]$Physical, [string]$Text, [string]$Spelling) {
+    # r15 (sol r15 pass 1 A4): $true when the physical module was already read with these same bytes (a second spelling of it, or the same
+    # path named twice: it is that module again), $false when it is new (recorded). A second read whose bytes DIFFER means the file changed
+    # between the two reads, so the body the scan captured first may not be the one the extractor reads: the module has no identity and
+    # the run ends nonzero (throw), as a module that changes between resolution and read does. The old rule kept the first bytes silently.
+    $first = $null
+    if (-not $Seen.TryGetValue($Physical, [ref]$first)) { $Seen[$Physical] = $Text; return $false }
+    if (-not [string]::Equals($first, $Text, [StringComparison]::Ordinal)) {
+        throw "the -ModulePath '$Spelling' names the module '$Physical' again, and its bytes changed between the two reads, so the scan cannot read the module it names"
+    }
+    return $true
+}
+
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
     # r10 (sol r9 pass 10 A1): a module is the FILE: a second spelling of one already read (A.psm1 and a.psm1 on a case-insensitive
@@ -4798,7 +4905,7 @@ foreach ($modulePath in $ModulePath) {
     # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
     # exits 0 would let a caller that reads only the exit code pass on it.
     if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', reaches no file, or changed between resolution and read, so the scan cannot read the module it names" }
-    if (-not $modulePhysicalPaths.Add($physical)) { continue }
+    if (Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.text $modulePath) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
     # on-disk path instead of overwriting the first module's text, path and tree.
@@ -5054,8 +5161,7 @@ function Get-SpliceCallSites([string]$Path) {
     # The binding below evaluates Join-Path, and the call itself is Get-AttrCudaEmbeddedFunctionSource: a source that
     # defines its own version of either (or of Split-Path / New-Object) makes the scan's evaluation say nothing about it.
     foreach ($shadow in @(Get-ShadowingDefinitions $ast @('Join-Path', 'Split-Path', 'New-Object', 'Get-AttrCudaEmbeddedFunctionSource'))) {
-        $shadowText = ($shadow.Ast.Extent.Text -replace '\s+', ' ')
-        if ($shadowText.Length -gt 160) { $shadowText = $shadowText.Substring(0, 160) }
+        $shadowText = Get-AstSnippet $shadow.Ast 160
         Add-SpliceFinding $source $shadow.Ast.Extent.StartLineNumber '' $shadowText (Get-ShadowReason $shadow.Kind ', so the module binding it computed cannot be trusted')
     }
     # r11 (r10 adversary A2): an alias a -ModulePath module's top-level code defines (`Set-Alias Join-Path Redirect -Scope Global`)
@@ -5101,8 +5207,7 @@ function Get-SpliceCallSites([string]$Path) {
                 if ($null -ne $candidate -and ($replaced.Count -eq 0 -or $candidate.Order -lt $replaced[0].Order)) { $replaced = @($candidate) }
             }
             if ($replaced.Count -gt 0) {
-                $replacedText = ($replaced[0].Ast.Extent.Text -replace '\s+', ' ')
-                if ($replacedText.Length -gt 120) { $replacedText = $replacedText.Substring(0, 120) }
+                $replacedText = Get-AstSnippet $replaced[0].Ast 120
                 $importedReplacement = "an alias or function a -ModulePath module defines ($moduleKey) replaces a command the scan evaluates ($replacedText)"
                 break
             }
@@ -5121,7 +5226,11 @@ function Get-SpliceCallSites([string]$Path) {
         $commandName = Get-LiteralCommandName $n
         if ($null -eq $commandName) { return $false }
         if ($commandName.Substring($commandName.LastIndexOf('\') + 1) -ieq 'Get-AttrCudaEmbeddedFunctionSource') { return $true }
-        return (@(Get-ResolvedCommandNames $n) -contains 'get-attrcudaembeddedfunctionsource')
+        $resolvedNames = @(Get-ResolvedCommandNames $n)
+        # r15 (sol r15 pass 1 A2 sibling): a name whose alias closure is past the limit may be the extractor (the names read are partial):
+        # it is a call site, and the alias rule below makes its binding unproven.
+        if ($script:lastResolveOverflow) { return $true }
+        return ($resolvedNames -contains 'get-attrcudaembeddedfunctionsource')
     }, $true)
     # r15 (sol r14 pass 3 A6, blocker): a call by `&` or `.` whose command name has no literal value never reached the list above, so a file
     # whose only extractor call is `& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'` had no call site and no finding.
@@ -5138,17 +5247,17 @@ function Get-SpliceCallSites([string]$Path) {
             $runsAs = @(Resolve-NameThroughContext $unnamed $reducedName.value)
             $bareReduced = $reducedName.value.Substring($reducedName.value.LastIndexOf('\') + 1)
             if ($script:prefixPeelOverflow) { $script:prefixPeelOverflow = $false; $why = "its command name ($($reducedName.value)) is one the -Prefix values peel into more than $($script:prefixPeelLimit) names" }
+            # r15 (sol r15 pass 1 A2, blocker): the names read are a partial alias closure, so the extractor may be among the rest.
+            elseif ($script:lastResolveOverflow) { $why = "its command name ($($reducedName.value)) is one its aliases resolve into more than $($script:aliasClosureLimit) names" }
             elseif ($bareReduced -ieq 'Get-AttrCudaEmbeddedFunctionSource' -or $runsAs -contains 'get-attrcudaembeddedfunctionsource') { $why = "its command name is built at run time ($($reducedName.value)) and runs the extractor" }
         }
         elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $element)) { $why = 'its command name is built from literals the scan cannot read, so it may be the extractor' }
         if (-not $why) { continue }
-        $unnamedText = ($unnamed.Extent.Text -replace '\s+', ' ')
-        if ($unnamedText.Length -gt 160) { $unnamedText = $unnamedText.Substring(0, 160) }
+        $unnamedText = Get-AstSnippet $unnamed 160
         Add-SpliceFinding $source $unnamed.Extent.StartLineNumber '' $unnamedText "a call the scan cannot read by name may be an extractor call: $why, so the module and the bodies it reads cannot be bound" 'unproven-binding'
     }
     foreach ($call in $extractorCalls) {
-        $text = ($call.Extent.Text -replace '\s+', ' ')
-        if ($text.Length -gt 160) { $text = $text.Substring(0, 160) }
+        $text = Get-AstSnippet $call 160
         $named = Get-NamedArguments $call @('Name')
         $argument = $null
         if ($named.Count -eq 1) { $argument = $named[0] }

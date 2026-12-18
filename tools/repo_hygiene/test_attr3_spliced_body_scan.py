@@ -4119,7 +4119,7 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         switch by name and alias). The binder is probed directly (Get-BoundOperands) against the cmdlets PowerShell itself binds."""
         # r14: Get-BoundOperands reads a switch value (Test-SwitchValueConvertible) and a number value (Get-SignedNumber) through helpers.
         script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
-                                               "Get-ArgumentBindingProblem"]) + (
+                                               "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('nonewscope', 'Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }', 'Invoke-Command'),\n"
@@ -4347,7 +4347,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assert_rows(rows, "attr3-r13-p16a4-")
         # r14 (sol r13 pass 3 A6): the switch-value rule lives in Test-SwitchValueConvertible, which Get-BoundOperands calls.
         script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
-                                               "Get-ArgumentBindingProblem"]) + (
+                                               "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
@@ -4888,7 +4888,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assert_rows(rows, "attr3-r15-p3a1-")
         # POSITIONAL-NUMBER (carried OPEN): a positional value is converted and validated for the slot it binds, as a named one is.
         script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
-                                               "Get-ArgumentBindingProblem"]) + (
+                                               "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('pos-negative', 'Start-Sleep (- 1)'), @('pos-quoted-negative', \"Start-Sleep '-1'\"), @('pos-word', \"Start-Sleep 'x'\"),\n"
@@ -4978,9 +4978,11 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         by `&` beside a literal extractor call binds."""
         chain = "Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource\n" + "".join(f"Set-Alias q{k:02d} q{k - 1:02d}\n" for k in range(1, 33))
         short = "Set-Alias q00 Get-Date\n" + "".join(f"Set-Alias q{k:02d} q{k - 1:02d}\n" for k in range(1, 6))
+        # The verbatim source also holds `Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource`, which the shadow rule already reported (token
+        # splice, red-r15b-1.txt), so it was never silent; the call itself is now a finding too. The silent shape is the next test.
         rows = {
-            "verbatim": (chain + "& ('{0}' -f 'q32') -Name 'Probe'\n", ["unproven-binding"]),
-            "literal": (chain + "q32 -Name 'Probe'\n", ["unproven-binding"]),
+            "verbatim": (chain + "& ('{0}' -f 'q32') -Name 'Probe'\n", ["splice", "unproven-binding"]),
+            "literal": (chain + "q32 -Name 'Probe'\n", ["splice", "unproven-binding"]),
             "control": (short + "$null = & ('{0}' -f 'q05')\nGet-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", []),
         }
         with tempfile.TemporaryDirectory(prefix="attr3-r15b-a2-") as tmp:
@@ -4991,6 +4993,25 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
         got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
         self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
+    def test_r15b_a2_a_module_alias_past_the_limit_hides_no_extractor_call(self) -> None:
+        """r15 pass 1 A2 (blocker), the silent shape: the first alias (`Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource -Scope Global`) is in
+        a -ModulePath module, so the source holds no shadow of the extractor; the source chains q01 -> q00 ... q32 -> q31 and its only call is
+        `& ('{0}' -f 'q32') -Name 'Probe'` (or the literal `q32 -Name 'Probe'`). Both had no call site and no finding."""
+        chain = "".join(f"Set-Alias q{k:02d} q{k - 1:02d}\n" for k in range(1, 33))
+        rows = {
+            "verbatim": chain + "& ('{0}' -f 'q32') -Name 'Probe'\n",
+            "literal": chain + "q32 -Name 'Probe'\n",
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-r15b-a2m-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "Aliases.psm1").write_text("Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource -Scope Global\nfunction Unused {\n    1\n}\n", encoding="utf-8")
+            for label, body in rows.items():
+                (td / f"{label}.ps1").write_text(body, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1", td / "Aliases.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+        got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
+        self.assertEqual(got, {"verbatim": ["unproven-binding"], "literal": ["unproven-binding"]}, describe(result["splicedViolations"]))
 
     def test_r15b_a3_finding_text_of_nested_calls_stays_linear(self) -> None:
         """r15 pass 1 A3 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): E0 = 7, E(k+1) = `& (('Write','-Output') -join '') (E(k))`. Each
