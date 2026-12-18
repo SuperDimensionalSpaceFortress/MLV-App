@@ -3445,6 +3445,37 @@ class CdngTotalContainmentTests(unittest.TestCase):
         self.assertTrue(any(p.startswith(f"{RECORD_INVALID}: export-profile.json holds a string that is not Unicode text") for p in prof["problems"]), prof["problems"])
         self.assertTrue(any(p.startswith("EXPORT_OUTPUT_MISMATCH: output-manifest.json holds a string that is not Unicode text") for p in man["problems"]), man["problems"])
 
+    def test_r11_pass5_a6_an_accumulated_stage_timing_past_the_ceiling_is_no_sample(self) -> None:
+        """adversary r11 pass 5 A6 (on d4b37fbb): two conforming processed16_total records of one ProRes frame that sum past the exact ceiling were refused as a timing
+        and STILL published as a sample (meanMs from 86400000 ms), and fed the untimed residual. The refused sum contributes no measurement; the control is unchanged."""
+        # (frame 0's own processed16_total record is replaced by the two: as a [double] their sum rounds ONTO the ceiling, so only the exact sum is past it)
+        base, n = re.subn(r"^\[mlv-stage-timing\] frame=0 stage=processed16_total ms=[0-9.]+\n", "", stage_log(30), flags=re.M)
+        self.assertEqual(n, 1)
+        over = base + "[mlv-stage-timing] frame=0 stage=processed16_total ms=86400000.000\n[mlv-stage-timing] frame=0 stage=processed16_total ms=0.000000001\n"
+        proc, got = evidence_cases([prores_case(criteria=[]), prores_case(stage=over, criteria=[])])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, bad = got
+        self.assertTrue(any(p.startswith(RECORD_INVALID) and "processed16_total frame 0" in p for p in bad["problems"]), bad["problems"])
+        means = [float(v) for v in re.findall(r'"(?:meanMs|medianMs|untimedPerFrameMs|denominatorMeanMs)":\s*(-?[0-9.eE+]+)', json.dumps(bad["stages"]))]
+        self.assertTrue(means, bad["stages"])
+        self.assertLess(max(means), 1000000.0, bad["stages"])
+        self.assertNotIn(86400000.0, means)
+
+    def test_r11_pass5_a5_a_relative_seek_dir_is_listed_where_powershell_found_it(self) -> None:
+        """adversary r11 pass 5 A5 (on d4b37fbb): Get-DvDirectoryEntries handed a RELATIVE path to .NET, which resolves it against the PROCESS directory, while the
+        Test-Path before it resolved it against PowerShell's location: another directory was listed (or a false unreadable thrown). It now lists PowerShell's."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "Set-Location -LiteralPath $env:DVE_PARENT\n"
+                "$v = & $m { Get-DvPairedSeekVerdict -SeekDir 'seek-rel' -Files @() -StillCount 1 }\n"
+                "[ordered]@{ mismatches = @($v.frameMismatches) } | ConvertTo-Json -Compress -Depth 4", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertTrue(any("'stray.png' is in paired-seek" in x for x in got["mismatches"]), got)
+
     def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
         """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
         list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
@@ -4129,6 +4160,78 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         got = self.validate(r, spec, evidence_dir=str(work))
         self.assertEqual(got["status"], "INVALID", got)
         self.assertTrue(any(x.startswith(why) for x in got["reasons"]), got["reasons"])
+
+    def test_r11_pass5_a3_a1_a_refused_published_document_makes_a_failure_terminal_invalid_at_write_and_at_verify(self) -> None:
+        """adversary r11 pass 5 A3 (and A1, on d4b37fbb): Get-DvExportOutcome returns a failure terminal (EXPORT_EXIT_NONZERO) as FAIL before it reads a problem, so a
+        published output-manifest.json the strict reader refuses ({"count":0,"count":0}), an EMPTY one (the reader's '' is 'absent') or one with two byte-order marks
+        stayed a product FAIL. A published document that is refused makes the leg INVALID whatever the outcome, at write and at re-derivation."""
+        spec = self.export_spec(maxframes=30)
+        bad = {"twice": ('{"count":0,"count":0}'.encode(), "EXPORT_OUTPUT_MISMATCH: output-manifest.json names a member twice"),
+               "empty": (b"", "EXPORT_OUTPUT_MISMATCH: output-manifest.json holds no JSON object"),
+               "two-boms": (b"\xef\xbb\xbf\xef\xbb\xbf{}", "EXPORT_OUTPUT_MISMATCH: output-manifest.json begins with more than one byte-order mark")}
+        for label, (raw, why) in bad.items():
+            with self.subTest(at="write", case=label):
+                self.write_export_artifacts(30, result="EXPORT_EXIT_NONZERO")
+                (self.artifacts / "output-manifest.json").write_bytes(raw)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_EXIT_NONZERO", 46), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(why, receipt["outcomeDetail"])
+        self.write_export_artifacts(30, result="EXPORT_EXIT_NONZERO")
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_EXIT_NONZERO", 46), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "FAIL", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for label, (raw, why) in bad.items():
+            with self.subTest(at="verify", case=label):
+                work = self.tmp / f"ev-r11-p5-{label}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(good["evidence"]["localEvidenceDir"], work)
+                (work / "export" / "output-manifest.json").write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"]["output-manifest.json"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(x.startswith(why) for x in got["reasons"]), got["reasons"])
+
+    def test_r11_pass5_a2_two_byte_order_marks_are_refused_by_the_writer_as_the_validator_refuses_them(self) -> None:
+        """adversary r11 pass 5 A2 (on d4b37fbb): the writer stripped EVERY leading U+FEFF (TrimStart) while the validator strips one, and the strict reader re-encoded a
+        remaining mark and skipped it, so a profile or summary that starts with two byte-order marks read PASS at write. The writer now decodes as the validator does."""
+        spec = self.export_spec(maxframes=30)
+        for name, why in (("export-profile.json", "EXPORT_RECORD_INVALID: export-profile.json begins with more than one byte-order mark"),
+                          ("summary.json", "EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON")):
+            with self.subTest(file=name):
+                self.write_export_artifacts(30)
+                p = self.artifacts / name
+                p.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf" + p.read_bytes())
+                # (the harness's identity stamp re-reads summary.json through Python's json, which refuses a BOM; an export leg reads no display.venue, so it is skipped)
+                self.stamp_identity = lambda *_a, **_k: None
+                try:
+                    proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                finally:
+                    del self.stamp_identity
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(why, receipt["outcomeDetail"])
+
+    def test_r11_pass5_a4_every_kept_reason_is_appended_even_when_the_detail_echoes_its_text(self) -> None:
+        """adversary r11 pass 5 A4 (on d4b37fbb): the writer appended the UTF-8 reasons only when the detail did not already CONTAIN the first one, and a profile member
+        named after that reason (a legal *_ms name, echoed by its raw-form refusal) suppressed both genuine reasons. Each kept reason is now appended whenever the
+        identity gate did not already name it."""
+        spec = self.export_spec(maxframes=30)
+        reasons = [f"EVIDENCE_UNPARSABLE: export/{n} is not UTF-8 text, so it is not read" for n in ("summary.json", "output-manifest.json")]
+        self.write_export_artifacts(30)
+        (self.artifacts / "summary.json").write_bytes(b"\xff")
+        (self.artifacts / "output-manifest.json").write_bytes(b"\xff")
+        p = self.artifacts / "export-profile.json"
+        p.write_bytes(p.read_bytes().replace(b'"raw_input_state": "x"', b'"raw_input_state": "x", "' + reasons[0].encode() + b'_ms": 1e0', 1))
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        detail = receipt["outcomeDetail"]
+        self.assertGreaterEqual(detail.count(reasons[0]), 2, detail)
+        self.assertGreaterEqual(detail.count(reasons[1]), 1, detail)
 
     def test_a_summary_observed_on_another_venue_is_invalid_at_write_and_at_verify(self) -> None:
         """adversary r2 A4 (on c3768da1): summary.venue is the host the job MEASURED on (Get-AttrCudaMeasurementVenue); only summary.declaredVenue was compared, so
