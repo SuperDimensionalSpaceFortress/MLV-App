@@ -3353,13 +3353,35 @@ function Get-DvRecordMentionText {
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $discarded = Get-DvLogRecordDiscardedText -Line $Line
     if ($discarded.Length -eq 0) { return $Line }
-    $(if ($script:DvGenuineLocation.IsMatch($discarded)) { $Line.Substring(0, $Line.Length - $discarded.Length) } else { $Line })
+    $(if (Test-DvGenuineLocation $discarded) { $Line.Substring(0, $Line.Length - $discarded.Length) } else { $Line })
 }
 
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 9 (adversary-2ff6327f.json A1, A2): the WHOLE text of one Qt location as LogLineField.h locationSuffix writes it, ` (<__FILE__>:<line>)`:
 # an optional drive (`C:`), then path characters that are legal on Windows (no `<>"|?*`, no control character, no further colon), ending in a source file's extension, then the
 # line number (or `%2`, the pre-r5 writer's ending). Culture-free; only the extension is matched in any case.
-$script:DvGenuineLocation = [regex]::new('\A \((?:[A-Za-z]:)?[^<>"|?*:\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm):(?:[0-9]+|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# r4 pass 10 (adversary-9208e2fc.json A2): and the optional extended-length prefix `\\?\` before the drive (its `?` is the prefix's own, not a path character)
+$script:DvGenuineLocation = [regex]::new('\A \((?<path>(?:\\\\\?\\)?(?:[A-Za-z]:)?[^<>"|?*:\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)):(?<line>0|[1-9][0-9]{0,9}|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Test-DvGenuineLocation {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 10 (adversary-9208e2fc.json A1, A2): is this discarded tail (Get-DvLogRecordDiscardedText) the whole text of ONE Qt location as the writer emits
+    it ($script:DvGenuineLocation)? Plus two facts the regex cannot hold: the line is the writer's `int` (QMessageLogContext::line, printed by QString::number), so at most 2147483647
+    (A1, its input `...session=4/MainWindow.cpp:2147483648)`); and the path's parentheses are balanced (never a `)` before its `(`, none left open), so a tail that opens with a body
+    value's own ` (` -- `(pending) session=4/MainWindow.cpp:7)` -- is no location (A1's class). A path with a nested balanced group (`C:/!build (id)/...`, `\\?\C:\!build (id)\...`) is.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Tail)
+    if ([string]::IsNullOrEmpty($Tail)) { return $false }
+    $m = $script:DvGenuineLocation.Match($Tail)
+    if (-not $m.Success) { return $false }
+    $ln = $m.Groups['line'].Value
+    if ($ln -cne '%2' -and ($ln.Length -gt 10 -or ($ln.Length -eq 10 -and [string]::CompareOrdinal($ln, '2147483647') -gt 0))) { return $false }
+    $depth = 0
+    foreach ($c in $m.Groups['path'].Value.ToCharArray()) {
+        if ($c -ceq [char]'(') { $depth++ } elseif ($c -ceq [char]')') { $depth--; if ($depth -lt 0) { return $false } }
+    }
+    $depth -eq 0
+}
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
 # span of a record body becomes (ConvertTo-DvQuoteMaskedBody). U+001A is no name character, no whitespace, no quote and no `=`, and the app never writes it
@@ -9889,6 +9911,11 @@ function Get-DvLj92PrefetchAvg {
     if ($decodes -eq 1 -and $max -ne $avg) { return (& $none 'lj92-one-decode-max-is-not-its-avg') }
     if ($decoders -gt 4) { return (& $none 'lj92-decoders-above-the-app-cap-of-4') }
     if ($max - $half -gt ($avg + $half) * $decodes) { return (& $none 'lj92-max-above-the-sum-of-all-decodes') }
+    # r4 pass 10 (adversary-9208e2fc.json A3, its input: `... diagnostic="prefix (pending) other=1" (C:/build/MainWindow.cpp:7)`): the app's overlap record holds no unquoted ` (`
+    # (MainWindow.cpp :38786-38795, every value a number), so a body cut that dropped ANYTHING but one genuine Qt location (Test-DvGenuineLocation) dropped record text -- here a
+    # quoted span and its masked `=` -- and the record is unreadable whole, whatever the kept fields say (checked last, so the earlier reasons stay as they were)
+    $cut = Get-DvLogRecordDiscardedText -Line $claimed[0]
+    if ($cut.Length -gt 0 -and -not (Test-DvGenuineLocation $cut)) { return (& $none 'overlap-summary-record-unreadable') }
     [pscustomobject]@{ ms = $avg; maxMs = $max; decodes = [long]$decodes; decoders = [int]$decoders; why = '' }
 }
 

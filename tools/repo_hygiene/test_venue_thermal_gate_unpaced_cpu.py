@@ -1582,6 +1582,66 @@ class HostSlowLj92CovariateR4Pass9Tests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class HostSlowLj92CovariateR4Pass10Tests(unittest.TestCase):
+    """r4 pass 10 (adversary-9208e2fc.json A1-A3): the location's line is the writer's int, its path may carry the `\\\\?\\` prefix and holds balanced parentheses, and an overlap record whose
+    body cut dropped anything but a genuine location is unreadable whole."""
+
+    readers = staticmethod(HostSlowLj92CovariateR4Pass9Tests.readers)
+    GOOD4 = ("playback_smoke.overlap_summary session=3 raw_prefetch_worker_lj92_ms_avg=27.430 raw_prefetch_worker_lj92_ms_max=60.000 raw_prefetch_worker_decodes=1000 "
+             "raw_prefetch_decoders=4")
+
+    def test_r4_p10_a1_its_input_a_line_past_the_writers_int_or_an_unbalanced_path_is_no_location(self) -> None:
+        # adversary-9208e2fc.json A1, its input verbatim (`:2147483648`, past QMessageLogContext::line's int), and its class: the same tail with an in-range line (`pending)` closes a
+        # parenthesis the path never opened)
+        logs = [R3_MARK + R3_SUM + self.GOOD4 + " diagnostic=transform (pending) session=4/MainWindow.cpp:2147483648)\n",
+                R3_MARK + R3_SUM + self.GOOD4 + " diagnostic=transform (pending) session=4/MainWindow.cpp:7)\n"]
+        got = lj92_avgs([ps_str(l) for l in logs])
+        self.assertEqual([g["ms"] for g in got], [None, None], got)
+        self.assertEqual(self.readers(" diagnostic=transform (pending) session=4/MainWindow.cpp:7)"), [None, None, True, None])
+        # control: the writer's largest line number on a genuine path reads
+        self.assertEqual(self.readers(" (C:/build/MainWindow.cpp:2147483647)"), ["99.000", 1, False, 27.43])
+
+    def test_r4_p10_a2_its_input_an_extended_length_path_is_a_genuine_location(self) -> None:
+        # adversary-9208e2fc.json A2, its input verbatim: `(\\?\C:\!build (id)\MainWindow.cpp:12403)` on the first marker, and `(\\?\C:\!build (session)\MainWindow.cpp:38788)` on the
+        # session-bearing records: each reads as it does with no location
+        log = "playback_smoke.measured_session id=3 (\\\\?\\C:\\!build (id)\\MainWindow.cpp:12403)\nplayback_smoke.summary session=3 presented_fps=19.400"
+        got = module_json(DV_RUNNER, f"$(Get-DvSmokeSummaryFields -LogText {ps_str(log)} | ForEach-Object {{ [pscustomobject]@{{ s = $_.session; u = $_.sessionUnreadable }} }})")[0]
+        self.assertEqual((got["s"], got["u"]), ("3", False), got)
+        self.assertEqual(self.readers(" (\\\\?\\C:\\!build (session)\\MainWindow.cpp:38788)"), ["99.000", 1, False, 27.43])
+
+    def test_r4_p10_a3_its_input_a_cut_inside_a_quoted_value_makes_the_overlap_record_unreadable(self) -> None:
+        # adversary-9208e2fc.json A3, its input verbatim: the cut starts inside `diagnostic="prefix (pending) other=1"`, dropping the quoted span (and its masked `=`) with no sentinel
+        log = R3_MARK + R3_SUM + self.GOOD4 + ' diagnostic="prefix (pending) other=1" (C:/build/MainWindow.cpp:7)\n'
+        got = lj92_avgs([ps_str(log), ps_str(R3_MARK + R3_SUM + self.GOOD4 + " (C:/build/MainWindow.cpp:7)\n")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-unreadable"), (27.43, "")], got)
+
+    def test_r4_p10_property_a_tail_is_a_location_iff_its_line_and_parentheses_are_the_writers(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated line numbers around the int bound and generated parenthesis shapes, against the exact oracle (Python int and a
+        # depth count): a tail ` (<path>/session=4/MainWindow.cpp:<line>)` is a location (its session word is the path's, so every reader reads) iff 0 <= line <= 2**31 - 1 and the
+        # path's parentheses never close before they open and end balanced; otherwise `session=4` is a second word and every reader refuses
+        rng = random.Random(20261218 + 10)
+        cases = []
+        for _ in range(16):
+            line = rng.choice([0, 7, 2 ** 31 - 1, 2 ** 31, 2 ** 31 + rng.randint(1, 10 ** 6), rng.randint(1, 10 ** 5), 9999999999])
+            parens = rng.choice(["", "(a)", "(a) (b)", "x)", "(a", ")(", "((a))", "a)(b"])
+            cases.append((line, parens))
+
+        def genuine(line: int, parens: str) -> bool:
+            depth = 0
+            for ch in parens:
+                depth += 1 if ch == "(" else -1 if ch == ")" else 0
+                if depth < 0:
+                    return False
+            return 0 <= line <= 2 ** 31 - 1 and depth == 0
+
+        for line, parens in cases:
+            tail = f" (C:/b {parens}/session=4/MainWindow.cpp:{line})"
+            with self.subTest(tail=tail):
+                self.assertEqual(self.readers(tail), ["99.000", 1, False, 27.43] if genuine(line, parens) else [None, None, True, None])
+        self.assertTrue(any(genuine(*c) for c in cases) and not all(genuine(*c) for c in cases), "the generator must cover both outcomes")
+
+
+@requires_windows_pwsh
 class HostSlowLj92CovariateR4RunnerTests(unittest.TestCase):
     """r4 A4 through the lease batch: a leg line whose avg the app cannot print is no reading and never joins the reference pool."""
 
