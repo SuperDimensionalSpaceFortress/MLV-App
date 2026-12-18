@@ -2206,7 +2206,9 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     if ($Rec.endReason -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -and -not (Test-AgentModeEndReason $Rec.endReason)) { return $null }
     # r10 (adversary-a4e9ab76.json A2): the writer publishes its exact why, its job patterns, their culture and its regex runtime TOGETHER (Write-LeaseBatchReceipt), and
     # an agent that predates them publishes none: a line with some of them and not the others is no agent's (Test-AgentReceiptFieldsWhole)
-    if (-not (Test-AgentReceiptFieldsWhole $Rec)) { return $null }
+    # r10 (adversary-eadb2531.json A3): and each of them is a value the writer writes (strings it can produce), whatever the reason: a present field with null, [], false
+    # or an object is no writer's line even for a reason whose why names no job
+    if (-not (Test-AgentReceiptFieldsWhole $Rec $Line)) { return $null }
     # r6 pass 13 (adversary-bd83d992.json A1, A2): the why every check below reads, exact (Get-AgentReceiptWhy: the agent's lossless whyB64 when it wrote one, else the line's
     # why string as its text holds it); a why that is not one JSON string, or a whyB64 that does not decode to it, is no evidence
     $wr = Get-AgentReceiptWhy $Rec $Line
@@ -2278,13 +2280,21 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # $Lease.proc.HasExited, which never turns back, and every release of a batch lease is Stop-QuietLease, which then makes no release call: its releaseRc is
     # "not-needed". The same why with any other releaseRc ("0" above all, which would read as a confirmed release) is no line the writer can produce
     $relNotNeeded = [string]::Equals((Get-JsonRawStringMember $Line 'releaseRc'), 'not-needed', [StringComparison]::Ordinal)
+    # r10 (adversary-eadb2531.json A2): and the exit code such a why prints is the one this line publishes as wrapperRc: both are the same exited Process's ExitCode
+    # (Update-QuietLeaseRequest's "rc=$($p.ExitCode)" or Get-LeaseBatchJobStop's, and Stop-QuietLease's [string]$p.ExitCode). The rc group of an exited why matches only
+    # the line's own wrapperRc text ($wrcRx; nothing when wrapperRc is not one whole-number string), so "rc=5" beside wrapperRc "2" is no writer's line
+    $wrcText = Get-JsonRawStringMember $Line 'wrapperRc'
+    $wrcRx = $(if ($null -ne $wrcText -and $wrcText -cmatch '\A-?[0-9]{1,10}\z') { [regex]::Escape($wrcText) } else { '(?!)' })
     if ($why -isnot [string]) { $ok = $false }
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why '' $ex
         $ok = ($null -ne $jid -and (Test-AgentCloseJobId $jid) -and (Test-AgentOwnBatchJobId $jid $Token))
     } elseif (Test-AgentModeEndReason $r) {
+        # r10 (adversary-eadb2531.json A4): a line with the published fields is an agent of r10, which writes the mode end literally ("mode-status": Resolve-HeavySlotMode
+        # returns the literal mode for the mode file, and an explicit -HeavySlotMode in another spelling takes the status admission path and never parks a batch lease);
+        # the file-driven spellings Test-AgentModeEndReason admits are an older agent's, which publishes none of the fields
         $jid = Get-AgentReceiptJobId $why '' $ex
-        $ok = ($null -ne $jid -and (Test-AgentGatedJobId $jid $Rec $Line))
+        $ok = ($null -ne $jid -and (Test-AgentGatedJobId $jid $Rec $Line) -and (-not $ex -or [string]::Equals($r, 'mode-status', [StringComparison]::Ordinal)))
     } elseif ([string]::Equals($r, 'close-queued', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why " found its batch's close job queued; not reused" $ex
         $ok = ($null -ne $jid -and (Test-AgentOwnBatchJobId $jid $Token) -and (Test-AgentGatedJobId $jid $Rec $Line))
@@ -2295,9 +2305,12 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # $Lease.active once and never clears it, so on a batch lease it answers active or exited, never pending; the owner check ran when the active line was read, before
         # admission, and a lease whose check failed is never admitted, so owner-mismatch cannot follow either. The exited why always carries " after it was active", and its
         # tail is the last non-blank stderr line ("`r?`n" split: no line feed in it; empty when stderr had none)
-        $endedTail = 'exited: lease request exited rc=(?<int_rc>-?[0-9]+) after it was active: [^\n]*'
+        $endedTail = "exited: lease request exited rc=(?<int_rc>$wrcRx) after it was active: [^\n]*"
         # r10 (adversary-a4e9ab76.json A1): an exited why only with releaseRc "not-needed" ($relNotNeeded)
-        $ok = ($relNotNeeded -and (Test-AgentWhyText $why $endedTail)) -or (Test-AgentWhyText $why 'the batch job left without a normal end, or the wrapper exited') -or
+        # r10 (adversary-eadb2531.json A2): Exit-HeavySlot's "the batch job left without a normal end, or the wrapper exited" is lease-ended only on its keep path, and
+        # there only when $l.proc.HasExited (a live wrapper parks the lease instead): an exited wrapper too, so "not-needed" as well (job-not-completed's same text is the
+        # no-keep path, where the wrapper may be alive: no such rule there)
+        $ok = ($relNotNeeded -and (Test-AgentWhyText $why "$endedTail|the batch job left without a normal end, or the wrapper exited")) -or
             ($relNotNeeded -and (Test-AgentWhyOwnGatedJob $why ' found ' "it $endedTail" $Token $Rec $Line))
     } elseif ([string]::Equals($r, 'demoted', [StringComparison]::Ordinal)) {
         $ok = (Test-AgentWhyText $why $gapTail) -or (Test-AgentWhyOwnGatedJob $why ' found ' 'a (?<double_gap>[0-9]+(?:\.[0-9])?)s gap between successful renews > (?<int_stale>120)s' $Token $Rec $Line)
@@ -2306,7 +2319,7 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     } elseif ([string]::Equals($r, 'job-stopped-lease-lost', [StringComparison]::Ordinal)) {
         # r10 (adversary-a4e9ab76.json A1 sibling): the wrapper-exited stop only with releaseRc "not-needed"
         $ok = (Test-AgentWhyOwnGatedJob $why ' ' 'no active batch lease' $Token $Rec $Line) -or
-            ($relNotNeeded -and (Test-AgentWhyOwnGatedJob $why ' ' 'lease wrapper pid=(?<int_pid>-?[0-9]+) exited rc=(?<int_rc>-?[0-9]+)' $Token $Rec $Line))
+            ($relNotNeeded -and (Test-AgentWhyOwnGatedJob $why ' ' "lease wrapper pid=(?<int_pid>-?[0-9]+) exited rc=(?<int_rc>$wrcRx)" $Token $Rec $Line))
     } elseif ([string]::Equals($r, 'job-stopped-lease-end', [StringComparison]::Ordinal)) {
         # r8 (adversary-35b95289.json A4): the until= in the stop why is the lease's own until, the one this receipt line publishes as untilEpoch (Get-LeaseBatchJobStop and
         # Write-LeaseBatchReceipt both read $Lease.active.until of the batch's lease): the agent's [long] text of it (Get-AgentReceiptUntilText), else no evidence
@@ -2325,7 +2338,7 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # (Complete-HeavySlotCli: a timeout, or Start-HeavySlotCli's python / script / start failure) and the renew that did not return this lease's flag
         # r10 (adversary-a4e9ab76.json A1 sibling): the wrapper-exited refusal ($preExited) only with releaseRc "not-needed" (Invoke-QueuedJob's Stop-QuietLease of an
         # exited wrapper)
-        $preExited = 'pre-launch holder-lost: quiet lease wrapper pid=(?<int_pid>-?[0-9]+) exited: lease request exited rc=(?<int_rc>-?[0-9]+) after it was active: [^\n]*'
+        $preExited = "pre-launch holder-lost: quiet lease wrapper pid=(?<int_pid>-?[0-9]+) exited: lease request exited rc=(?<int_rc>$wrcRx) after it was active: [^\n]*"
         $preTail = 'pre-launch holder-lost: (?:pre-launch lease renew: (?:did not return within (?<int_timeout>-?[0-9]+) s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)' +
             '|heavy-slot\.py lease renew --label [\s\S]* failed to start: [\s\S]*)' +
             "|pre-launch lease renew rc=(?<int_rc>-?[0-9]+) did not return this lease's active flag \(slot (?<int_slot>-?[0-9]+), pid (?<int_pid>-?[0-9]+)\): out=\[[\s\S]*\] err=\[[\s\S]*\])"
@@ -2361,7 +2374,7 @@ function Get-AgentReceiptWhy($Rec, [string]$Line) {
     [pscustomobject]@{ ok = $true; why = $dec; exact = $true }
 }
 
-function Test-AgentReceiptFieldsWhole($Rec) {
+function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     # r10 (adversary-a4e9ab76.json A2): does this line carry ALL of the fields the agent's Write-LeaseBatchReceipt publishes for an exact reading (whyB64,
     # gateExemptJobPatternB64, gateStageJobPatternB64, cultureName, regexRuntime) or NONE of them (an agent that predates them). A partial set is no writer's line: with
     # patterns and no whyB64 the '?' of "job=caf?" was judged as a literal id by the published patterns, and with whyB64 and no patterns the exact id was read as a
@@ -2369,7 +2382,13 @@ function Test-AgentReceiptFieldsWhole($Rec) {
     if ($null -eq $Rec -or $null -eq $Rec.PSObject) { return $false }
     $n = 0
     foreach ($k in 'whyB64', 'gateExemptJobPatternB64', 'gateStageJobPatternB64', 'cultureName', 'regexRuntime') { if ($null -ne $Rec.PSObject.Properties[$k]) { $n++ } }
-    $n -eq 0 -or $n -eq 5
+    if ($n -eq 0) { return $true }
+    if ($n -ne 5) { return $false }
+    # r10 (adversary-eadb2531.json A3): each one a value the writer writes (Write-LeaseBatchReceipt: ConvertTo-LeaseBatchReceiptB64 strings, the CurrentCulture name,
+    # [Environment]::Version's text), read from the line's own text: base64 that decodes to whole code units, a culture this runtime builds under that name, a version
+    foreach ($k in 'whyB64', 'gateExemptJobPatternB64', 'gateStageJobPatternB64') { if ($null -eq (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line $k))) { return $false } }
+    if ($null -eq (Get-AgentReceiptCulture $Rec $Line)) { return $false }
+    (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}\z'
 }
 
 function Get-AgentRegexRuntime {
@@ -3825,19 +3844,24 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # agent writes both (Get-LeaseBatchAdmission); a block naming this lease id under another token is no admission on this batch's lease
                 $jobLeaseOwn = ($null -ne $jobLease -and -not [string]::IsNullOrWhiteSpace([string]$b.leaseId) -and [string]::Equals($jobLease, [string]$b.leaseId, [StringComparison]::Ordinal) -and
                     $jaLb.token -is [string] -and [string]::Equals([string]$jaLb.token, [string]$token, [StringComparison]::Ordinal))
-                $onLease = ($jobLeaseOwn -and [string]$ja.slotContinuity -cne 'lost')
+                # r9 (adversary-da922c67.json A4): ONE leaseStop object whose reason is one JSON string (member access on an array enumerated [{reason: demoted}] into "demoted")
+                # (assigned directly, never through $(...), which unrolls a one-element array into its element; Test-JsonObject: a PSCustomObject or a dictionary)
+                $lsv = $null
+                if (Test-JsonObject $ja) { $lsv = $ja.leaseStop }
+                $agentStop = $null
+                if ((Test-JsonObject $lsv) -and $lsv.reason -is [string] -and -not [string]::IsNullOrEmpty([string]$lsv.reason)) { $agentStop = [string]$lsv.reason }
+                # r10 (adversary-eadb2531.json A1): a leaseStop that is THERE but is no usable stop (an array, a reason that is not one non-empty string) still says the agent stopped
+                # the job at a lease bound, so the leg cannot be read as on this lease: it goes the off-lease way (this lease's own receipt, else LEASE_LOST), never counted.
+                # The base enumerated a one-element array into its reason and kept the leg uncounted; r9 dropped the stop and, with slotContinuity absent, counted the leg
+                $stopUnusable = ($null -ne $lsv -and $null -eq $agentStop)
+                $onLease = ($jobLeaseOwn -and [string]$ja.slotContinuity -cne 'lost' -and -not $stopUnusable)
                 if ($onLease) { $e2 = Get-LeaseEndUtc $jr.result; if ($null -ne $e2 -and $e2 -lt $leaseEnd) { $leaseEnd = $e2; $b.leaseEndUtc = $leaseEnd.ToString('o') } }
                 # CAPS e: the longest gap between the lease's successful renews up to this leg's end (the agent's own measure). Over -RenewGapMaxSec heavy-slot.py
                 # demoted the lease, so this leg and every later one did not have it exclusively: never counted, and the batch ends.
                 $gap = $(if ($null -ne $ja -and $null -ne $ja.leaseRenew -and $null -ne $ja.leaseRenew.okMaxGapSec) { [double]$ja.leaseRenew.okMaxGapSec } else { $null })
                 if ($null -ne $gap -and ($null -eq $b.renewOkMaxGapSec -or $gap -gt $b.renewOkMaxGapSec)) { $b.renewOkMaxGapSec = $gap }
                 # r3: the agent's own bound (lease-batch r3) stopped the job at its lease's end, on a demoted lease or a lost one: typed as such, never counted.
-                # r9 (adversary-da922c67.json A4): ONE leaseStop object whose reason is one JSON string (member access on an array enumerated [{reason: demoted}] into "demoted")
-                # (assigned directly, never through $(...), which unrolls a one-element array into its element; Test-JsonObject: a PSCustomObject or a dictionary)
-                $lsv = $null
-                if (Test-JsonObject $ja) { $lsv = $ja.leaseStop }
-                $agentStop = $null
-                if ((Test-JsonObject $lsv) -and $lsv.reason -is [string]) { $agentStop = [string]$lsv.reason }
+                # ($agentStop and $stopUnusable are read above, before $onLease)
                 # r4 (adversary r4 A2 sibling): the idle record is kept, so the batch end below types it through Set-BatchLeaseIdleEnded (the clamp and the log line too)
                 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: any agent end of the batch lease (Get-LeaseAgentEndClass): idle, other-job (FOREIGN_JOB_IN_LEASE) or another (LEASE_AGENT_ENDED)
                 # r5 (adversary-dcf55b69.json A1): a leaseStop is the stop of the lease the leg's JOB held. It says how THIS batch's lease ended only when that is this batch's

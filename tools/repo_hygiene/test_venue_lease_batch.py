@@ -599,6 +599,9 @@ if ($stop -ne 'none') { $res.exitCode = 124; $res.admission['slotContinuity'] = 
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-da922c67.json A4): FAKE_LEG_STOP_SHAPE=array publishes the leaseStop inside a one-element array; FAKE_LEG_LB_TOKEN puts
 # another token in the leg's leaseBatch (its lease id stays this batch's)
 if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'array') { $res.admission['leaseStop'] = @($res.admission['leaseStop']) }
+# r10 (adversary-eadb2531.json A1): FAKE_LEG_STOP_SHAPE=reasonarray publishes the stop's reason inside a one-element array; FAKE_LEG_NO_CONTINUITY omits slotContinuity
+if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'reasonarray') { $res.admission['leaseStop']['reason'] = @($stop) }
+if ($env:FAKE_LEG_NO_CONTINUITY) { $res.admission.Remove('slotContinuity') }
 if ($env:FAKE_LEG_LB_TOKEN) { $res.admission['leaseBatch']['token'] = [string]$env:FAKE_LEG_LB_TOKEN }
 # r5 (adversary r4 pass 3 A1 sibling): FAKE_LEG_LB_WRAP per call: array publishes the leg's leaseBatch (this batch's lease) inside a one-element array | none
 if ((Pick $env:FAKE_LEG_LB_WRAP $k 'none') -eq 'array') { $res.admission['leaseBatch'] = @($res.admission['leaseBatch']) }
@@ -2647,6 +2650,13 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # for an exited wrapper), so a line of it carries that unless a row gives its own
         if "releaseRc" not in kw and isinstance(why, str) and re.search(r"exited: lease request exited rc=|lease wrapper pid=\S* exited rc=", why):
             kw = {**kw, "releaseRc": "not-needed"}
+        # r10 (adversary-eadb2531.json A2): lease-ended's "left ... or the wrapper exited" is the exited-wrapper path too, and an exited why prints the same exit code the
+        # line publishes as wrapperRc (one Process's ExitCode)
+        if "releaseRc" not in kw and reason == "lease-ended" and why == "the batch job left without a normal end, or the wrapper exited":
+            kw = {**kw, "releaseRc": "not-needed"}
+        rcm = re.search(r"(?:lease request exited|lease wrapper pid=\S* exited) rc=(-?[0-9]+)", why) if isinstance(why, str) else None
+        if rcm and "wrapperRc" not in kw:
+            kw = {**kw, "wrapperRc": rcm.group(1)}
         # r10 (adversary-a4e9ab76.json A5): the pre-launch flag refusal names the lease's own active slot and owner pid, which the line publishes as slot and held
         fm = re.match(r"pre-launch holder-lost: pre-launch lease renew rc=-?[0-9]+ did not return this lease's active flag \(slot (-?[0-9]+), pid (-?[0-9]+)\): out=\[", why) if isinstance(why, str) else None
         if fm and "slot" not in kw and "held" not in kw:
@@ -3361,7 +3371,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # adversary-80378a1c.json A1: heavy-slot-mode.txt holding "sta<U+00AD>tus" -ceq "status" under the agent's culture (PowerShell compares by culture and ignores
         # U+00AD), an agent before r9 kept that spelling, and its mode end's receipt reads endReason "mode-sta?tus"; the runner refused the '?' and missed a genuine release.
         # Rows: the adversary's input and the class either side of it (published default patterns: mix42 is gated).
-        ln = self._r6_line
+        # r10 (adversary-eadb2531.json A4): those spellings are an OLDER agent's, which publishes none of the r6-r10 fields (legacy lines); an agent of r10 publishes
+        # them and writes "mode-status" (test_foreign_job_admit_r10_adv21_rows_exit_codes_field_values_and_the_mode_spelling). The light row is a current line.
+        ln = lambda r, w: self._r6_line(r, w, legacy=True)  # noqa: E731
         rows = {
             "a1_shy": (ln("mode-sta?tus", "job=mix42"), "LEASE_AGENT_ENDED"),
             "a1_c01": (ln("mode-sta\u0001tus", "job=mix42"), "LEASE_AGENT_ENDED"),
@@ -3370,7 +3382,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a1_many": (ln("mode-?s\u001ft?a\u0000tus??", "job=mix42"), "LEASE_AGENT_ENDED"),
             "param_status": (ln("mode-status", "job=mix42"), "LEASE_AGENT_ENDED"),
             "param_case": (ln("mode-StAtUs", "job=mix42"), "LEASE_AGENT_ENDED"),
-            "light_job": (ln("mode-sta?tus", "job=venue-quiet-probe-x"), None),
+            "light_job": (self._r6_line("mode-status", "job=venue-quiet-probe-x"), None),
             "tab_not_ignored": (ln("mode-sta\ttus", "job=mix42"), None),
             "vt_not_ignored": (ln("mode-sta\u000btus", "job=mix42"), None),
             "nel_kept": (ln("mode-sta\u0085tus", "job=mix42"), None),
@@ -3409,7 +3421,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertGreater(sum(accepted), 60)
         self.assertGreater(len(accepted) - sum(accepted), 60)
         reasons = ["mode-" + self._r9_printable_oracle(lw) for lw in acc["lowered"]]
-        rows = {f"t{i}": self._r6_line(r, "job=mix42") for i, r in enumerate(reasons)}
+        # r10 (adversary-eadb2531.json A4): the older agent's lines (no published fields), the only writer of these spellings
+        rows = {f"t{i}": self._r6_line(r, "job=mix42", legacy=True) for i, r in enumerate(reasons)}
         got = self._r6_classes(rows)
         # completeness
         missed = [(texts[i], reasons[i]) for i in range(len(texts)) if accepted[i] and got[f"t{i}"] != "LEASE_AGENT_ENDED"]
@@ -3649,6 +3662,89 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "p19_a1_runtime_number": (ln("other-job", "job=mix42", regexRuntime=10), None),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}, tok), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r10_adv21_rows_exit_codes_field_values_and_the_mode_spelling(self) -> None:
+        # adversary-eadb2531.json (pass 21) A2: lease-ended "the batch job left without a normal end, or the wrapper exited" is Exit-HeavySlot's keep path with the wrapper
+        # exited (releaseRc "not-needed"), yet "0" confirmed a release; and an exited why's rc= was never tied to the line's wrapperRc (both the one Process's ExitCode).
+        # A3: the five published fields present with null, [], false or {} passed for a reason whose why names no job. A4: a current-format line (the fields published)
+        # took the older agents' file-driven mode spellings (mode-sta?tus, mode-StAtUs); an agent of r10 writes "mode-status"
+        tok = "0123456789ab"
+        own = f"job=leg-lb{tok}"
+        ln = self._r6_line
+        left = "the batch job left without a normal end, or the wrapper exited"
+        exited = "exited: lease request exited rc=5 after it was active: stderr"
+        stop = "the agent is stopping"
+        bad_values = {"gateExemptJobPatternB64": None, "gateStageJobPatternB64": [], "cultureName": False, "regexRuntime": {}}
+        rows = {
+            # A2
+            "a2_left_lease_ended_rc0": (ln("lease-ended", left, releaseRc="0"), None),
+            "ok_a2_left_lease_ended": (ln("lease-ended", left), "LEASE_AGENT_ENDED"),
+            "ok_a2_left_job_not_completed_rc0": (ln("job-not-completed", left, releaseRc="0"), "LEASE_AGENT_ENDED"),
+            "a2_rc_mismatch": (ln("lease-ended", exited, wrapperRc="2"), None),
+            "a2_rc_mismatch_job": (ln("lease-ended", f"{own} found it {exited}", wrapperRc="2"), None),
+            "a2_rc_mismatch_lost": (ln("job-stopped-lease-lost", f"{own} lease wrapper pid=4242 exited rc=5", wrapperRc="2"), None),
+            "a2_rc_mismatch_prelaunch": (ln("job-not-completed", "pre-launch holder-lost: quiet lease wrapper pid=4242 exited: lease request exited rc=5 after it was active: e", wrapperRc="2"), None),
+            "a2_rc_still_running": (ln("lease-ended", exited, wrapperRc="still-running"), None),
+            "ok_a2_rc_match": (ln("lease-ended", exited), "LEASE_AGENT_ENDED"),
+            "ok_a2_rc_match_lost": (ln("job-stopped-lease-lost", f"{own} lease wrapper pid=4242 exited rc=5"), "LEASE_AGENT_ENDED"),
+            # A3: the adversary's input (all five present, four unusable), then each one alone unusable
+            "a3_all_bad": (ln("agent-exit", stop, **bad_values), None),
+            **{f"a3_bad_{k}": (ln("agent-exit", stop, **{k: v}), None) for k, v in bad_values.items()},
+            "a3_bad_whyB64": (ln("agent-exit", stop, whyB64=5), None),
+            "a3_culture_unknown": (ln("agent-exit", stop, cultureName="xx-NOPE-zz"), None),
+            "a3_runtime_not_a_version": (ln("agent-exit", stop, regexRuntime="10"), None),
+            "ok_a3_whole": (ln("agent-exit", stop), "LEASE_AGENT_ENDED"),
+            "ok_a3_legacy": (ln("agent-exit", stop, legacy=True), "LEASE_AGENT_ENDED"),
+            # A4: the adversary's inputs, and the literal mode; the older agents' spellings stay evidence on a legacy line
+            "a4_mode_q": (ln("mode-sta?tus", "job=x", gateExemptJobPatternB64=self._b64("(?!)"), gateStageJobPatternB64=self._b64("(?!)")), None),
+            "a4_mode_case": (ln("mode-StAtUs", "job=x", gateExemptJobPatternB64=self._b64("(?!)"), gateStageJobPatternB64=self._b64("(?!)")), None),
+            "ok_a4_mode_literal": (ln("mode-status", "job=x"), "LEASE_AGENT_ENDED"),
+            "ok_a4_legacy_mode_q": (ln("mode-sta?tus", "job=x", legacy=True), "LEASE_AGENT_ENDED"),
+            "ok_a4_legacy_mode_case": (ln("mode-StAtUs", "job=x", legacy=True), "LEASE_AGENT_ENDED"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}, tok), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r10_adv21_a1_an_unusable_stop_never_counts_the_leg(self) -> None:
+        # adversary-eadb2531.json A1: the leg's result names this batch's lease and token, omits slotContinuity, and carries leaseStop as a one-element array (or a reason
+        # that is not one string). r9 dropped the unusable stop, so the leg read as on this lease and was COUNTED (the base had enumerated the array into "demoted" and kept
+        # it uncounted). An unusable stop now takes the leg off this lease: its own receipt (absent here) or LEASE_LOST, never counted. Controls: the same stop as one
+        # object keeps LEASE_DEMOTED; no stop at all with slotContinuity absent stays counted.
+        cases = [("array", "1", "LEASE_LOST", 0), ("reasonarray", "1", "LEASE_LOST", 0), ("object", "1", "LEASE_DEMOTED", 0)]
+        for shape, nocont, want, counted in cases:
+            with self.subTest(shape=shape):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_STOP_SHAPE=shape, FAKE_LEG_NO_CONTINUITY=nocont, FAKE_LEG_OUTCOMES="PASS")
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, counted), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
+        # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
+        # on the corrected clock (07:10 for a return at 07:05:01). The worker's wall clock is replaced (in its own script text) by one that steps back 5 minutes in the
+        # middle of the read: readUtc is no later than the read's return on the stepped clock (the real return less 5 minutes), through the REAL reader and worker.
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "share" / "logs").mkdir(parents=True)
+        tok = "0123456789ab"
+        (case / "share" / "logs" / f"lease-batch-{tok}.jsonl").write_text(json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job",
+                                                                                    "why": "job=x", "endedUtc": "2026-12-15T07:05:03.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) + "\n", encoding="ascii")
+        mark = case / "read-end.txt"
+        clock = "function Get-FakeUtc { if ($global:stepped) { [DateTime]::UtcNow.AddMinutes(-5) } else { [DateTime]::UtcNow } }; "
+        slow = ("(& { param($p) [Threading.Thread]::Sleep(300); $global:stepped = $true; $x = [IO.File]::ReadAllLines($p); [IO.File]::WriteAllText('" + psq(mark) +
+                "', [DateTime]::UtcNow.ToString('o')); $x } $args[0])")
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            "& $m { $script:origRead = ${function:Invoke-VenueBoundedRead}; $script:slow = $args[0]; $script:clock = $args[1]\n"
+            "  function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec) $script:hits = ([regex]::Matches($ScriptText, [regex]::Escape('[IO.File]::ReadAllLines($args[0])'))).Count;"
+            " $t = $script:clock + $ScriptText.Replace('[DateTime]::UtcNow', '(Get-FakeUtc)').Replace('[IO.File]::ReadAllLines($args[0])', $script:slow);"
+            " & $script:origRead -ScriptText $t -Argument $Argument -TimeoutSec $TimeoutSec } } '" + slow.replace("'", "''") + "' '" + clock.replace("'", "''") + "'\n"
+            f"$ar = Read-VenueLeaseBatchReceipt -AgentShare '{psq(case / 'share')}' -Token '{tok}' -LeaseId 'L1' -All\n"
+            f"$ret = [DateTime]::Parse([IO.File]::ReadAllText('{psq(mark)}'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).AddMinutes(-5)\n"
+            "[ordered]@{ hits = (& $m { $script:hits }); state = $ar.state; n = @($ar.records).Count; readType = $ar.readUtc.GetType().Name; notAfterReturn = ($ar.readUtc -le $ret);"
+            " lagMs = [int]($ar.readUtc - $ret).TotalMilliseconds } | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual((got["hits"], got["state"], got["n"], got["readType"], got["notAfterReturn"]), (1, "FOUND", 1, "DateTime", True), got)
 
     def test_foreign_job_admit_r10_adv20_the_agents_writer_publishes_what_the_reader_judges(self) -> None:
         # pass 20 A1: the agent's OWN Stop-QuietLease on a wrapper that had exited answers releaseRc "not-needed" (no release call). pass 20 A3: the agent's OWN writer

@@ -1784,7 +1784,13 @@ function Read-VenueLeaseBatchReceipt {
     # the read (the read returned at 07:05:59, the stamp said 07:06:01, and the clamp let an agent endedUtc of 07:06:00 stand), and no statement after the read can be
     # bound to its return. A stamp before the read is never after its return; an end the agent wrote DURING the read is lowered to the read's start, by at most the
     # read's own duration (the worker's -TimeoutSec bound)
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $t = [DateTime]::UtcNow; $l = [IO.File]::ReadAllLines($args[0]); $t; $l } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # r10 (adversary-eadb2531.json A5): and in the clock the read RETURNED in. The wall clock can step during the read (back: the pre-read reading 07:10 is after a return
+    # at 07:05:01 on the corrected clock), so the worker also reads the wall clock after the read and subtracts the read's own monotonic duration (Stopwatch): that is
+    # the pre-read instant in the post-read clock. The stamp is the EARLIER of the two readings of the read's start, so it is never after the read's return in either
+    # clock. A worker suspended between its stamp and the read is indistinguishable from a slow read; that is part of the measured window (at most -TimeoutSec)
+    $r = Invoke-VenueBoundedRead -ScriptText ('if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $t = [DateTime]::UtcNow; $s = [Diagnostics.Stopwatch]::GetTimestamp(); ' +
+        '$l = [IO.File]::ReadAllLines($args[0]); $e = [Diagnostics.Stopwatch]::GetTimestamp(); $u = [DateTime]::UtcNow.AddTicks(-[long](($e - $s) * 10000000.0 / [Diagnostics.Stopwatch]::Frequency)); ' +
+        '$(if ($u -lt $t) { $u } else { $t }); $l } else { "<ABSENT>" }') -Argument $path -TimeoutSec $TimeoutSec
     # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
     # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
     $readUtc = [DateTime]::UtcNow
