@@ -3835,7 +3835,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "function Move-FileChecked { param($Source, $Destination, $Overwrite) [IO.File]::Move($Source, $Destination, $true); [pscustomobject]@{ ok = $true; error = $null } }\n"
             f"$logs = '{psq(case)}'; $outbox = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
             "$GateExemptJobPattern = '" + exempt + "'; $GateStageJobPattern = '" + stage + "'\n"
-            "$lease = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null;"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$lease = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null;"
             " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $lease; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "$stop = [pscustomobject]@{ releaseRc = '0'; rc = '0' }; $why = 'job=caf' + [char]0xE9 + '-render'\n"
@@ -4244,6 +4245,132 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         }
         self.assertEqual(self._r12_scan_classes(files), {"a5_input_then_genuine": "FOREIGN_JOB_IN_LEASE", "a5_no_batch_then_genuine": "FOREIGN_JOB_IN_LEASE", "ok_a5_own": "LEASE_AGENT_ENDED"})
 
+    def _r13_agent_binds(self, name: str, rows: dict[str, tuple[str, str]]) -> dict[str, bool]:
+        # each (pattern, culture) through the agent's OWN -<name> parameter declaration (its attributes, its ValidateScript among them), bound under that culture: True when
+        # the agent can run with it, False when binding refuses it
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "rows.json"
+        lf.write_text(json.dumps({k: {"pattern": v[0], "culture": v[1]} for k, v in rows.items()}), encoding="ascii")
+        script = (
+            f"{ps_parse_source(agent)}\n"
+            f"$pa = @($ast.ParamBlock.Parameters | Where-Object {{ $_.Name.VariablePath.UserPath -eq '{name}' }})\n"
+            "if ($pa.Count -ne 1) { throw 'no such agent parameter' }\n"
+            "$f = [scriptblock]::Create('param(' + $pa[0].Extent.Text + ') $true')\n"
+            f"$rows = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json; $out = [ordered]@{{}}\n"
+            "foreach ($p in $rows.PSObject.Properties) {\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::new([string]$p.Value.culture)\n"
+            f"  $sp = @{{ '{name}' = [string]$p.Value.pattern }}; $ok = $true\n"
+            "  try { $null = & $f @sp } catch { $ok = $false }\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::InvariantCulture\n"
+            "  $out[$p.Name] = $ok }\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(sorted(got), sorted(rows), out.stderr)
+        return got
+
+    def test_foreign_job_admit_r13_adv26_a1_the_stage_validator_runs_under_the_writers_culture(self) -> None:
+        # adversary-d7eb13ed.json A1: the agent's -GateStageJobPattern validator runs at binding under the AGENT's culture, and an inline (?i:...) group is built for it: under
+        # tr-TR '(?i:TIny)' never matches 'i', so the Tiny near-miss stays out and the agent runs with the pattern. The reader replayed that validator under its OWN culture
+        # (en-US or invariant: 'I' matches 'i'), saw the near-miss match and discarded the agent's genuine lines. It runs the validator under the line's cultureName now.
+        tok = "0123456789ab"
+        pat = f"^attr3-stage-fixture-(?i:TIny)_dual_iso-{tok}\\z"
+        # the writer: the agent's own parameter admits the pattern under tr-TR and refuses it under en-US and the invariant culture
+        self.assertEqual(self._r13_agent_binds("GateStageJobPattern", {"tr": (pat, "tr-TR"), "en": (pat, "en-US"), "inv": (pat, "")}),
+                         {"tr": True, "en": False, "inv": False})
+        ln = self._r6_line
+        p = {"gateStageJobPatternB64": self._b64(pat)}
+        rows = {
+            "a1_input_other_job": (ln("other-job", "job=render-fresh", cultureName="tr-TR", **p), "FOREIGN_JOB_IN_LEASE"),
+            "a1_input_agent_exit": (ln("agent-exit", "the agent is stopping", cultureName="tr-TR", **p), "LEASE_AGENT_ENDED"),
+            "a1_input_demoted": (ln("demoted", "131s between successful renews > 120s", cultureName="tr-TR", **p), "LEASE_AGENT_ENDED"),
+            "ok_a1_en_refused": (ln("other-job", "job=render-fresh", cultureName="en-US", **p), None),
+            "ok_a1_invariant_refused": (ln("other-job", "job=render-fresh", cultureName="", **p), None),
+            "ok_a1_tr_default": (ln("other-job", "job=render-fresh", cultureName="tr-TR"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a1_tr_still_refuses_render": (ln("agent-exit", "the agent is stopping", cultureName="tr-TR", gateStageJobPatternB64=self._b64("^render$")), None),
+        }
+        got = self._r6_classes({k: v[0] for k, v in rows.items()})
+        self.assertEqual(got, {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r13_adv26_a1_the_reader_leaves_its_own_culture_as_it_found_it(self) -> None:
+        # A1's fix sets the current culture for the replay only: the reader's culture after a tr-TR line (admitted) and after an en-US line (refused) is the one it had
+        tok = "0123456789ab"
+        pat = self._b64(f"^attr3-stage-fixture-(?i:TIny)_dual_iso-{tok}\\z")
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
+        lf.write_text(json.dumps([self._r6_line("agent-exit", "the agent is stopping", cultureName=c, gateStageJobPatternB64=pat) for c in ("tr-TR", "en-US")]), encoding="ascii")
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}{self.R6_LOAD}"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::new('de-DE')\n"
+            f"$out = @(foreach ($x in @([IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json)) {{ $r = [string]$x | ConvertFrom-Json\n"
+            "  [ordered]@{ whole = [bool](Test-AgentReceiptFieldsWhole $r ([string]$x)); culture = [Globalization.CultureInfo]::CurrentCulture.Name } })\n"
+            "ConvertTo-Json -Compress -InputObject $out\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), [{"whole": True, "culture": "de-DE"}, {"whole": False, "culture": "de-DE"}])
+
+    def test_foreign_job_admit_r13_adv26_a2_the_agent_refuses_a_light_pattern_it_cannot_build_at_binding(self) -> None:
+        # adversary-d7eb13ed.json A2: -GateExemptJobPattern had no validator, so '(' bound; Get-GateExemptClass's [regex]::new then threw, a statement error the agent's
+        # Continue preference stepped over, so every id fell through to gated while each receipt published gateExemptJobPatternB64 'KAA=', a pattern the reader refuses
+        # (no writer's line). The agent now refuses, at binding, a light pattern that does not compile as Get-GateExemptClass builds it (ignoring case), so the reader's
+        # refusal is the writer's rule. Controls: the default, a narrowed override, and a pattern that compiles under any culture bind.
+        exempt, _stage = agent_default_patterns()
+        rows = {
+            "a2_input": ("(", "en-US"),
+            "a2_unclosed_class": ("^venue-quiet-probe-[", "en-US"),
+            "a2_bad_quantifier": ("*x", "tr-TR"),
+            "a2_bad_escape": ("^x\\", ""),
+            "ok_a2_default": (exempt, "en-US"),
+            "ok_a2_narrowed": ("^venue-quiet-probe-", "tr-TR"),
+            "ok_a2_inline_case": ("^(?i:MIX)-", ""),
+        }
+        got = self._r13_agent_binds("GateExemptJobPattern", rows)
+        self.assertEqual(got, {k: k.startswith("ok_") for k in rows})
+        # the reader refuses each pattern the agent refuses (the published-field rule, Test-AgentReceiptFieldsWhole), and takes each one it binds
+        ln = self._r6_line
+        cls = self._r6_classes({k: ln("agent-exit", "the agent is stopping", cultureName=v[1], gateExemptJobPatternB64=self._b64(v[0])) for k, v in rows.items()})
+        self.assertEqual(cls, {k: ("LEASE_AGENT_ENDED" if k.startswith("ok_") else None) for k in rows})
+
+    def test_foreign_job_admit_r13_adv26_a3_the_opener_agrees_with_the_lease_id_and_the_batch(self) -> None:
+        # adversary-d7eb13ed.json A3: Start-QuietLeaseRequest names the lease "<job id>.<12 lower-case hex>" for the job that requested it, and Open-LeaseBatch records that
+        # same job as openedBy, a job of THIS batch. A line whose openedBy names another job, a job of another batch, or is not one string is no writer's line, for every
+        # non-idle reason. Controls: a consistent opener, and a line with no openedBy (it names no opener to contradict).
+        tok = "0123456789ab"
+        ln = self._r6_line
+        own = f"lease-batch-open-20261218T120000Z-lb{tok}"
+        lid = own + ".111111111111"
+        rows = {
+            "a3_input_legacy": (ln("other-job", "job=render-fresh", legacy=True, leaseId=lid, openedBy="lease-batch-open-20261218T120000Z-lbffffffffffff"), None),
+            "a3_input": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy="lease-batch-open-20261218T120000Z-lbffffffffffff"), None),
+            "a3_agent_exit": (ln("agent-exit", "the agent is stopping", leaseId=lid, openedBy="lease-batch-open-20261218T120000Z-lbffffffffffff"), None),
+            "a3_demoted": (ln("demoted", "131s between successful renews > 120s", leaseId=lid, openedBy="lease-batch-open-20261218T120000Z-lbffffffffffff"), None),
+            "a3_other_job_same_token": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy=f"leg-2-lb{tok}"), None),
+            "a3_other_token_both": (ln("other-job", "job=render-fresh", leaseId="leg-lbffffffffffff.111111111111", openedBy="leg-lbffffffffffff"), None),
+            "a3_no_batch_both": (ln("other-job", "job=render-fresh", leaseId="leg.111111111111", openedBy="leg"), None),
+            "a3_suffix_upper": (ln("other-job", "job=render-fresh", leaseId=own + ".11111111111A", openedBy=own), None),
+            "a3_suffix_short": (ln("other-job", "job=render-fresh", leaseId=own + ".11111111111", openedBy=own), None),
+            "a3_suffix_long": (ln("other-job", "job=render-fresh", leaseId=own + ".1111111111111", openedBy=own), None),
+            "a3_no_suffix": (ln("other-job", "job=render-fresh", leaseId=own, openedBy=own), None),
+            "a3_opener_null": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy=None), None),
+            "a3_opener_number": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy=5), None),
+            "a3_opener_array": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy=[own]), None),
+            "a3_opener_empty": (ln("other-job", "job=render-fresh", leaseId=".111111111111", openedBy=""), None),
+            "a3_opener_control": (ln("other-job", "job=render-fresh", leaseId=f"x\n-lb{tok}.111111111111", openedBy=f"x\n-lb{tok}"), None),
+            "a3_opener_newline_tail": (ln("other-job", "job=render-fresh", leaseId=f"x-lb{tok}\n.111111111111", openedBy=f"x-lb{tok}\n"), None),
+            "ok_a3_consistent": (ln("other-job", "job=render-fresh", leaseId=lid, openedBy=own), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a3_consistent_legacy": (ln("other-job", "job=render-fresh", legacy=True, leaseId=lid, openedBy=own), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a3_consistent_agent_exit": (ln("agent-exit", "the agent is stopping", leaseId=lid, openedBy=own), "LEASE_AGENT_ENDED"),
+            "ok_a3_consistent_leg": (ln("other-job", "job=render-fresh", leaseId=f"leg 1-lb{tok}.0123456789ab", openedBy=f"leg 1-lb{tok}"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a3_absent": (ln("other-job", "job=render-fresh", leaseId=lid), "FOREIGN_JOB_IN_LEASE"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+        # the idle end keeps its route (read as before this card): an idle line's opener is not judged
+        idle = json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": lid, "openedBy": "x", "endReason": "idle", "why": "no job for 301s > 300s",
+                           "endedUtc": "2026-12-15T07:06:00.0000000Z", "heldSec": 301, "jobsRun": 1})
+        self.assertEqual(self._r6_classes({"idle": idle}), {"idle": "LEASE_IDLE_ENDED"})
+
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
         # on the corrected clock (07:10 for a return at 07:05:01). The worker's wall clock is replaced (in its own script text) by one that steps back 5 minutes in the
@@ -4287,7 +4414,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }; function Update-QuietLeaseRequest { param($Lease) }\n"
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateStageJobPattern = '{agent_default_patterns()[1]}'\n"
             "$p = [Diagnostics.Process]::Start('cmd.exe', '/c exit 1'); $p.WaitForExit()\n"
-            "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'L1'; jobId = 'j'; label = 'x'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'leg-lb0123456789ab.0123456789ab'; jobId = 'leg-lb0123456789ab'; label = 'x'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
             " outLines = @(); recordFile = (Join-Path $logs 'none.lease.json'); active = [pscustomobject]@{ slot = 1; held = '1:4242'; ownerPid = 4242; until = 1797318360.0 }; activeAt = $null;"
             " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$stop = Stop-QuietLease -Lease $lease -Why 'w'\n"
