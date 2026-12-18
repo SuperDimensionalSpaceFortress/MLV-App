@@ -3802,6 +3802,65 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                 self.assertEqual(got["status"], "INVALID", got)
                 self.assertTrue(any("EVIDENCE_UNPARSABLE: um-run.json" in x and "exitCode" in x for x in got["reasons"]), got)
 
+    def r10_passing_export(self) -> tuple[dict, Path]:
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        return receipt, spec
+
+    def r10_um_run_seam(self, receipt: dict, spec: Path, label: str, when: str, action: str, eap: str = "Stop", dv: Path = DV) -> tuple[str, str, int]:
+        """A fresh copy of the evidence; um-run.json is locked or removed at the seam point `when` (see VALIDATOR_SEAM_PROBE)."""
+        from tools.repo_hygiene.test_dual_venue_paired_seek import validator_seam_row
+        work = self.tmp / f"r10-{label}"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+        return validator_seam_row(work, receipt, spec, work / "ev", when, action, work / "ev" / "um-run.json", sha=receipt["evidence"]["umRunJsonSha256"],
+                                  eap=eap, module=dv / "DualVenueRunner.psm1")
+
+    def test_r10_b1_um_run_json_turning_unreadable_after_its_hash_is_never_typed_invalid_json(self) -> None:
+        """fable r9 B1 / opus key3 INV-2 / sol r9 A2 note (catalogue row IO-01): Test-DvExportReceiptValid hashed um-run.json with one read and parsed a SECOND read
+        inside a catch-all, so a file locked or removed between the two was INVALID 'EVIDENCE_UNPARSABLE: um-run.json is not valid JSON' (and the writer ended the
+        leg INVALID, not UNRESOLVED). The file is now read ONCE: the hash and the parse are of the same bytes, so turning it unreadable after its hash changes
+        nothing, and a read that fails is typed INCOMPLETE EVIDENCE_UNREADABLE (the after-exists rows)."""
+        receipt, spec = self.r10_passing_export()
+        expect = {("after-hash", "lock"): ("VERIFIED_OFFLINE_TEST", ""), ("after-hash", "remove"): ("VERIFIED_OFFLINE_TEST", ""),
+                  ("after-exists", "lock"): ("INCOMPLETE", "EVIDENCE_UNREADABLE: um-run.json could not be read (IOException)"),
+                  ("after-exists", "remove"): ("INCOMPLETE", "EVIDENCE_UNREADABLE: um-run.json could not be read (FileNotFoundException)")}
+        for (when, action), want in expect.items():
+            for eap in ("Stop", "Continue"):
+                with self.subTest(when=when, action=action, eap=eap):
+                    status, text, fired = self.r10_um_run_seam(receipt, spec, f"b1-{when}-{action}-{eap}", when, action, eap)
+                    self.assertEqual(fired, 1, f"the seam never fired: {status} {text}")
+                    self.assertNotIn("not valid JSON", text)
+                    self.assertEqual((status, text), want)
+
+    def test_r10_every_export_evidence_file_held_with_file_share_none_is_a_typed_incomplete_never_a_throw(self) -> None:
+        """fable r9 hardening EVIDENCE-UNREADABLE-EXPORT-LEG-HOLD-TEST-1 / opus key3 H2: the r4 hold sweep ran on a paired look leg only. On an export receipt each
+        evidence file held with FileShare.None for the whole call is INCOMPLETE EVIDENCE_UNREADABLE naming it, never INVALID and never a throw."""
+        from tools.repo_hygiene.test_dual_venue_paired_seek import VALIDATOR_HOLD_PROBE
+        receipt, spec = self.r10_passing_export()
+        rp = self.tmp / "r10-hold-receipt.json"
+        rp.write_text(json.dumps(receipt), encoding="utf-8")
+        proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(DV / "DualVenueRunner.psm1"), "DVE_RECEIPT_PATH": str(rp),
+                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(spec), "DVE_INJECT_FIRST": ""})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("ROW\t"):
+                _, rel, status, text = (line.split("\t", 3) + [""])[:4]
+                rows[rel] = (status, text)
+        self.assertEqual(rows.pop("", ("absent", "")), ("VERIFIED_OFFLINE_TEST", ""), proc.stdout + proc.stderr)
+        for rel, (status, text) in sorted(rows.items()):
+            with self.subTest(held=rel):
+                self.assertNotEqual(status, "THREW", text)
+                if status != "VERIFIED_OFFLINE_TEST":
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)"))
+        for required in ("um-run.json", "export\\summary.json", "export\\export-profile.json", "export\\batch.log", "export\\output-manifest.json"):
+            self.assertEqual(rows.get(required), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {required} could not be read (IOException)"), sorted(rows))
+
     def test_a_summary_observed_on_another_venue_is_invalid_at_write_and_at_verify(self) -> None:
         """adversary r2 A4 (on c3768da1): summary.venue is the host the job MEASURED on (Get-AttrCudaMeasurementVenue); only summary.declaredVenue was compared, so
         a Bachelor receipt whose job ran on Ultra-Magnus wrote PASS and re-derived VERIFIED. Both identity loops now compare it."""

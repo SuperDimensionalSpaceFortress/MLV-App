@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import struct
 import tempfile
 import unittest
@@ -1859,6 +1860,60 @@ foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object Fu
 }
 """
 
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B1 + B2, opus key3 INV-2, sol r9 finding 3): a file or directory that turns unreadable INSIDE the validator's call,
+# at one exact point, driven by a seam (no timing): the module's own functions are shadowed in its scope, so the action fires the moment the validator
+#   after-hash   -- has computed the sha256 $env:DVE_SEAM_SHA (by Get-DvSha256OfFile or Get-DvSha256OfBytes), or
+#   after-exists -- has seen Test-Path -LiteralPath $env:DVE_SEAM_TARGET answer True,
+# and the action is lock (FileShare.None, held to the end of the call) or remove (renamed away; a directory too). It fires once. One row:
+# RESULT <tab> <status or THREW> <tab> <reasons or message> <tab> fired=<n>. $env:DVE_EAP is the caller's $ErrorActionPreference (Stop or Continue).
+VALIDATOR_SEAM_PROBE = r"""$ErrorActionPreference = $env:DVE_EAP
+Import-Module $env:DVE_MODULE -Force
+$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json
+$specBytes = [IO.File]::ReadAllBytes($env:DVE_SPEC_PATH)
+& (Get-Module DualVenueRunner) {
+    $script:dvSeamFired = 0; $script:dvSeamHold = $null
+    $script:dvSeamTarget = [IO.Path]::GetFullPath($env:DVE_SEAM_TARGET)
+    $script:dvSeamOrigFile = ${function:Get-DvSha256OfFile}; $script:dvSeamOrigBytes = ${function:Get-DvSha256OfBytes}
+    function script:Invoke-DvSeam {
+        if ($script:dvSeamFired -gt 0) { return }
+        $script:dvSeamFired++
+        $t = $script:dvSeamTarget
+        if ($env:DVE_SEAM_ACTION -ceq 'lock') { $script:dvSeamHold = [IO.File]::Open($t, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+        elseif ([IO.Directory]::Exists($t)) { [IO.Directory]::Move($t, $t + '.gone') }
+        else { [IO.File]::Move($t, $t + '.gone') }
+    }
+    if ($env:DVE_SEAM_WHEN -ceq 'after-hash') {
+        function script:Get-DvSha256OfFile([string]$Path) { $h = & $script:dvSeamOrigFile $Path; if ($h -ceq $env:DVE_SEAM_SHA) { Invoke-DvSeam }; $h }
+        function script:Get-DvSha256OfBytes([byte[]]$Bytes) { $h = & $script:dvSeamOrigBytes $Bytes; if ($h -ceq $env:DVE_SEAM_SHA) { Invoke-DvSeam }; $h }
+    }
+    else {
+        function script:Test-Path {
+            $ok = Microsoft.PowerShell.Management\Test-Path @args
+            $i = [Array]::IndexOf([object[]]$args, '-LiteralPath')
+            if ($ok -and $i -ge 0 -and [string]::Equals([IO.Path]::GetFullPath([string]$args[$i + 1]), $script:dvSeamTarget, [StringComparison]::OrdinalIgnoreCase)) { Invoke-DvSeam }
+            $ok
+        }
+    }
+}
+try { $v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $env:DVE_EVIDENCE_DIR -OfflineLegSpecBytes $specBytes; $row = "RESULT`t" + $v.status + "`t" + (@($v.reasons) -join ' ;; ') }
+catch { $row = "RESULT`tTHREW`t" + (([string]$_.Exception.Message) -replace '\s+', ' ') }
+Write-Output ($row + "`tfired=" + (& (Get-Module DualVenueRunner) { $script:dvSeamFired }))
+"""
+
+
+def validator_seam_row(work: Path, receipt: dict, spec: Path, evidence_dir: Path, when: str, action: str, target: Path, sha: str = "",
+                       eap: str = "Stop", module: Path = DV / "DualVenueRunner.psm1") -> tuple[str, str, int]:
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10: one VALIDATOR_SEAM_PROBE call -> (status or THREW, reasons or message, times the seam fired)."""
+    receipt_path = work / "seam-probe-receipt.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    proc = run_pwsh(["-Command", VALIDATOR_SEAM_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path), "DVE_EVIDENCE_DIR": str(evidence_dir),
+                                                                  "DVE_SPEC_PATH": str(spec), "DVE_SEAM_WHEN": when, "DVE_SEAM_ACTION": action,
+                                                                  "DVE_SEAM_TARGET": str(target), "DVE_SEAM_SHA": sha, "DVE_EAP": eap})
+    rows = [line.split("\t") for line in proc.stdout.splitlines() if line.startswith("RESULT\t")]
+    if proc.returncode != 0 or len(rows) != 1 or len(rows[0]) != 4 or not rows[0][3].startswith("fired="):
+        raise AssertionError("the seam probe gave no single RESULT row: " + proc.stdout + proc.stderr)
+    return rows[0][1], rows[0][2], int(rows[0][3][len("fired="):])
+
 
 def windows_short_path(path: str) -> str:
     """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r7: the 8.3 short spelling of an existing path (GetShortPathNameW), or the path itself when the volume gives it none."""
@@ -2011,6 +2066,36 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt["outcomeDetail"])
         self.assertTrue(receipt["outcomeDetail"].startswith("evidence-validation-io: "), receipt["outcomeDetail"])
         self.assertIn("frame-00.png", receipt["outcomeDetail"])
+
+    # the two directory listings in the validator's call tree: Read-DvContactFrames (contact-sheet\raw) and Get-DvPairedSeekVerdict (paired-seek\contact-sheet\raw)
+    R10_LISTED_DIRS = ("contact-sheet\\raw", "paired-seek\\contact-sheet\\raw")
+
+    def r10_seam(self, receipt: dict, label: str, rel: str, eap: str, module: Path = DV / "DualVenueRunner.psm1") -> tuple[str, str, int]:
+        """A fresh copy of the evidence; `rel` (a directory) is renamed away the moment the validator's Test-Path has found it."""
+        work = self.tmp / f"r10-{label}"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+        return validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "remove", work / "ev" / rel, eap=eap, module=module)
+
+    def test_r10_b2_an_evidence_dir_removed_after_its_existence_check_is_a_typed_incomplete_under_stop_and_continue(self) -> None:
+        # fable r9 B2 / sol r9 finding 3 (new catalogue row IO-02): the listing of a directory removed between Test-Path and Get-ChildItem raised
+        # ItemNotFoundException, which is not an IOException, so under Stop it escaped Test-DvReceiptValid; under Continue the listing came back empty
+        # and the verdict was not the unreadable one. Both preferences now end typed INCOMPLETE EVIDENCE_UNREADABLE, naming the directory.
+        receipt = self.passing_receipt("unreadable-dir-removed")
+        for i, rel in enumerate(self.R10_LISTED_DIRS):
+            for eap in ("Stop", "Continue"):
+                with self.subTest(dir=rel, eap=eap):
+                    status, text, fired = self.r10_seam(receipt, f"b2-{i}-{eap}", rel, eap)
+                    self.assertEqual(fired, 1, f"the seam never saw Test-Path find {rel}: {status} {text}")
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (ItemNotFoundException)"))
+
+    def test_r10_b2_the_seam_with_nothing_removed_still_verifies(self) -> None:
+        # control: the same probe and seam, aimed at a path the validator never checks, leaves the verdict as it was under both preferences
+        receipt = self.passing_receipt("unreadable-dir-control")
+        for eap in ("Stop", "Continue"):
+            with self.subTest(eap=eap):
+                self.assertEqual(self.r10_seam(receipt, f"b2-control-{eap}", "no-such-dir", eap), ("VERIFIED_OFFLINE_TEST", "", 0))
 
 
 if __name__ == "__main__":
