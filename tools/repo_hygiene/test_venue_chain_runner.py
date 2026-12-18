@@ -359,19 +359,20 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.claim_path = self.claims / "bachelor.claim.json"
         self.quiet_log = self.case / "quiet-calls.log"
         self.leg_log = self.case / "leg-calls.log"
+        self.attempts_dir = self.case / "claim-attempts"   # r2: one file per claim request (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER)
+        self.attempts_dir.mkdir()
 
     # ---------------------------------------------------------------- helpers
     def env(self, **extra: str) -> dict:
         e = dict(os.environ)
         e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
-                  "VC_TEST_CLAIM_ATTEMPTS": str(self.case / "claim-attempts.log")})
+                  "VC_TEST_CLAIM_ATTEMPTS": str(self.attempts_dir)})
         e.update(extra)
         return e
 
     def claim_attempts(self) -> list[str]:
-        """The venue of every claim attempt the chain made (run_chain's instrumented copy and every mutated copy count them)."""
-        p = self.case / "claim-attempts.log"
-        return p.read_text(encoding="utf-8").split() if p.exists() else []
+        """The venue of every claim request the chain made, in order (chain_args' instrumented copy and every mutated copy count them)."""
+        return VenueChainSupplementaryTests.read_claim_attempts(self.attempts_dir)
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, deadline_sec: int = 120, quiet: Path | None = None) -> list[str]:
         # r2 (adversary pass 3 A2): a row that runs the real runner runs it beside an instrumented VenueChain.psm1 copy, so its "no claim" checks count claim attempts too
@@ -578,7 +579,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, [self.specs[0]])   # r2 pass 3 A2: the DEFAULT runner path is counted too (run_chain's instrumented copy), not only mutated rows
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.claim_attempts(), ["bachelor"], "the counter did not see exactly the leg's own claim on the default runner path")
-        (self.case / "claim-attempts.log").unlink()
+        for f in self.attempts_dir.iterdir():
+            f.unlink()
         branch = "    if ($planRead.state -ceq 'TIMEOUT') {\n"
         silent = (branch + "        $q6 = Request-VenueClaim -Venue 'bachelor' -RunDir $RunDir -TtlSec 60 -ClaimDir $ClaimDir; "
                   "if ($q6.granted) { $null = Release-VenueClaim -Venue 'bachelor' -Nonce $q6.claim.nonce -ClaimDir $ClaimDir }\n")
@@ -647,6 +649,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertEqual([(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]], [("NOT_RUN", "DEADLINE")])
                 self.assertEqual(spec.read_bytes(), before, "the chain wrote into the judged spec through -ChainLog")
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r1_adv_a3_a_probe_output_name_that_is_a_symlink_to_the_spec_is_refused(self) -> None:
         """r1 adversary A3: a file symlink at a probe output name in -RunDir pointing at the spec (one link name, its final path outside -RunDir) passed the guard and the probe's
@@ -693,6 +696,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertEqual(self.quiet_calls(), [])
         self.assertTrue(self.claim_path.exists(), "the judged spec was deleted as a stale claim")
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
         self.assertEqual(self.claim_path.read_bytes(), before)
 
     def test_r1_adv3_a5_a_ticketless_chain_never_judges_the_ticket_folder(self) -> None:
@@ -927,6 +931,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotIn("LEG_SPEC_INVALID", r.stderr)
         self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
         self.assertEqual(self.quiet_calls(), [])
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r6_pass8_a4_a_sheet_of_a_longer_leg_id_is_not_this_plans_output(self) -> None:
         """adversary pass 8 A4: the sheet pattern `<legId>-.+` matched sheet-<legId>-teampart-t20-bachelor-cpu-cinematic.png (a LONGER leg id), so a plan of the shorter leg was
@@ -1427,6 +1432,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("whose bytes were judged", r.stderr)
                 self.assertNotIn("CHAIN_START", chainlog.read_text(encoding="utf-8", errors="replace") + aside.read_text(encoding="utf-8", errors="replace"))
                 self.assertEqual(self.quiet_calls(), [])
+                self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     def test_r3_adv_a1_read_plan_spec_hands_back_the_identity_of_its_read(self) -> None:
         """r3 A1 sibling sweep: every plan route keeps the identity Read-PlanSpec returns (the -LegSet route reads $eRead.identity, the -LegSpec route $specRead.identity), so
@@ -1829,6 +1835,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")] * 2)
         self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-before-leg", r.stdout)
         self.assertEqual(self.quiet_calls(), [])
+        self.assertEqual(self.claim_attempts(), [], "no claim may even be requested (r2 pass 4 A2)")
 
     # ---------------------------------------------------------------- EXIT 6
     def test_exit6_not_measured_leg_is_not_run_and_the_chain_stops(self) -> None:
@@ -2680,8 +2687,18 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     # r2 (adversary pass 2 A6): the end state and the chain log cannot see a claim taken and released silently inside the TIMEOUT branch, so the copied VenueChain.psm1 counts
     # every claim attempt. Invoke-VenueClaimAttempt is the one place a claim file is written (the ticketless and the ticketed Request-VenueClaim both reach it).
-    CLAIM_ATTEMPT_ANCHOR = "        [string]$ClaimDir = '', [int]$OwnerPid = $PID)\n    $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir\n"
-    CLAIM_ATTEMPT_COUNTER = "    if ($env:VC_TEST_CLAIM_ATTEMPTS) { [IO.File]::AppendAllText($env:VC_TEST_CLAIM_ATTEMPTS, \"$Venue`n\") }\n"
+    # r2 pass 4 A3: counted where a claim is REQUESTED (Request-VenueClaim's entry: ticketless and ticketed, QUEUED answers included), not inside the low-level attempt helper.
+    # r2 pass 4 A4: each request is its own new file (QPC timestamp, pid, guid, then the venue as the extension) in the counter folder, written inside try/catch, so the
+    # instrumentation shares no file between concurrent chains and can never throw into the runner. claim_attempts() orders the names by their timestamp.
+    CLAIM_ATTEMPT_ANCHOR = ("        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, "
+                            "$NowUtc = $null)\n")
+    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { [IO.File]::WriteAllText([IO.Path]::Combine($env:VC_TEST_CLAIM_ATTEMPTS, ('{0:D20}-{1}-{2}.{3}' -f "
+                             "[Diagnostics.Stopwatch]::GetTimestamp(), $PID, [guid]::NewGuid().ToString('N'), $Venue)), '') } catch { $null = $_ } }\n")
+
+    @staticmethod
+    def read_claim_attempts(folder: Path) -> list[str]:
+        """The venue of every claim request the counter recorded in `folder`, in request order."""
+        return [p.name.rsplit(".", 1)[1] for p in sorted(folder.iterdir(), key=lambda p: p.name)] if folder.is_dir() else []
 
     def multi_mutated_runner(self, edits: list[tuple[str, str]]) -> Path:
         """The real runner with each (old, new) applied once (each anchor must occur exactly once), beside a VenueChain.psm1 copy that counts every claim attempt."""
@@ -2701,7 +2718,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     def supp_reread_run(self, runner: Path, label: str) -> tuple[list[dict], list[str]]:
         """One chain run of the re-read rows: the end-state and chain-log checks, then (supplementary rows, the venue of every claim attempt in order)."""
         rd = self.case / f"lane-REREAD-{label}"
-        attempts = self.case / f"claim-attempts-{label}.log"
+        attempts = self.case / f"claim-attempts-{label}"
+        attempts.mkdir()
         r = self.run_chain(rd, [self.specs[0]], runner=runner, env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(attempts)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "a supplementary leg ran on a re-read that never answered")
@@ -2711,8 +2729,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         log = self.chain_log(rd)
         self.assertEqual([l for l in log if "SUPPLEMENTARY_CLAIM_" in l or ("CLAIM" in l and "ultra-magnus" in l and "SUPPLEMENTARY_SKIPPED" not in l)], [], log)
         sup = chain_result(r.stdout)["supplementary"]
-        self.assertGreaterEqual(len(sup), 1, r.stdout)
-        return sup, (attempts.read_text(encoding="utf-8").split() if attempts.exists() else [])
+        self.assertEqual(len(sup), 1, f"one offer of one leg is one typed result row (r2 pass 4 A6): {r.stdout}")
+        return sup, self.read_claim_attempts(attempts)
 
     def supp_reread_rows(self, runner: Path, label: str) -> list[dict]:
         sup, attempts = self.supp_reread_run(runner, label)
@@ -2745,15 +2763,16 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
             the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
             because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
-        (2) the room left when the full-cap TIMEOUT is judged, r s: r <= the 2 s reserve is DEADLINE_NEAR, more is SPEC_READ_TIMEOUT (points 0.3 s clear of 2 s).
+        (2) the room left when the full-cap TIMEOUT is judged, r s: r <= the 2 s reserve is DEADLINE_NEAR, more is SPEC_READ_TIMEOUT (inside the reserve up to 1.99 s, since the room only shrinks before the sample; above it 0.3 s clear).
         RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT); GREEN on 15b360c5 and later."""
         timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
         stalled = self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
         cap = ("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 ")
         wall_points = [(0, "DEADLINE_NEAR"), (100, "DEADLINE_NEAR"), (300, "DEADLINE_NEAR"), (500, "DEADLINE_NEAR"), (700, "DEADLINE_NEAR"),
                        (1300, "SPEC_READ_TIMEOUT"), (2000, "SPEC_READ_TIMEOUT"), (None, "SPEC_READ_TIMEOUT")]
-        room_points = [(0.3, "DEADLINE_NEAR"), (1.0, "DEADLINE_NEAR"), (1.7, "DEADLINE_NEAR"), (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"),
-                       (30.0, "SPEC_READ_TIMEOUT")]
+        # (r2 pass 4 A5: 1.9 and 1.99 s sit just inside the 2 s reserve; the room only shrinks between this assignment and the sample, so they are DEADLINE_NEAR on any host)
+        room_points = [(0.3, "DEADLINE_NEAR"), (1.0, "DEADLINE_NEAR"), (1.7, "DEADLINE_NEAR"), (1.9, "DEADLINE_NEAR"), (1.99, "DEADLINE_NEAR"),
+                       (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"), (30.0, "SPEC_READ_TIMEOUT")]
         got: list[tuple[str, object, set]] = []
 
         def fresh_logs() -> None:   # one chain run per point: the fixture's leg and probe logs are per case, so each point starts them empty
