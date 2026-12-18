@@ -184,12 +184,9 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): the bounded child runner; test_ci_bounded_child_wait.py drives it.
     "function Start-BoundedPipelineChild {",
     "param([string]$Name, [string[]]$Arguments, [string]$OutputPath)",
-    "$psi = [Diagnostics.ProcessStartInfo]::new()",
-    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
-    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
-    "$psi.UseShellExecute = $false",
-    "$psi.RedirectStandardOutput = $true",
-    "$psi.RedirectStandardError = $true",
+    # r5: the runner's own lines are compacted (one statement per setting no longer) to make room in the step's 21000-character
+    # expression for the r5 drain clock (adversary r4 pass 2 A4) and the guarded process waits (A6).
+    "$psi = [Diagnostics.ProcessStartInfo]@{ FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path; WorkingDirectory = $env:GITHUB_WORKSPACE; UseShellExecute = $false; RedirectStandardOutput = $true; RedirectStandardError = $true }",
     "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
     # r3 (adversary r2 A4): a launch that throws closes the spools it already opened.
     "$sinks = @()",
@@ -201,42 +198,31 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$clock = [Diagnostics.Stopwatch]::StartNew()",
     "if (-not $process.Start()) { throw \"failed to start pipeline child $Name\" }",
     "} catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }",
-    "return [pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
+    "[pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
     "}",
     "function Wait-BoundedPipelineChild {",
-    "param(",
-    "$Child,",
-    "[ValidateRange(0, 3600000)]",
-    "[int]$GraceMilliseconds = 15000,",
-    "[ValidateRange(0, 3600000)]",
-    "[int]$ReadMilliseconds = 15000,",
-    "[ValidateRange(0, 3600000)]",
-    "[int]$WaitMilliseconds = 240000",
-    ")",
+    "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$WaitMilliseconds = 240000)",
     # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch on the monotonic launch Clock (no
     # wall-clock ExitTime). A child is in time only when a wait that began by its deadline saw it exit AND the clock read after
     # that wait is still within the deadline. Every exit wait comes before any kill; the job log has the timeout and the kill
     # outcome (r3 pass 2 A6) before any child's grace, drain or read wait.
     "$kids = @($Child)",
-    "$late = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) })",
-    "$i = 0",
-    "$kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; Write-Host \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\" }; $kill })",
+    # r5 (adversary r4 pass 2 A6): an exit wait that throws is a wait that did not see the exit in time (killed, exit 124), and a
+    # post-kill wait that throws reads exitedAfterKill=False; neither ends the call before every child has its result.
+    "$late = @(foreach ($c in $kids) { try { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) } catch { $true } })",
+    "$i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; $kill = \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\"; Write-Host $kill }; $kill })",
     "for ($i = 0; $i -lt $kids.Count; $i++) {",
-    "$Child = $kids[$i]",
-    "$process = $Child.Process",
-    "$timedOut = $late[$i]",
-    "$note = ''",
-    "if ($timedOut) { $note = \"BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $($kills[$i]) exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))\" }",
-    "$drained = $false",
-    "try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
-    "$drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
+    "$Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''",
+    "if ($timedOut) { $note = \"$($kills[$i]) exitedAfterKill=$(try { $process.WaitForExit($GraceMilliseconds) } catch { $false })\" }",
+    # r5 (adversary r4 pass 2 A4, blocker): WaitAll's true is not enough. A pump that completed after the grace, seen by a paused
+    # thread, made WaitAll return true late; the drain counts only when the launch Clock read after WaitAll is within the grace.
+    "$drained = $false; $t = $Child.Clock.Elapsed; try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
+    "$drained = $drained -and ($Child.Clock.Elapsed - $t).TotalMilliseconds -le $GraceMilliseconds -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
     "if (-not $drained) { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
     # r3 (adversary r2 A2, r3 pass 1 A2/A4/A5): the job log gets the note at once; a runspace behind a bounded wait writes it to
     # the child's file and the suite log, then reads the spools, stamping its own completion; what it read is kept.
-    "$note = $note.Trim()",
-    "if ($note) { Write-Host $note }",
-    "$box = [hashtable]::Synchronized(@{})",
-    "$watch = [Diagnostics.Stopwatch]::StartNew()",
+    "$note = $note.Trim(); if ($note) { Write-Host $note }",
+    "$box = [hashtable]::Synchronized(@{}); $watch = [Diagnostics.Stopwatch]::StartNew()",
     # r4 it1 (adversary r4 pass 1 A6, r3 pass 3 A3): the runner writes only the child's own note file (the suite log has one
     # writer, the caller). (A5) the reader gets the pumps and closes the spools once they have ended, within one grace.
     "$reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $Box, $Watch, $Pumps, $Sinks, $Grace) if ($Note) { try { [IO.File]::AppendAllText($Path, \"$Note`n\") } catch { $Box.Note = \"note=unwritten($($_.Exception.GetBaseException().Message))\" } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open(\"$Path.$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box[\"$stream-fault\"] = \"$stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; try { $ended = [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) } catch { $ended = $_ }; if ($ended) { foreach ($sink in $Sinks) { $sink.Dispose() } } }).AddParameters(@($Child.OutputPath, $Child.Encoding, $note, $box, $watch, $Child.Pumps, $Child.Sinks, $GraceMilliseconds))",
@@ -245,8 +231,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)",
     "if ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $box.Failed = \"reader=failed($($_.Exception.GetBaseException().Message))\" } finally { $reader.Dispose() } }",
     # r3 pass 1 A1 / pass 2 A4: the spools stay open (shared for reading only) until the read is over; never while it runs on.
-    "$closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0",
-    "$done = $box.Done",
+    "$closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0; $done = $box.Done",
     "if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }",
     # r3 (adversary r2 A1): an unwritten note, an unreadable spool or an unfinished or late read makes the result incomplete.
     "$faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { \"spool=read-timeout(readMs=$ReadMilliseconds)\" } elseif ($done -gt $ReadMilliseconds) { \"spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)\" }) | Where-Object { $_ })",
@@ -1135,7 +1120,10 @@ PWSH = shutil.which("pwsh")
 # r4 fix iteration 1: re-pinned again for the parity copy (clock before Process.Start, the clock read again after the exit
 # wait, kills after every exit wait, no suite-log argument, the reader closing the spools once the pumps end; adversary r4
 # pass 1 A1, A2, A4-A6). Same filter, same 900 s bound, one child: the seeds are not re-measured.
-PART_JOB_SHA256 = "6dad031dc6b993ebc04402fba2f3e05c3ad9e51ff4efc7e238bcbd4818c16e6c"
+# r5: re-pinned for the parity copy's r5 shape (the drain judged by the launch Clock read after WaitAll, a throwing process
+# wait read as a timeout, the runner's own lines compacted; adversary r4 pass 2 A4, A6). Same filter, same 900 s bound, one
+# child, no added wait: the seeds are not re-measured.
+PART_JOB_SHA256 = "92f32c3a677fde3ecbdef9a22fbd19a57fec57c25b4c7ccdcf51e07743e216e3"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

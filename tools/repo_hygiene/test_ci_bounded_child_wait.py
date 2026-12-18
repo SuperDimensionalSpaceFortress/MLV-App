@@ -1044,6 +1044,116 @@ foreach ($wait in 0, 1000, 240000) {
 """
 
 
+# r5 (adversary r4 pass 2 A4, blocker): WaitAll returned true, but the thread that called it was paused, and a pump completed
+# after the drain grace. The drain counts only when the launch Clock, read AFTER WaitAll, is still within the grace of the clock
+# read just before it. The seam: the first read of Pumps (the WaitAll argument) moves the shared fake clock by `pause` and
+# completes the pending stderr pump at that moment, so WaitAll itself returns true at once.
+_DRAIN_SWEEP = r"""
+$tmp = $env:BC_TMP
+$violations = [System.Collections.Generic.List[string]]::new()
+$points = 0
+$done = [System.Threading.Tasks.Task]::CompletedTask
+foreach ($grace in 0, 1, 25, 15000) {
+  foreach ($pause in 0, ([Math]::Max(0, $grace - 1)), $grace, ($grace + 1), ($grace + 1000)) {
+    foreach ($exit in 'in-time', 'timed-out') {
+      $points++
+      $shared = [pscustomobject]@{ Now = [long]0 }
+      $fake = [pscustomobject]@{ Shared = $shared; ExitAt = $(if ($exit -eq 'in-time') { [long]0 } else { [long]::MaxValue }) }
+      $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+        param($Milliseconds)
+        if ($null -eq $Milliseconds -or $Milliseconds -lt 0) { throw "unbounded wait ($Milliseconds)" }
+        if ($this.ExitAt -le $this.Shared.Now + $Milliseconds) { $this.Shared.Now = [Math]::Max($this.Shared.Now, $this.ExitAt); return $true }
+        $this.Shared.Now += $Milliseconds; return $false
+      }
+      $fake | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) $this.ExitAt = $this.Shared.Now }
+      $fake | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 0 }
+      $clock = [pscustomobject]@{ Shared = $shared }
+      $clock | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]$this.Shared.Now }
+      $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds($this.Shared.Now) }
+      $path = Join-Path $tmp ("drain-{0}.txt" -f $points)
+      $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
+      $sinks[0].Write([byte[]][char[]]'early-out', 0, 9)
+      $pending = [System.Threading.Tasks.TaskCompletionSource[object]]::new()
+      $child = [pscustomobject]@{ Name = "d$points"; Process = $fake; Clock = $clock; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; PumpList = [System.Threading.Tasks.Task[]]@($done, $pending.Task); Pending = $pending; Reads = 0; Shared = $shared; Pause = [long]$pause }
+      $child | Add-Member -MemberType ScriptProperty -Name Pumps -Value {
+        $this.Reads++
+        if ($this.Reads -eq 1) { $this.Shared.Now += $this.Pause; [void]$this.Pending.TrySetResult($null) }
+        , $this.PumpList
+      }
+      $threw = $null
+      $r = $null
+      try { $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1000 -GraceMilliseconds $grace } catch { $threw = $_.Exception.Message }
+      [void]$pending.TrySetResult($null)
+      foreach ($sink in $sinks) { $sink.Dispose() }
+      $id = "grace=$grace pause=$pause exit=$exit"
+      if ($null -ne $threw) { $violations.Add("$id threw: $threw"); continue }
+      $expectDrained = $pause -le $grace
+      if ($r.Drained -ne $expectDrained) { $violations.Add("$id drained=$($r.Drained) expected=$expectDrained") }
+      if (-not $expectDrained -and $r.Output -notmatch "BOUNDED-CHILD-UNDRAINED name=d$points graceMs=$grace") { $violations.Add("$id a late drain was not reported") }
+      if ($r.TimedOut -ne ($exit -eq 'timed-out')) { $violations.Add("$id timedOut=$($r.TimedOut)") }
+      if ($r.ExitCode -ne $(if ($exit -eq 'timed-out') { 124 } else { 0 })) { $violations.Add("$id exit=$($r.ExitCode)") }
+      if (-not $r.Output.StartsWith('early-out')) { $violations.Add("$id output=$($r.Output)") }
+    }
+  }
+}
+[pscustomobject]@{ points = $points; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+"""
+
+
+# r5 (adversary r4 pass 2 A6, major): a native process wait can throw (DuplicateHandle fails with Windows error 8). A throw in a
+# child's exit wait ended the whole call before the kill pass, and a throw in the post-kill wait ended it before the 124 result:
+# no child of the batch got a recorded outcome. A wait that throws is a wait that did not see the exit in time.
+_THROWING_WAIT_SWEEP = r"""
+$tmp = $env:BC_TMP
+$violations = [System.Collections.Generic.List[string]]::new()
+$points = 0
+$done = [System.Threading.Tasks.Task]::CompletedTask
+foreach ($throwAt in 'exit-wait', 'post-kill-wait', 'every-wait') {
+  foreach ($thrower in 0, 1) {
+    foreach ($other in 'in-time', 'hangs') {
+      $points++
+      $kids = @(for ($i = 0; $i -lt 2; $i++) {
+        $hangs = $(if ($i -eq $thrower) { $throwAt -ne 'exit-wait' } else { $other -eq 'hangs' })
+        $fake = [pscustomobject]@{ ExitAt = $(if ($hangs) { [long]::MaxValue } else { [long]0 }); Now = [long]0; Calls = 0; Throws = $(if ($i -eq $thrower) { $throwAt } else { '' }); Killed = $false }
+        $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+          param($Milliseconds)
+          $this.Calls++
+          if ($null -eq $Milliseconds -or $Milliseconds -lt 0) { throw "unbounded wait ($Milliseconds)" }
+          if ($this.Throws -eq 'every-wait' -or ($this.Throws -eq 'exit-wait' -and $this.Calls -eq 1) -or ($this.Throws -eq 'post-kill-wait' -and $this.Calls -eq 2)) { throw [System.ComponentModel.Win32Exception]::new(8) }
+          if ($this.ExitAt -le $this.Now + $Milliseconds) { return $true }
+          $this.Now += $Milliseconds; return $false
+        }
+        $fake | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) $this.Killed = $true; $this.ExitAt = 0 }
+        $fake | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 0 }
+        $path = Join-Path $tmp ("throw-{0}-{1}.txt" -f $points, $i)
+        $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
+        $sinks[0].Write([byte[]][char[]]"out-$i", 0, 5)
+        [pscustomobject]@{ Name = "t$points-$i"; Process = $fake; Clock = [pscustomobject]@{ ElapsedMilliseconds = [long]0 }; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = [System.Threading.Tasks.Task[]]@($done, $done) }
+      })
+      $id = "throwAt=$throwAt thrower=$thrower other=$other"
+      $threw = $null
+      $results = @()
+      try { $results = @(Wait-BoundedPipelineChild -Child $kids -WaitMilliseconds 1000 -GraceMilliseconds 25) } catch { $threw = $_.Exception.Message }
+      if ($null -ne $threw) { $violations.Add("$id the call threw: $threw"); continue }
+      if ($results.Count -ne 2) { $violations.Add("$id results=$($results.Count)"); continue }
+      for ($i = 0; $i -lt 2; $i++) {
+        $r = $results[$i]; $kid = $kids[$i]
+        # The thrower is overdue in every mode: its exit wait threw (no exit was seen in time), or it hung until its budget.
+        $late = $(if ($i -eq $thrower) { $true } else { $other -eq 'hangs' })
+        if ($r.Name -ne $kid.Name) { $violations.Add("$id result $i is for $($r.Name)") }
+        if ($r.TimedOut -ne $late) { $violations.Add("$id child $i timedOut=$($r.TimedOut) expected=$late") }
+        if ($r.ExitCode -ne $(if ($late) { 124 } else { 0 })) { $violations.Add("$id child $i exit=$($r.ExitCode)") }
+        if ($late -and -not $kid.Process.Killed) { $violations.Add("$id child $i overdue and never killed") }
+        if ($late -and $r.Output -notmatch "BOUNDED-CHILD-TIMEOUT name=$($kid.Name) ") { $violations.Add("$id child $i timeout not recorded") }
+        if (-not $r.Output.StartsWith("out-$i")) { $violations.Add("$id child $i output=$($r.Output)") }
+      }
+    }
+  }
+}
+[pscustomobject]@{ points = $points; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+"""
+
+
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
 class BoundedRunnerTimingSweepTests(unittest.TestCase):
     """TIMING-BOUND-SWEEP: every timing input of the wait swept across its bound against a fake clock."""
@@ -1085,6 +1195,24 @@ class BoundedRunnerTimingSweepTests(unittest.TestCase):
         # exact elapsed time read after each wait.
         out = run_ps(_BATCH_SWEEP)
         self.assertEqual(out["points"], 3 * 2 * 3 * 2 * 5 * 3)
+        self.assertEqual(out["count"], 0, out["violations"])
+
+    def test_a_drain_is_complete_only_if_the_clock_after_waitall_is_within_the_grace(self) -> None:
+        # r5 (adversary r4 pass 2 A4, blocker): inputs: the drain grace (0, 1, 25, 15000 ms) and the time from the clock read
+        # before WaitAll to the moment the last pump completes and WaitAll returns (0, grace - 1, at, + 1, + 1000), for an in-time
+        # exit and a timed-out child. At every point: drained iff that time is within the grace, a late drain is reported
+        # undrained, and the exit verdict and output are unchanged.
+        out = run_ps(_DRAIN_SWEEP)
+        self.assertEqual(out["points"], 4 * 5 * 2)
+        self.assertEqual(out["count"], 0, out["violations"])
+
+    def test_a_process_wait_that_throws_is_a_recorded_timeout_for_that_child_only(self) -> None:
+        # r5 (adversary r4 pass 2 A6, major): inputs: where the wait throws (the exit wait, the post-kill wait, every wait), which
+        # child of a two-child batch throws, and whether the other child exits in time or hangs. At every point: the call
+        # returns one result per child; the throwing child is killed, timed out and exit 124 with its timeout note and output;
+        # the other child keeps its own verdict.
+        out = run_ps(_THROWING_WAIT_SWEEP)
+        self.assertEqual(out["points"], 3 * 2 * 2)
         self.assertEqual(out["count"], 0, out["violations"])
 
 
