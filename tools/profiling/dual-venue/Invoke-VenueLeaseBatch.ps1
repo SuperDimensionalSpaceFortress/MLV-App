@@ -708,13 +708,6 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A1): the zone root's identity is read BEFORE it is listed, so every gone-name anchor of this zone (the link resolves
             # below included) is this very folder: a root swapped for a prepared one after its listing is a lost zone, never a gone name
             $z.rootId = (Get-FileIdentity $z.root).key
-            # r3 (adversary-95105816.json A2): in a zone whose leaf names are copy destinations (leafDirsDeep: -SheetCopyDir), a DIRECTORY at such a name (a link to one included)
-            # is an owned directory: the copy writes inside it. Listed once here, it then takes every owned-directory check below (nested links, hard links, inputs inside it).
-            if ($z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep) {
-                # (r4, adversary af5c3aff A1 sibling: every zone root listing is the held root whose identity was read above)
-                $leafDirs = @((Get-HeldListing $z.root -Key ([string]$z.rootId) -Directory).items | Where-Object { $n = $_.Name; @($z.leaf | Where-Object { [regex]::IsMatch($n, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0 } | ForEach-Object { $_.Name })
-                $z.dirs = @(@($z.dirs) + $leafDirs)
-            }
             # r2 pass 3 (adversary 3c2c703d A1): the zone's anchor for every gone-name skip below: its given name must still reach this physical root (-RunDir retargeted is lost)
             $zoneAt = New-ListedAnchor -Name $(if ($z.PSObject.Properties['given'] -and $z.given) { [string]$z.given } else { $z.root }) -Phys $z.root -Key ([string]$z.rootId)
             # a runner-owned name inside the zone that is itself a link: what the runner writes under that name lands at the link's target, so the target is the output
@@ -722,12 +715,22 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # (r6 pass 2, adversary 1af4e60e A2: every name at the zone root, exactly as listed, so an owned name is matched to a link by case folding only when no entry has that
             # very name: in a case-sensitive folder an ordinary sheet-review-x.png is its own folder, never the junction sheet-Review-x.png)
             $rootItems = @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)
+            # r3 (adversary-95105816.json A2): in a zone whose leaf names are copy destinations (leafDirsDeep: -SheetCopyDir), a DIRECTORY at such a name (a link to one included)
+            # is an owned directory: the copy writes inside it. It then takes every owned-directory check below (nested links, hard links, inputs inside it).
+            # r7 (adversary ffa8b90b A5): read off the SAME held root listing as the names and links below: a folder renamed in between two listings was in neither view
+            if ($z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep) {
+                $leafDirs = @($rootItems | Where-Object { $_.PSIsContainer } | Where-Object { $n = $_.Name; @($z.leaf | Where-Object { [regex]::IsMatch($n, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0 } | ForEach-Object { $_.Name })
+                $z.dirs = @(@($z.dirs) + $leafDirs)
+            }
             $rootNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             foreach ($c in $rootItems) { [void]$rootNames.Add([string]$c.Name) }
             $z | Add-Member -NotePropertyName rootNames -NotePropertyValue $rootNames -Force
             foreach ($c in @($rootItems | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
                 # (r4, adversary af5c3aff A3 sibling: names compared ordinally, case folded only; -iin is culture-aware and ignores U+00AD and the like)
-                $owned = [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::OrdinalIgnoreCase)
+                # r7 (adversary ffa8b90b A3): a link names an owned folder by its very name, or case folded only when no root entry has the owned name exactly: in a case-sensitive
+                # folder the junction Quiet beside an ordinary quiet is no runner output
+                $owned = $false
+                foreach ($dn in @($z.dirs)) { if ([string]::Equals([string]$dn, [string]$c.Name, [StringComparison]::Ordinal) -or ([string]::Equals([string]$dn, [string]$c.Name, [StringComparison]::OrdinalIgnoreCase) -and -not $rootNames.Contains([string]$dn))) { $owned = $true } }
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
                 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a link entry listed and gone before its resolve names nothing (skipped); one still there that will not resolve throws
                 # (r5, adversary d3cff52a A4: every link record carries nested and listedIn, so no StrictMode read of either throws)
@@ -738,6 +741,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
             # (r6, adversary a4040282 A1: keyed ordinally, as ownedIds; and a link is matched to its owned name exactly first, case folded only when no entry has that very name)
             # (r6 pass 2, adversary 1af4e60e A1: only a link AT THE ZONE ROOT names an owned folder; a nested link met in an earlier walk (batch-jobs\quiet) is never quiet's top)
             $walkKeys = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+            $walkPlain = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
             foreach ($d in $z.dirs) {
                 $dp = Join-Path $z.root $d
                 $top = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
@@ -749,6 +753,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $pre = Get-ListedIdentity $dp $(if ($top.Count -gt 0) { New-ListedScope -Keep $zoneAt -Top $dp -Entry $top[0].entry } else { New-ListedScope -Keep $zoneAt })
                 if (-not $pre) { continue }
                 $walkKeys[[string]$d] = [string]$pre.key
+                if ($top.Count -eq 0) { [void]$walkPlain.Add([string]$d) }   # (r7 A1: walked as the folder itself, not a link's target)
                 # (r1 pass 2, adversary A4: reached through a link's target, the folder may vanish only with its link entry: an entry still there with no target is a dangling link,
                 # refused; r2, adversary f5b181d4 A3: entry and target both gone name nothing, skipped. The zone root must stay, f5b181d4 A2)
                 $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($top.Count -eq 0) -Entry $(if ($top.Count -gt 0) { $top[0].entry } else { '' }) -TopKey ([string]$pre.key)
@@ -766,10 +771,18 @@ function Get-RunDirOutputRefusal([string]$Path) {
             if ((Get-FileIdentity $z.root).key -cne $z.rootId) { throw "the output zone '$($z.root)' is no longer the folder that was listed" }
             # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
             # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
-            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt); if ($oid) {
+            # r7 (adversary ffa8b90b A1): an owned folder WALKED above (as itself) is gone at this recheck only when its identity no longer exists on its volume: renamed away
+            # before or during this read it still holds every name the walk saw, a location lost (the read's own failure is judged by that very folder, -Self)
+            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d
+                $wa = $(if ($walkPlain.Contains([string]$d)) { New-ListedAnchor -Name $dp -Key ([string]$walkKeys[[string]$d]) } else { $null })
+                if (-not (Test-Path -LiteralPath $dp -PathType Container)) {
+                    if ($wa -and (Test-AnchorStillOnVolume $wa)) { throw "the owned folder '$dp' was moved away after it was listed" }
+                    continue
+                }
+                $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt -Self $wa); if ($oid) {
                 # (r5 pass 2, adversary 9b86919c A1 sibling: the folder walked above, or nothing; another folder at its name now is a location lost)
                 if ($walkKeys.ContainsKey([string]$d) -and $oid.key -cne [string]$walkKeys[[string]$d]) { throw "the owned folder '$dp' is no longer the folder that was listed" }
-                $z.ownedIds[[string]$d] = [string]$oid.key } } }
+                $z.ownedIds[[string]$d] = [string]$oid.key } }
             # r5 (adversary d3cff52a A2): a nested link's scope names the folder its entry was listed from (held, and still that folder or nothing), not only the zone root.
             # r5 pass 2 (adversary 9b86919c A2): and the walk's top as listed: a top retargeted (its link entry now reaching another folder) is a location lost.
             # r6 (adversary a4040282 A2): the top is OUTER, not kept: it may vanish as its walk allowed (an owned folder, or a link's entry with its target), so a top deleted with
@@ -793,8 +806,15 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 # r2 pass 3 (adversary 3c2c703d A1, A5): the zone's anchor (its given name still reaching this root, with the identity read above), in full scope objects
                 $zoneAt = New-ListedAnchor -Name $(if ($z.PSObject.Properties['given'] -and $z.given) { [string]$z.given } else { $z.root }) -Phys $z.root -Key ([string]$z.rootId)
                 $atRoot = New-ListedScope -Keep $zoneAt
-                foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId) -File).items)) {
-                    foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $scan.Add([pscustomobject]@{ item = $c; scope = $atRoot }); break } }
+                # r7 (adversary ffa8b90b A5 sibling): every entry of the held root, so an owned (leafDirsDeep) folder that appeared since the listing above, which no check of
+                # this zone inspected, is a location lost
+                $deepZone = $z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep
+                foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)) {
+                    $isLeaf = $false
+                    foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $isLeaf = $true; break } }
+                    if (-not $isLeaf) { continue }
+                    if (-not $c.PSIsContainer) { $scan.Add([pscustomobject]@{ item = $c; scope = $atRoot }) }
+                    elseif ($deepZone -and -not [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::Ordinal)) { throw "the owned folder '$($c.FullName)' appeared under $($z.label) after its listing" }
                 }
                 foreach ($d in $z.dirs) {
                     $dp = Join-Path $z.root $d
@@ -808,6 +828,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) -TopKey $tk
                     # (r3, adversary 7bec4817 A2-A4: each file's scope is the one its listing gave it, naming every folder it was listed from by identity)
                     if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $c.listedScope }) } }
+                    elseif ($lk.Count -eq 0 -and $tk -and (Test-AnchorStillOnVolume (New-ListedAnchor -Name $dp -Key $tk))) { throw "the owned folder '$dp' was moved away after it was listed" }   # (r7 A1 sibling)
                 }
                 foreach ($s in $scan) {
                     # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file listed and gone before its identity (or its path) is read names nothing, so it is no second name of the input
@@ -984,6 +1005,9 @@ function Test-ListedGoneHeld([string]$Name, $Scope) {
     # Test-ListedGone's checks once its home folder is held: nothing at the name now, then every anchor of the scope
     if (-not (Test-NothingAtName $Name)) { return $false }
     if ($null -eq $Scope) { return $true }
+    # r7 (adversary ffa8b90b A1, A2): the gone folder's own anchor, when its identity is known: renamed away (still on its volume) or put back is never gone
+    $self = $(if ($Scope.PSObject.Properties['self']) { $Scope.self } else { $null })
+    if ($null -ne $self -and (Get-AnchorState $self) -cne 'gone') { return $false }
     foreach ($k in @($Scope.keep)) { if ($null -ne $k -and (Get-AnchorState $k) -cne 'there') { return $false } }
     # r6 (adversary a4040282 A2): outer -- folders the scope sits in that may vanish (gone) but must never be another folder (lost): a nested link's walk top
     $outer = @($(if ($Scope.PSObject.Properties['outer']) { $Scope.outer } else { @() }))
@@ -1002,12 +1026,13 @@ function Test-ListedGoneHeld([string]$Name, $Scope) {
     $Scope.mayVanish -and $ts -ceq 'gone'
 }
 
-function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '', $TopAnchor = $null, $Folder = $null, [string]$TopKey = '', [object[]]$Outer = @()) {
+function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '', $TopAnchor = $null, $Folder = $null, [string]$TopKey = '', [object[]]$Outer = @(), $Self = $null) {
     # r2 pass 3 (adversary 3c2c703d A5): the one shape of a Test-ListedGone scope, every field present (a hashtable or object missing one threw PropertyNotFoundStrict under a
     # caller's Set-StrictMode, and the guard read that as OUTPUT_ZONE_UNRESOLVED). r3: topAnchor, the walk's top as listed; folder, the folder record a name was listed from.
     # r5 pass 2 (adversary 9b86919c A1): topKey, the identity the walk's top folder was resolved with: Get-ListedChildItem lists the top only while it is held AND still that folder
     # r6 (adversary a4040282 A2): outer, folders the scope sits in that may be gone but never another folder (Test-ListedGoneHeld)
-    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder; topKey = $TopKey; outer = @($Outer | Where-Object { $null -ne $_ }) }
+    # r7 (adversary ffa8b90b A1, A2): self, the anchor of the gone FOLDER itself when its identity is known (a listed subfolder, an owned folder walked): it must be 'gone'
+    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder; topKey = $TopKey; outer = @($Outer | Where-Object { $null -ne $_ }); self = $Self }
 }
 
 function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '', $Parent = $null, [bool]$IsTop = $false, [bool]$ViaEntry = $false) {
@@ -1086,32 +1111,38 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
     # (r6, adversary a4040282 A2 sibling: a caller's outer folders reach every scope this walk gives out)
     $outer = @($(if ($Scope -and $Scope.PSObject.Properties['outer']) { $Scope.outer } else { @() }))
     $topAnchor = $null
-    $dirs = [System.Collections.Generic.Stack[object]]::new(); $dirs.Push([pscustomobject]@{ path = $LiteralPath; parent = $null })
+    $dirs = [System.Collections.Generic.Stack[object]]::new(); $dirs.Push([pscustomobject]@{ path = $LiteralPath; parent = $null; key = '' })
     while ($dirs.Count -gt 0) {
         $d = $dirs.Pop()
         # r4 (adversary af5c3aff A1): the identity and the listing come from ONE held folder (Get-HeldListing), so no folder can be swapped in for the listing and restored after
         # r5 pass 2 (adversary 9b86919c A1): the top is listed only while it is still the folder its caller resolved (topKey): an empty folder swapped in for that listing and
         # restored after it is another folder, which throws (not a gone name)
-        try { $held = Get-HeldListing $d.path -Key $(if ($null -eq $d.parent) { $topKey } else { '' }); $k = $held.key; $items = @($held.items) } catch {
+        # r7 (adversary ffa8b90b A2): and a SUBFOLDER is listed only while it is still the folder identified when its parent was listed (its key): another folder there throws
+        $dkey = $(if ($null -eq $d.parent) { $topKey } else { [string]$d.key })
+        try { $held = Get-HeldListing $d.path -Key $dkey; $k = $held.key; $items = @($held.items) } catch {
             # r7 (adversary 6924cc95 A2): the TOP's own listing failing has no topAnchor yet: its anchor is the identity its caller resolved it with (topKey), so a top renamed
             # away (its name empty, its identity still on the volume) is a location lost (Get-AnchorState), never a gone top
             $failAnchor = $topAnchor
             if ($null -eq $failAnchor -and $null -eq $d.parent -and $topKey) { $failAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $topKey -IsTop $true -ViaEntry $true } else { New-ListedAnchor -Name $LiteralPath -Key $topKey -IsTop $true }) }
-            if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $failAnchor -Folder $d.parent -Outer $outer))) { throw }
+            # r7 (adversary ffa8b90b A2): the failed folder's own anchor (-Self): a subfolder (or top) renamed away, or put back, is a location lost; only one deleted is gone
+            $selfAt = $(if ($dkey) { New-ListedAnchor -Name $d.path -Key $dkey } else { $null })
+            if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $failAnchor -Folder $d.parent -Outer $outer -Self $selfAt))) { throw }
             continue
         }
         $isTop = ($null -eq $d.parent)
         $rec = New-ListedAnchor -Name $d.path -Phys $held.phys -Key $k -Parent $d.parent -IsTop $isTop
         if ($isTop) { $topAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $k -IsTop $true -ViaEntry $true } else { New-ListedAnchor -Name $LiteralPath -Phys $held.phys -Key $k -IsTop $true }) }
         $at = New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $rec -Outer $outer
-        $subs = [System.Collections.Generic.List[string]]::new()
+        $subs = [System.Collections.Generic.List[object]]::new()
         foreach ($c in $items) {
-            if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $subs.Add($c.FullName) }
+            # r7 (adversary ffa8b90b A2): each subfolder's identity is read as it is queued, so its descent can tell renamed away (still on its volume: lost) from deleted
+            # (gone). One that will not identify now (gone or moved in that moment cannot be told apart) refuses, as the base refused any failed descent.
+            if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $subs.Add([pscustomobject]@{ path = $c.FullName; key = [string](Get-FileIdentity $c.FullName).key }) }
             if (-not ($File -and $c.PSIsContainer)) { Add-Member -InputObject $c -NotePropertyName listedScope -NotePropertyValue $at -Force; $c }
         }
         # Get-ChildItem -Recurse's shape (a folder's entries, then each subfolder in listing order, depth first). r2 (adversary f5b181d4 A1): that is PowerShell's per-folder
         # order, not the base's native one (__pycache__ before agent-share), so no caller may let the order decide: an alias outranks a failure wherever each is met (ranked).
-        for ($i = $subs.Count - 1; $i -ge 0; $i--) { $dirs.Push([pscustomobject]@{ path = $subs[$i]; parent = $rec }) }
+        for ($i = $subs.Count - 1; $i -ge 0; $i--) { $dirs.Push([pscustomobject]@{ path = $subs[$i].path; parent = $rec; key = $subs[$i].key }) }
     }
 }
 

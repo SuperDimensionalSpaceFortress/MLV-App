@@ -12890,6 +12890,90 @@ class VanishedNameZoneTests(unittest.TestCase):
         self._assert_skipped(self._run("list", quiet, (quiet,)))
         self.assertFalse(quiet.exists())
 
+    # ---- r7 pass 2 (adversary ffa8b90b A1, A2, A3, A5)
+
+    def _rename_at_nth_identity(self, like: str, at: Path, to: Path, nth: int) -> tuple[str, str]:
+        # a `pre` and `post`: right before the nth identity read (Get-FileIdentity) of a path matching `like`, `at` is RENAMED to `to` and left there
+        pre = ("$script:idN = 0; $script:renamed = $false; $idA1 = ${function:Get-FileIdentity}\n"
+               f"function Get-FileIdentity([string]$Path) {{ if ($Path.TrimEnd('\\') -like '{like}') {{ $script:idN++; if ($script:idN -eq {nth}) {{ [IO.Directory]::Move('{psq(at)}', '{psq(to)}'); $script:renamed = $true }} }}; & $idA1 $Path }}\n")
+        post = "$out | Add-Member renamed $script:renamed\n"
+        return pre, post
+
+    def test_r7_p2_a1_an_owned_folder_renamed_away_at_its_recheck_is_no_gone_folder(self) -> None:
+        # r7 pass 2 (adversary ffa8b90b A1): quiet holds alias.json, a hard link of the input. quiet's walk finishes; then quiet is renamed to quiet-archive (a) right before the
+        # recheck's identity read of quiet (its second), or (b) right before the zone root's identity re-read, ahead of the recheck's presence test. The recheck judged the empty
+        # name by the zone root alone and skipped it, the scan skipped the absent folder: clear, though quiet-archive holds the alias. The folder walked keeps its identity:
+        # renamed away it is a location lost, OUTPUT_ZONE_UNRESOLVED. RED on ffa8b90b.
+        for case, like, nth in (("at the recheck read", "*\\run\\quiet", 2), ("before the recheck", "*\\run", 2)):
+            with self.subTest(case=case):
+                self.setUp()
+                os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+                pre, post = self._rename_at_nth_identity(like, self.run_dir / "quiet", self.case / "quiet-archive", nth)
+                got = self._run("identity", None, pre=pre, post=post)
+                self.assertTrue(got["renamed"], got)
+                self.assertTrue((self.case / "quiet-archive" / "alias.json").exists())
+                self._assert_unresolved(got)
+
+    def test_r7_p2_a1_contrast_an_owned_folder_deleted_at_its_recheck_is_still_gone(self) -> None:
+        # the same instant, quiet deleted: it names nothing (skipped)
+        quiet = self.run_dir / "quiet"
+        pre = ("$script:idN = 0; $idA1c = ${function:Get-FileIdentity}\n"
+               f"function Get-FileIdentity([string]$Path) {{ if ($Path.TrimEnd('\\') -like '*\\run\\quiet') {{ $script:idN++; if ($script:idN -eq 2) {{ [IO.Directory]::Delete('{psq(quiet)}', $true) }} }}; & $idA1c $Path }}\n")
+        self._assert_skipped(self._run("identity", None, pre=pre))
+        self.assertFalse(quiet.exists())
+
+    def test_r7_p2_a2_a_subfolder_renamed_away_before_its_descent_is_no_gone_folder(self) -> None:
+        # r7 pass 2 (adversary ffa8b90b A2): quiet\sub holds alias.json, a hard link of the input. Right before sub's own held listing it is renamed to sub-archive: (a) left
+        # there (hard-link scan), (b) put back at the next anchor read (folder destination quiet). The failed descent was judged by the name alone and skipped: clear, and the
+        # write permitted into a folder holding the alias. Each subfolder is identified as it is queued: renamed away (or put back) is a location lost. RED on ffa8b90b.
+        os.link(self.spec, self.run_dir / "quiet" / "sub" / "alias.json")
+        sub = self.run_dir / "quiet" / "sub"
+        pre, post = self._rename_at_nth_listing("*\\run\\quiet\\sub", sub, self.case / "sub-archive")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["renamed"], got)
+        self._assert_unresolved(got)
+        shutil.move(str(self.case / "sub-archive"), str(sub))
+        pre, post = self._rename_at_nth_listing("*\\run\\quiet\\sub", sub, self.case / "sub-archive-2", back=True)
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertTrue(dest["renamed"] and dest["renBack"], dest)
+        self.assertTrue(dest["why"], f"a subfolder renamed away for its descent and put back let a write into a folder holding an alias: {dest}")
+
+    def test_r7_p2_a3_a_case_folded_root_link_beside_an_exact_owned_folder_is_no_output(self) -> None:
+        # r7 pass 2 (adversary ffa8b90b A3): a case-sensitive -RunDir holds an ordinary quiet and a junction Quiet to the input's folder. Quiet was folded into the owned
+        # name quiet and recorded as an output link, so the unrelated input read as inside a runner output (a false alias). Only a link with the owned name exactly, or a
+        # folded one when no root entry has that name, is owned: clear. RED on ffa8b90b.
+        run2 = self.case / "run2"
+        run2.mkdir()
+        made = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(run2), "enable"], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest(f"no per-directory case sensitivity on this host: {made.stdout} {made.stderr}")
+        (run2 / "quiet").mkdir()
+        self._junction(run2 / "Quiet", self.case)
+        self.assertEqual(sorted(p.name for p in run2.iterdir()), ["Quiet", "quiet"])
+        self._assert_skipped(self._run("identity", None, pre=f"$RunDir = '{psq(run2)}'\n"))
+
+    def test_r7_p2_a5_a_sheet_folder_renamed_in_after_the_root_listing_is_no_uninspected_output(self) -> None:
+        # r7 pass 2 (adversary ffa8b90b A5): -SheetCopyDir; ready\ holds alias.png, a hard link of the input. Right after the first held listing of the sheet root, ready is
+        # renamed into it as sheet-review-bachelor-cpu-baseline.png (an owned copy destination). The owned folders were read off a listing taken before the rename and the
+        # later root views only matched names and files: no check inspected the new owned folder: clear. One listing names the owned folders now, and the scan's root
+        # listing refuses an owned folder that appeared after it. RED on ffa8b90b.
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        ready = self.case / "ready"
+        ready.mkdir()
+        os.link(self.spec, ready / "alias.png")
+        dest = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $script:movedIn = $false; $hlA5 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               "    $r = & $hlA5 @PSBoundParameters\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 1) {{ [IO.Directory]::Move('{psq(ready)}', '{psq(dest)}'); $script:movedIn = $true }} }}\n"
+               "    $r }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member movedIn $script:movedIn\n")
+        self.assertTrue(got["movedIn"], got)
+        self.assertTrue((dest / "alias.png").exists())
+        self.assertTrue(got["why"], f"an owned sheet folder renamed in after the root listing hid the alias in it: {got}")
+
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
     def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:
