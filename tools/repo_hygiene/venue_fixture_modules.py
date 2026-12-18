@@ -23,13 +23,18 @@ _CROSS_TREE_MODULE = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'(\.\.\\
 _SIBLING_DATA = re.compile(r"Join-Path\s+\$(?:PSScriptRoot|here)\s+'([A-Za-z0-9_.-]+\.json)'")
 
 
-def sibling_modules(source: Path) -> list[Path]:
+def _text(current: Path, source: Path, source_text: str | None) -> str:
+    """`current`'s text; `source` itself is never read again when the caller already holds its text (CI-FLAKE-VENUE-CLAIM-FIFO-REQUEST-COUNT-1 r5, adversary 973451be A4)."""
+    return source_text if source_text is not None and current == source else current.read_text(encoding="utf-8")
+
+
+def sibling_modules(source: Path, source_text: str | None = None) -> list[Path]:
     """The modules `source` imports from its own directory, transitively (source itself excluded), in first-seen order."""
     found: list[Path] = []
     pending = [source]
     while pending:
         current = pending.pop(0)
-        for name in _SIBLING_IMPORT.findall(current.read_text(encoding="utf-8")):
+        for name in _SIBLING_IMPORT.findall(_text(current, source, source_text)):
             sibling = source.parent / name
             if sibling != source and sibling not in found:
                 found.append(sibling)
@@ -37,20 +42,20 @@ def sibling_modules(source: Path) -> list[Path]:
     return found
 
 
-def cross_tree_modules(source: Path) -> list[str]:
+def cross_tree_modules(source: Path, source_text: str | None = None) -> list[str]:
     """The '..\\<folder>\\<name>.psm1' paths `source` and its siblings import or read, relative to `source`'s folder, in first-seen order."""
     found: list[str] = []
-    for current in [source, *sibling_modules(source)]:
-        for rel in _CROSS_TREE_MODULE.findall(current.read_text(encoding="utf-8")):
+    for current in [source, *sibling_modules(source, source_text)]:
+        for rel in _CROSS_TREE_MODULE.findall(_text(current, source, source_text)):
             if rel not in found:
                 found.append(rel)
     return found
 
 
-def copy_cross_tree_modules(source: Path, dest_dir: Path) -> list[Path]:
+def copy_cross_tree_modules(source: Path, dest_dir: Path, source_text: str | None = None) -> list[Path]:
     """Copy every cross_tree_modules(source) file to the same path relative to `dest_dir` (a '..\\bachelor\\X.psm1' read lands in dest_dir.parent/bachelor). Returns the copies."""
     copies: list[Path] = []
-    for rel in cross_tree_modules(source):
+    for rel in cross_tree_modules(source, source_text):
         parts = rel.split("\\")
         real = source.parent.joinpath(*parts).resolve()
         copy = dest_dir.joinpath(*parts).resolve()
@@ -60,17 +65,18 @@ def copy_cross_tree_modules(source: Path, dest_dir: Path) -> list[Path]:
     return copies
 
 
-def copy_with_siblings(source: Path, dest_dir: Path, text: str | None = None) -> Path:
+def copy_with_siblings(source: Path, dest_dir: Path, text: str | None = None, source_text: str | None = None) -> Path:
     """Copy `source` into `dest_dir` (its text replaced by `text` when given) with every sibling module it imports, byte for byte, and every
-    neighbouring-folder module it reads (copy_cross_tree_modules: written beside `dest_dir`, so give it a dir of its own). Returns the copy of `source`."""
+    neighbouring-folder module it reads (copy_cross_tree_modules: written beside `dest_dir`, so give it a dir of its own). Returns the copy of `source`.
+    source_text: `source`'s text as the caller already read it; with it (and `text`), `source` itself is never opened again."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for sibling in sibling_modules(source):
+    for sibling in sibling_modules(source, source_text):
         shutil.copy2(sibling, dest_dir / sibling.name)
-    for current in [source, *sibling_modules(source)]:   # r13: the data files they read beside themselves, when the source folder has them
-        for name in _SIBLING_DATA.findall(current.read_text(encoding="utf-8")):
+    for current in [source, *sibling_modules(source, source_text)]:   # r13: the data files they read beside themselves, when the source folder has them
+        for name in _SIBLING_DATA.findall(_text(current, source, source_text)):
             if (source.parent / name).is_file() and not (dest_dir / name).exists():
                 shutil.copy2(source.parent / name, dest_dir / name)
-    copy_cross_tree_modules(source, dest_dir)
+    copy_cross_tree_modules(source, dest_dir, source_text)
     copy = dest_dir / source.name
     if text is None:
         shutil.copy2(source, copy)
