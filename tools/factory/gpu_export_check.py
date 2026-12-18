@@ -1,5 +1,6 @@
 """Verify the measured export protocol. No clip access or rendering on the hub."""
 import contextlib
+import ctypes
 import hashlib
 import io
 import math
@@ -29,6 +30,28 @@ def reject_reparse_ancestors(path, label='path'):
     return abs_path
 
 
+def _verify_nt_handle_path(fd, abs_p, label):
+    """Fail closed if the opened Windows handle resolved outside abs_p (e.g. parent junction race)."""
+    import msvcrt
+    handle = msvcrt.get_osfhandle(fd)
+    buf_len = 32768
+    buf = ctypes.create_unicode_buffer(buf_len)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.GetFinalPathNameByHandleW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+    kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+    n = kernel32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0)
+    if n == 0 or n >= buf_len:
+        raise ValueError(f'unverified handle path under {label}: {abs_p}')
+    final = buf.value
+    if final.startswith('\\\\?\\UNC\\'):
+        final = '\\\\' + final[8:]
+    elif final.startswith('\\\\?\\'):
+        final = final[4:]
+    expected = os.path.normcase(os.path.realpath(str(abs_p)))
+    if os.path.normcase(final) != expected:
+        raise ValueError(f'reparse point race under {label}: {abs_p} -> {final}')
+
+
 def read_no_reparse(path, label='path'):
     """Read file bytes without following symlinks or junctions, verifying handle identity after open."""
     p = Path(path)
@@ -36,6 +59,8 @@ def read_no_reparse(path, label='path'):
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
     fd = os.open(abs_p, flags)
     try:
+        if os.name == 'nt':
+            _verify_nt_handle_path(fd, abs_p, label)
         st_fd = os.fstat(fd)
         st_lstat = os.lstat(abs_p)
         if getattr(st_lstat, 'st_file_attributes', 0) & 0x400:
