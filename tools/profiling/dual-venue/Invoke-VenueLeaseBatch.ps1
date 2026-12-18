@@ -1148,9 +1148,12 @@ $script:ClaimRetryRequestWorker = {
         $r = $(if ($S.abandoned -or ($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec)) { [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null; why = 'no claim request was made: its worker started after the wait it was given had ended' } } else { Request-VenueClaim @rq }) } catch { $err = $_.Exception.Message -replace '\s+', ' ' }
     $late = $false
     [Threading.Monitor]::Enter($S.lock)
-    try { $S.decided = $true; $late = $S.abandoned -or ($null -ne $r -and $r.granted -and [DateTime]::UtcNow -ge $A.lateAfterUtc); $S.late = $late; $S.result = $r; $S.error = $err
+    # r2 pass 2 (adversary-0ab96572.json A3): ONE wall-clock sample at the decision, read for both the late cutoff and the wait's answer end, so a clock that recovers between two
+    # reads cannot mark the answer late for one and timely for the other
+    try { $decNowTicks = [DateTime]::UtcNow.Ticks
+        $S.decided = $true; $late = $S.abandoned -or ($null -ne $r -and $r.granted -and $decNowTicks -ge $A.lateAfterUtc.ToUniversalTime().Ticks); $S.late = $late; $S.result = $r; $S.error = $err
         # r2 pass 1 (adversary-b78c2e02.json A4): whether this answer was decided past either end of the caller's wait, read here, at the decision
-        $S.pastEnd = ($A.answerEndUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.answerEndUtcTicks) -or ($null -ne $A.clock -and $null -ne $A.answerEndSec -and $A.clock.Elapsed.TotalSeconds -ge $A.answerEndSec) }
+        $S.pastEnd = ($A.answerEndUtcTicks -gt 0 -and $decNowTicks -ge $A.answerEndUtcTicks) -or ($null -ne $A.clock -and $null -ne $A.answerEndSec -and $A.clock.Elapsed.TotalSeconds -ge $A.answerEndSec) }
     finally { [Threading.Monitor]::Exit($S.lock) }
     if ($late -and $null -ne $r -and $r.granted) { try { $S.release = [string](Release-VenueClaim -Venue $A.request.Venue -Nonce $r.claim.nonce -ClaimDir $A.request.ClaimDir) } catch { $S.release = "THREW $($_.Exception.Message -replace '\s+', ' ')" } }
 }
@@ -1158,15 +1161,17 @@ $script:ClaimRetryRequestWorker = {
 $script:ClaimRetryReleaseWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
+    # r2 pass 1 (adversary-b78c2e02.json A4): an answer produced past either end is marked where it is produced (the finally below), so a wall clock read earlier again later cannot
+    # make it timely. r2 pass 2 (adversary-0ab96572.json A5): a finally around the whole worker, its import included, so an outcome that THROWS past an end is marked late too (the
+    # caller then takes neither the answer nor the throw: no answer, as at its bound)
+    try {
     Import-Module $A.chainModule -Force -DisableNameChecking
     # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 pass 2 A2: nothing is deleted once the caller's wait end has passed by this worker's own reads (the caller then reads no release).
     # r2 (adversary-061458d7.json A1): either end, the absolute one or the caller's stopwatch end (the request worker's rule)
     # r2 pass 1 (adversary-b78c2e02.json A3): and nothing once the caller has given it up (flags.cancel)
     if (($null -ne $A.flags -and $A.flags.cancel) -or ($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec)) { return 'NOT_STARTED' }
-    $answer = Release-VenueClaim -Venue $A.venue -Nonce $A.nonce -ClaimDir $A.claimDir
-    # r2 pass 1 (adversary-b78c2e02.json A4): an answer produced past either end is marked here, when it is produced, so a wall clock read earlier again later cannot make it timely
-    if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true }
-    $answer
+    Release-VenueClaim -Venue $A.venue -Nonce $A.nonce -ClaimDir $A.claimDir
+    } finally { if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true } }
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
@@ -1174,6 +1179,9 @@ $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefu
 $script:GuardWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
+    # r2 pass 2 (adversary-0ab96572.json A5): the late mark (r2 pass 1 A4) is made in a finally around the whole worker, its imports included, so a guard that THROWS past either
+    # end of the caller's wait is marked late too, and the caller takes the cutoff's SHARE_UNREACHABLE, never that throw's LEG_PLAN_INVALID
+    try {
     Import-Module $A.chainModule -Force -DisableNameChecking
     if ($A.runnerModule) { Import-Module $A.runnerModule -Force }
     if ($A.preflightModule) { Import-Module $A.preflightModule -DisableNameChecking }   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg's refusals (Get-LegSpecRefusal, -LegPlan only)
@@ -1200,10 +1208,12 @@ $script:GuardWorker = {
         Set-Variable -Name guardBudget -Value $gbW -Scope Global
     }
     $hit = Get-InputOutputRefusal
-    # r2 pass 1 (adversary-b78c2e02.json A4): a guard that ended past either end of the caller's wait says so here, when it ended (flags.late); the caller then takes no answer
-    if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true }
     # the share reads this worker itself gave up on: the caller adds them to its own count, so Complete-VenueProcess still exits at once
     [pscustomobject]@{ hit = $hit; abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) }
+    } finally {
+        # r2 pass 1 (adversary-b78c2e02.json A4): a guard that ended past either end of the caller's wait says so here, when it ended (flags.late); the caller then takes no answer
+        if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true }
+    }
 }
 
 function Invoke-InputGuard {

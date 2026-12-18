@@ -9434,6 +9434,23 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(d["cancelledIo"], [], f"a worker its caller had given up did its I/O: {d}")
         self.assertEqual((d["requestPastEnd"], d["requestTimely"], d["guardLate"]), (True, True, True), f"an answer produced past the wait's end was not recorded as such: {d}")
 
+    def test_deadline_sliced_wait_adv5_a5_a_worker_that_throws_past_its_end_is_marked_late(self) -> None:
+        # r2 pass 2 (adversary-0ab96572.json A5): the release's and the guard's work THROWS 0.5 s in, past the caller's wait end (0.3 s out). The late mark is made in a finally, so
+        # the caller takes neither the throw (the guard's LEG_PLAN_INVALID) nor an answer. On 0ab96572 the throw skipped the mark. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-adv5-a5-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text(
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [Threading.Thread]::Sleep(500); throw 'the claim share went' }\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($v in '$script:ClaimRetryReleaseWorker', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
+                  "function Get-InputOutputRefusal { [Threading.Thread]::Sleep(500); throw 'the spec share went' }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'; $out = @{{}}; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "$f = [hashtable]::Synchronized(@{ cancel = $false; late = $false }); try { $null = & $script:ClaimRetryReleaseWorker @{ chainModule = $mod; venue = 'bachelor'; nonce = 'n'; claimDir = 'c'; endUtcTicks = [DateTime]::UtcNow.AddSeconds(0.3).Ticks; clock = $sw; clockEndSec = 600.0; flags = $f } } catch { $out.releaseThrew = $true }; $out.releaseLate = [bool]$f.late\n"
+                  "$f = [hashtable]::Synchronized(@{ cancel = $false; late = $false }); try { $null = & $script:GuardWorker @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = @{}; endUtcTicks = [DateTime]::UtcNow.AddSeconds(0.3).Ticks; clock = $sw; clockEndSec = 600.0; flags = $f } } catch { $out.guardThrew = $true }; $out.guardLate = [bool]$f.late\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $out)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual((d.get("releaseThrew"), d.get("guardThrew")), (True, True), d)
+        self.assertEqual((d["releaseLate"], d["guardLate"]), (True, True), f"a worker that threw past its end was not marked late: {d}")
+
     def test_deadline_sliced_wait_adv4_a5_a6_a_retry_request_starts_only_with_the_floor_and_its_cap_counts_from_the_sizing(self) -> None:
         # r2 pass 1 (adversary-b78c2e02.json A5): 2.4 s to -DeadlineUtc, the worker's setup takes 0.6 s (a slow Join-Path): the request would start with 1.8 s left, under the 2 s
         # floor; it is REQUEST_NO_ROOM and nothing is sent. A6: the room's own read stalls 3 s (the wall-clock read seam), the cap is 2 s: the cap counts from before that read, so
