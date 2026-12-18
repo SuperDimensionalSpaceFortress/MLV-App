@@ -9123,6 +9123,65 @@ exit 0
         self.assertRegex(bound, r"public bool Over\(\) \{\s*return Look\(\) <= 0; \}")
         self.assertRegex(bound, r"public int LeftMs\(\) \{\s*double left = Look\(\);")
 
+    def test_legset_planner_r10c_a1_a_look_never_names_an_end_that_is_still_ahead_at_its_last_read_sweep(self) -> None:
+        """RED on 7ca9d1dae (adversary 7ca9d1da A1: the look moved the wall sample on by the WHOLE bracket, time before the wall read included, so ProbeBound(1000, 975,
+        [0,0,0,900,50,0]) answered over and WallFirst at 950 ms with the wall end 25 ms and the cap 50 ms ahead; the loader then latched DEADLINE). Sweep on the scripted
+        timeline (cap 1000 ms, wall end w 900..1100 step 25, look start t1 900..1100 step 25, pauses p1, p2 in {0, 30, 50, 160}; 1296 points): Over true only when an end
+        had passed at the timeline Over answered at, and Over false only when neither had."""
+        cases, meta = [], []
+        for w in range(900, 1101, 25):
+            for t1 in range(900, 1101, 25):
+                for p1 in (0, 30, 50, 160):
+                    for p2 in (0, 30, 50, 160):
+                        cases.append({"cap": 1000, "wallEnd": w, "pauses": [0, 0, 0, t1, p1, p2]})
+                        meta.append((w, t1, p1, p2))
+        cases.append({"cap": 1000, "wallEnd": 975, "pauses": [0, 0, 0, 900, 50, 0]})
+        meta.append((975, 900, 50, 0))
+        rows = self.r10_probe_bound(cases)
+        bad = []
+        for (w, t1, p1, p2), row in zip(meta, rows):
+            over, end = bool(row[0]), int(row[3])
+            passed = w <= end or 1000 <= end
+            if over != passed:
+                bad.append((w, t1, p1, p2, row))
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(cases)} points name an end wrongly")
+
+    def test_legset_planner_r10c_a7_a_host_whose_construction_wrote_an_error_is_refused(self) -> None:
+        """RED on 7ca9d1dae (adversary 7ca9d1da A7: a host whose initialization wrote a NON-terminating error still built, passed the export check and was published,
+        LOADED). The copy writes one error right after its param block: FAILED with DVE_LEGSET_UNREADABLE, nothing published."""
+        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "param([string]$HostFile = '')\n",
+                                   "param([string]$HostFile = '')\nWrite-Error 'host initialization failed' -ErrorAction Continue\n")])
+        got = self.run_host_loader(dv, "-CapSec 30 -NotAfterUtc $null -DelayMs 0")
+        self.assertEqual(got.get("state"), "FAILED", got)
+        self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE "), got)
+        self.assertFalse(got.get("installed"), got)
+
+    def test_legset_planner_r10c_a2_a5_a_cap_first_end_is_latched_and_an_expired_chain_resolves_no_claim_path(self) -> None:
+        """RED on 7ca9d1dae. A2 (adversary 7ca9d1da A2: the loader latched only a DEADLINE the native read saw first; a cap the read saw first was lost to a wall clock
+        moved before the gate's next look, whose projection then named DEADLINE): ReadWithinFrom answers 2 only for a cap end it saw FIRST and 4 when it saw both with no
+        provable order, and the loader latches TIMEOUT on the first. Live: cap 300 ms, no wall end, host held 2 s: rc 2, state TIMEOUT, end TIMEOUT. Structural: the
+        latch (a wall step cannot be scheduled from a test). A5 (7ca9d1da A5: a deadline-ended chain still resolved its claim path for the CHAIN_START line, a git
+        lookup that can stall past the deadline): structural, the claim path is resolved only when the deadline did not end the plan."""
+        host = str(DV / "DvLegSetPlanHost.psm1").replace("'", "''")
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n$b = $null; $er = $null; $id = $null\n"
+                  f"$c = [VenueLegSpecNative]::ReadWithinFrom('{host}', 2000, [Diagnostics.Stopwatch]::GetTimestamp(), [long]300, [long]0, [ref]$b, [ref]$er, [ref]$id)\n"
+                  f"$r = Read-VenueLegSpecBytesWithin -Path '{host}' -BoundSec 0 -DelayMs 2000 -NotAfterUtc $null -StartTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -CapMs 300\n"
+                  "[ordered]@{ c = $c; state = [string]$r.state; end = [string]$r.end } | ConvertTo-Json -Compress\n[Console]::Out.Flush(); [Environment]::Exit(0)")
+        proc = run_pwsh(["-Command", script], timeout=120)
+        lines = [l for l in proc.stdout.strip().splitlines() if l.startswith("{")]
+        got = json.loads(lines[-1]) if lines else {}
+        self.assertEqual((got.get("c"), got.get("state"), got.get("end")), (2, "TIMEOUT", "TIMEOUT"), proc.stdout + proc.stderr)
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("return rc != 2 ? rc : (b.WallFirst ? 3 : (b.CapFirst ? 2 : 4));", text)
+        body = text[text.index(f"function {self.R8_HOST_LOADER} {{"):]
+        body = body[:body.index("\nfunction ", 1)]
+        self.assertRegex(body, r"elseif \(\$state -ceq 'TIMEOUT' -and \[string\]\$read\.end -ceq 'TIMEOUT'\) \{ & \$dvr \{ param\(\$gG\) Close-DvLegSetPlanGate -Gate \$gG -Reason 'TIMEOUT' \} \$gate \}")
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        line = [l for l in chain.splitlines() if l.startswith("$claimForStart = ")]
+        self.assertEqual(len(line), 1, line)
+        self.assertTrue(line[0].startswith("$claimForStart = $(if ($planDeadlineHit) {"), line[0])
+
     def test_legset_planner_r10b_a4_a5_a_host_exporting_an_alias_is_refused_and_a_read_only_caller_function_comes_back_read_only(self) -> None:
         """RED on 0819556b6 (adversary 0819556b A5: a host that also exported an ALIAS named Get-DvLegSetPlanHostPath passed the export check, and the qualified call
         ran the alias; A4: the rollback restored a caller's ReadOnly function as an ordinary one). A host copy that exports such an alias: FAILED, typed, nothing
