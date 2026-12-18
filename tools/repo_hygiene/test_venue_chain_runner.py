@@ -43,8 +43,10 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 SHA = "a" * 40
 MANIFEST = "b" * 64
-CLAIM_ATTEMPT_SLOT = re.compile(r"^\d{6}$")              # one claim request: a file named by its slot number (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER, r3)
-CLAIM_ATTEMPT_VENUE = re.compile(r"^[a-z][a-z-]*$")      # ...holding the venue it requested
+# one claim request: a file named by its slot number (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER, r3) holding the venue it requested; ASCII only and matched
+# whole (r3 pass 6 A5: \d took Unicode digits and $ took a trailing LF), and a venue may start with a digit as VenueChain.psm1 allows
+CLAIM_ATTEMPT_SLOT = re.compile(r"[0-9]{6}", re.ASCII)
+CLAIM_ATTEMPT_VENUE = re.compile(r"[a-z0-9][a-z0-9-]*", re.ASCII)
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
@@ -336,7 +338,6 @@ class VenueFixtureModuleCopyTests(unittest.TestCase):
             self.assertIn("VenueRawJson.psm1", r.stdout + r.stderr)
 
 
-@requires_windows_pwsh
 def runner_relative_data_folders() -> list[str]:
     """The data folders the runner reads beside itself (`Join-Path $here "<folder>\\..."`: today legs and legsets), derived from its text."""
     return sorted(set(re.findall(r'Join-Path \$here "([\w-]+)\\', RUNNER.read_text(encoding="utf-8"))))
@@ -362,6 +363,7 @@ def assert_plan_inputs_copied(tc: unittest.TestCase, runner_copy: Path) -> None:
         tc.assertEqual(files(runner_copy.parent / folder), files(RUNNER.parent / folder), f"the test copy {runner_copy} lacks the runner's {folder}\\ tree")
 
 
+@requires_windows_pwsh   # (r3 pass 6 A1: the r3 helpers go ABOVE this decorator, never between it and the class)
 class VenueChainRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -2751,7 +2753,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
 
     @staticmethod
     def read_claim_attempts(folder: Path) -> list[str]:
-        """The venue of every claim request the counter recorded in `folder`, in request order (slot order).
+        """The venue of every claim request the counter recorded in `folder`, in slot order: the order the requests' atomic CreateNew landed. That is request order for
+        requests that do not overlap; two that overlap are ordered by which one reserved its slot first, not by which one entered Request-VenueClaim first (r3 pass 6 A4).
         r3 (adversary pass 5 A2, A3): raises AssertionError, never a short or reordered list, when the counter could not record a request (a '.failed-*' file beside the
         folder), when the folder is missing or no longer takes a new file, or when a name is not a slot of one contiguous 000000.. sequence."""
         import glob
@@ -2769,8 +2772,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             raise AssertionError(f"the claim-attempt counter folder no longer takes a new file, so a request may have gone unrecorded: {e}") from e
         rows = []
         for p in folder.iterdir():
-            venue = p.read_text(encoding="ascii", errors="replace") if CLAIM_ATTEMPT_SLOT.match(p.name) else ""
-            if not CLAIM_ATTEMPT_VENUE.match(venue):
+            venue = p.read_bytes().decode("ascii", errors="replace") if CLAIM_ATTEMPT_SLOT.fullmatch(p.name) else ""
+            if not CLAIM_ATTEMPT_VENUE.fullmatch(venue):
                 raise AssertionError(f"not a claim-attempt slot (a 6-digit name holding the venue; anything else cannot carry request order): {p.name!r} {venue!r}")
             rows.append((int(p.name), venue))
         rows.sort()
@@ -2893,6 +2896,23 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, out)
         got = self.read_claim_attempts(race)   # raises on a gap or a duplicate slot
         self.assertEqual((len(got), got.count("bachelor"), got.count("ultra-magnus")), (20, 10, 10), got)
+
+    def test_r3_pass6_a5_the_reader_takes_exactly_the_writers_ascii_slot_and_venue(self) -> None:
+        """Adversary pass 6 A5 (introduced minor): the slot regex took Unicode digits (six U+0660 read as slot 0) and the venue regex took a trailing LF ('bachelor\\n'),
+        while a venue the claim module accepts ('1') was refused. The reader now matches ASCII only, whole-string, and takes a venue that starts with a digit."""
+        for label, name, content in (("arabic-indic-digits", "٠" * 6, "bachelor"), ("trailing-lf", "000000", "bachelor\n"), ("upper", "000000", "Bachelor")):
+            with self.subTest(label):
+                d = self.case / f"claim-attempts-bad-{label}"
+                d.mkdir()
+                (d / name).write_bytes(content.encode("utf-8"))
+                with self.assertRaises(AssertionError, msg=f"the reader took a slot the counter never writes: {name!r} {content!r}"):
+                    self.read_claim_attempts(d)
+        mod = self.counter_module_dir()
+        ok = self.case / "claim-attempts-digit-venue"
+        ok.mkdir()
+        r = self.request_claims(mod, ok, ["1", "bachelor"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(ok), ["1", "bachelor"])
 
     def test_r3_a4_the_supplementary_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
         """Adversary pass 5 A4 siblings: this class's mutated_runner and multi_mutated_runner copies hold the runner's legs\\ and legsets\\ trees too."""
