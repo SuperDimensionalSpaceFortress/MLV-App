@@ -5307,6 +5307,76 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         imprecise = sorted(case for case, (scanner, binds, safe) in got.items() if safe and binds and not scanner)
         self.assertEqual((unsound, imprecise), ([], []))
 
+    def test_r16b_a1_literal_paths_to_many_definers_stay_linear(self) -> None:
+        """r16 pass 1 A1 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n modules that each define Probe, and one literal -ModulePath call
+        to Probe per module. Each call is its own one-module candidate set, and its definers were filtered from EVERY module that defines
+        Probe (n x n, moduleNameWork)."""
+        def build(run_dir, size):
+            modules, calls = [], []
+            for k in range(1, max(size, 1) + 1):
+                path = run_dir / f"M{k:04d}.psm1"
+                path.write_text("function Probe {\n    7\n}\n", encoding="utf-8")
+                modules.append(path)
+                if size:
+                    calls.append(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{path}'\n")
+            (run_dir / "src.ps1").write_text("".join(calls) or "Get-Date\n", encoding="utf-8")
+            return modules, [run_dir / "src.ps1"]
+        self.assert_linear({"r16b-a1-literal-paths-many-definers": (build, ("moduleNameWork", "spliceLookupWork"))})
+
+    def test_r16b_a3_an_expression_piped_into_the_stock_out_null_is_discarded_unbound(self) -> None:
+        """r16 pass 1 A3 verbatim: `(Get-Command Get-Date) | Out-Null -OutBuffer:-1` and `... | Out-Null -InputObject 'unused'` discard the
+        value: PowerShell runs `<expression> | Out-Null` (two elements, the stock Out-Null) as a discard and binds no parameter, so a refused
+        argument does not stop it. Sibling: `& Out-Null`. Controls: a command-first pipeline and a three-element pipeline bind Out-Null (the
+        refused -OutBuffer:-1 is a binding problem), and a script's own Out-Null function is not the discard."""
+        rows = {
+            "expr-outbuffer-refused": ("(Get-Command Get-Date) | Out-Null -OutBuffer:-1\n", []),
+            "expr-inputobject": ("(Get-Command Get-Date) | Out-Null -InputObject 'unused'\n", []),
+            "expr-ampersand": ("(Get-Command Get-Date) | & Out-Null -OutBuffer:-1\n", []),
+            "control-command-first": ("Get-Command Get-Date | Out-Null -OutBuffer:-1\n", ["unproven-binding"]),
+            "control-three-elements": ("(Get-Command Get-Date) | Write-Output | Out-Null -OutBuffer:-1\n", ["unproven-binding"]),
+            "control-own-out-null": ("function Out-Null { param([Parameter(ValueFromPipeline)]$x) process { $x } }\n(Get-Command Get-Date) | Out-Null\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r16b-a3-")
+
+    def test_r16b_a4_import_module_with_a_false_passthru_is_no_carrier(self) -> None:
+        """r16 pass 1 A4 verbatim: `Import-Module Microsoft.PowerShell.Management -PassThru:$false` (and `-Pas:$false`) emits no module, so it
+        is no carrier. Sibling: `-PassThru:([int]0)`. Controls: a bare -PassThru, `-PassThru:$null` (the binder reads $null as present: one
+        module is emitted) and `-PassThru:2` are carriers."""
+        rows = {
+            "passthru-false": ("Import-Module Microsoft.PowerShell.Management -PassThru:$false\n", []),
+            "pas-false": ("Import-Module Microsoft.PowerShell.Management -Pas:$false\n", []),
+            "passthru-zero-cast": ("Import-Module Microsoft.PowerShell.Management -PassThru:([int]0)\n", []),
+            "control-passthru": ("Import-Module Microsoft.PowerShell.Management -PassThru\n", ["unproven-binding"]),
+            "control-passthru-null": ("Import-Module Microsoft.PowerShell.Management -PassThru:$null\n", ["unproven-binding"]),
+            "control-passthru-two": ("Import-Module Microsoft.PowerShell.Management -PassThru:2\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r16b-a4-")
+
+    def test_r16b_a4_a_switch_proven_false_agrees_with_the_binder(self) -> None:
+        """Differential (the binder is the oracle): generated -PassThru values on `Import-Module Microsoft.PowerShell.Utility -PassThru:<value>`.
+        Test-SwitchValueProvenFalse true must mean the command emits nothing (soundness); a value the safe evaluator reads on which the
+        command emits nothing (and does not fail) must be proven false (precision)."""
+        types = ["bool", "int", "long", "double", "decimal", "byte", "sbyte", "int16", "uint64", "single", "char", "string", "bigint"]
+        values = ["0", "1", "-1", "'0'", "''"]
+        cases = [f"([{t}]{v})" for t in types for v in values] + [f"(- ([{t}]0))" for t in types]
+        cases += ["$true", "$false", "$null", "($false)", "0", "1", "(- 0)", "(0.0)", "(0d)", "'x'", "(1n)", "@(0)", "(0, 0)"]
+        script = self.scanner_function_script(["Test-SwitchValueProvenFalse", "Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-GroupedOperand"]) + (
+            "$out = [ordered]@{}\n"
+            f"foreach ($case in (ConvertFrom-Json '{json.dumps(cases).replace(chr(39), chr(39) * 2)}')) {{\n"
+            "  $text = \"Import-Module Microsoft.PowerShell.Utility -PassThru:$case\"\n"
+            "  $t = $null; $e = $null\n"
+            "  $cmd = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$t, [ref]$e).Find({ param($x) $x -is [System.Management.Automation.Language.CommandParameterAst] -and $x.ParameterName -eq 'PassThru' }, $true)\n"
+            "  $safe = $true; try { $null = $cmd.Argument.SafeGetValue() } catch { $safe = $false }\n"
+            "  $emitted = -1; try { $emitted = @(& ([scriptblock]::Create($text))).Count } catch { $emitted = -1 }\n"
+            "  $out[$case] = @([bool](Test-SwitchValueProvenFalse $cmd.Argument), $emitted, $safe)\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r16b-a4p-"))
+        self.assertEqual(len(got), len(cases))
+        unsound = sorted(case for case, (scanner, emitted, _) in got.items() if scanner and emitted >= 1)
+        imprecise = sorted(case for case, (scanner, emitted, safe) in got.items() if safe and emitted == 0 and not scanner)
+        self.assertEqual((unsound, imprecise), ([], []))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
