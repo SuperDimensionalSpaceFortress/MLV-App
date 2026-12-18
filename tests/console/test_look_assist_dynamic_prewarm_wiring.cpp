@@ -377,8 +377,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool playing = ui->actionPlay->isChecked();")));
     ASSERT_TRUE(staleAction.capturedStart() > prewarm.indexOf(QStringLiteral("const bool keysDeferredStart")));
     // r7 pass on 675a9352, A2: the digest store, then the record's append, after the slice's completion unit.
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the digest is stored there only when no build of the pass is left on the worker;
+    // otherwise the pass waits for the installs (InstallWait, settled by installDynamicGpuConfigBuilds).
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
-        "if\\( step\\.passComplete \\)\\s*\\{\\s*m_dynamicGpuConfigCachePrewarmedDigest = [^;]*;\\s*\\}\\s*"
+        "if\\( step\\.passComplete \\)\\s*\\{\\s*"
+        "if\\( m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, m_dynamicGpuConfigCacheEpoch \\) == 0 \\)\\s*\\{\\s*"
+        "m_dynamicGpuConfigCachePrewarmedDigest = [^;]*;\\s*\\}\\s*"
+        "else\\s*\\{\\s*m_dynamicGpuConfigInstallWait\\.begin\\([^;]*\\);\\s*\\}\\s*\\}\\s*"
         "logDynamicGpuConfigPrewarmPasses\\( step\\.endedPasses \\);"))));
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest"))));
     ASSERT_FALSE(prewarm.contains(QStringLiteral("for( int f = 0;")));
@@ -584,6 +589,101 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(admit < cacheBody.indexOf(QStringLiteral("processingCloneForRenderOverride(")));
     // The counter has no other writer that could stamp a walk entry from it.
     ASSERT_EQ(2, static_cast<int>(cacheBody.count(QStringLiteral("m_dynamicGpuConfigCacheUseCounter"))));
+
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the entry build off the GUI thread while Play is checked.
+    // (1) The lookup installs the worker's finished entries before its hit loop, and the build tail (clone, setters, config) is
+    // reached only when Play is unchecked: the Play-checked branch submits and returns before the clone.
+    const int installAt = cacheBody.indexOf(QStringLiteral("installDynamicGpuConfigBuilds( baseGen );"));
+    const int hitLoop = cacheBody.indexOf(QStringLiteral("for( DynamicGpuConfigCacheEntry &entry : m_dynamicGpuConfigCache )"));
+    ASSERT_TRUE(installAt > 0);
+    ASSERT_TRUE(hitLoop > installAt);
+    const QRegularExpressionMatch playingBranch = QRegularExpression(QStringLiteral(
+        "if\\( ui->actionPlay->isChecked\\(\\) \\)\\s*\\{(.*?)\\n    \\}\\n"),
+        QRegularExpression::DotMatchesEverythingOption).match(cacheBody);
+    ASSERT_TRUE(playingBranch.hasMatch());
+    const QString playingCode = playingBranch.captured(1);
+    ASSERT_TRUE(playingCode.contains(QStringLiteral("submitDynamicGpuConfigBuild( job, walkStamp == 0 );")));
+    ASSERT_TRUE(playingCode.contains(QStringLiteral("job.epoch = m_dynamicGpuConfigCacheEpoch;")));
+    ASSERT_TRUE(playingCode.contains(QStringLiteral("job.walkStamp = walkStamp;")));
+    ASSERT_TRUE(playingCode.trimmed().endsWith(QStringLiteral("return nullptr;")));
+    ASSERT_FALSE(playingCode.contains(QStringLiteral("processingCloneForRenderOverride(")));
+    ASSERT_FALSE(playingCode.contains(QStringLiteral("gpuPreviewProcessingBuildConfig(")));
+    ASSERT_FALSE(playingCode.contains(QStringLiteral("processingSetExposureStops(")));
+    const int cloneAt = cacheBody.indexOf(QStringLiteral("processingCloneForRenderOverride("));
+    ASSERT_TRUE(playingBranch.capturedEnd() < cloneAt);
+    ASSERT_TRUE(admit < playingBranch.capturedStart());
+    ASSERT_EQ(1, static_cast<int>(cacheBody.count(QStringLiteral("gpuPreviewProcessingBuildConfig("))));
+    // (2) The miss path: a render miss is served the held entry of the same base generation (never a build), the held tuple is
+    // set by render hits only.
+    ASSERT_TRUE(playingCode.contains(QStringLiteral(
+        "if( m_dynamicGpuConfigHeldValid && m_dynamicGpuConfigHeldGen == baseGen )")));
+    ASSERT_TRUE(playingCode.contains(QStringLiteral("++m_dynamicGpuConfigHeldServed;")));
+    ASSERT_TRUE(cacheBody.contains(QRegularExpression(QStringLiteral(
+        "if\\( walkStamp == 0 \\)\\s*\\{[^}]*m_dynamicGpuConfigHeldValid = true;\\s*\\}\\s*return &entry;"))));
+    // (3) The worker builds only from the job's snapshot and touches nothing of MainWindow but the queue; the snapshot is
+    // re-taken when the base generation or the cache epoch moves.
+    const QString submitBody = prewarmWiringBody(source,
+        QStringLiteral("void MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front )"),
+        QStringLiteral("void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )"));
+    ASSERT_FALSE(submitBody.isEmpty());
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildThread = std::thread( [queue]() {")));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("processingObject_t *rawClone = processingCloneForRenderOverride( source.get() );")));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildSnapshotGen != job.baseGen")));
+    ASSERT_TRUE(submitBody.contains(QStringLiteral("m_dynamicGpuConfigBuildSnapshotEpoch != job.epoch")));
+    {
+        const int lambdaAt = submitBody.indexOf(QStringLiteral("std::thread( [queue]() {"));
+        const int lambdaEnd = submitBody.indexOf(QStringLiteral("m_dynamicGpuConfigBuildQueue.submit( job, m_dynamicGpuConfigBuildSnapshot, front );"));
+        ASSERT_TRUE(lambdaAt > 0 && lambdaEnd > lambdaAt);
+        const QString workerCode = submitBody.mid(lambdaAt, lambdaEnd - lambdaAt);
+        ASSERT_FALSE(workerCode.contains(QStringLiteral("m_pProcessingObject")));
+        ASSERT_FALSE(workerCode.contains(QStringLiteral("this")));
+        ASSERT_FALSE(workerCode.contains(QStringLiteral("logInteractionEvent(")));
+        ASSERT_TRUE(workerCode.contains(QStringLiteral("while( queue->waitTake( work, source ) )")));
+    }
+    // (4) The install goes through the shared install rules and settles the digest wait.
+    const QString installBody = prewarmWiringBody(source,
+        QStringLiteral("void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen )"),
+        QStringLiteral("void MainWindow::stopDynamicGpuConfigBuildWorker( void )"));
+    ASSERT_FALSE(installBody.isEmpty());
+    ASSERT_TRUE(installBody.contains(QStringLiteral("m_dynamicGpuConfigBuildQueue.drain( baseGen, epoch,")));
+    ASSERT_TRUE(installBody.contains(QStringLiteral("dynamic_prewarm::installEntry( m_dynamicGpuConfigCache, kDynamicGpuConfigCacheCapacity,")));
+    ASSERT_TRUE(installBody.contains(QStringLiteral("m_dynamicGpuConfigInstallWait.settle(")));
+    // (5) The worker is stopped and joined before the processing objects are freed, and before the record flush and the clip free.
+    const QString stopBody = prewarmWiringBody(source,
+        QStringLiteral("void MainWindow::stopDynamicGpuConfigBuildWorker( void )"),
+        QStringLiteral("void MainWindow::logDynamicGpuConfigPrewarmPasses("));
+    ASSERT_TRUE(stopBody.indexOf(QStringLiteral("m_dynamicGpuConfigBuildQueue.stop();"))
+                < stopBody.indexOf(QStringLiteral("m_dynamicGpuConfigBuildThread.join();")));
+    const QString dtorBody = prewarmWiringBody(source, QStringLiteral("MainWindow::~MainWindow()"),
+        QStringLiteral("freeProcessingObject( m_pProcessingObject );"));
+    ASSERT_EQ(1, static_cast<int>(dtorBody.count(QStringLiteral("stopDynamicGpuConfigBuildWorker();"))));
+    ASSERT_TRUE(dtorBody.indexOf(QStringLiteral("stopDynamicGpuConfigBuildWorker();"))
+                < dtorBody.indexOf(QStringLiteral("flushDynamicGpuConfigPrewarmRecords();")));
+    ASSERT_TRUE(dtorBody.indexOf(QStringLiteral("stopDynamicGpuConfigBuildWorker();"))
+                < dtorBody.indexOf(QStringLiteral("freeActiveMlvObjectAfterLifecycleBarrier(")));
+    // (5b) Each lifecycle end of the cache (clip free, New Session, receipt reset: the clears followed by an abandon) cancels the
+    // worker's queue right after its epoch bump, so no build outlives the clip, the session or the curve.
+    {
+        int lifecycleClears = 0;
+        for (const QString & file : {QStringLiteral("platform/qt/MainWindow.cpp"), QStringLiteral("platform/qt/MainWindow.h")}) {
+            const QString text = readPrewarmWiringFile(file);
+            QRegularExpressionMatchIterator it = QRegularExpression(QStringLiteral(
+                "\\bm_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*"
+                "(m_dynamicGpuConfigBuildQueue\\.cancel\\(\\);\\s*)?abandonDynamicGpuConfigPrewarmPass\\(\\);")).globalMatch(text);
+            while (it.hasNext()) {
+                ASSERT_FALSE(it.next().captured(1).isEmpty());
+                ++lifecycleClears;
+            }
+        }
+        ASSERT_EQ(3, lifecycleClears);
+    }
+    // (6) The prewarm installs before it decides, waits instead of walking again, and the record gains only trailing fields.
+    ASSERT_TRUE(prewarm.contains(QStringLiteral("if( !staleBase ) installDynamicGpuConfigBuilds( baseGen );")));
+    ASSERT_TRUE(prewarm.contains(QStringLiteral(
+        "|| m_dynamicGpuConfigInstallWait.waiting( curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL ) )")));
+    ASSERT_TRUE(literalSource.contains(QRegularExpression(QStringLiteral(
+        "\"site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8\"\\s*"
+        "\" worker=1 gui_ms=%9 worker_ms=%10 held=%11\"\\)"))));
 }
 
 TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
@@ -613,7 +713,8 @@ TEST(LookAssistDynamic, PrewarmEveryDynamicCacheClearBumpsTheEpoch)
     ASSERT_FALSE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp")).contains(QStringLiteral("abandonDynamicGpuConfigPrewarmPass( false )")));
     ASSERT_FALSE(readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.h")).contains(QStringLiteral("abandonDynamicGpuConfigPrewarmPass( false )")));
     const QRegularExpression clearAndAbandonRe(QStringLiteral(
-        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);"));
+        "m_dynamicGpuConfigCache\\.clear\\(\\);\\s*\\+\\+m_dynamicGpuConfigCacheEpoch;\\s*"
+        "m_dynamicGpuConfigBuildQueue\\.cancel\\(\\);\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);"));
     int abandoningClears = 0;
     for (const QString & file : files) {
         QRegularExpressionMatchIterator it = clearAndAbandonRe.globalMatch(readPrewarmWiringFile(file));

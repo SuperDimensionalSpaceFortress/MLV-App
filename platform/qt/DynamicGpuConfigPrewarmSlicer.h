@@ -18,9 +18,13 @@
 // Qt-free (std only) with an injectable clock and build callback, so tests/console can drive it with a fake clock.
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -624,6 +628,270 @@ private:
     int m_nextFrame = 0;
     std::vector<uint64_t> m_seen; // the keys the pass in progress visited, in walk order (storage kept across passes)
     PassStats m_stats;
+};
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the entry build runs off the GUI thread while Play is checked.
+// One entry build (clone the processing object, set exposure and white balance, build the GPU config) cost ~68 ms on the venue
+// (r1 head legs: prewarm built=12 total_ms=819.840), more than the whole GUI budget, so no slicing of the walk could keep a
+// playing GUI call under it. While Play is checked the GUI thread does not build: a miss submits a BuildJob to ONE worker
+// (MainWindow owns it), which builds from an immutable snapshot of the processing object (taken once per base generation and
+// cache epoch, carried by the job), and the GUI thread installs the finished entries on its next prewarm call or render lookup
+// (drain), under the install rules of a synchronous build (installEntry). A result whose base generation or cache epoch moved
+// since its submit is dropped, never installed; so is every queued job of another identity. Not playing (paused, Stop,
+// export), every lookup still builds synchronously and exactly, as before.
+struct BuildJob
+{
+    Tuple tuple;
+    uint64_t baseGen = 0;
+    uint64_t epoch = 0;
+    uint64_t walkStamp = 0; // != 0: a prewarm walk build, ranked by its walk stamp; 0: a render miss (next counter value)
+};
+
+inline bool sameBuild( const BuildJob &a, const BuildJob &b )
+{
+    return a.tuple == b.tuple && a.baseGen == b.baseGen && a.epoch == b.epoch;
+}
+
+template <typename Source, typename Payload>
+class AsyncBuildQueue
+{
+public:
+    using SourcePtr = std::shared_ptr<const Source>;
+    struct Done
+    {
+        BuildJob job;
+        Payload payload;
+        double workerMs = 0.0;
+    };
+
+    // GUI thread. Queues job (built from source) unless the same build (tuple, base generation, epoch) is already queued, in
+    // flight, or finished and not installed yet. front=true (a render miss: the frame on screen wants it) puts it, or its queued
+    // copy, first. Returns true when the job was newly queued.
+    bool submit( const BuildJob &job, const SourcePtr &source, bool front )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( m_stopped ) return false;
+        if( m_inFlight && sameBuild( m_current, job ) ) return false;
+        for( const Done &d : m_done )
+        {
+            if( sameBuild( d.job, job ) ) return false;
+        }
+        for( auto it = m_queue.begin(); it != m_queue.end(); ++it )
+        {
+            if( !sameBuild( it->job, job ) ) continue;
+            if( front && it != m_queue.begin() )
+            {
+                Queued kept = *it;
+                m_queue.erase( it );
+                m_queue.push_front( std::move( kept ) );
+            }
+            return false;
+        }
+        Queued q;
+        q.job = job;
+        q.source = source;
+        if( front ) m_queue.push_front( std::move( q ) );
+        else m_queue.push_back( std::move( q ) );
+        m_cv.notify_one();
+        return true;
+    }
+
+    // Worker side, non-blocking (the tests drive the worker with it): the next job, now in flight.
+    bool take( BuildJob &job, SourcePtr &source )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        return takeLocked( job, source );
+    }
+    // Worker side, blocking (the production worker loop): waits for a job; false once stop() was called.
+    bool waitTake( BuildJob &job, SourcePtr &source )
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        m_cv.wait( lock, [this]() { return m_stopped || !m_queue.empty(); } );
+        return takeLocked( job, source );
+    }
+    // Worker side: the result of the job in flight. After stop() it is dropped.
+    void finish( Payload payload, double workerMs )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( !m_inFlight ) return;
+        m_inFlight = false;
+        m_workerMs += workerMs;
+        if( m_stopped ) return;
+        Done d;
+        d.job = m_current;
+        d.payload = std::move( payload );
+        d.workerMs = workerMs;
+        m_done.push_back( std::move( d ) );
+    }
+
+    // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
+    // this identity to install( job, payload ), in finish order; the others are dropped (their payload is freed here). Returns
+    // how many went to install.
+    template <typename Install>
+    size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install )
+    {
+        std::deque<Done> done;
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_queue.erase( std::remove_if( m_queue.begin(), m_queue.end(),
+                                           [baseGen, epoch]( const Queued &q ) {
+                                               return q.job.baseGen != baseGen || q.job.epoch != epoch;
+                                           } ),
+                           m_queue.end() );
+            done.swap( m_done );
+        }
+        size_t handed = 0;
+        for( Done &d : done )
+        {
+            if( d.job.baseGen != baseGen || d.job.epoch != epoch ) continue;
+            install( d.job, std::move( d.payload ) );
+            ++handed;
+        }
+        return handed;
+    }
+
+    // Builds of (baseGen, epoch) not installed yet: queued, in flight, or finished and waiting for drain.
+    size_t outstanding( uint64_t baseGen, uint64_t epoch ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        size_t n = 0;
+        for( const Queued &q : m_queue )
+        {
+            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
+        }
+        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
+        for( const Done &d : m_done )
+        {
+            if( d.job.baseGen == baseGen && d.job.epoch == epoch ) ++n;
+        }
+        return n;
+    }
+
+    // Drops every queued job and every finished result (a lifecycle end of the cache: clip free, New Session, receipt reset).
+    // The job in flight finishes and is dropped by the next drain (its epoch moved). Later submits are accepted.
+    void cancel( void )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_queue.clear();
+        m_done.clear();
+    }
+
+    // Drops every queued job and every finished result and refuses later submits; the job in flight is dropped when it finishes.
+    // The owner calls it, then joins the worker (waitTake returns false), before freeing what the worker could still use.
+    void stop( void )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_stopped = true;
+        m_queue.clear();
+        m_done.clear();
+        m_cv.notify_all();
+    }
+
+    // Worker time of the jobs finished since the last call (telemetry), then zero.
+    double takeWorkerMs( void )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        const double ms = m_workerMs;
+        m_workerMs = 0.0;
+        return ms;
+    }
+
+private:
+    struct Queued
+    {
+        BuildJob job;
+        SourcePtr source;
+    };
+
+    bool takeLocked( BuildJob &job, SourcePtr &source )
+    {
+        if( m_stopped || m_queue.empty() ) return false;
+        job = m_queue.front().job;
+        source = std::move( m_queue.front().source );
+        m_queue.pop_front();
+        m_current = job;
+        m_inFlight = true;
+        return true;
+    }
+
+    mutable std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<Queued> m_queue;
+    std::deque<Done> m_done;
+    BuildJob m_current;
+    bool m_inFlight = false;
+    bool m_stopped = false;
+    double m_workerMs = 0.0;
+};
+
+// The install rules of a worker result, the same as the tail of a synchronous build in MainWindow::dynamicOverrideCacheEntry:
+// a key already resident keeps its entry (the duplicate is dropped); a prewarm result (walkStamp != 0) on a full cache is
+// installed only when admitsBuild; it takes its walk stamp, a render result the next counter value; a full cache replaces its
+// smallest stamp. Entry has baseConfigGen, exposure, temperature, tint and lastUse. Returns the installed (or resident) entry,
+// or nullptr when the rules refused it.
+template <typename Entry>
+Entry *installEntry( std::vector<Entry> &cache, size_t capacity, Entry &&entry, uint64_t walkStamp, uint64_t &useCounter )
+{
+    for( Entry &resident : cache )
+    {
+        if( resident.baseConfigGen == entry.baseConfigGen && resident.exposure == entry.exposure
+         && resident.temperature == entry.temperature && resident.tint == entry.tint )
+        {
+            return &resident;
+        }
+    }
+    const auto smallest = std::min_element( cache.begin(), cache.end(),
+                                            []( const Entry &a, const Entry &b ) { return a.lastUse < b.lastUse; } );
+    if( cache.size() >= capacity && smallest != cache.end()
+     && !admitsBuild( cache.size(), capacity, smallest->lastUse, walkStamp ) )
+    {
+        return nullptr;
+    }
+    entry.lastUse = walkStamp != 0 ? walkStamp : ++useCounter;
+    if( cache.size() < capacity || smallest == cache.end() )
+    {
+        cache.push_back( std::move( entry ) );
+        return &cache.back();
+    }
+    *smallest = std::move( entry );
+    return &( *smallest );
+}
+
+// A pass that completed while some of its builds were still on the worker records its prewarmed digest only once every one of
+// them is installed (or refused by the install rules): begin() at the completion, settle() after each drain. A move of the base
+// generation or the cache epoch ends the wait without a digest (those builds are dropped; the next pass walks again).
+class InstallWait
+{
+public:
+    void begin( uint64_t digest, uint64_t baseGen, uint64_t epoch )
+    {
+        m_active = true;
+        m_digest = digest;
+        m_baseGen = baseGen;
+        m_epoch = epoch;
+    }
+    bool waiting( uint64_t digest ) const { return m_active && m_digest == digest; }
+    // True once: the builds of the pass are all installed; the caller records digest() now.
+    bool settle( size_t outstanding, uint64_t baseGen, uint64_t epoch )
+    {
+        if( !m_active ) return false;
+        if( baseGen != m_baseGen || epoch != m_epoch )
+        {
+            m_active = false;
+            return false;
+        }
+        if( outstanding != 0 ) return false;
+        m_active = false;
+        return true;
+    }
+    void drop( void ) { m_active = false; }
+    uint64_t digest( void ) const { return m_digest; }
+
+private:
+    bool m_active = false;
+    uint64_t m_digest = 0;
+    uint64_t m_baseGen = 0;
+    uint64_t m_epoch = 0;
 };
 
 } // namespace dynamic_prewarm

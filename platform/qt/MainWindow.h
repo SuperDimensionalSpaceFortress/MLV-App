@@ -1366,6 +1366,7 @@ private:
         m_activeDynamicLookReceipt = nullptr;
         m_dynamicGpuConfigCache.clear();
         ++m_dynamicGpuConfigCacheEpoch;
+        m_dynamicGpuConfigBuildQueue.cancel(); // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: no worker build outlives the receipt's curve
         abandonDynamicGpuConfigPrewarmPass();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
@@ -2298,6 +2299,33 @@ private:
     // call included (dynamic_prewarm::WalkStampReservation; adversary r5 pass on 5494a06f, A1 and on afae30e5, A2). walkStamp != 0
     // marks a prewarm lookup.
     dynamic_prewarm::WalkStampReservation m_dynamicGpuConfigPrewarmStart;
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: while Play is checked no entry is built on the GUI thread. A miss is submitted to ONE
+    // worker that builds from an immutable snapshot of the processing object (taken once per base generation and cache epoch,
+    // carried by each job), and the GUI thread installs the finished entries on its next prewarm call or render lookup
+    // (installDynamicGpuConfigBuilds) under the install rules of a synchronous build; a result of another base generation or
+    // epoch is dropped. A render miss is served the entry the last render lookup applied under the same base generation (held),
+    // never a GUI-thread build. A pass whose builds are still on the worker records its prewarmed digest once they are all
+    // installed (m_dynamicGpuConfigInstallWait). Paused, Stop and export lookups stay synchronous and exact. The destructor stops
+    // and joins the worker before the processing objects are freed.
+    struct DynamicGpuConfigBuildPayload
+    {
+        GpuPreviewProcessingConfig config;
+        QString reason;
+        std::shared_ptr<processingObject_t> processingClone;
+    };
+    dynamic_prewarm::AsyncBuildQueue<processingObject_t, DynamicGpuConfigBuildPayload> m_dynamicGpuConfigBuildQueue;
+    std::thread m_dynamicGpuConfigBuildThread;
+    std::shared_ptr<const processingObject_t> m_dynamicGpuConfigBuildSnapshot;
+    uint64_t m_dynamicGpuConfigBuildSnapshotGen = 0;
+    uint64_t m_dynamicGpuConfigBuildSnapshotEpoch = 0;
+    dynamic_prewarm::InstallWait m_dynamicGpuConfigInstallWait;
+    dynamic_prewarm::Tuple m_dynamicGpuConfigHeldTuple;
+    uint64_t m_dynamicGpuConfigHeldGen = 0;
+    bool m_dynamicGpuConfigHeldValid = false;
+    int m_dynamicGpuConfigHeldServed = 0; // render misses served the held entry since the last prewarm record (telemetry)
+    void submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
+    void installDynamicGpuConfigBuilds( uint64_t baseGen );
+    void stopDynamicGpuConfigBuildWorker( void );
     const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
         int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0 );
     void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
