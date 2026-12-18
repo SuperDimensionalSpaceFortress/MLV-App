@@ -884,7 +884,34 @@ function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
     # anchor is read off one handle (Get-DirectoryAnchor).
     # r4 (adversary af5c3aff A2): a folder or entry may count as gone only by its OWN anchor read failing not-found with nothing at its name (Get-AnchorState 'gone'): a read
     # that was denied stays a denial (lost) though the name is gone by a later look, as the name's own failure is judged (Test-GoneError first).
-    if (-not ((Test-GoneError $ErrorRecord) -and (Test-NothingAtName $Name))) { return $false }
+    if (-not (Test-GoneError $ErrorRecord)) { return $false }
+    # r4 pass 2 (adversary e19acf3a A1): the rest of the decision is made while the folder the name was listed from is HELD and is still the folder listed, so no decoy can stand
+    # in for it during the absence check and be put back before the anchor checks. A home folder that will not hold refuses, unless nothing is at its name (then the folder
+    # itself is gone, and the anchors below decide as before).
+    $homeAt = Get-ListedHome $Name $Scope
+    $held = $null
+    if ($homeAt) {
+        try { $hk = ''; $hp = ''; $held = [VenueLeaseBatchFinalPath]::Hold([IO.Path]::GetFullPath([string]$homeAt.name), [ref]$hk, [ref]$hp) } catch {
+            if (-not ((Test-GoneError $_) -and (Test-NothingAtName ([string]$homeAt.name)))) { return $false }
+        }
+        if ($held -and $homeAt.key -and $hk -cne [string]$homeAt.key) { $held.Dispose(); return $false }
+    }
+    try { Test-ListedGoneHeld $Name $Scope } finally { if ($held) { $held.Dispose() } }
+}
+
+function Get-ListedHome([string]$Name, $Scope) {
+    # r4 pass 2 (adversary e19acf3a A1): the anchor of the folder $Name was listed from: the folder record its listing gave it, else the keep anchor whose physical path is its
+    # parent (a zone root's own names). $null when neither names it (a link's target: its entry and top decide).
+    if ($null -eq $Scope) { return $null }
+    if ($null -ne $Scope.folder) { return $Scope.folder }
+    $parent = Remove-TrailingSeparator ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Name)))
+    foreach ($k in @($Scope.keep)) { if ($null -ne $k -and $k.phys -and [string]::Equals($parent, (Remove-TrailingSeparator ([string]$k.phys)), [StringComparison]::OrdinalIgnoreCase)) { return $k } }
+    $null
+}
+
+function Test-ListedGoneHeld([string]$Name, $Scope) {
+    # Test-ListedGone's checks once its home folder is held: nothing at the name now, then every anchor of the scope
+    if (-not (Test-NothingAtName $Name)) { return $false }
     if ($null -eq $Scope) { return $true }
     foreach ($k in @($Scope.keep)) { if ($null -ne $k -and (Get-AnchorState $k) -cne 'there') { return $false } }
     for ($f = $Scope.folder; $null -ne $f -and -not $f.isTop; $f = $f.parent) {
@@ -1295,7 +1322,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)

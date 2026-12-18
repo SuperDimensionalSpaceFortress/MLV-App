@@ -706,7 +706,7 @@ PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenize
 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r2 pass 3 (adversary 3c2c703d A8): the functions Get-RunDirOutputRefusal calls that $script:GuardWorkerFunctions also names. A fixture that
 # builds the runner's guard worker (Invoke-InputGuard copies every listed function into the worker by name) must define them, or the worker cannot be built.
 VANISHED_NAME_WORKER_FUNCTIONS = ("'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', "
-                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing'")
+                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld'")
 
 
 def psq(value: object) -> str:
@@ -12080,7 +12080,7 @@ class VanishedNameZoneTests(unittest.TestCase):
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
             "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Get-DirectoryAnchor", "New-ListedScope", "New-ListedAnchor", "Get-AnchorState",
-            "Get-HeldListing")
+            "Get-HeldListing", "Get-ListedHome", "Test-ListedGoneHeld")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12565,7 +12565,7 @@ class VanishedNameZoneTests(unittest.TestCase):
         got = self._run("identity", deep, (deep,), pre=pre, post=post)
         self.assertTrue(got["anchorDenied"], got)
         self._assert_unresolved(got)
-        (sub).mkdir()
+        sub.mkdir(exist_ok=True)   # (r4 pass 2: the held home folder cannot be removed, so the injected delete may leave it)
         deep.write_text("d", encoding="utf-8")
         dest = self._run("identity", deep, (deep,), dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
         self.assertTrue(dest["anchorDenied"], dest)
@@ -12585,6 +12585,39 @@ class VanishedNameZoneTests(unittest.TestCase):
         ps = (f"[IO.File]::Delete('{psq(self.run_dir / 'batch-01.json')}'); [IO.Directory]::Move('{psq(self.run_dir)}', '{psq(renamed)}'); "
               f"$null = New-Item -ItemType Junction -Path '{psq(self.run_dir)}' -Target '{psq(renamed)}'")
         self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\run\\batch-01.json", ps)))
+
+    def _decoy_for_the_gone_check(self, tag: str) -> tuple[str, str]:
+        # a `pre` and `post`: right before quiet\alias.json's identity read, quiet is swapped for an EMPTY decoy (the read and the absence check see nothing); at the next anchor
+        # read the original is put back, so every anchor sees the folder listed
+        quiet = self.run_dir / "quiet"
+        decoy = self.case / f"decoy-{tag}"
+        decoy.mkdir()
+        old, back = self.case / f"orig-{tag}", self.case / f"back-{tag}"
+        pre = ("$script:decoyIn = $false; $script:restored = $false; $anchor6 = ${function:Get-DirectoryAnchor}\n"
+               "function Get-DirectoryAnchor([string]$Path) { if ($script:decoyIn -and -not $script:restored) { $script:restored = $true; "
+               f"[IO.Directory]::Move('{psq(quiet)}', '{psq(back)}'); [IO.Directory]::Move('{psq(old)}', '{psq(quiet)}') }}; & $anchor6 $Path }}\n"
+               + self._on_first("identity", "*\\quiet\\alias.json",
+                                f"[IO.Directory]::Move('{psq(quiet)}', '{psq(old)}'); [IO.Directory]::Move('{psq(decoy)}', '{psq(quiet)}'); $script:decoyIn = $true"))
+        post = "$out | Add-Member decoyIn $script:decoyIn\n"
+        return pre, post
+
+    def test_r4_p2_a1_a_decoy_standing_in_for_the_absence_check_and_put_back_before_the_anchors_hides_no_alias(self) -> None:
+        # r4 pass 2 (adversary e19acf3a A1): after the held listing returns quiet\alias.json (a hard link of the input), quiet is swapped for an empty decoy for alias.json's failed
+        # read and absence check, then put back before the anchor checks. Every anchor saw the folder listed, so alias.json was skipped: clear (folder destination: write
+        # permitted). The absence is judged while the listed folder is HELD and still the one listed: the decoy is another folder, refused. RED on e19acf3a.
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._decoy_for_the_gone_check("scan")
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertTrue(got["decoyIn"], got)
+        self.assertTrue(got["why"], f"a decoy that stood in for the absence check hid the alias: {got}")
+        shutil.rmtree(self.case / "back-scan", ignore_errors=True)
+        if (self.case / "orig-scan").exists():   # the guard refused before any anchor read put the original back
+            shutil.rmtree(self.run_dir / "quiet")
+            shutil.move(str(self.case / "orig-scan"), str(self.run_dir / "quiet"))
+        pre, post = self._decoy_for_the_gone_check("dest")
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertTrue(dest["decoyIn"], dest)
+        self.assertTrue(dest["why"], f"a decoy that stood in for the absence check let a write into a folder holding an alias: {dest}")
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
