@@ -8,6 +8,8 @@
 #include "Updater.h"
 #include <QByteArray>
 #include <QCollator>
+#include <QCoreApplication>
+#include <QDebug>
 
 static const auto naturalSortQstringComparator = [](const QString& l, const QString& r) {
     static QCollator collator;
@@ -16,77 +18,123 @@ static const auto naturalSortQstringComparator = [](const QString& l, const QStr
     return collator.compare(l, r) == -1;
 };
 
-Updater::Updater(QObject *parent, QUrl url, QString version)
+Updater::Updater(QObject *parent,
+                 QUrl url,
+                 QString version,
+                 QNetworkAccessManager *externalManager,
+                 const QString &releasesFilePath)
     : QObject{parent}
+    , m_manager(new DownloadManager(externalManager, this))
+    , m_url(url)
+    , m_version(version)
+    , m_downloadUrl("")
+    , m_releasesFilePath(releasesFilePath)
 {
-    m_manager = new DownloadManager();
-    m_url = url;
-    m_version = version;
-    m_downloadUrl = "";
+    connect(m_manager, &DownloadManager::downloadsFinished,
+            this, &Updater::onDownloadsFinished);
 }
 
 Updater::~Updater()
 {
-    delete m_manager;
+    cancel();
 }
 
-bool Updater::isUpdateAvailable( void )
+void Updater::checkForUpdatesAsync( void )
 {
-    QJsonArray releases = getReleaseList();
-    if( releases.empty() )
+    if( m_inFlight )
     {
-        return false;
+        cancel();
     }
-    //qDebug() << "current:" << version;
+    m_changelog.clear();
+    m_downloadUrl.clear();
+    m_cancelled = false;
+    m_inFlight = true;
+    ++m_requestGeneration;
+    m_manager->doDownload( m_url );
+}
+
+void Updater::cancel( void )
+{
+    m_cancelled = true;
+    ++m_requestGeneration;
+    const bool wasInFlight = m_inFlight;
+    m_inFlight = false;
+    if( wasInFlight && m_manager )
+    {
+        m_manager->abortDownloads();
+    }
+}
+
+void Updater::onDownloadsFinished( bool success )
+{
+    if( !m_inFlight || m_cancelled )
+    {
+        return;
+    }
+    m_inFlight = false;
+
+    if( !success )
+    {
+        m_changelog.clear();
+        m_downloadUrl.clear();
+        emit checkFinished( false, false );
+        return;
+    }
+
+    bool parsedOk = false;
+    const QJsonArray releases = parseReleaseList( &parsedOk );
+    if( !parsedOk )
+    {
+        m_changelog.clear();
+        m_downloadUrl.clear();
+        emit checkFinished( false, false );
+        return;
+    }
 
     m_changelog.clear();
+    m_downloadUrl.clear();
     bool available = false;
 
-    foreach( QJsonValue entry, releases )
+    for( const QJsonValue &entry : releases )
     {
-        QString releaseTag = entry.toObject().value( "tag_name" ).toString();
-        /*qDebug() << "entry:"
-                 << releaseTag
-                 << naturalSortQstringComparator( version, releaseTag )
-                 << releaseTag.startsWith( version.at(0) );*/
-
+        const QJsonObject obj = entry.toObject();
+        const QString releaseTag = obj.value( "tag_name" ).toString();
+        if( releaseTag.isEmpty() || m_version.isEmpty() ) continue;
         if( !naturalSortQstringComparator( m_version, releaseTag ) ) continue;
         if( !releaseTag.startsWith( m_version.at(0) ) ) continue;
-        if( !available ) m_downloadUrl = entry.toObject().value( "html_url" ).toString();
+        if( !available ) m_downloadUrl = obj.value( "html_url" ).toString();
         available = true;
         m_changelog.push_back({ releaseTag,
-                              entry.toObject().value( "body" ).toString(),
+                              obj.value( "body" ).toString(),
                               m_url.toString() });
     }
-    return available;
+
+    emit checkFinished( available, true );
 }
 
-QJsonArray Updater::getReleaseList( void )
+QJsonArray Updater::parseReleaseList( bool *ok ) const
 {
-    m_manager->doDownload( m_url );
+    if( ok ) *ok = false;
 
-    while( !m_manager->isDownloadReady() )
-    {
-        qApp->processEvents();
-    }
-
-    QString fileName = QString( "%1/releases" ).arg( QCoreApplication::applicationDirPath() );
+    const QString fileName = m_releasesFilePath.isEmpty()
+        ? QString( "%1/releases" ).arg( QCoreApplication::applicationDirPath() )
+        : m_releasesFilePath;
     QFile file( fileName );
     if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
     {
         qDebug() << "open paths json file failed.";
-        QJsonArray a;
-        return a;
+        return QJsonArray();
     }
-    QJsonDocument doc = QJsonDocument::fromJson( file.readAll() );
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson( file.readAll(), &parseError );
     file.close();
 
-    /* JSON is invalid */
-    if (doc.isNull()) {
+    if( parseError.error != QJsonParseError::NoError || doc.isNull() || !doc.isArray() )
+    {
         qDebug() << "paths json file invalid.";
-        QJsonArray a;
-        return a;
+        return QJsonArray();
     }
 
+    if( ok ) *ok = true;
     return doc.array();
 }

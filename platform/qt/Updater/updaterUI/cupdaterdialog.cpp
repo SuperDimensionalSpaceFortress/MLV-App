@@ -26,6 +26,10 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 	connect(ui->buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
 	connect(ui->buttonBox, &QDialogButtonBox::accepted, this, &CUpdaterDialog::applyUpdate);
+	connect(this, &QDialog::rejected, this, [this]() { _updater.cancel(); });
+	connect(&_updater, &Updater::checkFinished, this, [this](bool available, bool success) {
+		onUpdateCheckFinished(available, success);
+	});
     ui->buttonBox->button(QDialogButtonBox::Ok)->setText("Download");
 
 	ui->stackedWidget->setCurrentIndex(0);
@@ -38,12 +42,19 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 CUpdaterDialog::~CUpdaterDialog()
 {
+    _updater.cancel();
     delete ui;
 }
 
 void CUpdaterDialog::checkUpdate( void )
 {
-    if( !_updater.isUpdateAvailable() )
+    _updater.checkForUpdatesAsync();
+}
+
+void CUpdaterDialog::onUpdateCheckFinished( bool available, bool success )
+{
+    Q_UNUSED(success);
+    if( !available )
     {
         accept();
         if (!_silent)
