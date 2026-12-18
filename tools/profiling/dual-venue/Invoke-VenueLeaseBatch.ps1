@@ -1159,14 +1159,19 @@ $script:ClaimRetryClockSkewSec = 0.02
 $script:ClaimRetryClockTries = 4
 $script:ClaimRetryClockPair = {
     param($Clock, [DateTime]$EndUtc)
-    $pairChain = Get-Module VenueChain; $c1 = 0.0; $u = 0.0; $c2 = 0.0
-    for ($i = 0; $i -lt $script:ClaimRetryClockTries; $i++) {
+    # r3 pass 1 (adversary-162134d2.json A1): a CUTOFF any try saw is final: a try whose wall-clock read left u at or under 0 (the end had passed, or the wall clock could not be
+    # read: Get-VenueUtcLeftSec's fail-closed 0) pins the end at its c1 + u, and no later try that reads more room (a UTC rollback after it) can clear it ($cutEnd). Otherwise
+    # the LAST try places the end, so a once-only stall that the re-sample got past is not charged (A4). At least one try is always made (do/while), so a missing tries value
+    # samples once and never leaves the end unset.
+    $pairChain = Get-Module VenueChain; $c1 = 0.0; $u = 0.0; $c2 = 0.0; $i = 0; $cutEnd = [double]::PositiveInfinity
+    do {
         $c1 = [double]$Clock.Elapsed.TotalSeconds
         $u = [double](& $pairChain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $EndUtc)
         $c2 = [double]$Clock.Elapsed.TotalSeconds
-        if ($c2 - $c1 -le $script:ClaimRetryClockSkewSec) { break }
-    }
-    [pscustomobject]@{ endOnClock = $c1 + $u; now = $c2 }
+        if (-not ($u -gt 0)) { $cutEnd = [Math]::Min($cutEnd, $c1 + $u) }
+        $i++
+    } while ($c2 - $c1 -gt $script:ClaimRetryClockSkewSec -and $i -lt $script:ClaimRetryClockTries)
+    [pscustomobject]@{ endOnClock = [Math]::Min($cutEnd, $c1 + $u); now = $c2 }
 }
 # r6: the retry's claim request on its worker (Invoke-ClaimRetryRequest; r7 moved the literal here, its one writer). The hand-off is decided once, under the lock: given up on first, or
 # granted at or after the deadline, the worker releases its own grant.
@@ -1240,8 +1245,12 @@ $script:GuardWorker = {
         # vars): stopwatch, wall clock, stopwatch, read again while the two stopwatch reads lie apart, so a stall between the two reads is not charged twice (on the stopwatch
         # AND in the UTC remainder); the end is placed from the FIRST stopwatch read (fail closed by the gap at most)
         $cutTries = 0; $cutSkew = $(if ($null -ne $ClaimRetryClockSkewSec) { [double]$ClaimRetryClockSkewSec } else { 0.0 }); $cutMax = $(if ($null -ne $ClaimRetryClockTries) { [int]$ClaimRetryClockTries } else { 1 })
-        do { $cutC1 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutNow = [DateTime]::UtcNow; $cutC2 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutTries++ } while ($cutC2 - $cutC1 -gt $cutSkew -and $cutTries -lt $cutMax)
-        $cutSec = $cutC1 + ($gbIn.endUtc.ToUniversalTime() - $cutNow).TotalSeconds
+        # r3 pass 1 (adversary-162134d2.json A1): a CUTOFF any try saw (the UTC end at or past its read) is final ($cutPinned), whatever a later try reads after a UTC rollback;
+        # otherwise the LAST try places the cut, so a once-only stall the re-sample got past is not charged (A4)
+        $cutPinned = [double]::PositiveInfinity; $cutSec = 0.0
+        do { $cutC1 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutNow = [DateTime]::UtcNow; $cutC2 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutTries++
+            $cutU = ($gbIn.endUtc.ToUniversalTime() - $cutNow).TotalSeconds; $cutSec = $cutC1 + $cutU; if (-not ($cutU -gt 0)) { $cutPinned = [Math]::Min($cutPinned, $cutSec) } } while ($cutC2 - $cutC1 -gt $cutSkew -and $cutTries -lt $cutMax)
+        $cutSec = [Math]::Min($cutPinned, $cutSec)
         $gbW | Add-Member -NotePropertyName sec -NotePropertyValue ([Math]::Min([double]$gbIn.sec, [double]$cutSec))
         Set-Variable -Name guardBudget -Value $gbW -Scope Global
     }
@@ -1269,7 +1278,11 @@ function Invoke-InputGuard {
     # $script:ClaimRetryClockPair rule), and $bound is placed on $boundClock from the FIRST of them ($boundAt): a stall before the budget's read is then charged once (in $left),
     # never again on $boundClock as well (a 4 s budget gave up at 3.5 s after a 1 s stall there)
     $boundTries = 0; $boundSkew = $(if ($null -ne $script:ClaimRetryClockSkewSec) { [double]$script:ClaimRetryClockSkewSec } else { 0.0 }); $boundMax = $(if ($null -ne $script:ClaimRetryClockTries) { [int]$script:ClaimRetryClockTries } else { 1 })
-    do { $boundAt = [double]$boundClock.Elapsed.TotalSeconds; $left = $gb.sec - $gb.clock.Elapsed.TotalSeconds; $boundAt2 = [double]$boundClock.Elapsed.TotalSeconds; $boundTries++ } while ($boundAt2 - $boundAt -gt $boundSkew -and $boundTries -lt $boundMax)
+    # r3 pass 1 (adversary-162134d2.json A1, A4): both clocks here are stopwatches (monotonic, never rolled back), so a budget one try saw spent stays spent on every later try
+    # by itself; the LAST try places the budget's end on $boundClock ($boundEnd), so a once-only stall the re-sample got past is not charged, and $left is read as of that try
+    $boundEnd = 0.0
+    do { $boundAt = [double]$boundClock.Elapsed.TotalSeconds; $boundEnd = $boundAt + ($gb.sec - $gb.clock.Elapsed.TotalSeconds); $boundAt2 = [double]$boundClock.Elapsed.TotalSeconds; $boundTries++ } while ($boundAt2 - $boundAt -gt $boundSkew -and $boundTries -lt $boundMax)
+    $left = $boundEnd - $boundAt
     # no room to read in (a short lease, no leg can start on it): the location checks still run, for the write suppression, inside 2 s (r4 adversary pass 2 A1: not 10, which ran
     # far past such a room); the content check then refuses with $gb.code before any content read. A location check still running then fails closed, typed $gb.code.
     $noRoom = $left -lt $script:GuardReadMinSec

@@ -9599,11 +9599,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         for r in rows:
             self.assertLessEqual(r["endOnClock"], r["du"] + eps, f"the joint sample placed the end LATER than it is (fail open): {r}")
             self.assertAlmostEqual(r["now"], r["vtEnd"], delta=eps, msg=f"`now` is not the last stopwatch read (a stale allowance): {r}")
+            # r3 pass 1 (adversary-162134d2.json A1): an end already passed by the sample's `now` leaves no room, however early a try that saw the cutoff pinned it (a cutoff is
+            # final); the charge is only measured where the end is still ahead, the one place it decides anything
+            if r["du"] <= r["now"]:
+                self.assertLessEqual(r["endOnClock"] - r["now"], 0.0, f"an end already passed at the sample left room: {r}")
+                continue
             charged = r["du"] - r["endOnClock"]
             if r["persist"]:
                 self.assertLessEqual(charged, r["p"] + eps, f"a persistent stall was charged more than once: {r}")
             else:
                 self.assertLessEqual(charged, 0.02 + eps, f"a once-only stall was charged although a clean sample followed: {r}")
+
+    def test_deadline_sliced_wait_r3p1_a1_a_cutoff_one_try_of_the_joint_sample_saw_is_final(self) -> None:
+        # r3 pass 1 (adversary-162134d2.json A1): the joint sample's FIRST try reads the end already passed (u about -1 s), its stopwatch reads 0.03 s apart (over the 0.02 s skew),
+        # and the wall clock is then rolled back, so the next try reads about 99 s left. On 162134d2 the retry overwrote the cutoff and the end came back 99 s ahead (a timely
+        # TAKEN was returned). Now the earliest end any try placed is kept: at or under 0. The same for a wall clock that THROWS on the first try (Get-VenueUtcLeftSec's
+        # fail-closed 0). On a virtual clock, no real sleep. ~1 s.
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  "$global:t0 = [DateTime]::UtcNow; $global:vt = 0.0; $global:k = 0; $global:mode = ''\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:k++\n"
+                  "    if ($global:k -eq 1) { $global:vt += 0.03; if ($global:mode -ceq 'throw') { throw 'the wall clock could not be read' }; return $global:t0.AddSeconds(100.0 + $global:vt) }\n"
+                  "    $global:t0.AddTicks([long]($global:vt * 1e7)) } }\n"
+                  "$out = foreach ($m in @('rollback', 'throw')) { $global:vt = 0.0; $global:k = 0; $global:mode = $m\n"
+                  "    $s = & $script:ClaimRetryClockPair $vc ($global:t0.AddSeconds(99.0))\n"
+                  "    [pscustomobject]@{ mode = $m; endOnClock = [double]$s.endOnClock; now = [double]$s.now; lookups = $global:k } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ rows = @($out) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script)["rows"]
+        self.assertEqual([r["mode"] for r in rows], ["rollback", "throw"], rows)
+        for r in rows:
+            self.assertGreaterEqual(r["lookups"], 2, f"the sample was not taken again after a try whose stopwatch reads lay over the skew apart: {r}")
+            self.assertLessEqual(r["endOnClock"], 1e-6, f"a cutoff (or a clock that could not be read) seen by one try was cleared by a later try: {r}")
+            self.assertLessEqual(r["endOnClock"] - r["now"], 0.0, r)
 
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
