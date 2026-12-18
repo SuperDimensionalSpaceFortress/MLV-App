@@ -159,6 +159,19 @@ class BoundedWaitGuardTests(unittest.TestCase):
                 self.assertIn(old, block)
                 self.assertNotEqual(unbounded_waits(block.replace(old, new, 1)), [], label)
 
+    def test_a_stress_launch_that_fails_still_waits_on_the_children_already_started(self) -> None:
+        # Adversary r2 pass 2 A2: a spool that cannot be created threw out of the launch loop, so the children launched before
+        # it were never waited on or killed. The launch is caught, recorded as a batch failure, and ends the launches only.
+        code = [line.strip() for line in _pipeline_step(_part_job()) if not budget._is_dropped(line.strip())]
+        launch = [i for i, line in enumerate(code) if "Start-BoundedPipelineChild -Name $name" in line]
+        self.assertEqual(len(launch), 1)
+        self.assertRegex(code[launch[0]], r"^try \{ \$stressProcesses \+= Start-BoundedPipelineChild .* \} catch \{ \$batchFailures \+= \"\$\(\$name\):start-failed\(\$\(\$_\.Exception\.GetBaseException\(\)\.Message\)\)\"; break \}$")
+        loop = max(i for i in range(launch[0]) if code[i].startswith("for ($run = 1;"))
+        self.assertIn("$batchFailures = @()", code[loop - 2 : loop])
+        waits = [i for i, line in enumerate(code) if line == "foreach ($stress in $stressProcesses) {"]
+        self.assertEqual(len(waits), 1)
+        self.assertNotIn("$batchFailures = @()", code[launch[0] : waits[0]])
+
     def test_the_guard_reads_the_r1_runner_as_unbounded(self) -> None:
         # The exact r1 shape (06b49216, tests.yml:927-931 and :1134-1136): every finding the guard must make on it.
         r1 = (
@@ -246,6 +259,33 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 60000 -GraceMilli
         self.assertIn("child-err", out["output"])
         self.assertNotIn("BOUNDED-CHILD", out["output"])
         self.assertEqual(out["file"].rstrip("\r\n"), out["output"].rstrip("\r\n"))
+
+    def test_an_unreadable_spool_still_returns_the_typed_result_with_the_other_stream(self) -> None:
+        # Adversary r2 pass 2 A1: a spool that cannot be read (gone, or a byte-range lock on Windows) threw before the note
+        # and the result. The read failure is recorded and the other stream, the exit and the timeout verdict still return.
+        out = run_ps(_CHILD + r"""
+$results = @{}
+foreach ($case in 'missing', 'locked') {
+  if ($case -eq 'locked' -and -not $IsWindows) { continue }
+  $child = Start-Stub "spool-$case" "$talk; exit 5"
+  [void]$child.Process.WaitForExit(60000)
+  $spool = "$($child.OutputPath).stderr.txt"
+  $holder = $null
+  if ($case -eq 'missing') { [void][System.Threading.Tasks.Task]::WaitAll($child.Pumps, 30000); $child.Sinks[1].Dispose(); Remove-Item -LiteralPath $spool }
+  else { $holder = [System.IO.File]::Open($spool, 'Open', 'ReadWrite', 'ReadWrite'); $holder.Lock(0, 9) }
+  $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 60000 -GraceMilliseconds 5000
+  if ($holder) { $holder.Unlock(0, 9); $holder.Dispose() }
+  $results[$case] = [pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; output = $r.Output }
+}
+[pscustomobject]$results | ConvertTo-Json -Compress -Depth 4
+""")
+        cases = ["missing"] + (["locked"] if os.name == "nt" else [])
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(out[case]["exit"], 5)
+                self.assertFalse(out[case]["timedOut"])
+                self.assertIn("child-started", out[case]["output"])
+                self.assertRegex(out[case]["output"], r"stderr=unreadable\(.+\)")
 
     def test_a_timed_out_child_is_killed_and_returns_124_with_its_output(self) -> None:
         out = run_ps(_CHILD + r"""

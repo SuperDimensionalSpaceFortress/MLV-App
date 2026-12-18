@@ -217,7 +217,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
     "$drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
     "if ($drained) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } else { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
-    "$combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = [System.IO.File]::Open(\"$($Child.OutputPath).$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $file.Dispose(); $Child.Encoding.GetString($bytes) })",
+    "$combined = -join @(foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [System.IO.File]::Open(\"$($Child.OutputPath).$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Child.Encoding.GetString($bytes) } catch { $note += \" $stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } })",
     "if ($note) { $combined += \"`n$($note.Trim())`n\" }",
     "Set-Content -Path $Child.OutputPath -Value $combined -Encoding utf8",
     "return [pscustomobject]@{ ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
@@ -292,12 +292,13 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output $powerDisclosure",
     "for ($batch = 1; $batch -le $stressBatchCount; $batch++) {",
     "$stressProcesses = @()",
+    "$batchFailures = @()",
     "for ($run = 1; $run -le $stressBatchSize; $run++) {",
     "$attempt = (($batch - 1) * $stressBatchSize) + $run",
     "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
-    "$stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name))",
+    # Adversary r2 pass 2 A2: a launch that fails stops the batch's launches; the children already started are still waited on.
+    "try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name)) } catch { $batchFailures += \"$($name):start-failed($($_.Exception.GetBaseException().Message))\"; break }",
     "}",
-    "$batchFailures = @()",
     "foreach ($stress in $stressProcesses) {",
     "$stressResult = Wait-BoundedPipelineChild -Child $stress",
     "$stressOutput = $stressResult.Output",
@@ -1065,7 +1066,7 @@ PWSH = shutil.which("pwsh")
 # re-measure the seeds when it adds work, then re-pin.
 # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: re-pinned for the Display parity step's bounded runner (same filter, same
 # 900 s bound, no added work; sol B2), so the seeds are not re-measured.
-PART_JOB_SHA256 = "e1930d1341611b9bf502e6cf953383715c2ca29c1c382471dec665a61f3f984b"
+PART_JOB_SHA256 = "2505fbab8d080b0edb005dc8599ca527d6914e8b3c2ba739e08cc42cf1cc49f4"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
