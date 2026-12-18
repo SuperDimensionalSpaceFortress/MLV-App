@@ -434,6 +434,10 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     Write-Output "DVE_ACCEPTANCE=$($acceptance.verdict)"
     # PLAYBACK-VISUAL-INSPECTION-1: the visual verdict and the strip a reviewer opens.
     if ($null -ne $receipt['visual']) { Write-Output "DVE_VISUAL=$($receipt['visual'].verdict) STRIP=$(if ($receipt['visual'].stripCopyPath) { $receipt['visual'].stripCopyPath } elseif ($receipt['visual'].stripPath) { $receipt['visual'].stripPath } else { 'none' })" }
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure of THIS run, from the run log bytes the receipt binds (evidence.logSha256, $script:runLogText), so the batch never re-reads a file
+    # for it (Invoke-VenueLeaseBatch.ps1 item 12). UNKNOWN when there is no log or no single positive raw_prefetch_worker_lj92_ms_avg (Get-DvLj92PrefetchAvg)
+    $lj92 = Get-DvLj92PrefetchAvg -LogText $script:runLogText
+    Write-Output "DVE_LJ92_PREFETCH_MS=$(if ($null -ne $lj92.ms) { ([decimal]$lj92.ms).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' })"
     Write-Output "DVE_RECEIPT_PATH=$path"
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes this run wrote; the chain and the batch read the
     # leg's host load only from those bytes (Get-VenueLegHostLoad -ExpectReceiptSha256), so a receipt and result.json swapped in together read unknown.

@@ -531,20 +531,10 @@ if ($hlMode -ne 'none') {
     Set-Content -LiteralPath $rp -Value ('{"evidence":{"resultJsonSha256":"' + (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() + '"}}')
 }
 if ($hlMode -eq 'expshape') { Set-Content -LiteralPath $rp -Value ('{"schema":"mlv-app/dual-venue-receipt/v1","scale":null,"display":null,"evidence":{},"export":{"format":"prores","receiptSha256":"' + ('0' * 64) + '","verdict":null}}') }
-# BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the leg's raw_prefetch_worker_lj92_ms_avg in a run log its receipt binds (NA = a log with no overlap_summary line). The receipt then
-# names its cell like a real one (legId from the spec, venue, backend, build) and still binds the result.json above; absent keeps the receipt above
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the value the leg prints as DVE_LJ92_PREFETCH_MS on STDOUT (what the real leg reads from its bound run log; 'stderr:<v>' prints it on
+# STDERR instead, which the batch must ignore); absent prints no such line
 $lj = Pick $env:FAKE_LEG_LJ92 $k ''
-if ($lj) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $edir 'logs') | Out-Null
-    $logPath = Join-Path $edir 'logs\smoke-run.log'
-    Set-Content -LiteralPath $logPath -Value $(if ($lj -eq 'NA') { 'playback_smoke.start clip=fixture' } else { "playback_smoke.overlap_summary raw_prefetch_worker_lj92_ms_avg=$lj raw_prefetch_worker_lj92_ms_max=99" })
-    $rc = [ordered]@{ schema = 'mlv-app/dual-venue-receipt/v1'; legId = [string](Get-Content -LiteralPath $LegSpec -Raw | ConvertFrom-Json).legId; venue = [ordered]@{ name = $Venue }
-        subject = [ordered]@{ backend = $(if ($Backend) { $Backend } else { 'cpu' }); buildManifestSha256 = $BuildManifestSha256 }; metrics = [ordered]@{ sourceCommit = $SourceCommit }
-        evidence = [ordered]@{ localEvidenceDir = $edir; logSha256 = (Get-FileHash -LiteralPath $logPath -Algorithm SHA256).Hash.ToLowerInvariant() } }
-    $resPath = Join-Path $edir 'result.json'
-    if (Test-Path -LiteralPath $resPath) { $rc.evidence['resultJsonSha256'] = (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() }
-    $rc | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $rp
-}
+if ($lj -like 'stderr:*') { [Console]::Error.WriteLine('DVE_LJ92_PREFETCH_MS=' + $lj.Substring(7)) } elseif ($lj) { "DVE_LJ92_PREFETCH_MS=$lj" }
 # r4 (adversary r4 A1): FAKE_LEG_TAIL_SLEEP = the leg child's own work after its agent job ended (its receipt, its evidence), before it exits
 if ($env:FAKE_LEG_TAIL_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_LEG_TAIL_SLEEP) }
 # r6 (adversary-848f6559.json A1): FAKE_LEG_EXIT per call = the child exits with that code AFTER its agent job's result landed (a receipt write denied, Invoke-VenueLeg.ps1:314)
@@ -4239,6 +4229,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         a, b = self.commit_a, self.commit_b
         return self.write_plan([self.item(self.specs[0], "A", a, "cpu"), self.item(self.specs[1], "A", a, "cpu"),
                                 self.item(self.specs[0], "B", b, "cuda"), self.item(self.specs[1], "B", b, "cuda")])
+
+    def test_hostslow_lj92_r1_adv_a2_another_arms_build_is_never_a_host_speed_reference(self) -> None:
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 (adversary-ae54ac49.json A2): one spec (one legId) on two builds. Arm B's slow reading has no reference in ITS cell (the planned build, never what a
+        # receipt says), so it is UNKNOWN, never HOSTSLOW_PROVISIONAL against arm A; arm A's second leg is judged against arm A's first only
+        a, b = self.commit_a, self.commit_b
+        plan = self.write_plan([self.item(self.specs[0], "A", a), self.item(self.specs[0], "B", b), self.item(self.specs[0], "A", a)])
+        r = self.run_plan(plan, "-ThermalWaitCapSec", "0", FAKE_LEG_LJ92="27.430,45.680,45.680")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [bt] = self.batches()
+        got = [(l["arm"], l["counted"], l["hostSpeed"], l["hostSpeedRefN"]) for l in bt["legs"]]
+        self.assertEqual(got, [("A", True, "UNKNOWN", 0), ("B", True, "UNKNOWN", 0), ("A", True, "HOSTSLOW_PROVISIONAL", 1)], bt["legs"])
 
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).

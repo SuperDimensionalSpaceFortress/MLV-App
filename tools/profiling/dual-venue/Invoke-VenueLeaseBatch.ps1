@@ -154,10 +154,11 @@
 #      with no heat feed therefore tags every leg it runs with the gate on; such a venue's spec turns the gate off (-ThermalWaitCapSec 0) with a recorded reason. Each RAN row the gate judged carries startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM |
 #      CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and startHeatWaitSec, and the log one START_HEAT_GATE line.
 #      -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card). The first bench proof is PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-2.
-#  12. HOST-SPEED COVARIATE (BENCH-HOSTSLOW-LJ92-COVARIATE-1; VenueChain.psm1 Get-VenueLegHostSpeedReading / Get-VenueHostSpeedTag, the rule is in that module). The quiet and heat gates passed
-#      leg 87b7612e while the host ran every CPU stage 1.4-1.7x slow, so its fps drop read as a regression. Each RAN row now carries hostSpeed (NORMAL | HOSTSLOW_PROVISIONAL | UNKNOWN | NOT_APPLICABLE),
-#      hostSpeedReason, lj92PrefetchMs (the leg's raw_prefetch_worker_lj92_ms_avg from its hash-bound run log), hostSpeedRefMedianMs, hostSpeedRefN, hostSpeedRatio and hostSpeedFactor; the LEG line ends
-#      hostSpeed=<tag> and a cpu leg logs one HOST_SPEED line. The reference is this run's earlier COUNTED, untagged legs of the same cell (legId, venue, backend, build); a cell's first leg is UNKNOWN.
+#  12. HOST-SPEED COVARIATE (BENCH-HOSTSLOW-LJ92-COVARIATE-1; VenueChain.psm1 Get-VenueHostSpeedTag, the rule is in that module). The quiet and heat gates passed leg 87b7612e while the host
+#      ran every CPU stage 1.4-1.7x slow, so its fps drop read as a regression. Each RAN row now carries hostSpeed (NORMAL | HOSTSLOW_PROVISIONAL | UNKNOWN | NOT_APPLICABLE), hostSpeedReason,
+#      lj92PrefetchMs (the leg's raw_prefetch_worker_lj92_ms_avg: the leg child reads it from the run log its receipt binds and prints DVE_LJ92_PREFETCH_MS on STDOUT; no file is read here),
+#      hostSpeedRefMedianMs, hostSpeedRefN, hostSpeedRatio and hostSpeedFactor; the LEG line ends hostSpeed=<tag> and a leg that runs on cpu logs one HOST_SPEED line. The cell is the PLANNED
+#      identity (venue, the judged spec's legId, Get-LegRunBackend, source commit, build manifest); the reference is this run's earlier COUNTED, untagged legs of it; a cell's first leg is UNKNOWN.
 #      The tag is a provisional MARKER for readers (goal watch, regression guard, lever-line stop rule): it never changes class, counted, outcome or exit code, and never drops a leg.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
@@ -343,6 +344,7 @@ $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
 $script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
 $script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
+$script:SpecLegId = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-HOSTSLOW-LJ92-COVARIATE-1: spec digest key -> the legId those judged bytes carry (the host-speed cell)
 # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
 $script:SpecDigestKeyMemo = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecDigestKeyCalls = 0
@@ -1671,6 +1673,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # adversary-9bed3018.json A2: a spec whose backends list is empty passed the shape check; indexing [0] of it threw an unhandled 'Index was outside the bounds of the array.' where the scalar call
     # used to get its typed refusal (BAD_BACKEND / the generator's). No first backend is '' (a leg with no known backend is not an unpaced CPU leg), never an exception.
     $script:SpecFirstBackend[$digestKey] = $(if (@($specBackends).Count -gt 0) { [string]@($specBackends)[0] } else { '' })
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the legId of THESE judged bytes, the host-speed cell's name (a legId that is no plain string is none: such a leg's tag is UNKNOWN, never another cell's)
+    $specLegId = Get-DvProp $spec 'legId'
+    $script:SpecLegId[$digestKey] = $(if ($specLegId -is [string] -and $specLegId -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\z') { $specLegId } else { '' })
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -2308,7 +2313,8 @@ $legForeign = @{}
 # item 10: leg name -> its thermal gate state (first heat read, first hot reading in this batch, the wait, skips so far)
 $legThermal = @{}
 # item 11: is this leg an UNPACED CPU leg? Its backend as planned, and the preflight's judged spec bytes (never a second read here); a leg the preflight did not record is not unpaced
-function Test-LegUnpacedCpu($Leg) {
+function Get-LegRunBackend($Leg) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the one rule for the backend a leg RUNS, shared by the unpaced-CPU gate (Test-LegUnpacedCpu) and the host-speed tag (item 12)
     $k = Get-SpecDigestKey ([string]$Leg.spec)
     # the backend the leg RUNS: the planned one, else (a scalar call with no -Backend) the first its spec lists, as Invoke-VenueLeg resolves it
     $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
@@ -2316,7 +2322,16 @@ function Test-LegUnpacedCpu($Leg) {
     # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
     $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
     if ($null -ne $beCanon) { $be = [string]$beCanon }
-    Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
+    $be
+}
+function Get-SpecLegId($Leg) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the legId of the spec bytes the preflight judged (never a second read); '' when it recorded none
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    $(if ($script:SpecLegId.ContainsKey($k)) { [string]$script:SpecLegId[$k] } else { '' })
+}
+function Test-LegUnpacedCpu($Leg) {
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    Test-VenueUnpacedCpuLeg -Backend (Get-LegRunBackend $Leg) -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
@@ -3377,11 +3392,22 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 }
                 $row['heatAtGrant'] = $(if ($null -ne $ja -and $ja.PSObject.Properties['heat'] -and $ja.heat) { [string]$ja.heat } else { 'unknown' })
                 # item 12 (BENCH-HOSTSLOW-LJ92-COVARIATE-1): the host-speed covariate, a MARKER only (class, counted and outcome above are final and unchanged by it)
-                $hsReading = Get-VenueLegHostSpeedReading -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
-                $hs = Get-VenueHostSpeedTag -Reading $hsReading -Reference @($hostSpeedPool)
+                # r1 fix (adversary-ae54ac49.json A1/A2/A5/A6/A7/A9): no file is read here. The value is the one the leg child printed on STDOUT (DVE_LJ92_PREFETCH_MS, from the run log bytes its
+                # receipt binds), and the cell is this batch's PLANNED identity of the leg (venue, the judged spec's legId, the backend it runs, its source commit and build manifest)
+                $hsBackend = Get-LegRunBackend $leg
+                $hsLegId = Get-SpecLegId $leg
+                $hsCell = $(if ($hsLegId) { '{0}|{1}|{2}|{3}|{4}' -f $Venue, $hsLegId, $hsBackend, ([string]$leg.sourceCommit).ToLowerInvariant(), ([string]$leg.buildManifestSha256).ToLowerInvariant() } else { '' })
+                $hsLine = $legStdoutLines | Where-Object { $_ -cmatch '^DVE_LJ92_PREFETCH_MS=' } | Select-Object -Last 1
+                $hsMs = $null; $hsWhy = 'the leg printed no DVE_LJ92_PREFETCH_MS line'
+                if ($hsLine) {
+                    $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length); $hsD = [decimal]0
+                    if ($hsText -cmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9})?\z' -and [decimal]::TryParse($hsText, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$hsD) -and $hsD -gt 0) { $hsMs = $hsD; $hsWhy = '' }
+                    else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal' }) }
+                }
+                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool)
                 $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['hostSpeedRefMedianMs'] = $hs.refMedianMs
                 $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
-                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add($hsReading) }
+                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms }) }
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)
@@ -3389,8 +3415,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $b.legsRan++; if ($counted) { $b.legsCounted++ }
                 LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' }) hostSpeed=$($hs.hostSpeed)"
                 if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
-                # item 12: the typed host-speed line, one per RAN cpu leg (a NOT_APPLICABLE cuda leg prints none)
-                if ($hs.hostSpeed -cne 'NOT_APPLICABLE') { LogBest "HOST_SPEED leg=$($leg.name) hostSpeed=$($hs.hostSpeed) counted=$counted lj92Ms=$(if ($null -ne $hs.lj92Ms) { $hs.lj92Ms.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' }) refMedianMs=$(if ($null -ne $hs.refMedianMs) { ([double]$hs.refMedianMs).ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) } else { 'NA' }) refN=$($hs.refN) factor=$($hs.factor.ToString([Globalization.CultureInfo]::InvariantCulture)) reason=$($hs.reason -replace '\s+', '_')" }
+                # item 12: the typed host-speed line, one per RAN leg that runs on cpu (the planned backend: a cuda leg prints none, whatever its stdout said)
+                if ($hs.hostSpeed -cne 'NOT_APPLICABLE') { LogBest "HOST_SPEED leg=$($leg.name) hostSpeed=$($hs.hostSpeed) counted=$counted lj92Ms=$(if ($null -ne $hs.lj92Ms) { ([decimal]$hs.lj92Ms).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' }) refMedianMs=$(if ($null -ne $hs.refMedianMs) { ([decimal]$hs.refMedianMs).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'NA' }) refN=$($hs.refN) factor=$(([decimal]$hs.factor).ToString([Globalization.CultureInfo]::InvariantCulture)) reason=$($hs.reason -replace '\s+', '_')" }
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                 if ($pending.Count -gt 0 -and $CooldownSec -gt 0) {

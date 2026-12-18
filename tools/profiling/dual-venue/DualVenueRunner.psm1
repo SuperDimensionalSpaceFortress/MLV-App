@@ -9705,7 +9705,32 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+function Get-DvLj92PrefetchAvg {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1: the run's raw_prefetch_worker_lj92_ms_avg (the mean LJ92 decode time on the raw prefetch workers, a host-speed measure: no playback code path can
+    slow that single-threaded decode) from the app's own run log. Returns { ms; why }: ms is a [decimal] > 0 read from the LAST record whose body STARTS with
+    `playback_smoke.overlap_summary` (Get-DvLogRecordBodies: a Qt location suffix is cut, a bare CR ends a record, a quoted `=` is masked), else $null with why naming the reason:
+    no such record, a record that lost its tail (LOCATION_UNREADABLE) or holds a masked `=`, the key absent or present more than once, or a value that is not a plain positive decimal
+    (a 0 avg is a run whose prefetch decoded nothing, which says nothing about the host). Decimal, never double: the app logs three decimals (MainWindow.cpp) and the 1.3x rule is
+    compared exactly in those units (25.400 x 1.3 = 33.020 is not above it).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    $line = $null
+    foreach ($b in (Get-DvLogRecordBodies -LogText $LogText)) { if ($b -cmatch ($script:DvRecordStart + 'playback_smoke\.overlap_summary(?:\s|$)')) { $line = $b } }
+    if ($null -eq $line) { return [pscustomobject]@{ ms = $null; why = 'no-overlap-summary-record' } }
+    if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return [pscustomobject]@{ ms = $null; why = 'overlap-summary-record-unreadable' } }
+    $m = [regex]::Matches($line, '(?<![A-Za-z0-9_])raw_prefetch_worker_lj92_ms_avg(?![A-Za-z0-9_])')
+    if ($m.Count -ne 1) { return [pscustomobject]@{ ms = $null; why = $(if ($m.Count -eq 0) { 'no-lj92-avg-key' } else { 'lj92-avg-key-repeated' }) } }
+    $v = [regex]::Match($line, '(?:^|\s)raw_prefetch_worker_lj92_ms_avg=(?<v>[0-9]{1,9}(?:\.[0-9]{1,9})?)(?:\s|$)')
+    $d = [decimal]0
+    if (-not $v.Success -or -not [decimal]::TryParse($v.Groups['v'].Value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or $d -le 0) {
+        return [pscustomobject]@{ ms = $null; why = 'lj92-avg-not-a-positive-number' }
+    }
+    [pscustomobject]@{ ms = $d; why = '' }
+}
+
+Export-ModuleMember -Function Get-DvLj92PrefetchAvg, Test-DvOrdinalIn,Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
