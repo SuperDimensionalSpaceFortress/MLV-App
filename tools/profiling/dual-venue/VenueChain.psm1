@@ -3041,8 +3041,10 @@ function Get-VenueHostSpeedTag {
     if ($ref.Count -eq 0) { $t.reason = 'no-reference-leg-in-cell'; return [pscustomobject]$t }
     $ref.Sort()
     $t.refMedianMs = $ref[[int][Math]::Floor(($ref.Count - 1) / 2)]
-    $t.ratio = [Math]::Round($Lj92Ms / $t.refMedianMs, 4)
-    $t.hostSpeed = $(if ($Lj92Ms -gt ($Factor * $t.refMedianMs)) { 'HOSTSLOW_PROVISIONAL' } else { 'NORMAL' })
+    # r1 fix 2 (adversary-8d8a7762.json advisory A5): a ratio or threshold past [decimal]'s range is no judgement (UNKNOWN), never a throw out of the tagger
+    try { $ratio = $Lj92Ms / $t.refMedianMs; $limit = $Factor * $t.refMedianMs } catch { $t.reason = 'arithmetic-overflow'; return [pscustomobject]$t }
+    $t.ratio = [Math]::Round($ratio, 4)
+    $t.hostSpeed = $(if ($Lj92Ms -gt $limit) { 'HOSTSLOW_PROVISIONAL' } else { 'NORMAL' })
     $t.reason = "lj92-avg-$($Lj92Ms)ms-vs-$($Factor)x-lower-median-$($t.refMedianMs)ms-of-$($ref.Count)-reference-legs"
     [pscustomobject]$t
 }

@@ -436,7 +436,9 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     if ($null -ne $receipt['visual']) { Write-Output "DVE_VISUAL=$($receipt['visual'].verdict) STRIP=$(if ($receipt['visual'].stripCopyPath) { $receipt['visual'].stripCopyPath } elseif ($receipt['visual'].stripPath) { $receipt['visual'].stripPath } else { 'none' })" }
     # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure of THIS run, from the run log bytes the receipt binds (evidence.logSha256, $script:runLogText), so the batch never re-reads a file
     # for it (Invoke-VenueLeaseBatch.ps1 item 12). UNKNOWN when there is no log or no single positive raw_prefetch_worker_lj92_ms_avg (Get-DvLj92PrefetchAvg)
-    $lj92 = Get-DvLj92PrefetchAvg -LogText $script:runLogText
+    # r1 fix 2 (adversary-8d8a7762.json A1): and UNKNOWN unless the receipt as WRITTEN is a PASS or FAIL: the writer re-derives a PASS/FAIL from its evidence (the run log the launcher
+    # snapshot binds included) and turns any refusal into INVALID above, so a log the launcher did not bind never prints a value
+    $lj92 = $(if (Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) { Get-DvLj92PrefetchAvg -LogText $script:runLogText } else { [pscustomobject]@{ ms = $null; why = 'not-a-measurement' } })
     Write-Output "DVE_LJ92_PREFETCH_MS=$(if ($null -ne $lj92.ms) { ([decimal]$lj92.ms).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' })"
     Write-Output "DVE_RECEIPT_PATH=$path"
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes this run wrote; the chain and the batch read the

@@ -9715,14 +9715,22 @@ function Get-DvLj92PrefetchAvg {
     (a 0 avg is a run whose prefetch decoded nothing, which says nothing about the host). Decimal, never double: the app logs three decimals (MainWindow.cpp) and the 1.3x rule is
     compared exactly in those units (25.400 x 1.3 = 33.020 is not above it).
     #>
+    # r1 fix 2 (adversary-8d8a7762.json A2): ONLY the measured session's record (the session Get-DvSmokeSummaryFields selects for the performance result, as Get-DvConformPaceProof
+    # does): a later Play's overlap record is another session's counters (the app resets them per session), never this leg's. No readable session is no value.
     param([AllowNull()][AllowEmptyString()][string]$LogText)
+    if ([string]::IsNullOrEmpty($LogText)) { return [pscustomobject]@{ ms = $null; why = 'no-run-log' } }
+    $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
+    if ($null -eq $session) { return [pscustomobject]@{ ms = $null; why = 'no-measured-session' } }
+    $pattern = $script:DvRecordStart + 'playback_smoke\.overlap_summary session=' + [regex]::Escape([string]$session) + '(\s|$)'
     $line = $null
-    foreach ($b in (Get-DvLogRecordBodies -LogText $LogText)) { if ($b -cmatch ($script:DvRecordStart + 'playback_smoke\.overlap_summary(?:\s|$)')) { $line = $b } }
-    if ($null -eq $line) { return [pscustomobject]@{ ms = $null; why = 'no-overlap-summary-record' } }
+    foreach ($b in (Get-DvLogRecordBodies -LogText $LogText)) { if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $line = $b } }
+    if ($null -eq $line) { return [pscustomobject]@{ ms = $null; why = 'no-overlap-summary-record-for-the-measured-session' } }
     if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return [pscustomobject]@{ ms = $null; why = 'overlap-summary-record-unreadable' } }
-    $m = [regex]::Matches($line, '(?<![A-Za-z0-9_])raw_prefetch_worker_lj92_ms_avg(?![A-Za-z0-9_])')
+    # r1 fix 2 (adversary-8d8a7762.json advisory A6): the key is counted in ANY case (a second spelling is a conflict, never ignored), and a value is a whole token between ASCII spaces
+    # (the app's only delimiter, MainWindow.cpp), so a token joined by another whitespace character is no field
+    $m = [regex]::Matches($line, '(?<![A-Za-z0-9_])raw_prefetch_worker_lj92_ms_avg(?![A-Za-z0-9_])', $script:DvCi)
     if ($m.Count -ne 1) { return [pscustomobject]@{ ms = $null; why = $(if ($m.Count -eq 0) { 'no-lj92-avg-key' } else { 'lj92-avg-key-repeated' }) } }
-    $v = [regex]::Match($line, '(?:^|\s)raw_prefetch_worker_lj92_ms_avg=(?<v>[0-9]{1,9}(?:\.[0-9]{1,9})?)(?:\s|$)')
+    $v = [regex]::Match($line, '(?:^| )raw_prefetch_worker_lj92_ms_avg=(?<v>[0-9]{1,9}(?:\.[0-9]{1,9})?)(?= |$)')
     $d = [decimal]0
     if (-not $v.Success -or -not [decimal]::TryParse($v.Groups['v'].Value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$d) -or $d -le 0) {
         return [pscustomobject]@{ ms = $null; why = 'lj92-avg-not-a-positive-number' }
