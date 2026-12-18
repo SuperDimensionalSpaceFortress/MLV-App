@@ -9841,6 +9841,92 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got, [(-5.0, "TIMEOUT"), (-1.0, "TIMEOUT"), (-0.2, "TIMEOUT"), (3.0, "OK"), (30.0, "OK"), (None, "OK")],
                          f"the worker's spec read did not take the budget's UTC content end as its absolute end: {d}")
 
+    # r6: the guard's content reads under a virtual stopwatch AND a virtual wall clock. The lifted Get-InputContentRefusal has every `[DateTime]::UtcNow` replaced by
+    # Get-TestUtcNow, which first spends $global:P on the stopwatch's virtual time (a stall before the wall clock is read) and then answers utcBase + that time, so both clocks
+    # move together and the stall lies between whatever stopwatch sample came before the lookup and the lookup itself. The read stubs record the bound they are handed and the
+    # true room at the call (the lesser of the stopwatch's and the UTC content end's), and spend $global:D of both clocks before they answer.
+    def _r6_guard_clock_script(self, body: str) -> dict:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r6-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$c = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-InputContentRefusal' }, $true).Extent.Text\n"
+                  "if ([regex]::Matches($c, '\\[DateTime\\]::UtcNow').Count -lt 1) { throw 'the wall-clock anchor moved' }\n"
+                  ". ([scriptblock]::Create($c.Replace('[DateTime]::UtcNow', '(Get-TestUtcNow)')))\n"
+                  f"Import-Module '{psq(stub)}\\VenueChain.psm1' -Force -DisableNameChecking\n"
+                  "$global:vt = 0.0; $global:P = 0.0; $global:D = 0.0; $global:vt0 = 0.0; $global:U = 1000.0; $global:reads = [Collections.Generic.List[object]]::new()\n"
+                  "$global:utcBase = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)\n"
+                  "function Get-TestUtcNow { $global:vt += $global:P; $global:utcBase.AddSeconds($global:vt) }\n"
+                  "function Get-Truth { [Math]::Min(30.0 - $global:vt, ($global:vt0 + $global:U) - $global:vt) }\n"
+                  "function Add-Read([double]$b) { $global:reads.Add([pscustomobject]@{ b = $b; truth = (Get-Truth) }); $global:vt += $global:D }\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "function Set-GuardProgress { param($g, $what, $kind, $sub) }\n"
+                  "function Wait-GuardReadSeam { param($k) }\n"
+                  "function Get-SpecReadBoundSec { 120.0 }\n"
+                  "function Get-LegSpecRefusal { param($Path, $Backend, $BoundSec) Add-Read $BoundSec; if ($global:answer) { return '', '', ('0' * 64) }; 'SPEC_READ_TIMEOUT', 'x' }\n"
+                  "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) Add-Read $BoundSec; if ($global:answer) { [pscustomobject]@{ state = 'OK'; bytes = [byte[]]@(1); error = $null } } else { [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null } } }\n"
+                  "function Get-BytesSha256 { param($Bytes) '0' * 64 }\n"
+                  "function Get-VenueStagedBuildManifest { param($AgentShare, $SourceCommit, $TimeoutSec, [switch]$VerifyArtifacts, $ArtifactMinSec, $ProbeScript, $ArtifactProbeScript, $CallBudgetClock, $CallBudgetEndSec)\n"
+                  "    Add-Read $TimeoutSec; [pscustomobject]@{ state = 'STAGED'; sha256 = ('a' * 64); path = 'm'; contentProblem = $null; artifactProblem = $null; artifactsUnhashed = $false } }\n"
+                  "$script:GuardReadMinSec = 2.0; $AgentShare = 's'; $stagedBuildProbe = $null; $artifactProbe = $null; $script:receiptGuardActive = $false\n"
+                  "$inputs = @{ spec = [pscustomobject]@{ kind = 'spec'; item = 0; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) }\n"
+                  "    build = [pscustomobject]@{ kind = 'build'; item = 0; path = 'm'; commit = ('c' * 40); sha256 = ('a' * 64) } }\n"
+                  "function Invoke-Row([string]$route, [double]$r0, [double]$U, [double]$P, [double]$D, [bool]$answer, [string]$seam = 'claim') {\n"
+                  "    $script:legPlanMode = ($route -cne 'spec-scalar'); Set-Variable -Name legPlanMode -Value ($route -cne 'spec-scalar') -Scope Global\n"
+                  "    $script:guardedInputs = @($inputs[$(if ($route -ceq 'build') { 'build' } else { 'spec' })]); $global:reads.Clear()\n"
+                  "    $global:vt = 30.0 - $r0; $global:vt0 = $global:vt; $global:U = $U; $global:P = $P; $global:D = $D; $global:answer = $answer\n"
+                  "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = $seam; code = 'TEST_NO_ROOM'; what = 'the test budget'; endUtc = $global:utcBase.AddSeconds($global:vt0 + $U) }\n"
+                  "    $hit = Get-InputContentRefusal\n"
+                  "    [pscustomobject]@{ route = $route; r0 = $r0; U = $U; P = $P; D = $D; reads = @($global:reads); code = $(if ($hit) { [string]$hit.code } else { '' }); noRoom = [bool]$(if ($hit) { $hit.noRoom }) } }\n"
+                  + body +
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 5 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        return self._run_ps_json(script)
+
+    def test_deadline_sliced_wait_r6_a3_a_stall_before_the_wall_clock_lookup_is_charged_at_every_sizing_sweep(self) -> None:
+        # r6 (adversary-72ee3e2d.json A3): the room the 2 s floor checks and the read is handed was the stopwatch remainder sampled BEFORE the UTC lookup, so a stall between the
+        # two (P) left it stale: with 2.5 s left and a 1 s pause, the floor saw 2.5 s, 1.5 s remained, and the read started under the floor. Swept: route {plan spec read,
+        # scalar spec read, staged-build read} x (stopwatch remainder r0 {2.0, 2.3, 2.6, 3.0, 4.0} with the UTC end far | UTC end U {2.3, 2.6, 3.0, 4.0} with 30 s on the
+        # stopwatch) x stall P {0, 0.1, 0.3, 0.5, 1.0} s before EACH wall-clock lookup = 135 points, virtual clocks. Every read that starts is handed no more than the true
+        # room at its call and no less than the 2 s floor; with no stall a read with room starts with all of it.
+        body = ("$cases = @(@(2.0, 1000.0), @(2.3, 1000.0), @(2.6, 1000.0), @(3.0, 1000.0), @(4.0, 1000.0), @(30.0, 2.3), @(30.0, 2.6), @(30.0, 3.0), @(30.0, 4.0))\n"
+                "$rows = foreach ($rt in @('spec-plan', 'spec-scalar', 'build')) { foreach ($cs in $cases) { foreach ($p in @(0.0, 0.1, 0.3, 0.5, 1.0)) { Invoke-Row $rt $cs[0] $cs[1] $p 0.0 $false } } }\n")
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 135, d)
+        eps = 1e-6
+        for r in d["rows"]:
+            reads = r["reads"]
+            self.assertLessEqual(len(reads), 1, r)
+            for rd in reads:
+                self.assertLessEqual(rd["b"], rd["truth"] + eps, f"a read was handed more room than either clock had left at its call (a stall before the wall-clock lookup was not charged): {r}")
+                self.assertGreaterEqual(rd["b"], 2.0 - eps, f"a read started under the 2 s floor (the floor saw a room sampled before the stall): {r}")
+            if not reads:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a read that did not start is not the typed no-room refusal: {r}")
+            if r["P"] == 0.0 and min(r["r0"], r["U"]) >= 2.0 - eps:
+                self.assertEqual(len(reads), 1, f"with no stall a read with room did not start: {r}")
+                self.assertAlmostEqual(reads[0]["b"], reads[0]["truth"], delta=eps, msg=f"with no stall the read lost room it had: {r}")
+
+    def test_deadline_sliced_wait_r6_a1_a2_an_answer_returned_after_the_sized_end_is_not_taken_sweep(self) -> None:
+        # r6 (adversary-72ee3e2d.json A1, A2): the reader's own clock starts at its entry (the native spec reader restarts the remainder; VenueChain bounds the manifest and the hash
+        # on the stopwatch only), so an answer can come back past the end the guard sized: past the stopwatch allowance (A2) or past the UTC content end after a wall-clock step
+        # (A1). It was taken (a matching spec, a STAGED manifest). Swept: route {plan spec, scalar spec, staged build} x the read's duration D across the end, for an allowance
+        # bound by the stopwatch (10 s; spec routes: the build's stopwatch end is VenueChain's) and by the UTC end (6 s); the answer always matches. Taken iff it came back by the
+        # end; otherwise the typed no-room refusal. Scalar spec at the open guard skips a late answer as it skips a read with no room (the leg's own sha check binds the bytes).
+        body = ("$rows = @(\n"
+                "    foreach ($rt in @('spec-plan', 'spec-scalar')) { foreach ($dd in @(0.0, 5.0, 9.9, 10.1, 12.0, 20.0)) { Invoke-Row $rt 10.0 1000.0 0.0 $dd $true } }\n"
+                "    foreach ($rt in @('spec-plan', 'spec-scalar', 'build')) { foreach ($dd in @(0.0, 3.0, 5.9, 6.1, 8.0, 20.0)) { Invoke-Row $rt 30.0 6.0 0.0 $dd $true } }\n"
+                "    foreach ($dd in @(0.0, 12.0)) { $o = Invoke-Row 'spec-scalar' 10.0 1000.0 0.0 $dd $true 'open'; $o | Add-Member -NotePropertyName seam -NotePropertyValue 'open'; $o })\n")
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 32, d)
+        for r in d["rows"]:
+            self.assertEqual(len(r["reads"]), 1, f"the read did not start: {r}")
+            end = min(r["r0"], r["U"])
+            if r.get("seam") == "open":
+                self.assertEqual(r["code"], "", f"the scalar form at the open guard refused (it skips a late answer, as a read with no room): {r}")
+                continue
+            if r["D"] <= end:
+                self.assertEqual(r["code"], "", f"an answer that came back by the end was not taken: {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"an answer that came back after the sized end was taken: {r}")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
