@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import re
 import struct
 import tempfile
@@ -710,6 +711,59 @@ class CommandLineTests(unittest.TestCase):
                     self.assertEqual(gpm.main(self.argv(tmp, req, ev, tmp / "o.json"), FOOTAGE_TABLE), 1)
                 self.assertIn("REFUSED ", err.getvalue())
                 self.assertNotIn("Traceback", err.getvalue())
+
+    # r13 pass 1 (adversary 9d02f706 A4): load_session parsed one read of the file and hashed a second one, so a file
+    # replaced between the two named a sha256 whose bytes were never checked
+    def test_the_evidence_hash_is_of_the_bytes_that_were_parsed(self):
+        from unittest import mock
+        world = good_world()
+        first = find(world, "noreadback-s2.jsonl").text().encode()
+        second = find(world, "main-s2.jsonl").text().encode()
+        reads = []
+
+        def read_bytes(self_path):
+            reads.append("bytes")
+            return first if len(reads) == 1 else second
+
+        def read_text(self_path, encoding=None, errors=None):
+            reads.append("text")
+            return (first if len(reads) == 1 else second).decode(encoding or "utf-8")
+
+        with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch.object(Path, "read_text", read_text):
+            s = gpm.load_session(Path("noreadback-s2.jsonl"))
+        parsed = [json.loads(ln) for ln in first.decode().splitlines()]
+        self.assertEqual(s["events"], parsed[1:])
+        self.assertEqual(s["sha256"], hashlib.sha256(first).hexdigest())
+        self.assertEqual(len(reads), 1, reads)
+
+    # r13 pass 1 (adversary 9d02f706 A9): every run staged its document at out.with_suffix(".tmp"), one name shared by
+    # concurrent runs and by outputs that differ only in suffix (an output ending in .tmp was its own temp)
+    def test_the_output_is_staged_under_a_name_no_other_run_shares(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            req, ev = self.setup_request(tmp)
+            out = tmp / "out" / "preview-matrix.json"
+            (tmp / "out" / "preview-matrix.tmp").mkdir(parents=True)   # another run's name, or a stale one
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, out), FOOTAGE_TABLE), 0)
+            self.assertEqual(json.loads(out.read_text())["status"], "measured")
+            self.assertEqual(sorted(p.name for p in (tmp / "out").iterdir()), ["preview-matrix.json", "preview-matrix.tmp"])
+            dot_tmp = tmp / "out" / "m.tmp"
+            self.assertEqual(gpm.main(self.argv(tmp, req, ev, dot_tmp), FOOTAGE_TABLE), 0)
+            self.assertEqual(json.loads(dot_tmp.read_text())["status"], "measured")
+            self.assertEqual(sorted(p.name for p in (tmp / "out").iterdir()),
+                             ["m.tmp", "preview-matrix.json", "preview-matrix.tmp"])
+
+    # r13 pass 1 (adversary 9d02f706 A11): the consent read's git inherited GIT_TRACE and appended to a file the caller named
+    def test_the_consent_read_writes_no_inherited_git_trace(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as t:
+            trace = Path(t) / "trace.txt"
+            trace.write_text("")
+            env = dict(os.environ, GIT_TRACE=str(trace), GIT_TRACE2=str(trace), GIT_TRACE_SETUP=str(trace))
+            with mock.patch.dict(os.environ, env, clear=True):
+                registry = gpm.committed_consent(ROOT)
+            self.assertIsInstance(registry, dict)
+            self.assertEqual(trace.read_text(), "")
 
     def test_missing_part_never_prints_its_path(self):
         import contextlib

@@ -35,6 +35,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCHEMA = "mlvapp.preview-presentation-evidence.v1"
@@ -161,8 +162,12 @@ def read_clip_header(path: Path, limit: int = 1 << 20) -> dict:
 
 def committed_consent(repo: Path) -> dict:
     """The consent registry exactly as committed at HEAD (the dual-venue runner's own rule): never the working copy."""
+    # r13 pass 1 (adversary 9d02f706 A11): no inherited GIT_* variable reaches git (GIT_TRACE* appends to a file the
+    # caller names; GIT_DIR / GIT_INDEX_FILE would answer about another repository), as tools/repo_hygiene/git_env.py
+    # clean_git_environment and DualVenueRunner's consent reader do
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     raw = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:" + CONSENT_PATH], timeout=30,
-                                  creationflags=_NO_WINDOW)
+                                  creationflags=_NO_WINDOW, env=env)
     work = (repo / CONSENT_PATH).read_bytes()
     refuse(raw.replace(b"\r\n", b"\n") == work.replace(b"\r\n", b"\n"), "CONSENT_NOT_COMMITTED",
            "working copy of the consent registry differs from HEAD")
@@ -193,7 +198,9 @@ def require_consent(registry: dict, host: str, clip_id: str) -> None:
 # --------------------------------------------------------------------------------------------- evidence parsing
 
 def load_session(path: Path) -> dict:
-    lines = [ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    # r13 pass 1 (adversary 9d02f706 A4): ONE read; the events parsed and the sha256 recorded are of the same bytes
+    data = path.read_bytes()
+    lines = [ln for ln in data.decode("utf-8").splitlines() if ln.strip()]
     refuse(lines, "BAD_EVIDENCE", f"{path.name} is empty")
     events = []
     for n, ln in enumerate(lines):
@@ -211,7 +218,7 @@ def load_session(path: Path) -> dict:
     # be skipped) is refused
     ends = sum(1 for ev in events if ev.get("kind") == "end")
     refuse(ends == 1, "BAD_EVIDENCE", f"{path.name} has {ends} end records")
-    return {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "head": head,
+    return {"name": path.name, "sha256": hashlib.sha256(data).hexdigest(), "head": head,
             "events": events[1:]}
 
 
@@ -556,9 +563,17 @@ def run(args, footage_table=None) -> int:
            "evidence": [{"file": s["name"], "sha256": s["sha256"]} for s in sessions],
            "preview": rows, "refusals": refusals}
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(out)
+    # r13 pass 1 (adversary 9d02f706 A9): staged under a name this run alone created (mkstemp: O_EXCL, unique), never
+    # out.with_suffix(".tmp"), which concurrent runs, outputs differing only in suffix, and an output ending in .tmp shared
+    fd, staged = tempfile.mkstemp(prefix=out.name + ".", suffix=".staging", dir=str(out.parent))
+    tmp = Path(staged)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(doc, indent=2) + "\n")
+        os.replace(tmp, out)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     for r in refusals:
         print("REFUSED " + r["detail"], file=sys.stderr)
     print(f"preview matrix: {len(rows)}/24 rows proven, status={doc['status']}")
