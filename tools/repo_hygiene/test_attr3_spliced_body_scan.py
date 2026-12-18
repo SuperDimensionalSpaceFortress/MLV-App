@@ -5150,6 +5150,163 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return modules, [run_dir / "src.ps1"]
         self.assert_linear({"r15c-a6-path-calls-many-modules": (build, ("moduleNameWork",))})
 
+    def test_r16_a2_distinct_names_against_many_modules_stay_linear(self) -> None:
+        """r15 pass 3 A2 = pass 4 A2 verbatim shapes (TB-01 scaling, counts at n, 2n, 4n). Variable paths: Mk.psm1 defines Probek and one
+        source calls each Probek with -ModulePath $mk (an expression-valued path: every module is a candidate), so each distinct name probed
+        every module (n x n regex probes, moduleNameWork). Explicit path: one module defines n functions and each call names it literally,
+        so each distinct name searched the whole module again and counted the line breaks before its body (spliceLookupWork: the module
+        text and caller entries the lookup reads). Sibling (r15 pass 3 A5 = pass 4 A7, pre-existing): n sources with the same call each
+        compared against every earlier caller of the entry."""
+        def variable_paths(run_dir, size):
+            modules, lines = [], []
+            for k in range(1, max(size, 1) + 1):
+                path = run_dir / f"M{k:04d}.psm1"
+                path.write_text(f"function Probe{k:04d} {{\n    7\n}}\n", encoding="utf-8")
+                modules.append(path)
+                if size:
+                    lines.append(f"$m{k:04d} = '{path}'\n$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe{k:04d}' -ModulePath $m{k:04d}\n")
+            (run_dir / "src.ps1").write_text("".join(lines) or "Get-Date\n", encoding="utf-8")
+            return modules, [run_dir / "src.ps1"]
+
+        def explicit_path(run_dir, size):
+            module = run_dir / "M0001.psm1"
+            module.write_text("".join(f"function Probe{k:04d} {{\n    7\n}}\n" for k in range(1, max(size, 1) + 1)), encoding="utf-8")
+            calls = "".join(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe{k:04d}' -ModulePath '{module}'\n" for k in range(1, size + 1))
+            (run_dir / "src.ps1").write_text(calls or "Get-Date\n", encoding="utf-8")
+            return [module], [run_dir / "src.ps1"]
+
+        def many_callers(run_dir, size):
+            module = run_dir / "M.psm1"
+            module.write_text("function Probe {\n    7\n}\n", encoding="utf-8")
+            sources = []
+            for k in range(1, max(size, 1) + 1):
+                source = run_dir / f"Caller{k:04d}.ps1"
+                source.write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{module}'\n" if size else "Get-Date\n", encoding="utf-8")
+                sources.append(source)
+            return [module], sources
+
+        self.assert_linear({
+            "r16-a2-variable-paths-distinct-names": (variable_paths, ("moduleNameWork",)),
+            "r16-a2-explicit-path-distinct-names": (explicit_path, ("spliceLookupWork",)),
+            "r16-a2-many-callers": (many_callers, ("spliceLookupWork",)),
+        })
+
+    def test_r16_a2_the_definer_index_finds_what_the_extractor_regex_finds(self) -> None:
+        """The definer index (one pass per module) against the extractor's own pattern as the oracle, `(?ms)^function\\s+<name>\\s*\\{.*?^\\}`,
+        on generated module texts: names with dots and dashes, a header split over lines, a second definition, a header with no closing
+        line, a name that is a prefix of another, and an indented header. Each generated (module, name) pair must give the same verdict and
+        the same body and line. A name with whitespace or '{' in it is not a plain function name: the scan does not index it and the call
+        is refused (fail closed), as row 'spaced-name' pins."""
+        import random
+        rng = random.Random(16)
+        pieces = ["function Probe {\n    7\n}\n", "function Probe.Two\n{\n    8\n}\n", "function Pro {\n    1\n}\n", "  function Indented {\n}\n",
+                  "function\n\tSplit {\n    2\n}\n", "function Probe-X {\n", "function Probe {\n    9\n}\n", "# function Commented {\n}\n",
+                  "function Open {\n    3\n", "}\n", "function A{b {\n}\n", "function Last{\n}\n"]
+        names = ["Probe", "Probe.Two", "Pro", "Indented", "Split", "Probe-X", "Commented", "Open", "A", "A{b", "Last", "Missing", "probe"]
+        texts = ["".join(rng.choice(pieces) for _ in range(rng.randint(1, 8))) for _ in range(40)]
+        script = self.scanner_function_script(["Get-ModuleDefinitionIndex", "Find-ModuleDefinition"]) + (
+            "$out = [System.Collections.Generic.List[object]]::new()\n"
+            f"$texts = ConvertFrom-Json '{json.dumps(texts)}'\n"
+            f"$names = ConvertFrom-Json '{json.dumps(names)}'\n"
+            "foreach ($text in $texts) {\n"
+            "  $index = Get-ModuleDefinitionIndex $text\n"
+            "  foreach ($name in $names) {\n"
+            "    $found = Find-ModuleDefinition $index $text $name\n"
+            "    $out.Add([ordered]@{ text = $text; name = $name; plain = ($null -ne $found); match = $(if ($null -ne $found -and $found.found) { $found.body } else { $null });\n"
+            "                         line = $(if ($null -ne $found -and $found.found) { $found.line } else { 0 }) })\n"
+            "  }\n"
+            "}\n"
+            "ConvertTo-Json -InputObject @($out) -Compress -Depth 4\n")
+        got = json.loads(self.run_probe(script, "attr3-r16-a2p-"))
+        mismatches = []
+        for row in got:
+            name = row["name"]
+            plain = re.fullmatch(r"[^\s{]+", name) is not None
+            if not plain:
+                if row["plain"]:
+                    mismatches.append(("indexed a non-plain name", name))
+                continue
+            oracle = re.search(r"(?ms)^function\s+" + re.escape(name) + r"\s*\{.*?^\}", row["text"])
+            want = oracle.group(0) if oracle else None
+            want_line = 1 + row["text"][:oracle.start()].count("\n") if oracle else 0
+            if (row["match"], row["line"]) != (want, want_line):
+                mismatches.append((name, row["text"], row["match"], want, row["line"], want_line))
+        self.assertEqual(len(got), len(texts) * len(names))
+        self.assertEqual(mismatches, [])
+
+    def test_r16_a3_a_module_whose_bytes_change_but_decode_alike_is_a_change(self) -> None:
+        """r15 pass 3 A3 = pass 4 A3 verbatim shape: the module is read twice (`-ModulePath 'M.psm1;M.psm1'`) and between the two reads its
+        bytes gain a UTF-8 byte order mark (EF BB BF), which the decoder strips: the two texts are equal, so the second read counted as the
+        module again and the scan went on. Read-ModuleFile answers a SHA-256 of the bytes it read (bytesSha256), and a second read is
+        compared by it: the run ends nonzero. Control: the same bytes twice are the module again."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r16-a3-") as tmp:
+            module = _long_path(Path(tmp)) / "M.psm1"
+            script = self.scanner_function_script(["Read-ModuleFile", "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare",
+                                                   "Read-AllStreamBytes", "Test-ModuleReadSeen"]) + (
+                f"$p = '{module}'\n"
+                "$plain = [Text.Encoding]::UTF8.GetBytes(\"function Probe {`n    7`n}`n\")\n"
+                "[IO.File]::WriteAllBytes($p, $plain)\n"
+                "$a = Read-ModuleFile $p\n"
+                "$a2 = Read-ModuleFile $p\n"
+                "[IO.File]::WriteAllBytes($p, [byte[]](@(0xEF, 0xBB, 0xBF) + $plain))\n"
+                "$b = Read-ModuleFile $p\n"
+                "$seen = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "$out = [ordered]@{ sameText = ($a.text -ceq $b.text); samePhysical = ($a.physical -ceq $b.physical) }\n"
+                "$out.first = Test-ModuleReadSeen $seen $a.physical $a.bytesSha256 'M.psm1'\n"
+                "$out.again = Test-ModuleReadSeen $seen $a2.physical $a2.bytesSha256 'M.psm1'\n"
+                "try { $null = Test-ModuleReadSeen $seen $b.physical $b.bytesSha256 'M.psm1'; $out.bom = 'kept' } catch { $out.bom = 'threw' }\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r16-a3p-"))
+        self.assertEqual(got, {"sameText": True, "samePhysical": True, "first": False, "again": True, "bom": "threw"})
+        self.assertIn("Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.bytesSha256 $modulePath", SCANNER.read_text(encoding="utf-8"))
+
+    def test_r16_a4_a_constant_the_binder_reads_is_inert_and_only_an_output_redirection_escapes(self) -> None:
+        """r15 pass 3 A4 verbatim: `Get-Command Get-Date | Out-Null -OutBuffer:([int]2)` is an S1 discard (the binder reads the cast and Int32
+        validation accepts 2), and the switch siblings `Out-Null -Verbose:([bool]1)` and `Invoke-Command -ScriptBlock { 7 } -NoNewScope:([bool]1)`
+        bind. r15 pass 4 A4 verbatim: `$null = Get-Command Get-Date 2>$null` and `$null = $(Get-Command Get-Date) 2>$null` discard the value
+        (only the error stream is redirected). Controls: an Output file redirection and an all-stream merge still escape; a [char] switch
+        value and a BigInteger are refused by the binder; a name with whitespace is not a plain function name (fail closed)."""
+        rows = {
+            "outbuffer-cast": ("Get-Command Get-Date | Out-Null -OutBuffer:([int]2)\n", []),
+            "verbose-cast": ("Get-Command Get-Date | Out-Null -Verbose:([bool]1)\n", []),
+            "nonewscope-cast": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:([bool]1)\n", []),
+            "null-error-redirect": ("$null = Get-Command Get-Date 2>$null\n", []),
+            "null-subexpr-error-redirect": ("$null = $(Get-Command Get-Date) 2>$null\n", []),
+            "if-error-merge": ("if (Get-Command Get-Date 2>&1) {}\n", []),
+            "control-output-file": ("$null = Get-Command Get-Date > 'capture.txt'\n", ["unproven-binding"]),
+            "control-all-file": ("$null = Get-Command Get-Date *> 'capture.txt'\n", ["unproven-binding"]),
+            "control-char-switch": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:([char]65)\n", ["unproven-binding"]),
+            "control-bigint-switch": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:(1n)\n", ["unproven-binding"]),
+            "spaced-name": ("$f = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe '\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r16-a4-")
+
+    def test_r16_a4_switch_values_agree_with_the_binder(self) -> None:
+        """Differential (the binder is the oracle): generated switch values (casts to every primitive type of 0, 1, -1, 2 and '1', under signs
+        and parentheses, $true, $false, $null, strings, lists) on Invoke-Command -NoNewScope:<value>. Test-SwitchValueConvertible true must mean
+        the binder binds (soundness), and a value PowerShell's safe evaluator reads that the binder binds must be read as convertible
+        (precision; a value the safe evaluator cannot read stays refused, fail closed)."""
+        types = ["bool", "int", "long", "double", "decimal", "byte", "sbyte", "int16", "uint16", "uint32", "uint64", "single", "char", "string", "bigint"]
+        values = ["0", "1", "-1", "2", "'1'", "''"]
+        cases = [f"([{t}]{v})" for t in types for v in values] + [f"(- ([{t}]1))" for t in types]
+        cases += ["$true", "$false", "$null", "($true)", "1", "(- 1)", "'x'", "(1n)", "@(1)", "(1, 2)", "([bool]'x')", "(1d)", "(0x10)", "(1kb)"]
+        script = self.scanner_function_script(["Test-SwitchValueConvertible", "Get-GroupedOperand"]) + (
+            "$out = [ordered]@{}\n"
+            f"foreach ($case in (ConvertFrom-Json '{json.dumps(cases).replace(chr(39), chr(39) * 2)}')) {{\n"
+            "  $text = \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:$case\"\n"
+            "  $t = $null; $e = $null\n"
+            "  $cmd = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$t, [ref]$e).Find({ param($x) $x -is [System.Management.Automation.Language.CommandParameterAst] -and $x.ParameterName -eq 'NoNewScope' }, $true)\n"
+            "  $safe = $true; try { $null = $cmd.Argument.SafeGetValue() } catch { $safe = $false }\n"
+            "  $binds = $true; try { $null = & ([scriptblock]::Create($text)) } catch { $binds = $false }\n"
+            "  $out[$case] = @([bool](Test-SwitchValueConvertible $cmd.Argument), $binds, $safe)\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r16-a4p-"))
+        self.assertEqual(len(got), len(cases))
+        unsound = sorted(case for case, (scanner, binds, _) in got.items() if scanner and not binds)
+        imprecise = sorted(case for case, (scanner, binds, safe) in got.items() if safe and binds and not scanner)
+        self.assertEqual((unsound, imprecise), ([], []))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
