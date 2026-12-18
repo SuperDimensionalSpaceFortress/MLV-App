@@ -793,6 +793,53 @@ switch ($Mode) {
         $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p[0] -PathType Container' (New-ChainLookupArgument @('~'))
         "TILDE=$($q.state)/$(@($q.value) -join '')"
     }
+    'P6A1' {
+        # r3 pass 6 A1 (blocker): the answer comes 0.3 s into a 0.5 s cap; the FIRST wall clock read of Invoke-ChainPathLookup after it is pulsed 15 min on and the caller
+        # is then held 0.4 s (the cap runs out), every later read is real. The UTC end seen at that sample decides (DEADLINE); a later, recovered read must not record 'end'
+        # and PATH_LOOKUP_TIMEOUT
+        $specReadCapSec = 0.5
+        function Get-VenueLegSpecReadBoundSec { 0.5 }
+        $deadline = [DateTime]::UtcNow.AddSeconds(300)
+        $script:utcCalls = 0
+        function Get-PulsedUtc { $script:utcCalls++; if ($script:utcCalls -eq 1) { $v = [DateTime]::UtcNow.AddSeconds(900); Start-Sleep -Milliseconds 400; $v } else { [DateTime]::UtcNow } }
+        $fnText = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Invoke-ChainPathLookup' })[0].Extent.Text
+        . ([scriptblock]::Create($fnText.Replace('[DateTime]::UtcNow', '(Get-PulsedUtc)')))
+        & (Get-Module VenueChain) { function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec, $Clock, $EndSec, [switch]$EndIsBoundEnd, $EndUtc, $CutState) Start-Sleep -Milliseconds 300; [pscustomobject]@{ answered = $true; value = @([pscustomobject]@{ ok = $true; late = $false; value = @($true); error = $null }); error = $null } } }
+        "STATE=$((Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p' @{ p = $Work }).state)"
+    }
+    'P6A3' {
+        # r3 pass 6 A3: the caller rebound Temp: to its own folder and set a default Remove-PSDrive:WhatIf; the worker must still look the leaf up on the caller's Temp
+        $g = Join-Path $Work 'customtemp'
+        New-Item -ItemType Directory -Force -Path $g | Out-Null
+        Set-Content -LiteralPath (Join-Path $g 'q.ps1') -Value '#'
+        Remove-PSDrive -Name Temp -Force
+        New-PSDrive -Name Temp -PSProvider FileSystem -Root $g | Out-Null
+        $global:PSDefaultParameterValues['Remove-PSDrive:WhatIf'] = $true
+        $q = Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p[0] -PathType Leaf' (New-ChainLookupArgument @('Temp:\q.ps1'))
+        $global:PSDefaultParameterValues.Remove('Remove-PSDrive:WhatIf')
+        "FOUND=$($q.state)/$(@($q.value) -join '')"
+    }
+    'P6A4' {
+        # r3 pass 6 A4: the caller set its FileSystem provider home; '~\fx.json' names a leaf there, not in the worker's default home
+        $h = Join-Path $Work 'caller-home'
+        New-Item -ItemType Directory -Force -Path $h | Out-Null
+        Set-Content -LiteralPath (Join-Path $h 'fx-r3-home.json') -Value '{}'
+        (Get-PSProvider -PSProvider FileSystem).Home = $h
+        $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p[0] -PathType Leaf' (New-ChainLookupArgument @('~\fx-r3-home.json'))
+        "FOUND=$($q.state)/$(@($q.value) -join '')"
+    }
+    'P6A5' {
+        # r3 pass 6 A5: a caller PSDrive whose remembered location was since removed; a ROOTED leaf on it still answers as the caller's own lookup does
+        $g = Join-Path $Work 'q'
+        New-Item -ItemType Directory -Force -Path (Join-Path $g 'retired') | Out-Null
+        Set-Content -LiteralPath (Join-Path $g 'w.ps1') -Value '#'
+        New-PSDrive -Name SPDRV -PSProvider FileSystem -Root $g | Out-Null
+        Set-Location SPDRV:\retired
+        Set-Location -LiteralPath $Work
+        Remove-Item -LiteralPath (Join-Path $g 'retired') -Force
+        $q = Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p[0] -PathType Leaf' (New-ChainLookupArgument @('SPDRV:\w.ps1'))
+        "FOUND=$($q.state)/$(@($q.value) -join '')"
+    }
     'P5A9' {
         # pass 5 A9: a lookup was abandoned and the caller disposed Console.Error: the usage refusal still exits (2) past the worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads = 1 }
@@ -1052,7 +1099,7 @@ switch ($Mode) {
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("[Threading.Monitor]::Enter($a.cut.SyncRoot)", text)
         self.assertIn("[Threading.Monitor]::Enter($cut.SyncRoot)", text)
-        self.assertIn("-and $clock.Elapsed.TotalSeconds -ge $bound) { return [pscustomobject]@{ state = 'TIMEOUT'", text)
+        self.assertIn("-and $sMono -ge $bound) { return [pscustomobject]@{ state = 'TIMEOUT'", text)   # (r3 iteration 1 A1: the one sample)
         self.assertIn("[Threading.Monitor]::Enter($CutState.SyncRoot)", (DV / "VenueChain.psm1").read_text(encoding="utf-8"))
 
     def test_scalar_path_p5_a4_timing_sweep_a_cut_the_worker_records_ends_the_wait(self) -> None:
@@ -1129,6 +1176,37 @@ switch ($Mode) {
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("QUIET_RATE_TABLE_NOT_RUN reason=DEADLINE", r.stdout)
         self.assertNotIn("QUIET_RATE_SOURCES", r.stdout)
+        # (r3 pass 6 A7: the records are ONE list, never a list wrapped in a list)
+        recs = json.loads(r.stdout.split("undecidedEntries=", 1)[1].splitlines()[0])
+        self.assertEqual([(u["parameter"], u["entry"], u["reportedAs"]) for u in recs], [("-GateLogPath", "a.log,b.log", "list")], r.stdout)
+
+    # ---- r3 fix iteration 1 (pass 6, adversary-b972e1fb.json), each RED on b972e1fb
+    def test_scalar_path_p6_a1_one_clock_sample_decides_the_cut_after_the_answer(self) -> None:
+        """pass 6 A1 (blocker): after the helper returned, the in-time check read a wall clock past the end, and a second, recovered read recorded by=end: TIMEOUT. One sample
+        of each clock now decides in-time, the cause and TIMEOUT: DEADLINE. RED on b972e1fb (TIMEOUT)."""
+        self.assertIn("STATE=DEADLINE", self.path_lookup_harness("P6A1"))
+
+    def test_scalar_path_p6_a2_the_worker_guard_reads_the_cut_last(self) -> None:
+        """pass 6 A2 (blocker, narrowed and DISTINGUISHED): the guard read the shared cut before its two clock samples, widening the window in which a cut published after the
+        read still admits the step. The cut is read last now; the remaining check-to-call gap cannot be closed in user mode. RED on b972e1fb (source order)."""
+        text = RUNNER.read_text(encoding="utf-8")
+        head = text[text.index("$chainPathLookupHead = "):text.index("$chainPathLookupTail = ")]
+        self.assertLess(head.index("$monoPast = "), head.index("$seenCut = [bool]$a.cut.cut"))
+
+    def test_scalar_path_p6_a3_a_callers_remove_psdrive_whatif_default_keeps_its_drive(self) -> None:
+        """pass 6 A3: a caller default Remove-PSDrive:WhatIf left the worker's own Temp: in place and the replacement threw (FAILED). The replacement passes -WhatIf:$false.
+        RED on b972e1fb (FAILED)."""
+        self.assertIn("FOUND=OK/True", self.path_lookup_harness("P6A3"))
+
+    def test_scalar_path_p6_a4_a_home_relative_path_uses_the_callers_home(self) -> None:
+        """pass 6 A4: the worker expanded '~' against its own default home, not the caller's FileSystem provider home. The caller's home goes with the argument. RED on
+        b972e1fb (OK/False)."""
+        self.assertIn("FOUND=OK/True", self.path_lookup_harness("P6A4"))
+
+    def test_scalar_path_p6_a5_a_rooted_leaf_never_needs_a_retired_drive_location(self) -> None:
+        """pass 6 A5: the worker replayed a caller drive's remembered location for a ROOTED path, and a location since removed failed the lookup. The location is replayed only
+        for a drive-relative spelling. RED on b972e1fb (FAILED)."""
+        self.assertIn("FOUND=OK/True", self.path_lookup_harness("P6A5"))
 
     def test_scalar_path_p3_a7_the_worker_honours_the_callers_whatif(self) -> None:
         """r1 pass 3 A7: the worker runspace did not inherit $WhatIfPreference, so `& Invoke-VenueChain.ps1` under -WhatIf created -RunDir. It runs under the caller's

@@ -170,7 +170,11 @@ $planDeadlineHit = $false
 # clock pulse can no longer turn it into 'end'), and every writer of the shared cut (here, VenueChain.psm1's -CutState and Invoke-ChainPathLookup) records it under the table's
 # lock, so a later 'end' never overwrites an earlier 'utc'; A2 the worker's own location and drive steps emit nothing (a caller default Set-Location:PassThru printed a PathInfo
 # before the answer, which then read as no answer); A8 a caller drive's root is compared ordinally (a case-sensitive folder 'Temp' is not 'temp')
-$chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; $WhatIfPreference = [bool]$a.whatIf; $ConfirmPreference = $a.confirm; if ($a.pdv) { $PSDefaultParameterValues = $a.pdv }; function Assert-LookupInTime { $seenCut = [bool]$a.cut.cut; $utcPast = [DateTime]::UtcNow.Ticks -ge $a.endTicks; $monoPast = $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec; if ($seenCut -or $utcPast -or $monoPast) { [Threading.Monitor]::Enter($a.cut.SyncRoot); try { if (-not $a.cut.by -and ($utcPast -or $monoPast)) { $a.cut.by = $(if ($utcPast) { ''utc'' } else { ''end'' }) }; $a.cut.cut = $true } finally { [Threading.Monitor]::Exit($a.cut.SyncRoot) }; throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; foreach ($d in $a.drv) { Assert-LookupInTime; $e = Get-PSDrive -LiteralName $d.n -ErrorAction Ignore; if ($e -and -not [string]::Equals($e.Root, $d.r, [StringComparison]::Ordinal)) { Assert-LookupInTime; $null = Remove-PSDrive -LiteralName $d.n -Force; $e = $null }; if (-not $e) { Assert-LookupInTime; [void](New-PSDrive -Name $d.n -PSProvider FileSystem -Root $d.r -WhatIf:$false -Confirm:$false) }; if ($d.l) { Assert-LookupInTime; $null = Set-Location -LiteralPath ($d.n + '':\'' + $d.l) -PassThru:$false } }; if ($a.loc) { Assert-LookupInTime; $null = Set-Location -LiteralPath $a.loc -PassThru:$false }; Assert-LookupInTime; $v = @('
+# r3 iteration 1 (adversary-b972e1fb.json): A2 the guard reads the shared cut LAST, after its clock samples, so the step it admits follows the newest cut read (the gap
+# between that read and the call itself stays: no file system API takes a deadline; DISTINGUISHED as r1 pass 3 A6); A3 the drive replacement passes -WhatIf:$false and
+# -Confirm:$false explicitly (a caller default Remove-PSDrive:WhatIf left the worker's own drive in place); A4 the worker runs under the caller's FileSystem provider home
+# ($a.home), so '~' names the caller's home
+$chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; $WhatIfPreference = [bool]$a.whatIf; $ConfirmPreference = $a.confirm; if ($a.pdv) { $PSDefaultParameterValues = $a.pdv }; function Assert-LookupInTime { $utcPast = [DateTime]::UtcNow.Ticks -ge $a.endTicks; $monoPast = $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec; $seenCut = [bool]$a.cut.cut; if ($seenCut -or $utcPast -or $monoPast) { [Threading.Monitor]::Enter($a.cut.SyncRoot); try { if (-not $a.cut.by -and ($utcPast -or $monoPast)) { $a.cut.by = $(if ($utcPast) { ''utc'' } else { ''end'' }) }; $a.cut.cut = $true } finally { [Threading.Monitor]::Exit($a.cut.SyncRoot) }; throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; if ($a.home) { (Get-PSProvider -PSProvider FileSystem).Home = [string]$a.home }; foreach ($d in $a.drv) { Assert-LookupInTime; $e = Get-PSDrive -LiteralName $d.n -ErrorAction Ignore; if ($e -and -not [string]::Equals($e.Root, $d.r, [StringComparison]::Ordinal)) { Assert-LookupInTime; $null = Remove-PSDrive -LiteralName $d.n -Force -WhatIf:$false -Confirm:$false; $e = $null }; if (-not $e) { Assert-LookupInTime; [void](New-PSDrive -Name $d.n -PSProvider FileSystem -Root $d.r -WhatIf:$false -Confirm:$false) }; if ($d.l) { Assert-LookupInTime; $null = Set-Location -LiteralPath ($d.n + '':\'' + $d.l) -PassThru:$false } }; if ($a.loc) { Assert-LookupInTime; $null = Set-Location -LiteralPath $a.loc -PassThru:$false }; Assert-LookupInTime; $v = @('
 $chainPathLookupTail = '); [pscustomobject]@{ ok = $true; late = $false; value = $v; error = $null } } catch [TimeoutException] { [pscustomobject]@{ ok = $false; late = $true; value = @(); error = $_.Exception.Message } } catch { [pscustomobject]@{ ok = $false; late = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
 function Test-ChainNativeDrive([object]$Drive) {
     # a native drive letter: a one-letter ASCII name whose root is that letter's own root (ordinal compares only: a culture-aware -eq reads 'Tem<U+00AD>p' as 'Temp')
@@ -192,7 +196,9 @@ function ConvertTo-ChainLookupPath([string]$Path, [System.Collections.Generic.Li
             else { $ExecutionContext.SessionState.Drive.Current })
         if ($null -eq $dr) { return $Path }
         if ($dr.Provider.Name -cne 'FileSystem' -or -not (Test-ChainNativeDrive $dr)) {
-            if ($null -ne $Drives -and $dr.Provider.Name -ceq 'FileSystem') { $Drives.Add(@{ n = [string]$dr.Name; r = [string]$dr.Root; l = [string]$dr.CurrentLocation }) }
+            # (r3 iteration 1 A5: the drive's remembered location is replayed only for a drive-relative 'Q:x' spelling, the one path it decides; a rooted 'Q:\x' never needs
+            # it, so a retired remembered folder never fails a valid rooted leaf. A relative path on the CURRENT drive keeps the caller's location through $a.loc.)
+            if ($null -ne $Drives -and $dr.Provider.Name -ceq 'FileSystem') { $Drives.Add(@{ n = [string]$dr.Name; r = [string]$dr.Root; l = $(if ($m.Success -and $m.Groups['r'].Value -notmatch '^[\\/]') { [string]$dr.CurrentLocation } else { '' }) }) }
             return $Path
         }
         if ([IO.Path]::IsPathFullyQualified($Path)) { return $Path }
@@ -209,7 +215,9 @@ function New-ChainLookupArgument([string[]]$Paths) {
     $drv = [System.Collections.Generic.List[object]]::new()
     $p = @(foreach ($x in $Paths) { ConvertTo-ChainLookupPath $x $drv })
     $rel = @($p | Where-Object { -not [IO.Path]::IsPathFullyQualified([string]$_) -and [string]$_ -cnotmatch '^[^\\/:]+:' }).Count -gt 0
-    @{ p = $p; drv = @($drv); loc = $(if ($rel) { [string]$ExecutionContext.SessionState.Path.CurrentLocation.Path } else { '' }) }
+    # (r3 iteration 1 A4: home = the caller's FileSystem provider home, read from memory, which a '~' spelling names)
+    $fsHome = try { [string]$ExecutionContext.SessionState.Provider.GetOne('FileSystem').Home } catch { '' }
+    @{ p = $p; drv = @($drv); loc = $(if ($rel) { [string]$ExecutionContext.SessionState.Path.CurrentLocation.Path } else { '' }); home = $fsHome }
 }
 # r2 adversary A7: -TestPathLookupSite binds through ValidateSet's culture-aware, case-blind compare (U+00AD binds as ''), so it is mapped back to the set member it bound as
 $pathLookupSite = @('', 'split', 'scripts', 'rundir', 'legspec') | Where-Object { [string]::Compare($TestPathLookupSite, $_, [StringComparison]::CurrentCultureIgnoreCase) -eq 0 } | Select-Object -First 1
@@ -234,24 +242,26 @@ function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argume
         ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound $endUtc $cut
     $r = @($q.value)
     $err = [string]$q.error
+    # r3 iteration 1 (adversary-b972e1fb.json A1): ONE sample of each clock after the helper returned decides everything below (in time, which end was seen, TIMEOUT), so a
+    # wall clock that recovers between two reads can no longer turn a UTC end seen here into 'end' and PATH_LOOKUP_TIMEOUT
+    $sCut = [bool]$cut.cut; $sMono = $clock.Elapsed.TotalSeconds; $sUtcPast = ([DateTime]::UtcNow -ge $endUtc)
     if ($q.answered -and $r.Count -eq 1 -and $null -ne $r[0].PSObject.Properties['ok']) {
         # r2 adversary A5: an answer is acted on only while both ends still hold (and no side recorded a cut), checked here, after the helper returned it
-        $inTime = (-not $cut.cut -and $clock.Elapsed.TotalSeconds -lt $bound -and [DateTime]::UtcNow -lt $endUtc)
+        $inTime = (-not $sCut -and $sMono -lt $bound -and -not $sUtcPast)
         if ($r[0].ok -and $inTime) { return [pscustomobject]@{ state = 'OK'; value = @($r[0].value); error = $null; bound = $bound; clock = $clock; endUtc = $endUtc } }
         if (-not $r[0].ok -and -not $r[0].late -and $inTime) { return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound; clock = $clock; endUtc = $endUtc } }
         $err = $(if ($r[0].error) { [string]$r[0].error } else { 'the answer came after the lookup end' })
     }
     # r2 iteration 2 A14: no answer, while NO end was seen (by the helper or the worker) and both ends still hold, is the helper's own failure (the worker could not start):
     # FAILED with its error, never a deadline
-    if (-not $q.answered -and -not $cut.cut -and $clock.Elapsed.TotalSeconds -lt $bound -and [DateTime]::UtcNow -lt $endUtc) { $cut.cut = $true; return [pscustomobject]@{ state = 'FAILED'; value = @(); error = "the lookup could not be run: $err"; bound = $bound; clock = $clock; endUtc = $endUtc } }
+    if (-not $q.answered -and -not $sCut -and $sMono -lt $bound -and -not $sUtcPast) { $cut.cut = $true; return [pscustomobject]@{ state = 'FAILED'; value = @(); error = "the lookup could not be run: $err"; bound = $bound; clock = $clock; endUtc = $endUtc } }
     # (an end seen only here, on an answer judged above; r3 pass 5 A3: under the cut's lock, as every writer of it, so it never overwrites a cause recorded first)
-    $nowUtcPast = ([DateTime]::UtcNow -ge $endUtc)
     [Threading.Monitor]::Enter($cut.SyncRoot)
-    try { if (-not $cut.by) { $cut.by = $(if ($nowUtcPast) { 'utc' } else { 'end' }) }; $cut.cut = $true } finally { [Threading.Monitor]::Exit($cut.SyncRoot) }   # (r2 A2: the worker starts no further path step)
+    try { if (-not $cut.by) { $cut.by = $(if ($sUtcPast) { 'utc' } else { 'end' }) }; $cut.cut = $true } finally { [Threading.Monitor]::Exit($cut.SyncRoot) }   # (r2 A2: the worker starts no further path step)
     # r2 adversary A3 / r2 iteration 2 A3: TIMEOUT only when the cap WAS the bound and the end SEEN was the monotonic one ($cut.by, recorded where it was observed, never
     # re-sampled here); a UTC end seen first stays the deadline's. r3 (pass 5 A3): and the cap must really have run out on the lookup's own monotonic clock, which no wall
     # clock pulse can move: an 'end' recorded while the stopwatch is still under the bound is the deadline's too
-    if ($bound -ge $specReadCapSec -and $cut.by -ceq 'end' -and $clock.Elapsed.TotalSeconds -ge $bound) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound; clock = $clock; endUtc = $endUtc } }
+    if ($bound -ge $specReadCapSec -and $cut.by -ceq 'end' -and $sMono -ge $bound) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound; clock = $clock; endUtc = $endUtc } }
     $script:planDeadlineHit = $true
     [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $err; bound = $bound }
 }
@@ -321,7 +331,7 @@ function Get-RateTable {
 # r3 (r2 pass 5 A7): -QuietRateTable reads -GateLogPath, so a list the deadline left undecided (its comma lookup was cut, the parts only guessed) is never read: the typed
 # QUIET_RATE_TABLE_NOT_RUN line and exit 3, the chain's own deadline outcome. Table and Status exit through Complete-VenueProcess, so an abandoned lookup worker never holds them.
 if ($PSCmdlet.ParameterSetName -eq 'Table' -and $planDeadlineHit) {
-    Write-Output ('QUIET_RATE_TABLE_NOT_RUN reason=DEADLINE undecidedEntries=' + (ConvertTo-Json -InputObject @($undecidedEntries) -Compress -Depth 4 -AsArray))
+    Write-Output ('QUIET_RATE_TABLE_NOT_RUN reason=DEADLINE undecidedEntries=' + (ConvertTo-Json -InputObject @($undecidedEntries) -Compress -Depth 4))   # (r3 iteration 1 A7: -InputObject keeps the array; -AsArray wrapped it twice)
     Complete-VenueProcess -ExitCode 3
     exit 3
 }
