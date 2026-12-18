@@ -43,6 +43,8 @@ requires_windows_pwsh = unittest.skipIf(PWSH is None or sys.platform != "win32",
 
 SHA = "a" * 40
 MANIFEST = "b" * 64
+CLAIM_ATTEMPT_SLOT = re.compile(r"^\d{6}$")              # one claim request: a file named by its slot number (VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER, r3)
+CLAIM_ATTEMPT_VENUE = re.compile(r"^[a-z][a-z-]*$")      # ...holding the venue it requested
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
@@ -335,6 +337,31 @@ class VenueFixtureModuleCopyTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+def runner_relative_data_folders() -> list[str]:
+    """The data folders the runner reads beside itself (`Join-Path $here "<folder>\\..."`: today legs and legsets), derived from its text."""
+    return sorted(set(re.findall(r'Join-Path \$here "([\w-]+)\\', RUNNER.read_text(encoding="utf-8"))))
+
+
+def copy_runner_for_test(dest_dir: Path) -> Path:
+    """copy_with_siblings(RUNNER, dest_dir) plus every runner-relative data folder (r3, adversary pass 5 A4), so the copy plans a bare leg name or a -LegSet as the real runner does.
+    Every test copy of the runner in this file is made here."""
+    copy = copy_with_siblings(RUNNER, dest_dir)
+    for folder in runner_relative_data_folders():
+        shutil.copytree(RUNNER.parent / folder, dest_dir / folder, dirs_exist_ok=True)
+    return copy
+
+
+def assert_plan_inputs_copied(tc: unittest.TestCase, runner_copy: Path) -> None:
+    """VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r3 (adversary pass 5 A4): a test copy of the runner holds every runner-relative data folder, file for file, so a bare leg name
+    and a -LegSet resolve on it as on the real runner (and never exit 2 on a missing folder)."""
+    def files(root: Path) -> list[str]:
+        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) if root.is_dir() else []
+    folders = runner_relative_data_folders()
+    tc.assertEqual(folders, ["legs", "legsets"], "the runner's runner-relative data folders changed: re-check every test copy of the runner")
+    for folder in folders:
+        tc.assertEqual(files(runner_copy.parent / folder), files(RUNNER.parent / folder), f"the test copy {runner_copy} lacks the runner's {folder}\\ tree")
+
+
 class VenueChainRunnerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -392,7 +419,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         cls = type(self)
         if cls.__dict__.get("_instrumented") is None or not cls._instrumented.exists():
             d = Path(tempfile.mkdtemp(prefix="instr-", dir=cls.tmp))
-            copy_with_siblings(RUNNER, d)
+            copy_runner_for_test(d)   # r3 (pass 5 A4): with the legs\ and legsets\ trees
             vc = d / "VenueChain.psm1"
             vtext = vc.read_text(encoding="utf-8")
             anchor, counter = VenueChainSupplementaryTests.CLAIM_ATTEMPT_ANCHOR, VenueChainSupplementaryTests.CLAIM_ATTEMPT_COUNTER
@@ -417,7 +444,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertGreater(found, 0, f"mutation anchor not in the runner: {old!r}")
         if count is not None:
             self.assertEqual(found, count, f"mutation anchor count changed: {old!r}")
-        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
+        copy_runner_for_test(d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r3 pass 5 A4: and the legs\ and legsets\ trees): the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
         # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r2 (adversary pass 2 A6 siblings): the copied VenueChain.psm1 counts every claim attempt, so "no claim" also sees one taken and
         # released before the end state is read (the supplementary rows' counter, VenueChainSupplementaryTests.CLAIM_ATTEMPT_*)
@@ -427,6 +454,24 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(vtext.count(anchor), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
         vc.write_text(vtext.replace(anchor, anchor + counter), encoding="utf-8")
         return d / RUNNER.name
+
+    def test_r3_a4_the_instrumented_and_mutated_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
+        """Adversary pass 5 A4 (introduced minor): the instrumented default runner copy (and each mutated copy) had no legs\\ or legsets\\ tree, so a row passing a bare leg
+        name or -LegSet would exit 2 on the copy where the real runner plans. Structure: both copies hold the runner's data folders file for file. Behaviour: a bare leg name
+        is resolved on the instrumented copy (never 'no leg spec at') and ends as the real runner does on it."""
+        assert_plan_inputs_copied(self, self.instrumented_runner())
+        assert_plan_inputs_copied(self, self.mutated_runner("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 30.0 ", count=1))
+        bare = sorted(p.name for p in (RUNNER.parent / "legs").glob("*.json"))[0]
+        outcomes = []
+        for label, real in (("instrumented", False), ("real", True)):
+            self.setUp()
+            args = self.chain_args(self.case / f"lane-BARE-{label}", [Path(bare)], "-NoSupplementary")
+            if real:
+                args[args.index(str(self.instrumented_runner()))] = str(RUNNER)
+            r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(), cwd=str(self.case))
+            self.assertNotIn("no leg spec at", r.stdout + r.stderr, f"{label}: the bare leg name {bare} did not resolve: {r.stdout}{r.stderr}")
+            outcomes.append(r.returncode)
+        self.assertEqual(outcomes[0], outcomes[1], f"the instrumented copy ended {outcomes[0]} where the real runner ended {outcomes[1]} on the bare leg name {bare}")
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
         self.claims.mkdir(parents=True, exist_ok=True)
@@ -2608,7 +2653,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
         text = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(text.count(old), count, f"mutation anchor count changed: {old!r}")
-        copy_with_siblings(RUNNER, d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
+        copy_runner_for_test(d)   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r3 pass 5 A4: and the legs\ and legsets\ trees): the runner's own siblings (VenueLegSpecPreflight.psm1, DualVenueRunner.psm1), then the mutated text over the copy
         (d / RUNNER.name).write_text(text.replace(old, new), encoding="utf-8")
         return d / RUNNER.name
 
@@ -2688,17 +2733,50 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # r2 (adversary pass 2 A6): the end state and the chain log cannot see a claim taken and released silently inside the TIMEOUT branch, so the copied VenueChain.psm1 counts
     # every claim attempt. Invoke-VenueClaimAttempt is the one place a claim file is written (the ticketless and the ticketed Request-VenueClaim both reach it).
     # r2 pass 4 A3: counted where a claim is REQUESTED (Request-VenueClaim's entry: ticketless and ticketed, QUEUED answers included), not inside the low-level attempt helper.
-    # r2 pass 4 A4: each request is its own new file (QPC timestamp, pid, guid, then the venue as the extension) in the counter folder, written inside try/catch, so the
-    # instrumentation shares no file between concurrent chains and can never throw into the runner. claim_attempts() orders the names by their timestamp.
+    # r2 pass 4 A4: each request is its own new file in the counter folder, written inside try/catch, so the instrumentation shares no file between concurrent chains and
+    # can never throw into the runner.
+    # r3 (adversary pass 5 A3): the file is the next free SLOT, named by its 000000-based number and holding the venue, taken with an atomic CreateNew (a taken slot moves on to the next number), so
+    # the slot order IS the request order, across processes and whatever the clock says; the old (QPC tick, pid, guid) key put two requests on one tick in pid/guid order.
+    # r3 (adversary pass 5 A2): a request the counter could not record is never silent: the catch leaves a '<folder>.failed-<guid>' file beside the folder (its own new file),
+    # and read_claim_attempts refuses to read on one, on a folder that no longer takes a new file, and on any name that is not one contiguous slot sequence.
     CLAIM_ATTEMPT_ANCHOR = ("        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, "
                             "$NowUtc = $null)\n")
-    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { [IO.File]::WriteAllText([IO.Path]::Combine($env:VC_TEST_CLAIM_ATTEMPTS, ('{0:D20}-{1}-{2}.{3}' -f "
-                             "[Diagnostics.Stopwatch]::GetTimestamp(), $PID, [guid]::NewGuid().ToString('N'), $Venue)), '') } catch { $null = $_ } }\n")
+    # (r3: the slot name is the number ALONE and the venue is the file's content: a '<n>.<venue>' name let two venues hold one slot number, which the race row caught)
+    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { $vcDir = $env:VC_TEST_CLAIM_ATTEMPTS; $vcN = [IO.Directory]::GetFiles($vcDir).Length; while ($true) { "
+                             "$vcP = [IO.Path]::Combine($vcDir, ('{0:D6}' -f $vcN)); try { $vcF = [IO.File]::Open($vcP, [IO.FileMode]::CreateNew); break } "
+                             "catch [IO.IOException] { if (-not [IO.File]::Exists($vcP) -or $vcN -ge 999999) { throw }; $vcN++ } }; "
+                             "try { $vcB = [Text.Encoding]::ASCII.GetBytes([string]$Venue); $vcF.Write($vcB, 0, $vcB.Length) } finally { $vcF.Dispose() } } "
+                             "catch { try { [IO.File]::WriteAllText(($env:VC_TEST_CLAIM_ATTEMPTS + '.failed-' + [guid]::NewGuid().ToString('N')), ('{0} {1}' -f $Venue, $_.Exception.Message)) } "
+                             "catch { $null = $_ } } }\n")
 
     @staticmethod
     def read_claim_attempts(folder: Path) -> list[str]:
-        """The venue of every claim request the counter recorded in `folder`, in request order."""
-        return [p.name.rsplit(".", 1)[1] for p in sorted(folder.iterdir(), key=lambda p: p.name)] if folder.is_dir() else []
+        """The venue of every claim request the counter recorded in `folder`, in request order (slot order).
+        r3 (adversary pass 5 A2, A3): raises AssertionError, never a short or reordered list, when the counter could not record a request (a '.failed-*' file beside the
+        folder), when the folder is missing or no longer takes a new file, or when a name is not a slot of one contiguous 000000.. sequence."""
+        import glob
+        import uuid
+        failed = sorted(folder.parent.glob(glob.escape(folder.name) + ".failed-*"))
+        if failed:
+            raise AssertionError(f"the claim-attempt counter could not record a request: {[p.read_text(encoding='utf-8') for p in failed]}")
+        if not folder.is_dir():
+            raise AssertionError(f"no claim-attempt counter folder at {folder}")
+        probe = folder / f"probe-{uuid.uuid4().hex}.tmp"
+        try:
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as e:
+            raise AssertionError(f"the claim-attempt counter folder no longer takes a new file, so a request may have gone unrecorded: {e}") from e
+        rows = []
+        for p in folder.iterdir():
+            venue = p.read_text(encoding="ascii", errors="replace") if CLAIM_ATTEMPT_SLOT.match(p.name) else ""
+            if not CLAIM_ATTEMPT_VENUE.match(venue):
+                raise AssertionError(f"not a claim-attempt slot (a 6-digit name holding the venue; anything else cannot carry request order): {p.name!r} {venue!r}")
+            rows.append((int(p.name), venue))
+        rows.sort()
+        if [n for n, _ in rows] != list(range(len(rows))):
+            raise AssertionError(f"the claim-attempt slots are not one contiguous sequence: {rows}")
+        return [v for _, v in rows]
 
     def multi_mutated_runner(self, edits: list[tuple[str, str]]) -> Path:
         """The real runner with each (old, new) applied once (each anchor must occur exactly once), beside a VenueChain.psm1 copy that counts every claim attempt."""
@@ -2707,7 +2785,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         for old, new in edits:
             self.assertEqual(text.count(old), 1, f"mutation anchor count changed: {old!r}")
             text = text.replace(old, new)
-        copy_with_siblings(RUNNER, d)
+        copy_runner_for_test(d)   # r3 (pass 5 A4): with the legs\ and legsets\ trees
         (d / RUNNER.name).write_text(text, encoding="utf-8")
         vc = d / "VenueChain.psm1"
         vtext = vc.read_text(encoding="utf-8")
@@ -2738,6 +2816,89 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # was even attempted on a re-read that never answered
         self.assertEqual(attempts, ["bachelor"], f"a claim was attempted beyond the Bachelor leg's own on a re-read that never answered: {attempts}")
         return sup
+
+    # ---------------------------------------------------------------- r3: the counter itself (adversary pass 5 A2, A3) and these copies' plan inputs (A4)
+    def counter_module_dir(self) -> Path:
+        """A runner copy whose VenueChain.psm1 carries the claim-attempt counter (only the module is used)."""
+        d = Path(tempfile.mkdtemp(prefix="cnt-", dir=self.case))
+        copy_runner_for_test(d)
+        vc = d / "VenueChain.psm1"
+        vtext = vc.read_text(encoding="utf-8")
+        self.assertEqual(vtext.count(self.CLAIM_ATTEMPT_ANCHOR), 1, "the claim-attempt counter's anchor in VenueChain.psm1 changed")
+        vc.write_text(vtext.replace(self.CLAIM_ATTEMPT_ANCHOR, self.CLAIM_ATTEMPT_ANCHOR + self.CLAIM_ATTEMPT_COUNTER), encoding="utf-8")
+        return d
+
+    def request_claims_args(self, module_dir: Path, venues: list[str]) -> list[str]:
+        """One pwsh process that requests, through the counted Request-VenueClaim, a ticketless claim on each venue in order (and releases each one it is granted)."""
+        lines = [f"Import-Module '{module_dir / 'VenueChain.psm1'}' -Force"]
+        for v in venues:
+            lines.append(f"$q = Request-VenueClaim -Venue '{v}' -RunDir '{self.case}' -TtlSec 60 -ClaimDir '{self.claims}'; "
+                         f"if ($q.granted) {{ $null = Release-VenueClaim -Venue '{v}' -Nonce $q.claim.nonce -ClaimDir '{self.claims}' }}")
+        return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "; ".join(lines)]
+
+    def request_claims(self, module_dir: Path, attempts: Path, venues: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(self.request_claims_args(module_dir, venues), capture_output=True, text=True, timeout=120, env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(attempts)))
+
+    def test_r3_a2_a_request_the_counter_could_not_record_is_never_read_as_no_request(self) -> None:
+        """Adversary pass 5 A2 (introduced minor): the counter swallowed a failed stamp, so a request it could not record read as no request at all. The adversary's input:
+        new files denied in the still-readable counter folder (ClaimDir writable), then ticketless requests. The counter still never throws into the caller, and the read
+        fails (AssertionError) instead of returning a short list. Control: the same requests with the folder writable read back exactly, in order."""
+        mod = self.counter_module_dir()
+        denied = self.case / "claim-attempts-denied"
+        denied.mkdir()
+        user = os.environ.get("USERNAME", "")
+        deny = subprocess.run(["icacls", str(denied), "/deny", f"{user}:(WD)"], capture_output=True, text=True)
+        self.assertEqual(deny.returncode, 0, deny.stdout + deny.stderr)
+        try:
+            r = self.request_claims(mod, denied, ["bachelor", "ultra-magnus"])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(denied.is_dir(), "the counter folder must stay readable for this input")
+            with self.assertRaises(AssertionError, msg="a request the counter could not record read as no request"):
+                self.read_claim_attempts(denied)
+        finally:
+            subprocess.run(["icacls", str(denied), "/remove:d", user], capture_output=True, text=True)
+        ok = self.case / "claim-attempts-ok"
+        ok.mkdir()
+        r = self.request_claims(mod, ok, ["bachelor", "ultra-magnus"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(ok), ["bachelor", "ultra-magnus"])
+        with self.assertRaises(AssertionError, msg="a missing counter folder read as no request"):
+            self.read_claim_attempts(self.case / "claim-attempts-never-made")
+
+    def test_r3_a3_the_counter_reads_back_in_request_order_whatever_the_clock_and_pid(self) -> None:
+        """Adversary pass 5 A3 (introduced minor): names keyed by (QPC tick, pid, guid) put two requests stamped on one tick in pid/guid order, not request order. Each
+        request now takes the next free slot (000000, 000001, ...) with an atomic CreateNew, so the order read back is the slot order whatever the clock or pid says.
+        (1) the adversary's input, Bachelor first under pid 9000 and ultra-magnus second under pid 1000 on tick 42, is a name the reader refuses (it cannot carry request
+        order); (2) requests from one process per request read back in request order; (3) racing processes take one slot per request, no gap and no duplicate."""
+        legacy = self.case / "claim-attempts-legacy"
+        legacy.mkdir()
+        (legacy / f"{42:020d}-9000-{'a' * 32}.bachelor").write_text("", encoding="utf-8")
+        (legacy / f"{42:020d}-1000-{'b' * 32}.ultra-magnus").write_text("", encoding="utf-8")
+        with self.assertRaises(AssertionError, msg="a tick-keyed name pair read back as a request order"):
+            self.read_claim_attempts(legacy)
+        mod = self.counter_module_dir()
+        seq = self.case / "claim-attempts-seq"
+        seq.mkdir()
+        want = ["ultra-magnus", "bachelor", "bachelor", "ultra-magnus"]
+        for v in want:
+            r = self.request_claims(mod, seq, [v])
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.read_claim_attempts(seq), want)
+        race = self.case / "claim-attempts-race"
+        race.mkdir()
+        procs = [subprocess.Popen(self.request_claims_args(mod, [v] * 5), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  env=self.env(VC_TEST_CLAIM_ATTEMPTS=str(race))) for v in ("bachelor", "ultra-magnus", "bachelor", "ultra-magnus")]
+        for p in procs:
+            out, _ = p.communicate(timeout=180)
+            self.assertEqual(p.returncode, 0, out)
+        got = self.read_claim_attempts(race)   # raises on a gap or a duplicate slot
+        self.assertEqual((len(got), got.count("bachelor"), got.count("ultra-magnus")), (20, 10, 10), got)
+
+    def test_r3_a4_the_supplementary_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
+        """Adversary pass 5 A4 siblings: this class's mutated_runner and multi_mutated_runner copies hold the runner's legs\\ and legsets\\ trees too."""
+        anchor = "\n$suppSpecReadCapSec = 30.0 "
+        assert_plan_inputs_copied(self, self.mutated_runner(anchor, anchor, 1))
+        assert_plan_inputs_copied(self, self.multi_mutated_runner([(anchor, anchor)]))
 
     def test_supp_reread_rows_see_a_claim_taken_and_released_inside_the_timeout_branch(self) -> None:
         """Adversary pass 2 A6 (introduced minor): a ticketless ultra-magnus claim taken and released at once inside the TIMEOUT branch leaves no claim file and no chain-log
