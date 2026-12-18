@@ -1835,6 +1835,9 @@ if ($legPlanMode) {
         Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be validated: $($_.Exception.Message -replace '\s+', ' ')"
     }
 } elseif ($LegSet) {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6 sibling): the planner's cap is counted from HERE, before this route's runner re-import, and handed to
+    # the host loader (-Clock), so a module open held there is charged to the cap
+    $legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
     # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
@@ -1842,7 +1845,7 @@ if ($legPlanMode) {
     # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under -DeadlineUtc and the planner's 120 s cap, never a synchronous Import-Module of the file (a
     # host held for 130 s kept the batch from its typed SPEC_READ_TIMEOUT); the plan below gets the cap this load left, so both share one cap.
     # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $deadline -DelayMs 0
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $deadline -DelayMs 0 -Clock $legSetPlanClock
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2, batch sibling): the planner reads the set and its specs through the bounded read, under -DeadlineUtc and
     # the 120 s cap, so a stalled share never holds the batch past its deadline and no read starts after it. Either no-answer is this route's typed SPEC_READ_TIMEOUT (the
     # scalar route's code for a read the deadline or the cap ended: Get-ScalarLegShapeRefusal), before any claim or lease.

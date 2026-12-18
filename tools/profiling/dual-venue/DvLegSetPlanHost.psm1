@@ -135,6 +135,9 @@ function Get-DvLegSetPlanHostPath {
     [pscustomobject]@{ path = [string]$script:LegSetPlanHostFile; exports =@($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }
 }
 
-Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,
-    Complete-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostAbandonedCount
-Export-ModuleMember -Function Get-DvLegSetPlanHostPath
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A3): no Export-ModuleMember. This module's top level runs NO command, only the param block, the three
+# script-variable assignments above and the function definitions, because the bounded loader (VenueLegSpecPreflight.psm1's Import-VenueLegSetPlanHostWithin) refuses
+# to build a host whose top level may run anything (Get-VenueLegSetPlanHostTopLevelRefusal): construction runs on the caller's thread, beyond any look of the gate, and
+# even a module-qualified Export-ModuleMember resolves through a caller's global alias of that name. With no export list a module exports every function it defines
+# and nothing else, which is exactly the eight commands the planner calls (Resolve-, New-, Get-...WorkerState, Start-, Stop-, Complete-, Get-...AbandonedCount and
+# Get-DvLegSetPlanHostPath), so every function added here is exported.

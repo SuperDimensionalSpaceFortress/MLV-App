@@ -26,6 +26,89 @@ Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 # DualVenueRunner.psm1's Import-DvLegSetPlanHost requires of the loaded host (plus the path answer it asks first); a host that lacks one is never published
 $script:VenueLegSetPlanHostCommands = @('Get-DvLegSetPlanHostPath', 'Resolve-DvLegSetPlanHostPath', 'New-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostWorkerState',
     'Start-DvLegSetPlanHostWorker', 'Stop-DvLegSetPlanHostWorker', 'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount')
+# r11 (adversary 7ca9d1da A3): the largest host the loader parses (the stock host is about 10 KB); a larger one is refused before its text is decoded or parsed, so the
+# parse that decides whether the host may be built is bounded too
+$script:VenueLegSetPlanHostMaxBytes = 1048576
+# r11 (adversary 7ca9d1da A4): the runner module the last load put the host's commands into (Add-VenueLegSetPlanHostRunnerCopies); a host module's OnRemove takes them
+# back out of it
+$script:VenueLegSetPlanHostRunner = $null
+
+function Get-VenueLegSetPlanHostTopLevelRefusal {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A3, blocker): New-Module runs the host's top level on the CALLER's thread, where no look of the gate can
+    # interrupt it, so a host that slept 5 s after its param block held the caller past a 1 s cap and a 3 s deadline (the gate refused it only once the construction
+    # returned). So the host is built only when its top level can run nothing a caller or the host's bytes could stretch. The text is PARSED here (no code runs) and the
+    # answer is '' only when the top level is: a param block with no attribute, whose parameters carry type constraints only and no default other than a constant (a
+    # ValidateScript or a default expression runs code at binding); function definitions (a definition runs none of its body); and assignments of $script: variables
+    # whose value is built only from constants, $PSCommandPath and $HostFile, through if/else, a subexpression or a [string]/[int]/[long]/[double]/[bool] cast. No
+    # command, method call, member read, script block, loop, trap, #requires or using statement: each runs code, loads a module or waits. Otherwise the answer names
+    # the first statement or expression that may not run, by line.
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    $tokens = $null; $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -gt 0) { return "it does not parse: $(@($parseErrors)[0].Message)" }
+    if ($null -ne $ast.ScriptRequirements) { return 'it carries a #requires statement' }
+    if (@($ast.UsingStatements).Count -gt 0) { return 'it carries a using statement' }
+    foreach ($blockName in 'DynamicParamBlock', 'BeginBlock', 'ProcessBlock', 'CleanBlock') {
+        $blockProp = $ast.PSObject.Properties[$blockName]
+        if ($null -ne $blockProp -and $null -ne $blockProp.Value) { return "its top level has a named block ($blockName)" }
+    }
+    if ($null -ne $ast.ParamBlock) {
+        if (@($ast.ParamBlock.Attributes).Count -gt 0) { return "its param block carries an attribute (line $($ast.ParamBlock.Extent.StartLineNumber))" }
+        foreach ($p in @($ast.ParamBlock.Parameters)) {
+            foreach ($a in @($p.Attributes)) { if ($a -isnot [Management.Automation.Language.TypeConstraintAst]) { return "parameter $($p.Name.Extent.Text) carries an attribute that may run code (line $($p.Extent.StartLineNumber))" } }
+            if ($null -ne $p.DefaultValue -and -not ($p.DefaultValue -is [Management.Automation.Language.ConstantExpressionAst])) { return "parameter $($p.Name.Extent.Text) has a default that runs code (line $($p.Extent.StartLineNumber))" }
+        }
+    }
+    if ($null -eq $ast.EndBlock) { return '' }
+    # (Traps is $null when there is none, and @($null) counts 1)
+    if ($null -ne $ast.EndBlock.Traps -and $ast.EndBlock.Traps.Count -gt 0) { return "its top level sets a trap (line $($ast.EndBlock.Traps[0].Extent.StartLineNumber))" }
+    $valueKinds = @('CommandExpressionAst', 'PipelineAst', 'SubExpressionAst', 'StatementBlockAst', 'IfStatementAst', 'ParenExpressionAst', 'ConstantExpressionAst', 'StringConstantExpressionAst')
+    $castTypes = @('string', 'int', 'long', 'double', 'bool')
+    $notAValue = {
+        param($n)
+        $kind = $n.GetType().Name
+        if ($valueKinds -contains $kind) { return $false }
+        if ($n -is [Management.Automation.Language.ConvertExpressionAst] -or $n -is [Management.Automation.Language.TypeConstraintAst]) {
+            $typeName = $(if ($n -is [Management.Automation.Language.ConvertExpressionAst]) { $n.Type.TypeName.FullName } else { $n.TypeName.FullName })
+            return -not ($castTypes -contains [string]$typeName)
+        }
+        if ($n -is [Management.Automation.Language.VariableExpressionAst]) { return -not ($n.VariablePath.IsUnqualified -and @('PSCommandPath', 'HostFile') -contains $n.VariablePath.UserPath) }
+        $true
+    }
+    foreach ($s in @($ast.EndBlock.Statements)) {
+        if ($s -is [Management.Automation.Language.FunctionDefinitionAst]) { continue }
+        if ($s -is [Management.Automation.Language.AssignmentStatementAst] -and $s.Operator -eq [Management.Automation.Language.TokenKind]::Equals -and
+            $s.Left -is [Management.Automation.Language.VariableExpressionAst] -and $s.Left.VariablePath.IsScript) {
+            $bad = $s.Right.Find($notAValue, $true)
+            if ($null -eq $bad) { continue }
+            return "its top level runs $($bad.GetType().Name) '$(($bad.Extent.Text -replace '\s+', ' ').Substring(0, [Math]::Min(60, ($bad.Extent.Text -replace '\s+', ' ').Length)))' (line $($bad.Extent.StartLineNumber))"
+        }
+        return "its top level runs $($s.GetType().Name) '$(($s.Extent.Text -replace '\s+', ' ').Substring(0, [Math]::Min(60, ($s.Extent.Text -replace '\s+', ' ').Length)))' (line $($s.Extent.StartLineNumber))"
+    }
+    ''
+}
+
+function Add-VenueLegSetPlanHostRunnerCopies {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A4): puts every function the host module exports into the RUNNER's own module scope (-Runner, the
+    # DualVenueRunner.psm1 the planner runs in) as well. The planner's presence check (Test-DvLegSetPlanHostImported) looks a name up from that scope, so it finds the
+    # copy ahead of the global table, and a caller's global function of a host command's name, defined after the load, no longer hides the loaded host. A copy runs
+    # the host's own script block, so it stays the host module's function (ModuleName DvLegSetPlanHost). Only the functions are set there: the module itself is not
+    # imported into the runner, which would make it a nested module, gone from the top-level module table this loader reads.
+    param([Parameter(Mandatory)]$Runner, [Parameter(Mandatory)]$HostModule)
+    $script:VenueLegSetPlanHostRunner = $Runner
+    & $Runner { param($gHostModule) foreach ($gHostFn in @($gHostModule.ExportedFunctions.Keys)) { Microsoft.PowerShell.Management\Set-Item -LiteralPath ('Function:\script:' + $gHostFn) -Value $gHostModule.ExportedFunctions[$gHostFn].ScriptBlock -Force -ErrorAction Stop } } $HostModule
+}
+
+function Remove-VenueLegSetPlanHostRunnerCopies {
+    # r11 (adversary 7ca9d1da A4): takes the host module's copies back out of the runner's scope: for each name it exports, the nearest function the runner sees (its
+    # own copy, or the global one when it holds none) is removed when it is THIS module's, and only then. Run by the module's OnRemove (a caller's Remove-Module) and by a
+    # rollback here, so the planner never finds a copy of a host that is no longer loaded.
+    param([Parameter(Mandatory)]$HostModule)
+    if ($null -eq $script:VenueLegSetPlanHostRunner) { return }
+    & $script:VenueLegSetPlanHostRunner { param($gHostModule) foreach ($gHostFn in @($gHostModule.ExportedFunctions.Keys)) {
+            $gSeen = Microsoft.PowerShell.Management\Get-Item -LiteralPath ('Function:\' + $gHostFn) -ErrorAction Ignore
+            if ($null -ne $gSeen -and $null -ne $gSeen.Module -and $gSeen.Module -eq $gHostModule) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath ('Function:\' + $gHostFn) -Force -ErrorAction Ignore } } } $HostModule
+}
 
 function Initialize-VenueLegSpecNative {
     if ('VenueLegSpecNative' -as [type]) { return }
@@ -543,8 +626,13 @@ function Import-VenueLegSetPlanHostWithin {
     # -CapClock: no snapshot of the cap left, no 1 ms floor, A5). The answer is typed here (A2): DEADLINE once the reserved end is reached (a tie is the deadline's), else
     # TIMEOUT once the cap ran out, each with its DVE_LEGSET_READ_* refusal the caller throws as the plan's answer. The gate is asked before the read, after it and after the
     # install (A4): an answer that became late is never installed, and a host installed after an end is refused all the same.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0)
+    # r11 (adversary 7ca9d1da A6): -Clock is the caller's RUNNING clock, started before the caller's own startup imports (this loader module's included), so the cap is
+    # counted from there and that wait is charged to it; it is also the clock handed back for the plan (Get-DvLegSetPlan -CapClock). With no clock, or one that is
+    # not running, the cap starts here, as before.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0, [Diagnostics.Stopwatch]$Clock = $null)
+    $callerClock = $Clock   # (taken first: $Clock and $clock are ONE variable, PowerShell names are not case-sensitive)
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    if ($null -ne $callerClock -and $callerClock.IsRunning) { $clock = $callerClock }
     # r9 (adversary 851a3c12 A2, A8): the load is judged by the PLANNER's own gate (DualVenueRunner.psm1's New-DvLegSetPlanGate / Test-DvLegSetPlanGate), counted on this
     # loader's clock: one reserved end (the deadline less the 2 s reserve, read as the planner reads it: an Unspecified time is UTC), one cap, the bracketed entry sample
     # that places the end on this clock, the both-seen rule that names the end that ran out FIRST, and a sticky latch. r8's own look named the first end from one wall
@@ -591,9 +679,15 @@ function Import-VenueLegSetPlanHostWithin {
         if (-not $why -and $state -ceq 'OK') {
             try {
                 $full = [IO.Path]::GetFullPath($Path)
+                # r11 (adversary 7ca9d1da A3, blocker): the construction below runs the host's top level on THIS thread, where no look of the gate can interrupt it, so a
+                # host whose top level may run anything a caller or its bytes could stretch is refused UNBUILT (Get-VenueLegSetPlanHostTopLevelRefusal: the text is
+                # parsed, no code runs). The parse is bounded by the size: a host over the cap is refused before it is decoded.
+                if (([byte[]]$read.bytes).Length -gt $script:VenueLegSetPlanHostMaxBytes) { throw "the module is larger than $($script:VenueLegSetPlanHostMaxBytes) bytes" }
                 # decoded BOM-detected (UTF-8 default), as a script module file is read
                 $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
                 $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+                $hostTopLevel = Get-VenueLegSetPlanHostTopLevelRefusal -Text $text
+                if ($hostTopLevel) { throw "the module may run code while it is built: $hostTopLevel" }
                 # r10 fix 2 (adversary 7ca9d1da A7): an error the host's construction WROTE (non-terminating: it reaches no catch) refuses it too. The session's newest
                 # error record is taken before the construction; any newer one after it is this construction's
                 $errTop = $(if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null })
@@ -607,6 +701,9 @@ function Import-VenueLegSetPlanHostWithin {
                 # of that name (so the checked function was not the command the planner ran) and is left behind by Remove-Module on a rollback.
                 $hostExtra = @(@($mod.ExportedAliases.Keys) + @($mod.ExportedCmdlets.Keys) + @($mod.ExportedVariables.Keys) | Where-Object { $_ })
                 if ($hostExtra.Count -gt 0) { throw "the module exports more than functions ($($hostExtra -join ', '))" }
+                # r11 (adversary 7ca9d1da A4): once published, the host's commands are also put in the runner's own scope (Add-VenueLegSetPlanHostRunnerCopies), and the
+                # module takes them back out when it is removed, by a caller's Remove-Module or by a rollback below (set here, before the last look)
+                $mod.OnRemove = { param($gRemoved) Remove-VenueLegSetPlanHostRunnerCopies -HostModule $gRemoved }
                 # (r9 fix 1, adversary a4991426 A5: the host this publication replaces, re-published if this one is taken back)
                 $prevHost = @(Get-Module -Name 'DvLegSetPlanHost') | Select-Object -Last 1
                 # r10 (adversary 6c007f2d A5): every function this publication will overwrite, as it is NOW (a caller's own function included), put back if it is taken back
@@ -624,6 +721,7 @@ function Import-VenueLegSetPlanHostWithin {
                 $why = & $closedWhy
                 if (-not $why) {
                 Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
+                Add-VenueLegSetPlanHostRunnerCopies -Runner $dvr -HostModule $mod
                 $state = 'LOADED'
                 }
             } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
@@ -639,6 +737,10 @@ function Import-VenueLegSetPlanHostWithin {
                 }
                 # (r9 fix 1, adversary a4991426 A5: and the host it replaced is published again, so a refused load leaves the session as it found it)
                 if ($null -ne $prevHost -and -not ($prevHost -eq $mod)) { try { Import-Module -ModuleInfo $prevHost -Global -Force -DisableNameChecking -ErrorAction Stop } catch { } }
+                # (r11, adversary 7ca9d1da A4: this module's copies leave the runner's scope (its OnRemove did it; again here, in case the removal above failed), and the
+                # earlier host's commands are put back there, so the planner finds the host it found before this load)
+                try { Remove-VenueLegSetPlanHostRunnerCopies -HostModule $mod } catch { }
+                if ($null -ne $prevHost -and -not ($prevHost -eq $mod)) { try { Add-VenueLegSetPlanHostRunnerCopies -Runner $dvr -HostModule $prevHost } catch { } }
                 # r10 (adversary 6c007f2d A5): and every function the publication overwrote that was NOT a host module's (a caller's own) is put back as it was, after the
                 # earlier host's re-publication, so a refused load leaves the session as it found it
                 foreach ($fnName in @($prevFns.Keys)) {

@@ -99,6 +99,10 @@ $ErrorActionPreference = 'Stop'
 # r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
 if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
 $here = $PSScriptRoot
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6): the leg-set planner's cap is counted from HERE, before this wrapper's module imports (the runner's below
+# and, on the set route, the planner loader's), and handed to that loader (-Clock), so a module open held past the cap is charged to it and the set answers its typed
+# DVE_LEGSET_READ_TIMEOUT instead of a plan made after the cap
+$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
@@ -135,7 +139,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Set') {
     try { Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking }
     catch { throw ("DVE_LEGSET_UNREADABLE the leg-set planner loader module '$(Join-Path $here 'VenueLegSpecPreflight.psm1')' could not be loaded ($($_.Exception.Message))" -replace '\s+', ' ') }
     # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null -DelayMs 0
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null -DelayMs 0 -Clock $legSetPlanClock
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
     # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
     try { if ($hostLoad.refusal) { throw $hostLoad.refusal }

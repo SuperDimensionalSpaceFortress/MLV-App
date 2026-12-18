@@ -264,6 +264,9 @@ function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecTex
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6 sibling): the planner's cap is counted from HERE, before this route's runner re-import, and handed to
+    # the host loader (-Clock), so a module open held there is charged to the cap
+    $legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
     # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
@@ -272,7 +275,7 @@ if ($LegSet) {
     # the file (a host held for 130 s kept the chain from its exit-3 terminal); the plan below gets the cap this load left, so both share one cap.
     # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, thrown into the catch below, and the plan counts the same cap on the
     # loader's running clock; every seam is bound here, so no caller default reaches one)
-    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec $specReadCapSec -NotAfterUtc $deadline -DelayMs 0
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec $specReadCapSec -NotAfterUtc $deadline -DelayMs 0 -Clock $legSetPlanClock
     $setPath = Join-Path $here "legsets\$LegSet.json"
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2): the planner's own reads of the set and its specs are the bounded read too, under this chain's deadline and
     # read cap (it used to read both synchronously, BEFORE the bounded re-read below: a stalled share held the chain past -DeadlineUtc, and a sharing violation on an expired

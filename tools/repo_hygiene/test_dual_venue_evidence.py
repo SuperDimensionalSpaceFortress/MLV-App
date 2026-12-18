@@ -8513,9 +8513,10 @@ exit 0
     def test_legset_planner_r7c_a3_a_host_without_its_exports_is_typed_unreadable(self) -> None:
         """RED on 40cfccfe3 (adversary 40cfccfe A3: a host file whose export list names only Resolve-DvLegSetPlanHostPath attached, and the call of the missing worker command
         escaped raw). The attach checks every host command the planner calls is exported: typed DVE_LEGSET_UNREADABLE naming the host."""
-        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath, New-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostWorkerState, "
-                                   "Start-DvLegSetPlanHostWorker, Stop-DvLegSetPlanHostWorker,\n    Complete-DvLegSetPlanHostWorker, Get-DvLegSetPlanHostAbandonedCount",
-                                   "Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath")])
+        # (r11, adversary 7ca9d1da A3: the stock host carries no export list any more, its top level runs no command; so the copy APPENDS the export list that names
+        # only Resolve-DvLegSetPlanHostPath, after the host's last function, plus Get-DvLegSetPlanHostPath, which the original kept on a line of its own)
+        host_end = "    [pscustomobject]@{ path = [string]$script:LegSetPlanHostFile; exports =@($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }\n}\n"
+        dv = self.mutated_runner([("DvLegSetPlanHost.psm1", host_end, host_end + "Export-ModuleMember -Function Resolve-DvLegSetPlanHostPath\nExport-ModuleMember -Function Get-DvLegSetPlanHostPath\n")])
         _, msg, _ = self.planner_outcome(dv, "-ReadCapSec 60")
         self.assertTrue(msg.startswith("DVE_LEGSET_UNREADABLE ") and "planner host module" in msg and "New-DvLegSetPlanHostWorker" in msg, msg)
 
@@ -9186,9 +9187,11 @@ exit 0
         """RED on 0819556b6 (adversary 0819556b A5: a host that also exported an ALIAS named Get-DvLegSetPlanHostPath passed the export check, and the qualified call
         ran the alias; A4: the rollback restored a caller's ReadOnly function as an ordinary one). A host copy that exports such an alias: FAILED, typed, nothing
         published. A caller's ReadOnly function overwritten by a refused publication (paused 1.5 s, cap 1 s) comes back ReadOnly."""
+        # (r11, adversary 7ca9d1da A3: the stock host carries no export list any more, so the copy APPENDS one exporting every function and that alias; the loader now
+        # refuses this copy on its top level alone, before building it)
+        host_end = "    [pscustomobject]@{ path = [string]$script:LegSetPlanHostFile; exports =@($ExecutionContext.SessionState.Module.ExportedFunctions.Keys) }\n}\n"
         dv = self.mutated_runner([("DvLegSetPlanHost.psm1", "param([string]$HostFile = '')\n", "param([string]$HostFile = '')\nSet-Alias -Name Get-DvLegSetPlanHostPath -Value Get-Date\n"),
-                                  ("DvLegSetPlanHost.psm1", "Export-ModuleMember -Function Get-DvLegSetPlanHostPath\n",
-                                   "Export-ModuleMember -Function Get-DvLegSetPlanHostPath\nExport-ModuleMember -Alias Get-DvLegSetPlanHostPath\n")])
+                                  ("DvLegSetPlanHost.psm1", host_end, host_end + "Export-ModuleMember -Function *\nExport-ModuleMember -Alias Get-DvLegSetPlanHostPath\n")])
         got = self.run_host_loader(dv, "-CapSec 30 -NotAfterUtc $null -DelayMs 0")
         self.assertEqual(got.get("state"), "FAILED", got)
         self.assertTrue(str(got.get("refusal", "")).startswith("DVE_LEGSET_UNREADABLE "), got)
