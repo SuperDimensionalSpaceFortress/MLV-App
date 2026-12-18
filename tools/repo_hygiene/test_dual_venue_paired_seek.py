@@ -2090,7 +2090,8 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
                 with self.subTest(dir=rel, eap=eap):
                     status, text, fired = self.r10_seam(receipt, f"b2-{i}-{eap}", rel, eap)
                     self.assertEqual(fired, 1, f"the seam never saw Test-Path find {rel}: {status} {text}")
-                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (ItemNotFoundException)"))
+                    # (r11, adversary r10 pass 4 A4: the listing is .NET enumeration now, so the removed directory is DirectoryNotFoundException, an IOException)
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (DirectoryNotFoundException)"))
 
     def test_r10_b2_the_seam_with_nothing_removed_still_verifies(self) -> None:
         # control: the same probe and seam, aimed at a path the validator never checks, leaves the verdict as it was under both preferences
@@ -2100,17 +2101,26 @@ class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
                 self.assertEqual(self.r10_seam(receipt, f"b2-control-{eap}", "no-such-dir", eap), ("VERIFIED_OFFLINE_TEST", "", 0))
 
     def test_r10_b2_mutants_each_half_of_the_fix_is_load_bearing(self) -> None:
-        # non-vacuity: without the guard's ItemNotFoundException the Stop case throws again; without -ErrorAction Stop on a listing the Continue case
-        # lists the removed directory as empty and is not the unreadable verdict
+        # non-vacuity. r11 (adversary r10 pass 4 A4): the two listings are Get-DvDirectoryEntries (.NET enumeration, which throws whatever the preference), so
+        # r10's two halves -- the guard's ItemNotFoundException and -ErrorAction Stop on Get-ChildItem -- no longer decide these rows; the listing does. With
+        # each listing put back to r10's Get-ChildItem, a directory replaced by a FILE after its Test-Path is listed as that file under Stop (not the unreadable
+        # verdict), and with -ErrorAction Stop dropped as well, a removed directory lists as empty under Continue (not the unreadable verdict either)
         receipt = self.passing_receipt("unreadable-dir-mutants")
-        guard = " -or $e -is [System.Management.Automation.ItemNotFoundException]) { $ioError = $e; break } }"
-        no_guard = self.mutated_runner([("DualVenueRunner.psm1", guard, ") { $ioError = $e; break } }")])
-        status, _, fired = self.r10_seam(receipt, "b2-mut-guard", self.R10_LISTED_DIRS[0], "Stop", module=no_guard / "DualVenueRunner.psm1")
-        self.assertEqual((status, fired), ("THREW", 1))
-        for i, (rel, listing) in enumerate(zip(self.R10_LISTED_DIRS, ("Get-ChildItem -LiteralPath $rawDir -Force -ErrorAction Stop)",
-                                                                       "Get-ChildItem -LiteralPath $SeekDir -Force -ErrorAction Stop |"))):
-            with self.subTest(dir=rel):
-                mutant = self.mutated_runner([("DualVenueRunner.psm1", listing, listing.replace(" -ErrorAction Stop", ""))])
+        r10_listings = ("Get-ChildItem -LiteralPath $rawDir -Force -ErrorAction Stop)", "Get-ChildItem -LiteralPath $SeekDir -Force -ErrorAction Stop |")
+        r11_listings = ("Get-DvDirectoryEntries -Path $rawDir)", "Get-DvDirectoryEntries -Path $SeekDir |")
+        for i, (rel, listing, old) in enumerate(zip(self.R10_LISTED_DIRS, r11_listings, r10_listings)):
+            with self.subTest(dir=rel, mutant="r10-listing-file-replaced"):
+                mutant = self.mutated_runner([("DualVenueRunner.psm1", listing, old)])
+                work = self.tmp / f"r11-mut-file-{i}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+                status, text, fired = validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "file", work / "ev" / rel, eap="Stop",
+                                                         module=mutant / "DualVenueRunner.psm1")
+                self.assertEqual(fired, 1)
+                self.assertNotEqual(status, "INCOMPLETE", text)
+            with self.subTest(dir=rel, mutant="no-stop-listing-removed"):
+                mutant = self.mutated_runner([("DualVenueRunner.psm1", listing, old.replace(" -ErrorAction Stop", ""))])
                 status, text, fired = self.r10_seam(receipt, f"b2-mut-list-{i}", rel, "Continue", module=mutant / "DualVenueRunner.psm1")
                 self.assertEqual(fired, 1)
                 self.assertNotEqual(status, "INCOMPLETE", text)

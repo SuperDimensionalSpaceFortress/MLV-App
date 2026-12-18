@@ -3788,6 +3788,17 @@ function Get-DvBackendNotDerivable {
 $script:ContactFramesSchema = 'mlv-app/dual-venue-contact-frames/v1'
 $script:ContactFrameNamePattern = '^[A-Za-z0-9][A-Za-z0-9._-]*\.(png|json)$'
 
+function Get-DvDirectoryEntries {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A4): the entries of the DIRECTORY at $Path, read when they are enumerated, hidden and system entries
+    # included (Get-ChildItem -Force's set). Get-ChildItem -LiteralPath of an ordinary FILE returns that file and does not throw, so a listed directory renamed away
+    # and replaced by a file of the same name after its Test-Path was listed as one unlisted child. .NET enumeration refuses that path when it enumerates: a file is an
+    # IOException, a removed directory a DirectoryNotFoundException (an IOException too), whatever the caller's $ErrorActionPreference, and Test-DvReceiptValid's guard
+    # types either as INCOMPLETE EVIDENCE_UNREADABLE. Each entry is a [IO.FileSystemInfo]: a caller reads Attributes (Directory, ReparsePoint) and Name, never PSIsContainer.
+    param([Parameter(Mandatory)][string]$Path)
+    $entries = @([IO.DirectoryInfo]::new($Path).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
+    $entries
+}
+
 function Read-DvContactFrames {
     <#
     .SYNOPSIS
@@ -3823,9 +3834,11 @@ function Read-DvContactFrames {
     if (-not (Test-Path -LiteralPath $rawDir -PathType Container)) { $reasons.Add('CONTACT_FRAMES_UNLISTED: the evidence directory has no contact-sheet\raw directory'); return (& $done) }
     # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B2): -ErrorAction Stop whatever the caller's preference, so a directory removed after the Test-Path above throws
     # ItemNotFoundException (typed EVIDENCE_UNREADABLE by Test-DvReceiptValid's guard) instead of listing as empty under Continue
-    foreach ($actual in @(Get-ChildItem -LiteralPath $rawDir -Force -ErrorAction Stop)) {
+    # r11 (adversary r10 pass 4 A4): Get-DvDirectoryEntries, not Get-ChildItem: a directory replaced by an ordinary FILE after that Test-Path is an IOException, not a listing of the file
+    foreach ($actual in @(Get-DvDirectoryEntries -Path $rawDir)) {
         $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-        if ($actual.PSIsContainer -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {
+        $isDirectory = (($actual.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
+        if ($isDirectory -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {
             $reasons.Add("CONTACT_FRAME_UNLISTED: contact-sheet\raw holds '$($actual.Name)', which the hashed manifest does not list as a plain file")
         }
     }
@@ -4241,9 +4254,11 @@ function Get-DvPairedSeekVerdict {
     foreach ($f in @($InPassFiles)) { if ($null -ne $f) { $inPassBytes[[string](Get-DvProp $f 'name')] = (Get-DvProp $f 'bytes') } }
     if (-not [string]::IsNullOrEmpty($SeekDir) -and (Test-Path -LiteralPath $SeekDir -PathType Container)) {
         # (r10, fable r9 B2 / sol r9 finding 3: -ErrorAction Stop, as Read-DvContactFrames' listing; a directory removed after the Test-Path is a typed unreadable one)
-        foreach ($actual in @(Get-ChildItem -LiteralPath $SeekDir -Force -ErrorAction Stop | Sort-Object Name)) {
+        # (r11, adversary r10 pass 4 A4: Get-DvDirectoryEntries; a directory replaced by a FILE after the Test-Path is an IOException, not a paired-still mismatch)
+        foreach ($actual in @(Get-DvDirectoryEntries -Path $SeekDir | Sort-Object Name)) {
             $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
-            if ($actual.PSIsContainer -or $isReparse -or -not $listedSha.ContainsKey($actual.Name)) { $mismatches.Add("'$($actual.Name)' is in paired-seek\contact-sheet\raw but the paired-still listing does not name it as a plain file (every collected still is listed and checked)") }
+            $isDirectory = (($actual.Attributes -band [IO.FileAttributes]::Directory) -ne 0)
+            if ($isDirectory -or $isReparse -or -not $listedSha.ContainsKey($actual.Name)) { $mismatches.Add("'$($actual.Name)' is in paired-seek\contact-sheet\raw but the paired-still listing does not name it as a plain file (every collected still is listed and checked)") }
         }
     }
     $frameList = $null -ne $RequestedFrames
@@ -5950,6 +5965,10 @@ function Test-DvExportCdngProfileRecords {
     # value check below admitted it. The same walk reads each writer-form figure as the EXACT [decimal] its text is (digits and a fraction of at most 21 digits, which a decimal holds),
     # and a figure past the ceiling is held to it (list index -> the member names past it).
     $rawOver = @{}
+    # r11 (adversary r10 pass 4 A5): the raw text of every member the two maps above refuse (list index -> member name -> its raw JSON text), so the rows the measurement
+    # reads carry that text instead of the number ConvertFrom-Json made of it (below)
+    $rawRefused = @{}
+    $keepRaw = { param($at, $name, $text) if (-not $rawRefused.ContainsKey($at)) { $rawRefused[$at] = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase) }; $rawRefused[$at][$name] = $text }
     if (-not [string]::IsNullOrEmpty($ProfileText)) {
         try {
             $doc = [System.Text.Json.JsonDocument]::Parse($ProfileText)
@@ -5966,10 +5985,12 @@ function Test-DvExportCdngProfileRecords {
                                         if ($rawText -cnotmatch $script:ExportProfileNumberForm) {
                                             if (-not $rawForm.ContainsKey($j)) { $rawForm[$j] = [System.Collections.Generic.List[string]]::new() }
                                             $rawForm[$j].Add($p.Name)
+                                            & $keepRaw $j $p.Name $rawText
                                         }
                                         elseif ([decimal]::Parse($rawText, [System.Globalization.NumberStyles]::AllowDecimalPoint, [System.Globalization.CultureInfo]::InvariantCulture) -gt [decimal]$script:ExportTimingMaxMs) {
                                             if (-not $rawOver.ContainsKey($j)) { $rawOver[$j] = [System.Collections.Generic.List[string]]::new() }
                                             $rawOver[$j].Add($p.Name)
+                                            & $keepRaw $j $p.Name $rawText
                                         }
                                     }
                                 }
@@ -5981,7 +6002,7 @@ function Test-DvExportCdngProfileRecords {
             }
             finally { $doc.Dispose() }
         }
-        catch { $rawForm = @{}; $rawOver = @{} }
+        catch { $rawForm = @{}; $rawOver = @{}; $rawRefused = @{} }
     }
     $schemaFields = @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields))
     # r10 (adversary r10 pass 3 A1): which raw member IS a schema timing is decided ORDINALLY, ignoring case only (the rule PSObject member lookup uses, so it names the
@@ -6017,6 +6038,23 @@ function Test-DvExportCdngProfileRecords {
                 & $note $name "is past the $($script:ExportTimingMaxMs) ms ceiling" $i
             }
         }
+    }
+    # r11 (adversary r10 pass 4 A5): a member refused above for its RAW text (not the writer's number form, or past the ceiling only as exact text) is no measurement.
+    # It was refused and then still measured as the number ConvertFrom-Json made of it: llrawproc_ms 6e1 was taken as 60 ms, added EXPORT_STAGE_SUM_MISMATCH and
+    # published a stage row. The rows returned for measurement (rows / ok) are copies whose refused members hold their raw text, a JSON string to every reader
+    # below. Each reader already drops a member whose value the schema refuses (Get-DvExportTimingProblem), so the member is excluded exactly as a refused value is.
+    # Presence is unchanged, so the window rule and the typed absence rule read the record as published.
+    if ($rawRefused.Count -gt 0) {
+        $measured = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $row = $rows[$i]
+            if ($rawRefused.ContainsKey($rowAt[$i])) {
+                $row = $row.PSObject.Copy()
+                foreach ($pair in $rawRefused[$rowAt[$i]].GetEnumerator()) { $prop = $row.PSObject.Properties[$pair.Key]; if ($null -ne $prop) { $prop.Value = [string]$pair.Value } }
+            }
+            $measured.Add($row)
+        }
+        $rows = @($measured)
     }
     foreach ($k in $broken.Keys) { $problems.Add("EXPORT_RECORD_INVALID: profile frame record(s) at index $(@($broken[$k] | Select-Object -First 3) -join ', ')$(if ($broken[$k].Count -gt 3) { " and $($broken[$k].Count - 3) more" }): $k") }
     $ok = @($rows | Where-Object { $s = Get-DvProp $_ 'success'; $s -is [bool] -and $s })
@@ -6056,7 +6094,34 @@ function Get-DvExportStrictJsonRefusal {
     catch { return 'is not strict JSON (System.Text.Json does not accept it: a comment, a trailing comma, a non-number literal or depth past 64), which no export writer prints' }
     # (a root that is not one object: ConvertFrom-Json without -NoEnumerate unwraps a one-element root array into its element)
     if ($rootKind -ne [System.Text.Json.JsonValueKind]::Object) { return 'is not one JSON object' }
+    # r11 (adversary r10 pass 4 A3): a member name or string value that is no Unicode text (a lone UTF-16 surrogate escape) is the strict reader's other refusal
+    if (Test-DvJsonTextUndecodable $Text) { return 'holds a string that is not Unicode text (a lone UTF-16 surrogate escape), which no export writer prints' }
     'names a member twice in one object (ConvertFrom-Json keeps only the last)'
+}
+
+function Test-DvJsonTextUndecodable {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A3): $true when $Text is JSON System.Text.Json parses and some member name or string value in it, at any
+    # depth, does not decode as Unicode text (a lone UTF-16 surrogate escape: "\uD800"). $false otherwise, including text that does not parse. Pure; never throws.
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    try { $doc = [System.Text.Json.JsonDocument]::Parse([string]$Text) } catch { return $false }
+    try {
+        $strictText = [Text.UTF8Encoding]::new($false, $true)
+        $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $pending.Push($doc.RootElement)
+        while ($pending.Count -gt 0) {
+            $el = $pending.Pop()
+            try {
+                if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    foreach ($p in $el.EnumerateObject()) { $pName = $p.Name; if ($null -eq $pName) { return $true }; $null = $strictText.GetByteCount([string]$pName); $pending.Push($p.Value) }
+                }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $null = $strictText.GetByteCount([string]$el.GetString()) }
+            }
+            catch { return $true }
+        }
+        return $false
+    }
+    finally { $doc.Dispose() }
 }
 
 # EXPORT-RENDER-PIPE-TIMING-2 r2 (fable / opus key3 / sol r7 on 18c52966): ONE line grammar for the three batch.log lines the export reader binds: RENDER_START
@@ -6773,6 +6838,12 @@ function Get-DvExportEvidence {
     }
     else {
         $m.profileFramesSucceeded = $null; $m['profileFramesSucceededCouldNotCheck'] = 'a ProRes export is timed by the stage-timing log, not the export stage profiler'
+        # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A2): the profile times no ProRes stage, but a PUBLISHED export-profile.json is a hashed JSON document of
+        # this leg, held to the one strict reader like summary.json and output-manifest.json whatever the format: {"frames":[],"frames":[]} on a ProRes leg kept PASS
+        if (-not [string]::IsNullOrEmpty($ProfileText)) {
+            $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText
+            if ($null -ne $strictWhy) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read") }
+        }
         $buildClass = $RenderPipeBuildClass.ToLowerInvariant()   # (r2 fix 1, advisory A9: ValidateSet admits any case, so DERIVE derives too)
         if ($buildClass -ceq 'derive') { $buildClass = Get-DvRenderPipeBuildClass -BuildId $ExpectedBuildId }
         # EXPORT-RENDER-PIPE-TIMING-1: the clip's dual-ISO class and renderPipeTimed are read from the stage log below; a log from an older build (or no log) leaves each
@@ -7104,6 +7175,7 @@ function Test-DvExportReceiptValid {
     $evidence = Get-DvProp $Receipt 'evidence'
     $dir = $(if (-not [string]::IsNullOrWhiteSpace($EvidenceDir)) { $EvidenceDir } else { [string](Get-DvProp $evidence 'localEvidenceDir') })
     $texts = @{}; $umRun = $null; $files = $null   # (adversary r1 A3: $files is read below even when the evidence directory is absent)
+    $notUtf8 = @{}   # (r11, adversary r10 pass 4 A1: the listed documents refused as not UTF-8; their replaced text is never read)
     if ([string]::IsNullOrWhiteSpace($dir) -or -not (Test-Path -LiteralPath $dir -PathType Container)) { $Incomplete.Add('EVIDENCE_ABSENT: the local evidence directory the receipt names is not present') }
     else {
         $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
@@ -7135,7 +7207,8 @@ function Test-DvExportReceiptValid {
                 $b = [IO.File]::ReadAllBytes($file)
                 if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: export/$name does not hash to the sha256 the receipt claims"); continue }
                 # r10 (adversary r10 A3): the hashed BYTES of a JSON document must be UTF-8; the text below replaces a byte that is not, and the writer refuses the same bytes
-                if (Test-DvExportJsonNotUtf8 -Name $name -Bytes $b) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read") }
+                # (r11, adversary r10 pass 4 A1: and it is NOT read: its replaced text added EXPORT_SUMMARY_MISMATCH reasons from bytes this line had refused)
+                if (Test-DvExportJsonNotUtf8 -Name $name -Bytes $b) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read"); $notUtf8[$name] = $true; continue }
                 $texts[$name] = ConvertTo-DvText $b
             }
         }
@@ -7148,7 +7221,7 @@ function Test-DvExportReceiptValid {
         # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text: a summary naming venue twice was bound by its last venue
         if ($null -ne $summary) { $strictWhy = Get-DvExportStrictJsonRefusal $texts['summary.json']; if ($null -ne $strictWhy) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/summary.json $strictWhy, so it is not read"); $summary = $null } }
     }
-    elseif ($null -ne $files) { $Incomplete.Add('EVIDENCE_ABSENT: export/summary.json is not listed in export.files') }
+    elseif ($null -ne $files -and -not $notUtf8.ContainsKey('summary.json')) { $Incomplete.Add('EVIDENCE_ABSENT: export/summary.json is not listed in export.files') }
     if ($null -ne $summary -and $null -ne $specExport) {
         $venueName = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'name')
         foreach ($pair in @(@('schema', 'export-stage-job.v1'), @('legType', 'export'), @('format', [string](Get-DvProp $specExport 'format')), @('clipId', [string](Get-DvProp $subject 'clipId')), @('backend', 'cpu'),
@@ -8481,16 +8554,24 @@ function ConvertFrom-DvStrictJsonBytes {
             if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $null }
             $pending = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
             $pending.Push($doc.RootElement)
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r10 pass 4 A3): every member name and every string VALUE, at any depth, is decoded as text. "\uD800" (a lone
+            # UTF-16 surrogate escape) is ASCII and System.Text.Json parses it, but it is no Unicode text: GetString() throws, and ConvertFrom-Json read it as U+FFFD.
+            # PowerShell turns the throwing JsonProperty.Name getter into $null, so a $null name is refused too; the strict encoder refuses any lone surrogate left.
+            $strictText = [Text.UTF8Encoding]::new($false, $true)
             while ($pending.Count -gt 0) {
                 $el = $pending.Pop()
                 if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
                     $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                     foreach ($p in $el.EnumerateObject()) {
-                        if (-not $names.Add($p.Name)) { return $null }
+                        $pName = $p.Name
+                        if ($null -eq $pName) { return $null }
+                        $null = $strictText.GetByteCount([string]$pName)
+                        if (-not $names.Add($pName)) { return $null }
                         $pending.Push($p.Value)
                     }
                 }
                 elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($item in $el.EnumerateArray()) { $pending.Push($item) } }
+                elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $null = $strictText.GetByteCount([string]$el.GetString()) }
             }
         }
         finally { $doc.Dispose() }

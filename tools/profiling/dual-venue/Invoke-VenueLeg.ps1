@@ -850,7 +850,9 @@ if ($isExport) {
             $exportTexts[$name] = [Text.UTF8Encoding]::new($false).GetString($exportBytes).TrimStart([char]0xFEFF)
             # r10 (adversary r10 A3): a JSON document is checked as the BYTES the receipt hashes. The text above replaces a byte that is not UTF-8 with U+FFFD, which the
             # strict reader then accepted; the validator refuses the same bytes with the same reason (Test-DvExportJsonNotUtf8, module-private)
-            if (& $dvRunnerModule { param($n, $b) Test-DvExportJsonNotUtf8 -Name $n -Bytes $b } $name $exportBytes) { $exportNotUtf8.Add($name) }
+            # r11 (adversary r10 pass 4 A1): and a refused document is not READ: its replaced text is dropped, so it supplies no metric, stage table or identity field
+            # (the profile of a refused export-profile.json is absent to the reader, as the validator, which re-derives nothing past an INVALID reason, never reads it)
+            if (& $dvRunnerModule { param($n, $b) Test-DvExportJsonNotUtf8 -Name $n -Bytes $b } $name $exportBytes) { $exportNotUtf8.Add($name); $exportTexts.Remove($name) }
         }
         $umRunLocal = Join-Path $evidenceDir 'um-run.json'
         $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
@@ -883,7 +885,8 @@ if ($isExport) {
     $receipt.export.containmentAdvisory = @($exportEvidence.containmentAdvisory)
     # the run IS the leg the receipt names: the hashed summary.json's own identity (the validator checks the same fields)
     $identityProblems = @()
-    foreach ($name in $exportNotUtf8) { $identityProblems += "EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read" }
+    $notUtf8Problems = @(foreach ($name in $exportNotUtf8) { "EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read" })
+    $identityProblems += $notUtf8Problems
     if (-not $collected) { $identityProblems += 'EVIDENCE_ABSENT: the job published no artifacts directory' }
     elseif ($exportNotUtf8 -ccontains 'summary.json') { }   # (typed by the loop above; its replaced text is not read)
     elseif ($exportSummaryUnparsable) { $identityProblems += 'EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON' }
@@ -900,6 +903,9 @@ if ($isExport) {
     $exportOutcome = Get-DvExportOutcome -ResultToken $token -ExitCode $exitCode -Evidence $exportEvidence -Criteria $exportCriteria
     $exportFinal = $exportOutcome.outcome; $exportDetail = [string]$exportOutcome.detail
     if ((Test-DvOrdinalIn $exportFinal @('PASS', 'FAIL')) -and $identityProblems.Count -gt 0) { $exportFinal = 'INVALID'; $exportDetail = "the job result derives $($exportOutcome.outcome) but the run does not bind: $($identityProblems -join '; ')" }
+    # r11 (adversary r10 pass 4 A1): a document refused as not UTF-8 keeps its reason WHATEVER the outcome. The gate above names it only beside a PASS / FAIL, so an outcome
+    # already INVALID (the refused profile now reads absent; a manifest whose count does not bind) dropped it
+    if ($notUtf8Problems.Count -gt 0 -and -not $exportDetail.Contains($notUtf8Problems[0])) { $exportDetail = "$exportDetail; $($notUtf8Problems -join '; ')" }
     $receipt.export.verdict = $exportFinal
     Write-Output ("DVE_EXPORT format={0} framesExported={1} exportFps={2} largestStage={3} problems={4}" -f $spec.export.format, $exportEvidence.metrics.framesExported, $exportEvidence.metrics.exportFps, $exportEvidence.metrics.largestStage, @($exportEvidence.problems).Count)
     Complete-Receipt $exportFinal $exportDetail
