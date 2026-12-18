@@ -9671,6 +9671,46 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertFalse(d["io"], f"a guard worker whose cut left the budget spent still ran the location pass: {d}")
         self.assertEqual((d["code"], d["unknown"]), ("SHARE_UNREACHABLE", True), d)
 
+    def test_deadline_sliced_wait_r4_a3_a_spent_guard_bound_never_selects_the_default_spec_read_sweep(self) -> None:
+        # r4 (adversary-3e8539b4.json A3): the content guard checks the 2 s floor, then pauses (progress, the read seam) before it sizes the spec read. A pause that spends the
+        # budget leaves a NEGATIVE bound, and Get-LegSpecRefusal read any bound under 0 as "none given" and took Get-SpecReadBoundSec: in the guard worker (no -DeadlineUtc in its
+        # scope) the 120 s cap. Swept: the remainder at the floor check r0 {2.0, 2.2, 3.0} s x the pause {0 .. 10} s on a virtual clock (no real sleep). The bound handed to the read
+        # must be the guard's own remainder (at most max(0, r0 - pause)), never the 120 s default. The no-bound preflight call keeps its default (120 s, or -DeadlineUtc less 2 s).
+        names = "'Get-InputContentRefusal', 'Get-LegSpecRefusal', 'Get-SpecReadBoundSec'"
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  f"foreach ($n in {names}) {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}\n"
+                  "$global:vt = 0.0; $global:pause = 0.0; $global:bounds = [Collections.Generic.List[double]]::new()\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "function Set-GuardProgress { param($g, $what, $kind) }\n"
+                  "function Wait-GuardReadSeam { param($k) $global:vt += $global:pause }\n"
+                  "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) $global:bounds.Add([double]$BoundSec); [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null } }\n"
+                  "$legPlanMode = $true; $script:GuardReadMinSec = 2.0\n"
+                  "$script:guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 0; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) })\n"
+                  "$rows = foreach ($r0 in @(2.0, 2.2, 3.0)) { foreach ($p in @(0.0, 0.5, 1.9, 2.0, 2.1, 2.3, 3.0, 10.0)) {\n"
+                  "    $global:vt = 30.0 - $r0; $global:pause = $p; $global:bounds.Clear()\n"
+                  "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = 'claim'; code = 'SHARE_UNREACHABLE'; what = 'the test budget' }\n"
+                  "    $hit = Get-InputContentRefusal\n"
+                  "    [pscustomobject]@{ r0 = $r0; pause = $p; bounds = @($global:bounds); code = [string]$hit.code } } }\n"
+                  # the preflight's own call (no bound given) keeps its default: the 120 s cap with no -DeadlineUtc, -DeadlineUtc less 2 s with one
+                  "$script:guardBudget = $null; $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu'; $noDl = @($global:bounds)\n"
+                  "$deadline = [DateTime]::UtcNow.AddSeconds(50); $global:bounds.Clear(); $null = Get-LegSpecRefusal 'C:\\nowhere\\leg.json' 'cpu'; $withDl = @($global:bounds)\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows); noDl = $noDl; withDl = $withDl })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual(len(d["rows"]), 24, d)
+        eps = 1e-6
+        for r in d["rows"]:
+            left = r["r0"] - r["pause"]
+            self.assertEqual(len(r["bounds"]), 1, f"exactly one spec read is sized per guard pass: {r}")
+            b = r["bounds"][0]
+            self.assertLessEqual(max(0.0, b), max(0.0, left) + eps, f"the spec read was given more than the guard's remainder (a spent bound took the default): {r}")
+            if left > 0:
+                self.assertAlmostEqual(b, left, delta=eps, msg=f"a live remainder was not handed over as it is: {r}")
+            self.assertEqual(r["code"], "SHARE_UNREACHABLE", r)
+        self.assertEqual(d["noDl"], [120.0], f"the preflight's no-bound call lost its 120 s cap: {d}")
+        self.assertEqual(len(d["withDl"]), 1, d)
+        self.assertGreater(d["withDl"][0], 47.0, d)
+        self.assertLessEqual(d["withDl"][0], 48.0 + eps, f"the preflight's no-bound call did not take -DeadlineUtc less 2 s: {d}")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
