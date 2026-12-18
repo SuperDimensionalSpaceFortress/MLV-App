@@ -2339,7 +2339,9 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         $ok = Test-AgentWhyOwnGatedJob $why ' ' $gapTail $Token $Rec $Line
     } elseif ([string]::Equals($r, 'superseded', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why ' took a fresh lease' $ex
-        $ok = ($null -ne $jid -and $jid -cmatch '-lb[0-9a-f]{12}$' -and (Test-AgentGatedJobId $jid $Rec $Line))
+        # r12 (adversary-a5272365.json A5): a job of THIS batch. The agent supersedes a parked lease only for a job that passed Sync-LeaseBatchForJob, which releases the
+        # lease as other-job for a gated job of any other token (or none) before that job can request one, so "job=leg-lb<another token> took a fresh lease" is no writer's line
+        $ok = ($null -ne $jid -and (Test-AgentOwnBatchJobId $jid $Token) -and (Test-AgentGatedJobId $jid $Rec $Line))
     } elseif ([string]::Equals($r, 'job-not-completed', [StringComparison]::Ordinal)) {
         # r8 (adversary-35b95289.json A3): the pre-launch why is one a BATCH lease's refusal writes. A batch lease is a quiet lease, so Confirm-HeavySlotHeldForLaunch hands
         # off to Confirm-QuietLeaseHeldForLaunch, whose only reason is holder-lost (busy is the unleased holder's), and the receipt is written only while $script:QuietLease
@@ -2402,14 +2404,110 @@ function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     # r12 (adversary-aec1ca1c.json A3): and each published pattern is one the agent can RUN with, whatever the reason (a reason that names no job never reads them): the light
     # pattern is the regex its Get-GateExemptClass builds ignoring case, and -GateStageJobPattern's validator refuses a blank pattern and one that does not compile. A
     # pattern that does not compile under the published culture (the stage "(" never compiled when the id was outside the stage grammar) is no writer's line
-    $st = ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateStageJobPatternB64')
-    if ([string]::IsNullOrWhiteSpace($st)) { return $false }
-    try {
-        [void](Test-AgentRegexMatch (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateExemptJobPatternB64')) '' ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul)
-        [void](Test-AgentRegexMatch $st '' ([Text.RegularExpressions.RegexOptions]::None) $cul)
-    } catch { return $false }
+    # r12 pass 25 (adversary-a5272365.json A3): and the stage pattern is one the agent's -GateStageJobPattern validator admits (Test-AgentStagePatternAdmitted), not only one
+    # that compiles: "^render$" compiles, yet the agent refuses it at binding (no staging stem), so no line of it publishes it
+    try { [void](Test-AgentRegexMatch (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateExemptJobPatternB64')) '' ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul) } catch { return $false }
+    if (-not (Test-AgentStagePatternAdmitted (ConvertFrom-AgentB64Text (Get-JsonRawStringMember $Line 'gateStageJobPatternB64')))) { return $false }
     # r11 (adversary-e1b95135.json A5): and the version text exactly as [Version]::ToString writes it: each part a whole number with no leading zero ("00.00" is no writer's)
     (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,3}\z'
+}
+
+function Test-AgentStagePatternAdmitted($Pattern) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-a5272365.json A3): is <Pattern> a -GateStageJobPattern the agent can RUN with. Its parameter validator
+    # (ultra-magnus-agent.ps1, the ValidateScript on -GateStageJobPattern) refuses, at binding, a blank pattern, one that does not compile, one whose alternatives do not open
+    # with a staging stem, one that matches a measured id and one that matches a near-miss of a staging id, so the agent never runs with such a pattern and no line of it
+    # publishes one. The validator's body runs below VERBATIM (pinned equal by test_venue_lease_batch.py) with $_ the pattern; it throws for a refused one. The default is
+    # never bound, so never validated: the agent's default (Test-AgentLightJobId's copy) is admitted as it is. $false for anything that is not one string
+    if ($Pattern -isnot [string]) { return $false }
+    if ([string]::Equals($Pattern, '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z', [StringComparison]::Ordinal)) { return $true }
+    try {
+        $null = $Pattern | ForEach-Object {
+            $gatedProbeIds = @('job-1', 'x-stage-1', 'playback-attr-3-cuda-0123456789ab-M16-1243-20261024T051948Z',
+                'playback-attr-3-cuda-0123456789ab-stage-20261024T051948Z', 'playback-attr-3-cuda-build-0123456789ab',
+                'attr3-footage-stage-M16-1243-0123456789ab-n1', 'reference-frame-0123456789ab-M16-1243-0123456789ab',
+                'playback-attr-3-cuda-dllpair-0123456789ab', 'lease-batch-open-20261025T051948Z-lb0123', 'lease-batch-close-20261025T051948Z-lb0123')
+            $stems = @('playback-attr-3-cuda-stage-', 'attr3-stage-smoke-runner-', 'attr3-stage-fixture-')
+            $stageGrammar = '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z'
+            $checkArms = $null
+            $checkArms = {
+                param([string]$Text, [bool]$Top)
+                $arms = [System.Collections.Generic.List[string]]::new()
+                $depth = 0; $inClass = $false; $start = 0
+                for ($i = 0; $i -lt $Text.Length; $i++) {
+                    $c = $Text[$i]
+                    if ($c -eq '\') { $i++; continue }
+                    if ($inClass) { if ($c -eq ']') { $inClass = $false }; continue }
+                    if ($c -eq '[') { $inClass = $true }
+                    elseif ($c -eq '(') { $depth++ }
+                    elseif ($c -eq ')') { $depth--; if ($depth -lt 0) { return 'its parentheses do not balance' } }
+                    elseif ($c -eq '|' -and $depth -eq 0) { $arms.Add($Text.Substring($start, $i - $start)); $start = $i + 1 }
+                }
+                $arms.Add($Text.Substring($start))
+                foreach ($arm in $arms) {
+                    $a = $arm
+                    if ($Top) {
+                        if (-not $a.StartsWith('^', [StringComparison]::Ordinal)) { return "an alternative does not start with ^ ('$arm')" }
+                        $a = $a.Substring(1)
+                    }
+                    if ($a.StartsWith('(', [StringComparison]::Ordinal)) {
+                        if ($a.StartsWith('(?', [StringComparison]::Ordinal) -and -not $a.StartsWith('(?:', [StringComparison]::Ordinal)) { return "a lookaround or option group opens an alternative ('$arm')" }
+                        $open = $(if ($a.StartsWith('(?:', [StringComparison]::Ordinal)) { 3 } else { 1 })
+                        $d = 0; $cls = $false; $close = -1
+                        for ($j = 0; $j -lt $a.Length; $j++) {
+                            $c = $a[$j]
+                            if ($c -eq '\') { $j++; continue }
+                            if ($cls) { if ($c -eq ']') { $cls = $false }; continue }
+                            if ($c -eq '[') { $cls = $true }
+                            elseif ($c -eq '(') { $d++ }
+                            elseif ($c -eq ')') { $d--; if ($d -eq 0) { $close = $j; break } }
+                        }
+                        if ($close -lt 0) { return 'its parentheses do not balance' }
+                        if ($a.Substring($close + 1) -match '^(\?|\*|\{0)') { return "a group of staging stems is made optional ('$arm')" }
+                        $inner = & $checkArms $a.Substring($open, $close - $open) $false
+                        if ($inner) { return $inner }
+                        continue
+                    }
+                    $stemOk = $false
+                    foreach ($stem in $stems) { if ($a.StartsWith($stem, [StringComparison]::Ordinal)) { $stemOk = $true; break } }
+                    if (-not $stemOk) { return "an alternative does not open with a staging stem ($($stems -join ', ')): '$arm'" }
+                }
+                return $null
+            }
+            $why = $null
+            if ([string]::IsNullOrWhiteSpace($_)) { $why = 'it is empty or blank (an empty pattern matches every id)' }
+            else {
+                try {
+                    $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(1))
+                    $why = & $checkArms ([string]$_) $true
+                    if (-not $why) {
+                        $hit = @($gatedProbeIds | Where-Object { $re.IsMatch($_) })
+                        if ($hit.Count -gt 0) { $why = "it matches measured job id(s) $($hit -join ', ')" }
+                    }
+                    if (-not $why) {
+                        $exemplars = @('playback-attr-3-cuda-stage-0123456789ab', 'playback-attr-3-cuda-stage-0123456789ab-n1',
+                            'attr3-stage-smoke-runner-0123456789ab-0123456789ab', 'attr3-stage-fixture-tiny_dual_iso-0123456789ab')
+                        $near = foreach ($e in $exemplars) {
+                            'x-' + $e; $e + '-x'; $e + '_x'; $e + '.x'; $e + "`n"; $e.ToUpperInvariant(); $e + '-' + ('a' * 33); $e + '-n_1'; $e + '-0123456789ab'
+                            $e -replace '0123456789ab', '0123456789a'; $e -replace '0123456789ab', '0123456789abc'; $e -replace '0123456789ab', '0123456789ag'
+                            $e -replace 'stage-', 'build-'; $e -replace 'stage-', 'dllpair-'; $e -replace 'tiny_dual_iso', 'M16-1243'; $e -replace 'tiny_dual_iso', 'huge_dual_iso'
+                            $e -replace 'attr3-stage-', 'attr3-footage-stage-'; $e -replace 'cuda-stage-', 'cuda-'
+                            $e -replace '0123456789ab', '0123456789AB'
+                        }
+                        # r2 (sol/opus/fable/Dot on b8faccf1): a fixture stem the default does not list. Stems outside (tiny|large) are the likeliest widening.
+                        $near = @($near) + @(foreach ($stem in @('medium', 'med', 'unlisted', 'small', 'huge', 'xl', 'tiny2', 'large2', 'Tiny', 'x', 'M16-1243', '')) {
+                            "attr3-stage-fixture-${stem}_dual_iso-0123456789ab"; "attr3-stage-fixture-${stem}-0123456789ab"
+                        })
+                        $loose = @($near | Select-Object -Unique | Where-Object { $_ -cnotmatch $stageGrammar -and $re.IsMatch($_) })
+                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $((@($loose | Select-Object -First 3)) -join ', ')" }
+                    }
+                }
+                catch { $why = "it does not compile or match within 1 s ($($_.Exception.Message))" }
+            }
+            if ($why) { throw "HEAVY_SLOT_OVERRIDE_OUT_OF_BOUNDS: -GateStageJobPattern '$_' refused: $why" }
+            $true
+        }
+        return $true
+    } catch { return $false }
 }
 
 function Test-AgentCultureAsciiCaseInvariant([Globalization.CultureInfo]$Culture) {

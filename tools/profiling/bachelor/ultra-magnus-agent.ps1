@@ -3206,13 +3206,16 @@ function Get-GateExemptClass {
     param([Parameter(Mandatory = $true)][string]$JobId)
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A2): the ignore-case regex is built FRESH, under the culture this agent runs (and publishes as
     # cultureName) now. PowerShell's -match keeps one compiled regex per pattern text, built under the culture of its FIRST use in the session: a session that had matched
-    # the pattern under tr-TR classified I-render gated under en-US, while the receipt said en-US. (The stage match below is case-sensitive: no culture enters it.)
+    # the pattern under tr-TR classified I-render gated under en-US, while the receipt said en-US.
     if ([regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($JobId)) { return "light" }
     # STAGE-JOB-LEASE-EXEMPT-HARDENING-1 r2: stage = the immutable default grammar AND the effective pattern, so an override can only
     # NARROW. The load-time check on -GateStageJobPattern is a sampled guard; this AND is the bound that holds for any override.
     # r3: fail CLOSED. An empty or missing default grammar matches every id (-cmatch '' is true), which would leave the override alone deciding.
     if ([string]::IsNullOrEmpty($script:StageGrammarDefault)) { return $null }
-    if (($JobId -cmatch $script:StageGrammarDefault) -and ($JobId -cmatch $GateStageJobPattern)) { return "stage" }
+    # r12 (adversary-a5272365.json A2): built fresh too. A case-sensitive pattern may still ignore case INSIDE it ("(?i:i)"), and -cmatch's cached regex kept the culture of
+    # its first use for that group as -match did
+    if ([regex]::new($script:StageGrammarDefault, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId) -and
+        [regex]::new($GateStageJobPattern, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId)) { return "stage" }
     return $null
 }
 
