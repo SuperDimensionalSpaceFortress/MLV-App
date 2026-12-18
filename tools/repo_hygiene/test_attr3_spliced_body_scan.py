@@ -4946,6 +4946,87 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "p3-a5-set-alias-chain": (alias_chain, every),
         })
 
+    def test_r15b_a1_null_and_list_values_are_bound_as_the_binder_binds_them(self) -> None:
+        """r15 pass 1 A1 verbatim: `Invoke-Command -ScriptBlock { 7 } -OutBuffer:$null` (an Int32 refuses $null) and `Out-Null
+        -OutBuffer:@(1)` (an object[] where an Int32 is required) are refused by the binder. Siblings: a comma list, and a mandatory
+        parameter given '' or $null (Get-Item -LiteralPath, named and positional). Controls: -OutBuffer:(2) and a real path bind."""
+        rows = {
+            "e4-outbuffer-null": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:$null\n", ["unproven-binding"]),
+            "s1-outbuffer-array": ("Get-Command Get-Date | Out-Null -OutBuffer:@(1)\n", ["unproven-binding"]),
+            "s1-outbuffer-comma": ("Get-Command Get-Date | Out-Null -OutBuffer (1, 2)\n", ["unproven-binding"]),
+            "s1-outbuffer-paren": ("Get-Command Get-Date | Out-Null -OutBuffer:(2)\n", []),
+        }
+        self.assert_rows(rows, "attr3-r15b-a1-")
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+                                               "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
+            "$script:sessionCommands = @{}\n"
+            "$out = [ordered]@{}\n"
+            "foreach ($row in @(@('literal-empty', \"Get-Item -LiteralPath ''\"), @('literal-null', 'Get-Item -LiteralPath $null'), @('positional-empty', \"Get-Item ''\"),\n"
+            "                   @('literal-ok', \"Get-Item -LiteralPath 'C:\\Windows'\"), @('positional-ok', \"Get-Item 'C:\\Windows'\"))) {\n"
+            "  $t = $null; $e = $null\n"
+            "  $cmd = [System.Management.Automation.Language.Parser]::ParseInput($row[1], [ref]$t, [ref]$e).Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)\n"
+            "  $out[$row[0]] = [bool](Get-BoundOperands $cmd 'Get-Item').problem\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r15b-a1p-"))
+        self.assertEqual(got, {"literal-empty": True, "literal-null": True, "positional-empty": True, "literal-ok": False, "positional-ok": False})
+
+    def test_r15b_a2_an_alias_closure_past_the_limit_may_be_the_extractor(self) -> None:
+        """r15 pass 1 A2 (blocker) verbatim: `Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource`, then q01 -> q00 ... q32 -> q31, and the only
+        call `& ('{0}' -f 'q32') -Name 'Probe'`. The closure of q32 is past the limit, so the names read are partial and the extractor was
+        never among them: no call site, no finding. Sibling: the literal call `q32 -Name 'Probe'`. Control: a short chain to Get-Date run
+        by `&` beside a literal extractor call binds."""
+        chain = "Set-Alias q00 Get-AttrCudaEmbeddedFunctionSource\n" + "".join(f"Set-Alias q{k:02d} q{k - 1:02d}\n" for k in range(1, 33))
+        short = "Set-Alias q00 Get-Date\n" + "".join(f"Set-Alias q{k:02d} q{k - 1:02d}\n" for k in range(1, 6))
+        rows = {
+            "verbatim": (chain + "& ('{0}' -f 'q32') -Name 'Probe'\n", ["unproven-binding"]),
+            "literal": (chain + "q32 -Name 'Probe'\n", ["unproven-binding"]),
+            "control": (short + "$null = & ('{0}' -f 'q05')\nGet-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", []),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-r15b-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"{label}.ps1").write_text(body, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+        got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
+        self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
+    def test_r15b_a3_finding_text_of_nested_calls_stays_linear(self) -> None:
+        """r15 pass 1 A3 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): E0 = 7, E(k+1) = `& (('Write','-Output') -join '') (E(k))`. Each
+        nested call is a finding, and its text was the whole extent with whitespace collapsed, then cut to 160 characters: n nested calls
+        read the sum of their extents. textChars counts the characters a finding's text reads."""
+        def build(run_dir, size):
+            expr = "7"
+            for _ in range(size):
+                expr = f"& (('Write','-Output') -join '') ({expr})"
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (run_dir / "src.ps1").write_text(f"$null = {expr}\n" + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+        self.assert_linear({"r15b-a3-nested-unnamed-calls": (build, ("textChars", "literalWork", "reduceVisits", "constantVisits", "treeWalkWork"))})
+
+    def test_r15b_a4_a_module_read_twice_must_read_the_same_bytes(self) -> None:
+        """r15 pass 1 A4: `-ModulePath 'M.psm1;M.psm1'` reads the module twice; a second read whose bytes differ (the file was replaced between
+        the reads) was dropped because its physical path matched, so the scan kept the first body while the extractor reads the new one.
+        Pure logic (the replacement between two reads needs no race here): a second read with the same bytes is the module again, with other
+        bytes it throws. Control: the same module named twice scans with no finding."""
+        script = self.scanner_function_script(["Test-ModuleReadSeen"]) + (
+            "$seen = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+            "$out = [ordered]@{}\n"
+            "$out.first = Test-ModuleReadSeen $seen 'C:\\m\\M.psm1' 'function Probe {\\n 7\\n}' 'M.psm1'\n"
+            "$out.same = Test-ModuleReadSeen $seen 'C:\\m\\M.psm1' 'function Probe {\\n 7\\n}' 'M.psm1'\n"
+            "try { $null = Test-ModuleReadSeen $seen 'C:\\m\\M.psm1' 'function Probe {\\n 8\\n}' 'M.psm1'; $out.changed = 'kept' } catch { $out.changed = 'threw' }\n"
+            "$out.other = Test-ModuleReadSeen $seen 'C:\\m\\N.psm1' 'x' 'N.psm1'\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r15b-a4p-"))
+        self.assertEqual(got, {"first": False, "same": True, "changed": "threw", "other": False})
+        with tempfile.TemporaryDirectory(prefix="attr3-r15b-a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1", td / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+        self.assertEqual(self.call_tokens(result, "src.ps1"), [], describe(result["splicedViolations"]))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
