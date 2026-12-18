@@ -262,7 +262,9 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # r11 pass 13 A4: assignments a [scriptblock]-typed store check reads.
                                typedStoreWork = 0L
                                # r12 (sol r11 pass 13 A3): sibling entries read to find a node's position among its siblings.
-                               positionWork = 0L }
+                               positionWork = 0L
+                               # r13 (sol r12 pass 3 A7): parent links read to find a node's tree top or whether a function encloses it.
+                               treeWalkWork = 0L }
 $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
 function Get-ChildPosition($List, $Node) {
@@ -1298,7 +1300,7 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
     if ($TopLevelOnly) {
         $nodes = @($nodes | Where-Object {
             $inside = $false
-            for ($p = $_.Parent; $null -ne $p; $p = $p.Parent) { if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inside = $true; break } }
+            for ($p = $_.Parent; $null -ne $p; $p = $p.Parent) { $script:scanCost.treeWalkWork++; if ($p -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inside = $true; break } }
             -not $inside
         })
     }
@@ -1452,7 +1454,7 @@ function Get-AliasContext($Root, [switch]$Imported) {
     # no command answers to -- not a session command, a function the tree or a -ModulePath module defines, or another alias -- is a
     # problem: the scan cannot say what the alias runs.
     $top = $Root
-    while ($null -ne $top.Parent) { $top = $top.Parent }
+    while ($null -ne $top.Parent) { $script:scanCost.treeWalkWork++; $top = $top.Parent }
     if ($script:aliasContexts.ContainsKey($top)) { return $script:aliasContexts[$top] }
     # A -ModulePath module's tree is always read with the imported aliases, whoever asks first (ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 A4: a
     # template's prefix or S4 check may now reach a module before the splice-source loop does).
@@ -2108,7 +2110,7 @@ $script:prefixPeelOverflow = $false
 
 function Get-TreeTop($Ast) {
     $top = $Ast
-    while ($null -ne $top.Parent) { $top = $top.Parent }
+    while ($null -ne $top.Parent) { $script:scanCost.treeWalkWork++; $top = $top.Parent }
     return $top
 }
 

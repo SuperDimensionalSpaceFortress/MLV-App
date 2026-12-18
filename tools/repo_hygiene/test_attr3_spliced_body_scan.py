@@ -4231,6 +4231,216 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         })
 
 
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
+class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
+    """r13, sol r12 pass 3 (on 1a517e25) A1-A7 and pass 2 (on df5c08d4) A2, A4, A5: a variable-command name is filed only when it is ASCII
+    (a Kelvin sign is not 'K', P16-A1); a wildcard variable-command name is filed by its literal head, tail or infix run and capped per name
+    (P16-A2 = P15-A2); the -f length bound covers the binary specifier (P16-A3 = P15-A4); E4 binds an @( ) list and a switch value as
+    PowerShell does (P16-A4 = P15-A5); a module replaced between resolution and read has no identity (P16-A5); a \\\\?\\ or \\\\.\\ spelling
+    of a module is its Win32 spelling (P16-A6); and the tree-top and inside-a-function walks are linear over nested blocks (P16-A7)."""
+
+    CALL = SplicedBodyScanR8SoundnessTests.CALL
+    CARRIER = "$q0001 = Get-Command Get-Date\nif ($null -ne $q0001) {}\n"
+    call_tokens = staticmethod(SplicedBodyScanR8SoundnessTests.call_tokens)
+    scanner_function_script = staticmethod(SplicedBodyScanR8SoundnessTests.scanner_function_script)
+
+    def scan_rows(self, rows: dict, prefix: str) -> dict:
+        return SplicedBodyScanR8SoundnessTests.scan_rows(self, rows, prefix)
+
+    def count_for(self, build, label: str, counters: tuple[str, ...], sizes=(1, 2, 4)) -> list[int]:
+        return SplicedBodyScanR8SoundnessTests.count_for(self, build, label, counters, sizes)
+
+    def assert_linear(self, shapes: dict) -> None:
+        SplicedBodyScanR11SoundnessTests.assert_linear(self, shapes)
+
+    def assert_rows(self, rows: dict, prefix: str) -> None:
+        SplicedBodyScanR11SoundnessTests.assert_rows(self, rows, prefix)
+
+    def run_probe(self, script: str, prefix: str) -> str:
+        return SplicedBodyScanR10SoundnessTests.run_probe(self, script, prefix)
+
+    def test_r13_p16_a1_a_kelvin_sign_name_is_a_route_for_its_ascii_name(self) -> None:
+        """pass 3 A1 verbatim: `Get-Variable -Name 'K0001'` with U+212A KELVIN SIGN reaches $k0001 (PowerShell's -like folds it to k), so the
+        carrier is refused. The census filed it under the Kelvin spelling, which the ordinal-ignore-case bucket of k0001 never reads.
+        Siblings: -Include, and a Kelvin sign in a wildcard name. Control: the ASCII name of another variable."""
+        kelvin = "\u212a"
+        carrier = "$k0001 = Get-Command Get-Date\nif ($null -ne $k0001) {}\n"
+        rows = {
+            "verbatim": (f"if (Get-Variable -Name '{kelvin}0001') {{}}\n" + carrier, ["unproven-binding"]),
+            "include": (f"if (Get-Variable -Include '{kelvin}0001') {{}}\n" + carrier, ["unproven-binding"]),
+            "wildcard": (f"if (Get-Variable -Name '{kelvin}00*' -ErrorAction SilentlyContinue) {{}}\n" + carrier, ["unproven-binding"]),
+            "control": ("if (Get-Variable -Name 'z0001' -ErrorAction SilentlyContinue) {}\n" + carrier, []),
+        }
+        self.assert_rows(rows, "attr3-r13-p16a1-")
+
+    def test_r13_p16_a2_a_wildcard_variable_command_reaches_only_the_names_it_matches(self) -> None:
+        """pass 3 A2 / pass 2 A2 correctness rows: a wildcard Get-Variable name is filed by its literal head, tail or infix run, and still
+        reaches every name it matches ('q*', '*1', '*00*', 'q[0-9]*' bind $q0001: refused); 'z*' and '*Z' match no carrier here (binds).
+        Past the per-name cap (65 distinct head patterns filed under 'q', none of which matches $q0001) the route is unreadable (fail
+        closed), as for the string routes of P14-A3."""
+        rows = {
+            "head": ("if (Get-Variable -Name 'q*' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "tail": ("if (Get-Variable -Name '*1' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "infix": ("if (Get-Variable -Name '*00*' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "class": ("if (Get-Variable -Name 'q[0-9]*' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "list": ("if (Get-Variable -Name 'z*', 'q0*' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, ["unproven-binding"]),
+            "miss-head": ("if (Get-Variable -Name 'z*' -ErrorAction SilentlyContinue) {}\n" * 3 + self.CARRIER, []),
+            "miss-tail": ("if (Get-Variable -Name '*Z' -ErrorAction SilentlyContinue) {}\n" + self.CARRIER, []),
+            "past-cap": ("".join(f"if (Get-Variable -Name 'q*{i:03d}Z?' -ErrorAction SilentlyContinue) {{}}\n" for i in range(65)) + self.CARRIER,
+                         ["unproven-binding"]),
+            "under-cap": ("".join(f"if (Get-Variable -Name 'q*{i:03d}Z?' -ErrorAction SilentlyContinue) {{}}\n" for i in range(64)) + self.CARRIER, []),
+        }
+        self.assert_rows(rows, "attr3-r13-p16a2-")
+
+    def test_r13_p16_a3_the_format_bound_covers_the_binary_specifier(self) -> None:
+        """pass 3 A3 / pass 2 A4 (TB-01 exactness, the P11-A3 oracle: .NET's own [string]::Format): '{0:B}' -f 1e1300n is 4320 characters,
+        and the bound said 3191. Generated: BigIntegers of 1-1500 digits (both signs), long, int, byte, under B, b, B<precision>, an
+        alignment and two items. Every bound is at least the length .NET makes."""
+        import random
+        rng = random.Random(13)
+        literals = ["1" + "0" * 1300 + "n", "-1" + "0" * 1300 + "n", "[long]::MinValue", "[long]::MaxValue", "[int]-5", "[byte]200", "255", "-1", "0"]
+        for _ in range(40):
+            literals.append(rng.choice(["", "-"]) + "".join(rng.choice("0123456789") for _ in range(rng.randint(1, 1500))).lstrip("0") + "1n")
+        formats = ["{0:B}", "{0:b}", "{0:B64}", "{0:b3000}", "{0,10:B}", "x{0:B}y{0:b}", "{0:X}"]
+        cases = [(lit, fmt) for lit in literals for fmt in formats]
+        with tempfile.TemporaryDirectory(prefix="attr3-r13-p16a3-") as tmp:
+            case_file = _long_path(Path(tmp)) / "cases.json"
+            case_file.write_text(json.dumps([{"literal": l, "format": f} for l, f in cases]), encoding="utf-8")
+            script = self.scanner_function_script(["Get-FormatLengthBound"]) + (
+                f"$cases = Get-Content -LiteralPath '{case_file}' -Raw | ConvertFrom-Json\n"
+                "$bad = [System.Collections.Generic.List[object]]::new(); $checked = 0\n"
+                "foreach ($c in $cases) {\n"
+                "  $raw = [scriptblock]::Create($c.literal).InvokeReturnAsIs()\n"
+                "  try { $actual = [string]::Format([cultureinfo]::InvariantCulture, $c.format, [object[]]@($raw)) } catch { continue }\n"
+                "  $checked++\n"
+                "  $bound = Get-FormatLengthBound $c.format @(@{ value = [string]$raw; kind = 'number'; raw = $raw })\n"
+                "  if ($bound -lt $actual.Length) { $bad.Add(@{ literal = $c.literal.Substring(0, [Math]::Min(20, $c.literal.Length)); format = $c.format; bound = $bound; actual = $actual.Length }) }\n"
+                "}\n"
+                "@{ checked = $checked; bad = @($bad) } | ConvertTo-Json -Depth 4 -Compress\n")
+            out = self.run_probe(script, "attr3-r13-p16a3p-")
+        got = json.loads(out)
+        self.assertGreater(got["checked"], len(cases) // 2, got)
+        self.assertEqual(got["bad"], [], "formats whose bound is below the length .NET makes:\n" + "\n".join(map(str, got["bad"][:20])))
+
+    def test_r13_p16_a4_e4_binds_a_list_and_a_switch_value_as_powershell_does(self) -> None:
+        """pass 3 A4 / pass 2 A5 verbatim: `Invoke-Command -ScriptBlock @({ 7 })` (an object[] PowerShell refuses for a [scriptblock]
+        parameter) and `-NoNewScope:'bad'` (CannotConvertArgument) are not bound literal blocks. Siblings: -InitializationScript @({ }), a
+        [scriptblock]-typed store of @({ }). Controls: ({ 7 }) and -NoNewScope:$true bind."""
+        rows = {
+            "array-block": ("Invoke-Command -ScriptBlock @({ 7 })\n", ["unproven-binding"]),
+            "switch-string": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\n", ["unproven-binding"]),
+            "init-array": ("Start-Job -ScriptBlock { 7 } -InitializationScript @({ 8 })\n", ["unproven-binding"]),
+            "typed-array": ("[scriptblock]$b = @({ 7 })\n& $b\n", ["unproven-binding"]),
+            "control-paren": ("Invoke-Command -ScriptBlock ({ 7 })\n", []),
+            "control-switch": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:$true\n", []),
+        }
+        self.assert_rows(rows, "attr3-r13-p16a4-")
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand"]) + (
+            "$script:sessionCommands = @{}\n"
+            "$out = [ordered]@{}\n"
+            "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
+            "                   @('number', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:2'), @('true', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$true'),\n"
+            "                   @('false', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$false'), @('bare', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope'))) {\n"
+            "  $t = $null; $e = $null\n"
+            "  $ast = [System.Management.Automation.Language.Parser]::ParseInput($row[1], [ref]$t, [ref]$e)\n"
+            "  $command = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)\n"
+            "  $out[$row[0]] = [bool](Get-BoundOperands $command 'Invoke-Command').problem\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r13-p16a4p-"))
+        self.assertEqual(got, {"string": True, "variable": True, "number": True, "true": False, "false": False, "bare": False})
+
+    def test_r13_p16_a5_a_module_replaced_between_resolution_and_read_has_no_identity(self) -> None:
+        """pass 3 A5 (deterministic race): Get-PhysicalPath is wrapped so that, right after it resolves Real\\Extractor.psm1, the file at
+        that path is replaced by one whose Probe emits 22. Read-ModuleFile must not hand the resolved identity the replacement's bytes: it
+        returns no identity (the caller ends the run nonzero). Control: with no replacement it reads the file's own text."""
+        verdicts = {}
+        for label, replace in (("replaced", True), ("control", False)):
+            with tempfile.TemporaryDirectory(prefix=f"attr3-r13-p16a5-{label}-") as tmp:
+                td = _long_path(Path(tmp))
+                (td / "Real").mkdir()
+                module = td / "Real" / "Extractor.psm1"
+                module.write_text("function Probe {\n    Write-Output 1\n}\n", encoding="utf-8")
+                swap = ("    Remove-Item -LiteralPath $r -Force\n"
+                        "    [IO.File]::WriteAllText($r, \"function Probe {`n    Write-Output 22`n}`n\")\n") if replace else ""
+                script = ("$t = $null; $e = $null\n"
+                          f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCANNER}', [ref]$t, [ref]$e)\n"
+                          "foreach ($f in @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and [object]::ReferenceEquals($x.Parent.Parent, $ast) }, $true))) {\n"
+                          "  . ([scriptblock]::Create($f.Extent.Text))\n}\n"
+                          "${function:Get-PhysicalPathReal} = ${function:Get-PhysicalPath}\n"
+                          "$script:swapped = $false\n"
+                          "function Get-PhysicalPath {\n"
+                          "  $r = Get-PhysicalPathReal @args\n"
+                          "  if (-not $script:swapped -and $null -ne $r) {\n"
+                          "    $script:swapped = $true\n"
+                          + swap +
+                          "  }\n"
+                          "  return $r\n"
+                          "}\n"
+                          "$read = $null; $threw = $false\n"
+                          f"try {{ $read = Read-ModuleFile '{module}' }} catch {{ $threw = $true }}\n"
+                          "@{ threw = $threw; physical = $(if ($null -ne $read) { $read.physical } else { $null }); text = $(if ($null -ne $read) { $read.text } else { $null }) } | ConvertTo-Json -Compress\n")
+                verdicts[label] = json.loads(self.run_probe(script, f"attr3-r13-p16a5p-{label}-"))
+        replaced = verdicts["replaced"]
+        self.assertTrue(replaced["threw"] or replaced["physical"] is None, f"a replaced module kept its identity: {replaced}")
+        self.assertIn("Write-Output 1", verdicts["control"]["text"] or "", verdicts["control"])
+        self.assertFalse(verdicts["control"]["threw"], verdicts["control"])
+
+    def test_r13_p16_a6_a_device_spelling_of_a_module_is_its_win32_spelling(self) -> None:
+        """pass 3 A6 verbatim: -ModulePath 'C:\\...\\Extractor.psm1' is supplied and the call names '\\\\?\\C:\\...\\Extractor.psm1': one
+        file, so the call binds (it was 'not a scanner -ModulePath module'). Siblings: '\\\\.\\' in the call; the '\\\\?\\' spelling as the
+        scanner flag itself (it was a provider-qualified path that no file answered to). Control: '\\\\?\\...\\Extractor.psm1.' (a trailing
+        dot is a different name under \\\\?\\, never normalized away) binds nothing."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r13-p16a6-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "Extractor.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            spellings = {"extended": "\\\\?\\" + str(module), "device": "\\\\.\\" + str(module), "trailing-dot": "\\\\?\\" + str(module) + "."}
+            for label, spelled in spellings.items():
+                (td / f"{label}.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{spelled}'\n", encoding="utf-8")
+            (td / "flag.ps1").write_text(self.CALL, encoding="utf-8")
+            result = run_scan(modules=[module], splice_sources=[td / f"{label}.ps1" for label in spellings])
+            flag = run_bounded(scan_command(modules=["\\\\?\\" + str(module)], splice_sources=[td / "flag.ps1"]), SCAN_TIMEOUT_SECONDS)
+        got = {label: self.call_tokens(result, f"{label}.ps1") for label in spellings}
+        self.assertEqual(got, {"extended": [], "device": [], "trailing-dot": ["unproven-binding"]}, describe(result["splicedViolations"]))
+        self.assertEqual(flag.returncode, 0, flag.stdout[:400] + flag.stderr[:400])
+        flagged = json.loads(flag.stdout)
+        self.assertEqual(([s["name"] for s in flagged["spliced"]], self.call_tokens(flagged, "flag.ps1")), (["Probe"], []), describe(flagged["splicedViolations"]))
+
+    def test_r13_work_grows_linearly_in_each_input_class(self) -> None:
+        """TB-01 scaling pins (counts at n, 2n, 4n through -CostCounters). P16-A7: n nested `if ($true) { Get-Date; ` blocks (each command
+        walked its whole parent chain to its tree top, and each node of a module's top-level filter walked it to find a function), in a
+        source and in a module. P16-A2: n copies of `Get-Variable -Name 'z*'` next to n distinct carriers $q<i> (every carrier read every
+        wildcard command in the general list)."""
+        def nested(size):
+            return ("if ($true) { Get-Date; " * size + "}" * size + "\n") if size else ""
+
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def module_body(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]) + body(size), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def wildcard_commands(size):
+            return ("if (Get-Variable -Name 'z*' -ErrorAction SilentlyContinue) {}\n" * size
+                    + "".join(f"$q{i:04d} = Get-Command Get-Date\nif ($null -ne $q{i:04d}) {{}}\n" for i in range(1, size + 1)))
+
+        self.assert_linear({
+            "p16-a7-nested-source": (one_source(nested), ("treeWalkWork",)),
+            "p16-a7-nested-module": (module_body(nested), ("treeWalkWork",)),
+            "p16-a2-wildcard-commands": (one_source(wildcard_commands), ("routeNodes", "routeChars")),
+        })
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 
