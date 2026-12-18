@@ -627,7 +627,10 @@ if ($rows.Count -gt 0) {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text + "`n")
     # F: ONE write under a machine-wide named mutex, the file opened shared for read AND write: a second run appending to the same trend file waits its turn (no sharing violation,
     # no row lost, no line interleaved). The rows are first written to the run dir, so a lost mutex or a failed write still leaves them on disk.
-    [IO.File]::WriteAllBytes((Join-Path $RunDir 'baseline-rows.jsonl'), $bytes)
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (r6 pass 11 A5): the run-dir copy is best effort: a write that fails (a directory at that name) is reported on stderr and never
+    # throws past the typed cause decided above (a LEG_FAILED, a chain's transcript refusal) before BASELINE_EXIT, BASELINE_RESULT and its exit code; the trend append goes on
+    $rowsCopy = Join-Path $RunDir 'baseline-rows.jsonl'
+    try { [IO.File]::WriteAllBytes($rowsCopy, $bytes) } catch { $rowsCopy = $null; try { [Console]::Error.WriteLine("baseline rows copy write failed for '$(Join-Path $RunDir 'baseline-rows.jsonl')': $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
     $mutexName = 'Global\MLV-VenueBaselineTrend-' + [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($TrendFile).ToLowerInvariant()))).Replace('-', '').Substring(0, 24)
     $trendMutex = [Threading.Mutex]::new($false, $mutexName)
     $held = $false
@@ -636,7 +639,7 @@ if ($rows.Count -gt 0) {
         if (-not $held) { throw 'the trend-file mutex was not won in 60 s' }
         $fs = [IO.File]::Open($TrendFile, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
         try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
-    } catch { if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message)); the rows are in $RunDir\baseline-rows.jsonl" } } }
+    } catch { if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message)); $(if ($rowsCopy) { "the rows are in $RunDir\baseline-rows.jsonl" } else { 'the run-dir rows copy was not written either: no copy of the rows is on disk (see stderr)' })" } } }
     finally { if ($held) { try { $trendMutex.ReleaseMutex() } catch { } }; $trendMutex.Dispose() }
 }
 # I3: a run in which no row carries a figure is never OK. It keeps exit 0 (the BASELINE-EXIT-NO-MEASUREMENT-1 behaviour) under its own token.
@@ -655,7 +658,9 @@ $summary = [ordered]@{
     chains = @($chains | ForEach-Object { [ordered]@{ backend = $_.backend; exit = $_.exit; timedOut = $_.timedOut; killAttempted = $_.killAttempted; terminationConfirmed = $_.terminationConfirmed
         stopReason = $_.result.stopReason; ran = $_.result.ran; failed = $_.result.failed; notRun = $_.result.notRun } })
 }
-[IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8))
+# r7 (r6 pass 11 A5): the result file is best effort as Stop-Baseline's is: a write that fails (a directory at that name) is reported on stderr, and the typed lines and the
+# exit code below still reach the caller (stdout is the run's own contract)
+try { [IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8)) } catch { try { [Console]::Error.WriteLine("baseline result file write failed for '$(Join-Path $RunDir 'baseline-result.json')': $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
 Out-Line "BASELINE_EXIT code=$code reason=$reason rows=$($rows.Count)$(if ($typed) { " detail=$($typed.detail)" } elseif ($reason -ceq 'NO_MEASUREMENT') { " detail=$noMeasurementDetail" })"
 Out-Line ('BASELINE_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 8))
 Complete-VenueProcess -ExitCode $code

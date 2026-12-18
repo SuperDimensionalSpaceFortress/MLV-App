@@ -311,6 +311,43 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertIn("TRANSCRIPT_PATH_REFUSED path=unknown", res["detail"], res)
         self.assertNotIn("other-run", res["detail"], "old: a SKIPPED row's path was published as this chain's refusal\n" + p.stdout)
 
+    def test_r7_p11_a5_a_result_or_rows_file_that_cannot_be_written_never_costs_the_typed_result(self) -> None:
+        """r7 (r6 pass 11 A5, = pass 10 A4): the chain's TRANSCRIPT_PATH_REFUSED handoff reached the run's end, and there WriteAllText of baseline-result.json (a directory at that
+        name) threw before BASELINE_EXIT, BASELINE_RESULT and the typed exit 2; with baseline-rows.jsonl a directory, WriteAllBytes threw before the preserved exit 25 and the
+        appended cpu refusal reached stdout. Both writes are best effort now: the failure is reported on stderr and the typed result and exit stand."""
+        cases = (
+            # (blocked name, fake chain mode, the typed exit, its reason)
+            ("baseline-result.json", "transcript", 2, "USAGE"),
+            ("baseline-rows.jsonl", "legfailtranscript", 25, "LEG_FAILED"),
+        )
+        for blocked, mode, code, reason in cases:
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                (self.run_dir / blocked).mkdir(parents=True)
+                p = self.run_baseline(mode=mode)
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual((res["exitCode"], res["reason"]), (code, reason), res)
+                self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+                self.assertRegex(p.stdout, rf"BASELINE_EXIT code={code} reason={reason} ")
+                self.assertIn(blocked, p.stderr, "the failed write is reported, not silent")
+                self.assertTrue((self.run_dir / blocked).is_dir(), "the blocking directory was touched")
+
+    def test_r7_p11_a5_sibling_a_trend_folder_that_cannot_be_made_never_costs_the_typed_result(self) -> None:
+        """r7 (pass 11 A5 sibling sweep, same sink class): a FILE where the trend folder should be. Checked RED-first and it was already green on 79783990 (red-a5-2.txt: the
+        folder step does not throw past the typed result), so no code changed for it; this test pins that the run still ends with the typed cause (the cuda LEG_FAILED, exit 25,
+        with the cpu chain's transcript refusal in its detail), BASELINE_EXIT on stdout and the run-dir rows copy kept, whatever the trend folder is."""
+        (self.state / "blocked").parent.mkdir(parents=True, exist_ok=True)
+        (self.state / "blocked").write_text("a file where the trend folder should be", encoding="utf-8")
+        self.trend = self.state / "blocked" / "baseline-trend.jsonl"
+        p = self.run_baseline(mode="legfailtranscript")
+        self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual((res["exitCode"], res["reason"]), (25, "LEG_FAILED"), res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+        self.assertRegex(p.stdout, r"BASELINE_EXIT code=25 reason=LEG_FAILED ")
+        self.assertTrue((self.run_dir / "baseline-rows.jsonl").is_file(), "the run-dir rows copy was not kept")
+
     def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
         """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout
         (the run's own contract) got no typed result, and with baseline-result.json blocked (a directory there) no result at all. The line is on stdout now, the json's content."""
