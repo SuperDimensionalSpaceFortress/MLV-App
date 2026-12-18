@@ -792,7 +792,9 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
         while ($pending.Count -gt 0) {
             $element = $pending.Pop()
             if ($element.ValueKind -eq $kind::Object) {
-                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                # an EXACT duplicate key is refused anywhere (load_json's _pairs refuses it at every depth); a case variant only below, where the canonical
+                # validator's key checks refuse it (r14, adversary r14 pass A2 on ec0bd66e: {"a":null,"A":null} inside clip evidenceStatus is canonical)
+                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 foreach ($property in $element.EnumerateObject()) {
                     if (-not $names.Add($property.Name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
                     $pending.Push($property.Value)
@@ -803,6 +805,23 @@ function Read-ReferenceFrameGateSpec([byte[]]$Bytes, [string]$ProfileId, [string
         }
         $root = $document.RootElement
         if ($root.ValueKind -ne $kind::Object) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+        # A CASE VARIANT of a key is refused in the root and in every row of its profiles and clips arrays: the canonical validator admits only its exact
+        # key set there (exact_keys for the root and each profile, the allowed set for each clip), so two keys equal ignoring case are never canonical in
+        # those objects, and the reader's ordinal lookups must not pick one of them. Deeper objects are free-form for the canonical validator.
+        $keyedObjects = [System.Collections.Generic.List[System.Text.Json.JsonElement]]::new()
+        $keyedObjects.Add($root)
+        foreach ($keyedTable in @('profiles', 'clips')) {
+            $keyedRows = New-Object System.Text.Json.JsonElement
+            if ($root.TryGetProperty($keyedTable, [ref]$keyedRows) -and $keyedRows.ValueKind -eq $kind::Array) {
+                foreach ($keyedRow in $keyedRows.EnumerateArray()) { if ($keyedRow.ValueKind -eq $kind::Object) { $keyedObjects.Add($keyedRow) } }
+            }
+        }
+        foreach ($keyedObject in $keyedObjects) {
+            $keyedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($keyedProperty in $keyedObject.EnumerateObject()) {
+                if (-not $keyedNames.Add($keyedProperty.Name)) { return [pscustomobject]@{ ok = $false; code = 'REFERENCE_FRAME_GATE_SPEC_INVALID' } }
+            }
+        }
         $selected = @{}
         foreach ($table in @(@('profiles', $ProfileId, 'REFERENCE_FRAME_GATE_PROFILE_UNKNOWN'), @('clips', $ClipId, 'REFERENCE_FRAME_CLIP_NOT_IN_GATE_SPEC'))) {
             $rows = New-Object System.Text.Json.JsonElement
