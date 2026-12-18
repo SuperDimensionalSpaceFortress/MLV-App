@@ -2340,8 +2340,14 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         }
         # r9: a line of today's agent publishes its patterns and culture (agent_published_fields); r8 (adversary-35b95289.json A2) reads a line without them as an agent
         # that may run any override, so the light and stage rows here are rows of a published line (r8 had left them on the legacy line)
-        lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job", "why": v[0],
-                                "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **agent_published_fields()}) for k, v in cases.items()}
+        # r10 (adversary-a4e9ab76.json A2): and its exact why (whyB64, with the printable why member, as the writer publishes them together); a why that is not a string
+        # keeps its member as it is, with the base64 of "" beside it (the writer's [string] of $null), so the why rule still refuses it
+        # qmark: the exact why "job=mix?42" names an id with a '?' itself, which no file name has (r7 pass 15 A5); the writer's '?' for a non-ASCII character is a2_nonascii
+        cases["qmark"] = ("job=mix?42", None)
+        lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job",
+                                "why": self._r9_printable_oracle(v[0]) if isinstance(v[0], str) else v[0],
+                                "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **agent_published_fields(),
+                                "whyB64": agent_b64(v[0] if isinstance(v[0], str) else "")}) for k, v in cases.items()}
         # (from a file: the published fields make the inline literal longer than a command line)
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
         lf.write_text(json.dumps(lines), encoding="ascii")
