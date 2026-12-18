@@ -2998,7 +2998,9 @@ function Get-DvLegSetPlan {
     not be one matrix), and the cell ids must be unique.
     Returns [pscustomobject]@{ legSet; card; clipId; repeats; cells (the forward list); plan (the walk, in run order) }.
     #>
-    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '')
+    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '', $NotAfterUtc = $null)
+    # r6 (pass 10 A5): -NotAfterUtc, the caller's absolute end (a [datetime]; anything else is no end): no spec read starts at or past it
+    $notAfterTicks = $(if ($NotAfterUtc -is [datetime]) { [long]$NotAfterUtc.ToUniversalTime().Ticks } else { [long]0 })
     if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
     $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
     $dvDir = Split-Path -Parent $setDir
@@ -3031,9 +3033,14 @@ function Get-DvLegSetPlan {
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the handle these bytes came through (specIdentity), so a caller that guards the file
         # (Invoke-VenueLeaseBatch.ps1's acceptance) knows WHICH file was judged here. The reader is VenueLegSpecPreflight.psm1's native type when it is loaded (both runners
         # import it); without it (this module alone) the read is the base's and the identity is '' (unknown, never a made-up one).
+        # r6 (pass 10 A5): and no open, identity query or buffer read starts at or past -NotAfterUtc (the run's deadline): DVE_LEGSET_DEADLINE, typed, instead
         $specIdentity = ''
         $nativeReader = 'VenueLegSpecNative' -as [type]
-        if ($null -ne $nativeReader) { $specBytes = $nativeReader::ReadWithIdentity($full, [ref]$specIdentity) } else { $specBytes = [IO.File]::ReadAllBytes($full) }
+        if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read '$ref'; nothing was planned" }
+        if ($null -ne $nativeReader) {
+            try { $specBytes = $nativeReader::ReadWithIdentity($full, $notAfterTicks, [ref]$specIdentity) }
+            catch { if ($_.Exception.InnerException -is [TimeoutException]) { throw "DVE_LEGSET_DEADLINE the run's deadline passed while the leg-set planner read '$ref' ($($_.Exception.InnerException.Message)); nothing was planned" }; throw }
+        } else { $specBytes = [IO.File]::ReadAllBytes($full) }
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)
         try { $specText = $specReader.ReadToEnd() } finally { $specReader.Dispose() }

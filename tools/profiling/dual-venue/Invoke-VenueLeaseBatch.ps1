@@ -986,7 +986,8 @@ function Get-InputOutputRefusal {
             $copyNames = (@($script:SheetCopyDirOutputLeafPatterns | Where-Object { $_ }).Count + @($script:DefaultStripDirOutputLeafPatterns | Where-Object { $_ }).Count) -gt 0
             # (r4: not once the pass holds an output it could not inspect: that answer is the pass's, fail closed, and the census would only spend the budget on it)
             # (r5 pass 9 A3: not in a -LegSet's inline re-check, $script:AcceptedCensusOff: its census ran on the bounded post-plan worker; the worker never sets it)
-            if (-not $script:AcceptedCensusOff -and -not $outputUnresolved -and ($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
+            # (r6 pass 10 A4: nor in the receipt guard, Test-ReceiptWriteSuppressed, which runs inline on the caller with no bound: the base ran no census there)
+            if (-not $script:AcceptedCensusOff -and -not $script:receiptGuardActive -and -not $outputUnresolved -and ($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
                 $eh = Get-GuardEndHit $g 'the accepted-identity census'; if ($eh) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild $eh) }   # (r4 pass 8 A6: the sticky answers, then the end hit)   # (r3 pass 7 A4)
                 # r4 (pass 8 A4, A8): a census read past the window is the no-answer end hit; any other census read that fails (a copy-zone file gone between its listing and its
                 # identity read, a folder that will not list) is an output that could not be inspected, OUTPUT_ZONE_UNRESOLVED, never the worker's generic LEG_PLAN_INVALID
@@ -1288,7 +1289,9 @@ function Invoke-InputGuard {
     # LOCATIONS, where an input is stays unknown: locationUnknown turns the write suppression on (Test-OpenOutputAlias, Stop-InputIsOutput), as a location that cannot be resolved
     # is refused (Get-RunDirOutputRefusal). r4 (key3 H3): a read that THROWS in the worker is a typed LEG_PLAN_INVALID refusal too, never a throw past the claim guard with the claim held.
     $gb = $script:guardBudget
-    if ($null -eq $gb) { return Get-InputOutputRefusal }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 10 A4): with no budget in force the pass runs inline on the caller with no bound, so the accepted-identity census (a listing
+    # of each copy folder, which this card added) is off there, as in the base; it runs only on a bounded pass
+    if ($null -eq $gb) { $censusWas = $script:AcceptedCensusOff; $script:AcceptedCensusOff = $true; try { return Get-InputOutputRefusal } finally { $script:AcceptedCensusOff = $censusWas } }
     $script:lastGuardSeam = $gb.seam
     $left = $gb.sec - $gb.clock.Elapsed.TotalSeconds
     # no room to read in (a short lease, no leg can start on it): the location checks still run, for the write suppression, inside 2 s (r4 adversary pass 2 A1: not 10, which ran
@@ -1334,7 +1337,11 @@ function Invoke-InputGuard {
         $vars['guardReadEndSec'] = $(if ($noRoom) { $gb.clock.Elapsed.TotalSeconds + [double]$bound } else { [double]$gb.sec })
         # r5 (pass 9 A6): the LAST statement before the launch samples BOTH clocks again, after every other check: a caller suspended after the relative floor above (or after
         # the absolute one) reaches here with under $script:GuardReadMinSec left on either clock, and no worker starts then
-        if ($null -ne $endUtc -and ((($gb.sec - $gb.clock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec) -or (($endUtc - (Get-GuardUtcNow)).TotalSeconds -lt $script:GuardReadMinSec))) {
+        # r6 (pass 10 A2): the UTC read FIRST and the budget's clock LAST (read again after the UTC read), so a caller suspended while the UTC read ran is seen on the budget's
+        # clock (it had been read before the UTC call, and a 3.1 s stall there launched at 121 s of 120)
+        $launchUtcLeft = $(if ($null -ne $endUtc) { ($endUtc - (Get-GuardUtcNow)).TotalSeconds } else { [double]::PositiveInfinity })
+        $launchRelLeft = $gb.sec - $gb.clock.Elapsed.TotalSeconds
+        if ($null -ne $endUtc -and ($launchRelLeft -lt $script:GuardReadMinSec -or $launchUtcLeft -lt $script:GuardReadMinSec)) {
             return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
                 why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left on its own clock or before its absolute end ($($endUtc.ToString('o'))) at its worker's launch, so no listing was started; nothing was claimed" }
         }
@@ -1345,7 +1352,9 @@ function Invoke-InputGuard {
         # $waitClock starts below is spent from the budget, never added after it (the answer is refused past the cutoff, after the $done line)
         $waitAtSec = $gb.clock.Elapsed.TotalSeconds
         # (its own later read of the clock can only shorten the wait: the cutoff below stays inside the budget's sec plus the grace)
-        $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec - $gb.clock.Elapsed.TotalSeconds) + 0.5 })
+        # r6 (pass 10 A1): the grace is inside the clamp: a caller paused past the budget got a fresh 0.5 s after the clamp to 0 (a 122.5 s cutoff for a 120 s budget). The
+        # cutoff ($waitAtSec plus this, read no earlier than $waitAtSec) is now at most max($waitAtSec, sec + 0.5), never later than the budget's end plus its grace.
+        $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec + 0.5 - $gb.clock.Elapsed.TotalSeconds) })
         # (r3 pass 6 A2: a caller already past the end plus the grace is granted no wait at all; it was max(0, end - now) + 0.5)
         if ($null -ne $endUtc) { $waitSec = [Math]::Min([double]$waitSec,[Math]::Max(0.0, ($endUtc - [DateTime]::UtcNow).TotalSeconds + 0.5)) }
         $waitCutSec = $waitAtSec + [double]$waitSec   # (r4 pass 8 A2)
@@ -2103,7 +2112,7 @@ if ($legPlanMode) {
     }
 } elseif ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
-    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
+    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline } catch { Stop-Usage $_.Exception.Message }   # (r6 pass 10 A5: the planner's reads stop at -DeadlineUtc)
     foreach ($e in $sp.plan) {
         Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)   # r6 (pass 9 A5): the file the leg-set planner judged (its own read's handle)
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does

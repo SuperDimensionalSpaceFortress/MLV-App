@@ -82,12 +82,22 @@ public static class VenueLegSpecNative {
     }
     // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5, DualVenueRunner.psm1 Get-DvLegSetPlan): File.ReadAllBytes's read (the same open: FileShare.Read), answering the
     // file identity of the very handle the bytes came through ("" off Windows), so the leg-set planner's judgment names the file it read, not one sampled by another open.
-    public static byte[] ReadWithIdentity(string path, out string identity) {
+    // r6 (pass 10 A5): notAfterTicks is the caller's absolute end (<= 0: none). No open, identity query or buffer read starts at or past it (TimeoutException), so a first
+    // open that returned past the end starts nothing more.
+    public static byte[] ReadWithIdentity(string path, long notAfterTicks, out string identity) {
         identity = "";
+        if (Past(notAfterTicks)) { throw new TimeoutException("the deadline passed before the read of '" + path + "' started"); }
         using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            if (Past(notAfterTicks)) { throw new TimeoutException("the open of '" + path + "' answered past the deadline"); }
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { identity = HandleKey(fs.SafeFileHandle, path); }
             MemoryStream ms = new MemoryStream();
-            fs.CopyTo(ms);
+            byte[] buf = new byte[81920];
+            while (true) {
+                if (Past(notAfterTicks)) { throw new TimeoutException("the read of '" + path + "' reached the deadline"); }
+                int n = fs.Read(buf, 0, buf.Length);
+                if (n <= 0) { break; }
+                ms.Write(buf, 0, n);
+            }
             return ms.ToArray();
         }
     }
