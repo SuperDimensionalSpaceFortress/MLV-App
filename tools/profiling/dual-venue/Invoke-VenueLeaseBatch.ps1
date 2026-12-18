@@ -628,7 +628,7 @@ function Remove-TrailingSeparator([string]$Path) {
 function Get-OutputZones {
     # The folders this run writes into: -RunDir, then the claim dir when it already exists (nothing can sit in one that does not). root = the PHYSICAL path.
     # r13: rootId / ownedIds are the zone's and each existing owned directory's file identity (Get-RunDirOutputRefusal fills them)
-    Wait-GuardReadSeam 'rundir'
+    if (-not $script:SheetZonesOnly) { Wait-GuardReadSeam 'rundir' }   # (r4: the seam stalls reads of -RunDir, which the copy-zone-only listing never makes)
     # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary pass 2 A1: the post-plan re-check, $script:SheetZonesOnly, lists the two copy zones alone and never opens -RunDir or the claim dir)
     # (r4 pass 8 A4: and no zone's read starts past a guard's read window: Test-GuardReadStart throws GUARD_END, typed by the caller)
     Test-GuardReadStart 'the resolution of the output zones'
@@ -958,18 +958,22 @@ function Get-InputOutputRefusal {
             # r4 (pass 8 A5): and the claim and open guards run it too, once the plan set the copy names: a copy alias of the ACCEPTED file that appears while the batch waits
             # (the input's path refilled meanwhile with a byte-identical one-link file) is refused there as the post-plan pass refuses it, never left to the leg's forced copy
             $copyNames = (@($script:SheetCopyDirOutputLeafPatterns | Where-Object { $_ }).Count + @($script:DefaultStripDirOutputLeafPatterns | Where-Object { $_ }).Count) -gt 0
-            if (($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
+            # (r4: not once the pass holds an output it could not inspect: that answer is the pass's, fail closed, and the census would only spend the budget on it)
+            if (-not $outputUnresolved -and ($script:SheetZonesOnly -or $copyNames) -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
                 $eh = Get-GuardEndHit $g 'the accepted-identity census'; if ($eh) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild $eh) }   # (r4 pass 8 A6: the sticky answers, then the end hit)   # (r3 pass 7 A4)
                 # r4 (pass 8 A4, A8): a census read past the window is the no-answer end hit; any other census read that fails (a copy-zone file gone between its listing and its
                 # identity read, a folder that will not list) is an output that could not be inspected, OUTPUT_ZONE_UNRESOLVED, never the worker's generic LEG_PLAN_INVALID
-                $acceptedAt = ''
-                try { $acceptedAt = Find-AcceptedIdentityInCopyZones ([string]$g.accepted.key) }
+                # (r4: the census lists the two copy zones ALONE, as the post-plan pass does: in a claim or open guard it never resolves -RunDir or the claim dir again, whose own
+                # answer for this pass, sticky in $outputUnresolved, stands; and an answer the pass already holds outranks a census failure)
+                $acceptedAt = ''; $sheetZonesWas = $script:SheetZonesOnly
+                try { $script:SheetZonesOnly = $true; $acceptedAt = Find-AcceptedIdentityInCopyZones ([string]$g.accepted.key) }
                 catch {
+                    if ($outputUnresolved) { return $outputUnresolved }
                     if ($_.Exception -is [TimeoutException] -and $_.Exception.Message.StartsWith('GUARD_END')) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the accepted-identity census' -Ended)) }
                     if ($script:guardProgress) { $script:guardProgress.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $($g.path)" }
                     return [pscustomobject]@{ kind = 'output'; input = $g.kind; item = $g.item; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $g.path; locationUnknown = ($null -ne $script:guardBudget)
                         why = "'$($g.path)' cannot be checked against the sheet/strip names this run copies to: a copy-folder entry could not be listed or identified ($($_.Exception.Message -replace '\s+', ' ')); outputs whose location is unknown are refused" }
-                }
+                } finally { $script:SheetZonesOnly = $sheetZonesWas }
                 if ($acceptedAt) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' was accepted as the file now at $acceptedAt" } }
             }
             continue
