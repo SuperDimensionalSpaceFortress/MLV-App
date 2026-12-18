@@ -273,33 +273,43 @@ function Write-Gate([string]$Line) {
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
 # that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
-# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 (the #1000 pass-7 A9 class): the line is appended in an existing file's BOM encoding (.NET's StreamReader detection, the one Add-Content,
-# Write-Gate's writer without a hard cutoff, uses; no mark or an empty file: UTF-8 with no BOM). [IO.File]::AppendAllText wrote UTF-8 into a UTF-16 gate.log, and the BOM-aware
-# reader (ConvertFrom-VenueGateLog) then missed the PROBE lines. r1 (adversary-5ce9bd15.json A1, A2): the file is opened read/write sharing READ only, as AppendAllText shared it, so
-# no other writer can open it between the mark read, the seek to the end and the write (Add-Content shared write, and a concurrent append could land at the same offset); a file
-# that cannot be opened for reading (a reader that shares write only, a write-only ACL) is appended exactly as the base did ([IO.File]::AppendAllText), so no line is lost to it.
-# r1 pass 2 (adversary-23a23a5b.json A1): only the first four bytes (the longest mark) are read, and a read that fails (another handle's byte-range lock over them) leaves UTF-8,
-# the base's bytes: a StreamReader over the file read a whole buffer, so a lock anywhere in its first 128 bytes threw past the fallback and the line was lost, where the base wrote at the end.
-# r2 (adversary-7eeef4f1.json A2): the file is opened ONCE, exactly as [IO.File]::AppendAllText opens it (FileMode.Append, FileAccess.Write, FileShare.Read), so the append succeeds
-# and fails on the same holders as the base's; there is no second write open, so a holder released between two opens can no longer let a fallback write UTF-8 unsampled. The mark is
-# then read through a separate READ handle (sharing ReadWrite and Delete, so the held write handle admits it; that handle denies write and delete to everyone else, so nobody can
-# change the bytes in between); a read that fails (a reader sharing write only, a write-only ACL, a lock over bytes 0..3) leaves UTF-8, the base's bytes, and loses no line.
-# r2 (A1): that read handle is UNBUFFERED (bufferSize 1), so it reads bytes 0..3 only: the default 4096-byte buffer read on past the mark into another handle's byte-range lock.
-# r2 (A4): a new or empty file (the write handle's append position is 0, known from the open with no further I/O) has no mark, so it is not read at all; any other extra I/O is one
-# open and one read of at most four bytes, the same open-and-read Add-Content (Write-Gate's base writer without a hard cutoff) makes on every line it appends.
-# r2 pass 4 (adversary-2267c3be.json A4): the mark is ONE Read of at most four bytes (a file shorter than that answers with what it holds; no second Read at the end of the file).
-# r2 pass 4 (A2): the caller passes its hard cutoff as a MONOTONIC Stopwatch timestamp ($readBy, rounded down, so a read is started only while Get-WaitNowUtc is still before the cutoff),
-# and the read handle is neither opened nor read once it has passed: the line then gets UTF-8, the base's bytes, and the mark read starts no share I/O after the cutoff.
-$script:GateLogAppender = { param($path, $text, $readBy) $fs = [IO.FileStream]::new($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read); try { $enc = [Text.UTF8Encoding]::new($false); if ($fs.Position -gt 0 -and ($null -eq $readBy -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy)) { $rs = $null; try { $rs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1); $p = [byte[]]::new(4); $n = 0; if ($null -eq $readBy -or [Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy) { $n = $rs.Read($p, 0, 4) }; if ($n -gt 0) { $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($p, 0, $n), $enc, $true); [void]$sr.Peek(); $enc = $sr.CurrentEncoding } } catch { $enc = [Text.UTF8Encoding]::new($false) } finally { if ($null -ne $rs) { $rs.Dispose() } } }; $b = $enc.GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() } }
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 (the #1000 pass-7 A9 class): [IO.File]::AppendAllText writes UTF-8, so an append to a UTF-16 gate.log mixed encodings and the BOM-aware reader
+# (ConvertFrom-VenueGateLog) then missed the PROBE lines. Without a hard cutoff Write-Gate's Add-Content keeps the file's encoding itself. With one, r3 (adversary-a78f1c4b.json A1, A2,
+# A3): r1 and r2 read the file's mark on EVERY append, through a second open by name, and that per-line read was the defect class: it could sample a different file than the one the
+# write handle held (A1), it added share latency to the PROBE append that turned a QUIET just before the cutoff into GATE_CUTOFF (A2), and it was new share I/O next to the cutoff
+# (A3). So the appender is the base's own call again, byte for byte, and the mark is read ONCE, at startup (Test-GateLogMarkByHardCutoff below): a log that already starts with a
+# non-UTF-8 mark (UTF-16 or UTF-32) is GIVEN UP for the run (its lines go to stdout only, as after a stalled append, with one stderr note), so the log never holds two encodings;
+# any other log (none yet, empty, no mark, a UTF-8 mark, a mark that cannot be read) is appended exactly as the base did. Exit codes and stdout are unchanged in every case.
+$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
+# The startup mark read (r3), on the gate-log worker runspace and waited for only until the cutoff, as an append is. It is one unbuffered open (bufferSize 1, sharing ReadWrite and
+# Delete, so it never blocks another writer) and ONE Read of at most four bytes (the longest mark; adversary-7eeef4f1.json A1 and adversary-2267c3be.json A4: no buffered read past
+# the mark into another handle's byte-range lock, no second Read at the end of a short file). The caller passes its hard cutoff as a MONOTONIC Stopwatch timestamp ($readBy, rounded
+# down): the open and the read are each started only while it is still ahead (adversary-2267c3be.json A2). It answers '' (append as the base) or the mark's encoding name (give up).
+$script:GateLogMarkReader = { param($path, $readBy) $name = ''; $rs = $null; try { if ([Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy) { $rs = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1); $p = [byte[]]::new(4); $n = 0; if ([Diagnostics.Stopwatch]::GetTimestamp() -lt $readBy) { $n = $rs.Read($p, 0, 4) }; if ($n -gt 0) { $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($p, 0, $n), [Text.UTF8Encoding]::new($false), $true); [void]$sr.Peek(); if ($sr.CurrentEncoding.CodePage -ne 65001) { $name = [string]$sr.CurrentEncoding.WebName } } } } catch { $name = '' } finally { if ($null -ne $rs) { $rs.Dispose() } }; $name }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
+function Test-GateLogMarkByHardCutoff {
+    try {
+        if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
+        $ps = $script:GateLogPs
+        $ps.Commands.Clear(); $ps.Streams.Error.Clear()
+        [void]$ps.AddScript($script:GateLogMarkReader.ToString()).AddArgument($GateLog).AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))
+        # asked AFTER the runspace is prepared and immediately before it is launched (the LEGS-2 r1 rule the append keeps): past the cutoff nothing is read and the log is given up
+        if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }
+        $h = $ps.BeginInvoke()
+        $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
+        if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }
+        $mark = [string](@($ps.EndInvoke($h)) | Select-Object -Last 1)
+        if ($mark) { $script:GateLogGivenUp = $true; try { [Console]::Error.WriteLine("GATELOG_NOT_UTF8 -GateLog '$GateLog' starts with a $mark mark; with a hard cutoff the log is appended in UTF-8 only, so this run's lines go to stdout only and the log keeps its encoding") } catch { } }
+    } catch { try { [Console]::Error.WriteLine("gate log mark not read: $($_.Exception.Message)") } catch { } }
+}
 function Add-GateLogLineByHardCutoff([string]$Line) {
     if ($script:GateLogGivenUp) { return }
     try {
         if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
         $ps = $script:GateLogPs
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
-        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine).AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))
+        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
         # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
         # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
         if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }
@@ -423,6 +433,8 @@ function Test-HardCutoffPassed { $null -ne $hardCutoff -and (Get-WaitNowUtc) -ge
 # the startup ask: an expired -HardCutoffUtc/-HardCutoffTs creates nothing and reads nothing (GATE_CUTOFF phase=startup, exit 3, stdout only)
 if (Test-HardCutoffPassed) { Write-GateRefusal "GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=startup: the caller's -HardCutoffUtc/-HardCutoffTs had passed before the work dir was created, nothing created, read or submitted"; exit 3 }
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r3: the gate log's mark, read once before its first line (a non-UTF-8 log is given up; see $script:GateLogMarkReader)
+if ($GateLog -and $null -ne $hardCutoff) { Test-GateLogMarkByHardCutoff }
 # r8 (adversary-0058c874.json A1): the asks above all sit BEFORE the probe's answer is logged, and the PROBE / raw / percore / FOREIGN_FLOOR log writes can stall (a UNC -GateLog), so a verdict
 # was printed and exited past -HardCutoffUtc/-HardCutoffTs. This is the hard-cutoff half of Test-WaitCutoffRefusesProbe (the soft -WaitUntil* cutoff never refuses a reading already taken: the
 # first probe is the caller's own dispatch), asked as the last statement before any verdict line is printed: past it nothing is published, GATE_CUTOFF, exit 3 (the GATE_BUSY code every

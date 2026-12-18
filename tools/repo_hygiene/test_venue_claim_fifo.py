@@ -2025,15 +2025,19 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     APPEND_STALL = ("if ($env:WVQ_APPEND_STALL_PATTERN -and $text -match $env:WVQ_APPEND_STALL_PATTERN) { $ms = ([DateTimeOffset]::Parse($env:WVQ_STALL_UNTIL, "
                     "[Globalization.CultureInfo]::InvariantCulture).UtcDateTime - [DateTime]::UtcNow).TotalMilliseconds; if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) } }; ")
     APPENDER_ANCHOR = "$script:GateLogAppender = { param($path, $text) "
-    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r2 pass 4 (adversary-2267c3be.json A2): the appender takes the caller's cutoff as a third parameter
-    APPENDER_ANCHOR_R2 = "$script:GateLogAppender = { param($path, $text, $readBy) "
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r3: the startup mark read's own stall seam (WVQ_MARK_STALL_UNTIL), on the same worker runspace as the append
+    MARK_READER_ANCHOR = "$script:GateLogMarkReader = { param($path, $readBy) "
+    MARK_STALL = ("if ($env:WVQ_MARK_STALL_UNTIL) { $ms = ([DateTimeOffset]::Parse($env:WVQ_MARK_STALL_UNTIL, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime - "
+                  "[DateTime]::UtcNow).TotalMilliseconds; if ($ms -gt 0) { Start-Sleep -Milliseconds ([int]$ms) } }; ")
 
     def append_stall_tree(self, name: str, steps: list[dict]) -> tuple[Path, Path]:
         text = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
-        anchor = next((a for a in (self.APPENDER_ANCHOR_R2, self.APPENDER_ANCHOR) if a in text), None)
-        if anchor is not None:
-            self.assertEqual(text.count(anchor), 1)
-            text = text.replace(anchor, anchor + self.APPEND_STALL)
+        if self.MARK_READER_ANCHOR in text:
+            self.assertEqual(text.count(self.MARK_READER_ANCHOR), 1)
+            text = text.replace(self.MARK_READER_ANCHOR, self.MARK_READER_ANCHOR + self.MARK_STALL)
+        if self.APPENDER_ANCHOR in text:
+            self.assertEqual(text.count(self.APPENDER_ANCHOR), 1)
+            text = text.replace(self.APPENDER_ANCHOR, self.APPENDER_ANCHOR + self.APPEND_STALL)
         else:
             self.assertEqual(text.count(self.LOCK_AFTER_ANCHOR), 1)
             text = text.replace(self.LOCK_AFTER_ANCHOR, "    if ($GateLog) { $text = $Line; " + self.APPEND_STALL + "$Line | Add-Content -LiteralPath $GateLog }\n")
@@ -2131,6 +2135,9 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     # $hasDeadline) then held mixed encodings, and the BOM-aware reader
     # (ConvertFrom-VenueGateLog, ReadAllLines) missed the probe's PROBE line. The real script beside the fake um-run, each BOM shape, with and without a hard cutoff: the file keeps
     # its BOM, decodes whole in its own codec, and the module's reader finds the one PROBE record.
+    # r3 (adversary-a78f1c4b.json A1, A2, A3): with a hard cutoff the per-line mark read is gone (the appender is the base's AppendAllText again) and the mark is read once at
+    # startup: a UTF-16 log is then GIVEN UP for the run, so its bytes stay exactly the seed (one encoding, the PRIOR line still readable), stdout and the exit are unchanged
+    # (QUIET, exit 0), and stderr names GATELOG_NOT_UTF8. A UTF-8 log (with or without a BOM) gets the PROBE line exactly as the base appended it.
     def test_encoding_preserve_1_a_gate_log_append_keeps_the_files_encoding_with_or_without_a_hard_cutoff(self) -> None:
         cases = (("utf-16-le-bom", "utf-16-le", b"\xff\xfe"), ("utf-16-be-bom", "utf-16-be", b"\xfe\xff"), ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("utf-8-no-bom", "utf-8", b""))
         quiet, _root = self.fake_umrun_tree("encoding-preserve", [{"samples": [1, 1, 1]}])
@@ -2148,11 +2155,19 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                     argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
                             "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
                             "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", *extra]
-                    text, hung = self.run_reaped(subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), 120)
+                    p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    text, hung = self.run_reaped(p, 120)
                     self.assertFalse(hung, text)
+                    self.assertEqual(p.returncode, 0, text)
                     self.assertRegex(text, r"(?m)^QUIET mean=", text)
                     raw = log.read_bytes()
                     self.assertTrue(raw.startswith(bom), raw[:8])
+                    if cut == "hard-cutoff" and codec != "utf-8":
+                        self.assertEqual(raw, bom + "PRIOR é line\r\n".encode(codec), f"r3: a non-UTF-8 log under a hard cutoff is given up, never appended: {raw[:200]!r}")
+                        self.assertRegex(text, r"(?m)^GATELOG_NOT_UTF8 -GateLog '", text)
+                        self.assertRegex(text, r"(?m)^PROBE venue-quiet-probe-", "the PROBE line is still on stdout")
+                        continue
+                    self.assertNotIn("GATELOG_NOT_UTF8", text)
                     # r1 pass 2 (adversary-23a23a5b.json A3): the whole file decodes STRICTLY in its own codec (a mixed file can fail here, and the reader rows below catch the rest)
                     try:
                         decoded = raw[len(bom):].decode(codec)
@@ -2212,153 +2227,193 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         self.assertEqual(raw3, b"\xef\xbb\xbfPRIOR " + b"x" * 160 + b"\r\nPROBE venue-quiet-probe-20261217T180000004Z\r\n", raw3[-80:])
 
     @staticmethod
-    def _lift_gate_log_appender() -> str:
+    def _lift_quiet_line(prefix: str) -> str:
         src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
-        appender = [l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")]
-        assert len(appender) == 1, appender
-        return appender[0]
+        found = [l for l in src.splitlines() if l.startswith(prefix)]
+        assert len(found) == 1, (prefix, found)
+        return found[0]
 
-    # r2 (adversary-7eeef4f1.json A1, introduced by 7eeef4f1): the 4-byte mark read went through a FileStream with the default 4096-byte buffer, so Read() filled the buffer, ran into
-    # another handle's byte-range lock past the mark (offset 32), threw, and the UTF-8 fallback wrote UTF-8 bytes into a UTF-16LE log (the reader then finds no PROBE record). The
-    # appender must read bytes 0..3 only: the line lands in the file's own UTF-16LE, each lock offset past the mark, and a lock OVER the mark leaves the base's UTF-8 bytes.
+    def _run_mark_reader(self, calls: list[str]) -> list[str]:
+        """Each call is a PowerShell expression of the mark reader's two arguments ('<path>', <readBy>); returns what the reader answered for each (JSON, '' kept)."""
+        reader = self._lift_quiet_line("$script:GateLogMarkReader = ")
+        lines = ["$ErrorActionPreference = 'Stop'", reader, "$f = [double][Diagnostics.Stopwatch]::Frequency", "$res = [Collections.Generic.List[string]]::new()"]
+        lines += [f"$res.Add([string](& $script:GateLogMarkReader {c}))" for c in calls]
+        lines.append("ConvertTo-Json -Compress -InputObject @($res)")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout.strip().splitlines()[-1])
+        return [got] if isinstance(got, str) else list(got)
+
+    FAR = "[long]::MaxValue"
+
+    # r2 (adversary-7eeef4f1.json A1), carried to r3's startup mark read: a buffered 4-byte read filled a 4096-byte buffer and ran into another handle's byte-range lock past the
+    # mark. The reader reads bytes 0..3 only: with a lock at each offset past the mark of a UTF-16LE log it still answers utf-16 (the log is given up, never appended in UTF-8), and a
+    # lock OVER the mark (the mark cannot be read) answers '' (the base's append). The reader is held with a lock for each row by a separate pwsh-side handle.
     def test_encoding_preserve_1_r2_a1_a_lock_past_the_mark_keeps_the_files_encoding(self) -> None:
-        appender = self._lift_gate_log_appender()
-        line = "PROBE venue-quiet-probe-20261218T010000001Z\r\n"
         seed = b"\xff\xfe" + ("PRIOR " + "x" * 160 + "\r\n").encode("utf-16-le")
-        # (lock offset, lock length, expected codec of the appended line): past the mark the file's own codec; over any of bytes 0..3 the base's UTF-8 (the mark cannot be read)
-        rows = [(off, 1, "utf-16-le") for off in (4, 5, 8, 32, 100, 200, len(seed) - 1)] + [(0, 1, "utf-8"), (2, 1, "utf-8"), (3, 1, "utf-8"), (0, len(seed), "utf-8")]
-        for off, ln, codec in rows:
+        rows = [(off, 1, "utf-16") for off in (4, 5, 8, 32, 100, 200, len(seed) - 1)] + [(0, 1, ""), (2, 1, ""), (3, 1, ""), (0, len(seed), "")]
+        reader = self._lift_quiet_line("$script:GateLogMarkReader = ")
+        for off, ln, want in rows:
             with self.subTest(lock_offset=off, lock_length=ln):
-                log = self.case / f"gate-r2-a1-{off}-{ln}.log"
+                log = self.case / f"gate-r3-a1-{off}-{ln}.log"
                 log.write_bytes(seed)
                 lp = ps_quote(log)
                 script = (
-                    "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
+                    "$ErrorActionPreference = 'Stop'\n" + reader + "\n"
                     f"$h = [IO.FileStream]::new('{lp}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $h.Lock({off}, {ln})\n"
-                    f"$r = try {{ & $script:GateLogAppender '{lp}' \"{line[:-2]}`r`n\"; 'ok' }} catch {{ 'failed: ' + $_.Exception.Message }}\n"
+                    f"$r = try {{ 'ok:' + [string](& $script:GateLogMarkReader '{lp}' {self.FAR}) }} catch {{ 'failed: ' + $_.Exception.Message }}\n"
                     f"$h.Unlock({off}, {ln}); $h.Dispose(); $r\n"
                 )
                 out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-                self.assertEqual(out.stdout.strip().splitlines()[-1], "ok", out.stdout + out.stderr)
-                raw = log.read_bytes()
-                self.assertEqual(raw, seed + line.encode(codec), f"lock at {off}+{ln}: expected the line in {codec}, got tail {raw[-100:]!r}")
+                self.assertEqual(out.stdout.strip().splitlines()[-1], "ok:" + want, f"lock at {off}+{ln}: {out.stdout + out.stderr}")
+                self.assertEqual(log.read_bytes(), seed, "the mark read never writes")
 
-    # r2 (adversary-7eeef4f1.json A2, introduced by 7eeef4f1): the appender opened read/write and, when that failed, fell back to a SECOND open ([IO.File]::AppendAllText); a writer
-    # released between the two let the fallback append UTF-8 without sampling the mark, where the base's one open failed with the holder present. A race between two opens has no
-    # deterministic seam, so the window is closed by construction and pinned two ways. (1) Shape: the appender holds exactly ONE write-capable open, with AppendAllText's own
-    # parameters (FileMode.Append, FileAccess.Write, FileShare.Read), and no AppendAllText or other write route in a catch. (2) Differential: for every holder shape, held for the
-    # whole call, the appender succeeds or fails exactly when [IO.File]::AppendAllText (the base) does, on a UTF-8 BOM and on a UTF-16LE log; a failed append leaves the bytes untouched.
-    def test_encoding_preserve_1_r2_a2_one_open_with_the_bases_success_and_failure_set(self) -> None:
-        appender = self._lift_gate_log_appender()
-        self.assertNotIn("AppendAllText", appender, appender)
-        self.assertEqual(len(re.findall(r"\[IO\.FileAccess\]::(?:Write|ReadWrite)\b", appender)), 1, appender)
-        self.assertIn("[IO.FileStream]::new($path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)", appender, appender)
-        self.assertNotRegex(appender, r"\[IO\.File\]::(?:Write|Append|Open|Create)", appender)
-        holders = [("none", None, None), ("r-shR", "Read", "Read"), ("r-shRW", "Read", "ReadWrite"), ("r-shW", "Read", "Write"), ("r-shRWD", "Read", "ReadWrite, Delete"),
-                   ("w-shRW", "Write", "ReadWrite"), ("w-shR", "Write", "Read"), ("rw-shRW", "ReadWrite", "ReadWrite"), ("r-shNone", "Read", "None"), ("r-shD", "Read", "Delete")]
-        seeds = {"utf8bom": (b"\xef\xbb\xbf" + "PRIOR é\r\n".encode("utf-8"), "utf-8"), "utf16le": (b"\xff\xfe" + "PRIOR é\r\n".encode("utf-16-le"), "utf-16-le")}
-        line = "PROBE venue-quiet-probe-20261218T010000002Z\r\n"
-        for sname, (seed, codec) in seeds.items():
-            for hname, acc, share in holders:
-                with self.subTest(seed=sname, holder=hname):
-                    paths = {}
-                    for who in ("base", "new"):
-                        p = self.case / f"gate-r2-a2-{sname}-{hname}-{who}.log"
-                        p.write_bytes(seed)
-                        paths[who] = ps_quote(p)
-                    hold = "" if acc is None else f"$h = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::{acc}, [IO.FileShare]'{share}')\n"
-                    free = "" if acc is None else "$h.Dispose()\n"
-                    script = (
-                        "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
-                        f"$line = \"{line[:-2]}`r`n\"\n"
-                        f"$p = '{paths['base']}'\n" + hold +
-                        "$rb = try { [IO.File]::AppendAllText($p, $line); 'ok' } catch { 'failed' }\n" + free +
-                        f"$p = '{paths['new']}'\n" + hold +
-                        "$rn = try { & $script:GateLogAppender $p $line; 'ok' } catch { 'failed' }\n" + free +
-                        "ConvertTo-Json -Compress -InputObject ([ordered]@{ base = $rb; new = $rn })\n"
-                    )
-                    out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-                    self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-                    got = json.loads(out.stdout.strip().splitlines()[-1])
-                    self.assertEqual(got["new"], got["base"], f"the appender's success/failure differs from AppendAllText's with holder {hname}: {got}")
-                    raw = (self.case / f"gate-r2-a2-{sname}-{hname}-new.log").read_bytes()
-                    if got["new"] == "failed":
-                        self.assertEqual(raw, seed, raw[-60:])
-                    elif share is not None and "Read" not in share.split(", ") and "ReadWrite" not in share.split(", "):
-                        self.assertIn(raw, (seed + line.encode(codec), seed + line.encode("utf-8")), raw[-60:])
-                    else:
-                        self.assertEqual(raw, seed + line.encode(codec), f"holder {hname}: the line is not in the file's own encoding: {raw[-80:]!r}")
+    # r3 (adversary-a78f1c4b.json A1, A2, A3, all introduced at :293 by the per-line mark read): the hard-cutoff appender is the BASE's call again, byte for byte, so each gate-log
+    # line costs exactly the base's I/O (one AppendAllText: A2's PROBE append latency and A3's new share op near the cutoff are gone) and the appended bytes never depend on a
+    # second open by name (A1: a retarget between two opens can no longer pick the encoding; the bytes are the base's UTF-8 whatever the name points to). Pinned by the shape:
+    # the appender literal and its one launch, with no mark argument; and the mark read is a separate literal, called from ONE place, once, at startup (after the startup ask
+    # and the work dir, before any gate-log line), never from the appender or Write-Gate.
+    def test_encoding_preserve_1_r3_the_hard_cutoff_append_is_the_base_call(self) -> None:
+        self.assertEqual(self._lift_quiet_line("$script:GateLogAppender = "), "$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }")
+        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = src[src.index("function Add-GateLogLineByHardCutoff"):]
+        fn = fn[:fn.index("\n}\n") + 3]
+        self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)\n", fn, fn)
+        self.assertNotIn("GetTimestamp", fn, fn)
+        wg = src[src.index("function Write-Gate("):]
+        wg = wg[:wg.index("\n}\n") + 3]
+        self.assertNotIn("GateLogMark", wg, wg)
+        calls = [m.start() for m in re.finditer(r"(?m)^if \(\$GateLog -and \$null -ne \$hardCutoff\) \{ Test-GateLogMarkByHardCutoff \}$", src)]
+        self.assertEqual(len(calls), 1, "the mark is read from exactly one top-level call")
+        self.assertEqual(len(re.findall(r"\bTest-GateLogMarkByHardCutoff\b", src)), 2, "one definition and one call")
+        startup_ask = src.index("if (Test-HardCutoffPassed) { Write-GateRefusal \"GATE_CUTOFF quiet-probe $Venue waitedSec=$([int]((Get-WaitNowUtc) - $t0).TotalSeconds) phase=startup")
+        workdir = src.index("New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null")
+        first_gate_line = src.index("\nwhile ($true) {\n    Wait-QueueGate 'quiet-probe'")
+        self.assertLess(startup_ask, workdir)
+        self.assertLess(workdir, calls[0])
+        self.assertLess(calls[0], first_gate_line)
+        # the launcher is the append's bounded pattern: asked after preparing and before launching, waited for only until the cutoff, given up (and stopped) past it
+        mk = src[src.index("function Test-GateLogMarkByHardCutoff"):]
+        mk = mk[:mk.index("\n}\n") + 3]
+        self.assertIn(".AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))", mk, mk)
+        ask, launch, wait = mk.index("if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }"), mk.index("$ps.BeginInvoke()"), mk.index("$h.AsyncWaitHandle.WaitOne(")
+        self.assertLess(ask, launch)
+        self.assertLess(launch, wait)
+        self.assertIn("{ $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }", mk, mk)
 
-    # r2 (adversary-7eeef4f1.json A4): a new or empty gate log has no mark, so the appender reads nothing (no second open): the read handle is opened only when the write handle's
-    # append position (known from the open, no further I/O) is past 0, and it is the one unbuffered handle. A skipped read and a read of zero bytes give the same bytes, so the gate
-    # is pinned by its shape, and the bytes by a new file and an empty file: each gets UTF-8 with no BOM, as the base wrote.
-    def test_encoding_preserve_1_r2_a4_a_new_or_empty_log_is_not_read(self) -> None:
-        appender = self._lift_gate_log_appender()
-        self.assertRegex(appender, r"if \(\$fs\.Position -gt 0 -and [^{]*\) \{ \$rs = \$null; try \{ \$rs = \[IO\.FileStream\]::new\(", appender)
-        self.assertRegex(appender, r"\[IO\.FileStream\]::new\(\$path, \[IO\.FileMode\]::Open, \[IO\.FileAccess\]::Read, \(\[IO\.FileShare\]::ReadWrite -bor \[IO\.FileShare\]::Delete\), 1\)", appender)
-        new_log, empty_log = self.case / "gate-r2-a4-new.log", self.case / "gate-r2-a4-empty.log"
-        empty_log.write_bytes(b"")
-        script = (
-            "$ErrorActionPreference = 'Stop'\n" + appender + "\n"
-            f"& $script:GateLogAppender '{ps_quote(new_log)}' \"PROBE é`r`n\"; & $script:GateLogAppender '{ps_quote(empty_log)}' \"PROBE é`r`n\"; 'ok'\n"
-        )
-        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        self.assertEqual(new_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
-        self.assertEqual(empty_log.read_bytes(), "PROBE é\r\n".encode("utf-8"))
-
-    # r2 pass 4 (adversary-2267c3be.json A4, introduced by 2267c3be): the mark read looped until four bytes, so a log of exactly EF BB BF (three bytes) took a second Read at the
-    # end of the file. The mark is ONE Read call: pinned by its shape (one .Read( in the appender, no loop), and by the bytes for every log shorter than, equal to and longer than
-    # the mark (each BOM prefix length 1..4 of each mark, and an exact mark): the line lands in the encoding .NET's StreamReader detects from those bytes.
-    def test_encoding_preserve_1_r2_pass4_a4_the_mark_is_one_read(self) -> None:
-        appender = self._lift_gate_log_appender()
-        self.assertEqual(appender.count(".Read("), 1, appender)
-        self.assertNotRegex(appender, r"\bwhile\b|\bfor\b|\bdo\s*\{", appender)
-        line = "PROBE é\r\n"
-        rows = {"utf8bom-exact": (b"\xef\xbb\xbf", "utf-8"), "utf16le-exact": (b"\xff\xfe", "utf-16-le"), "utf16be-exact": (b"\xfe\xff", "utf-16-be"),
-                "utf8bom-1": (b"\xef", "utf-8"), "utf8bom-2": (b"\xef\xbb", "utf-8"), "plain-1": (b"P", "utf-8"), "plain-3": (b"PRI", "utf-8"),
-                "utf16le-text": (b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"), "utf-16-le"), "utf8bom-text": (b"\xef\xbb\xbf" + "PRIOR\r\n".encode("utf-8"), "utf-8")}
-        for name, (seed, codec) in rows.items():
-            with self.subTest(seed=name):
-                log = self.case / f"gate-r2p4-a4-{name}.log"
+    # r3 (A2's own input): an existing UTF-8 log and a hard cutoff, the real script beside the fake um-run: the run's gate-log I/O under a hard cutoff is the base's per line, so the
+    # log ends as the seed plus each stdout line the base would have appended, in UTF-8, and the startup mark read leaves no trace (no note, no extra bytes). A UTF-8 log with a
+    # BOM keeps its BOM (the base's AppendAllText does not write one).
+    def test_encoding_preserve_1_r3_a_utf8_log_gets_exactly_the_bases_lines_under_a_hard_cutoff(self) -> None:
+        quiet, _root = self.fake_umrun_tree("encoding-preserve-r3-utf8", [{"samples": [1, 1, 1]}])
+        for label, bom in (("bom", b"\xef\xbb\xbf"), ("no-bom", b"")):
+            with self.subTest(encoding=label):
+                share = self.case / f"share-r3-utf8-{label}"
+                (share / "inbox").mkdir(parents=True)
+                (share / "running").mkdir()
+                work = self.case / f"quiet-work-r3-utf8-{label}"
+                work.mkdir()
+                log = work / "gate.log"
+                seed = bom + "PRIOR é line\r\n".encode("utf-8")
                 log.write_bytes(seed)
-                script = "$ErrorActionPreference = 'Stop'\n" + appender + "\n" + f"& $script:GateLogAppender '{ps_quote(log)}' \"PROBE é`r`n\"; 'ok'\n"
-                out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-                self.assertEqual(log.read_bytes(), seed + line.encode(codec), name)
+                argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
+                        "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1",
+                        "-ReadAttempts", "1", "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=150))]
+                p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                out, err = p.communicate(timeout=120)
+                self.assertEqual(p.returncode, 0, out + err)
+                self.assertNotIn("GATELOG_NOT_UTF8", err)
+                self.assertNotIn("gate log mark not read", err)
+                raw = log.read_bytes()
+                self.assertTrue(raw.startswith(seed), raw[:40])
+                appended = raw[len(seed):].decode("utf-8").splitlines()
+                printed = [l for l in out.splitlines() if l]
+                self.assertEqual(appended, printed, "the log holds exactly the base's appends of the printed lines")
+                self.assertTrue(any(l.startswith("PROBE venue-quiet-probe-") for l in appended), appended)
 
-    # r2 pass 4 (adversary-2267c3be.json A2, introduced by 2267c3be): the worker opened and read the mark with no cutoff input, so a write open that returned just after the cutoff
-    # was followed by NEW share I/O (the read open) after it. The caller now passes the cutoff as a monotonic Stopwatch timestamp ($readBy); the read handle is opened, and read,
-    # only while GetTimestamp() is before it, else the line gets UTF-8 (the base's bytes). Sweep (TIMING-BOUND-SWEEP): $readBy from 2 s in the past to 2 s in the future, in 50 ms
-    # steps relative to the call, plus the bound itself (0 and Int64.MaxValue), on a UTF-16LE log: every past or present $readBy gives UTF-8 with no read (no read handle: a holder
-    # that denies READ sharing would otherwise not matter, so the bytes are the observable), every future one past the call's own duration gives UTF-16LE. The future side is set
-    # far enough past the call (>= 1 s; the call itself takes well under that) to be deterministic, and the past side is all deterministic. Plus the caller's wiring: the third
-    # argument is the hard cutoff converted with Floor (never later than Get-WaitNowUtc's cutoff).
+    # r3 (A3's class at the new step): the startup mark read runs on the gate-log worker and is waited for only until the cutoff, like an append. Its own stall seam holds it from the
+    # start until 30 s past a cutoff 4 s out: the caller must return within 6 s of the cutoff, exit 3, with no probe submitted and no verdict, and the log (given up) untouched.
+    def test_encoding_preserve_1_r3_a_stalled_mark_read_never_holds_the_caller_past_the_hard_cutoff(self) -> None:
+        share = self.case / "share-r3-mark-stall"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        quiet, root = self.append_stall_tree("r3-mark-stall", [{"samples": [1, 1, 1]}])
+        work = self.case / "quiet-work-r3-mark-stall"
+        work.mkdir()
+        log = work / "gate.log"
+        seed = "PRIOR line\r\n".encode("utf-8")
+        log.write_bytes(seed)
+        cutoff = (datetime.now(timezone.utc) + timedelta(seconds=8)).replace(microsecond=0)
+        argv = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(quiet), "-Venue", "bachelor", "-WorkDir", str(work), "-GateLog", str(log),
+                "-AgentShare", str(share), "-AllowShareOverride", "-MaxWaitSec", "240", "-MaxGateSec", "240", "-GatePollSec", "1", "-RecheckSec", "1", "-ReadAttempts", "1",
+                "-ReadBackoffSec", "0", "-ForeignFloorProbes", "0", "-HardCutoffUtc", utc_iso(cutoff)]
+        env = {**os.environ, "WVQ_MARK_STALL_UNTIL": (cutoff + timedelta(seconds=30)).isoformat()}
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        text, hung = self.run_reaped(p, 120)
+        ended = datetime.now(timezone.utc)
+        self.assertFalse(hung, text)
+        self.assertLess(ended, cutoff + timedelta(seconds=6), f"the startup mark read held the caller past the hard cutoff: ended {ended.isoformat()} cutoff {cutoff.isoformat()} {text}")
+        self.assertEqual(p.returncode, 3, text)
+        self.assertRegex(text, r"(?m)^GATE_CUTOFF quiet-probe bachelor ", text)
+        self.assertNotIn("phase=startup", text, "the run must reach the mark read (not refused at the startup ask) for this row to test it")
+        self.assertNotRegex(text, r"(?m)^(QUIET|COOLDOWN_UNMET) mean=|^VENUE_QUIET_UNKNOWN ", text)
+        self.assertEqual(self.umrun_call_starts(root), [], text)
+        self.assertEqual(log.read_bytes(), seed, "a log whose mark read was given up gets no line")
+
+    # r2 (adversary-7eeef4f1.json A4), carried to r3: a missing or empty log has no mark and answers '' (the base's append, which creates it in UTF-8), and no read fails the run.
+    def test_encoding_preserve_1_r2_a4_a_new_or_empty_log_is_not_read(self) -> None:
+        new_log, empty_log = self.case / "gate-r3-a4-new.log", self.case / "gate-r3-a4-empty.log"
+        empty_log.write_bytes(b"")
+        got = self._run_mark_reader([f"'{ps_quote(new_log)}' {self.FAR}", f"'{ps_quote(empty_log)}' {self.FAR}"])
+        self.assertEqual(got, ["", ""])
+        self.assertFalse(new_log.exists(), "the mark read never creates the log")
+        self.assertEqual(empty_log.read_bytes(), b"")
+
+    # r2 pass 4 (adversary-2267c3be.json A4), carried to r3: the mark is ONE Read call (one .Read( in the reader, no loop) through ONE unbuffered handle, and for every log shorter
+    # than, equal to and longer than each mark the answer is what .NET's StreamReader detects from those bytes: '' for UTF-8 (with or without a BOM, or a partial UTF-8 BOM),
+    # the WebName for UTF-16LE/BE and UTF-32LE/BE (each such log is given up).
+    def test_encoding_preserve_1_r2_pass4_a4_the_mark_is_one_read(self) -> None:
+        reader = self._lift_quiet_line("$script:GateLogMarkReader = ")
+        self.assertEqual(reader.count(".Read("), 1, reader)
+        self.assertEqual(reader.count("[IO.FileStream]::new("), 1, reader)
+        self.assertIn("[IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 1)", reader)
+        self.assertNotRegex(reader, r"\bwhile\b|\bfor\b|\bdo\s*\{|AppendAllText|FileAccess\]::(?:Write|ReadWrite)", reader)
+        rows = {"utf8bom-exact": (b"\xef\xbb\xbf", ""), "utf16le-exact": (b"\xff\xfe", "utf-16"), "utf16be-exact": (b"\xfe\xff", "utf-16be"),
+                "utf32le-exact": (b"\xff\xfe\x00\x00", "utf-32"), "utf32be-exact": (b"\x00\x00\xfe\xff", "utf-32be"),
+                "utf8bom-1": (b"\xef", ""), "utf8bom-2": (b"\xef\xbb", ""), "plain-1": (b"P", ""), "plain-3": (b"PRI", ""), "plain-text": (b"PRIOR line\r\n", ""),
+                "utf16le-text": (b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"), "utf-16"), "utf16be-text": (b"\xfe\xff" + "PRIOR\r\n".encode("utf-16-be"), "utf-16be"),
+                "utf8bom-text": (b"\xef\xbb\xbf" + "PRIOR\r\n".encode("utf-8"), "")}
+        paths = {}
+        for name, (seed, _want) in rows.items():
+            paths[name] = self.case / f"gate-r3-a4-{name}.log"
+            paths[name].write_bytes(seed)
+        got = self._run_mark_reader([f"'{ps_quote(paths[n])}' {self.FAR}" for n in rows])
+        for (name, (seed, want)), answer in zip(rows.items(), got):
+            with self.subTest(seed=name):
+                self.assertEqual(answer.lower(), want, name)
+                self.assertEqual(paths[name].read_bytes(), seed)
+
+    # r2 pass 4 (adversary-2267c3be.json A2), carried to r3 (TIMING-BOUND-SWEEP): the mark read's one timing input is the caller's cutoff as a monotonic Stopwatch timestamp
+    # ($readBy); the open and the read are each started only while it is ahead. Swept from 2 s in the past to 2 s in the future in 50 ms steps relative to the call, plus the
+    # bound itself (0 and Int64.MaxValue), on a UTF-16LE log: every past or present $readBy answers '' (the log is appended as the base), every future one answers utf-16. An
+    # open that failed would also answer '', so the shape rows at the end pin that the open and the read each sit behind the comparison. The future side is >= 1 s past the call
+    # (which takes well under that), so the sweep is deterministic.
     def test_encoding_preserve_1_r2_pass4_a2_no_mark_read_after_the_cutoff_sweep(self) -> None:
-        appender = self._lift_gate_log_appender()
+        reader = self._lift_quiet_line("$script:GateLogMarkReader = ")
         offsets_ms = list(range(-2000, 1, 50)) + list(range(1000, 2001, 50))
-        seed = b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le")
-        logs = []
-        lines = ["$ErrorActionPreference = 'Stop'", appender, "$f = [double][Diagnostics.Stopwatch]::Frequency", "$res = [ordered]@{}"]
-        for i, off in enumerate(offsets_ms + ["min", "max"]):
-            log = self.case / f"gate-r2p4-a2-{i}.log"
-            log.write_bytes(seed)
-            logs.append((off, log))
-            rb = "[long]0" if off == "min" else ("[long]::MaxValue" if off == "max" else f"([Diagnostics.Stopwatch]::GetTimestamp() + [long]({off} / 1000.0 * $f))")
-            lines.append(f"$rb = {rb}; & $script:GateLogAppender '{ps_quote(log)}' \"PROBE é`r`n\" $rb")
-        lines.append("'ok'")
-        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=300)
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-        for off, log in logs:
+        log = self.case / "gate-r3-sweep.log"
+        log.write_bytes(b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"))
+        exprs = ["[long]0" if off == "min" else ("[long]::MaxValue" if off == "max" else f"([Diagnostics.Stopwatch]::GetTimestamp() + [long]({off} / 1000.0 * $f))")
+                 for off in offsets_ms + ["min", "max"]]
+        got = self._run_mark_reader([f"'{ps_quote(log)}' {e}" for e in exprs])
+        for off, answer in zip(offsets_ms + ["min", "max"], got):
             with self.subTest(readBy_offset_ms=off):
                 past = off == "min" or (off != "max" and off <= 0)
-                codec = "utf-8" if past else "utf-16-le"
-                self.assertEqual(log.read_bytes(), seed + "PROBE é\r\n".encode(codec), f"readBy offset {off} ms: expected the line in {codec}")
-        src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
-        wiring = ".AddArgument([long]($t0Ts + [Math]::Floor(($hardCutoff - $t0).TotalSeconds * [Diagnostics.Stopwatch]::Frequency)))"
-        self.assertTrue(wiring in src, "the caller does not pass its hard cutoff (Floor of the monotonic timestamp) as the appender's third argument")
-        self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::GetTimestamp\(\) -lt \$readBy", appender)), 2, "the read open and the read are each asked against $readBy")
+                self.assertEqual(answer.lower(), "" if past else "utf-16", f"readBy offset {off} ms")
+        self.assertEqual(len(re.findall(r"\[Diagnostics\.Stopwatch\]::GetTimestamp\(\) -lt \$readBy", reader)), 2, "the open and the read are each asked against $readBy")
+        self.assertRegex(reader, r"try \{ if \(\[Diagnostics\.Stopwatch\]::GetTimestamp\(\) -lt \$readBy\) \{ \$rs = \[IO\.FileStream\]::new\(", "the open sits behind the comparison")
+        self.assertRegex(reader, r"if \(\[Diagnostics\.Stopwatch\]::GetTimestamp\(\) -lt \$readBy\) \{ \$n = \$rs\.Read\(\$p, 0, 4\) \}", "the read sits behind the comparison")
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
