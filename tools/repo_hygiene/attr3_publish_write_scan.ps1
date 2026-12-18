@@ -5295,13 +5295,28 @@ function Get-SpliceCallSites([string]$Path) {
         # Get-<prefix>AttrCudaEmbeddedFunctionSource may be the extractor imported under that prefix: it is a call site (unproven below).
         return (Test-PrefixedExtractorName $n $resolvedNames)
     }, $true)
+    # r15 (regression of the two rules above and below on this card's r3, r5, r11 and r12 pins): a call site that is only POSSIBLY the
+    # extractor (an alias closure or a -Prefix the scan cannot read, or a call by `&` / `.` with no literal name) is reported so that it never
+    # disappears from a file that would otherwise pass. When the file holds a call that IS the extractor and a file-wide reason
+    # ($defaultsReference: an escape, runtime code, an alias or prefix problem) already makes every such call an unproven binding, the
+    # file cannot pass and that reason names the cause, so the possible call adds no second finding.
+    $genuineCalls = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    foreach ($candidateCall in $extractorCalls) {
+        $candidateName = Get-LiteralCommandName $candidateCall
+        if ($candidateName.Substring($candidateName.LastIndexOf('\') + 1) -ieq 'Get-AttrCudaEmbeddedFunctionSource' -or
+            @(Get-ResolvedCommandNames $candidateCall) -contains 'get-attrcudaembeddedfunctionsource') { [void]$genuineCalls.Add($candidateCall) }
+    }
+    $fileFails = [bool]$defaultsReference -and $genuineCalls.Count -gt 0
     # r15 (sol r14 pass 3 A6, blocker): a call by `&` or `.` whose command name has no literal value never reached the list above, so a file
     # whose only extractor call is `& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'` had no call site and no finding.
     # Such a call is a finding when its name reduces to a string that runs the extractor (`$c = 'Get-AttrCuda' + '...'; & $c`, through the
     # file's aliases and -Prefix values), when that string's -Prefix peel is unreadable, or when the name is built only from literals the
     # scan cannot read (it may spell the extractor). A name that holds a run-time value (a parameter, a command result) is the declared limit.
-    foreach ($unnamed in @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and
-                                                    $n.CommandElements.Count -gt 0 -and $null -eq (Get-LiteralCommandName $n) }, $true))) {
+    $unnamedCalls = if ($fileFails) { @() } else {
+        @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and
+                                   $n.CommandElements.Count -gt 0 -and $null -eq (Get-LiteralCommandName $n) }, $true))
+    }
+    foreach ($unnamed in $unnamedCalls) {
         $element = $unnamed.CommandElements[0]
         $reducedName = Get-VerifiedReduction $element (Get-TreeTop $unnamed)
         $why = ''
@@ -5322,6 +5337,13 @@ function Get-SpliceCallSites([string]$Path) {
     }
     foreach ($call in $extractorCalls) {
         $text = Get-AstSnippet $call 160
+        if (-not $genuineCalls.Contains($call)) {
+            # Only possibly the extractor (an alias closure or a -Prefix the scan cannot read): never enumerated, reported unless the file
+            # already fails at a real call (above).
+            if ($fileFails) { continue }
+            Add-SpliceFinding $source $call.Extent.StartLineNumber '' $text "a call the scan cannot read by name may be an extractor call: '$(Get-LiteralCommandName $call)' resolves through an alias closure or a -Prefix the scan cannot read, so the module and the bodies it reads cannot be bound" 'unproven-binding'
+            continue
+        }
         $named = Get-NamedArguments $call @('Name')
         $argument = $null
         if ($named.Count -eq 1) { $argument = $named[0] }
