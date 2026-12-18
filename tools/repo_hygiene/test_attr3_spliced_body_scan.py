@@ -5074,6 +5074,23 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             result = run_scan(modules=[td / "Extractor.psm1", td / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
         self.assertEqual(self.call_tokens(result, "src.ps1"), [], describe(result["splicedViolations"]))
 
+    def test_r15d_a1_a_module_labelled_keys_does_not_hide_the_path_index(self) -> None:
+        """r15 pass 3 A1 verbatim shape: a module labelled 'Keys' (a file of that name at the repository root) made `$FullPaths.Keys` in the
+        path index answer that module's path instead of the key collection, so no other module bound. Siblings: a label 'Count'. Read through
+        PSBase, as every module-map read is (r12 pass 1 A2)."""
+        script = self.scanner_function_script(["New-ModuleMap", "Select-ModuleKeysByFullPath"]) + (
+            "$out = [ordered]@{}\n"
+            "foreach ($label in @('Keys', 'Count', 'Values')) {\n"
+            "  $texts = New-ModuleMap; $paths = New-ModuleMap\n"
+            "  $texts[$label] = 'one'; $paths[$label] = 'C:\\x\\First.psm1'\n"
+            "  $texts['tools/H.psm1'] = 'two'; $paths['tools/H.psm1'] = 'C:\\x\\H.psm1'\n"
+            "  $keys = [string[]]@($texts.PSBase.Keys)\n"
+            "  $out[$label] = @(Select-ModuleKeysByFullPath $keys $paths 'C:\\x\\H.psm1') -join ','\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r15d-a1p-"))
+        self.assertEqual(got, {"Keys": "tools/H.psm1", "Count": "tools/H.psm1", "Values": "tools/H.psm1"})
+
     def test_r15c_a2_a_prefix_the_scan_cannot_read_hides_no_extractor_call(self) -> None:
         """r15 pass 2 A2 (blocker) verbatim: `$p = 'X'; Import-Module M.psm1 -Prefix $p`, then the only call `Get-XAttrCudaEmbeddedFunctionSource
         -Name 'Probe'`. The prefix is unreadable, so the name may be the extractor; the call was dropped from the inventory with no finding.
