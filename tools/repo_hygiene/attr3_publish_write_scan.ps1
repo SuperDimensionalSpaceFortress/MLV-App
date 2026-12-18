@@ -1940,9 +1940,23 @@ function Test-SessionCarrierCommand($Command) {
     # a dynamic module named Microsoft.PowerShell.Core (sol r12c S-08) or a function's [Alias('Get-Command')] attribute (fable r12c)
     # runs a replacement that hands back a FunctionInfo, whose .Module reaches its session state. No tracked probe needs the exception.
     if (@($names | Where-Object { @('import-module', 'ipmo') -notcontains $_ }).Count -gt 0) { return $true }
+    # r16 (sol r16 pass 1 A4): a -PassThru whose explicit value the binder converts to false (`-PassThru:$false`, `-Pas:0`,
+    # `-PassThru:([int]0)`) emits no module (Test-SwitchValueProvenFalse); `-PassThru:$null` is read as present by the binder and still is one.
     return (@($Command.CommandElements | Where-Object {
-        ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and 'passthru'.StartsWith($_.ParameterName.ToLowerInvariant())) -or
+        ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and 'passthru'.StartsWith($_.ParameterName.ToLowerInvariant()) -and
+         -not ($null -ne $_.Argument -and (Test-SwitchValueProvenFalse $_.Argument))) -or
         ($_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted) }).Count -gt 0)
+}
+
+function Test-SwitchValueProvenFalse($Value) {
+    # r16 (sol r16 pass 1 A4): $true when the binder converts the explicit switch value $Value (-PassThru:<value>) to FALSE: a value it
+    # converts (Test-SwitchValueConvertible) that the safe evaluator reads (Get-SafeConstantValue) as a non-null value PowerShell reads as
+    # false ($false, a zero of any number type). $null converts to a PRESENT switch (Import-Module -PassThru:$null emits the module), so
+    # it is never false. Pinned against the binder itself by test_r16b_a4_a_switch_proven_false_agrees_with_the_binder.
+    if (-not (Test-SwitchValueConvertible $Value)) { return $false }
+    $safe = Get-SafeConstantValue $Value
+    if ($null -eq $safe -or $null -eq $safe.value) { return $false }
+    return (-not [System.Management.Automation.LanguagePrimitives]::IsTrue($safe.value))
 }
 
 $script:prefixRenameTrees = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -4195,6 +4209,15 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                 # Stop`) is the parameter's value like the colon form, not an extra element; a splat, a repeat, an unknown parameter or a
                 # stray positional value is a binding problem. Every value or switch argument must still be a constant and no parameter
                 # may bind a variable.
+                # r16 (sol r16 pass 1 A3): PowerShell runs `<expression> | Out-Null` (two elements, the first an expression, the command the
+                # stock Out-Null, named or run by `&`) as a discard of the expression's value without binding Out-Null: a refused
+                # `-OutBuffer:-1`, an `-InputObject` or an unknown parameter does not stop it, and -OutVariable / -PipelineVariable capture
+                # nothing. So that shape is the S1 discard whatever its arguments are (each argument is still scanned as its own node).
+                # A command-first or longer pipeline binds Out-Null, as read below.
+                if ($i -eq 0 -and $elements.Count -eq 2 -and $elements[0] -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                    $next -is [System.Management.Automation.Language.CommandAst] -and
+                    ($next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -or
+                     $next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand) -and (Test-StockOutNull $next $Root)) { return '' }
                 $inertTail = $false
                 # r14 (sol r13 pass 3 A6): a switch value the binder converts (Test-SwitchValueConvertible: `-Verbose:(- 1)`, `-db:(+ 1)`) is
                 # an inert constant too, though it has no string form. r14 pass 1 A4: only on an element bound to a SWITCH parameter
@@ -5572,14 +5595,14 @@ if ($SpliceSource.Count -gt 0) {
                         $script:scanCost.moduleNameWork += $named.Count
                         $definers = [string[]]@($named)
                     } else {
-                        # A bound candidate set (one path or the default module): its members as a set, made once per set.
-                        $candidateSet = $null
-                        if (-not $candidateSets.TryGetValue($setKey, [ref]$candidateSet)) {
-                            $candidateSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($candidates), [StringComparer]::Ordinal)
-                            $script:scanCost.moduleNameWork += $candidates.Count
-                            $candidateSets[$setKey] = $candidateSet
-                        }
-                        $definers = [string[]]@($named | Where-Object { $script:scanCost.moduleNameWork++; $candidateSet.Contains($_) })
+                        # A bound candidate set (one path or the default module) is read member by member in that module's own index,
+                        # never by filtering every module that defines the name. r16 (sol r16 pass 1 A1): n literal paths to n modules
+                        # that all define Probe were n one-module sets that each filtered all n definers (n x n); each now costs its
+                        # own size (one). The set keeps the module order, as the old filter of the candidates did.
+                        $definers = [string[]]@($candidates | Where-Object {
+                            $script:scanCost.moduleNameWork++
+                            $memberDefinition = $null
+                            $moduleDefinitions[$_].TryGetValue([string]$functionName, [ref]$memberDefinition) -and $memberDefinition.end -ge 0 })
                     }
                     $definersMemo["$setKey`0`0$functionName"] = $definers
                 }
