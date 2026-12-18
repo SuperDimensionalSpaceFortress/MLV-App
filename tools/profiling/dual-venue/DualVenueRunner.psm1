@@ -268,6 +268,12 @@ function Test-DvLegSpecBackend {
 # this file is a splice source, and the splice scan (attr3_publish_write_scan.ps1) reads any session-state API reference in it as a route that can rebind
 # $PSDefaultParameterValues or $PSScriptRoot, which left every Get-AttrCudaEmbeddedFunctionSource call here unproven.
 $script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 24 A1/A2 on 5ac93861): the cmdlets the set planner's sibling import runs are CmdletInfo objects built from their
+# implementing types and invoked as objects (& $obj), so no command lookup happens. r9 module-qualified them, but a qualified name is itself a command name a caller can
+# alias (an alias NAMED 'Microsoft.PowerShell.Core\Import-Module' outranks the cmdlet). The sibling path is [IO.Path]::Combine, never Join-Path by any name.
+$script:DvCmdletGetModule = [System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])
+$script:DvCmdletImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+$script:DvCmdletRemoveModule = [System.Management.Automation.CmdletInfo]::new('Remove-Module', [Microsoft.PowerShell.Commands.RemoveModuleCommand])
 
 function Get-DvProp {
     # A property of a hashtable OR an object, $null when absent (StrictMode-safe). `return ,` keeps an empty array an
@@ -3097,9 +3103,10 @@ function Get-DvLegSetPlan {
             # splice scan reads a module result that flows on (a foreach source, an @(...) subexpression) as able to hand the session to any receiver, which makes every
             # computed member in the file (`.$Backend`) unproven and every extractor call here unproven-binding.
             $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
-            $dvBefore = Microsoft.PowerShell.Core\Get-Module -All
+            # (r12 pass 24 A1/A2: the cmdlet objects above and [IO.Path]::Combine; a caller's alias of Join-Path chose the file imported, and a qualified name is aliasable)
+            $dvBefore = & $script:DvCmdletGetModule -All
             foreach ($dvM in @($dvBefore)) { [void]$dvLoaded.Add($dvM) }
-            $dvImported = Microsoft.PowerShell.Core\Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru
+            $dvImported = & $script:DvCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru
             $dvMods = @($dvImported)
             # (pass 15 A1 on 0c3164f1: a caller's -Prefix preload lists the exports under prefixed names, so the proof is the command this module's scope resolves: a
             # function OF the imported module, never a caller's function of the same name)
@@ -3108,8 +3115,8 @@ function Get-DvLegSetPlan {
             $dvHas = $false
             if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
             if (-not $dvHas) {
-                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
-                throw "VENUE_HELPER_MISSING $(Join-Path $PSScriptRoot 'VenueChain.psm1') exports no Get-VenuePlannedLegType (a sibling from another revision?); the planned leg type cannot be judged, so the set is not planned"
+                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { & $script:DvCmdletRemoveModule -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
+                throw "VENUE_HELPER_MISSING $([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) exports no Get-VenuePlannedLegType (a sibling from another revision?); the planned leg type cannot be judged, so the set is not planned"
             }
             $script:DvPlannedLegTypeImported = $true
             # r8 (adversary pass 17 A4 on 40b35857, sibling of VenueChain.psm1's membership import): the PROVED command is the one called; a caller's alias of the name

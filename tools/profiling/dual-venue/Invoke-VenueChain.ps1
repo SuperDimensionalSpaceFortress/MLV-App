@@ -242,8 +242,10 @@ Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 # function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "never offered" (r10 pass 21 A2) and
 # the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The import line above keeps its shape: the fixtures derive a runner's sibling modules from it, venue_fixture_modules.py.)
 $suppSkipCommand = $null
-$vcPath = Join-Path $here 'VenueChain.psm1'
-$vcLoaded = Microsoft.PowerShell.Core\Get-Module -Name VenueChain
+# (r12 adversary pass 24 A1/A2 on 5ac93861: the path is [IO.Path]::Combine and Get-Module is a CmdletInfo object invoked as an object, never a command name a caller can
+# alias: a qualified name such as 'Microsoft.PowerShell.Core\Get-Module' is aliasable too)
+$vcPath = [IO.Path]::Combine($here, 'VenueChain.psm1')
+$vcLoaded = & ([System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])) -Name VenueChain
 foreach ($vcM in @($vcLoaded)) {
     if ($null -ne $vcM -and [string]::Equals([string]$vcM.Path, $vcPath, [StringComparison]::OrdinalIgnoreCase)) {
         # (pass 20 A2 on 7748bfd4: the module's function drive falls through to the GLOBAL scope when the module has no such function, so a caller's global function of the

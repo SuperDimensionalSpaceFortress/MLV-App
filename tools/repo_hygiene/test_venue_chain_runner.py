@@ -4189,6 +4189,141 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("NULL=", "USABLE=", "CALLS="))],
                                  ["NULL=NO_SUPPLEMENTARY_CRITERIA", "USABLE=", "CALLS=0"], r.stdout + r.stderr)
 
+    def test_r11_p24_a1_the_offer_runs_cmdlet_objects_never_a_qualified_name_a_caller_can_alias(self) -> None:
+        """r11 (adversary pass 24 A1 on 5ac93861): r10 module-qualified every cmdlet the offer helper ran, but a qualified name is itself a command name a caller can alias (an
+        alias NAMED 'Microsoft.PowerShell.Utility\\ConvertFrom-Json' outranks the cmdlet), so the alias parsed the offer's spec: criteria.supplementary {} read as a usable cpu
+        block, the census listed ultra-magnus's claim file and the chain refused LEG_SPEC_IS_CHAIN_OUTPUT before CHAIN_START. Each cmdlet the offer (and the chain's helper
+        lookup) runs is now a CmdletInfo built from its implementing type and invoked as an object (no command lookup at all), Where-Object is a foreach loop and Join-Path
+        is [IO.Path]::Combine.
+        (1) The chain, in process: the adversary's input (the qualified ConvertFrom-Json alias; the spec at <ClaimDir>\\ultra-magnus.claim.json with criteria.supplementary {}),
+        a qualified Get-Module alias (the chain's helper lookup) and no alias (control): the Bachelor leg runs with one NO_SUPPLEMENTARY_CRITERIA skip, the spec is intact and
+        no alias is ever called.
+        (2) The helper, with a caller alias of each qualified cmdlet name it ran and with none: an unusable block (cpu null) and the adversary's empty block are
+        NO_SUPPLEMENTARY_CRITERIA, a usable block is eligible (''), and no alias is ever called.
+        (3) The helper's code (comments aside) names no cmdlet by a qualified name, no Where-Object, Join-Path or Get-Command."""
+        usable_obj = ("[pscustomobject]@{ backends = @('cpu'); criteria = [pscustomobject]@{ supplementary = [pscustomobject]@{ "
+                      "cpu = @([pscustomobject]@{ metric = 'm'; op = 'eq'; value = 1 }) } } }")
+        cfj = ("function global:Get-P24Alias { [CmdletBinding()] param([Parameter(ValueFromPipeline)][string]$InputObject, [string]$DateKind) "
+               "process { $global:p20n++; " + usable_obj + " } }")
+        count_only = "function global:Get-P24Alias { param([Parameter(ValueFromRemainingArguments)]$Rest) $global:p20n++ }"
+        chain_rows = (("Microsoft.PowerShell.Utility\\ConvertFrom-Json", cfj), ("Microsoft.PowerShell.Core\\Get-Module", count_only), ("", ""))
+        for i, (alias, fn) in enumerate(chain_rows):
+            with self.subTest(chain_alias=alias or "none"):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                self.claims.mkdir(parents=True, exist_ok=True)
+                at_claim = self.claims / "ultra-magnus.claim.json"
+                spec_text = json.dumps({**SUPP_SPEC_BASE, "legId": "r10alias", "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}})
+                at_claim.write_text(spec_text, encoding="utf-8")
+                prelude = f"{fn}\nSet-Alias -Name '{alias}' -Value Get-P24Alias -Scope Global\n" if alias else ""
+                r = self._p20_inproc(RUNNER, [at_claim], prelude, "-Backend", "cpu", "-SupplementaryHeldSec", "0", rd=self.case / f"lane-P24A1-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stdout + r.stderr)
+                self.assertEqual(at_claim.read_text(encoding="utf-8"), spec_text, "the judged spec at the ultra-magnus claim path was replaced or deleted")
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], out)
+                self.assertEqual([(l, v) for l, v, _ in self.starts()], [("ultra-magnus.claim.json", "bachelor")], out)
+                res = chain_result(r.stdout)
+                self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "NO_SUPPLEMENTARY_CRITERIA")], res["supplementary"])
+                self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], out)
+                at_claim.unlink(missing_ok=True)
+        fns = {
+            "Microsoft.PowerShell.Utility\\ConvertFrom-Json": cfj,
+            "Microsoft.PowerShell.Core\\Get-Command": "function global:Get-P24Alias { param([Parameter(Position = 0)]$Name) $global:p20n++; [pscustomobject]@{ Parameters = @{ DateKind = 1 } } }",
+            "Microsoft.PowerShell.Core\\Where-Object": ("function global:Get-P24Alias { param([Parameter(ValueFromPipeline)]$InputObject, [Parameter(Position = 0)]$FilterScript) "
+                                                       "process { $global:p20n++; 'x' } }"),
+            # (the alias answers, and counts, only the offer's import path; any other join gets the path [IO.Path]::Combine builds, never a recursive call of the alias)
+            "Microsoft.PowerShell.Management\\Join-Path": ("function global:Get-P24Alias { param([Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$ChildPath) "
+                                                           "if ([string]$ChildPath -ceq 'DualVenueRunner.psm1') { $global:p20n++; 'C:\\p24-no-such-dir\\DualVenueRunner.psm1' } "
+                                                           "else { [IO.Path]::Combine([string]$Path, [string]$ChildPath) } }"),
+            "Microsoft.PowerShell.Core\\Import-Module": count_only,
+            "Microsoft.PowerShell.Core\\Get-Module": count_only,
+            "": "",
+        }
+        null_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":null}}}'
+        empty_text = json.dumps({**SUPP_SPEC_BASE, "legId": "r10alias", "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}})
+        usable_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":[{"metric":"m","op":"eq","value":1}]}}}'
+        for alias, fn in fns.items():
+            with self.subTest(helper_alias=alias or "none"):
+                script = (f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n$global:p20n = 0\n"
+                          + (f"{fn}\nSet-Alias -Name '{alias}' -Value Get-P24Alias -Scope Global\n" if alias else "")
+                          + f"try {{ 'NULL=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{null_text}') }} catch {{ 'NULL=THREW ' + $_.Exception.Message }}\n"
+                          f"try {{ 'EMPTY=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{empty_text}') }} catch {{ 'EMPTY=THREW ' + $_.Exception.Message }}\n"
+                          f"try {{ 'USABLE=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{usable_text}') }} catch {{ 'USABLE=THREW ' + $_.Exception.Message }}\n"
+                          "'CALLS=' + $global:p20n\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("NULL=", "EMPTY=", "USABLE=", "CALLS="))],
+                                 ["NULL=NO_SUPPLEMENTARY_CRITERIA", "EMPTY=NO_SUPPLEMENTARY_CRITERIA", "USABLE=", "CALLS=0"], r.stdout + r.stderr)
+        text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        start, end = text.index("function ConvertFrom-VenueLegSpecText {"), text.index("function Get-VenueSupplementaryIdle {")
+        code = "\n".join(l for l in text[start:end].splitlines() if not l.lstrip().startswith("#"))
+        for needle in ("Microsoft.PowerShell.", "Where-Object", "Join-Path", "Get-Command"):
+            self.assertNotIn(needle, code, needle)
+
+    def test_r11_p24_a2_the_set_planner_imports_its_sibling_by_path_never_through_a_callers_command_name(self) -> None:
+        """r11 (adversary pass 24 A2 on 5ac93861): Get-DvLegSetPlan built its VenueChain.psm1 import path with Join-Path BY NAME, so a caller's alias of Join-Path chose the
+        file imported: with that path absent a valid tracked set failed planning (the chain, the scalar leg matrix and the lease batch all call this planner). Its
+        module-qualified Get-Module / Import-Module / Remove-Module were aliasable names too (pass 24 A1's class). The path is now [IO.Path]::Combine and each cmdlet a
+        CmdletInfo object. The adversary's input (VenueChain.psm1 and DualVenueRunner.psm1 imported, then a global Join-Path alias that redirects only the sibling path), a
+        qualified Join-Path, Import-Module or Get-Module alias, and no alias (control, first): each plans the display-matrix set for cpu with the control's leg count, and no
+        alias is ever called for the sibling import."""
+        join = ("function global:Get-P24Alias { param([Parameter(Position = 0)]$Path, [Parameter(Position = 1)]$ChildPath) "
+                "if ([string]$ChildPath -ceq 'VenueChain.psm1') { $global:p20n++; 'C:\\r10-absent\\VenueChain.psm1' } "
+                "else { [IO.Path]::Combine([string]$Path, [string]$ChildPath) } }")
+        count_only = "function global:Get-P24Alias { param([Parameter(ValueFromRemainingArguments)]$Rest) $global:p20n++ }"
+        rows = (("", ""), ("Join-Path", join), ("Microsoft.PowerShell.Management\\Join-Path", join),
+                ("Microsoft.PowerShell.Core\\Import-Module", count_only), ("Microsoft.PowerShell.Core\\Get-Module", count_only))
+        control = None
+        for alias, fn in rows:
+            with self.subTest(alias=alias or "none"):
+                script = (f"Import-Module '{DV / 'VenueChain.psm1'}' -DisableNameChecking\nImport-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking\n$global:p20n = 0\n"
+                          + (f"{fn}\nSet-Alias -Name '{alias}' -Value Get-P24Alias -Scope Global\n" if alias else "")
+                          + f"try {{ $p = Get-DvLegSetPlan -LegSetPath '{DV / 'legsets' / 'display-matrix.json'}' -Backend cpu -Repeats 1; 'PLANNED=' + @($p.plan).Count }} "
+                          "catch { 'PLANNED=THREW ' + $_.Exception.Message }\n'CALLS=' + $global:p20n\n")
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, cwd=str(ROOT), stdin=subprocess.DEVNULL)
+                got = [l for l in r.stdout.splitlines() if l.startswith(("PLANNED=", "CALLS="))]
+                if control is None:
+                    self.assertRegex(got[0] if got else "", r"^PLANNED=[1-9][0-9]*$", r.stdout + r.stderr)
+                    control = got[0]
+                self.assertEqual(got, [control, "CALLS=0"], r.stdout[-3000:] + r.stderr[-3000:])
+
+    def test_r12_every_cmdlet_object_type_resolves_in_a_fresh_process(self) -> None:
+        """r12: r11's cmdlet objects named ConvertFrom-Json's implementing type as a type LITERAL, but that type lives in Microsoft.PowerShell.Commands.Utility, which pwsh
+        loads lazily: in a fresh process that had not loaded it yet when VenueChain.psm1 was imported, the literal was $null, the CmdletInfo was $null and every offer read
+        SPEC_UNREADABLE (2 of 8 fresh processes on the lane host). The type is now taken from that assembly loaded by its name.
+        (1) Every type literal `[Microsoft.PowerShell.Commands.<X>]` in the code (comments aside) of the three files that build cmdlet objects resolves to a type of
+        System.Management.Automation, the engine assembly, which is always loaded before any script runs.
+        (2) Twelve fresh processes, each recording whether the Utility assembly was loaded before the import: every one parses the offer's specs (the null block and the
+        adversary's empty block read NO_SUPPLEMENTARY_CRITERIA, a usable block is eligible), whichever state it started in."""
+        literal = re.compile(r"\[(Microsoft\.PowerShell\.Commands\.[A-Za-z]+)\]")
+        names: set[str] = set()
+        for leaf in ("VenueChain.psm1", "DualVenueRunner.psm1", "Invoke-VenueChain.ps1"):
+            code = "\n".join(l for l in (DV / leaf).read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+            names.update(literal.findall(code))
+        self.assertIn("Microsoft.PowerShell.Commands.GetModuleCommand", names)
+        script = ("[void][System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility')\n"
+                  + "".join(f"'{n}=' + ([type]'{n}').Assembly.GetName().Name\n" for n in sorted(names)))
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+        self.assertEqual(sorted(l for l in r.stdout.splitlines() if "=" in l), sorted(f"{n}=System.Management.Automation" for n in names), r.stdout + r.stderr)
+        null_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":null}}}'
+        empty_text = json.dumps({**SUPP_SPEC_BASE, "legId": "r10alias", "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}})
+        usable_text = '{"backends":["cpu"],"criteria":{"supplementary":{"cpu":[{"metric":"m","op":"eq","value":1}]}}}'
+        probe = ("$pre = [AppDomain]::CurrentDomain.GetAssemblies().GetName().Name -contains 'Microsoft.PowerShell.Commands.Utility'\n"
+                 f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n"
+                 "'PRE=' + $pre\n"
+                 f"try {{ 'NULL=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{null_text}') }} catch {{ 'NULL=THREW ' + $_.Exception.Message }}\n"
+                 f"try {{ 'EMPTY=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{empty_text}') }} catch {{ 'EMPTY=THREW ' + $_.Exception.Message }}\n"
+                 f"try {{ 'USABLE=' + [string](Get-VenueSupplementarySpecSkip -SpecPath unused -Backend cpu -SpecText '{usable_text}') }} catch {{ 'USABLE=THREW ' + $_.Exception.Message }}\n")
+        for i in range(12):
+            with self.subTest(process=i):
+                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", probe], capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, stdin=subprocess.DEVNULL)
+                got = [l for l in r.stdout.splitlines() if l.startswith(("NULL=", "EMPTY=", "USABLE="))]
+                self.assertEqual(got, ["NULL=NO_SUPPLEMENTARY_CRITERIA", "EMPTY=NO_SUPPLEMENTARY_CRITERIA", "USABLE="],
+                                 " ".join(l for l in r.stdout.splitlines() if l.startswith("PRE=")) + "\n" + r.stdout[-2000:] + r.stderr[-2000:])
+
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's
         text is '', and the helper still imported the membership module for it) and under -NoSupplementary, where base judged nothing (its census short-circuited). No offer

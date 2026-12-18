@@ -901,14 +901,27 @@ function Select-VenueQuietWindow {
 # SUPPLEMENTARY LEGS (VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1). A Bachelor chain may offer the same leg on ultra-magnus as a SUPPLEMENTARY run (Invoke-VenueChain.ps1).
 # These helpers only READ (the spec, the venue's claim and line, the venue's staged-build cache) or run one bounded child; none of them claims, stages, builds or submits.
 
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r11 (adversary pass 24 A1 on 5ac93861): the cmdlets the offer decision runs are CmdletInfo objects built from their implementing types and
+# invoked as objects (& $obj), so no command lookup happens at all. r10 module-qualified them, but a qualified name is itself a command name a caller can alias (an alias
+# NAMED 'Microsoft.PowerShell.Utility\ConvertFrom-Json' outranks the cmdlet in PowerShell's command lookup), and that alias parsed the offer's spec: criteria.supplementary {}
+# read as a usable cpu block, the census listed ultra-magnus's claim file and the chain refused LEG_SPEC_IS_CHAIN_OUTPUT. (Where-Object and Join-Path are not run at all:
+# a foreach loop and [IO.Path]::Combine.)
+# (r12: ConvertFrom-Json's type lives in Microsoft.PowerShell.Commands.Utility, which pwsh loads lazily: a type LITERAL read before that assembly is loaded is $null, and
+# every offer then read SPEC_UNREADABLE. The assembly is loaded by its name first. Get-Module / Import-Module / Remove-Module are in System.Management.Automation.)
+$script:VenueCmdletConvertFromJson = [System.Management.Automation.CmdletInfo]::new('ConvertFrom-Json', [System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility').GetType('Microsoft.PowerShell.Commands.ConvertFromJsonCommand', $true))
+$script:VenueCmdletGetModule = [System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])
+$script:VenueCmdletImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+$script:VenueCmdletRemoveModule = [System.Management.Automation.CmdletInfo]::new('Remove-Module', [Microsoft.PowerShell.Commands.RemoveModuleCommand])
+
 function ConvertFrom-VenueLegSpecText {
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A2 on 91cbc8d2): a JSON string stays a [string]. ConvertFrom-Json reads a date-shaped string ("2026-11-01T01:30:00-05:00")
     # as a [DateTime] unless -DateKind String is given, which exists from PowerShell 7.5; an older host reads it as before, and its readers treat that [DateTime] as the JSON
     # string it came from (JSON has no date type).
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
-    # r10 (adversary pass 22 A1 on ee3ab711): module-qualified cmdlets, so a caller's global alias of ConvertFrom-Json or Get-Command never parses the offer's spec
-    if ((Microsoft.PowerShell.Core\Get-Command Microsoft.PowerShell.Utility\ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { return ($Text | Microsoft.PowerShell.Utility\ConvertFrom-Json -DateKind String -ErrorAction Stop) }
-    $Text | Microsoft.PowerShell.Utility\ConvertFrom-Json -ErrorAction Stop
+    # r10 (adversary pass 22 A1 on ee3ab711): never a caller's alias of ConvertFrom-Json or Get-Command. r11 (pass 24 A1): the cmdlet OBJECT, whose own parameter
+    # metadata says whether -DateKind exists (no Get-Command lookup)
+    if ($script:VenueCmdletConvertFromJson.Parameters.ContainsKey('DateKind')) { return ($Text | & $script:VenueCmdletConvertFromJson -DateKind String -ErrorAction Stop) }
+    $Text | & $script:VenueCmdletConvertFromJson -ErrorAction Stop
 }
 
 function Get-VenueSupplementarySpecSkip {
@@ -925,7 +938,9 @@ function Get-VenueSupplementarySpecSkip {
     # ultra-magnus's claim file. (The membership helper is already the proved object, r8 pass 17 A4.)
     $spec = $null
     try { $spec = & ${function:ConvertFrom-VenueLegSpecText} -Text $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) } catch { return 'SPEC_UNREADABLE' }
-    $backends = @($spec.backends | Microsoft.PowerShell.Core\Where-Object { $_ })
+    # (r11 pass 24 A1: a foreach loop, never Where-Object by any name; it unrolls one level and drops falsy members exactly as the pipeline did)
+    $backends = [System.Collections.Generic.List[object]]::new()
+    foreach ($bm in @($spec.backends)) { if ($bm) { $backends.Add($bm) } }
     $b = $(if ($Backend) { $Backend } elseif ($backends.Count -gt 0) { [string]$backends[0] } else { '' })
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8; r1 adversary A2 on d3a2d9e5): membership is the RECEIPT's. The leg writes the backend it is handed into its receipt
     # verbatim and the receipt validator binds it to the committed spec's backends case-sensitively (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only
@@ -959,9 +974,10 @@ function Get-VenueSupplementarySpecSkip {
             # only when the imported module exports the helper. Otherwise the call throws VENUE_HELPER_MISSING with the flag unset, and a module THIS import loaded is removed
             # again, so the next call reads the file afresh. A copy the caller loaded is left alone: a -Force re-import would remove the caller's own import of it too.
             $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
-            foreach ($dvM in @(Microsoft.PowerShell.Core\Get-Module -All)) { [void]$dvLoaded.Add($dvM) }
-            # (r10 pass 22 A1 sweep: the import path is built by the module-qualified Join-Path; a caller's alias of the name would choose which module is imported and proved)
-            $dvMods = @(Microsoft.PowerShell.Core\Import-Module (Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DualVenueRunner.psm1') -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru)
+            foreach ($dvM in @(& $script:VenueCmdletGetModule -All)) { [void]$dvLoaded.Add($dvM) }
+            # (r10 pass 22 A1 sweep: a caller's alias of Join-Path would choose which module is imported and proved. r11 pass 24 A1: a qualified name is aliasable too, so
+            # the path is [IO.Path]::Combine and Get-Module / Import-Module / Remove-Module are this module's cmdlet objects)
+            $dvMods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru)
             # (pass 15 A1 on 0c3164f1: a module the caller loaded with -Prefix lists its exports under the PREFIXED names while this filtered import still installs the
             # unprefixed helper here, so a name lookup in ExportedFunctions refused an intact sibling. The proof is the command itself: the helper this module's scope
             # resolves is a function OF the imported module, never a caller's function of the same name.)
@@ -969,8 +985,8 @@ function Get-VenueSupplementarySpecSkip {
             $dvHas = $false
             if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
             if (-not $dvHas) {
-                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { Microsoft.PowerShell.Core\Remove-Module -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
-                throw "VENUE_HELPER_MISSING $(Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DualVenueRunner.psm1') exports no Test-DvLegSpecBackend (a sibling from another revision?); the offer's backend membership cannot be judged, so no spec is offered"
+                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { & $script:VenueCmdletRemoveModule -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
+                throw "VENUE_HELPER_MISSING $([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) exports no Test-DvLegSpecBackend (a sibling from another revision?); the offer's backend membership cannot be judged, so no spec is offered"
             }
             $script:VenueDvMembershipImported = $true
             # r8 (adversary pass 17 A4 on 40b35857): the PROVED command is the one called. A caller's alias of the helper's name outranks every function in PowerShell's
@@ -991,8 +1007,9 @@ function Get-VenueSupplementaryBlockSkip {
     if ($null -eq $Block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
     # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
-    # (r10 pass 22 A1: a module-qualified Where-Object, never a caller's alias of the name)
-    if ($Block.Value -isnot [array] -or @($Block.Value | Microsoft.PowerShell.Core\Where-Object { $_ -isnot [System.Management.Automation.PSCustomObject] }).Count -gt 0) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # (r10 pass 22 A1: never a caller's alias of Where-Object. r11 pass 24 A1: a qualified name is aliasable too, so the members are walked by a foreach loop)
+    if ($Block.Value -isnot [array]) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    foreach ($bv in $Block.Value) { if ($bv -isnot [System.Management.Automation.PSCustomObject]) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
     # r1 continuation (adversary A2 on 671d374b): each object must be a well-formed criterion. A missing value read as 0 and passed `gt`; an object value threw in
     # Test-DvCriteria's [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a
     # number for gt|ge|lt|le and any JSON scalar for eq|ne. Anything else is no criteria list. This checks the SPEC's side only: whether the captured metric is a number is
