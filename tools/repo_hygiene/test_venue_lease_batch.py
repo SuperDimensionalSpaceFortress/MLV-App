@@ -12070,7 +12070,7 @@ class VanishedNameZoneTests(unittest.TestCase):
     refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
-            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError")
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12230,6 +12230,79 @@ class VanishedNameZoneTests(unittest.TestCase):
         dest = self._run("identity", None, pre=pre, dest=self.run_dir / "quiet", directory=True)
         self.assertIn("spec-alias.txt", dest["why"], f"the folder destination guard missed the nested alias: {dest}")
         self.assertEqual(dest["code"], "", dest)
+
+    def test_r2_a1_an_alias_outranks_an_identity_failure_whichever_folder_is_met_first(self) -> None:
+        # r2 (adversary f5b181d4 A1): the walk's order is PowerShell's per-folder order, not the base's native -Recurse order (__pycache__ before agent-share), so racing the first
+        # alias against the first failure typed OUTPUT_ZONE_UNRESOLVED where the base named the alias. Ranked now: an alias anywhere outranks a file that will not identify,
+        # in either folder order and for both guards. RED on f5b181d4 for every pair whose failing folder is met first.
+        quiet = self.run_dir / "quiet"
+        for fail_dir, alias_dir in (("a", "z"), ("z", "a"), ("__pycache__", "agent-share"), ("agent-share", "__pycache__")):
+            with self.subTest(fail=fail_dir, alias=alias_dir):
+                (quiet / fail_dir).mkdir()
+                (quiet / alias_dir).mkdir()
+                os.link(self.spec, quiet / alias_dir / "spec-alias.txt")
+                stale = quiet / fail_dir / "stale.txt"
+                stale.write_text("s", encoding="utf-8")
+                try:
+                    got = self._run("identity", stale, deny=True, must_fire=False)
+                    self.assertFalse(got["unresolved"], got)
+                    self.assertIn("spec-alias.txt", got["why"])
+                    dest = self._run("identity", stale, deny=True, dest=quiet, directory=True, must_fire=False)
+                    self.assertEqual(dest["code"], "", dest)
+                    self.assertIn("spec-alias.txt", dest["why"])
+                finally:
+                    shutil.rmtree(quiet / fail_dir)
+                    shutil.rmtree(quiet / alias_dir)
+
+    def test_r2_a1_an_alias_under_an_owned_directory_outranks_a_zone_file_that_will_not_identify(self) -> None:
+        # r2 (A1 sibling, the scan's sources): batch-01.json (a zone-root output, scanned before every owned directory) will not identify; the alias is in quiet\sub. RED on f5b181d4.
+        os.link(self.spec, self.run_dir / "quiet" / "sub" / "spec-alias.txt")
+        got = self._run("identity", self.run_dir / "batch-01.json", deny=True)
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("spec-alias.txt", got["why"])
+
+    def test_r2_a1_contrast_an_identity_failure_with_no_alias_anywhere_still_refuses(self) -> None:
+        stale = self.run_dir / "quiet" / "sub" / "deep.txt"
+        self._assert_unresolved(self._run("identity", stale, deny=True))
+        self._assert_unresolved(self._run("identity", stale, deny=True, dest=self.run_dir / "quiet", directory=True), dest=True)
+
+    def test_r2_a2_a_folder_destination_removed_with_its_child_before_the_child_identity_still_refuses(self) -> None:
+        # r2 (adversary f5b181d4 A2): quiet and q1.out.txt are both gone at q1's identity read. A child gone counts as gone only while the destination folder is still there;
+        # here the destination itself was lost, so it stays OUTPUT_ZONE_UNRESOLVED (the base). RED on f5b181d4 (no hit: the write was permitted).
+        quiet = self.run_dir / "quiet"
+        self._assert_unresolved(self._run("identity", quiet / "q1.out.txt", (quiet,), dest=quiet, directory=True), dest=True)
+
+    def test_r2_a2_a_folder_destination_removed_at_a_subfolder_listing_still_refuses(self) -> None:
+        # r2 (A2 sibling :816, the walk): quiet is removed at quiet\sub's listing. RED on f5b181d4.
+        quiet = self.run_dir / "quiet"
+        self._assert_unresolved(self._run("list", quiet / "sub", (quiet,), dest=quiet, directory=True), dest=True)
+
+    def test_r2_a2_a_zone_root_removed_at_a_scanned_file_identity_still_refuses(self) -> None:
+        # r2 (A2 siblings :697, :708): the whole run dir is removed at batch-01.json's identity read in the hard-link scan. Every scanned name is then gone, but so is the zone
+        # root: the loss of the zone is OUTPUT_ZONE_UNRESOLVED, found through a descendant or not. RED on f5b181d4 (every name skipped, the guard clear).
+        self._assert_unresolved(self._run("identity", self.run_dir / "batch-01.json", (self.run_dir,)))
+
+    def test_r2_a2_contrast_a_zone_root_removed_at_an_owned_directory_listing_still_refuses(self) -> None:
+        # r2 (A2 sibling :672): the run dir is removed at quiet's first listing. Contrast, passes on f5b181d4 too (the zone root's own identity read after the walk refuses);
+        # the walk now refuses at the skip itself.
+        got = self._run("list", self.run_dir / "quiet", (self.run_dir,))
+        self._assert_unresolved(got)
+
+    def test_r2_a3_an_owned_link_and_its_target_both_gone_before_the_walk_are_skipped(self) -> None:
+        # r2 (adversary f5b181d4 A3): the junction quiet and its target are both removed at the target's first listing (the nested-link walk). The name names nothing, so it is
+        # skipped. RED on f5b181d4 (refused: the walk's top was not allowed to vanish whatever the link entry did).
+        target = self._quiet_as_junction()
+        self._assert_skipped(self._run("list", target, (self.run_dir / "quiet", target)))
+
+    def test_r2_a3_an_owned_link_and_its_target_both_gone_before_the_hard_link_scan_are_skipped(self) -> None:
+        # r2 (A3 sibling :704): the same removal at the target's second listing (the hard-link scan). RED on f5b181d4.
+        target = self._quiet_as_junction()
+        self._assert_skipped(self._run("list", target, (self.run_dir / "quiet", target), skip=1))
+
+    def test_r2_a3_contrast_an_owned_link_target_gone_at_the_walk_with_the_entry_still_there_refuses(self) -> None:
+        # the junction stays (a dangling link now): refused at the walk, as test_p2_a4 refuses it at the scan
+        target = self._quiet_as_junction()
+        self._assert_unresolved(self._run("list", target, (target,)))
 
     def test_vanished_file_inside_a_directory_destination_is_skipped(self) -> None:
         q1 = self.run_dir / "quiet" / "q1.out.txt"

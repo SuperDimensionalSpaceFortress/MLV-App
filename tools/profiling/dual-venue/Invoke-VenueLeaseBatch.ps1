@@ -659,7 +659,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $owned = ($c.Name -iin $z.dirs)
                 foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $owned = $true } }
                 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a link entry listed and gone before its resolve names nothing (skipped); one still there that will not resolve throws
-                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName; if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; entry = $c.FullName } } }
+                if ($owned) { $phys = Get-ListedPhysicalPath $c.FullName @{ keep = @($z.root) }; if ($phys) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $phys; entry = $c.FullName } } }
             }
             # r12 pass 2 (adversary r12 A1'): and a link BELOW an owned directory (quiet\x.job.ps1 -> a spec, or a junction in it) writes through just the same, whatever the target's link count:
             # anything under an owned directory is a runner output, so every reparse point found there is listed with its physical target. A link that cannot be resolved points at nothing.
@@ -668,8 +668,10 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $top = @($linked | Where-Object { $_.isDir -and $_.name -ieq $d })
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
-                # (r1 pass 2, adversary A4: reached through a link's target, the folder may NOT vanish: the link entry stays, so a target gone now is a dangling link, refused)
-                foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -Recurse -MayVanish:($top.Count -eq 0) | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (VANISHED-NAME-ZONE-1: a folder gone mid-walk is skipped)
+                # (r1 pass 2, adversary A4: reached through a link's target, the folder may vanish only with its link entry: an entry still there with no target is a dangling link,
+                # refused; r2, adversary f5b181d4 A3: entry and target both gone name nothing, skipped. The zone root must stay, f5b181d4 A2)
+                $walk = @{ keep = @($z.root); mayVanish = ($top.Count -eq 0); entry = $(if ($top.Count -gt 0) { $top[0].entry } else { '' }) }
+                foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -Recurse -Scope $walk | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (VANISHED-NAME-ZONE-1: a folder gone mid-walk is skipped)
                     $target = $(try { Get-PhysicalPath $c.FullName } catch { $null })
                     if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true; entry = $c.FullName } }
                 }
@@ -680,8 +682,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
             $z.rootId = (Get-FileIdentity $z.root).key
             # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
             # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
-            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp; if ($oid) { $z.ownedIds[$d] = $oid.key } } }
-            foreach ($l in $z.linked) { $lid = $(try { (Get-FileIdentity $l.physical).key } catch { if (-not ((Test-GoneError $_) -and (Test-NothingAtName $l.entry))) { throw }; $null }); $l | Add-Member -NotePropertyName id -NotePropertyValue $lid }
+            foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp @{ keep = @($z.root) }; if ($oid) { $z.ownedIds[$d] = $oid.key } } }
+            foreach ($l in $z.linked) { $lid = Get-ListedIdentity $l.physical @{ keep = @($z.root); top = $l.physical; entry = $l.entry }; $l | Add-Member -NotePropertyName id -NotePropertyValue $(if ($lid) { $lid.key } else { $null }) }
             $z.linked = @($z.linked | Where-Object { $_.id })
         }
         # r10 (adversary r10 A1): and a HARD link is a second name for the same file, with its own final path, so the paths differ while the file is the one the runner writes. Compare file
@@ -692,24 +694,35 @@ function Get-RunDirOutputRefusal([string]$Path) {
         $a = [IO.Path]::GetDirectoryName($full)
         try { while ($a) { $aboveIds.Add((Get-FileIdentity $a).key); $a = [IO.Path]::GetDirectoryName($a) } } catch { $script:refusalInputUnopened = $true; throw }   # r6: the input's own folders
         if ($id.links -gt 1) {
+            # r2 (adversary f5b181d4 A1): RANKED, not raced. A file that will not identify (or resolve) is kept, the scan goes on, and an alias found anywhere -- any folder, any
+            # zone, met before or after it -- is the answer; the kept failure is thrown only when there is none (an alias outranks an unresolved output, the RPF-10 order). The
+            # listings still throw at once, as the base's did before any file was read.
+            $scanFail = $null
             foreach ($z in $zones) {
                 $scan = [System.Collections.Generic.List[object]]::new()
+                $atRoot = @{ keep = @($z.root) }
                 foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -File -ErrorAction Stop)) {
-                    foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $scan.Add($c); break } }
+                    foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $scan.Add([pscustomobject]@{ item = $c; scope = $atRoot }); break } }
                 }
                 foreach ($d in $z.dirs) {
                     $dp = Join-Path $z.root $d
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and $_.name -ieq $d })
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
-                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -MayVanish:($lk.Count -eq 0))) { $scan.Add($c) } }   # (pass 2 A4)
+                    # (pass 2 A4; r2 A2, A3: the zone root stays, and a link's target vanishes only with its entry)
+                    $walk = @{ keep = @($z.root); top = $dp; mayVanish = ($lk.Count -eq 0); entry = $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) }
+                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $walk }) } }
                 }
-                foreach ($c in $scan) {
+                foreach ($s in $scan) {
                     # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file listed and gone before its identity (or its path) is read names nothing, so it is no second name of the input
-                    $ci = Get-ListedIdentity $c.FullName
-                    if ($ci -and $ci.key -ceq $id.key) { $cp = Get-ListedPhysicalPath $c.FullName; if ($cp -and $cp -ine $full) { $hardLinkOf = $c.FullName; $hardLinkZone = $z; break } }
+                    try {
+                        $ci = Get-ListedIdentity $s.item.FullName $s.scope
+                        if ($ci -and $ci.key -ceq $id.key) { $cp = Get-ListedPhysicalPath $s.item.FullName $s.scope; if ($cp -and $cp -ine $full) { $hardLinkOf = $s.item.FullName; $hardLinkZone = $z } }
+                    } catch { if (-not $scanFail) { $scanFail = $_ } }
+                    if ($hardLinkOf) { break }
                 }
                 if ($hardLinkOf) { break }
             }
+            if (-not $hardLinkOf -and $scanFail) { throw $scanFail }
         }
     } catch {
         $m = $_.Exception.Message -replace '\s+', ' '
@@ -795,33 +808,49 @@ function Test-GoneError($ErrorRecord) {
     $false
 }
 
-function Get-ListedPhysicalPath([string]$Path) {
-    try { Get-PhysicalPath $Path } catch { if ((Test-GoneError $_) -and (Test-NothingAtName $Path)) { return $null }; throw }
+function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
+    # r2 (adversary f5b181d4 A2, A3): a name is GONE -- skipped, not OUTPUT_ZONE_UNRESOLVED -- only when the failure itself is not-found (Test-GoneError), nothing is at the name now
+    # (Test-NothingAtName: a dangling link entry is something), AND the place it was listed from is still there. $Scope says where that is:
+    #   keep  -- folders that must all still be there (the zone root; the destination folder of a -Directory write). Lost, they are a required location lost, which refuses even
+    #            when the loss is found through a descendant (A2: quiet and quiet\q1 removed together; the run dir removed under the hard-link scan).
+    #   top   -- the folder a walk started from. A name under it may be gone while it is still there; with the top gone too, the top must be allowed to vanish:
+    #   mayVanish -- the top is a name a check just saw present (an owned directory under the zone root);
+    #   entry -- the top was reached through this link entry: it may vanish only when nothing is at the entry either (A3: junction and target both gone name nothing; the
+    #            entry still there with no target is a dangling link, refused).
+    if (-not ((Test-GoneError $ErrorRecord) -and (Test-NothingAtName $Name))) { return $false }
+    if ($null -eq $Scope) { return $true }
+    foreach ($k in @($Scope.keep)) { if ($k -and (Test-NothingAtName $k)) { return $false } }
+    if (-not $Scope.top) { return $true }
+    (-not (Test-NothingAtName $Scope.top)) -or [bool]$Scope.mayVanish -or ([bool]$Scope.entry -and (Test-NothingAtName $Scope.entry))
 }
 
-function Get-ListedIdentity([string]$Path) {
-    try { Get-FileIdentity $Path } catch { if ((Test-GoneError $_) -and (Test-NothingAtName $Path)) { return $null }; throw }
+function Get-ListedPhysicalPath([string]$Path, $Scope) {
+    try { Get-PhysicalPath $Path } catch { if (Test-ListedGone $_ $Path $Scope) { return $null }; throw }
 }
 
-function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recurse, [switch]$MayVanish) {
-    # Get-ChildItem -Force -ErrorAction Stop [-File] [-Recurse], listing one folder at a time (the census's FilesUnder shape), so a SUBFOLDER listed and gone before its descent is
-    # skipped; with -MayVanish so is the top folder (one a check just saw present). A folder that is there and will not list still throws. As Get-ChildItem -Recurse does without
-    # -FollowSymlink, a linked folder (junction, symlink) is returned but never descended.
+function Get-ListedIdentity([string]$Path, $Scope) {
+    try { Get-FileIdentity $Path } catch { if (Test-ListedGone $_ $Path $Scope) { return $null }; throw }
+}
+
+function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recurse, $Scope) {
+    # Get-ChildItem -Force -ErrorAction Stop [-File] [-Recurse], listing one folder at a time (the census's FilesUnder shape), so a folder listed and gone before its descent is
+    # skipped when Test-ListedGone says so ($Scope; its top is -LiteralPath, the top folder itself vanishing only as the scope allows). A folder that is there and will not list
+    # still throws. As Get-ChildItem -Recurse does without -FollowSymlink, a linked folder (junction, symlink) is returned but never descended.
     # r1 pass 1 (adversary A2): a caller's $PSDefaultParameterValues (Get-ChildItem:File = $true) would hide every subfolder from a per-folder listing, so none is descended; this
     # scope's empty table shadows it (and reaches every cmdlet called from here)
     $PSDefaultParameterValues = @{}
-    $dirs =[System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath); $mayGo = [bool]$MayVanish
+    $sc = [pscustomobject]@{ keep = @($(if ($Scope) { $Scope.keep })); top = $LiteralPath; mayVanish = [bool]$(if ($Scope) { $Scope.mayVanish }); entry = [string]$(if ($Scope) { $Scope.entry }) }
+    $dirs =[System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath)
     while ($dirs.Count -gt 0) {
         $d = $dirs.Pop()
-        try { $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop) } catch { if (-not ($mayGo -and (Test-GoneError $_) -and (Test-NothingAtName $d))) { throw }; $items = @() }
-        $mayGo = $true
+        try { $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop) } catch { if (-not (Test-ListedGone $_ $d $sc)) { throw }; $items = @() }
         $subs = [System.Collections.Generic.List[string]]::new()
         foreach ($c in $items) {
             if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $subs.Add($c.FullName) }
             if (-not ($File -and $c.PSIsContainer)) { $c }
         }
-        # r1 pass 2 (adversary A3): Get-ChildItem -Recurse's own order (a folder's entries, then each subfolder in listing order, depth first), so the first entry met is the one
-        # the base met: pushed last-first, the first subfolder is popped next
+        # Get-ChildItem -Recurse's shape (a folder's entries, then each subfolder in listing order, depth first). r2 (adversary f5b181d4 A1): that is PowerShell's per-folder
+        # order, not the base's native one (__pycache__ before agent-share), so no caller may let the order decide: an alias outranks a failure wherever each is met (ranked).
         for ($i = $subs.Count - 1; $i -ge 0; $i--) { $dirs.Push($subs[$i]) }
     }
 }
@@ -1124,7 +1153,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
@@ -1277,17 +1306,21 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
     if ($Directory) {
         # r7 pass 2 (adversary r7 A2): a folder's writer (Wait-VenueQuiet in quiet\, the job files) opens names inside it, and a file already there under such a name (a hard link or a
         # link to an input) is written through: every file under it is compared by identity with every input. One that will not identify: where a write lands is unknown.
-        try {
-            # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file or subfolder listed under it and gone before it is read names nothing (skipped); one there that will not list or identify
-            # throws. r1 pass 2 (adversary A1): the destination folder ITSELF may not vanish (no -MayVanish): it is the folder this run is about to write into, not a listed name
-            foreach ($c in @(Get-ListedChildItem -LiteralPath $Path -File -Recurse)) {
-                $ci = Get-ListedIdentity $c.FullName
-                if (-not $ci) { continue }
-                if ($inputKeys.ContainsKey($ci.key)) { $g = $inputKeys[$ci.key]; return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' is '$($c.FullName)' (another name for it) inside '$Path', a folder this run writes into" } }
-            }
-        } catch {
+        # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file or subfolder listed under it and gone before it is read names nothing (skipped); one there that will not list or identify
+        # refuses. r1 pass 2 (adversary A1): the destination folder ITSELF may not vanish: it is the folder this run is about to write into, not a listed name. r2 (adversary
+        # f5b181d4 A2): nor may it be lost under the walk -- a name under it counts as gone only while it is still there (keep), so quiet and quiet\q1 removed together refuse.
+        # r2 (f5b181d4 A1): RANKED, not raced: a file that will not identify is kept, and an input found under another name anywhere in the folder outranks it.
+        $dirFail = $null; $items = @()
+        $walk = @{ keep = @($Path); top = $Path }
+        try { $items = @(Get-ListedChildItem -LiteralPath $Path -File -Recurse -Scope $walk) } catch { $dirFail = $_ }
+        foreach ($c in $items) {
+            $ci = $(try { Get-ListedIdentity $c.FullName $walk } catch { if (-not $dirFail) { $dirFail = $_ }; $null })
+            if (-not $ci) { continue }
+            if ($inputKeys.ContainsKey($ci.key)) { $g = $inputKeys[$ci.key]; return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' is '$($c.FullName)' (another name for it) inside '$Path', a folder this run writes into" } }
+        }
+        if ($dirFail) {
             if ($unresolvedHit) { return $unresolvedHit }
-            return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "a file inside '$Path' cannot be resolved ($($_.Exception.Message -replace '\s+', ' ')), so where a write into it lands is unknown" }
+            return [pscustomobject]@{ kind = 'output'; input = ''; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $Path; why = "a file inside '$Path' cannot be resolved ($($dirFail.Exception.Message -replace '\s+', ' ')), so where a write into it lands is unknown" }
         }
     }
     $unresolvedHit
