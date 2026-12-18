@@ -3795,7 +3795,10 @@ function Get-DvDirectoryEntries {
     # IOException, a removed directory a DirectoryNotFoundException (an IOException too), whatever the caller's $ErrorActionPreference, and Test-DvReceiptValid's guard
     # types either as INCOMPLETE EVIDENCE_UNREADABLE. Each entry is a [IO.FileSystemInfo]: a caller reads Attributes (Directory, ReparsePoint) and Name, never PSIsContainer.
     param([Parameter(Mandatory)][string]$Path)
-    $entries = @([IO.DirectoryInfo]::new($Path).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
+    # (adversary r11 pass 5 A5: a RELATIVE path is resolved against PowerShell's location, as the caller's Test-Path resolved it, never the process directory .NET
+    # would use; GetUnresolvedProviderPathFromPSPath neither requires the path to exist nor expands a wildcard, so the enumeration below still decides what is there)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $entries = @([IO.DirectoryInfo]::new($full).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
     $entries
 }
 
@@ -6088,6 +6091,10 @@ function Get-DvExportStrictJsonRefusal {
     # (ConvertFrom-Json keeps only the last: `"llrawproc_total_ms":"900","llrawproc_total_ms":40` read 40, and the string the record schema refuses was never seen), or text
     # System.Text.Json does not accept (a comment, a trailing comma, a non-number literal, depth past 64), which no export writer prints. Pure; never throws.
     param([AllowNull()][AllowEmptyString()][string]$Text)
+    # r11 (adversary r11 pass 5 A2): $Text is a document's text with its ONE byte-order mark already dropped (ConvertTo-DvText); a U+FEFF still first is a second mark, which
+    # the re-encoding below turned back into a BOM the strict reader skips, so two marks read as one
+    if (([string]$Text).Length -gt 0 -and ([string]$Text)[0] -eq [char]0xFEFF) { return 'begins with more than one byte-order mark, which no export writer prints' }
+    if ([string]::IsNullOrWhiteSpace([string]$Text)) { return 'holds no JSON object (it is empty)' }
     if ($null -ne (ConvertFrom-DvStrictJsonBytes ([Text.UTF8Encoding]::new($false).GetBytes([string]$Text)))) { return $null }
     $rootKind = $null
     try { $d = [System.Text.Json.JsonDocument]::Parse([string]$Text); try { $rootKind = $d.RootElement.ValueKind } finally { $d.Dispose() } }
@@ -6097,6 +6104,24 @@ function Get-DvExportStrictJsonRefusal {
     # r11 (adversary r10 pass 4 A3): a member name or string value that is no Unicode text (a lone UTF-16 surrogate escape) is the strict reader's other refusal
     if (Test-DvJsonTextUndecodable $Text) { return 'holds a string that is not Unicode text (a lone UTF-16 surrogate escape), which no export writer prints' }
     'names a member twice in one object (ConvertFrom-Json keeps only the last)'
+}
+
+function Get-DvExportDocumentRefusal {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r11 (adversary r11 pass 5 A1 / A2 / A3): $null when the hashed BYTES of the published export-profile.json or output-manifest.json are
+    # one strict JSON object (UTF-8, at most one byte-order mark: ConvertFrom-DvStrictJsonBytes), else the typed reason in the document's own family. The writer and the
+    # validator call it on every one of the two they collect, and a refusal makes the leg INVALID whatever the outcome: Get-DvExportOutcome maps a failure terminal
+    # (EXPORT_EXIT_NONZERO ...) to FAIL before it reads a problem, the reader's '' is 'absent' (so an EMPTY published file was never judged), and a ProRes leg's profile
+    # is read by nothing. summary.json is refused by its own identity path in both callers, and a document that is not UTF-8 by Test-DvExportJsonNotUtf8. Pure; never throws.
+    param([string]$Name, [AllowNull()][byte[]]$Bytes)
+    $family = @{ 'export-profile.json' = 'EXPORT_RECORD_INVALID: export-profile.json {0}, so the record is not read'; 'output-manifest.json' = 'EXPORT_OUTPUT_MISMATCH: output-manifest.json {0}, so the manifest is not read' }
+    if (-not $family.ContainsKey([string]$Name) -or $null -eq $Bytes) { return $null }
+    try {
+        if ($null -ne (ConvertFrom-DvStrictJsonBytes $Bytes)) { return $null }
+        $why = Get-DvExportStrictJsonRefusal (ConvertTo-DvText $Bytes)
+        if ($null -eq $why) { $why = 'is not one strict JSON object' }
+    }
+    catch { $why = 'is not one strict JSON object' }
+    $family[[string]$Name] -f $why
 }
 
 function Test-DvJsonTextUndecodable {
@@ -6580,7 +6605,10 @@ function Test-DvExportStageLogRecords {
     foreach ($name in $script:ExportRenderedStages) {
         foreach ($f in @($perStage[$name].Keys | Sort-Object { [int64]$_ })) {
             $why = Get-DvExportTimingProblem $perStageD[$name][$f]   # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b: the EXACT [decimal] sum; the [double] one rounded 86400000.000000001 onto the ceiling)
-            if ($null -ne $why) { $overflow.Add("stage $name frame $f (the sum of its records) $why") }
+            # (r11, adversary r11 pass 5 A6: and it is no SAMPLE: the [double] sum the stage rows and the untimed residual read rounded 86400000.000000001 onto the ceiling and
+            # was published as a mean. The map now holds the exact refused [decimal], which every reader drops as a refused timing (Get-DvExportTimingProblem); the frame stays
+            # present, so the window checks read the record as published)
+            if ($null -ne $why) { $overflow.Add("stage $name frame $f (the sum of its records) $why"); $perStage[$name][$f] = $perStageD[$name][$f] }
         }
     }
     if ($overflow.Count -gt 0) { $problems.Add("EXPORT_RECORD_INVALID: $($overflow.Count) accumulated per-frame stage timing(s) do not conform (first: $($overflow[0]))") }
@@ -7209,6 +7237,10 @@ function Test-DvExportReceiptValid {
                 # r10 (adversary r10 A3): the hashed BYTES of a JSON document must be UTF-8; the text below replaces a byte that is not, and the writer refuses the same bytes
                 # (r11, adversary r10 pass 4 A1: and it is NOT read: its replaced text added EXPORT_SUMMARY_MISMATCH reasons from bytes this line had refused)
                 if (Test-DvExportJsonNotUtf8 -Name $name -Bytes $b) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read"); $notUtf8[$name] = $true; continue }
+                # (r11, adversary r11 pass 5 A1 / A3: the published profile and manifest are judged as the bytes they are, whatever the job's result: a refusal is INVALID even
+                # beside a failure terminal, which the re-derivation below would accept as FAIL, and an empty one is no 'absent' document)
+                $docWhy = Get-DvExportDocumentRefusal -Name $name -Bytes $b
+                if ($null -ne $docWhy) { $Invalid.Add($docWhy) }
                 $texts[$name] = ConvertTo-DvText $b
             }
         }

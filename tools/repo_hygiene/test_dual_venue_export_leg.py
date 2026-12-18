@@ -4226,7 +4226,12 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         (self.artifacts / "output-manifest.json").write_bytes(b"\xff")
         p = self.artifacts / "export-profile.json"
         p.write_bytes(p.read_bytes().replace(b'"raw_input_state": "x"', b'"raw_input_state": "x", "' + reasons[0].encode() + b'_ms": 1e0', 1))
-        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        # (the harness's identity stamp re-reads summary.json as UTF-8 text, which these bytes are not; an export leg reads no display.venue, so it is skipped)
+        self.stamp_identity = lambda *_a, **_k: None
+        try:
+            proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        finally:
+            del self.stamp_identity
         self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
         detail = receipt["outcomeDetail"]
