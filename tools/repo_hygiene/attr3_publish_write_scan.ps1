@@ -1331,11 +1331,25 @@ function Get-ArgumentBindingProblem($Parameter, $Value) {
     # refuses $null for a value-type parameter (-OutBuffer:$null) and an object[] where a scalar is required (-OutBuffer:@(1)); a mandatory
     # parameter refuses $null, '' and an empty list unless it allows them ([AllowNull], [AllowEmptyString], [AllowEmptyCollection]).
     if ($null -eq $Parameter -or $null -eq $Parameter.ParameterType -or $null -eq $Value) { return '' }
-    $constant = Get-BindingConstant $Value 0
-    if ($null -eq $constant) { return '' }
-    $raw = $constant.value
     $label = "-$($Parameter.Name) has a value"
     $attributes = @($Parameter.Attributes)
+    $constant = Get-BindingConstant $Value 0
+    # r15 (sol r15 pass 2 A5): a value Get-BindingConstant does not read is read by PowerShell's own safe evaluator (SafeGetValue: no
+    # command, no method, no variable but the automatic constants), which reads `(- $true)`, `([int]-1)` and `@(1;2)`. A value built only
+    # from literals that neither reads (`(0-1)`) is fixed by the text but unknown here: it is a binding problem unless the parameter takes
+    # any value (an [object], [psobject] or [string] type, or an array of one, with no transformation and no validation). A value that
+    # holds a variable or a command is a run-time value, the declared limit ('').
+    if ($null -eq $constant -and $Value -is [System.Management.Automation.Language.ExpressionAst]) {
+        try { $constant = @{ value = $Value.SafeGetValue() } } catch { $constant = $null }
+    }
+    if ($null -eq $constant) {
+        if (-not (Test-BuiltFromLiteralsOnly $Value)) { return '' }
+        $element = if ($Parameter.ParameterType.IsArray) { $Parameter.ParameterType.GetElementType() } else { $Parameter.ParameterType }
+        $checked = @($attributes | Where-Object { $_ -is [System.Management.Automation.ArgumentTransformationAttribute] -or $_ -is [System.Management.Automation.ValidateArgumentsAttribute] }).Count -gt 0
+        if (-not $checked -and @([object], [psobject], [string]) -contains $element) { return '' }
+        return "$label built from literals the scan cannot read ($(Get-AstSnippet $Value 160)), which its type or validation may refuse"
+    }
+    $raw = $constant.value
     foreach ($transform in @($attributes | Where-Object { $_ -is [System.Management.Automation.ArgumentTransformationAttribute] })) {
         try { $raw = $transform.Transform($ExecutionContext, $raw) }
         catch { return "$label its argument transformation refuses ($(Get-AstSnippet $Value 160))" }
@@ -4114,6 +4128,9 @@ function Test-EngineS2($Node, $Root) {
 function Get-EngineFlow($Node, $Root, [switch]$Read) {
     # E2: '' when the value of $Node is CONTAINED (S1 tested in place, a data member chain, S3 a single-binding variable whose every read
     # is contained, S4 for a read), otherwise the escape shape.
+    # r15 (sol r15 pass 2 A4): a carrier command's own redirection (`if (Get-Command Get-Date > 'capture.txt') {}`) sends its value to the
+    # redirection target before any test or discard reads it, as a redirection on a command expression does (below).
+    if ($Node -is [System.Management.Automation.Language.CommandAst] -and $Node.Redirections.Count -gt 0) { return 'a redirection' }
     $node = $Node
     while ($true) {
         $parent = $node.Parent
@@ -4729,7 +4746,37 @@ function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
     # The module key(s) whose file IS $Path. r10 (sol r9 pass 10 A1, A8): both sides are on-disk spellings (Get-PhysicalPath), so they
     # compare ordinally: the old case-folded fallback bound a call naming a.psm1, which does not exist in a case-sensitive directory, to
     # A.psm1 there (A8), and two spellings of one file on a case-insensitive directory were two modules (A1).
-    return @($Keys | Where-Object { [string]::Equals([string]$FullPaths[$_], $Path, [StringComparison]::Ordinal) })
+    # r15 (sol r15 pass 2 A6): answered from an index of $FullPaths by path (built once per map and size) and a set of $Keys (once per
+    # key collection), so n call sites against n modules cost n lookups, not n x n comparisons (moduleNameWork counts the index work).
+    # The caches are made on first use (a probe that loads this function alone has none).
+    if ($null -eq (Get-Variable -Name modulePathIndex -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) {
+        $script:modulePathIndex = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+        $script:moduleKeySets = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+    }
+    $work = 0L
+    $entry = $null
+    if (-not $script:modulePathIndex.TryGetValue($FullPaths, [ref]$entry) -or $entry.count -ne $FullPaths.Count) {
+        $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+        foreach ($k in @($FullPaths.Keys)) {
+            $work++
+            $p = [string]$FullPaths[$k]
+            if (-not $index.ContainsKey($p)) { $index[$p] = [System.Collections.Generic.List[string]]::new() }
+            $index[$p].Add([string]$k)
+        }
+        $entry = @{ count = $FullPaths.Count; index = $index }
+        $script:modulePathIndex[$FullPaths] = $entry
+    }
+    $keySet = $null
+    if (-not $script:moduleKeySets.TryGetValue($Keys, [ref]$keySet)) {
+        $keySet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($k in @($Keys)) { $work++; [void]$keySet.Add([string]$k) }
+        $script:moduleKeySets[$Keys] = $keySet
+    }
+    $work++
+    if ($null -ne (Get-Variable -Name scanCost -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) { $script:scanCost.moduleNameWork += $work }
+    $hits = $null
+    if (-not $entry.index.TryGetValue($Path, [ref]$hits)) { return @() }
+    return @($hits | Where-Object { $keySet.Contains($_) })
 }
 
 function ConvertFrom-DevicePathSpelling([string]$Full) {
@@ -5147,6 +5194,19 @@ function Get-ModuleReplacementForName([string]$ModuleKey, $ModuleAst, [string]$N
     return $answer
 }
 
+function Test-PrefixedExtractorName($Command, $Names) {
+    # r15 (sol r15 pass 2 A2): true when the tree that holds $Command has an Import-Module -Prefix the scan cannot read (Get-CommandPrefixes
+    # .problem) and one of $Names (the command's name and what it resolves to) has the shape Get-<prefix>AttrCudaEmbeddedFunctionSource,
+    # which an unread prefix may peel back to the extractor.
+    $prefixes = Get-CommandPrefixes $Command
+    if (-not $prefixes.problem) { return $false }
+    foreach ($candidate in @($Names)) {
+        $bare = ([string]$candidate).Substring(([string]$candidate).LastIndexOf('\') + 1)
+        if ($bare -match '^(?i)get-.+attrcudaembeddedfunctionsource$') { return $true }
+    }
+    return $false
+}
+
 function Get-SpliceCallSites([string]$Path) {
     # Every Get-AttrCudaEmbeddedFunctionSource call in the file, with the literal function names it asks for.
     $tokens = $null; $errors = $null
@@ -5230,7 +5290,10 @@ function Get-SpliceCallSites([string]$Path) {
         # r15 (sol r15 pass 1 A2 sibling): a name whose alias closure is past the limit may be the extractor (the names read are partial):
         # it is a call site, and the alias rule below makes its binding unproven.
         if ($script:lastResolveOverflow) { return $true }
-        return ($resolvedNames -contains 'get-attrcudaembeddedfunctionsource')
+        if ($resolvedNames -contains 'get-attrcudaembeddedfunctionsource') { return $true }
+        # r15 (sol r15 pass 2 A2, blocker): with a -Prefix the scan cannot read (`Import-Module M.psm1 -Prefix $p`), a name of the form
+        # Get-<prefix>AttrCudaEmbeddedFunctionSource may be the extractor imported under that prefix: it is a call site (unproven below).
+        return (Test-PrefixedExtractorName $n $resolvedNames)
     }, $true)
     # r15 (sol r14 pass 3 A6, blocker): a call by `&` or `.` whose command name has no literal value never reached the list above, so a file
     # whose only extractor call is `& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'` had no call site and no finding.
@@ -5250,6 +5313,7 @@ function Get-SpliceCallSites([string]$Path) {
             # r15 (sol r15 pass 1 A2, blocker): the names read are a partial alias closure, so the extractor may be among the rest.
             elseif ($script:lastResolveOverflow) { $why = "its command name ($($reducedName.value)) is one its aliases resolve into more than $($script:aliasClosureLimit) names" }
             elseif ($bareReduced -ieq 'Get-AttrCudaEmbeddedFunctionSource' -or $runsAs -contains 'get-attrcudaembeddedfunctionsource') { $why = "its command name is built at run time ($($reducedName.value)) and runs the extractor" }
+            elseif (Test-PrefixedExtractorName $unnamed (@($runsAs) + @($reducedName.value))) { $why = "its command name ($($reducedName.value)) may be the extractor imported under a -Prefix the scan cannot read" }
         }
         elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $element)) { $why = 'its command name is built from literals the scan cannot read, so it may be the extractor' }
         if (-not $why) { continue }
@@ -5289,7 +5353,8 @@ function Get-SpliceCallSites([string]$Path) {
         $bind = Get-SpliceModuleBinding $call $sourceDir $rootRebinding $defaultsReference
         if ($callName.Substring($callName.LastIndexOf('\') + 1) -ine 'Get-AttrCudaEmbeddedFunctionSource') {
             # Reached through an alias the source defines: which extractor (and so which module) it runs is not what the text names.
-            $bind = [pscustomobject]@{ kind = 'unsupported'; path = ''; reason = "the extractor is called through the alias '$callName' the source defines, so the extractor it runs is unproven" }
+            # r15 (sol r15 pass 2 A2; pass 1 A2): or through a -Prefix, or an alias closure, the scan cannot read.
+            $bind = [pscustomobject]@{ kind = 'unsupported'; path = ''; reason = "the extractor may be called through '$callName' (an alias the source defines, a -Prefix or an alias closure the scan cannot read), so the extractor it runs is unproven" }
         }
         if ($importedReplacement) {
             $prior = if ($bind.kind -eq 'unsupported') { "$($bind.reason); and " } else { '' }
@@ -5319,11 +5384,16 @@ if ($SpliceSource.Count -gt 0) {
     # ($script:AttrCudaModulePath). When no -ModulePath module defines it (a fixture), every module is a candidate.
     # Found by parsing, not by text, so a comment or a here-string that merely contains the definition does not count.
     $extractorModules = @($moduleTexts.PSBase.Keys | Where-Object { @(Get-AstFunctionNames $moduleAsts[$_]) -contains 'Get-AttrCudaEmbeddedFunctionSource' })
+    # r15 (sol r15 pass 2 A6): the module keys are listed once (not per call site), a path binding is an index lookup
+    # (Select-ModuleKeysByFullPath), and the modules that define a name are found once per candidate set and name ($definersMemo), so n
+    # call sites against n modules cost n lookups, not n x n.
+    $allModuleKeys = [string[]]@($moduleTexts.PSBase.Keys)
+    $definersMemo = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($spliceSource in $SpliceSource) {
         foreach ($site in @(Get-SpliceCallSites $spliceSource)) {
             # Bind the call to the module(s) the extractor will really read, so a same-named helper in another
             # module is never scanned in its place. A call whose binding cannot be proven is a finding.
-            $candidates = @($moduleTexts.PSBase.Keys)
+            $candidates = $allModuleKeys
             $bindingFailure = ''
             switch ($site.bind.kind) {
                 'unsupported' { $bindingFailure = $site.bind.reason }
@@ -5336,7 +5406,7 @@ if ($SpliceSource.Count -gt 0) {
                     # r10 (sol r9 pass 10 A1, A8): by the file the path opens (Get-PhysicalPath), so another spelling of a supplied module
                     # binds it, and a spelling no file answers to (a.psm1 beside only A.psm1 in a case-sensitive directory) binds nothing.
                     $physical = Get-PhysicalPath ([string]$site.bind.path)
-                    $candidates = @(if ($null -ne $physical) { Select-ModuleKeysByFullPath @($moduleTexts.PSBase.Keys) $moduleFullPaths $physical })
+                    $candidates = @(if ($null -ne $physical) { Select-ModuleKeysByFullPath $allModuleKeys $moduleFullPaths $physical })
                     if ($candidates.Count -gt 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which matches more than one scanner -ModulePath module ($($candidates -join ', ')) when case is ignored, so the file it reads is ambiguous" }
                     elseif ($candidates.Count -ne 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which is not a scanner -ModulePath module" }
                 }
@@ -5357,7 +5427,12 @@ if ($SpliceSource.Count -gt 0) {
             foreach ($functionName in $site.names) {
                 # The extractor's own pattern (Get-AttrCudaEmbeddedFunctionSource in AttrCudaArtifacts.psm1).
                 $pattern = '(?ms)^function\s+' + [regex]::Escape($functionName) + '\s*\{.*?^\}'
-                $definers = @($candidates | Where-Object { [regex]::IsMatch($moduleTexts[$_], $pattern) })
+                $setKey = if ([object]::ReferenceEquals($candidates, $allModuleKeys)) { '*' } else { $candidates -join "`0" }
+                $definers = $null
+                if (-not $definersMemo.TryGetValue("$setKey`0`0$functionName", [ref]$definers)) {
+                    $definers = [string[]]@($candidates | Where-Object { $script:scanCost.moduleNameWork++; [regex]::IsMatch($moduleTexts[$_], $pattern) })
+                    $definersMemo["$setKey`0`0$functionName"] = $definers
+                }
                 if ($definers.Count -eq 0) {
                     $where = if ($site.bind.kind -eq 'path' -or ($site.bind.kind -eq 'default' -and $extractorModules.Count -eq 1)) { "the module this call reads ($($candidates[0]))" } else { 'no -ModulePath module' }
                     Add-SpliceFinding $site.source $site.line $functionName $site.text "$where defines an extractable function named '$functionName'"

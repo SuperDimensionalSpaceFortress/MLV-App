@@ -3930,6 +3930,11 @@ class SplicedBodyScanR11SoundnessTests(unittest.TestCase):
         })
 
 
+# r15 (sol r15 pass 2 A1): this class runs pwsh scans and cmd.exe (make_junction), so it carries the same Windows and pwsh guards as every
+# other scan class; without them an ubuntu shard ran it and raised FileNotFoundError before a test could skip
+# (SplicedBodyScanHeaderTests.test_r15c_every_class_that_runs_pwsh_or_cmd_is_guarded pins the class rule).
+@requires_pwsh
+@unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
 class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
     """r12, sol r11 pass 14 (on 2cdad509) A1-A4 and pass 13 (on ab1d958d) A3, A8, A9: alias targets are counted as the canonical names
     they run as, and repeated ones cost nothing (P14-A1, A2); wildcard head and tail routes are filed under the less shared literal and
@@ -5072,11 +5077,12 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
     def test_r15c_a2_a_prefix_the_scan_cannot_read_hides_no_extractor_call(self) -> None:
         """r15 pass 2 A2 (blocker) verbatim: `$p = 'X'; Import-Module M.psm1 -Prefix $p`, then the only call `Get-XAttrCudaEmbeddedFunctionSource
         -Name 'Probe'`. The prefix is unreadable, so the name may be the extractor; the call was dropped from the inventory with no finding.
-        Sibling: the same name run by `&` from a reduced string. Control: a readable -Prefix 'Y' with a call to another Get-X... name and a
-        literal extractor call binds."""
+        Sibling: the same name run by `&` from a constant string expression. (Through a variable, `$c = '...'; & $c`, the unreadable prefix
+        also leaves $c's single binding unproven -- a Set-<prefix>Variable may rebind it -- so the name is a run-time value, the scan's
+        declared limit.) Control: a readable -Prefix 'Y' with a call to another Get-X... name and a literal extractor call binds."""
         rows = {
             "verbatim": ("$p = 'X'\nImport-Module (Join-Path $PSScriptRoot 'Extractor.psm1') -Prefix $p\nGet-XAttrCudaEmbeddedFunctionSource -Name 'Probe'\n", ["unproven-binding"]),
-            "reduced": ("$p = 'X'\nImport-Module (Join-Path $PSScriptRoot 'Extractor.psm1') -Prefix $p\n$c = 'Get-X' + 'AttrCudaEmbeddedFunctionSource'\n& $c -Name 'Probe'\n", ["unproven-binding"]),
+            "reduced": ("$p = 'X'\nImport-Module (Join-Path $PSScriptRoot 'Extractor.psm1') -Prefix $p\n& ('Get-X' + 'AttrCudaEmbeddedFunctionSource') -Name 'Probe'\n", ["unproven-binding"]),
             "control": ("Import-Module (Join-Path $PSScriptRoot 'Other.psm1') -Prefix 'Y'\n$null = Get-XOtherThing\nGet-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", []),
         }
         with tempfile.TemporaryDirectory(prefix="attr3-r15c-a2-") as tmp:
