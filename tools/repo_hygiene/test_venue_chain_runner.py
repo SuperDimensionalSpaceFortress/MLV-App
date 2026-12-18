@@ -2995,7 +2995,7 @@ function Put([string]$Nonce, [DateTime]$Expires) {
     [IO.File]::WriteAllText($path, ($j | ConvertTo-Json -Compress))
 }
 $points = 0; $bad = 0
-foreach ($holder in 'ours', 'foreign', 'absent', 'grace') {
+foreach ($holder in 'ours', 'foreign', 'absent', 'grace', 'shortened') {   # shortened (pass 11 A3): this nonce, but the file's expiry was cut to 4 s before the cached one
     foreach ($delayMs in 0, 500, 3000, 6000) {
         foreach ($minLeft in 0.0, 3.0) {
             for ($k = -40; $k -le 40; $k++) {   # the check's start instant swept across the expiry AND the margin boundary, 250 ms steps (-10 s .. +10 s)
@@ -3007,13 +3007,16 @@ foreach ($holder in 'ours', 'foreign', 'absent', 'grace') {
                     'foreign' { Put 'other' $exp.AddHours(1) }
                     'absent' { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
                     'grace' { [IO.File]::WriteAllText($path, '{"nonce":"mine"}') }
+                    'shortened' { Put 'mine' $exp.AddSeconds(-4) }
                 }
+                $fileExp = $(if ($holder -ceq 'shortened') { $exp.AddSeconds(-4) } else { $exp })
                 $start = $exp.AddMilliseconds(250 * $k); $end = $start.AddMilliseconds($delayMs)
                 $script:fakeNow = $start; $script:readDelayMs = $delayMs
                 $got = [string](Get-ChainClaimLoss $mine 'bachelor' $clock $minLeft)
                 $need = $minLeft + $margin
-                $want = $(if ($start -ge $exp) { 'reason=expired ' } elseif (($exp - $start).TotalSeconds -lt $need) { 'reason=expiring ' } elseif ($holder -cne 'ours') { 'reason=not-ours ' }
-                    elseif ($end -ge $exp) { 'reason=expired ' } elseif (($exp - $end).TotalSeconds -lt $need) { 'reason=expiring ' } else { '' })
+                $want = $(if ($start -ge $exp) { 'reason=expired ' } elseif (($exp - $start).TotalSeconds -lt $need) { 'reason=expiring ' }
+                    elseif ($holder -cnotin @('ours', 'shortened') -or $start -ge $fileExp) { 'reason=not-ours ' }   # the file's claim is stale at the read instant: no longer LIVE
+                    elseif ($end -ge $fileExp) { 'reason=expired ' } elseif (($fileExp - $end).TotalSeconds -lt $need) { 'reason=expiring ' } else { '' })
                 $points++
                 $ok = $(if ($want) { $got.StartsWith($want) } else { $got -ceq '' })
                 if (-not $ok) { $bad++; "BAD holder=$holder delayMs=$delayMs minLeft=$minLeft k=$k got=[$got] want=[$want]" }
@@ -3038,8 +3041,9 @@ foreach ($holder in 'ours', 'foreign', 'absent', 'grace') {
         clock read after the claim read, and the whole-claim requirement."""
         r = self.run_claim_loss_sweep("", self.case / "claims-sweep")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("points=2592 bad=0", r.stdout, r.stdout + r.stderr)
+        self.assertIn("points=3240 bad=0", r.stdout, r.stdout + r.stderr)
         mutants = {
+            "file expiry ignored": ("if ($fileExp -lt $exp) { $exp = $fileExp }=>", "BAD holder=shortened delayMs=0 minLeft=0 k=-35 "),
             "expiry -gt": ("if ($At -ge $exp)=>if ($At -gt $exp)", "BAD holder=ours delayMs=0 minLeft=0 k=0 "),
             "no margin": ("$need = [double]$MinLeftSec + $script:ClaimLaunchMarginSec=>$need = [double]$MinLeftSec", "BAD holder=ours delayMs=0 minLeft=0 k=-1 "),
             "no read after": ("$why = & $timeLoss (& $clockNow)=>$why = ''", "BAD holder=ours delayMs=6000 minLeft=0 k=-40 "),

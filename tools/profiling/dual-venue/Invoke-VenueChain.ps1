@@ -699,6 +699,14 @@ function Get-ChainClaimLoss([object]$Claim, [string]$OnVenue, [scriptblock]$Cloc
     if ($seen.state -cne 'LIVE' -or $null -ne $seen.reason -or $holder -cne [string]$Claim.nonce) {
         return "reason=not-ours state=$($seen.state)$(if ($seen.reason) { "/$($seen.reason)" }) nonce=$($Claim.nonce) holderNonce=$(if ($holder) { $holder } else { 'none' })"
     }
+    # r6 pass 11 A3: the file may carry a SHORTER expiry than the one this chain cached at the grant (Update-VenueClaim rewrites only expiresUtc under the same nonce), so the
+    # check after the read judges the earlier of the two. An expiry in the file that does not read is no proof of holding (fail closed).
+    $fe = $seen.claim.expiresUtc
+    $fileExp = $null
+    if ($fe -is [DateTime]) { $fileExp = $(if ($fe.Kind -eq [DateTimeKind]::Unspecified) { [DateTime]::SpecifyKind($fe, [DateTimeKind]::Utc) } else { $fe.ToUniversalTime() }) }
+    else { $o2 = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse([string]$fe, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o2)) { $fileExp = $o2.UtcDateTime } }
+    if ($null -eq $fileExp) { return "reason=expiry-unreadable source=claim-file nonce=$($Claim.nonce)" }
+    if ($fileExp -lt $exp) { $exp = $fileExp }
     # r6 pass 10 A1: the claim read may block, so the clock is read again AFTER it: a read that returned past the expiry (or inside the margin) is a loss, never a success
     # judged on the instant before the read
     $why = & $timeLoss (& $clockNow)
