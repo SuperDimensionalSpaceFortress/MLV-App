@@ -4696,6 +4696,94 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertEqual(got, {k: [] for k in got}, describe(from_drive["splicedViolations"] + from_share["splicedViolations"]))
         self.assertEqual(([s["name"] for s in both["spliced"]], self.call_tokens(both, "drive.ps1")), (["Probe"], []), describe(both["splicedViolations"]))
 
+    def test_r14b_a1_name_blind_and_wide_general_candidates_stay_linear(self) -> None:
+        """r14 pass 1 A1 verbatim (TB-01 scaling, counts at n, 2n, 4n): n computed member reads `$null = $map.$key` (a member name the scan
+        cannot read, on a receiver that is no session) next to n carriers sat in the general list with no weight, and every carrier re-read
+        all of them; one `Write-Output -OutVariable spare -InputObject ('x', ...)` with n literals had weight one, and every carrier walked
+        its n operands."""
+        def one_source(body):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(body(size) + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        def carriers(size):
+            return "".join(f"$q{i:04d} = Get-Command Get-Date\nif ($null -ne $q{i:04d}) {{}}\n" for i in range(1, size + 1))
+
+        def computed_members(size):
+            return "$map = @{ a = 1 }\n$key = 'a'\n" + "$null = $map.$key\n" * size + carriers(size)
+
+        def wide_operands(size):
+            literals = ", ".join("'x'" for _ in range(size)) if size else "'x'"
+            return f"Write-Output -OutVariable spare -InputObject ({literals})\n" + carriers(size)
+
+        self.assert_linear({
+            "r14b-a1-computed-members": (one_source(computed_members), ("routeNodes", "routeChars")),
+            "r14b-a1-wide-operands": (one_source(wide_operands), ("routeNodes", "routeChars")),
+        })
+
+    def test_r14b_a2_general_and_filed_patterns_share_one_cap(self) -> None:
+        """r14 pass 1 A2 verbatim: 32 `Get-Variable -Name '[z]' -ErrorAction SilentlyContinue` (general) and 33 'q*Z?' (filed under head
+        'q') are 65 patterns every proof of $q0001 compares, so its route is unreadable (refused). Direct-proof sibling: 65 one-pattern
+        '[z]' commands and no carrier, with the default and the $PSScriptRoot calls (the defaults and root proofs counted each command
+        alone). Controls: 30 + 30, and 64 one-pattern commands, bind."""
+        root_call = "$r = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Extractor.psm1')\n"
+        general = "if (Get-Variable -Name '[z]' -ErrorAction SilentlyContinue) {}\n"
+        filed = "if (Get-Variable -Name 'q*Z?' -ErrorAction SilentlyContinue) {}\n"
+        bare = "if (Get-Variable -Name '[z]') {}\n"
+        rows = {
+            "mixed-over": (general * 32 + filed * 33 + self.CARRIER, ["unproven-binding"]),
+            "mixed-within": (bare * 30 + "if (Get-Variable -Name 'q*Z?') {}\n" * 30 + self.CARRIER, []),
+            "direct-over": (bare * 65 + root_call, ["unproven-binding", "unproven-binding"]),
+            "direct-within": (bare * 64 + root_call, []),
+        }
+        self.assert_rows(rows, "attr3-r14b-a2-")
+
+    def test_r14b_a3_a_share_spelling_binds_only_when_that_spelling_opens(self) -> None:
+        """r14 pass 1 A3 (seam): the administrative-share mapping is wrapped so that '\\\\localhost\\NoSuchShareR14$\\...' (a share this host
+        does not have) maps to the real local file. The extractor would open the UNC spelling and fail, so Get-PhysicalPath gives it no
+        identity. Control: the local spelling resolves."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r14b-a3-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "Extractor.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            unc = "\\\\localhost\\NoSuchShareR14$" + str(module)[2:]
+            script = ("$t = $null; $e = $null\n"
+                      f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCANNER}', [ref]$t, [ref]$e)\n"
+                      "foreach ($f in @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and [object]::ReferenceEquals($x.Parent.Parent, $ast) }, $true))) {\n"
+                      "  . ([scriptblock]::Create($f.Extent.Text))\n}\n"
+                      "function ConvertFrom-LoopbackAdminShare([string]$Full) {\n"
+                      f"  if ($Full -eq '{unc}') {{ return '{module}' }}\n"
+                      "  return $Full\n"
+                      "}\n"
+                      f"@{{ unc = (Get-PhysicalPath '{unc}'); local = (Get-PhysicalPath '{module}') }} | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r14b-a3p-"))
+        self.assertIsNone(got["unc"], got)
+        self.assertIsNotNone(got["local"], got)
+
+    def test_r14b_a4_a_value_the_parameter_type_cannot_hold_is_a_binding_problem(self) -> None:
+        """r14 pass 1 A4 verbatim: `Out-Null -OutBuffer:(+ 2147483648L)` (S1) and `Invoke-Command -ScriptBlock { 7 } -OutBuffer:(+ 2147483648L)`
+        (E4) are CannotConvertArgument (OutBuffer is an Int32), so neither is a bound discard or literal job. Sibling: the unsigned literal
+        2147483648L. Controls: -OutBuffer:(+ 2) and the switch -Verbose:(- 1) bind."""
+        rows = {
+            "s1-outbuffer-big": ("Get-Command Get-Date | Out-Null -OutBuffer:(+ 2147483648L)\n", ["unproven-binding"]),
+            "e4-outbuffer-big": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:(+ 2147483648L)\n", ["unproven-binding"]),
+            "e4-outbuffer-literal": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:2147483648L\n", ["unproven-binding"]),
+            "e4-outbuffer-small": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:(+ 2)\n", []),
+            "s1-verbose-signed": ("Get-Command Get-Date | Out-Null -Verbose:(- 1)\n", []),
+        }
+        self.assert_rows(rows, "attr3-r14b-a4-")
+
+    def test_r14b_a5_call_tokens_reads_only_its_own_source(self) -> None:
+        """r14 pass 1 A5 (advisory): call_tokens matched a source by the END of its name, so 'plus.ps1' also read 'long-plus.ps1'."""
+        result = {"splicedViolations": [
+            {"rule": "splice", "function": "", "source": "x/long-plus.ps1", "token": "unproven-binding"},
+            {"rule": "splice", "function": "", "source": "x/plus.ps1", "token": "t2"},
+        ]}
+        self.assertEqual(self.call_tokens(result, "plus.ps1"), ["t2"])
+        self.assertEqual(SplicedBodyScanR8SoundnessTests.call_tokens(result, "long-plus.ps1"), ["unproven-binding"])
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""

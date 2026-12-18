@@ -2006,6 +2006,8 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                 $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
                 if ($null -eq $operandRoot) { continue }
                 foreach ($operand in @(Expand-Operands $operandRoot)) {
+                    # r14 (sol r14 pass 1 A1): each operand this route proof walks is charged (counter only; the RED scaling pin reads it).
+                    $script:scanCost.routeChars++
                     $plain = Get-UnwrappedOperand $operand
                     if ($plain -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $plain -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { continue }
                     $constant = Get-ConstantString $operand
