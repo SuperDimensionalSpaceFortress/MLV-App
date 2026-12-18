@@ -154,6 +154,11 @@
 #      with no heat feed therefore tags every leg it runs with the gate on; such a venue's spec turns the gate off (-ThermalWaitCapSec 0) with a recorded reason. Each RAN row the gate judged carries startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM |
 #      CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and startHeatWaitSec, and the log one START_HEAT_GATE line.
 #      -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card). The first bench proof is PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-2.
+#  12. HOST-SPEED COVARIATE (BENCH-HOSTSLOW-LJ92-COVARIATE-1; VenueChain.psm1 Get-VenueLegHostSpeedReading / Get-VenueHostSpeedTag, the rule is in that module). The quiet and heat gates passed
+#      leg 87b7612e while the host ran every CPU stage 1.4-1.7x slow, so its fps drop read as a regression. Each RAN row now carries hostSpeed (NORMAL | HOSTSLOW_PROVISIONAL | UNKNOWN | NOT_APPLICABLE),
+#      hostSpeedReason, lj92PrefetchMs (the leg's raw_prefetch_worker_lj92_ms_avg from its hash-bound run log), hostSpeedRefMedianMs, hostSpeedRefN, hostSpeedRatio and hostSpeedFactor; the LEG line ends
+#      hostSpeed=<tag> and a cpu leg logs one HOST_SPEED line. The reference is this run's earlier COUNTED, untagged legs of the same cell (legId, venue, backend, build); a cell's first leg is UNKNOWN.
+#      The tag is a provisional MARKER for readers (goal watch, regression guard, lever-line stop rule): it never changes class, counted, outcome or exit code, and never drops a leg.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -2319,6 +2324,8 @@ function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -Ceiling:$Ceiling
 }
 $results =[System.Collections.Generic.List[object]]::new()
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 (header item 12): the host-speed readings of this run's COUNTED legs that were not themselves tagged HOSTSLOW_PROVISIONAL, the reference pool of each later leg of the same cell
+$hostSpeedPool = [System.Collections.Generic.List[object]]::new()
 $batches = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
 $stopReason = $null
@@ -3369,13 +3376,21 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $row['startHeatMaxMeanC'] = $StartMaxMeanC; $row['startHeatMaxThrottledRows'] = $StartMaxThrottledRows; $row['startHeatWaitSec'] = $th.startGate.waitSec
                 }
                 $row['heatAtGrant'] = $(if ($null -ne $ja -and $ja.PSObject.Properties['heat'] -and $ja.heat) { [string]$ja.heat } else { 'unknown' })
+                # item 12 (BENCH-HOSTSLOW-LJ92-COVARIATE-1): the host-speed covariate, a MARKER only (class, counted and outcome above are final and unchanged by it)
+                $hsReading = Get-VenueLegHostSpeedReading -ReceiptPath $receipt -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
+                $hs = Get-VenueHostSpeedTag -Reading $hsReading -Reference @($hostSpeedPool)
+                $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['hostSpeedRefMedianMs'] = $hs.refMedianMs
+                $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
+                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add($hsReading) }
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)
                 Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
                 $b.legsRan++; if ($counted) { $b.legsCounted++ }
-                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
+                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' }) hostSpeed=$($hs.hostSpeed)"
                 if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
+                # item 12: the typed host-speed line, one per RAN cpu leg (a NOT_APPLICABLE cuda leg prints none)
+                if ($hs.hostSpeed -cne 'NOT_APPLICABLE') { LogBest "HOST_SPEED leg=$($leg.name) hostSpeed=$($hs.hostSpeed) counted=$counted lj92Ms=$(if ($null -ne $hs.lj92Ms) { $hs.lj92Ms.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' }) refMedianMs=$(if ($null -ne $hs.refMedianMs) { ([double]$hs.refMedianMs).ToString('0.###', [Globalization.CultureInfo]::InvariantCulture) } else { 'NA' }) refN=$($hs.refN) factor=$($hs.factor.ToString([Globalization.CultureInfo]::InvariantCulture)) reason=$($hs.reason -replace '\s+', '_')" }
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }
                 if ($pending.Count -gt 0 -and $CooldownSec -gt 0) {

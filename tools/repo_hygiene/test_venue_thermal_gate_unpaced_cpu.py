@@ -629,5 +629,201 @@ class UnpacedCpuStartHeatRunnerTests(unittest.TestCase):
         self.assertEqual(runner.count("$script:SpecUnpaced["), 2, "one write (the preflight's judged bytes) and one read (Test-LegUnpacedCpu): no gate-time spec read")
 
 
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 (design-CPU-S1-WINDOWED-IDEA-SWEEP-1-20261129T0920Z, NO_GO): the host-speed covariate. The fixtures are modelled on the two r4 s1 cpu legs that shared build
+# manifest b454b25b: a4e7e2f1 (normal host, raw_prefetch_worker_lj92_ms_avg 27.43 ms) and 87b7612e (slow host, 45.68 ms = 1.67x), plus the normal-state windowed leg 392bcd7f (31.91 ms = 1.16x).
+# They are placed in ONE cell (legId, venue, backend, build) here: the covariate compares a leg with its own cell only.
+VENUE_CHAIN = tvtg.DV / "VenueChain.psm1"
+LJ92_NORMAL, LJ92_NORMAL_WINDOWED, LJ92_SLOW = 27.43, 31.91, 45.68
+BUILD = "b454b25b" + "0" * 56
+COMMIT = "59e54abd" + "0" * 32
+
+
+def chain_json(body: str):
+    r = subprocess.run([tvlb.PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                        f"$ErrorActionPreference='Stop'; Import-Module '{VENUE_CHAIN}' -Force -DisableNameChecking; ConvertTo-Json -Depth 6 -Compress -InputObject @({body})"],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise AssertionError(r.stdout + r.stderr)
+    return json.loads(r.stdout)
+
+
+def write_leg(root: Path, name: str, log_text: str | None, *, leg_id: str = "m16-s1-cpu-windowed", backend: str = "cpu", venue: str = "bachelor", build: str = BUILD,
+              commit: str = COMMIT, bind_log: bool = True) -> Path:
+    """One leg as Invoke-VenueLeg lays it out: <root>\\receipts\\<card>\\<legId>\\<venue>\\<id>.json and <root>\\evidence\\<id>\\logs\\smoke-run.log, the receipt binding the log's sha256."""
+    ev = root / "evidence" / name
+    (ev / "logs").mkdir(parents=True, exist_ok=True)
+    log_sha = "0" * 64
+    if log_text is not None:
+        data = log_text.encode("utf-8")
+        (ev / "logs" / "smoke-run.log").write_bytes(data)
+        if bind_log:
+            import hashlib
+            log_sha = hashlib.sha256(data).hexdigest()
+    rc = {"schema": "mlv-app/dual-venue-receipt/v1", "legId": leg_id, "venue": {"name": venue}, "subject": {"backend": backend, "buildManifestSha256": build},
+          "metrics": {"sourceCommit": commit}, "outcome": "PASS", "evidence": {"localEvidenceDir": str(ev), "logSha256": log_sha}}
+    rp = root / "receipts" / "CARD" / leg_id / venue / f"{name}.json"
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(rc), encoding="utf-8")
+    return rp
+
+
+def overlap_log(avg: str) -> str:
+    return ("playback_smoke.start clip=fixture\n"
+            f"playback_smoke.overlap_summary render_starts=453 raw_prefetch_worker_lj92_ms_avg={avg} raw_prefetch_worker_lj92_ms_max=150.9 raw_fg_direct_decodes=41\n")
+
+
+def ps_path(p: Path) -> str:
+    return "'" + str(p).replace("'", "''") + "'"
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateModuleTests(unittest.TestCase):
+    """VenueChain.psm1 ConvertFrom-VenueLj92PrefetchLog / Get-VenueLegHostSpeedReading / Get-VenueHostSpeedTag, from fixture receipts only."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def tag(self, leg: Path, refs: list[Path], extra: str = "") -> dict:
+        ref_expr = "@(" + ", ".join(f"(Get-VenueLegHostSpeedReading -ReceiptPath {ps_path(r)})" for r in refs) + ")"
+        return chain_json(f"Get-VenueHostSpeedTag -Reading (Get-VenueLegHostSpeedReading -ReceiptPath {ps_path(leg)}{extra}) -Reference {ref_expr}")[0]
+
+    def test_the_slow_host_leg_87b7612e_is_tagged_against_its_normal_twin_a4e7e2f1(self) -> None:
+        normal = write_leg(self.root, "a4e7e2f1", overlap_log(str(LJ92_NORMAL)))
+        slow = write_leg(self.root, "87b7612e", overlap_log(str(LJ92_SLOW)))
+        got = self.tag(slow, [normal])
+        self.assertEqual(got["hostSpeed"], "HOSTSLOW_PROVISIONAL", got)
+        self.assertEqual((got["lj92Ms"], got["refMedianMs"], got["refN"], got["ratio"], got["factor"]), (LJ92_SLOW, LJ92_NORMAL, 1, 1.6653, 1.3), got)
+
+    def test_a_normal_state_leg_within_the_spread_is_normal(self) -> None:
+        normal = write_leg(self.root, "a4e7e2f1", overlap_log(str(LJ92_NORMAL)))
+        windowed = write_leg(self.root, "392bcd7f", overlap_log(str(LJ92_NORMAL_WINDOWED)))
+        got = self.tag(windowed, [normal])
+        self.assertEqual(got["hostSpeed"], "NORMAL", got)
+        self.assertEqual(got["ratio"], 1.1633, got)
+
+    def test_the_factor_is_strict_and_the_reference_is_the_lower_median(self) -> None:
+        refs = [write_leg(self.root, f"r{i}", overlap_log(v)) for i, v in enumerate(["20", "40"])]   # lower median of two = 20
+        at = write_leg(self.root, "at", overlap_log("26"))        # 1.3x exactly: not above the factor
+        above = write_leg(self.root, "above", overlap_log("26.01"))
+        self.assertEqual(self.tag(at, refs)["hostSpeed"], "NORMAL")
+        got = self.tag(above, refs)
+        self.assertEqual((got["hostSpeed"], got["refMedianMs"], got["refN"]), ("HOSTSLOW_PROVISIONAL", 20.0, 2), got)
+
+    def test_an_unreadable_lj92_is_a_typed_unknown_never_normal(self) -> None:
+        normal = write_leg(self.root, "a4e7e2f1", overlap_log(str(LJ92_NORMAL)))
+        cases = {
+            "no-line": "playback_smoke.start clip=fixture\n",
+            "no-key": "playback_smoke.overlap_summary render_starts=453 raw_prefetch_worker_lj92_ms_max=150.9\n",
+            "zero": overlap_log("0"),
+            "nan": overlap_log("NaN"),
+            "inf": overlap_log("Infinity"),
+            "text": overlap_log("abc"),
+            "empty": overlap_log(""),
+            "repeated": "playback_smoke.overlap_summary raw_prefetch_worker_lj92_ms_avg=20 raw_prefetch_worker_lj92_ms_avg=50\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                got = self.tag(write_leg(self.root, name, text), [normal])
+                self.assertEqual(got["hostSpeed"], "UNKNOWN", got)
+                self.assertTrue(got["reason"].startswith("lj92-unreadable"), got)
+                self.assertIsNone(got["lj92Ms"], got)
+
+    def test_a_log_or_receipt_that_is_not_the_bound_bytes_is_unknown(self) -> None:
+        normal = write_leg(self.root, "a4e7e2f1", overlap_log(str(LJ92_NORMAL)))
+        unbound = write_leg(self.root, "87b7612e", overlap_log(str(LJ92_SLOW)), bind_log=False)
+        self.assertEqual(self.tag(unbound, [normal])["hostSpeed"], "UNKNOWN")
+        missing = write_leg(self.root, "nolog", None)
+        self.assertEqual(self.tag(missing, [normal])["hostSpeed"], "UNKNOWN")
+        slow = write_leg(self.root, "slow2", overlap_log(str(LJ92_SLOW)))
+        got = self.tag(slow, [normal], " -ExpectReceiptSha256 ('0' * 64)")
+        self.assertEqual((got["hostSpeed"], got["reason"]), ("UNKNOWN", "receipt-unreadable: receipt-not-the-published-bytes"), got)
+        self.assertEqual(self.tag(self.root / "absent.json", [normal])["hostSpeed"], "UNKNOWN")
+
+    def test_only_the_same_cell_is_a_reference(self) -> None:
+        slow = write_leg(self.root, "87b7612e", overlap_log(str(LJ92_SLOW)))
+        others = [write_leg(self.root, "other-build", overlap_log(str(LJ92_NORMAL)), build="1" * 64),        # the other arm of an A/B
+                  write_leg(self.root, "other-commit", overlap_log(str(LJ92_NORMAL)), commit="2" * 40),
+                  write_leg(self.root, "other-leg", overlap_log(str(LJ92_NORMAL)), leg_id="m16-s1-cpu-fullscreen"),
+                  write_leg(self.root, "other-venue", overlap_log(str(LJ92_NORMAL)), venue="ultra-magnus")]
+        got = self.tag(slow, others)
+        self.assertEqual((got["hostSpeed"], got["reason"], got["refN"]), ("UNKNOWN", "no-reference-leg-in-cell", 0), got)
+
+    def test_a_cuda_leg_is_not_applicable(self) -> None:
+        ref = write_leg(self.root, "ref", overlap_log(str(LJ92_NORMAL)), backend="cuda")
+        got = self.tag(write_leg(self.root, "cuda", overlap_log(str(LJ92_SLOW)), backend="cuda"), [ref])
+        self.assertEqual(got["hostSpeed"], "NOT_APPLICABLE", got)
+
+    def test_the_runner_wiring_is_a_marker_only(self) -> None:
+        # the tag is computed after class and counted are final and assigns neither (it never turns a FAIL into a PASS or drops a leg)
+        src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        start = src.index("$hsReading = Get-VenueLegHostSpeedReading")
+        end = src.index("$b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row", start)
+        block = src[start:end]
+        self.assertLess(src.index("$counted = ($class -ceq 'QUIET_PRELOAD_OK')"), start)
+        for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']"):
+            self.assertNotIn(forbidden, block)
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateRunnerTests(unittest.TestCase):
+    """The lease batch with the fake leg publishing a run log per leg (FAKE_LEG_LJ92). Three spec files, one cell (the same legId)."""
+
+    setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
+    _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case
+    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    batches = tvlb.VenueLeaseBatchRunnerTests.batches
+    events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
+    _mirror_with_bad_sidecar = tvlb.VenueLeaseBatchRunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        tvlb.VenueLeaseBatchRunnerTests.setUpClass.__func__(cls)
+        (cls.tmp / "fake-quiet.ps1").write_text(FAKE_QUIET_MEAN, encoding="utf-8")
+        cls.cell = []
+        for i in range(4):
+            p = cls.tmp / f"hs-{i}.json"
+            p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "hs-cell", "backends": ["cpu", "cuda"], "scaleFactor": 1,
+                                     "generatorArgs": {"swapInterval": 1}}), encoding="utf-8")
+            cls.cell.append(p)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        tvlb.VenueLeaseBatchRunnerTests.tearDownClass.__func__(cls)
+
+    def leg_lines(self) -> list[str]:
+        return [l for l in self.log().splitlines() if re.search(r" LEG \S+ RAN batch=", l)]
+
+    def test_a_slow_host_leg_is_tagged_and_stays_counted(self) -> None:
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED},{LJ92_SLOW}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["status"], l["class"], l["counted"], l["hostSpeed"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(got, [("RAN", "QUIET_PRELOAD_OK", True, "UNKNOWN", LJ92_NORMAL, 0), ("RAN", "QUIET_PRELOAD_OK", True, "NORMAL", LJ92_NORMAL_WINDOWED, 1),
+                               ("RAN", "QUIET_PRELOAD_OK", True, "HOSTSLOW_PROVISIONAL", LJ92_SLOW, 2)], b["legs"])
+        self.assertEqual(b["legs"][2]["hostSpeedRefMedianMs"], LJ92_NORMAL)
+        legs = self.leg_lines()
+        self.assertEqual([l.rsplit(" hostSpeed=", 1)[-1] for l in legs], ["UNKNOWN", "NORMAL", "HOSTSLOW_PROVISIONAL"], legs)
+        self.assertTrue(all(" counted=True " in l for l in legs), legs)
+        hs = [l for l in self.log().splitlines() if " HOST_SPEED leg=" in l]
+        self.assertEqual(len(hs), 3, hs)
+        self.assertIn("hostSpeed=HOSTSLOW_PROVISIONAL counted=True lj92Ms=45.68 refMedianMs=27.43 refN=2 factor=1.3 ", hs[2])
+
+    def test_an_unreadable_lj92_reads_unknown_and_a_tagged_leg_is_no_reference(self) -> None:
+        # leg 2 has no lj92 (UNKNOWN, never NORMAL); leg 3 is slow against leg 1 alone; a tagged leg never joins the pool, so leg 4 is judged against leg 1 alone too (refN 1, not 2)
+        r = self.run_batch(self.cell, "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},NA,{LJ92_SLOW},{LJ92_SLOW}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        got = [(l["counted"], l["hostSpeed"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(got, [(True, "UNKNOWN", 0), (True, "UNKNOWN", 0), (True, "HOSTSLOW_PROVISIONAL", 1), (True, "HOSTSLOW_PROVISIONAL", 1)], b["legs"])
+        self.assertTrue(b["legs"][1]["hostSpeedReason"].startswith("lj92-unreadable"), b["legs"][1])
+
+
 if __name__ == "__main__":
     unittest.main()
