@@ -1271,12 +1271,28 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0) { return $false }
+    # a declaration names the command with or without a scope prefix (function script:X, local:, global:, private:), and each defines the X the job calls
+    # (r15, adversary r15 pass A4 on 600d8ea2: a second, prefixed declaration replaced the checked one, and a prefixed lone one was refused)
     $guards = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-        [string]::Equals($node.Name, 'Test-GuiSmokeParentEnvironment', [StringComparison]::OrdinalIgnoreCase) }, $true))
+        [string]::Equals([regex]::Replace([string]$node.Name, '^(?i:global|local|script|private):', ''), 'Test-GuiSmokeParentEnvironment', [StringComparison]::OrdinalIgnoreCase) }, $true))
     if ($guards.Count -ne 1 -or $guards[0].Parent -ne $scriptAst.EndBlock -or $null -ne $guards[0].Body.DynamicParamBlock) { return $false }
     # the function's parameters as the param block of a script of their own (a param() block keeps its own attributes; function F($a) {} has none)
     $paramText = if ($null -ne $guards[0].Body.ParamBlock) { $guards[0].Body.ParamBlock.Extent.Text } else { 'param(' + (@($guards[0].Parameters | ForEach-Object { $_.Extent.Text }) -join ', ') + ')' }
-    return (Test-ReferenceFrameCaptureParameters -Text $paramText -OtherCallArguments @(, @('Environment', [hashtable], $null)))
+    if (-not (Test-ReferenceFrameCaptureParameters -Text $paramText -OtherCallArguments @(, @('Environment', [hashtable], $null)))) { return $false }
+    # the job also makes the capture's NO-argument call (r15, adversary r15 pass A2 on 600d8ea2), so -Environment may not be mandatory: only an explicit
+    # Mandatory = $false is admitted on it
+    $parameters = if ($null -ne $guards[0].Body.ParamBlock) { @($guards[0].Body.ParamBlock.Parameters) } else { @($guards[0].Parameters) }
+    foreach ($parameter in $parameters) {
+        if (-not [string]::Equals([string]$parameter.Name.VariablePath.UserPath, 'Environment', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        foreach ($attribute in @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.AttributeAst] })) {
+            foreach ($named in @($attribute.NamedArguments | Where-Object { [string]::Equals($_.ArgumentName, 'Mandatory', [StringComparison]::OrdinalIgnoreCase) })) {
+                $isFalse = -not $named.ExpressionOmitted -and $named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                           [string]::Equals($named.Argument.VariablePath.UserPath, 'false', [StringComparison]::OrdinalIgnoreCase)
+                if (-not $isFalse) { return $false }
+            }
+        }
+    }
+    return $true
 }
 
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
@@ -1438,7 +1454,6 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
                 # the REAL inherited value, read before it is removed (r15, adversary r14 pass A2 on d9749c9e: a pinned guard that judges a value, not only a
                 # name, was handed '' and said OK); it stays in this process, in the table the guard is handed, and reaches no command line or file
                 $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)
-                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)
             }
         }
         # The capture REFUSES some inherited names (exit 44, its parent-environment guard: an MLVAPP_AUTOPLAY_* hook, MLVAPP_PLAY_PACE_MODE, a range-changing
@@ -1448,12 +1463,20 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # scrubbed name or value is written into any command line (r14 pass on da9ee82f: 500 long names overflowed it, A2; a U+2019 name broke its parse, A3).
         if ($scrubbedNames.Count -gt 0) {
             $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
-            # the guard's output is read EXACTLY as the capture reads its own call's (capture-reference-frame.ps1: one element per call, `$envGate.verdict -ne 'OK'`
+            # the guard's output is read EXACTLY as the capture reads its own calls (capture-reference-frame.ps1: one element per call, `$envGate.verdict -ne 'OK'`
             # refuses, the line is "CAPTURE: REFUSED - $($envGate.message)"): r15, adversary r15 pass A2 on eabe7234, a guard that wrote a refusal and then an
-            # OK record was refused by the capture and admitted here, where only the last record was read
-            $envGate = & { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames }
-            if ($envGate.verdict -ne 'OK') { $captureRefusal = "CAPTURE: REFUSED - $($envGate.message)" }
+            # OK record was refused by the capture and admitted here, where only the last record was read. Both of the capture's calls are made, while the
+            # inherited names are STILL in this process (r15, adversary r15 pass A2 on 600d8ea2: a guard that judges the process environment only when it is
+            # called with no table refused the capture's no-argument call and passed this one): the no-argument call, then the -Environment call with the
+            # names and their values. The script's own output while it loads is not a guard record, as in the capture, where the dot-source line stands outside
+            # its calls (r15, adversary r15 pass A1 on 600d8ea2).
+            $envGates = & { $null = . $scrubGuardPath; , @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $scrubbedNames)) }
+            foreach ($envGate in $envGates) {
+                if ($envGate.verdict -ne 'OK') { $captureRefusal = "CAPTURE: REFUSED - $($envGate.message)"; break }
+            }
         }
+        # only now, after the judgement, are the inherited names removed
+        foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
