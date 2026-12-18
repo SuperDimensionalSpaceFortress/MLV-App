@@ -601,6 +601,8 @@ if ($stop -ne 'none') { $res.exitCode = 124; $res.admission['slotContinuity'] = 
 if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'array') { $res.admission['leaseStop'] = @($res.admission['leaseStop']) }
 # r10 (adversary-eadb2531.json A1): FAKE_LEG_STOP_SHAPE=reasonarray publishes the stop's reason inside a one-element array; FAKE_LEG_NO_CONTINUITY omits slotContinuity
 if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'reasonarray') { $res.admission['leaseStop']['reason'] = @($stop) }
+# r11 (adversary-e4237b5d.json A3): FAKE_LEG_STOP_SHAPE=null publishes the member as JSON null ("leaseStop": null): present, but no stop object
+if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'null') { $res.admission['leaseStop'] = $null }
 if ($env:FAKE_LEG_NO_CONTINUITY) { $res.admission.Remove('slotContinuity') }
 if ($env:FAKE_LEG_LB_TOKEN) { $res.admission['leaseBatch']['token'] = [string]$env:FAKE_LEG_LB_TOKEN }
 # r5 (adversary r4 pass 3 A1 sibling): FAKE_LEG_LB_WRAP per call: array publishes the leg's leaseBatch (this batch's lease) inside a one-element array | none
@@ -2206,7 +2208,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r9 (adversary-80378a1c.json A1): the mode end's reason as the agent spells it
                " 'Test-AgentModeEndReason',"
                # r10 (adversary-a4e9ab76.json A2, adversary-da922c67.json A1): the writer's fields published together, the reader's own regex runtime
-               " 'Test-AgentReceiptFieldsWhole', 'Get-AgentRegexRuntime') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Test-AgentReceiptFieldsWhole', 'Get-AgentRegexRuntime',"
+               # r11 (adversary-e4237b5d.json A2): the culture rule another engine is judged under
+               " 'Test-AgentCultureAsciiCaseInvariant') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -3718,6 +3722,150 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_STOP_SHAPE=shape, FAKE_LEG_NO_CONTINUITY=nocont, FAKE_LEG_OUTCOMES="PASS")
                 b1 = self.batches()[0]
                 self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, counted), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    # ---------------------------------------------------------------- r11: adversary-e4237b5d.json (pass 22) A1-A4
+    def test_foreign_job_admit_r11_adv22_a3_a_present_null_stop_never_counts_the_leg(self) -> None:
+        # adversary-e4237b5d.json A3: the leg's result names this batch's lease and token, omits slotContinuity, and publishes "leaseStop": null. The agent writes that member
+        # only when it stopped the job (Invoke-QueuedJob's Add-Member after Get-LeaseBatchJobStop), so a PRESENT member that is no stop object is an unusable stop, as an
+        # array is (pass 21 A1). r10 read null as absent: the leg was on this lease and COUNTED. Control: the same stop as one object keeps LEASE_DEMOTED, uncounted.
+        cases = [("null", "LEASE_LOST", 0), ("object", "LEASE_DEMOTED", 0)]
+        for shape, want, counted in cases:
+            with self.subTest(shape=shape):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_STOP_SHAPE=shape, FAKE_LEG_NO_CONTINUITY="1", FAKE_LEG_OUTCOMES="PASS")
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, counted), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r11_adv22_a2_another_engine_never_judges_a_culture_whose_ascii_case_rules_are_its_own(self) -> None:
+        # adversary-e4237b5d.json A2: Windows PowerShell 5.1 (.NET Framework: ignore-case through the culture's own casing) and PowerShell 7 (.NET 7+: an invariant case
+        # table, with tr and az special-cased) classify an ASCII id differently under tr-TR, so "ASCII classifies alike on both engines" is false for a culture whose ASCII
+        # casing is not the invariant one (tr, az: 'I' and 'i' are two letters). A line from another engine is judged only under a culture whose ASCII casing is invariant.
+        # Controls: the same Turkish line on the reader's own engine, and an English or invariant line from another engine, stay evidence.
+        ln = self._r6_line
+        b = self._b64
+        other_rt = "4.0.30319.42000" if agent_regex_runtime() != "4.0.30319.42000" else "10.0.0"
+        pat = "^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$|\\A(?![^\\x00-\\x7f])I-render\\z"
+        rows = {
+            "a2_input": (ln("other-job", "job=I-render", cultureName="tr-TR", regexRuntime=other_rt, gateExemptJobPatternB64=b(pat)), None),
+            "a2_turkish_other_engine": (ln("other-job", "job=mix42", cultureName="tr-TR", regexRuntime=other_rt), None),
+            "a2_turkish_other_engine_mode": (ln("mode-status", "job=mix42", cultureName="tr-TR", regexRuntime=other_rt), None),
+            "a2_azeri_other_engine": (ln("other-job", "job=mix42", cultureName="az-Latn-AZ", regexRuntime=other_rt), None),
+            "ok_a2_turkish_own_engine": (ln("other-job", "job=mix42", cultureName="tr-TR"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_english_other_engine": (ln("other-job", "job=mix42", cultureName="en-US", regexRuntime=other_rt), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_invariant_other_engine": (ln("other-job", "job=mix42", cultureName="", regexRuntime=other_rt), "FOREIGN_JOB_IN_LEASE"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r11_adv22_a1_the_read_stamp_is_never_after_the_return_sweep(self) -> None:
+        # adversary-e4237b5d.json A1 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker took the post-read MONOTONIC sample first and the post-read WALL sample second, so a
+        # delay between the two (5 s in the adversary's input) was added to the wall reading and not subtracted with the read's duration: after a backward step the stamp
+        # was 07:05:05 for a return at 07:05:01. Every clock reading in the worker is replaced (in its own script text) by a FAKE timeline: the read lasts R ms and steps
+        # the wall clock by S ms, and each post-read sample is taken D1 ms, then D2 ms, later. Swept: R in {1, 1000}, D1 in {0, 5000}, D2 in {0, 1000, 5000}, S in
+        # {-300000, 0, 300000} (36 points), through the REAL reader and worker. readUtc is never after the read's return on the post-read clock, and with no step it
+        # understates the return by at most the worker's own window (R + D1 + D2).
+        import itertools
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "share" / "logs").mkdir(parents=True)
+        tok = "0123456789ab"
+        (case / "share" / "logs" / f"lease-batch-{tok}.jsonl").write_text(json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job",
+                                                                                    "why": "job=x", "endedUtc": "2026-12-15T07:05:03.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) + "\n", encoding="ascii")
+        points = [list(p) for p in itertools.product([1, 1000], [0, 5000], [0, 1000, 5000], [-300000, 0, 300000])]
+        pf = case / "points.json"
+        pf.write_text(json.dumps(points), encoding="ascii")
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            "& $m { $script:origRead = ${function:Invoke-VenueBoundedRead}\n"
+            "  function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec)\n"
+            "    $script:hits = @(foreach ($s in '[DateTime]::UtcNow', '[Diagnostics.Stopwatch]::GetTimestamp()', '[IO.File]::ReadAllLines($args[0])') { ([regex]::Matches($ScriptText, [regex]::Escape($s))).Count })\n"
+            "    $t = $script:clock + $ScriptText.Replace('[DateTime]::UtcNow', '(Get-FakeUtc)').Replace('[Diagnostics.Stopwatch]::GetTimestamp()', '(Get-FakeTs)').Replace('[IO.File]::ReadAllLines($args[0])', $script:slow)\n"
+            "    & $script:origRead -ScriptText $t -Argument $Argument -TimeoutSec $TimeoutSec } }\n"
+            "$base = [DateTime]::new(2026, 12, 15, 7, 10, 0, [DateTimeKind]::Utc)\n"
+            f"$points = @([IO.File]::ReadAllText('{psq(pf)}') | ConvertFrom-Json)\n"
+            "$out = @(foreach ($p in $points) {\n"
+            "  & $m { param($p)\n"
+            # the worker runs at its runspace's global scope, where its own $t is $global:T (names ignore case): the fake's state is named FakeMs, FakeOff, ... so no
+            # worker variable is one of them
+            "    $script:clock = '$global:FakeMs = 0.0; $global:FakeOff = 0.0; $global:FakeAfter = $false; $global:FakeN = 0; $global:FakeBase = [DateTime]::new(2026, 12, 15, 7, 10, 0, [DateTimeKind]::Utc); ' +\n"
+            "      'function Step-Fake { if ($global:FakeAfter) { $global:FakeN++; $global:FakeMs += $(if ($global:FakeN -eq 1) { ' + $p[1] + ' } else { ' + $p[2] + ' }) } }; ' +\n"
+            "      'function Get-FakeUtc { Step-Fake; $global:FakeBase.AddMilliseconds($global:FakeMs + $global:FakeOff) }; ' +\n"
+            "      'function Get-FakeTs { Step-Fake; [long]($global:FakeMs * [Diagnostics.Stopwatch]::Frequency / 1000.0) }; '\n"
+            "    $script:slow = '(& { param($q) $global:FakeMs += ' + $p[0] + '; $global:FakeOff += ' + $p[3] + '; $x = [IO.File]::ReadAllLines($q); $global:FakeAfter = $true; $x } $args[0])' } $p\n"
+            f"  $ar = Read-VenueLeaseBatchReceipt -AgentShare '{psq(case / 'share')}' -Token '{tok}' -LeaseId 'L1' -All\n"
+            "  [ordered]@{ p = @($p); hits = @(& $m { $script:hits }); state = $ar.state; readMs = ($ar.readUtc - $base).TotalMilliseconds } })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(len(got), len(points), got)
+        bad = []
+        for g in got:
+            rd, d1, d2, st = g["p"]
+            ret = rd + st
+            ok = g["hits"] == [2, 2, 1] and g["state"] == "FOUND" and g["readMs"] <= ret and (st != 0 or ret - g["readMs"] <= rd + d1 + d2)
+            if not ok:
+                bad.append(g)
+        self.assertEqual(bad, [], f"{len(bad)} of {len(points)} points stamp the read after its return (or name no read)")
+
+    def test_foreign_job_admit_r11_adv22_a4_the_writers_ignore_the_callers_default_parameter_values(self) -> None:
+        # adversary-e4237b5d.json A4: a PowerShell 7 caller's $PSDefaultParameterValues reached the agent's ConvertTo-Json. EscapeHandling=EscapeNonAscii wrote the why of
+        # café-render as "job=caf\\u00e9-render", which decodes to the exact id while the reader expects the writer's printable "job=caf?-render": the genuine receipt was
+        # dropped. AsArray=$true wrapped the receipt line and the job result in a JSON array, which no reader takes as one object. Each writer now serializes under its own
+        # empty defaults: the receipt lines read back as the agent's evidence, and the job result is one object.
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        exempt, stage = agent_default_patterns()
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}{self.R6_LOAD}"
+            f"{ps_parse_source(agent)}\n"
+            "foreach ($n in 'Write-LeaseBatchReceipt', 'ConvertTo-LeaseBatchReceiptB64', 'Publish-JobResult') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }\n"
+            "function Move-FileChecked { param($Source, $Destination, $Overwrite) [IO.File]::Move($Source, $Destination, $true); [pscustomobject]@{ ok = $true; error = $null } }\n"
+            f"$logs = '{psq(case)}'; $outbox = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
+            "$GateExemptJobPattern = '" + exempt + "'; $GateStageJobPattern = '" + stage + "'\n"
+            "$lease = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null;"
+            " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $lease; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
+            "$stop = [pscustomobject]@{ releaseRc = '0'; rc = '0' }; $why = 'job=caf' + [char]0xE9 + '-render'\n"
+            "$PSDefaultParameterValues['ConvertTo-Json:EscapeHandling'] = 'EscapeNonAscii'\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why $why -Stop $stop\n"
+            "$PSDefaultParameterValues.Clear(); $PSDefaultParameterValues['ConvertTo-Json:AsArray'] = $true\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why $why -Stop $stop\n"
+            "[void](Publish-JobResult -JobId 'j1' -Result ([ordered]@{ jobId = 'j1'; exitCode = 0 }))\n"
+            "$PSDefaultParameterValues.Clear()\n"
+            "$wl = @([IO.File]::ReadAllLines((Join-Path $logs 'lease-batch-0123456789ab.jsonl'), [Text.Encoding]::ASCII))\n"
+            "$cls = @(foreach ($x in $wl) { $script:line = $x\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
+            "  $AgentShare = 'X:\\none'; $ae = $null; try { $ae = Get-LeaseAgentEnd '0123456789ab' 'L1' } catch { }; $(if ($null -eq $ae) { 'none' } else { Get-LeaseAgentEndClass $ae }) })\n"
+            "[ordered]@{ lines = $wl; cls = $cls; result = [IO.File]::ReadAllText((Join-Path $outbox 'j1.result.json')) } | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        recs = [json.loads(x) for x in got["lines"]]
+        self.assertEqual([type(r).__name__ for r in recs], ["dict", "dict"], got)
+        self.assertEqual([r["why"] for r in recs], ["job=caf?-render"] * 2, got)
+        self.assertEqual([r["whyB64"] for r in recs], [self._b64("job=caf\u00e9-render")] * 2, got)
+        self.assertEqual(got["cls"], ["FOREIGN_JOB_IN_LEASE", "FOREIGN_JOB_IN_LEASE"], got)
+        self.assertIsInstance(json.loads(got["result"]), dict, got)
+
+    def test_foreign_job_admit_r11_adv22_a4_sibling_the_lease_ledger_row_is_one_object_under_a_callers_defaults(self) -> None:
+        # adversary-e4237b5d.json A4 sibling VenueChain.psm1 Add-VenueLeaseLedger: a caller's ConvertTo-Json:AsArray default wrapped the ledger row in a JSON array. The row is
+        # now one object, and the caller's default is still in force after the call (the writer empties it in its own scope only)
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            "$PSDefaultParameterValues['ConvertTo-Json:AsArray'] = $true\n"
+            f"Add-VenueLeaseLedger -Venue 'bachelor' -ClaimDir '{psq(case)}' -Row ([ordered]@{{ startUtc = '2026-12-15T07:00:00.0000000Z'; endUtc = '2026-12-15T07:30:00.0000000Z'; leaseId = 'L1' }})\n"
+            f"$p = Get-VenueLeaseLedgerPath -Venue 'bachelor' -ClaimDir '{psq(case)}'\n"
+            "$still = [bool]$PSDefaultParameterValues['ConvertTo-Json:AsArray']; $PSDefaultParameterValues.Clear()\n"
+            "[ordered]@{ lines = @([IO.File]::ReadAllLines($p)); still = $still } | ConvertTo-Json -Compress -Depth 3\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual([type(json.loads(x)).__name__ for x in got["lines"]], ["dict"], got)
+        self.assertTrue(got["still"], got)
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
