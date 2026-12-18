@@ -1158,6 +1158,23 @@ function Resolve-CommandNames([string]$Name, $Map, $Wildcard) {
     return @($found)
 }
 
+function Get-SignedNumber($Value) {
+    # r14 (sol r14 pass 1 A4): @{ value = <the number> } when $Value is a number literal under any parentheses and unary minus or plus signs
+    # (`2147483648L`, `(+ 2147483648L)`, `(- (- 2))`), with the signs applied as PowerShell applies them; $null for anything else.
+    $node = Get-GroupedOperand $Value
+    $negate = $false
+    while ($node -is [System.Management.Automation.Language.UnaryExpressionAst] -and
+           ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -or $node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Plus)) {
+        if ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus) { $negate = -not $negate }
+        $node = Get-GroupedOperand $node.Child
+    }
+    if ($node -isnot [System.Management.Automation.Language.ConstantExpressionAst] -or $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -or
+        $null -eq $node.Value -or $node.Value -is [string]) { return $null }
+    $number = $node.Value
+    if ($negate) { try { $number = -$number } catch { return $null } }
+    return @{ value = $number }
+}
+
 function Test-SwitchValueConvertible($Value) {
     # True when PowerShell's binder converts the explicit switch value $Value (-NoNewScope:<value>) to a switch.
     # r13 pass 2 A1: only a constant of a convertible primitive type (IConvertible: int, long, double, decimal...) converts; a BigInteger
@@ -1181,7 +1198,8 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
     # read by its exact name, an alias or a unique prefix, a switch takes no value, and the positional values go to the positional
     # parameters (in Position order) of the parameter set that holds every named one. problem is set when the command splats, names no
     # unique parameter, repeats one, or passes more positional values than the set takes.
-    $result = @{ named = @{}; problem = '' }
+    # r14 (sol r14 pass 1 A4): switchElements = the elements bound to a SWITCH parameter (S1 reads a signed value as inert only there).
+    $result = @{ named = @{}; problem = ''; switchElements = [System.Collections.Generic.List[object]]::new() }
     $info = Get-SessionCommand $Cmdlet
     if ($null -eq $info -or $null -eq $info.Parameters) { $result.problem = "the scan cannot read the parameters of $Cmdlet"; return $result }
     $parameters = @($info.Parameters.Values)
@@ -1211,12 +1229,19 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
             if ($null -ne $value) {
                 if (-not (Test-SwitchValueConvertible $value)) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
             }
-            $switchesNamed.Add($parameter.Name); continue
+            $switchesNamed.Add($parameter.Name); $result.switchElements.Add($element); continue
         }
         if ($null -eq $value) {
             if ($i + 1 -ge $elements.Count -or $elements[$i + 1] -is [System.Management.Automation.Language.CommandParameterAst]) { $result.problem = "-$spelling has no value"; return $result }
             $i++
             $value = $elements[$i]
+        }
+        # r14 (sol r14 pass 1 A4): a number (signed or not: -OutBuffer:(+ 2147483648L), -OutBuffer:2147483648L) is converted to the
+        # parameter's type by the binder, which refuses one the type cannot hold (CannotConvertArgument): a binding problem.
+        $number = Get-SignedNumber $value
+        if ($null -ne $number -and $null -ne $parameter.ParameterType) {
+            try { [void][System.Management.Automation.LanguagePrimitives]::ConvertTo($number.value, $parameter.ParameterType, [cultureinfo]::InvariantCulture) }
+            catch { $result.problem = "-$($parameter.Name) has a value its type ($($parameter.ParameterType.Name)) cannot hold ($($value.Extent.Text))"; return $result }
         }
         if ($result.named.ContainsKey($parameter.Name)) { $result.problem = "-$($parameter.Name) is repeated"; return $result }
         $result.named[$parameter.Name] = $value
@@ -1921,6 +1946,51 @@ function Get-VariableParameterSpellings([string]$CommandName) {
     return $script:variableParameterSpellings[$key]
 }
 
+$script:routeCommandShapes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-RouteCommandShape($Command) {
+    # r14 (sol r14 pass 1 A1): the name-independent part of what Get-VariableRouteBinding reads at one command, read once per node:
+    # binders = its variable-binding parameters (-OutVariable, -ErrorVariable..., and the command's own: spelling, the constant name it
+    # gives or $null, ownBinds), and checked = its operands that are not plain strings (the only ones the operand loop reads past its first
+    # test). A name's proof then costs one step per binder and per checked operand, however many literal operands the command lists.
+    $shape = $null
+    if ($script:routeCommandShapes.TryGetValue($Command, [ref]$shape)) { return $shape }
+    $binders = [System.Collections.Generic.List[object]]::new()
+    $checked = [System.Collections.Generic.List[object]]::new()
+    $elements = $Command.CommandElements
+    # r10: a command is read as every name it resolves to through the source's own aliases (`Set-Alias T Tee-Object; T -Va x`).
+    $ownSpellings = @(foreach ($resolvedName in @(Get-ResolvedCommandNames $Command)) { Get-VariableParameterSpellings $resolvedName })
+    for ($i = 1; $i -lt $elements.Count; $i++) {
+        $element = $elements[$i]
+        $script:scanCost.routeChars++
+        if ($element -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
+        $spelling = $element.ParameterName
+        # r9 (opus r8 B2): a prefix the command's own parameter set binds to one of its variable parameters counts at any length.
+        $ownBinds = @($ownSpellings | Where-Object { $_.StartsWith($spelling, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        $binds = $ownBinds -or @($script:variableParameterTable | Where-Object {
+            $spelling -ieq $_.Alias -or ($spelling.Length -ge $_.Min -and $_.Full.StartsWith($spelling, [StringComparison]::OrdinalIgnoreCase))
+        }).Count -gt 0
+        if (-not $binds) { continue }
+        $value = $element.Argument
+        if ($null -eq $value -and $i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) { $value = $elements[$i + 1] }
+        $constant = if ($null -ne $value) { Get-ConstantString $value } else { $null }
+        $binders.Add(@{ spelling = $spelling; constant = $constant; ownBinds = $ownBinds })
+    }
+    foreach ($element in @($elements | Select-Object -Skip 1)) {
+        $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+        if ($null -eq $operandRoot) { continue }
+        foreach ($operand in @(Expand-Operands $operandRoot)) {
+            $script:scanCost.routeChars++
+            $plain = Get-UnwrappedOperand $operand
+            if ($plain -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $plain -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { continue }
+            $checked.Add($operand)
+        }
+    }
+    $shape = @{ binders = $binders; checked = $checked }
+    $script:routeCommandShapes[$Command] = $shape
+    return $shape
+}
+
 function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $Nodes = $null) {
     # r2 (r1 pass 3 A10): -Nodes (Get-RouteCandidates) reads only those nodes, in tree order, in place of the two whole-tree walks.
     # '' when nothing in $Root can bind the variable $Name by a route other than the assignments, parameters, loop variables,
@@ -1939,28 +2009,19 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
     $aliasContext = Get-AliasContext $Root
     if ($aliasContext.problem) { return "an alias the scan cannot resolve ($($aliasContext.problem)), which may run a command that binds $Name" }
     $commandNodes = if ($null -ne $Nodes) { @($Nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandAst] }) } else { @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) }
+    # r14 (sol r14 pass 1 A2): the name patterns this proof compares, counted across ALL its nodes: past $script:routeInfixLimit the route
+    # is unreadable (fail closed), so a direct proof (root, defaults) over 65 one-pattern commands is bounded as the engine census is.
+    $compared = 0
     foreach ($command in $commandNodes) {
         $script:scanCost.routeNodes++
-        $elements = $command.CommandElements
-        # r10: a command is read as every name it resolves to through the source's own aliases (`Set-Alias T Tee-Object; T -Va x`).
-        $ownSpellings = @(foreach ($resolvedName in @(Get-ResolvedCommandNames $command)) { Get-VariableParameterSpellings $resolvedName })
-        for ($i = 1; $i -lt $elements.Count; $i++) {
-            $element = $elements[$i]
-            if ($element -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
-            $spelling = $element.ParameterName
-            # r9 (opus r8 B2): a prefix the command's own parameter set binds to one of its variable parameters counts at any length.
-            $ownBinds = @($ownSpellings | Where-Object { $_.StartsWith($spelling, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
-            $binds = $ownBinds -or @($variableParameters | Where-Object {
-                $spelling -ieq $_.Alias -or ($spelling.Length -ge $_.Min -and $_.Full.StartsWith($spelling, [StringComparison]::OrdinalIgnoreCase))
-            }).Count -gt 0
-            if (-not $binds) { continue }
-            $value = $element.Argument
-            if ($null -eq $value -and $i + 1 -lt $elements.Count -and $elements[$i + 1] -isnot [System.Management.Automation.Language.CommandParameterAst]) { $value = $elements[$i + 1] }
-            $constant = if ($null -ne $value) { Get-ConstantString $value } else { $null }
-            if ($null -ne $constant) {
-                if (($constant.TrimStart('+') -replace '^[A-Za-z]+:', '') -ieq $Name) { return "-$spelling $Name" }
-            } elseif ($ownBinds -or $spelling.Length -gt 1) {
-                return "-$spelling with a variable name the scan cannot read as a string constant"
+        # r14 (sol r14 pass 1 A1): the variable-binding parameters of each command are read once per node (Get-RouteCommandShape), so a
+        # name's proof walks only them, not every element of the command.
+        foreach ($binder in (Get-RouteCommandShape $command).binders) {
+            $script:scanCost.routeChars++
+            if ($null -ne $binder.constant) {
+                if (($binder.constant.TrimStart('+') -replace '^[A-Za-z]+:', '') -ieq $Name) { return "-$($binder.spelling) $Name" }
+            } elseif ($binder.ownBinds -or $binder.spelling.Length -gt 1) {
+                return "-$($binder.spelling) with a variable name the scan cannot read as a string constant"
             }
         }
     }
@@ -2002,14 +2063,10 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                     return "$renameName on the variable: drive (a new name that is, or could be, $Name)"
                 }
             }
-            foreach ($element in @($n.CommandElements | Select-Object -Skip 1)) {
-                $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
-                if ($null -eq $operandRoot) { continue }
-                foreach ($operand in @(Expand-Operands $operandRoot)) {
-                    # r14 (sol r14 pass 1 A1): each operand this route proof walks is charged (counter only; the RED scaling pin reads it).
+            # r14 (sol r14 pass 1 A1): only the operands that are not plain strings are read here (a plain string node is read by the
+            # string branch below); they are listed once per command (Get-RouteCommandShape), so a name's proof does not walk n literals.
+            foreach ($operand in (Get-RouteCommandShape $n).checked) {
                     $script:scanCost.routeChars++
-                    $plain = Get-UnwrappedOperand $operand
-                    if ($plain -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $plain -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) { continue }
                     $constant = Get-ConstantString $operand
                     if ($null -ne $constant -and $constant -match $script:variableRoute) {
                         $reducedRest = Get-ProviderLeaf $Matches[1]
@@ -2022,7 +2079,6 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                         (-join @($operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { [string]$_.Value })) -match '(?i)variable') {
                         return 'the variable: drive (an item command path the scan cannot read as a string constant)'
                     }
-                }
             }
             $commandName = @($resolvedNames | Where-Object { $script:variableCommands -contains $_ }) | Select-Object -First 1
             if ($null -eq $commandName) { continue }
@@ -2038,6 +2094,9 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             $patternCount = 0
             foreach ($argument in $nameArguments) { $patternCount += @(Expand-Operands $argument).Count }
             if ($patternCount -gt $script:routeInfixLimit) { return "$commandName with more than $($script:routeInfixLimit) name patterns (it may reach $Name)" }
+            # r14 (sol r14 pass 1 A2): and across commands: past the cap in all, the route is unreadable (fail closed).
+            $compared += $patternCount
+            if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
             foreach ($argument in $nameArguments) {
                 foreach ($operand in @(Expand-Operands $argument)) {
                     # r13 pass 1 A4: each name pattern compared is charged, not only the command that lists it.
@@ -2914,6 +2973,18 @@ function Get-RouteCandidates($Root) {
                     if ($candidate) { break }
                 }
             }
+            # r14 (sol r14 pass 1 A1): every step a name's proof takes at this command counts: its variable-binding parameters and its
+            # operands that are not plain strings (Get-RouteCommandShape), and each operand of a rename, move or copy (compared by name).
+            if ($candidate) {
+                $commandShape = Get-RouteCommandShape $n
+                $weight += $commandShape.binders.Count + $commandShape.checked.Count
+                if (@($names | Where-Object { $renameCommands -contains $_ }).Count -gt 0) {
+                    foreach ($element in @($n.CommandElements | Select-Object -Skip 1)) {
+                        $operandRoot = if ($element -is [System.Management.Automation.Language.CommandParameterAst]) { $element.Argument } else { $element }
+                        if ($null -ne $operandRoot) { $weight += @(Expand-Operands $operandRoot).Count }
+                    }
+                }
+            }
             if ($candidate -and $weight -lt 1) { $weight = 1 }
         }
         elseif ($n -is [System.Management.Automation.Language.StringConstantExpressionAst] -or $n -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
@@ -2939,7 +3010,11 @@ function Get-RouteCandidates($Root) {
         }
         elseif ($n -is [System.Management.Automation.Language.MemberExpressionAst]) {
             $memberName = Get-MemberNameValue $n.Member
-            if ($null -eq $memberName -or $script:sessionMemberNames -icontains $memberName) { $candidate = $true }
+            # r14 (sol r14 pass 1 A1): a member name the scan cannot read is a route only on a receiver that may be the session
+            # (Get-VariableRouteBinding answers it the same way for every name); `$map.$key` on a hashtable is no candidate, so n of them
+            # no longer sit in the general list every name re-reads.
+            if ($null -eq $memberName) { if (Test-MemberReceiverMayBeSession $n $Root) { $candidate = $true } }
+            elseif ($script:sessionMemberNames -icontains $memberName) { $candidate = $true }
         }
         elseif ($n -is [System.Management.Automation.Language.TypeExpressionAst] -or $n -is [System.Management.Automation.Language.TypeConstraintAst]) {
             if ($n.TypeName.FullName -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { $candidate = $true }
@@ -3155,7 +3230,10 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
     # r12 (sol r11 pass 14 A3): the head and tail buckets count toward the per-name limit the infix ones already had
     # ($script:routeInfixLimit wildcard patterns in all); past it the name's route is unreadable (fails closed), so n patterns that share
     # a head and miss every name cannot cost each of n names all n of them.
-    $patternRead = 0
+    # r14 (sol r14 pass 1 A2): the name reads the general candidates too (Merge-RouteCandidates), so their patterns start the count: the
+    # cap bounds general and filed patterns together (32 general '[z]' and 33 filed 'q*Z?' are 65 for $q0001).
+    $patternRead = [int]$Census.generalPatterns
+    if ($patternRead -gt $script:routeInfixLimit) { $script:routeInfixOverflow = $true; return $null }
     foreach ($walk in @(@{ trie = $Census.headTrie; reverse = $false }, @{ trie = $Census.tailTrie; reverse = $true })) {
         $node = $walk.trie
         for ($step = 0; $step -lt $Name.Length; $step++) {
@@ -3832,11 +3910,14 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                 # may bind a variable.
                 $inertTail = $false
                 # r14 (sol r13 pass 3 A6): a switch value the binder converts (Test-SwitchValueConvertible: `-Verbose:(- 1)`, `-db:(+ 1)`) is
-                # an inert constant too, though it has no string form.
-                if ($next -is [System.Management.Automation.Language.CommandAst] -and -not (Get-BoundOperands $next 'Out-Null').problem) {
+                # an inert constant too, though it has no string form. r14 pass 1 A4: only on an element bound to a SWITCH parameter
+                # (Get-BoundOperands' switchElements); `-OutBuffer:(+ 2147483648L)` binds an Int32 and is refused there.
+                $outNullBound = if ($next -is [System.Management.Automation.Language.CommandAst]) { Get-BoundOperands $next 'Out-Null' } else { $null }
+                if ($null -ne $outNullBound -and -not $outNullBound.problem) {
                     $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
                         if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) {
-                            (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument) -and -not (Test-SwitchValueConvertible $_.Argument))
+                            (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument) -and
+                                                                             -not ($outNullBound.switchElements.Contains($_) -and (Test-SwitchValueConvertible $_.Argument)))
                         } else { $null -eq (Get-ConstantString $_) } }).Count -eq 0
                 }
                 if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
@@ -4459,8 +4540,13 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
     if ($null -eq $win32) { return $null }
     if ($win32 -cne $full) { try { $full = [IO.Path]::GetFullPath($win32) } catch { return $null } }
     # r14 (sol r13 pass 2 A5): '\\localhost\C$\x' (this host's administrative share of drive C) is C:\x, so the two spellings are one file.
+    # r14 (sol r14 pass 1 A3): only when the share spelling itself opens: the extractor opens the path as spelled, so a share this host
+    # does not offer (or this account cannot read) binds nothing, even though the drive path behind it exists.
     $local = ConvertFrom-LoopbackAdminShare $full
-    if ($local -cne $full) { try { $full = [IO.Path]::GetFullPath($local) } catch { return $null } }
+    if ($local -cne $full) {
+        if (-not [IO.File]::Exists($full)) { return $null }
+        try { $full = [IO.Path]::GetFullPath($local) } catch { return $null }
+    }
     if (-not [IO.File]::Exists($full)) { return $null }
     $root = [IO.Path]::GetPathRoot($full)
     if ($root -cmatch '^[A-Za-z]:\\$') { $root = $root.ToUpperInvariant() }

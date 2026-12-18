@@ -2833,8 +2833,10 @@ class SplicedBodyScanEngineContainmentTests(unittest.TestCase):
 
     @staticmethod
     def call_tokens(result: dict, leaf: str) -> list[str]:
-        """The tokens of the extractor-call findings (rule splice, no function) of the source whose name ends in leaf."""
-        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(leaf)]
+        """The tokens of the extractor-call findings (rule splice, no function) of the source whose file name IS leaf (r14 pass 1 A5: a
+        match on the name's ending also read 'long-plus.ps1' for 'plus.ps1')."""
+        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and
+                re.split(r"[\\/]", f["source"])[-1] == leaf]
 
     def test_r5_p6_a1_a_format_with_any_unicode_digit_is_bounded_without_aborting_the_scan(self) -> None:
         """r4b adversary pass 6 A1 (property): '\\d' in the format bound matched every Unicode Nd digit and [long] threw outside the
@@ -3204,7 +3206,9 @@ class SplicedBodyScanR8SoundnessTests(unittest.TestCase):
 
     @staticmethod
     def call_tokens(result: dict, leaf: str) -> list[str]:
-        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and f["source"].endswith(leaf)]
+        # r14 pass 1 A5: the source whose file name IS leaf, not every name that ends with it.
+        return [f["token"] for f in result["splicedViolations"] if f["rule"] == "splice" and f["function"] == "" and
+                re.split(r"[\\/]", f["source"])[-1] == leaf]
 
     def scan_rows(self, rows: dict, prefix: str) -> dict:
         with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
@@ -4113,7 +4117,8 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         """r12 pass 2 A6 verbatim: `Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }` is ParameterAlreadyBound in PowerShell, so
         the scanner may not read it as a bound script block literal. Siblings: Get-Item -Force -Force, Get-Item -Verbose -vb (one common
         switch by name and alias). The binder is probed directly (Get-BoundOperands) against the cmdlets PowerShell itself binds."""
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand"]) + (
+        # r14: Get-BoundOperands reads a switch value (Test-SwitchValueConvertible) and a number value (Get-SignedNumber) through helpers.
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('nonewscope', 'Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }', 'Invoke-Command'),\n"
@@ -4340,7 +4345,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r13-p16a4-")
         # r14 (sol r13 pass 3 A6): the switch-value rule lives in Test-SwitchValueConvertible, which Get-BoundOperands calls.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible"]) + (
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
