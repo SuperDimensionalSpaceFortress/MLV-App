@@ -201,7 +201,11 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "[pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
     "}",
     "function Wait-BoundedPipelineChild {",
-    "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$WaitMilliseconds = 240000)",
+    # r5 fix iteration 1 (adversary r5 pass 1 A1): test_repo_hygiene's process-bound guard reads the typed 240-second default
+    # on a line of its own, once per runner copy; the rest of the param block is one line.
+    "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]",
+    "[int]$WaitMilliseconds = 240000",
+    ")",
     # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch on the monotonic launch Clock (no
     # wall-clock ExitTime). A child is in time only when a wait that began by its deadline saw it exit AND the clock read after
     # that wait is still within the deadline. Every exit wait comes before any kill; the job log has the timeout and the kill
@@ -1122,8 +1126,9 @@ PWSH = shutil.which("pwsh")
 # pass 1 A1, A2, A4-A6). Same filter, same 900 s bound, one child: the seeds are not re-measured.
 # r5: re-pinned for the parity copy's r5 shape (the drain judged by the launch Clock read after WaitAll, a throwing process
 # wait read as a timeout, the runner's own lines compacted; adversary r4 pass 2 A4, A6). Same filter, same 900 s bound, one
-# child, no added wait: the seeds are not re-measured.
-PART_JOB_SHA256 = "92f32c3a677fde3ecbdef9a22fbd19a57fec57c25b4c7ccdcf51e07743e216e3"
+# child, no added wait: the seeds are not re-measured. r5 fix iteration 1: re-pinned again, the typed 240-second default back
+# on a line of its own (adversary r5 pass 1 A1); text only.
+PART_JOB_SHA256 = "44a80dd14ab04afaf66454bd76d595701d1728ad6b50ef9636923b8eece9dfc6"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

@@ -961,7 +961,9 @@ jobs:
             [pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
-            param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$WaitMilliseconds = 240000)
+            param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]
+              [int]$WaitMilliseconds = 240000
+            )
             $kids = @($Child)
             $late = @(foreach ($c in $kids) { try { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) } catch { $true } })
             $i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; $kill = "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill"; Write-Host $kill }; $kill })
@@ -1144,7 +1146,9 @@ jobs:
             [pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
-            param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$WaitMilliseconds = 240000)
+            param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]
+              [int]$WaitMilliseconds = 240000
+            )
             $kids = @($Child)
             $late = @(foreach ($c in $kids) { try { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) } catch { $true } })
             $i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; $kill = "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill"; Write-Host $kill }; $kill })
