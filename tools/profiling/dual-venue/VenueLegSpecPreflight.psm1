@@ -810,6 +810,21 @@ function Wait-VenueSliced {
 # Answer: 'OK|<sheets folder>' | 'UNKNOWN|' | 'TIMEOUT|'.
 # r3 (adversary 1e878d90 A1): the worker's text is the LITERAL handed to AddScript in Get-VenueLegDefaultStripDir below (no module-scope variable), so the launch-site
 # census (tests/coordination/Test-LaunchSites.ps1) resolves it as constant code.
+# r4 (adversary 1e878d90 A3): no process discovery starts outlives its answer. The worker's bounded git runs on a MONOTONIC limit fixed when it starts, so a forward wall-clock
+# step past -NotAfterUtc made the caller answer TIMEOUT while that git still sat inside Invoke-DvGit's WaitForExit. The CALLER now owns a kill handle ($kill below): on Windows
+# a job object every discovery git joins the moment it is created (still suspended, before Invoke-DvGit's own job, which nests under it), elsewhere the git's Process. The
+# caller terminates it before it returns, on every path; a git the worker would start after that is killed at its creation and never runs (the join and the stop share a lock).
+# The wall clock the caller's room reads. Module-private seam (a test sets it inside the module scope to step the wall clock forward without elevation); production is UtcNow.
+$script:VenueDiscoveryUtcTicks = { [DateTime]::UtcNow.Ticks }
+function Stop-VenueDiscoveryGit {
+    param($Kill)
+    [Threading.Monitor]::Enter($Kill)
+    try {
+        $Kill['stopped'] = $true
+        if ($Kill['job'] -ne [IntPtr]::Zero) { $n = $Kill['native']; [void]$n::TerminateJobObject($Kill['job'], [uint32]1); [void]$n::CloseHandle($Kill['job']); $Kill['job'] = [IntPtr]::Zero }
+        if ($null -ne $Kill['proc']) { try { $Kill['proc'].Kill($true) } catch { $null = $_ } }
+    } finally { [Threading.Monitor]::Exit($Kill) }
+}
 
 function Get-VenueLegDefaultStripDir {
     <#
@@ -838,10 +853,11 @@ function Get-VenueLegDefaultStripDir {
     $na = ConvertTo-VenueNotAfterTicks $NotAfterUtc
     $leftMs = {
         $l = $capMs - $sw.ElapsedMilliseconds
-        if ($na -gt 0) { $l = [Math]::Min($l, [long][Math]::Floor(($na - [DateTime]::UtcNow.Ticks) / [double][TimeSpan]::TicksPerMillisecond)) }
+        if ($na -gt 0) { $l = [Math]::Min($l, [long][Math]::Floor(($na - [long](& $script:VenueDiscoveryUtcTicks)) / [double][TimeSpan]::TicksPerMillisecond)) }
         [long]$l
     }
     $answer = { param($State, $Path) if ($Detailed) { [pscustomobject]@{ state = [string]$State; path = [string]$Path } } else { [string]$Path } }
+    $kill = $null
     try {
         if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
         if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {
@@ -871,9 +887,13 @@ function Get-VenueLegDefaultStripDir {
         # the caller's thread (where an ambient ConvertFrom-Json default or a large table could stall it); and no worker starts with its room already gone.
         $room = [long](& $leftMs)
         if ($room -le 0) { return (& $answer 'TIMEOUT' '') }
+        # r4 (adversary 1e878d90 A3): the caller's kill handle (see Stop-VenueDiscoveryGit), released in the finally below on every path
+        $native = & (Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function).Module { Get-DvJobNative }
+        $kill = @{ stopped = $false; job = [IntPtr]::Zero; native = $native; proc = $null }
+        if ($null -ne $native) { $kill['job'] = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero) }
         $worker = [powershell]::Create()
         [void]$worker.AddScript(@'
-param($Module, $Here, $LegScript, $Root, $TableBytes, $CapMs)
+param($Module, $Here, $LegScript, $Root, $TableBytes, $CapMs, $Kill)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 Set-Location -LiteralPath $Here
 Import-Module $Module -DisableNameChecking
@@ -887,13 +907,26 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
     $ms = [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2)
     if ($ms -le 0) { return 'TIMEOUT|' }
     $git = & (Get-Module DualVenueRunner) {
-        param($Exe, $Ms, $Repo)
+        param($Exe, $Ms, $Repo, $VenueDiscoveryKill)
         # this worker's OWN instance of the runner module (a fresh runspace): its git and its bound, set here, reach no other caller
         $script:DvGitExecutable = $Exe
         $script:VenueDiscoveryGitMs = [int][Math]::Min([long][int]::MaxValue, [Math]::Max(1L, [long]$Ms))
         function script:Get-DvGitTimeoutMilliseconds { $script:VenueDiscoveryGitMs }
+        # r4 (adversary 1e878d90 A3): the runner's start gate runs once git exists (Start-DvGitInJob: still suspended, before its own job; the Process.Start path: just
+        # started). It reads $proc and $VenueDiscoveryKill from its callers' scopes in this module instance, joins the git to the CALLER's kill job under the caller's lock,
+        # and kills it at once when the caller has already answered (a throw there is a typed start failure, and the runner terminates the child with its job).
+        $script:DvStartGate = {
+            $k = $VenueDiscoveryKill
+            [Threading.Monitor]::Enter($k)
+            try {
+                if ($k['stopped']) { try { $proc.Kill($true) } catch { $null = $_ }; throw 'DISCOVERY_ABANDONED the caller answered before this git started' }
+                $kn = $k['native']
+                if ($k['job'] -ne [IntPtr]::Zero -and -not $kn::AssignProcessToJobObject($k['job'], $proc.Handle)) { try { $proc.Kill($true) } catch { $null = $_ }; throw 'the git could not join the caller''s kill job' }
+                $k['proc'] = $proc
+            } finally { [Threading.Monitor]::Exit($k) }
+        }
         Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
-    } ([string]$exe[0].Source) $ms $repo
+    } ([string]$exe[0].Source) $ms $repo $Kill
     if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
     $common = ([Text.Encoding]::UTF8.GetString([byte[]]$git.bytes) -split "`r?`n")[0]
     $mainRoot = $(if ($git.exitCode -eq 0 -and $common) { Split-Path -Parent $common } else { $repo })
@@ -906,10 +939,10 @@ $shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string
 $cert = [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $shares)
 if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert) 'sheets')) } else { 'UNKNOWN|' }
 '@)
-        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument([byte[]]$tr.bytes).AddArgument($room)
+        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument([byte[]]$tr.bytes).AddArgument($room).AddArgument($kill)
         $async = $worker.BeginInvoke()
         $inTime = Wait-VenueSliced -IsDone { $async.IsCompleted } -WaitMs { param($ms) $async.AsyncWaitHandle.WaitOne($ms) } -LeftMs $leftMs
-        if (-not $inTime) { $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
+        if (-not $inTime) { Stop-VenueDiscoveryGit $kill; $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
         $got = try { $r = @($worker.EndInvoke($async)); if ($worker.HadErrors -or $r.Count -ne 1) { 'UNKNOWN|' } else { [string]$r[0] } } catch { 'UNKNOWN|' } finally { $worker.Dispose() }
         # an answer that arrives after the end is not used: the caller's census has no room left for it
         if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
@@ -917,7 +950,7 @@ if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert
         if ($state -ceq 'OK' -and $path) { return (& $answer 'OK' $path) }
         if ($state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
         & $answer 'UNKNOWN' ''
-    } catch { & $answer 'UNKNOWN' '' }
+    } catch { & $answer 'UNKNOWN' '' } finally { if ($null -ne $kill) { Stop-VenueDiscoveryGit $kill } }
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.

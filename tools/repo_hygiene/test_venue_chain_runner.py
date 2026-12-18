@@ -1535,6 +1535,72 @@ class VenueChainRunnerTests(unittest.TestCase):
         caller_code = "\n".join(ln for ln in fn[:fn.index("AddScript(")].splitlines() if not ln.lstrip().startswith("#"))
         self.assertNotIn("ConvertFrom-Json", caller_code, "the caller's thread parses no JSON")
 
+    def _poi1_r4_a3_wall_step(self, mod: Path, name: str, ping_n: int) -> list:
+        """Adversary 1e878d90 A3's input: -BoundSec 30, -NotAfterUtc 90 s out, a git (git.cmd -> `ping -n <ping_n>`) that stalls inside Invoke-DvGit's WaitForExit, and the
+        wall clock stepped +120 s at t=1 s (through the module's wall-clock seam: a real step needs elevation). Returns [state, caller seconds, stub pings left 0.5 s after]."""
+        _repo, leg = self._poi1_repo(name)
+        bin_dir = self.case / f"wallstep-git-bin-{name}"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "git.cmd").write_text(f"@ping -n {ping_n} 127.0.0.1 >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        script = (f"$ErrorActionPreference='Stop'; $m = Import-Module '{mod}' -DisableNameChecking -PassThru; "
+                  f"$env:PATH = '{bin_dir}' + [IO.Path]::PathSeparator + $env:PATH; "
+                  "& $m { $script:FakeT0 = [DateTime]::UtcNow.Ticks; $script:VenueDiscoveryUtcTicks = { $n = [DateTime]::UtcNow.Ticks; if ($n - $script:FakeT0 -ge 10000000L) { $n + 1200000000L } else { $n } } }; "
+                  f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 30.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(90)) -Detailed; "
+                  "$took = $sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds 500; "
+                  f"$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ [string]$_.CommandLine -match '-n {ping_n} 127\\.0\\.0\\.1' }}).Count; "
+                  f"Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ [string]$_.CommandLine -match '-n {ping_n} 127\\.0\\.0\\.1' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }}; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [double]$took, [int]$left)")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r4_a3_a_wall_clock_step_never_leaves_the_discovery_git_running(self) -> None:
+        """r4 (adversary 1e878d90 A3, blocker): the worker's git runs on a monotonic limit fixed when it starts, so a forward wall-clock step past -NotAfterUtc made the caller
+        answer TIMEOUT (after BeginStop, which cannot interrupt WaitForExit) while that git and its children were still running. The caller now owns a kill job every discovery
+        git joins at its creation, and terminates it before it answers on every path. Input: A3's (see _poi1_r4_a3_wall_step). The answer is TIMEOUT within about one slice
+        of the step, and the stalled git's child is gone. RED on 5bd75826: the step is not seen (the answer waits ~15 s for the git's own limit). Non-vacuity: the mutant below."""
+        state, took, left = self._poi1_r4_a3_wall_step(DV / "VenueLegSpecPreflight.psm1", "poi1r4a3", 43)
+        self.assertEqual(state, "TIMEOUT")
+        self.assertLess(took, 5.0, "the caller answers at the wall step, not at the git's own monotonic limit")
+        self.assertEqual(left, 0, "no process the discovery git started outlives the caller's answer")
+
+    def test_poi1_r4_a3_mutant_without_the_caller_kill_the_git_outlives_the_answer(self) -> None:
+        """Non-vacuity for the A3 row: Stop-VenueDiscoveryGit made a no-op (the r3 shape: BeginStop only) answers TIMEOUT at the step with the git's child still running."""
+        scratch = self.case / "mut-poi1r4a3"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        mod = dv / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "function Stop-VenueDiscoveryGit {\n    param($Kill)\n"
+        self.assertEqual(text.count(anchor), 1)
+        mod.write_text(text.replace(anchor, anchor + "    return\n"), encoding="utf-8")
+        state, took, left = self._poi1_r4_a3_wall_step(mod, "poi1r4a3m", 44)
+        self.assertEqual(state, "TIMEOUT")
+        self.assertLess(took, 5.0)
+        self.assertGreater(left, 0, "without the caller's kill the stalled git's child must still be running when the caller answers")
+
+    def test_poi1_r4_a6_a_healthy_git_cmd_shim_is_started_and_answers(self) -> None:
+        """r4 (adversary 1e878d90 A6, DISTINGUISH): the claim was that Start-DvGitInJob hands a .cmd shim's path straight to CreateProcessW, which then refuses it
+        (DV_GIT_START_FAILED -> UNKNOWN), so the stall and straggler rows (A7, A9) could pass with the fixture never started. CreateProcessW with no application name
+        runs a .cmd through the command interpreter, so the shim starts. Input: A6's (a PATH entry with a space and a `!`, whose git.cmd echoes a common dir and exits 0).
+        The answer is OK with the sheets folder derived from the shim's common dir: only a started shim can produce it."""
+        _repo, leg = self._poi1_repo("poi1r4a6")
+        bin_dir = self.case / "Fixtures !" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_common = self.case / "fake main-poi1r4a6" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, _took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 25.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got[0], "OK", "a healthy git.cmd shim is started (through the command interpreter) and answers")
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
+
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""
         env = self._poi1_stalled_git(40)
