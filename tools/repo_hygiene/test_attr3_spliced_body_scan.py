@@ -5485,6 +5485,69 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r17-a2-")
 
+    def test_r17b_a1_a_custom_module_object_has_no_data_members(self) -> None:
+        """sol r17 pass 2 A1 verbatim: `$m = Import-Module 'C:\\fixture\\Probe.psm1' -AsCustomObject -PassThru:$false; $m.Definition`. The
+        custom object's members are the module's exported functions as script methods (`.Definition` hands back a PSScriptMethod whose
+        .Script reaches the module), so no member name is a data read: S3 contained it by the name Definition. Siblings: the prefix -Asc,
+        `New-Module -AsCustomObject`, and a splat that may hold the switch. Controls: -PassThru's PSModuleInfo .Definition is data, and
+        both switches proven false emit nothing."""
+        rows = {
+            "verbatim": ("$m = Import-Module 'C:\\fixture\\Probe.psm1' -AsCustomObject -PassThru:$false\n$m.Definition\n", ["unproven-binding"]),
+            "asc-prefix": ("$m = Import-Module 'C:\\fixture\\Probe.psm1' -Asc\n$m.Definition\n", ["unproven-binding"]),
+            "new-module": ("$m = New-Module -AsCustomObject -ScriptBlock { function Definition { 7 } }\n$m.Definition\n", ["unproven-binding"]),
+            "splat": ("$p = @{ Name = 'C:\\fixture\\Probe.psm1' }\n$m = Import-Module @p\n$m.Definition\n", ["unproven-binding"]),
+            "control-passthru": ("$m = Import-Module 'C:\\fixture\\Probe.psm1' -PassThru\n$m.Definition\n", []),
+            "control-both-false": ("$m = Import-Module 'C:\\fixture\\Probe.psm1' -AsCustomObject:$false -PassThru:$false\n$m.Definition\n", []),
+        }
+        self.assert_rows(rows, "attr3-r17b-a1-")
+
+    def test_r17b_a3_one_imported_alias_target_is_checked_once_per_tree(self) -> None:
+        """sol r17 pass 2 A3 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): one module with a clean Probe and n top-level
+        `Set-Alias -Name A<k> -Value Resolve-Attr3AuditLocalR17`, and n splice sources that each define Resolve-Attr3AuditLocalR17 and call
+        Probe by the module's literal path. The unanswered imported targets were listed once per alias key and re-checked in every tree
+        (n x n, aliasWork); they are now one entry per distinct target."""
+        def build(run_dir, size):
+            module = run_dir / "M.psm1"
+            aliases = "".join(f"Set-Alias -Name A{k:04d} -Value Resolve-Attr3AuditLocalR17\n" for k in range(1, size + 1))
+            module.write_text(standard_extractor_module(["Probe"]) + aliases, encoding="utf-8")
+            sources = []
+            for k in range(1, max(size, 1) + 1):
+                source = run_dir / f"S{k:04d}.ps1"
+                source.write_text("function Resolve-Attr3AuditLocalR17 { 'ok' }\n"
+                                  f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{module}'\n", encoding="utf-8")
+                sources.append(source)
+            return [module], sources
+        self.assert_linear({"r17b-a3-one-alias-target-many-trees": (build, ("aliasWork",))})
+
+    def test_r17b_a4_every_route_pattern_that_may_reach_the_name_is_charged(self) -> None:
+        """sol r17 pass 2 A4 verbatim: 65 copies of `$null = Get-Item -LiteralPath 'variable:PSScriptRoot*Z?' -ErrorAction SilentlyContinue`
+        before a $PSScriptRoot-bound call. Each pattern shares the PSScriptRoot head (it may reach the name) but matches nothing, and the
+        direct proof compared it without charging the 64-pattern budget the Get-Variable branch charges, so the 65th did not refuse.
+        Siblings: the same route as a folded operand ('variable:' + '...') and as a ${variable:...} read. Controls: 64 of each bind."""
+        call = "$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath (Join-Path $PSScriptRoot 'Extractor.psm1')\n"
+        shapes = {
+            "string": "$null = Get-Item -LiteralPath 'variable:PSScriptRoot*Z?' -ErrorAction SilentlyContinue\n",
+            "folded": "$null = Get-Item -LiteralPath ('variable:' + 'PSScriptRoot*Z?') -ErrorAction SilentlyContinue\n",
+            "drive-read": "$null = ${variable:PSScriptRoot*Z?}\n",
+        }
+        limit = 64  # the scanner's $script:routeInfixLimit
+        self.assertIn(f"$script:routeInfixLimit = {limit}\n", SCANNER.read_text(encoding="utf-8"))
+        rows = {}
+        for label, line in shapes.items():
+            rows[label] = (line * (limit + 1), ["unproven-binding"])
+            # A folded operand on an item command is refused at any count (an operand the route proof reads as fail closed), so it has
+            # no 64-copy control.
+            if label != "folded":
+                rows[f"control-{label}"] = (line * limit, [])
+        with tempfile.TemporaryDirectory(prefix="attr3-r17b-a4-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"{label}.ps1").write_text(body + call, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+        got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
+        self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
