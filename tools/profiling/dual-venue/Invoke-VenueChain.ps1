@@ -482,13 +482,16 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
 # (pass 20 A1 on 7748bfd4): the decisions are computed HERE, once, inline, for every plan entry, and every consumer reads the table: a script function that served the
 # decision was itself called by name, and a caller's global alias of THAT name split the census again. No function call and no pipeline cmdlet sits between the table and
 # its readers ($suppDecision[<name>].eligible at the claim census and the venue alternation; .why / .err at the offer).
-# r10 (adversary pass 22 A3 on ee3ab711): the table is computed only when an offer can be made: a Bachelor chain with supplementary legs enabled ($suppEnabled's own rule,
-# below) whose plan the deadline did not cut short. Every entry was judged before, also each one the deadline left unread (its text '', the helper still importing the
+# r10 (adversary pass 22 A3 on ee3ab711): the table is computed only when an offer can be made: a Bachelor chain with supplementary legs enabled ($suppEnabled,
+# set just below) whose plan the deadline did not cut short. Every entry was judged before, also each one the deadline left unread (its text '', the helper still importing the
 # membership module per entry) and under -NoSupplementary, where base judged none. No reader is reached without it: $suppAnyEligible walks the table's own entries,
 # the venue alternation reads an entry only under $suppPossible (true only with a judged eligible entry), the offer runs only under $suppEnabled (the same venue and
 # -NoSupplementary rule), and the deadline guard ends a cut-short plan before the first leg's offer.
+# $suppEnabled (header item 6: supplementary legs are offered only by a Bachelor chain without -NoSupplementary) is the ONE opt-out rule; it is set here, before the
+# table, so the table and every offer site read the same value.
+$suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
 $suppDecision = @{}
-$suppJudge = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and -not $planDeadlineHit)
+$suppJudge = ($suppEnabled -and -not $planDeadlineHit)
 foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD = @{ why = ''; err = $null; eligible = $true }
     try {
@@ -707,7 +710,7 @@ function Close-LegTicket([string]$LegName, [string]$Event, [string]$Why) {
 # streak), and Invoke-Supplementary never throws. The ultra-magnus probe waits at most $suppProbeAdmissionSec for admission (the Bachelor probes keep -ProbeAdmissionWaitSec), so the
 # longest a supplementary offer can hold the chain is that probe plus -SupplementaryMaxSec; the leg's own Bachelor ticket is told so (phase 'supplementary') and is not lost meanwhile.
 $suppVenue = 'ultra-magnus'
-$suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
+# ($suppEnabled is set above, before the offer decision table: r10 pass 22 A3)
 $suppResults = [System.Collections.Generic.List[object]]::new()
 $suppState = @{}               # leg name -> @{ done; nextUtc }: offered until a leg ran or a skip that cannot change (spec, build); a transient skip is not retried inside $suppRetrySec
 $suppRetrySec = 300
