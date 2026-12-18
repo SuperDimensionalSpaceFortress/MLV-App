@@ -1249,6 +1249,135 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(got[0], "", "a relative leg script the children would resolve in two places is UNKNOWN")
         self.assertEqual(os.path.normcase(got[2]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary pass 4 on 1219c14b: A2, A4, A7, A9)
+    def preflight_env(self, body: str, env: dict, timeout: int = 120) -> tuple[object, float]:
+        """preflight() with an explicit environment; returns (the JSON printed last, the wall seconds the pwsh took)."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        t0 = time.monotonic()
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=timeout, env=env)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1]), took
+
+    def _poi1_repo(self, name: str) -> tuple[Path, Path]:
+        """A git-initialised fixture repo with tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1; returns (repo, leg script)."""
+        repo = self.case / f"repo-{name}"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        leg = leg_dir / "Invoke-VenueLeg.ps1"
+        leg.write_text("# fixture", encoding="utf-8")
+        return repo, leg
+
+    def _poi1_stalled_git(self, seconds: int) -> dict:
+        """An environment whose first `git` on PATH is a stub that answers nothing for `seconds` (the stalled discovery of adversary A7's input)."""
+        bin_dir = self.case / "stalled-git-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "git.cmd").write_text(f"@ping -n {seconds + 1} 127.0.0.1 >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        return self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    def test_poi1_a9_an_ambient_parameter_default_never_widens_the_read_bound(self) -> None:
+        """adversary 1219c14b A9 (major): Get-VenueLegSpecReadBoundSec was an advanced function, so a caller's $PSDefaultParameterValues entry for its -ReserveSec (or its -CapSec)
+        bound it: with -10 s as the reserve and 1.5 s to the deadline the bound was 11.5 s, and the planning read started with less than the 2 s reserve. It is now a plain function,
+        which no ambient default reaches: 1.5 s left is a bound <= 0, and an omitted -CapSec is the 120 s cap."""
+        body = ("$global:PSDefaultParameterValues['Get-VenueLegSpecReadBoundSec:ReserveSec'] = -10.0; $global:PSDefaultParameterValues['Get-VenueLegSpecReadBoundSec:CapSec'] = 1000000.0; "
+                "$near = Get-VenueLegSpecReadBoundSec -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(1.5)) -CapSec 120.0; "
+                "$far = Get-VenueLegSpecReadBoundSec -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(5000)); "
+                "ConvertTo-Json -Compress -InputObject @([double]$near, [double]$far)")
+        near, far = self.preflight(body)
+        self.assertLessEqual(near, 0.0, "1.5 s before the deadline less the 2 s reserve leaves no room, whatever the caller's defaults say")
+        self.assertEqual(far, 120.0, "an omitted -CapSec is the function's own 120 s cap, never an ambient default")
+
+    def test_poi1_a2_a_location_and_process_directory_that_differ_in_letter_case_are_two_directories(self) -> None:
+        """adversary 1219c14b A2 (blocker): the PowerShell location and the process directory were compared with OrdinalIgnoreCase, so in a CASE-SENSITIVE folder pair (Run and run,
+        two directories) a relative -LegScript was certified from one while the bounded child resolved it in the other. The comparison is now ordinal: spellings that differ only
+        in letter case are two directories, and the answer is UNKNOWN (''), which both callers refuse. (A case-sensitive folder needs fsutil setCaseSensitiveInfo, which a fixture
+        cannot rely on; on an ordinary folder the same two spellings reach one directory, so this row pins the decision, fail closed.) Control: the same spelling twice still derives."""
+        repo, _leg = self._poi1_repo("poi1a2")
+        rel = ".\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1"
+        upper = str(repo)[:-len("repo-poi1a2")] + "REPO-POI1A2"
+        # (Set-Location takes the folder's stored letter case; the process directory keeps the spelling it is given)
+        body = (f"Set-Location -LiteralPath '{repo}'; [Environment]::CurrentDirectory = '{upper}'; "
+                f"$split = [string](Get-VenueLegDefaultStripDir -LegScript '{rel}'); $loc = (Get-Location).ProviderPath; $proc = [Environment]::CurrentDirectory; "
+                f"[Environment]::CurrentDirectory = '{repo}'; "
+                f"$same = [string](Get-VenueLegDefaultStripDir -LegScript '{rel}'); "
+                "ConvertTo-Json -Compress -InputObject @($split, $loc, $proc, $same)")
+        split, loc, proc, same = self.preflight(body)
+        self.assertNotEqual(loc.rstrip("\\"), proc.rstrip("\\"), "the two spellings must differ for this row to mean anything")
+        self.assertEqual(loc.rstrip("\\").lower(), proc.rstrip("\\").lower(), "and differ only in letter case")
+        self.assertEqual(split, "", "two spellings that differ in letter case can be two directories: UNKNOWN")
+        self.assertEqual(os.path.normcase(same), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        self.assertNotIn("OrdinalIgnoreCase", fn[:fn.index("\n}\n")], "no case-blind directory comparison is left in the helper")
+
+    def test_poi1_a4_default_strip_discovery_never_writes_a_git_trace_into_the_spec(self) -> None:
+        """adversary 1219c14b A4 (blocker): the helper's bare `git` inherited GIT_TRACE (and trace2 targets, from the environment or the global git config), so a trace target
+        naming the judged leg spec had git APPEND to it during default-strip discovery, after the chain had judged its bytes. Every git the helper starts now runs with every
+        GIT_TRACE* target removed and the trace2 targets set to 0 (which also overrides a config target), and importing the module clears them from the process, so no child
+        the chain or the batch starts traces either. The answer is unchanged (tracing never changes rev-parse's output). End to end: a chain run with GIT_TRACE naming its spec
+        leaves the spec byte-identical."""
+        repo, leg = self._poi1_repo("poi1a4")
+        want = os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets"))
+        body = f"ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '{leg}'))"
+        for label in ("GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "config-trace2.normalTarget", "config-trace2.eventTarget"):
+            with self.subTest(label):
+                spec = self.case / f"spec-poi1a4-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a4"}), encoding="utf-8")
+                before = spec.read_bytes()
+                env = dict(os.environ)
+                for k in [k for k in env if k.upper().startswith("GIT_TRACE")]:
+                    del env[k]
+                if label.startswith("config-"):
+                    cfg = self.case / f"gitconfig-{label}"
+                    key = label.split(".", 1)[1]
+                    cfg.write_text(f"[trace2]\n\t{key} = {spec.as_posix()}\n", encoding="utf-8")
+                    env["GIT_CONFIG_GLOBAL"] = str(cfg)
+                else:
+                    env[label] = str(spec)
+                got, _ = self.preflight_env(body, env)
+                self.assertEqual(spec.read_bytes(), before, f"{label}: discovery must leave the spec's bytes untouched")
+                self.assertEqual([os.path.normcase(g) for g in got], [want])
+        spec = self.case / "spec-poi1a4-e2e.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a4"}), encoding="utf-8")
+        before = spec.read_bytes()
+        r = self.run_chain(self.case / "lane-poi1a4", [spec], "-NoSupplementary", "-Backend", "cpu", env=self.env(GIT_TRACE=str(spec)))
+        self.assertEqual(spec.read_bytes(), before, "the chain's discovery must not append a git trace to its judged spec")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # the leg's own `git` calls (its default receipt root, its method blob) run before and after it reads its spec: it clears the trace targets before the first one
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        scrub = leg_text.index("[Environment]::SetEnvironmentVariable($gtk, '0')")
+        self.assertLess(scrub, leg_text.index("& git "), "the leg clears every git trace target before its first git")
+
+    def test_poi1_a7_a_stalled_default_strip_discovery_is_bounded_by_the_deadline(self) -> None:
+        """adversary 1219c14b A7 (major): default-strip discovery (its git query and the venue-table read behind the receipt-root check) ran with no bound, so a git that
+        answered after 40 s held the chain synchronously past a deadline 12 s away before the census was even bounded. Discovery now takes -BoundSec and -NotAfterUtc (the
+        census's room, less the 2 s reserve): a git that does not answer in time is killed with its tree and the answer is TIMEOUT. The chain reads a discovery the deadline cut
+        short as the deadline's (exit 3, no probe, no claim, no leg) well before the stalled git would have answered."""
+        _repo, leg = self._poi1_repo("poi1a7")
+        env = self._poi1_stalled_git(40)
+        got, took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got, ["TIMEOUT", ""])
+        self.assertLess(took, 25.0, "the stalled git must be given up on at the bound, not waited for")
+
+    def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
+        """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""
+        env = self._poi1_stalled_git(40)
+        spec = self.case / "spec-poi1a7.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a7"}), encoding="utf-8")
+        rd = self.case / "lane-poi1a7"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [spec], "-NoSupplementary", "-Backend", "cpu", env=env, deadline_sec=12)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertLess(took, 32.0, "the chain must end at its deadline, not after the stalled discovery answered")
+        self.assertEqual(self.quiet_calls(), [], "no quiet probe may run")
+        self.assertEqual(self.leg_calls(), [], "no leg may start")
+        self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+
     def test_r13_a3_a_run_dir_junction_re_pointed_during_the_probe_never_takes_the_append_into_the_spec(self) -> None:
         """adversary r12 A3 (blocker), end to end: -RunDir is a junction to folder A; folder B holds gate.log as a hard link to the judged spec. The probe (the stand-in, with the
         real append by name) re-points the RunDir junction to B and then appends to its -GateLog. Before the fix the pin held A\\gate.log only and the append reached the spec;
