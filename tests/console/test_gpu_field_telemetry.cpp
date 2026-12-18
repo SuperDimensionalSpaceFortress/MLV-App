@@ -714,8 +714,17 @@ TEST(GpuFieldTelemetry, CudaFailureBranchesNoteTheCodeAndAddNoSync)
         "#define CK(call) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \\\n    IGPU_CUDA_ERROR_NOTE(_e, #call); \\\n"
         "    fprintf(stderr,\"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\\n\",#call,__FILE__,__LINE__, \\\n"
         "    cudaGetErrorString(_e)); return -1;} } while(0)")));
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 (sol r10 B1): CKN (create() only) notes a named create: site, so llrawproc
+    // tells the startup probe's own note from another operation's by its site; every create() note carries one.
     ASSERT_TRUE(recon.contains(QStringLiteral(
-        "#define CKN(call) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \\\n    IGPU_CUDA_ERROR_NOTE(_e, #call); \\\n")));
+        "#define CKN(call, site) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \\\n    IGPU_CUDA_ERROR_NOTE(_e, site); \\\n")));
+    for (const char * createNote : {"CKN(cudaSetDevice(dev), \"create:set_device\");",
+                                    "CKN(cudaGetDeviceProperties(&prop, dev), \"create:device_properties\");",
+                                    "CKN(stream_rc, \"create:stream_create\");",
+                                    "IGPU_CUDA_ERROR_NOTE(e, \"create:device_count\");",
+                                    "IGPU_CUDA_ERROR_NOTE(ev, \"create:event_create\");"})
+        ASSERT_TRUE(recon.contains(QString::fromLatin1(createNote)));
+    ASSERT_EQ(3, (int)recon.count(QStringLiteral("CKN(")) - 1);   // the three create() uses, past the #define
     // check_cuda: success returns first; the note sits on the library throw path only.
     ASSERT_TRUE(probe.contains(QStringLiteral(
         "    if (rc == cudaSuccess) return;\n#ifdef CUDA_AMAZE_DEBAYER_STAGE_PROBE_LIBRARY\n"

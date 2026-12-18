@@ -482,8 +482,18 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * own; a loaded backend's pending codes stay for the next captured call.
  * r8: a DLL with no sequence word but with its pending words (r5, r6) splits
  * each channel at its pending count read at the mark: a code is sent as the
- * probe's only when it was queued behind every code pending then. */
+ * probe's only when it was queued behind every code pending then.
+ * r11 (sol r10 B1, B2): a code is the probe's only by its identity, never by
+ * its place alone: it lies provably after the mark AND its site is a "create:"
+ * site (only igpu_recon_create notes those, and it runs only under the backend
+ * mutex the probe holds). A code whose owner the record cannot prove goes out as
+ * LLRP_GPU_STAGE_PROBE_UNATTRIBUTED: one provably after the mark at any other
+ * site (another operation's), one the pending split cannot place because the
+ * ring dropped notes after the mark, and every appended code of a DLL that gave
+ * the mark no count. A listener books no key for it (neither the open clip nor
+ * the startup key) and never sets safe start from it. */
 #define LLRP_GPU_STAGE_PROBE_CREATE "recon:probe_create"
+#define LLRP_GPU_STAGE_PROBE_UNATTRIBUTED "recon:probe_unattributed"
 typedef void (*llrpGpuStageTelemetrySink_t)(const char * stage, int rc, double ms,
                                             int cuda_code, const char * cuda_name,
                                             const char * site, const char * role,

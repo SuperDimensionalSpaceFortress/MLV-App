@@ -2966,14 +2966,18 @@ int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
 #define LLRAWPROC_GPU_PROBE_OLDER_ALL 2    /* a note queue but no count at the mark (no sequence word and, r8, no pending
                                             * words: a DLL built before r5, or the deadline passed before they were
                                             * fetched): no note is proven the
-                                            * probe's, so all are older */
+                                            * probe's; r11 (sol r10 B2 sibling): nor
+                                            * older, so every appended note goes out
+                                            * unattributed, never charged to a clip */
 /* r8 (adversary 301908d5:A2): a DLL built before r7 (no sequence word) that has its pending words: the mark reads each
  * channel's pending note count with one atomic load (no call, no lock, as the sequence word). A drain hands a channel's notes
  * out oldest first, and the probe's create can only queue notes behind those pending at the mark, so on each channel the first
  * pending[channel] notes drained after the mark are older and the rest are the probe's. A ring eviction after the mark
  * removes older notes first, so the count can only call a probe's note older, never an older note the probe's: exact when
  * the ring evicts nothing after the mark, and short of the probe's own (never past them) otherwise. r6's last-error read
- * gave such a DLL the exact split with a locked call before the create (4b0306a5:A1); r7 sent all its notes out as older. */
+ * gave such a DLL the exact split with a locked call before the create (4b0306a5:A1); r7 sent all its notes out as older.
+ * r11 (sol r10 B2): "short of the probe's own" sent a probe's evicting note out as older, which charges the open clip. Only
+ * pending - (drops drained after the mark) notes are now older; the rest of the pending count goes out unattributed. */
 #define LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING 3
 typedef struct
 {
@@ -3297,6 +3301,9 @@ typedef struct
     llrawprocGpuCudaNotes_t noted;   /* noted during this failed call: [0] primary */
     int probe_own_from; /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5: set by take_probe_refused only; orphans[probe_own_from,
                          * count) are the refused probe's own, [0, probe_own_from) older (emit_checked) */
+    int probe_after_mark_from; /* r11 (sol r10 B1, B2): orphans[probe_own_from, probe_after_mark_from) cannot be placed on either
+                                * side of the mark (unattributed); from it on they lie provably after the mark, and each is the
+                                * probe's only by its create: site (llrawproc_gpu_note_is_the_creates) */
 } llrawprocGpuStageTelemetryEvent_t;
 
 /* GPU-LOSS-EMIT-BEFORE-UNLOCK-1: see llrpSetGpuDeviceLossClassifier in llrawproc.h.
@@ -3704,26 +3711,49 @@ static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTe
     {
         llrawprocGpuCudaNotes_t * const notes = &ev[channel].orphans;
         int at;
+        int after;
         int i;
         *notes = g_llrawproc_gpu_released_notes[channel];
         memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
         at = notes->count;
+        after = notes->count;
         if(b->marked)
         {
             const int kept = b->count[channel] < 0 ? 0 : (b->count[channel] > notes->count ? notes->count : b->count[channel]);
             at = kept;
+            after = kept;
             if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_ALL)
-                at = notes->count;
+                after = notes->count;   /* r11 (sol r10 B2 sibling): no count at the mark, so no appended note is placed */
             else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ)
             {
                 for(i = kept; i < notes->count; ++i)
                     if(notes->notes[i].count <= b->seq) at = i + 1;
+                after = at;
             }
             else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING)   /* r8 (301908d5:A2) */
-                at = (long)(notes->count - kept) <= b->pending[channel] ? notes->count : kept + (int)b->pending[channel];
+            {
+                /* r11 (sol r10 B2): an eviction after the mark removes the oldest notes, so of the first `pending` appended
+                 * notes only pending - (drops drained after the mark) are surely older; the rest of them may be the create's
+                 * (unattributed), and every note past them was queued after the mark. A drop reported after the mark that
+                 * predates it only widens the unattributed share: it never sends a note out as older or as the probe's. */
+                const long pending = b->pending[channel] < 0 ? 0 : b->pending[channel];
+                const unsigned long long drops = notes->dropped > b->dropped[channel] ? notes->dropped - b->dropped[channel] : 0ULL;
+                const long sure = drops >= (unsigned long long)pending ? 0 : pending - (long)drops;
+                at = (long)(notes->count - kept) <= sure ? notes->count : kept + (int)sure;
+                after = (long)(notes->count - kept) <= pending ? notes->count : kept + (int)pending;
+            }
         }
         ev[channel].probe_own_from = at;
+        ev[channel].probe_after_mark_from = after < at ? at : after;
     }
+}
+
+/* r11 (sol r10 B1; prior 4b0306a5:A2, b6832e0f:A2): the identity half of "the probe's own". Only igpu_recon_create notes a
+ * create: site (create:device_count, create:set_device, ...), and the loader calls it only under the backend mutex the probe
+ * holds, so a note of another operation queued after the mark never carries one. */
+static int llrawproc_gpu_note_is_the_creates(const igpu_cuda_error_t * e)
+{
+    return e && strncmp(e->site, "create:", 7) == 0;
 }
 
 /* After the unlock: emitted as orphans, or freed when no sink is installed. */
@@ -3768,12 +3798,18 @@ static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink
         if(n->count == 0 && n->dropped != 0)
             sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", n->dropped, 0.0);
     }
+    /* r11 (sol r10 B1, B2): what follows the older share goes out in order, each note as the probe's only when it lies provably
+     * after the mark and carries a create: site; any other (a note the split cannot place, or another operation's) goes out
+     * as LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, which books no key and sets no safe start (GpuDeviceLossBreaker) */
     for(channel = 0; channel < 2; ++channel)
     {
         const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
         for(i = ev[channel].probe_own_from < 0 ? 0 : ev[channel].probe_own_from; i < n->count; ++i)
-            sink(LLRP_GPU_STAGE_PROBE_CREATE, 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
-                 i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        {
+            const int own = i >= ev[channel].probe_after_mark_from && llrawproc_gpu_note_is_the_creates(&n->notes[i]);
+            sink(own ? LLRP_GPU_STAGE_PROBE_CREATE : LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, 0, -1.0, n->notes[i].code,
+                 n->notes[i].name, n->notes[i].site, "orphan", i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        }
     }
     for(channel = 0; channel < 4; ++channel)
     {

@@ -45,6 +45,10 @@ std::atomic<bool> g_applicationAbsentForTesting{false};
  * Stored by onFault before it publishes g_sessionLossUnqueued, read by handleSessionLoss. */
 std::atomic<long long> g_sessionLossUtcMs{0};
 std::atomic<bool> g_sessionLossStartupKey{false};
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 (sol r10 B1, B2): the loss came on a record whose owner llrawproc could not prove
+ * (LLRP_GPU_STAGE_PROBE_UNATTRIBUTED): it suppresses the session and books no key, so it never sets safe start. Stored with the
+ * two above. */
+std::atomic<bool> g_sessionLossUnattributed{false};
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -196,6 +200,16 @@ bool clearSafeStartIfIdentityChanged(QSettings & settings)
 void handleSessionLoss()
 {
     const std::string codeName = core::cudaNameForCode(g_sessionLossCode.load());
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 (sol r10 B1, B2): a loss no record proves to be the probe's or older than it
+    // is charged to nothing: not the open clip, not the startup key. The session stays suppressed (onFault) and is told so;
+    // RecentLosses is not touched, so this loss can neither set safe start nor count toward a later repeat.
+    if (g_sessionLossUnattributed.load())
+    {
+        GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
+        showNotice(QString::fromStdString(core::noticeText(core::kNoticeSession, codeName)));
+        if (g_refresh) g_refresh();
+        return;
+    }
     // Blank for a startup-probe loss (no GL surface yet): stored as it is, read back as UNKNOWN (core::checkIdentity).
     // r20 (adversary a3ad0e1d:A8): a loss that came before the application existed is recorded as it was then (no GL surface,
     // no clip), whatever this process has opened since; and every loss at its own fault time, never later than now.
@@ -267,6 +281,13 @@ QCoreApplication * application()
 bool isTheProbesOwnCode(const GpuFieldTelemetry::CudaFault & fault)
 {
     return fault.stage && std::strcmp(fault.stage, LLRP_GPU_STAGE_PROBE_CREATE) == 0;
+}
+
+/* r11 (sol r10 B1, B2): a code from a refused probe's check whose owner the record cannot prove (another operation's note after
+ * the probe's mark, one an eviction blurred, or any appended note of a DLL with no count at the mark). */
+bool isAnUnattributedCode(const GpuFieldTelemetry::CudaFault & fault)
+{
+    return fault.stage && std::strcmp(fault.stage, LLRP_GPU_STAGE_PROBE_UNATTRIBUTED) == 0;
 }
 
 /* Queues handleSessionLoss once per session loss. onFault sets the pending flag BEFORE it looks for the application, and
@@ -341,7 +362,11 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: a CUDA probe's own loss is a startup-key loss too (a probe processes no clip).
     // r4 (adversary 02665260:A1): decided by the record, not by the thread that delivers it: an older code the probe drained
     // keeps the clip key and the capture below.
-    const bool startupKey = application() == nullptr || isTheProbesOwnCode(fault);
+    // r11 (sol r10 B1, B2): a record whose owner llrawproc could not prove books no key, whatever thread delivers it and
+    // whether or not the application exists yet (handleSessionLoss).
+    const bool unattributed = isAnUnattributedCode(fault);
+    g_sessionLossUnattributed.store(unattributed);
+    const bool startupKey = !unattributed && (application() == nullptr || isTheProbesOwnCode(fault));
     g_sessionLossStartupKey.store(startupKey);
     llrpSetGpuCudaSuppressed(1);
     // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 (#962 adversary a25d662a:A6): the GL identity and clip known now, at capture, not
@@ -474,6 +499,7 @@ void resetForTesting()
     g_clockForTesting = nullptr;
     g_sessionLossUtcMs.store(0);
     g_sessionLossStartupKey.store(false);
+    g_sessionLossUnattributed.store(false);
 }
 
 void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,

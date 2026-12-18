@@ -4358,7 +4358,8 @@ TEST(PlaybackBackendApply, ARingEvictionDuringTheProbesCreateKeepsTheProbesOwnCo
 // made: its 719 kept from before the create and the create's own 100 both go out as older, never the 719 on the startup key.
 // The base emitted both as ordinary orphans too. r6 (11788aac:A1): the split reads each note's sequence number against the
 // one the mark read, so the DLL this stands for gives the mark no note count (fake mode 3: r7, no sequence word, as every
-// DLL built before r7).
+// DLL built before r7). r11 (sol r10 B2 sibling): "older" there meant "recon:uncaptured", which charges the open clip, so the
+// create's own 100 (or a 719) was charged to a clip it never touched. Neither is proven anyone's: both go out unattributed.
 TEST(PlaybackBackendApply, ADllWithNoNoteCountAtTheMarkBooksNoNoteAsTheProbes)
 {
     Scope scope;
@@ -4370,7 +4371,7 @@ TEST(PlaybackBackendApply, ADllWithNoNoteCountAtTheMarkBooksNoNoteAsTheProbes)
     const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
     ASSERT_EQ(0, available);
     ASSERT_EQ(1, llrpGpuCudaSuppressed());
-    ASSERT_EQ(std::string("[recon:uncaptured 719 dropped=0][recon:uncaptured 100 dropped=0]"), stageRecords());
+    ASSERT_EQ(std::string("[recon:probe_unattributed 719 dropped=0][recon:probe_unattributed 100 dropped=0]"), stageRecords());
 }
 
 // A2: an older render note (code 2, no drops) is kept before the probe; the probe's create keeps no note but reports one lost
@@ -4683,8 +4684,10 @@ TEST(PlaybackBackendApply, APendingWordOnlyDllsProbeLossBooksTheStartupKey)
 // The pending-count split against the exact sequence oracle, over every ring state (fake mode 4, as
 // TheProbeSplitMatchesTheSequenceOracleOverEveryRingState runs mode 1): `older` code-2 notes before the mark (0..12) and
 // `own` code-3 notes the create queues (0..10). On each point the split (1) never sends an older note out as the probe's,
-// (2) equals the oracle exactly whenever the ring evicts nothing after the mark (min(older, 8) + own <= 8), and (3) otherwise
-// sends out as older exactly the first min(older, 8) survivors, the notes that were pending at the mark or took their places.
+// (2) equals the oracle exactly whenever the drain reports no drop, (3) sends out as older ("recon:uncaptured") only the
+// first pending - drops survivors, which no eviction can have reached, as unattributed the rest of the first `pending`
+// (their owner is unknowable: r10 sent them out as older, and a probe's own 3 among them charged the open clip, sol r10 B2),
+// and as the probe's what follows, and (4) never sends a probe's own note out as older.
 TEST(PlaybackBackendApply, ThePendingCountSplitNeverBooksAnOlderNoteOverEveryRingState)
 {
     int points = 0;
@@ -4706,16 +4709,18 @@ TEST(PlaybackBackendApply, ThePendingCountSplitNeverBooksAnOlderNoteOverEveryRin
             const int pendingAtMark = older < 8 ? older : 8;
             const int held = older + own < 8 ? older + own : 8;
             const int ownHeld = own < 8 ? own : 8;
-            const int labelledOlder = pendingAtMark < held ? pendingAtMark : held;
             const unsigned long long drops = older + own > 8 ? (unsigned long long)(older + own - 8) : 0ULL;
-            const bool evictsAfterTheMark = pendingAtMark + own > 8;
+            const int surelyOlder = pendingAtMark - (int)drops > 0 ? pendingAtMark - (int)drops : 0;
+            const int labelledOlder = surelyOlder < held ? surelyOlder : held;
+            const int blurredEnd = pendingAtMark < held ? pendingAtMark : held;
             std::string want;
             std::string oracle;
             for (int i = 0; i < held; ++i)
             {
                 const bool isOwn = i >= held - ownHeld;
                 const std::string dropped = " dropped=" + std::to_string(i == 0 ? drops : 0ULL) + "]";
-                want += std::string("[") + (i >= labelledOlder ? LLRP_GPU_STAGE_PROBE_CREATE : "recon:uncaptured")
+                want += std::string("[")
+                      + (i < labelledOlder ? "recon:uncaptured" : (i < blurredEnd ? "recon:probe_unattributed" : LLRP_GPU_STAGE_PROBE_CREATE))
                       + (isOwn ? " 3" : " 2") + dropped;
                 oracle += std::string("[") + (isOwn ? LLRP_GPU_STAGE_PROBE_CREATE : "recon:uncaptured") + (isOwn ? " 3" : " 2")
                         + dropped;
@@ -4723,10 +4728,15 @@ TEST(PlaybackBackendApply, ThePendingCountSplitNeverBooksAnOlderNoteOverEveryRin
             const std::string records = stageRecords();
             ASSERT_EQ(tag + "available=0", tag + "available=" + std::to_string(available));
             int olderBookedAsTheProbes = 0;
+            int ownBookedAsOlder = 0;
             for (const StageRecord &r : g_stageRecords)
-                if (r.code == 2 && r.stage != "recon:uncaptured") ++olderBookedAsTheProbes;
+            {
+                if (r.code == 2 && r.stage == LLRP_GPU_STAGE_PROBE_CREATE) ++olderBookedAsTheProbes;
+                if (r.code == 3 && r.stage == "recon:uncaptured") ++ownBookedAsOlder;
+            }
             ASSERT_EQ(tag + "older booked as the probe's=0", tag + "older booked as the probe's=" + std::to_string(olderBookedAsTheProbes));   // (1)
-            if (!evictsAfterTheMark)
+            ASSERT_EQ(tag + "own booked as older=0", tag + "own booked as older=" + std::to_string(ownBookedAsOlder));   // (4)
+            if (drops == 0)
             {
                 ASSERT_EQ(tag + oracle, tag + records);   // (2)
                 ++exactPoints;
@@ -4736,7 +4746,158 @@ TEST(PlaybackBackendApply, ThePendingCountSplitNeverBooksAnOlderNoteOverEveryRin
         }
     }
     ASSERT_EQ(143, points);
-    ASSERT_EQ(49, exactPoints);   // older 0..8 with own <= 8 - older (45), and older 9..12 with own 0 (4)
+    ASSERT_EQ(45, exactPoints);   // older 0..8 with own <= 8 - older: the drain reports no drop
+}
+
+// r11 (sol r10 B1; prior 4b0306a5:A2, b6832e0f:A2): a note is the probe's by its identity, never by its place after the mark.
+// Another operation queues its 719 (site run:launch) after the probe's mark; then the probe's create queues its own 100 at
+// create:device_count and fails. r10 sent both out as the probe's on the sequence rule (modes 1, 2) and the pending rule
+// (mode 4), so the foreign 719 booked the startup key; mode 3 (no count at the mark) sent both out as older and charged the
+// clip. Now the 719 goes out unattributed (proven after the mark, not proven the create's), and the 100 stays the probe's
+// wherever the mark proves it after the mark.
+namespace
+{
+void *createAfterAForeignNoteThenFail(const char *backendName)
+{
+    g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 719, "cudaErrorLaunchFailure", "run:launch");      // another operation's
+    llrpFakeGpuBackendNoteCudaErrorForTesting(0, 100, "cudaErrorNoDevice", "create:device_count");  // the probe's own
+    return nullptr;
+}
+} // namespace
+
+TEST(PlaybackBackendApply, AForeignNoteAfterTheProbesMarkIsNeverTheProbes)
+{
+    for (const int mode : {1, 2, 3, 4})
+    {
+        const std::string tag = "mode=" + std::to_string(mode) + " ";
+        Scope scope;
+        SplitScope split;
+        llrpSetGpuReconCreateForTestingFakeErrors(mode);
+        llrpSetGpuReconCreateForTesting(createAfterAForeignNoteThenFail);
+        double ms = 0.0;
+        const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+        ASSERT_EQ(0, available);
+        ASSERT_EQ(std::string("[cuda]"), createdNames());
+        ASSERT_EQ(tag + (mode == 3 ? "[recon:probe_unattributed 719 dropped=0][recon:probe_unattributed 100 dropped=0]"
+                                   : "[recon:probe_unattributed 719 dropped=0][" LLRP_GPU_STAGE_PROBE_CREATE " 100 dropped=0]"),
+                  tag + stageRecords());
+    }
+}
+
+// The sol r10 B1 repro through the breaker, literally: clip 1920x1080x14u is open on RTX 3060 / 610.74, the store holds one
+// startup-key loss 60 s before the handler's clock, the mark reads the sequence word (mode 1) or a pending count of 0 (mode 4),
+// another operation queues 719 after it, and the probe's create queues 100 and returns NULL. The 719 suppresses CUDA for the
+// session but books no key and sets no safe start; r10 booked it on the startup key and set the flag.
+namespace
+{
+void runAForeignLossAfterTheMarkThroughTheBreaker(int mode)
+{
+    const std::string tag = "mode=" + std::to_string(mode) + " ";
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);   // an empty fake ring, and no backend loaded
+    llrpSetGpuReconCreateForTestingFakeErrors(mode);
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();                                        // 1760000000000
+    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    llrpSetGpuReconCreateForTesting(createAfterAForeignNoteThenFail);
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    llrpSetGpuReconCreateForTestingFakeErrors(0);
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(tag + "keys=1", tag + "keys=" + std::to_string(keys.size()));   // the seeded loss only
+    ASSERT_EQ(1, countOf(keys, startupLossKey()));
+    ASSERT_EQ(tag + "safe start=0", tag + "safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
+}
+} // namespace
+
+TEST(PlaybackBackendApply, AForeignLossAfterTheSequenceMarkSetsNoSafeStart)
+{
+    runAForeignLossAfterTheMarkThroughTheBreaker(1);
+}
+
+TEST(PlaybackBackendApply, AForeignLossAfterThePendingMarkSetsNoSafeStart)
+{
+    runAForeignLossAfterTheMarkThroughTheBreaker(4);
+}
+
+// r11 (sol r10 B2, catalogue row): a pending-only DLL (fake mode 4) whose render ring holds eight older code-2 notes at the
+// mark; the probe's failed create queues 719 and evicts one. The drain returns seven 2s and the 719 with one drop. The
+// pending count (8) cannot tell whether the eighth survivor is older or the create's: r10 sent it out as older
+// ("recon:uncaptured"), which charges the open clip. It goes out unattributed; the seven no eviction reached stay older.
+TEST(PlaybackBackendApply, AnEvictionThatBlursThePendingSplitLeavesTheLossUnattributed)
+{
+    Scope scope;
+    SplitScope split;
+    llrpSetGpuReconCreateForTestingFakeErrors(4);
+    for (int i = 0; i < 8; ++i) llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+    g_dllCreateNotesCode = 719;
+    double ms = 0.0;
+    const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+    std::string want = "[recon:uncaptured 2 dropped=1]";
+    for (int i = 0; i < 6; ++i) want += "[recon:uncaptured 2 dropped=0]";
+    want += "[recon:probe_unattributed 719 dropped=0]";
+    ASSERT_EQ(0, available);
+    ASSERT_EQ(1, llrpGpuCudaSuppressed());
+    ASSERT_EQ(want, stageRecords());
+}
+
+// The same catalogue row through the breaker: clip 1920x1080x14u is open, the store holds one loss 60 s before the handler's
+// clock on the clip key (r10 charged the 719 to the clip and set the flag) or on the startup key (r10 missed the repeat and
+// booked the clip). The unattributed 719 suppresses the session, books no key and sets no safe start either way.
+namespace
+{
+void runABlurredEvictionThroughTheBreaker(const std::string &seededKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);
+    llrpSetGpuReconCreateForTestingFakeErrors(4);
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();
+    seedEarlierLosses({seededKey});
+    playback_backend::applyAtStartup(false, false);
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    for (int i = 0; i < 8; ++i) llrpFakeGpuBackendNoteCudaErrorForTesting(0, 2, "cudaErrorMemoryAllocation", "render:old");
+    g_createNotesCode = 0;
+    llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
+    g_dllCreateNotesCode = 719;
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    llrpSetGpuReconCreateForTestingFakeErrors(0);
+    g_dllCreateNotesCode = 0;
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ("keys=1", "keys=" + std::to_string(keys.size()));
+    ASSERT_EQ(seededKey, keys.back());
+    ASSERT_EQ("safe start=0", "safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
+}
+} // namespace
+
+TEST(PlaybackBackendApply, ABlurredEvictionChargesNoClip)
+{
+    runABlurredEvictionThroughTheBreaker(clipLossKey(1920, 1080, 14, false));
+}
+
+TEST(PlaybackBackendApply, ABlurredEvictionBooksNoStartupRepeat)
+{
+    runABlurredEvictionThroughTheBreaker(startupLossKey());
 }
 
 // r8 (adversary b6832e0f:A3): GpuDeviceLossBreaker::onFault reads the GL identity on the faulting thread at capture
