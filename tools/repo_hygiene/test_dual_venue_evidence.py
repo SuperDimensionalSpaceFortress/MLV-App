@@ -22616,10 +22616,12 @@ class EveryFrameConformConflictAndAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1 appended the four prep counters the in-flight tail credit reads
         # r4 (adversary A2 on 2e941c3a) appended the four r4 tail-credit inputs (paint_wait_escapes and the visual-capture begin binding)
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r2 appended the reduced-recon count and its reason (CpuReducedReconFramesCriterionTests pins their behaviour)
         self.assertEqual(out["list"], ["conformRepeats", "conformPresented", "conformConflictingFields", "summaryConflictingFields",
                                        "prepReplacedBefore", "prepReplacedAfter", "prepStaleDrops", "prepGenerationDrops",
                                        "conformPaintWaitEscapes", "visualCaptureBeginSession", "visualCaptureBeginUtc", "visualCaptureClipChanged",
-                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops"], out)
+                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops",
+                                       "cpuReducedReconFrames", "cpuReducedReconFramesCouldNotCheck"], out)
         self.assertEqual((out["a"], out["b"], out["c"]), ("NOT_MEASURED", "NOT_MEASURED", "PASS"), out)
         # r4 (sol r3 finding 3): the comparison moved into Get-DvStoredPlaybackFieldProblems, which finds a stored field by any casing; the
         # behaviour is pinned by test_r3_sol_b3_a_case_variant_stored_field_is_refused_never_skipped
