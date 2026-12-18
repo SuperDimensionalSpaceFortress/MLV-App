@@ -3023,6 +3023,10 @@ $script:VenueHostSlowLj92Factor = [decimal]1.3
 # (video_mlv.c: the stats block after the decode returns), so up to one decode per prefetch worker (raw_prefetch_decoders) straddles the reset. Each reading is therefore an INTERVAL
 # that holds the measured Play's own mean whatever those decodes took (Get-VenueLj92StraddleBounds), and the tag is decided on the intervals: HOSTSLOW_PROVISIONAL only when the
 # leg's LOW bound is above factor x the reference's HIGH bound, NORMAL only when its HIGH bound is at or below factor x the reference's LOW bound, else UNKNOWN (straddle-ambiguous).
+# LIMIT, OPEN (adversary-83bea53f.json A1): the bound covers the decodes in flight at the session RESET only. Decodes a worker completes after the app samples the Play's end
+# (MainWindow.cpp :38308) and before it snapshots the stats (:38760), from frames still unclaimed in a pending request, are charged too and are NOT bounded by D; the four logged
+# numbers cannot bound them. A sound interval needs the app to log the in-window decode count or sum (a building card): until then a HOSTSLOW_PROVISIONAL tag is a marker that
+# such a tail could in principle produce, which is why it never changes class, counted, outcome or exit code.
 
 function Get-VenueLj92StraddleBounds {
     <#
@@ -3048,6 +3052,9 @@ function Get-VenueLj92StraddleBounds {
     }
     if ($n -le $d) { return (& $no "too-few-decodes-to-bound-the-reset-straddle: decodes=$n decoders=$d") }
     if ($max + $half -lt $avg - $half) { return (& $no 'lj92-max-below-avg') }
+    # r2 fix 1 (adversary-83bea53f.json A5): one decode can never take longer than all n together, so a max above the largest sum the avg allows ((avg + 0.0005) x n) is a record that
+    # cannot exist: no reading (it never classifies a leg or seeds the reference pool)
+    if ($max - $half -gt ($avg + $half) * $n) { return (& $no 'lj92-max-above-the-sum-of-all-decodes') }
     try {
         # numerators are exact (their digits fit); only the division rounds, so each result is then checked EXACTLY against its numerator and moved one 1e-9 step outward if the
         # rounding put it on the wrong side: low x (n - D) <= lowNum and high x (n - D) >= highNum hold exactly

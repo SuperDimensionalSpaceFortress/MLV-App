@@ -3146,6 +3146,9 @@ function Get-DvSmokeSessionLineRead {
         }
     }
     if ($null -ne $found) {
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 fix 1 (adversary-83bea53f.json A2 sibling DualVenueRunner.psm1:3152): the log prefix's bracket groups before the marker are no part of the
+        # record, so `[ pace_fps=24.000 ] playback_smoke.pace_summary session=3` supplies no pace_fps (ConvertFrom-DvRecordKeyValues' rule; the selector allows the prefix)
+        $found = [regex]::Replace($found, $script:DvRecordStart, '')
         $seen = @{}
         # r3 (sol ADV-A2 on #726): a key counts whatever its value, EMPTY included, so `worker_threads=8 worker_threads=` (either order, either case) is a
         # duplicate too; $found is already the record body (no Qt location suffix), so a build path never adds a token.
@@ -9740,16 +9743,26 @@ function Get-DvLj92PrefetchAvg {
     if ([string]::IsNullOrEmpty([string]$measured)) { return (& $none 'no-measured-session') }
     $pattern = $script:DvRecordStart + 'playback_smoke\.overlap_summary session=' + [regex]::Escape([string]$measured) + '(\s|$)'
     $candidates = @(($LogText -split $script:DvLogLineBreak) | Where-Object { [regex]::IsMatch($_, 'overlap_summary', $script:DvCi) })
-    $line = $null
-    if ($candidates.Count -gt 0) { foreach ($b in (Get-DvLogRecordBodies -LogText ($candidates -join "`n"))) { if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $line = $b } } }
-    if ($null -eq $line) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    # r2 fix 1 (adversary-83bea53f.json A4): the app emits ONE overlap record per session (MainWindow.cpp, the finish path), so a second record that claims the measured session (a
+    # later line after another session started, two records joined by a bare CR) makes the reading ambiguous: no value, never last-wins
+    # (a foreach, never a pipeline: Get-DvLogRecordBodies returns its array comma-wrapped, so a pipeline would see the whole array as ONE item)
+    $matched = [Collections.Generic.List[string]]::new()
+    if ($candidates.Count -gt 0) { foreach ($b in (Get-DvLogRecordBodies -LogText ($candidates -join "`n"))) { if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $matched.Add($b) } } }
+    if ($matched.Count -eq 0) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    if ($matched.Count -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
+    $line = [string]$matched[0]
     if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return (& $none 'overlap-summary-record-unreadable') }
+    # r2 fix 1 (adversary-83bea53f.json A2): the log prefix's bracket groups before the marker ($script:DvRecordStart) are no part of the record: no field and no session word is read
+    # from them (ConvertFrom-DvRecordKeyValues' rule), so `[ raw_prefetch_worker_lj92_ms_avg=45.680 ] playback_smoke.overlap_summary ...` supplies no avg
+    $line = [regex]::Replace($line, $script:DvRecordStart, '')
     if (-not (Test-DvRecordNamesSessionOnce $line)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
     # r1 fix 2 (adversary-8d8a7762.json advisory A6): the key is counted in ANY case (a second spelling is a conflict, never ignored), and a value is a whole token between ASCII spaces
     # (the app's only delimiter, MainWindow.cpp), so a token joined by another whitespace character is no field
+    # r2 fix 1 (adversary-83bea53f.json A3): the key's boundary is $script:DvNameChar (ASCII, matched case-sensitively), never a bare [A-Za-z0-9_] under ignore-case, which folds U+212A
+    # (Kelvin sign) into a name character and hid a second mention such as `<U+212A>raw_prefetch_worker_lj92_ms_avg=27.430`
     $read = {
         param([string]$Key, [string]$ValuePattern)
-        $m = [regex]::Matches($line, '(?<![A-Za-z0-9_])' + $Key + '(?![A-Za-z0-9_])', $script:DvCi)
+        $m = [regex]::Matches($line, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi)
         if ($m.Count -ne 1) { return $(if ($m.Count -eq 0) { "no-$Key-key" } else { "$Key-key-repeated" }) }
         $v = [regex]::Match($line, '(?:^| )' + $Key + '=(?<v>' + $ValuePattern + ')(?= |$)')
         $d = [decimal]0
@@ -9775,8 +9788,11 @@ function Test-DvRecordNamesSessionOnce {
     # (bounded by any non-name character, $script:DvNameChar, culture-free ignore-case, $script:DvCi), the rule the measured-session readers already apply to the first marker and summary
     # (Get-DvSmokeSummaryFields). `session=3 session=4`, `session=3 SESSION=4` or `session=3 x(session=4)` start with the measured session's token and name another: no reader takes a
     # field from such a record (the summary, conform, session-line and overlap readers refuse it whole).
+    # r2 fix 1 (adversary-83bea53f.json A2): the words are counted on the record BODY: the log prefix's bracket groups ($script:DvRecordStart) are no part of the record, so a
+    # `[session] ` prefix never makes a genuine record ambiguous
     param([AllowNull()][AllowEmptyString()][string]$Record)
-    (-not [string]::IsNullOrEmpty($Record)) -and [regex]::Matches($Record, '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
+    if ([string]::IsNullOrEmpty($Record)) { return $false }
+    [regex]::Matches([regex]::Replace($Record, $script:DvRecordStart, ''), '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
 }
 
 Export-ModuleMember -Function Get-DvLj92PrefetchAvg, Test-DvOrdinalIn,Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,

@@ -773,7 +773,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
             ps_str(SESSION0 + overlap("27.430") + "\n[2026-12-18T00:00:00Z] [INFO] [0x1] playback_smoke.summary session=0 (C:/build playback_smoke.overlap_summary session=0 raw_prefetch_worker_lj92_ms_avg=45.680 /platform/qt/MainWindow.cpp:100)\n"),
             "(" + ps_str(SESSION0 + overlap("27.430")) + " + \"`r\" + " + ps_str(overlap("45.680")) + ")",
         ])
-        self.assertEqual([g["ms"] for g in got], [45.68, 27.43, 45.68], got)
+        # (r2 fix 1, adversary-83bea53f.json A4: two records of the measured session, here joined by a bare CR, are ambiguous: no value, never last-wins)
+        self.assertEqual([g["ms"] for g in got], [45.68, 27.43, None], got)
+        self.assertEqual(got[2]["why"], "overlap-summary-record-repeated-for-the-measured-session", got)
 
     def test_only_the_measured_sessions_overlap_record_is_read(self) -> None:
         # adversary-8d8a7762.json A2: the measured session is 3; a later Play's session 4 record is another session's counters
@@ -847,7 +849,41 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
                    overlap("45.680", 3).replace("render_starts=453", "render_starts=453 x(session=4)")]
         got = lj92_avgs([ps_str(marker + s3 + overlap("27.430", 3) + "\n" + d + "\n") for d in doubled] + [ps_str(marker + s3 + overlap("27.430", 3) + "\n")])
         self.assertEqual([g["ms"] for g in got], [None, None, None, 27.43], got)
-        self.assertEqual({g["why"] for g in got[:3]}, {"overlap-summary-record-names-session-more-than-once"}, got)
+        # (r2 fix 1: beside the genuine record the doubled one is also a second session-3 record, so it reads repeated; ALONE it reads as naming session twice)
+        self.assertEqual({g["why"] for g in got[:3]}, {"overlap-summary-record-repeated-for-the-measured-session"}, got)
+        got = lj92_avgs([ps_str(marker + s3 + d + "\n") for d in doubled])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-names-session-more-than-once")] * 3, got)
+
+    def test_r2_fix1_its_inputs_verbatim_a_prefix_a_folded_key_or_a_second_record_supplies_no_value(self) -> None:
+        # adversary-83bea53f.json A2 (a field or a session word inside the log prefix's bracket groups), A3 (a second key mention after U+212A, which ignore-case folds into
+        # [A-Za-z]) and A4 (a later record that claims the measured session again, after another session started)
+        marker = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.measured_session id=3\n"
+        s3 = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.summary session=3 presented_fps=16.100\n"
+        body = "playback_smoke.overlap_summary session=3 raw_prefetch_worker_lj92_ms_max=60.000 raw_prefetch_worker_decodes=1000 raw_prefetch_decoders=1"
+        good = overlap("27.430", 3)
+        kelvin = "K"
+        cases = {
+            "A2 avg in the prefix": marker + s3 + "[ raw_prefetch_worker_lj92_ms_avg=45.680 ] " + body + "\n",
+            "A4 a later record claims session 3": marker + s3 + good + "\n[2026-11-29T01:45:00Z] [INFO] [0x1] playback_smoke.start session=4\n" + overlap("45.680", 3) + "\n",
+        }
+        for key in ("raw_prefetch_worker_lj92_ms_avg", "raw_prefetch_worker_lj92_ms_max", "raw_prefetch_worker_decodes", "raw_prefetch_decoders"):
+            cases[f"A3 {key}"] = marker + s3 + good + f" {kelvin}{key}=1\n"
+        got = lj92_avgs([ps_str(v) for v in cases.values()])
+        self.assertEqual([g["ms"] for g in got], [None] * len(cases), dict(zip(cases, got)))
+        self.assertEqual(got[1]["why"], "overlap-summary-record-repeated-for-the-measured-session", got)
+        self.assertTrue(all(g["why"].endswith("-key-repeated") for g in got[2:]), got)
+        # controls: a genuine record behind a prefix that holds the word session still reads (the prefix is no part of the record); the session-line reader takes no field from a prefix
+        got = lj92_avgs([ps_str(marker + s3 + "[session] " + good.split("] ", 3)[3] + "\n"), ps_str(marker + s3 + good + "\n")])
+        self.assertEqual([g["ms"] for g in got], [27.43, 27.43], got)
+        pace = marker + s3 + "[ pace_fps=24.000 ] playback_smoke.pace_summary session=3 first_present_ms=40.000\n"
+        r = module_json(DV_RUNNER, f"(Get-DvSmokeSessionLineFields -LogText {ps_str(pace)} -Marker 'pace_summary').ContainsKey('pace_fps'), "
+                                   f"(Get-DvSmokeSessionLineFields -LogText {ps_str(pace)} -Marker 'pace_summary')['first_present_ms']")
+        self.assertEqual(r, [False, "40.000"], r)
+
+    def test_r2_fix1_a5_a_max_no_record_can_carry_is_no_reading(self) -> None:
+        # adversary-83bea53f.json A5, its input: avg 27.430 over 1000 decodes (sum at most 27430.5 ms) with max 60000.000: no such record exists
+        got = bounds([("27.430", "60000.000", "1000", "1"), ("27.430", "27430.500", "1000", "1"), ("27.430", "27431.001", "1000", "1")])
+        self.assertEqual([g["why"] for g in got], ["lj92-max-above-the-sum-of-all-decodes", "", "lj92-max-above-the-sum-of-all-decodes"], got)
 
     def test_r2_a1_siblings_the_summary_conform_and_session_line_readers_refuse_it_too(self) -> None:
         marker = "[2026-11-29T01:44:00Z] [INFO] [0x1] playback_smoke.measured_session id=3\n"
@@ -901,6 +937,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         got = bounds(cases)
         for (a, m, n, d), g in zip(cases, got):
             with self.subTest(case=(a, m, n, d)):
+                if Fraction(m) - Fraction(1, 2000) > (Fraction(a) + Fraction(1, 2000)) * int(n):   # (r2 fix 1, A5: a max no record can carry is refused, by the same exact rule)
+                    self.assertEqual(g["why"], "lj92-max-above-the-sum-of-all-decodes", g)
+                    continue
                 lo, hi = oracle_bounds(a, m, int(n), int(d))
                 self.assertEqual(g["why"], "", g)
                 self.assertEqual((Fraction(str(g["lowMs"])), Fraction(str(g["highMs"]))), (lo, hi), g)
