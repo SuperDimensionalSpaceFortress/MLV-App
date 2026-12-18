@@ -4790,6 +4790,62 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertEqual(SplicedBodyScanR8SoundnessTests.call_tokens(result, "long-plus.ps1"), ["unproven-binding"])
 
 
+    def test_r14c_a2_a_number_on_a_value_parameter_of_out_null_still_discards(self) -> None:
+        """r14 pass 2 A2 verbatim: `Get-Host | Out-Null -OutBuffer:(+ 1)` binds (an Int32 holds 1) and Out-Null still discards, so S1
+        contains the carrier. Siblings: the alias -ob:(+ 1) and the separated form -OutBuffer (+ 1). Control: (+ 2147483648L) is refused."""
+        rows = {
+            "s1-ob-signed": ("Get-Host | Out-Null -OutBuffer:(+ 1)\n", []),
+            "s1-ob-alias": ("Get-Host | Out-Null -ob:(+ 1)\n", []),
+            "s1-ob-separated": ("Get-Host | Out-Null -OutBuffer (+ 1)\n", []),
+            "s1-ob-big": ("Get-Host | Out-Null -OutBuffer:(+ 2147483648L)\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r14c-a2-")
+
+    def test_r14c_a3_out_null_given_an_input_object_receives_no_pipeline(self) -> None:
+        """r14 pass 2 A3 verbatim: `Get-Host | Out-Null -InputObject dummy -ErrorAction Stop` is InputObjectNotBound (the pipeline value has
+        no parameter left), so Out-Null does not discard the carrier. Sibling: -InputObject:dummy. Control: a bare Out-Null discards."""
+        rows = {
+            "s1-inputobject": ("Get-Host | Out-Null -InputObject dummy -ErrorAction Stop\n", ["unproven-binding"]),
+            "s1-inputobject-colon": ("Get-Host | Out-Null -InputObject:dummy\n", ["unproven-binding"]),
+            "s1-bare": ("Get-Host | Out-Null\n", []),
+        }
+        self.assert_rows(rows, "attr3-r14c-a3-")
+
+    def test_r14d_a4_a_spoofed_computer_name_is_not_this_host(self) -> None:
+        """r14 pass 3 A4 (blocker): COMPUTERNAME is an environment variable a caller can set to a peer's name, so '\\\\scan-peer\\C$\\x'
+        with COMPUTERNAME=scan-peer named the PEER's file but was mapped to this host's C:\\x. Only 'localhost' and '127.0.0.1' map.
+        Controls: '\\\\localhost\\C$\\x' and '\\\\127.0.0.1\\c$\\x' are C:\\x."""
+        script = self.scanner_function_script(["ConvertFrom-LoopbackAdminShare"]) + (
+            "$env:COMPUTERNAME = 'scan-peer'\n"
+            "@{ peer = (ConvertFrom-LoopbackAdminShare '\\\\scan-peer\\C$\\x\\Probe.psm1'); local = (ConvertFrom-LoopbackAdminShare '\\\\localhost\\C$\\x\\Probe.psm1');\n"
+            "   loop = (ConvertFrom-LoopbackAdminShare '\\\\127.0.0.1\\c$\\x\\Probe.psm1') } | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r14d-a4-"))
+        self.assertEqual(got, {"peer": "\\\\scan-peer\\C$\\x\\Probe.psm1", "local": "C:\\x\\Probe.psm1", "loop": "C:\\x\\Probe.psm1"})
+
+    def test_r14c_a5_an_unreadable_prefix_is_read_once_not_per_name(self) -> None:
+        """r14 pass 2 A5 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): a template whose Import-Module -Prefix the scan cannot read
+        (the census is global), n `Write-Output 0` and n distinct receivers, each assigned a literal and then given a property. Every
+        receiver's route proof walked the whole tree twice before it reached the prefix problem."""
+        counts = []
+        with tempfile.TemporaryDirectory(prefix="attr3-r14c-a5-") as tmp:
+            td = _long_path(Path(tmp))
+            empty = None
+            for size in (0, ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N):
+                template = td / f"T{size}.ps1"
+                body = ("$prefix = 'Check'\nImport-Module Microsoft.PowerShell.Utility -Prefix $prefix\n" + "Write-Output 0\n" * size
+                        + "".join(f"$r{i:04d} = 'a'\n$r{i:04d}.Tag = 1\n" for i in range(1, size + 1)))
+                template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + body, encoding="utf-8")
+                total = int(run_scan(templates=[template], cost_counters=True)["costCounters"]["routeNodes"])
+                if empty is None:
+                    empty = total
+                else:
+                    counts.append(total - empty)
+        print(f"SCALING r14c-a5-global-census-receivers: counts at n, 2n, 4n = {counts}")
+        self.assertGreater(counts[0], 0, counts)
+        self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, counts)
+        self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, counts)
+
+
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
 
