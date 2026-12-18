@@ -22,14 +22,6 @@ extern "C" {
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/ReconWorkerSplit.h"
-
-#ifndef MLVAPP_BUILD_STAMP
-#  define MLVAPP_BUILD_STAMP "MLVAPP_BUILDSTAMP_v1|sha=unknown|dirty=0"
-#endif
-#if defined(__GNUC__)
-__attribute__((used))
-#endif
-static const char kMlvAppBuildStamp[] = MLVAPP_BUILD_STAMP;
 #include <algorithm>
 #include <atomic>
 #include <chrono>

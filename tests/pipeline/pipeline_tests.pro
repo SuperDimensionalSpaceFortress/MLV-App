@@ -35,7 +35,8 @@ SOURCES += \
     $$files($$OPENJPH/transform/*.cpp) \
     $$files($$OPENJPH/others/*.cpp) \
     $$OPENJPH/others/ojph_mem_c.c \
-    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp
+    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp \
+    $$REPO_ROOT/tests/pipeline/pipeline_stamp.cpp
 SOURCES -= \
     $$OPENJPH/codestream/ojph_codestream_wasm.cpp \
     $$OPENJPH/coding/ojph_block_decoder_wasm.cpp \
