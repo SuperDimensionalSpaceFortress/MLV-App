@@ -266,7 +266,10 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # r13 (sol r12 pass 3 A7): parent links read to find a node's tree top or whether a function encloses it.
                                treeWalkWork = 0L
                                # r15 (sol r15 pass 1 A3): characters a finding's text snippet reads from the script (Get-AstSnippet).
-                               textChars = 0L }
+                               textChars = 0L
+                               # r16 (sol r15 pass 3 A2 = pass 4 A2, pass 4 A7): module text characters the splice definer index reads
+                               # (Get-ModuleDefinitionIndex) and caller entries the splice inventory checks.
+                               spliceLookupWork = 0L }
 $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
 function Get-ChildPosition($List, $Node) {
@@ -1224,10 +1227,38 @@ function Test-SwitchValueConvertible($Value) {
            ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -or $node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Plus)) {
         $node = Get-GroupedOperand $node.Child
     }
-    return (($node -is [System.Management.Automation.Language.ConstantExpressionAst] -and $node -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
-             $node.Value -is [System.IConvertible] -and $node.Value -isnot [string]) -or
-            ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $node.Splatted -and
-             @('true', 'false', 'null') -contains $node.VariablePath.UserPath.ToLowerInvariant()))
+    if (($node -is [System.Management.Automation.Language.ConstantExpressionAst] -and $node -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
+         $node.Value -is [System.IConvertible] -and $node.Value -isnot [string]) -or
+        ($node -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $node.Splatted -and
+         @('true', 'false', 'null') -contains $node.VariablePath.UserPath.ToLowerInvariant())) { return $true }
+    # r16 (sol r15 pass 3 A4): a value PowerShell's safe evaluator reads (Get-SafeConstantValue: `([bool]1)`, `([int]2)`, `(- ([byte]1))`)
+    # is the value the binder receives; it converts when it is $null, a [bool] or a number of a primitive type. A [char] and a BigInteger
+    # are refused by the binder (CannotConvertArgument), as is a string or a list. Pinned against the binder itself by
+    # test_r16_a4_switch_values_agree_with_the_binder.
+    $safe = Get-SafeConstantValue $Value
+    if ($null -eq $safe) { return $false }
+    if ($null -eq $safe.value) { return $true }
+    return (@([bool], [byte], [sbyte], [int16], [uint16], [int32], [uint32], [int64], [uint64], [single], [double], [decimal]) -contains $safe.value.GetType())
+}
+
+function Get-SafeConstantValue($Value) {
+    # r16 (sol r15 pass 3 A4): @{ value = <the value> } when PowerShell's own safe evaluator (SafeGetValue: no command, no method call, no
+    # variable but the automatic constants) reads the expression $Value and it holds no script block literal (a script block is code,
+    # never an inert constant); $null otherwise.
+    if ($Value -isnot [System.Management.Automation.Language.ExpressionAst]) { return $null }
+    if ($null -ne $Value.Find({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)) { return $null }
+    try { return @{ value = $Value.SafeGetValue() } } catch { return $null }
+}
+
+function Test-RedirectionMovesOutput($Redirections) {
+    # r16 (sol r15 pass 4 A4): $true when one of $Redirections sends the success-stream value somewhere else: a file redirection of the
+    # Output or All stream (`> f`, `>> f`, `1> f`, `*> f`) or a merge from them (`*>&1`, kept as an escape: fail closed). A redirection
+    # of another stream (`2>$null`, `2>&1`, `3> f`) leaves the value where it was.
+    foreach ($redirection in @($Redirections)) {
+        if ($redirection.FromStream -eq [System.Management.Automation.Language.RedirectionStream]::Output -or
+            $redirection.FromStream -eq [System.Management.Automation.Language.RedirectionStream]::All) { return $true }
+    }
+    return $false
 }
 
 function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
@@ -4083,7 +4114,8 @@ function Test-EngineS2($Node, $Root) {
         $parent = $node.Parent
         if ($parent -is [System.Management.Automation.Language.ParenExpressionAst] -or $parent -is [System.Management.Automation.Language.ArrayLiteralAst] -or
             $parent -is [System.Management.Automation.Language.SubExpressionAst] -or $parent -is [System.Management.Automation.Language.ArrayExpressionAst]) { $node = $parent; continue }
-        if ($parent -is [System.Management.Automation.Language.CommandExpressionAst] -and $parent.Redirections.Count -eq 0) { $node = $parent; continue }
+        # r16 (sol r15 pass 4 A4 sibling): an error-stream redirection (`2>$null`) leaves the read where it was; only an Output/All one moves it.
+        if ($parent -is [System.Management.Automation.Language.CommandExpressionAst] -and -not (Test-RedirectionMovesOutput $parent.Redirections)) { $node = $parent; continue }
         if ($parent -is [System.Management.Automation.Language.PipelineAst] -and $parent.PipelineElements.Count -eq 1) { $node = $parent; continue }
         if ($parent -is [System.Management.Automation.Language.StatementBlockAst] -and ($parent.Parent -is [System.Management.Automation.Language.SubExpressionAst] -or
                                                                                    $parent.Parent -is [System.Management.Automation.Language.ArrayExpressionAst])) { $node = $parent; continue }
@@ -4130,7 +4162,9 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
     # is contained, S4 for a read), otherwise the escape shape.
     # r15 (sol r15 pass 2 A4): a carrier command's own redirection (`if (Get-Command Get-Date > 'capture.txt') {}`) sends its value to the
     # redirection target before any test or discard reads it, as a redirection on a command expression does (below).
-    if ($Node -is [System.Management.Automation.Language.CommandAst] -and $Node.Redirections.Count -gt 0) { return 'a redirection' }
+    # r16 (sol r15 pass 4 A4): only a redirection of the Output (or All) stream moves the value (Test-RedirectionMovesOutput); `2>$null`
+    # and `2>&1` leave it where it was, so `$null = Get-Command Get-Date 2>$null` is still the S1 discard.
+    if ($Node -is [System.Management.Automation.Language.CommandAst] -and (Test-RedirectionMovesOutput $Node.Redirections)) { return 'a redirection' }
     $node = $Node
     while ($true) {
         $parent = $node.Parent
@@ -4146,7 +4180,7 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
         }
         if ($parent -is [System.Management.Automation.Language.ParenExpressionAst]) { $node = $parent; continue }
         if ($parent -is [System.Management.Automation.Language.CommandExpressionAst]) {
-            if ($parent.Redirections.Count -gt 0) { return 'a redirection' }
+            if (Test-RedirectionMovesOutput $parent.Redirections) { return 'a redirection' }
             $node = $parent; continue
         }
         if ($parent -is [System.Management.Automation.Language.PipelineAst]) {
@@ -4169,10 +4203,14 @@ function Get-EngineFlow($Node, $Root, [switch]$Read) {
                 if ($null -ne $outNullBound -and -not $outNullBound.problem) {
                     $inertTail = @($next.CommandElements | Select-Object -Skip 1 | Where-Object {
                         if ($_ -is [System.Management.Automation.Language.CommandParameterAst]) {
+                            # r16 (sol r15 pass 3 A4): a value the safe evaluator reads (`-OutBuffer:([int]2)`) on a VALUE parameter is
+                            # inert too: Get-BoundOperands has already converted and validated it for the parameter (a refused one is a
+                            # binding problem above).
                             (Test-VariableParameterElement $next $_ @()) -or ($null -ne $_.Argument -and $null -eq (Get-ConstantString $_.Argument) -and
                                                                              -not ($outNullBound.switchElements.Contains($_) -and (Test-SwitchValueConvertible $_.Argument)) -and
-                                                                             $null -eq (Get-SignedNumber $_.Argument))
-                        } else { $null -eq (Get-ConstantString $_) -and $null -eq (Get-SignedNumber $_) } }).Count -eq 0
+                                                                             $null -eq (Get-SignedNumber $_.Argument) -and
+                                                                             -not (-not $outNullBound.switchElements.Contains($_) -and $null -ne (Get-SafeConstantValue $_.Argument)))
+                        } else { $null -eq (Get-ConstantString $_) -and $null -eq (Get-SignedNumber $_) -and $null -eq (Get-SafeConstantValue $_) } }).Count -eq 0
                     # r14 (sol r14 pass 2 A2): a number on a VALUE parameter (`-OutBuffer:(+ 1)`, `-ob:(+ 1)`, `-OutBuffer (+ 1)`) is inert too:
                     # Get-BoundOperands has already converted it to the parameter's type (a value the type cannot hold is a binding problem).
                     # r14 (sol r14 pass 2 A3): an Out-Null given -InputObject (named, or bound by position) has no parameter left for the
@@ -4781,6 +4819,53 @@ function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
     return @($hits | Where-Object { $keySet.Contains($_) })
 }
 
+function Get-ModuleDefinitionIndex([string]$Text) {
+    # r16 (sol r15 pass 3 A2 = pass 4 A2): every function a module's text defines for the extractor, found in ONE pass over the text, so n
+    # distinct names looked up in one module cost the text once, not the whole text (and the line breaks before each body) per name.
+    # The extractor's pattern for a name N is `(?ms)^function\s+N\s*\{.*?^\}`. For a PLAIN name (non-empty, no whitespace, no '{'), N
+    # matches a header exactly when the header's name run (the longest run of characters that are neither whitespace nor '{' after the
+    # whitespace that follows 'function') IS N: the run is followed only by whitespace and '{', and N cannot end inside it. So the headers
+    # are filed under their run here. The body ends at the first '}' that starts a line after the header's '{' (the lazy `.*?^\}`); the
+    # leftmost header of a name is the one the extractor reads, and when it has no such line, no later header has one either.
+    # Answers a Dictionary (ordinal, as the pattern compares) of run -> @{ index; end; line }: end = -1 when no line closes it.
+    $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    if ($null -ne (Get-Variable -Name scanCost -Scope Script -ValueOnly -ErrorAction SilentlyContinue)) { $script:scanCost.spliceLookupWork += $Text.Length + 1 }
+    $closings = [regex]::Matches($Text, "`n\}")
+    $nextClosing = 0
+    $line = 1
+    $at = 0
+    foreach ($header in [regex]::Matches($Text, '(?m)^function\s+([^\s{]+)\s*\{')) {
+        # Line breaks between the previous header and this one, each read once (the line of every header in one pass).
+        while ($at -lt $header.Index) {
+            # A [char] search (ordinal): a string search is culture-aware and does not find the "`n" of a "`r`n" pair.
+            $newline = $Text.IndexOf([char]10, $at, $header.Index - $at)
+            if ($newline -lt 0) { break }
+            $line++
+            $at = $newline + 1
+        }
+        $at = $header.Index
+        $brace = $header.Index + $header.Length - 1
+        # The closings are in text order and so are the headers' braces: one pointer walks both (each closing passed once in all).
+        while ($nextClosing -lt $closings.Count -and $closings[$nextClosing].Index -le $brace) { $nextClosing++ }
+        $name = $header.Groups[1].Value
+        if ($index.ContainsKey($name)) { continue }
+        $end = if ($nextClosing -lt $closings.Count) { $closings[$nextClosing].Index + 2 } else { -1 }
+        $index[$name] = @{ index = $header.Index; end = $end; line = $line }
+    }
+    return , $index
+}
+
+function Find-ModuleDefinition($Index, [string]$Text, [string]$Name) {
+    # r16: the extractor's answer for $Name in a module whose Get-ModuleDefinitionIndex is $Index: @{ found; body; line }, found = $false
+    # when the module defines no extractable function of that name. $null when $Name is not a plain name (empty, or with whitespace or
+    # '{' in it): the extractor's pattern can then match a header whose run differs from the name, which the index does not file, so the
+    # caller refuses the call (fail closed) instead of searching the text per name.
+    if (-not [regex]::IsMatch($Name, '\A[^\s{]+\z')) { return $null }
+    $definition = $null
+    if (-not $Index.TryGetValue($Name, [ref]$definition) -or $definition.end -lt 0) { return @{ found = $false; body = $null; line = 0 } }
+    return @{ found = $true; body = $Text.Substring($definition.index, $definition.end - $definition.index); line = $definition.line }
+}
+
 function ConvertFrom-DevicePathSpelling([string]$Full) {
     # r13 (sol r12 pass 3 A6): the Win32 spelling of a device path ('\\?\C:\x', '\\.\C:\x', '\\?\UNC\server\share\x'), $Full itself when
     # it is not one, or $null when it names no drive or share path. Under '\\?\' nothing is normalized, so a '.' or '..' step, a
@@ -4902,7 +4987,9 @@ function Read-ModuleFile([string]$Path) {
     # instead: physical and text are both $null, and the caller reports the module as unreadable (fail closed).
     # r13 (sol r12 pass 3 A6): the file-system path (ProviderPath), never the provider-qualified one that a '\\?\' spelling makes of .Path.
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $none = [pscustomobject]@{ physical = $null; text = $null }
+    # r16 (sol r15 pass 3 A3 = pass 4 A3): bytesSha256 is a SHA-256 of the BYTES read (hex), the identity a second read of the same module
+    # is compared by: the decoder strips a byte order mark, so two different byte sequences can decode to one text.
+    $none = [pscustomobject]@{ physical = $null; text = $null; bytesSha256 = $null }
     # r13 (sol r12 pass 3 A5; r13 pass 1 A3): the file is held from its resolution (Get-PhysicalPath -Hold: no write or delete sharing),
     # so it cannot be replaced or rewritten before or during the read, and its bytes are read from that handle. The spelled path is then
     # resolved AGAIN while it is held, and must reach the same physical path and the same bytes; otherwise the module changed between
@@ -4919,7 +5006,8 @@ function Read-ModuleFile([string]$Path) {
         } finally { if ($again -is [IDisposable]) { $again.Dispose() } }
         if (-not [System.Linq.Enumerable]::SequenceEqual([byte[]]$first, [byte[]]$second)) { return $none }
         $text = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$first), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
-        return [pscustomobject]@{ physical = $physical; text = $text }
+        $bytesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$first))
+        return [pscustomobject]@{ physical = $physical; text = $text; bytesSha256 = $bytesSha256 }
     } catch { return $none }
     finally { if ($held -is [IDisposable]) { $held.Dispose() } }
 }
@@ -4935,6 +5023,8 @@ function Test-ModuleReadSeen($Seen, [string]$Physical, [string]$Text, [string]$S
     # path named twice: it is that module again), $false when it is new (recorded). A second read whose bytes DIFFER means the file changed
     # between the two reads, so the body the scan captured first may not be the one the extractor reads: the module has no identity and
     # the run ends nonzero (throw), as a module that changes between resolution and read does. The old rule kept the first bytes silently.
+    # r16 (sol r15 pass 3 A3 = pass 4 A3): $Text is the read's bytesSha256 (Read-ModuleFile), never its decoded text: a byte order mark
+    # added between the two reads decodes to the same text, but the extractor then reads other bytes.
     $first = $null
     if (-not $Seen.TryGetValue($Physical, [ref]$first)) { $Seen[$Physical] = $Text; return $false }
     if (-not [string]::Equals($first, $Text, [StringComparison]::Ordinal)) {
@@ -4954,7 +5044,7 @@ foreach ($modulePath in $ModulePath) {
     # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
     # exits 0 would let a caller that reads only the exit code pass on it.
     if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', reaches no file, or changed between resolution and read, so the scan cannot read the module it names" }
-    if (Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.text $modulePath) { continue }
+    if (Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.bytesSha256 $modulePath) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
     # on-disk path instead of overwriting the first module's text, path and tree.
@@ -5413,6 +5503,22 @@ if ($SpliceSource.Count -gt 0) {
     # call sites against n modules cost n lookups, not n x n.
     $allModuleKeys = [string[]]@($moduleTexts.PSBase.Keys)
     $definersMemo = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    # r16 (sol r15 pass 3 A2 = pass 4 A2): each module's text is indexed ONCE (Get-ModuleDefinitionIndex), and the modules that define a
+    # name are filed under it in module order ($definersByName), so a name's definers are a lookup, not a regex probe of every candidate
+    # module per distinct name, and its body and line come from the index, not a second search and a count of the line breaks before it.
+    $moduleDefinitions = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $definersByName = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($moduleKey in $allModuleKeys) {
+        $moduleIndex = Get-ModuleDefinitionIndex ([string]$moduleTexts[$moduleKey])
+        $moduleDefinitions[$moduleKey] = $moduleIndex
+        # Through PSBase: a module that defines a function named Keys would otherwise answer for the key collection (r12 pass 1 A2).
+        foreach ($definedName in @($moduleIndex.PSBase.Keys)) {
+            if ($moduleIndex[$definedName].end -lt 0) { continue }
+            if (-not $definersByName.ContainsKey($definedName)) { $definersByName[$definedName] = [System.Collections.Generic.List[string]]::new() }
+            $definersByName[$definedName].Add($moduleKey)
+        }
+    }
+    $candidateSets = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($spliceSource in $SpliceSource) {
         foreach ($site in @(Get-SpliceCallSites $spliceSource)) {
             # Bind the call to the module(s) the extractor will really read, so a same-named helper in another
@@ -5449,12 +5555,32 @@ if ($SpliceSource.Count -gt 0) {
                 continue
             }
             foreach ($functionName in $site.names) {
-                # The extractor's own pattern (Get-AttrCudaEmbeddedFunctionSource in AttrCudaArtifacts.psm1).
-                $pattern = '(?ms)^function\s+' + [regex]::Escape($functionName) + '\s*\{.*?^\}'
+                # The extractor's own pattern (Get-AttrCudaEmbeddedFunctionSource in AttrCudaArtifacts.psm1) is answered from the
+                # definer index (Get-ModuleDefinitionIndex). r16: a name that is not plain (empty, or with whitespace or '{') is not
+                # indexed, and the call is refused (fail closed): the pattern could match a header filed under another name.
+                if (-not [regex]::IsMatch([string]$functionName, '\A[^\s{]+\z')) {
+                    Add-SpliceFinding $site.source $site.line '' $site.text "the call names '$functionName', which is not a plain function name (it is empty or holds whitespace or '{'), so the function the extractor's pattern matches for it is unproven" 'unproven-binding'
+                    continue
+                }
                 $setKey = if ([object]::ReferenceEquals($candidates, $allModuleKeys)) { '*' } else { $candidates -join "`0" }
                 $definers = $null
                 if (-not $definersMemo.TryGetValue("$setKey`0`0$functionName", [ref]$definers)) {
-                    $definers = [string[]]@($candidates | Where-Object { $script:scanCost.moduleNameWork++; [regex]::IsMatch($moduleTexts[$_], $pattern) })
+                    $named = $null
+                    if (-not $definersByName.TryGetValue($functionName, [ref]$named)) { $named = @() }
+                    $script:scanCost.moduleNameWork++
+                    if ($setKey -eq '*') {
+                        $script:scanCost.moduleNameWork += $named.Count
+                        $definers = [string[]]@($named)
+                    } else {
+                        # A bound candidate set (one path or the default module): its members as a set, made once per set.
+                        $candidateSet = $null
+                        if (-not $candidateSets.TryGetValue($setKey, [ref]$candidateSet)) {
+                            $candidateSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($candidates), [StringComparer]::Ordinal)
+                            $script:scanCost.moduleNameWork += $candidates.Count
+                            $candidateSets[$setKey] = $candidateSet
+                        }
+                        $definers = [string[]]@($named | Where-Object { $script:scanCost.moduleNameWork++; $candidateSet.Contains($_) })
+                    }
                     $definersMemo["$setKey`0`0$functionName"] = $definers
                 }
                 if ($definers.Count -eq 0) {
@@ -5467,13 +5593,18 @@ if ($SpliceSource.Count -gt 0) {
                     continue
                 }
                 $module = $definers[0]
-                $match = [regex]::Match($moduleTexts[$module], $pattern)
                 $key = "$module::$functionName"
                 if (-not $entries.Contains($key)) {
-                    $line = 1 + ([regex]::Matches($moduleTexts[$module].Substring(0, $match.Index), "`n")).Count
-                    $entries[$key] = [ordered]@{ module = $module; name = $functionName; line = $line; body = $match.Value; callers = [System.Collections.Generic.List[string]]::new() }
+                    # r16: the body and line from the module's index (no second search, no count of the line breaks before the body).
+                    $definition = Find-ModuleDefinition $moduleDefinitions[$module] ([string]$moduleTexts[$module]) $functionName
+                    $entries[$key] = [ordered]@{ module = $module; name = $functionName; line = $definition.line; body = $definition.body
+                                                 callers = [System.Collections.Generic.List[string]]::new()
+                                                 # r16 (sol r15 pass 4 A7, pass 3 A5): the callers as a set too, so n distinct callers of
+                                                 # one entry cost n checks, not the n(n-1)/2 comparisons of a list search.
+                                                 callerSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal) }
                 }
-                if (-not $entries[$key].callers.Contains($site.source)) { $entries[$key].callers.Add($site.source) }
+                $script:scanCost.spliceLookupWork++
+                if ($entries[$key].callerSet.Add([string]$site.source)) { $entries[$key].callers.Add($site.source) }
             }
         }
     }

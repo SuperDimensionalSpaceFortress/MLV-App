@@ -4144,7 +4144,7 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         the scanner may not read it as a bound script block literal. Siblings: Get-Item -Force -Force, Get-Item -Verbose -vb (one common
         switch by name and alias). The binder is probed directly (Get-BoundOperands) against the cmdlets PowerShell itself binds."""
         # r14: Get-BoundOperands reads a switch value (Test-SwitchValueConvertible) and a number value (Get-SignedNumber) through helpers.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-SignedNumber",
                                                "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
@@ -4372,7 +4372,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r13-p16a4-")
         # r14 (sol r13 pass 3 A6): the switch-value rule lives in Test-SwitchValueConvertible, which Get-BoundOperands calls.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-SignedNumber",
                                                "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
@@ -4913,7 +4913,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r15-p3a1-")
         # POSITIONAL-NUMBER (carried OPEN): a positional value is converted and validated for the slot it binds, as a named one is.
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-SignedNumber",
                                                "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
@@ -4983,7 +4983,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "s1-outbuffer-paren": ("Get-Command Get-Date | Out-Null -OutBuffer:(2)\n", []),
         }
         self.assert_rows(rows, "attr3-r15b-a1-")
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber",
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-SignedNumber",
                                                "Get-ArgumentBindingProblem", "Get-BindingConstant", "Get-AstSnippet"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
@@ -5290,7 +5290,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         values = ["0", "1", "-1", "2", "'1'", "''"]
         cases = [f"([{t}]{v})" for t in types for v in values] + [f"(- ([{t}]1))" for t in types]
         cases += ["$true", "$false", "$null", "($true)", "1", "(- 1)", "'x'", "(1n)", "@(1)", "(1, 2)", "([bool]'x')", "(1d)", "(0x10)", "(1kb)"]
-        script = self.scanner_function_script(["Test-SwitchValueConvertible", "Get-GroupedOperand"]) + (
+        script = self.scanner_function_script(["Test-SwitchValueConvertible", "Get-SafeConstantValue", "Get-GroupedOperand"]) + (
             "$out = [ordered]@{}\n"
             f"foreach ($case in (ConvertFrom-Json '{json.dumps(cases).replace(chr(39), chr(39) * 2)}')) {{\n"
             "  $text = \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:$case\"\n"
