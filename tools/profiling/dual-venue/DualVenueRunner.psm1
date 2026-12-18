@@ -9735,21 +9735,41 @@ function Get-DvLj92PrefetchAvg {
     # r2 (adversary-66e6f9e7.json A4): -Session is the measured session the caller already derived (Invoke-VenueLeg passes its receipt's playback.summarySession, from the same log
     # text), so the read does not parse the summary records a second time; and only the raw lines that hold `overlap_summary` (the same culture-free ignore-case match the marker uses,
     # so no line the marker could select is dropped) are cut into record bodies. Omitted, -Session is derived here as before.
+    # r3 (adversary-2a050564.json A2, A5, advisory A7): every overlap record that names the measured session's number in ANY spelling is a claim (two claims: no value); a max no
+    # record can carry (below the avg, or above the sum of all decodes) is no value; a -Session that is no plain number is no session.
     param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session)
     $none = { param([string]$Why) [pscustomobject]@{ ms = $null; maxMs = $null; decodes = $null; decoders = $null; why = $Why } }
     if ([string]::IsNullOrEmpty($LogText)) { return (& $none 'no-run-log') }
     # (a local of another name: $session IS the [string] parameter $Session, which would turn $null into '')
     $measured = $(if ($PSBoundParameters.ContainsKey('Session')) { $(if ([string]::IsNullOrEmpty($Session)) { $null } else { $Session }) } else { (Get-DvSmokeSummaryFields -LogText $LogText).session })
-    if ([string]::IsNullOrEmpty([string]$measured)) { return (& $none 'no-measured-session') }
+    # r3 (adversary-2a050564.json advisory A7): an app session id is a plain decimal number (MainWindow.cpp prints it with %1 from an integer), so a -Session that is none (' ', '3x') is
+    # no measured session, never a pattern that matches whitespace
+    if ([string]::IsNullOrEmpty([string]$measured) -or -not ([string]$measured -cmatch '\A[0-9]{1,9}\z')) { return (& $none 'no-measured-session') }
     $pattern = $script:DvRecordStart + 'playback_smoke\.overlap_summary session=' + [regex]::Escape([string]$measured) + '(\s|$)'
     $candidates = @(($LogText -split $script:DvLogLineBreak) | Where-Object { [regex]::IsMatch($_, 'overlap_summary', $script:DvCi) })
     # r2 fix 1 (adversary-83bea53f.json A4): the app emits ONE overlap record per session (MainWindow.cpp, the finish path), so a second record that claims the measured session (a
     # later line after another session started, two records joined by a bare CR) makes the reading ambiguous: no value, never last-wins
+    # r3 (adversary-2a050564.json A2): a CLAIM is any overlap record (its body, after the log prefix, opens with the marker) that names the measured session's NUMBER in any spelling:
+    # any session word (ignore-case, $script:DvNameChar boundary) whose value, after optional blanks around `=` and leading zeros, is the measured id. `overlap_summary  session=3`,
+    # `session=03` and `session=4 session=3` are claims as much as the canonical record, so two claims are ambiguous whatever their spelling; only the one canonical record
+    # ($pattern) is ever read, and a lone claim that is not canonical is no reading
     # (a foreach, never a pipeline: Get-DvLogRecordBodies returns its array comma-wrapped, so a pipeline would see the whole array as ONE item)
+    $want = ([string]$measured).TrimStart('0')
+    $marker = '\Aplayback_smoke\.overlap_summary(?!' + $script:DvNameChar + ')'
+    $word = '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')[ \t]*=[ \t]*(?<v>[0-9]+)'
     $matched = [Collections.Generic.List[string]]::new()
-    if ($candidates.Count -gt 0) { foreach ($b in (Get-DvLogRecordBodies -LogText ($candidates -join "`n"))) { if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $matched.Add($b) } } }
+    $claims = 0
+    if ($candidates.Count -gt 0) {
+        foreach ($b in (Get-DvLogRecordBodies -LogText ($candidates -join "`n"))) {
+            $body = [regex]::Replace([string]$b, $script:DvRecordStart, '')
+            if (-not [regex]::IsMatch($body, $marker, $script:DvCi)) { continue }
+            $claim = $false
+            foreach ($w in [regex]::Matches($body, $word, $script:DvCi)) { if ([string]::Equals($w.Groups['v'].Value.TrimStart('0'), $want, [StringComparison]::Ordinal)) { $claim = $true } }
+            if ($claim) { $claims++; if ([regex]::IsMatch($b, $pattern, $script:DvCi)) { $matched.Add($b) } }
+        }
+    }
+    if ($claims -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
     if ($matched.Count -eq 0) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
-    if ($matched.Count -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
     $line = [string]$matched[0]
     if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return (& $none 'overlap-summary-record-unreadable') }
     # r2 fix 1 (adversary-83bea53f.json A2): the log prefix's bracket groups before the marker ($script:DvRecordStart) are no part of the record: no field and no session word is read
@@ -9780,6 +9800,12 @@ function Get-DvLj92PrefetchAvg {
     $decoders = & $read 'raw_prefetch_decoders' '[0-9]{1,4}'
     if ($decoders -isnot [decimal]) { return (& $none $decoders) }
     if ($decodes -le 0 -or $decoders -le 0) { return (& $none 'no-prefetch-worker-decode-counted') }
+    # r3 (adversary-2a050564.json A5): a record no run can produce is no reading HERE, where the leg prints it, not only in the batch's bound helper (VenueChain.psm1
+    # Get-VenueLj92StraddleBounds, the same exact rule): the app prints avg and max to 3 decimals (each within 0.0005), so a max below the avg, or above the largest sum the avg
+    # allows ((avg + 0.0005) x decodes: one decode never takes longer than all of them together), cannot exist. Exact in [decimal]: avg and max < 1e9, decodes < 1e9.
+    $half = [decimal]0.0005
+    if ($max + $half -lt $avg - $half) { return (& $none 'lj92-max-below-avg') }
+    if ($max - $half -gt ($avg + $half) * $decodes) { return (& $none 'lj92-max-above-the-sum-of-all-decodes') }
     [pscustomobject]@{ ms = $avg; maxMs = $max; decodes = [long]$decodes; decoders = [int]$decoders; why = '' }
 }
 

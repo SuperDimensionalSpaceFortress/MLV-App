@@ -93,6 +93,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A3): set before ANY terminal can run. Complete-Receipt reads it, and every terminal before the evidence phase (the health
+# probe, a staging refusal, a RETRACTED or UNRESOLVED um-run) reaches Complete-Receipt first: unset, the read threw VariableIsUndefined under Set-StrictMode after the receipt write
+$script:lj92Reading = $null
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 

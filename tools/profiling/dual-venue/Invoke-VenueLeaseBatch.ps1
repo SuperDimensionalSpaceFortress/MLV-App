@@ -163,6 +163,9 @@
 #      The tag is a provisional MARKER for readers (goal watch, regression guard, lever-line stop rule): it never changes class, counted, outcome or exit code, and never drops a leg.
 #      r2: the child's line is `DVE_LJ92_PREFETCH_MS=<avg> max=<ms> decodes=<n> decoders=<D>`, and each reading is the interval lj92PrefetchLowMs..lj92PrefetchHighMs that holds the measured
 #      Play's own mean whatever the (at most D) decodes straddling the session reset took (VenueChain.psm1 Get-VenueLj92StraddleBounds); a leg whose interval straddles the limit is UNKNOWN.
+#      r3 (adversary-2a050564.json A1): the four numbers do NOT bound the decodes charged at the Play window's edges (the end tail before the stats snapshot, the opening edge after the
+#      reset), so no interval from them measures the Play: every reading is UNKNOWN (lj92-play-window-unbounded) until the app logs an in-window decode count; the reading, its interval,
+#      the reference median and the ratio stay on the row as data. (A4) The reading counts only when the child's STDOUT carries exactly one DVE_OUTCOME, PASS or FAIL, equal to $outcome.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -3405,10 +3408,22 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $hsSpecSha = $(if ($script:SpecBudgetSha256.ContainsKey($hsSpecKey)) { ([string]$script:SpecBudgetSha256[$hsSpecKey]).ToLowerInvariant() } else { '' })
                 $hsCell = $(if ($hsLegId -and $hsSpecSha) { '{0}|{1}|{2}|{3}|{4}|{5}' -f $Venue, $hsLegId, $hsSpecSha, $hsBackend, ([string]$leg.sourceCommit).ToLowerInvariant(), ([string]$leg.buildManifestSha256).ToLowerInvariant() } else { '' })
                 # r1 fix 2 (adversary-8d8a7762.json advisory A7): exactly ONE such line, or the reading is ambiguous (UNKNOWN), never last-wins; (A1 sibling) and only a PASS or FAIL leg is a measurement
-                $hsLines = @($legStdoutLines | Where-Object { $_ -cmatch '^DVE_LJ92_PREFETCH_MS=' })
-                $hsLine = $(if ($hsLines.Count -eq 1) { [string]$hsLines[0] } else { $null })
-                $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
+                # r3 (adversary-2a050564.json A2 class, the batch sibling): every stdout line that names the key in ANY spelling (any case, blanks before it or around `=`) is a claim, so a
+                # second claim in another spelling is ambiguous too; the one claim is read only in the canonical spelling
+                $hsLines = @($legStdoutLines | Where-Object { $_ -match '^\s*DVE_LJ92_PREFETCH_MS\s*=' })
+                $hsLine = $(if ($hsLines.Count -eq 1 -and [string]$hsLines[0] -cmatch '^DVE_LJ92_PREFETCH_MS=') { [string]$hsLines[0] } else { $null })
+                $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsUnbounded = ''
+                $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } elseif ($hsLines.Count -eq 1) { 'the leg printed its DVE_LJ92_PREFETCH_MS line in a non-canonical spelling' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
                 if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { $hsLine = $null; $hsWhy = "outcome $outcome is not a measurement" }
+                # r3 (adversary-2a050564.json A4): the value is read from the child's STDOUT, so the outcome it belongs to is the child's STDOUT outcome too, never the merged-stream selector
+                # above ($outcome, the last DVE_OUTCOME over stdout + stderr, which a stderr line can set): exactly ONE DVE_OUTCOME line on stdout, PASS or FAIL, and the same as $outcome
+                $hsOutcomes = @($legStdoutLines | Where-Object { $_ -match '^\s*DVE_OUTCOME\s*=' })
+                $hsOutcome = $(if ($hsOutcomes.Count -eq 1 -and [string]$hsOutcomes[0] -cmatch '^DVE_OUTCOME=(?<o>\S+)$') { $Matches['o'] } else { '' })
+                if ($hsLine -and -not ((Test-DvOrdinalIn $hsOutcome @('PASS', 'FAIL')) -and [string]::Equals($hsOutcome, [string]$outcome, [StringComparison]::Ordinal))) {
+                    $hsLine = $null
+                    $hsWhy = $(if ($hsOutcomes.Count -ne 1) { "the leg printed $($hsOutcomes.Count) DVE_OUTCOME lines on stdout: no single stdout outcome is a measurement" }
+                        else { "the leg's stdout outcome $(if ($hsOutcome) { $hsOutcome } else { 'UNREADABLE' }) is not the PASS/FAIL measurement $outcome the merged streams read" })
+                }
                 if ($hsLine) {
                     # r2 (adversary-66e6f9e7.json A2): the line is `<avg> max=<ms> decodes=<n> decoders=<D>` (the overlap record's four values), and the reading is the straddle INTERVAL
                     # Get-VenueLj92StraddleBounds derives from them: a decode started before the session reset is in the avg, so the avg alone is never judged
@@ -3418,11 +3433,12 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $hsAvg = $(if ($hsM.Success) { & $hsNum $hsM.Groups['avg'].Value })
                     if ($null -ne $hsAvg -and $hsAvg -gt 0) {
                         $hsB = Get-VenueLj92StraddleBounds -AvgMs $hsAvg -MaxMs (& $hsNum $hsM.Groups['max'].Value) -Decodes (& $hsNum $hsM.Groups['n'].Value) -Decoders (& $hsNum $hsM.Groups['d'].Value)
-                        if ($hsB.why) { $hsWhy = "the leg's lj92 record bounds no clean mean: $($hsB.why)" } else { $hsMs = $hsAvg; $hsLow = $hsB.lowMs; $hsHigh = $hsB.highMs; $hsWhy = '' }
+                        # r3 (adversary-2a050564.json A1): the interval bounds the reset straddle only, never the Play window's edges (windowWhy): the tag issues no verdict on it
+                        if ($hsB.why) { $hsWhy = "the leg's lj92 record bounds no clean mean: $($hsB.why)" } else { $hsMs = $hsAvg; $hsLow = $hsB.lowMs; $hsHigh = $hsB.highMs; $hsUnbounded = [string]$hsB.windowWhy; $hsWhy = '' }
                     }
                     else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal with its max, decodes and decoders' }) }
                 }
-                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool) -Lj92LowMs $hsLow -Lj92HighMs $hsHigh
+                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool) -Lj92LowMs $hsLow -Lj92HighMs $hsHigh -Lj92Unbounded $hsUnbounded
                 $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['lj92PrefetchLowMs'] = $hs.lj92LowMs; $row['lj92PrefetchHighMs'] = $hs.lj92HighMs
                 $row['hostSpeedRefMedianMs'] = $hs.refMedianMs; $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
                 if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms; lowMs = $hs.lj92LowMs; highMs = $hs.lj92HighMs }) }

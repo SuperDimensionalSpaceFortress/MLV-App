@@ -537,12 +537,17 @@ $lj = Pick $env:FAKE_LEG_LJ92 $k ''
 # ('dup:<v>' prints 1.000 and then <v>: two lines). r2 (adversary-66e6f9e7.json A2): a plain number <v> prints the real leg's whole line, `<v> max=60.000 decodes=1000 decoders=4`;
 # any other text (a whole line, `UNKNOWN`) is printed as it is
 $ljLine = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "DVE_LJ92_PREFETCH_MS=$v max=60.000 decodes=1000 decoders=4" } else { "DVE_LJ92_PREFETCH_MS=$v" } }
-if ($lj -like 'stderr:*') { [Console]::Error.WriteLine((& $ljLine $lj.Substring(7))) } elseif ($lj -like 'dup:*') { & $ljLine '1.000'; & $ljLine $lj.Substring(4) } elseif ($lj) { & $ljLine $lj }
+# (r3, adversary-2a050564.json A2 class: 'lcdup:<v>' prints <v>'s whole line and then a second claim in lower case, `dve_lj92_prefetch_ms=45.680 ...`)
+if ($lj -like 'stderr:*') { [Console]::Error.WriteLine((& $ljLine $lj.Substring(7))) } elseif ($lj -like 'dup:*') { & $ljLine '1.000'; & $ljLine $lj.Substring(4) }
+elseif ($lj -like 'lcdup:*') { & $ljLine $lj.Substring(6); (& $ljLine '45.680').ToLowerInvariant() } elseif ($lj) { & $ljLine $lj }
 # r4 (adversary r4 A1): FAKE_LEG_TAIL_SLEEP = the leg child's own work after its agent job ended (its receipt, its evidence), before it exits
 if ($env:FAKE_LEG_TAIL_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_LEG_TAIL_SLEEP) }
 # r6 (adversary-848f6559.json A1): FAKE_LEG_EXIT per call = the child exits with that code AFTER its agent job's result landed (a receipt write denied, Invoke-VenueLeg.ps1:314)
 $legExit = [int](Pick $env:FAKE_LEG_EXIT $k '0'); if ($legExit -ne 0) { exit $legExit }
 "DVE_OUTCOME=$(if ($legMode -eq 'unresolved') { 'UNRESOLVED' } else { Pick $env:FAKE_LEG_OUTCOMES $k 'PASS' })"
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A4): FAKE_LEG_STDERR_OUTCOME per call = a second DVE_OUTCOME=<v> line on STDERR, after the stdout one ('none' prints nothing)
+$errOutcome = Pick $env:FAKE_LEG_STDERR_OUTCOME $k 'none'
+if ($errOutcome -cne 'none') { [Console]::Error.WriteLine("DVE_OUTCOME=$errOutcome") }
 "DVE_RECEIPT_PATH=$rp"
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (A5): like the real leg, the sha256 of the receipt bytes it wrote; FAKE_LEG_SWAP_RECEIPT per call = 1 then swaps in a
 # quiet receipt + result.json pair that binds itself (the adversary's input), which the batch must read unknown
@@ -4242,7 +4247,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [bt] = self.batches()
         got = [(l["arm"], l["counted"], l["hostSpeed"], l["hostSpeedRefN"]) for l in bt["legs"]]
-        self.assertEqual(got, [("A", True, "UNKNOWN", 0), ("B", True, "UNKNOWN", 0), ("A", True, "HOSTSLOW_PROVISIONAL", 1)], bt["legs"])
+        # (r3, adversary-2a050564.json A1: the batch issues no verdict from the four logged numbers, so arm A's second leg is UNKNOWN too; the pin is the cell: its reference is arm A's
+        # first leg alone, refN 1, never arm B's)
+        self.assertEqual(got, [("A", True, "UNKNOWN", 0), ("B", True, "UNKNOWN", 0), ("A", True, "UNKNOWN", 1)], bt["legs"])
+        self.assertEqual((bt["legs"][1]["hostSpeedReason"], bt["legs"][2]["hostSpeedRefMedianMs"]), ("no-reference-leg-in-cell", 27.43), bt["legs"])
 
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).

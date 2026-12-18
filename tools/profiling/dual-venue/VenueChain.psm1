@@ -3023,10 +3023,14 @@ $script:VenueHostSlowLj92Factor = [decimal]1.3
 # (video_mlv.c: the stats block after the decode returns), so up to one decode per prefetch worker (raw_prefetch_decoders) straddles the reset. Each reading is therefore an INTERVAL
 # that holds the measured Play's own mean whatever those decodes took (Get-VenueLj92StraddleBounds), and the tag is decided on the intervals: HOSTSLOW_PROVISIONAL only when the
 # leg's LOW bound is above factor x the reference's HIGH bound, NORMAL only when its HIGH bound is at or below factor x the reference's LOW bound, else UNKNOWN (straddle-ambiguous).
-# LIMIT, OPEN (adversary-83bea53f.json A1): the bound covers the decodes in flight at the session RESET only. Decodes a worker completes after the app samples the Play's end
-# (MainWindow.cpp :38308) and before it snapshots the stats (:38760), from frames still unclaimed in a pending request, are charged too and are NOT bounded by D; the four logged
-# numbers cannot bound them. A sound interval needs the app to log the in-window decode count or sum (a building card): until then a HOSTSLOW_PROVISIONAL tag is a marker that
-# such a tail could in principle produce, which is why it never changes class, counted, outcome or exit code.
+# LIMIT, now ENFORCED (adversary-83bea53f.json A1, adversary-2a050564.json A1): the bound covers the decodes in flight at the session RESET only. Decodes a worker completes after the
+# app samples the Play's end (MainWindow.cpp :38308) and before it snapshots the stats (:38760), from frames still unclaimed in a pending request, and decodes after the reset but
+# before the Play's start sample (:34626-:34880), are charged too and are NOT bounded by D; the four logged numbers cannot bound them (the end-tail input 36.765 max=100.000
+# decodes=102 decoders=1 gave [36.138, 37.130] for a Play whose own mean was 35.500). So no interval from these four numbers is a measurement of the Play: every bound says so
+# (windowWhy, $script:VenueLj92WindowUnbounded), and Get-VenueHostSpeedTag issues NO verdict on a reading whose window is unbounded (-Lj92Unbounded: UNKNOWN
+# lj92-play-window-unbounded), whatever the intervals would say. The batch passes it on every reading. A verdict needs the app to log the in-window decode count and sum (a
+# building card); the readings, the reference median and the ratio are still carried on the row as data.
+$script:VenueLj92WindowUnbounded = "the overlap record logs no in-window decode count, so decodes charged after the Play's end sample or before its start sample are not bounded by its four numbers"
 
 function Get-VenueLj92StraddleBounds {
     <#
@@ -3039,9 +3043,11 @@ function Get-VenueLj92StraddleBounds {
       high = (avg + 0.0005) x n / (n - D)
     low is rounded DOWN and high UP to 9 decimals, so rounding never narrows the interval. Returns { lowMs; highMs; why }: why is '' on a bound, else the reason and both are $null:
     a value that is no [decimal] of the right sign, n <= D (no decode is known to be the Play's), a max below the avg (no such record exists), or a decimal overflow.
+    r3 (adversary-2a050564.json A1): and windowWhy, ALWAYS non-empty ($script:VenueLj92WindowUnbounded): these four numbers bound the reset straddle only, never the decodes charged
+    at the Play window's edges, so the interval is no measurement of the Play's own mean; the caller passes windowWhy to Get-VenueHostSpeedTag -Lj92Unbounded.
     #>
     param([AllowNull()][object]$AvgMs, [AllowNull()][object]$MaxMs, [AllowNull()][object]$Decodes, [AllowNull()][object]$Decoders)
-    $no = { param([string]$Why) [pscustomobject]@{ lowMs = $null; highMs = $null; why = $Why } }
+    $no = { param([string]$Why) [pscustomobject]@{ lowMs = $null; highMs = $null; why = $Why; windowWhy = $script:VenueLj92WindowUnbounded } }
     foreach ($v in @($AvgMs, $MaxMs, $Decodes, $Decoders)) { if ($null -eq $v -or -not ($v -is [decimal] -or $v -is [long] -or $v -is [int])) { return (& $no 'lj92-bound-input-unreadable') } }
     $avg = [decimal]$AvgMs; $max = [decimal]$MaxMs; $n = [decimal]$Decodes; $d = [decimal]$Decoders
     $half = [decimal]0.0005; $scale = [decimal]1000000000
@@ -3066,7 +3072,7 @@ function Get-VenueLj92StraddleBounds {
         $high = [decimal]::Ceiling(($highNum / $den) * $scale) / $scale
         if ($high * $den -lt $highNum) { $high += 1 / $scale } elseif (($high - 1 / $scale) * $den -ge $highNum) { $high -= 1 / $scale }
     } catch { return (& $no 'arithmetic-overflow') }
-    [pscustomobject]@{ lowMs = $low; highMs = $high; why = '' }
+    [pscustomobject]@{ lowMs = $low; highMs = $high; why = ''; windowWhy = $script:VenueLj92WindowUnbounded }
 }
 
 function Get-VenueHostSpeedTag {
@@ -3082,8 +3088,13 @@ function Get-VenueHostSpeedTag {
     # median of the references' highs; NORMAL iff high <= factor x the lower median of their lows; else UNKNOWN (reset-straddle-ambiguous). The lower median is monotone in each value, so
     # the clean reference median lies between those two medians, and each verdict holds whatever the straddling decodes took. One bound without the other, or bounds that are not
     # 0 <= low <= lj92Ms <= high, is no reading (UNKNOWN); such a reference is skipped.
+    # r3 (adversary-2a050564.json A1): -Lj92Unbounded, when not empty, says why the reading's interval does not hold the Play's own mean (Get-VenueLj92StraddleBounds windowWhy): the
+    # tag is then UNKNOWN (lj92-play-window-unbounded: <why>) whatever the intervals say; the reading, the reference median and the ratio are still filled in as data.
+    # r3 (adversary-2a050564.json advisory A8): a reference's cell, lj92Ms, lowMs and highMs are read the same way from a dictionary (a hashtable) as from an object, so a hashtable's
+    # bounds are never invisible (read as an exact reading) and a malformed one is skipped.
     param([AllowNull()][AllowEmptyString()][string]$Cell, [AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][object]$Lj92Ms, [AllowNull()][AllowEmptyString()][string]$Lj92Why = '',
-        [AllowNull()][AllowEmptyCollection()][object[]]$Reference = @(), [object]$Factor = $script:VenueHostSlowLj92Factor, [AllowNull()][object]$Lj92LowMs = $null, [AllowNull()][object]$Lj92HighMs = $null)
+        [AllowNull()][AllowEmptyCollection()][object[]]$Reference = @(), [object]$Factor = $script:VenueHostSlowLj92Factor, [AllowNull()][object]$Lj92LowMs = $null, [AllowNull()][object]$Lj92HighMs = $null,
+        [AllowNull()][AllowEmptyString()][string]$Lj92Unbounded = '')
     if (-not ($Factor -is [decimal]) -or $Factor -le 0) { throw "Get-VenueHostSpeedTag: -Factor must be a positive [decimal] (got '$Factor')" }
     $t = [ordered]@{ hostSpeed = 'UNKNOWN'; reason = ''; lj92Ms = $null; lj92LowMs = $null; lj92HighMs = $null; refMedianMs = $null; refN = 0; ratio = $null; factor = $Factor }
     if (-not [string]::Equals([string]$Backend, 'cpu', [StringComparison]::Ordinal)) { $t.hostSpeed = 'NOT_APPLICABLE'; $t.reason = "backend=$(if ([string]::IsNullOrEmpty($Backend)) { 'unknown' } else { $Backend })"; return [pscustomobject]$t }
@@ -3100,10 +3111,14 @@ function Get-VenueHostSpeedTag {
     if ($null -eq $own) { $t.reason = 'lj92-bounds-unreadable'; return [pscustomobject]$t }
     $t.lj92Ms = $Lj92Ms; $t.lj92LowMs = $own[0]; $t.lj92HighMs = $own[1]
     $ref = [Collections.Generic.List[decimal]]::new(); $refLow = [Collections.Generic.List[decimal]]::new(); $refHigh = [Collections.Generic.List[decimal]]::new()
+    # (a member of a reference: a dictionary key when it is a dictionary, else a property; absent is $null)
+    $member = { param($o, [string]$k) if ($o -is [Collections.IDictionary]) { if ($o.Contains($k)) { $o[$k] } } elseif ($null -ne $o -and $o.PSObject.Properties[$k]) { $o.PSObject.Properties[$k].Value } }
     foreach ($r in @($Reference)) {
-        if ($null -ne $r -and $r.cell -is [string] -and [string]::Equals([string]$r.cell, $Cell, [StringComparison]::Ordinal) -and $r.lj92Ms -is [decimal] -and $r.lj92Ms -gt 0) {
-            $ri = & $interval $r.lj92Ms $(if ($r.PSObject.Properties['lowMs']) { $r.lowMs }) $(if ($r.PSObject.Properties['highMs']) { $r.highMs })
-            if ($null -ne $ri) { $ref.Add([decimal]$r.lj92Ms); $refLow.Add($ri[0]); $refHigh.Add($ri[1]) }
+        if ($null -eq $r) { continue }
+        $rCell = & $member $r 'cell'; $rMs = & $member $r 'lj92Ms'
+        if ($rCell -is [string] -and [string]::Equals($rCell, $Cell, [StringComparison]::Ordinal) -and $rMs -is [decimal] -and $rMs -gt 0) {
+            $ri = & $interval $rMs (& $member $r 'lowMs') (& $member $r 'highMs')
+            if ($null -ne $ri) { $ref.Add([decimal]$rMs); $refLow.Add($ri[0]); $refHigh.Add($ri[1]) }
         }
     }
     $t.refN = $ref.Count
@@ -3114,6 +3129,8 @@ function Get-VenueHostSpeedTag {
     # r1 fix 2 (adversary-8d8a7762.json advisory A5): a ratio or threshold past [decimal]'s range is no judgement (UNKNOWN), never a throw out of the tagger
     try { $ratio = $Lj92Ms / $t.refMedianMs; $limitHigh = $Factor * $refHigh[$mid]; $limitLow = $Factor * $refLow[$mid] } catch { $t.reason = 'arithmetic-overflow'; return [pscustomobject]$t }
     $t.ratio = [Math]::Round($ratio, 4)
+    # r3 (adversary-2a050564.json A1): no verdict on a reading whose interval is no measurement of the Play (its window edges are unbounded)
+    if (-not [string]::IsNullOrEmpty($Lj92Unbounded)) { $t.hostSpeed = 'UNKNOWN'; $t.reason = "lj92-play-window-unbounded: $Lj92Unbounded"; return [pscustomobject]$t }
     $t.hostSpeed = $(if ($own[0] -gt $limitHigh) { 'HOSTSLOW_PROVISIONAL' } elseif ($own[1] -le $limitLow) { 'NORMAL' } else { 'UNKNOWN' })
     $t.reason = $(if ($t.hostSpeed -ceq 'UNKNOWN') { "reset-straddle-ambiguous: lj92 $($own[0])..$($own[1])ms vs $($Factor)x reference $($refLow[$mid])..$($refHigh[$mid])ms of $($ref.Count) legs" }
         else { "lj92-avg-$($Lj92Ms)ms-vs-$($Factor)x-lower-median-$($t.refMedianMs)ms-of-$($ref.Count)-reference-legs" + $(if ($own[0] -ne $own[1] -or $refLow[$mid] -ne $refHigh[$mid]) { "-bounds-$($own[0])..$($own[1])-vs-$($refLow[$mid])..$($refHigh[$mid])" }) })
