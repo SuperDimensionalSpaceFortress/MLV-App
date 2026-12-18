@@ -852,9 +852,7 @@ class VenueChainRunnerTests(unittest.TestCase):
             # (r8, pass 12 A1: the leg's backend here is cuda, VALID_SPEC's first listed one, since no -Backend is passed; a cpu name is no output of this run)
             "own-sheet": ("sheet-fx-p8a4-bachelor-cuda-cinematic.png", True),
             "own-strip": ("strip-fx-p8a4-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
-            # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2, r1 adversary pass 3 A4: this spec asks for no self-heal pre-launch, so no pre-<n> strip is its output; the
-            # names a pre-launching spec writes are pinned in test_vcsse1_r2_a4_a5_pre_n_only_for_the_self_heal_pre_launches_the_spec_asks_for)
-            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
             "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cuda-cinematic.png", False),
             "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
@@ -1016,7 +1014,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         sheets.mkdir(parents=True)
         cases = {   # label: (leaf, refused) -- -Backend cpu, so a cpu strip is this run's output
             "own-strip": ("strip-fx-p13a3-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-aaaaaaaa-20261204121530.png", False),   # (r2, A4: no self-heal pre-launch in this spec)
+            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
             "look-sheet-not-copied-without-sheetcopydir": ("sheet-fx-p13a3-bachelor-cpu-cinematic.png", False),
             "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
@@ -1707,8 +1705,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         # r1 adversary pass 2 A3: the strip carries THIS leg's commit (first 8) and a real yyyyMMddHHmmss stamp; pass 2 A5: a reason with no opt-out keeps the strip names
         res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @([pscustomobject]@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; commit = '" + "a" * 40 + "' }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
         self.assertTrue(hits(res["p"], "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), res)
-        for leaf in ("strip-fx-bachelor-cpu-00000000-20261218121530.png", "strip-fx-bachelor-cpu-aaaaaaaa-00000000000000.png"):
-            self.assertFalse(hits(res["p"], leaf), (leaf, res))
+        # (r2 adversary A2: the stamp is any text, as the host culture's calendar formats it; only another commit is no name of this leg)
+        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-00000000-20261218121530.png"), res)
         p = pat([(json.dumps({**LOOK_SPEC, "visualCapture": True, "visualCaptureOptOutReason": "fixture"}), "cpu", "")], sheet=False)
         self.assertTrue(hits(p, "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), p)
         # r1 adversary A6: a hashtable row's own venues replace -Venues too
@@ -1720,66 +1718,49 @@ class VenueChainRunnerTests(unittest.TestCase):
         legs = "[pscustomobject]@{ specText = '" + json.dumps(spec).replace("'", "''") + "'; backend = 'cpu'; commit = '" + "a" * 40 + "' }"
         return self.preflight(f"@{{ p = [string](Get-VenueSheetStripLeafPattern -Legs @({legs}) -Venues @('bachelor')) }} | ConvertTo-Json -Compress")["p"]
 
-    def test_vcsse1_r2_a2_the_stamp_pattern_matches_exactly_the_real_dates(self) -> None:
-        """r1 adversary pass 3 A2 (introduced): the stamp is the leg's clock formatted yyyyMMddHHmmss, but the pattern took 20260231121530 (31 February), a name no leg can
-        write. Differential: every generated 14-digit stamp matches the pattern exactly when Python's (proleptic Gregorian, years 1..9999, as .NET DateTime) calendar has it."""
+    def test_vcsse1_r2_a2_every_stamp_the_leg_can_format_is_in_the_census(self) -> None:
+        """The strip stamp is the leg's [DateTime]::UtcNow.ToString('yyyyMMddHHmmss') in the HOST culture (Invoke-VenueLeg.ps1). r2 adversary A2 (blocker): a Gregorian-only
+        rule missed ar-SA (Um Al-Qura) and th-TH (Buddhist) stamps, and a Hebrew-calendar host writes Hebrew letters. (1) every stamp .NET formats over 2020..2040, every
+        5 h 7 min, in seven calendars, matches; (2) differential over generated stamps (digits of any script, any date, letters): each matches exactly when the name before it
+        is this leg's (its legId, venue, backend and commit8), never another commit's or a longer legId's."""
         import random
-        from datetime import datetime as _dt
-        p = re.compile(self._vcsse1_strip_pattern(VALID_SPEC).replace(r"\z", r"\Z"), re.I)
+        pat = self._vcsse1_strip_pattern(VALID_SPEC)
+        p = re.compile(pat.replace(r"\z", r"\Z"), re.I)
+        body = ("$rx = [regex]::new('" + pat.replace("'", "''") + "', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)\n"
+                "$cals = @(@('en-US', $null), @('ar-SA', $null), @('th-TH', $null), @('fa-IR', $null), @('he-IL', [Globalization.HebrewCalendar]::new()), "
+                "@('ja-JP', [Globalization.JapaneseCalendar]::new()), @('ar-SA', [Globalization.HijriCalendar]::new()))\n"
+                "$bad = [Collections.Generic.List[string]]::new(); $n = 0\n"
+                "foreach ($c in $cals) { $ci = [Globalization.CultureInfo]::GetCultureInfo($c[0]).Clone(); if ($c[1]) { $ci.DateTimeFormat.Calendar = $c[1] }\n"
+                "  for ($t = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $t -lt [DateTime]::new(2041, 1, 1); $t = $t.AddMinutes(307)) { $n++\n"
+                "    $s = $t.ToString('yyyyMMddHHmmss', $ci); if (-not $rx.IsMatch('strip-fx-bachelor-cpu-aaaaaaaa-' + $s + '.png')) { if ($bad.Count -lt 10) { $bad.Add(\"$($c[0]) $s\") } } } }\n"
+                "@{ n = $n; bad = @($bad) } | ConvertTo-Json -Compress")
+        got = self.preflight(body)
+        self.assertGreater(got["n"], 200000)
+        self.assertEqual(got["bad"], [], "a stamp the leg can write is missing from the census")
 
-        def real(s: str) -> bool:
-            try:
-                _dt(int(s[0:4]), int(s[4:6]), int(s[6:8]), int(s[8:10]), int(s[10:12]), int(s[12:14]))
-                return True
-            except ValueError:
-                return False
         rng = random.Random(20261218)
-        stamps = ["20260231121530", "20261218121530", "00000101000000", "00010101000000", "99991231235959", "20240229000000", "20230229000000", "19000229000000",
-                  "20000229000000", "21000229000000", "24000229000000", "04000229000000", "20260431000000", "20260430000000", "20261231240000", "20261231236000"]
-        for _ in range(4000):
-            y = rng.choice([rng.randrange(0, 10000), rng.choice([0, 4, 100, 400, 1900, 2000, 2024, 2100, 2400, 9996])])
-            mo, d = rng.randrange(0, 14), rng.randrange(0, 33)
-            stamps.append(f"{y:04d}{mo:02d}{d:02d}{rng.randrange(0, 25):02d}{rng.randrange(0, 61):02d}{rng.randrange(0, 61):02d}")
-        for _ in range(500):
-            stamps.append("".join(rng.choice("0123456789") for _ in range(14)))
-        wrong = [s for s in stamps if bool(p.match(f"strip-fx-bachelor-cpu-aaaaaaaa-{s}.png")) != real(s)]
-        self.assertEqual(wrong[:20], [], f"{len(wrong)} of {len(stamps)} stamps disagree with the calendar")
+        stamps = ["20260231121530", "00000229121530", "202٦1204121530", "14490229121530", "25710229121530", "תשפד000000"]
+        for _ in range(3000):
+            stamps.append("".join(rng.choice("0123456789٠٦๑１דת'\"-ab") for _ in range(rng.randrange(1, 20))))
+        prefixes = {"strip-fx-bachelor-cpu-aaaaaaaa-": True, "strip-fx-pre-3-bachelor-cpu-aaaaaaaa-": True, "strip-fx-bachelor-cpu-bbbbbbbb-": False,
+                    "strip-fx-extra-bachelor-cpu-aaaaaaaa-": False, "strip-fx-bachelor-cuda-aaaaaaaa-": False, "strip-fx-ultra-magnus-cpu-aaaaaaaa-": False}
+        wrong = [(pre, s) for pre, own in prefixes.items() for s in stamps if bool(p.match(f"{pre}{s}.png")) != own]
+        self.assertEqual(wrong[:20], [], f"{len(wrong)} names disagree with the oracle")
 
-    def test_vcsse1_r2_a4_a5_pre_n_only_for_the_self_heal_pre_launches_the_spec_asks_for(self) -> None:
-        """r1 adversary pass 3 A4 (introduced): strip-<legId>-pre-<n>-... was claimed for a leg whose spec asks for no self-heal pre-launch; the job generator publishes
-        self-heal\\pre-<n> only for generatorArgs.automationSettingsDir plus gpuPreLaunches (n = 1 .. their count). A5: an export spec carrying visualCapture (refused by the
-        leg) keeps the conservative names."""
+    def test_vcsse1_r2_a3_a5_any_pre_n_stays_claimed_and_an_export_spec_with_a_visual_field_is_conservative(self) -> None:
+        """r2 adversary A3 (blocker): the leg copies every self-heal\\pre-<n> folder present in its artifacts share, and a reused job publication folder can hold a prior
+        run's, so pre-<n> is claimed for ANY spec (r1 adversary pass 3 A4 DISTINGUISHED). r1 pass 3 A5: an export spec carrying a visual-capture field (refused by the leg) keeps
+        the conservative names."""
         def hits(p: str, leaf: str) -> bool:
             return bool(p) and bool(re.match(p.replace(r"\z", r"\Z"), leaf, re.I))
-        pre = lambda n: f"strip-fx-pre-{n}-bachelor-cpu-aaaaaaaa-20261218121530.png"
         plain = "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"
         p = self._vcsse1_strip_pattern(VALID_SPEC)
+        for n in (1, 2, 7, 42):
+            self.assertTrue(hits(p, f"strip-fx-pre-{n}-bachelor-cpu-aaaaaaaa-20261218121530.png"), (n, p))
         self.assertTrue(hits(p, plain), p)
-        self.assertFalse(hits(p, pre(1)), "no generatorArgs: no self-heal pre-launch, so no pre-<n> strip")
-        p = self._vcsse1_strip_pattern({**VALID_SPEC, "generatorArgs": {"automationSettingsDir": "s"}})
-        self.assertFalse(hits(p, pre(1)), "a settings folder alone runs no pre-launch")
-        p = self._vcsse1_strip_pattern({**VALID_SPEC, "generatorArgs": {"automationSettingsDir": "s", "gpuPreLaunches": ["700@1", "none"]}})
-        self.assertTrue(hits(p, pre(1)) and hits(p, pre(2)) and hits(p, plain), p)
-        self.assertFalse(hits(p, pre(3)), "two pre-launches publish pre-1 and pre-2 only")
-        p = self._vcsse1_strip_pattern({**VALID_SPEC, "generatorArgs": {"automationSettingsDir": "s", "gpuPreLaunches": "700@1,702@2,none"}})
-        self.assertTrue(hits(p, pre(3)) and not hits(p, pre(4)), "one comma string is split as the generator splits it")
-        # fail closed: shapes the generator refuses keep any number
-        for ga in ({"gpuPreLaunches": ["700@1"]}, {"automationSettingsDir": "s", "gpuPreLaunches": ["bogus"]}, {"automationSettingsDir": "s", "gpuPreLaunches": [1]},
-                   {"automationSettingsDir": "s", "gpuPreLaunches": ["none"] * 5}, "not an object"):
-            p = self._vcsse1_strip_pattern({**VALID_SPEC, "generatorArgs": ga})
-            self.assertTrue(hits(p, pre(7)), (ga, p))
-        # A5: an export spec with a visual-capture field is one the leg refuses: conservative
         p = self._vcsse1_strip_pattern({**VALID_SPEC, "legType": "export", "visualCapture": True})
         self.assertTrue(hits(p, plain), p)
         self.assertEqual(self._vcsse1_strip_pattern({**VALID_SPEC, "legType": "export"}), "")
-        # the generator is the authority the helper mirrors: pre-launches only under -AutomationSettingsDir, numbered 1..Count, the same entry rule and cap
-        gen = (RUNNER.parent.parent / "bachelor" / "playback-attr-3-cuda-job.ps1").read_text(encoding="utf-8")
-        helper = (RUNNER.parent / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        self.assertIn("'for ($preIndex = 1; $preIndex -le $gpuPreLaunches.Count -and $preLaunchViewsIntact; $preIndex++) {'", gen)
-        self.assertIn("if ($GpuPreLaunches.Count -gt 0 -and [string]::IsNullOrEmpty($AutomationSettingsDir)) {", gen)
-        self.assertIn("$GpuPreLaunches.Count -gt 4 -or @($GpuPreLaunches | Where-Object { $_ -cnotmatch '^((700|702|719|999)@[1-9][0-9]*|none)$' }).Count -gt 0", gen)
-        self.assertIn("-cnotmatch '^((700|702|719|999)@[1-9][0-9]*|none)$'", helper)
-        self.assertIn("$GpuPreLaunches = @($GpuPreLaunches | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })", gen)
 
     def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
         """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""

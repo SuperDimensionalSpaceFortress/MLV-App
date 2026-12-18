@@ -805,12 +805,14 @@ function Get-InputOutputRefusal {
         Wait-GuardReadSeam 'identity'
         # r5b (adversary r5b A2): only a refusal reached with the input itself open is an alias. An input that did not open while the guard ran got no answer from it (a save-as-rename's
         # moment): the guard is asked again, at most three times, and an input that never stays open is unresolved, never a runner output.
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A5): a first answer of INPUT_VANISHED or INPUT_UNREADABLE no longer ends the asking: the rename may be restored
+        # a moment later, so each of the three asks lists again, 200 ms apart (inside the guard worker's bound, which gives up on the whole pass), and the LAST answer stands
         $code = ''
         for ($ask = 1; $ask -le 3; $ask++) {
             $why = Get-RunDirOutputRefusal $g.path
-            if (-not $why -or -not $script:refusalInputUnopened) { break }
+            if (-not $why -or -not $script:refusalInputUnopened) { $code = ''; break }
             $code = Get-InputUnresolvedCode $g.path
-            if ($code) { break }
+            if ($ask -lt 3) { [Threading.Thread]::Sleep(200) }
         }
         if ($why -and $script:refusalInputUnopened -and -not $code) { $code = 'INPUT_UNREADABLE' }
         if ($why -and $script:refusalOutputUnresolved) {
@@ -1125,7 +1127,10 @@ function Invoke-InputGuard {
         [void]$ps.AddScript($script:GuardWorker.ToString())
         [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars })
         $async = $ps.BeginInvoke()
-        if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))) {
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A4): the wait is what is left of the budget NOW, on its own clock, plus the 0.5 s grace: the worker's setup above
+        # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
+        $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec - $gb.clock.Elapsed.TotalSeconds) + 0.5 })
+        if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSec))) {
             $abandoned = $true
             & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
             try { [void]$ps.BeginStop($null, $null) } catch { }
@@ -1955,7 +1960,9 @@ if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $s
     # SHARE_UNREACHABLE, never waited for; and an input that did not open while it was listed (a save-as-rename's moment) is asked again, at most three times, as that guard asks,
     # never refused INPUT_UNREADABLE on the first miss. Under $script:GuardReadMinSec of room no listing starts: OUTPUT_ZONE_UNRESOLVED at once.
     $sheetZoneRoom = [Math]::Min([double]$script:SheetZoneCheckMaxSec, ($deadline - [DateTime]::UtcNow).TotalSeconds - $script:SheetZoneCheckReserveSec - $script:ClaimRetryGuardGraceSec)
-    if ($sheetZoneRoom -lt $script:GuardReadMinSec) {
+    # (r2 adversary A4: and 1 s more, so the guard never takes its fixed 2 s no-room window, which is not cut to the budget, from a budget that shrank to under the floor
+    # between this read and its own)
+    if ($sheetZoneRoom -lt $script:GuardReadMinSec + 1) {
         Stop-InputIsOutput ([pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
             why = "the inputs could not be checked against the sheet/strip copy folders: $([Math]::Round([Math]::Max(0.0, $sheetZoneRoom), 2)) s were left before -DeadlineUtc (less $($script:SheetZoneCheckReserveSec) s), under the $($script:GuardReadMinSec) s a listing starts with; nothing was claimed" })
     }
