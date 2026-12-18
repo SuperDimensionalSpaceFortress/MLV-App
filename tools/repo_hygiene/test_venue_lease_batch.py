@@ -9134,6 +9134,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         set_end = (f"$script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds({end_in_sec})) -Force\n" if end_in_sec is not None else "")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  # r3: the runner's $script:ClaimRetry* values (the joint clock sample, $script:ClaimRetryClockPair, that Invoke-InputGuard's sliced wait reads both ends through)
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
                   "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = { param($A) [Threading.Thread]::Sleep(600000) }; $script:claimWait = $null; $script:guardDelaySeam = $null\n"
                   f"$here = '{psq(RUNNER.parent)}'; Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking; $legPlanMode = $false\n"
                   f"$script:guardBudget = New-GuardBudget {budget_sec} 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'\n"
@@ -9471,6 +9473,135 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(d["started"], [], f"a retry's request was sent under its 2 s floor, or after its cap was spent: {d}")
         self.assertEqual((d["floor"], d["stall"]), ("REQUEST_NO_ROOM", "REQUEST_NO_ROOM"), d)
         self.assertLess(d["stallSec"], 4.0, f"the cap was granted again after a stall in its sizing: {d}")
+
+    # r3 (adversary-bfb454a9.json A1, A4). PAUSE_SEAM: a worker sets MLV_TEST_PAUSE to '1' as it answers, and the caller's next wall-clock lookup (VenueChain's VenueTestUtcNowScript)
+    # then stalls 6 s, as a caller descheduled inside that lookup is. STALL_SEAM: the next lookup after $script:stallNext is set stalls $script:stallMs (a caller descheduled while it
+    # sizes a wait). FAKE_CLOCK: a budget stopwatch whose FIRST read stalls 1 s, before it samples ($fc.before) or after it.
+    PAUSE_SEAM = ("& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if ([Environment]::GetEnvironmentVariable('MLV_TEST_PAUSE') -ceq '1') {"
+                  " [Environment]::SetEnvironmentVariable('MLV_TEST_PAUSE', 'done'); [Threading.Thread]::Sleep(6000) }; [DateTime]::UtcNow } }\n")
+    STALL_SEAM = ("& (Get-Module VenueChain) { $script:stallNext = $false; $script:stallMs = 0; $script:VenueTestUtcNowScript = { if ($script:stallNext) { $script:stallNext = $false;"
+                  " [Threading.Thread]::Sleep($script:stallMs) }; [DateTime]::UtcNow } }\n")
+
+    @staticmethod
+    def _fake_clock(before: bool) -> str:
+        return ("$fc = [pscustomobject]@{ sw = [Diagnostics.Stopwatch]::StartNew(); n = 0; before = $" + ("true" if before else "false") + " }\n"
+                "$fc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $this.n++; if ($this.n -eq 1 -and $this.before) { [Threading.Thread]::Sleep(1000) }; $v = $this.sw.Elapsed;"
+                " if ($this.n -eq 1 -and -not $this.before) { [Threading.Thread]::Sleep(1000) }; $v }\n")
+
+    def test_deadline_sliced_wait_r3_a1_an_answer_is_judged_on_a_stopwatch_read_taken_after_the_wall_clock_lookup(self) -> None:
+        # r3 (adversary-bfb454a9.json A1): each wait read its stopwatch and THEN the wall clock, so a lookup that stalled left the stopwatch sample stale and an answer seen at the
+        # wake was taken past the cap. Each worker answers at once (and sets MLV_TEST_PAUSE); the caller's next lookup stalls 6 s, past each 5 s cap (the deadline 60 s out). On
+        # bfb454a9 the request's grant was used (TAKEN), the release's RELEASED was taken and the guard's clean pass was acted on, each ~7 s in. Now each is given up on. ~25 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r3-a1-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text(
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [Environment]::SetEnvironmentVariable('MLV_TEST_PAUSE', '1'); [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'r3a1-n' }; state = 'TAKEN' } }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) if ($Nonce -ceq 'r3a1-rel') { [Environment]::SetEnvironmentVariable('MLV_TEST_PAUSE', '1') }; 'RELEASED' }\n", encoding="utf-8")
+        script = (self._lift(("Invoke-ClaimRetryRequest", "Invoke-ClaimRetryRelease", "New-GuardBudget", "Invoke-InputGuard", "Get-GuardTimingText"), stub,
+                             "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = { param($A) [Environment]::SetEnvironmentVariable('MLV_TEST_PAUSE', '1'); [pscustomobject]@{ hit = $null; abandoned = 0 } }\n"
+                             "$script:ClaimRetryRequestMaxSec = 5; $script:ClaimRetryRequestReserveSec = 5\n")
+                  + self.PAUSE_SEAM +
+                  "$env:MLV_TEST_PAUSE = ''; $sw = [Diagnostics.Stopwatch]::StartNew(); $r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }; $reqSec = $sw.Elapsed.TotalSeconds\n"
+                  "$script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                  "$env:MLV_TEST_PAUSE = ''; $sw = [Diagnostics.Stopwatch]::StartNew(); $rel = [string](Invoke-ClaimRetryRelease ([DateTime]::UtcNow.AddSeconds(60)) 'r3a1-rel'); $relSec = $sw.Elapsed.TotalSeconds\n"
+                  "$env:MLV_TEST_PAUSE = ''; $script:guardBudget = New-GuardBudget 5 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(60)) -Force\n"
+                  "$sw = [Diagnostics.Stopwatch]::StartNew(); $h = Invoke-InputGuard; $guardSec = $sw.Elapsed.TotalSeconds\n"
+                  "[Console]::Out.WriteLine(([pscustomobject]@{ reqSec = $reqSec; granted = [bool]$r.granted; request = $r.state; relSec = $relSec; release = $rel; guardSec = $guardSec; guardHit = ($null -ne $h); guard = $(if ($h) { $h.code }) } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script, timeout=180)
+        # the stall took place: each call ran past its 5 s cap, so each answer was seen past it
+        self.assertGreater(min(d["reqSec"], d["relSec"], d["guardSec"]), 5.0, d)
+        self.assertEqual((d["granted"], d["request"]), (False, "REQUEST_LATE_GRANT"), f"a grant seen past the request's cap (a stale stopwatch sample) was used: {d}")
+        self.assertTrue(d["release"].startswith("NO_ANSWER "), f"a release answer seen past its cap was taken: {d}")
+        self.assertEqual((d["guardHit"], d["guard"]), (True, "SHARE_UNREACHABLE"), f"a guard answer seen past its bound was acted on: {d}")
+
+    def test_deadline_sliced_wait_r3_a4_a_stall_in_the_sizing_is_charged_once(self) -> None:
+        # r3 (adversary-bfb454a9.json A4): a stall between a wait's stopwatch and its wall-clock (or budget) read was charged twice: the stopwatch ran on AND the room was read short.
+        # Request: 7.5 s to -DeadlineUtc, its sizing lookup stalls 4 s: 3.5 s are left, over the 2 s floor, yet bfb454a9 refused REQUEST_NO_ROOM (a start end of 1.5 s on a clock
+        # already at 4 s); now the request is sent and granted. Release (a 5 s reserve): 4.5 s to the deadline, a 3 s stall: bfb454a9 never started it (NO_ROOM); now RELEASED.
+        # Guard: a 4 s budget whose stopwatch's first read stalls 1 s before it samples: bfb454a9 gave up at ~3.5 s; now at the budget's end plus 0.5 s (~4.5 s). ~15 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r3-a4-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text(
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'r3a4-n' }; state = 'TAKEN' } }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) 'RELEASED' }\n", encoding="utf-8")
+        script = (self._lift(("Invoke-ClaimRetryRequest", "Invoke-ClaimRetryRelease", "New-GuardBudget", "Invoke-InputGuard", "Get-GuardTimingText"), stub,
+                             "$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = { param($A) [Threading.Thread]::Sleep(600000) }\n")
+                  + self.STALL_SEAM +
+                  "& (Get-Module VenueChain) { $script:stallNext = $true; $script:stallMs = 4000 }\n"
+                  "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(7.5)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                  "$script:ClaimRetryRequestReserveSec = 5; $script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                  "& (Get-Module VenueChain) { $script:stallNext = $true; $script:stallMs = 3000 }\n"
+                  "$rel = [string](Invoke-ClaimRetryRelease ([DateTime]::UtcNow.AddSeconds(4.5)) 'r3a4-rel')\n"
+                  "$gb = New-GuardBudget 4 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $gb | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(60)) -Force\n"
+                  + self._fake_clock(True) +
+                  "$gb.clock = $fc; $script:guardBudget = $gb\n"
+                  "$sw = [Diagnostics.Stopwatch]::StartNew(); $h = Invoke-InputGuard; $guardSec = $sw.Elapsed.TotalSeconds\n"
+                  "[Console]::Out.WriteLine(([pscustomobject]@{ granted = [bool]$r.granted; request = $r.state; release = $rel; guardSec = $guardSec; guard = $(if ($h) { $h.code }) } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script, timeout=120)
+        self.assertEqual((d["granted"], d["request"]), (True, "TAKEN"), f"a request with 3.5 s left was refused: its sizing stall was charged twice: {d}")
+        self.assertEqual(d["release"], "RELEASED", f"a release with 4.25 s left was not started: its sizing stall was charged twice: {d}")
+        self.assertGreaterEqual(d["guardSec"], 4.2, f"the guard gave up before its budget's end plus 0.5 s: a stall before its budget read was charged twice: {d}")
+        self.assertEqual(d["guard"], "SHARE_UNREACHABLE", d)
+
+    def test_deadline_sliced_wait_r3_a4_the_guard_workers_cut_charges_a_stall_once(self) -> None:
+        # r3 (adversary-bfb454a9.json A4): the guard worker's one-time cut of a budget to its UTC end read the budget's stopwatch and then the wall clock; a stall between the two was
+        # charged twice. A 60 s budget whose UTC end is 3.5 s out, the stopwatch's first read stalling 1 s after it samples: bfb454a9 cut it to 2.5 s, so the spec read saw 1.5 s
+        # left and was refused (no room) although 2.5 s were left; now the read starts. ~2 s.
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r3-a4-cut-", dir=self.case))
+        mark = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'Get-InputContentRefusal', 'Set-GuardProgress', 'Wait-GuardReadSeam', 'New-GuardBudget') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardWorker' }, $true).Extent.Text))\n"
+                  "function Get-InputOutputRefusal { Get-InputContentRefusal }\n"
+                  "function Read-SpecBytesWithin { param($Path, $Sec) [IO.File]::AppendAllText('" + mark + "', \"spec`n\"); [pscustomobject]@{ state = 'OK'; bytes = [byte[]]@(1) } }\n"
+                  "function Get-BytesSha256 { param($b) 'abc' }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'\n"
+                  "$gb = New-GuardBudget 60 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $gb | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(3.5)) -Force\n"
+                  + self._fake_clock(False) +
+                  "$gb.clock = $fc\n"
+                  "$prog = [hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })\n"
+                  "$vars = @{ guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 1; path = 's.json'; specSha256 = 'abc' }); guardBudget = $gb; guardProgress = $prog; GuardReadMinSec = 2; guardDelaySeam = $null; legPlanMode = $false; ClaimRetryClockSkewSec = 0.02; ClaimRetryClockTries = 4 }\n"
+                  "$res = & $script:GuardWorker @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = $vars; endUtcTicks = 0L; clock = $null; clockEndSec = 0.0 }\n"
+                  "$h = @($res)[-1].hit\n"
+                  f"[Console]::Out.WriteLine(([pscustomobject]@{{ io = [bool](Test-Path '{mark}'); code = $(if ($h) {{ [string]$h.code }} else {{ '' }}); noRoom = [bool]$(if ($h) {{ $h.noRoom }}) }} | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual((d["io"], d["code"], d["noRoom"]), (True, "", False), f"the worker's cut charged a stall twice and refused a read with 2.5 s left: {d}")
+
+    def test_deadline_sliced_wait_r3_a1_a4_joint_clock_sample_sweep(self) -> None:
+        # r3 TIMING_SWEEP (adversary-bfb454a9.json A1, A4): $script:ClaimRetryClockPair on a VIRTUAL clock (no real sleep). The stopwatch reads a virtual time vt; the wall-clock seam
+        # returns t0 + vt; a stall of P s is added at one place in the sample: before the first stopwatch read (pre), inside the wall-clock lookup (lookup), or after it (post);
+        # once, or on every sample (persistent). Swept: P over 0..2 s (11 values) x 3 places x once/persistent x the end at -1, 0.5, 2.55 and 30 s = 264 points. Each sample is
+        # checked against the exact end on the virtual stopwatch: never later (fail closed), its `now` is the last read (no stale allowance), a once-only stall is charged not at all
+        # (within the 0.02 s skew), a persistent one at most once. On bfb454a9 there was no joint sample (RED: the helper is missing). ~2 s.
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  "if ($null -eq $script:ClaimRetryClockPair) { throw 'no joint clock sample ($script:ClaimRetryClockPair) in the runner' }\n"
+                  "$global:t0 = [DateTime]::UtcNow; $global:vt = 0.0; $global:P = 0.0; $global:place = ''; $global:arm = $false; $global:persist = $false; $global:reads = 0\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $global:reads++\n"
+                  "    if ($global:arm -and $global:place -ceq 'pre' -and ($global:reads % 2) -eq 1) { $global:vt += $global:P; if (-not $global:persist) { $global:arm = $false } }\n"
+                  "    [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = {\n"
+                  "    if ($global:arm -and $global:place -ceq 'lookup') { $global:vt += $global:P; if (-not $global:persist) { $global:arm = $false } }\n"
+                  "    $t = $global:t0.AddTicks([long]($global:vt * 1e7))\n"
+                  "    if ($global:arm -and $global:place -ceq 'post') { $global:vt += $global:P; if (-not $global:persist) { $global:arm = $false } }\n"
+                  "    $t } }\n"
+                  "$rows = [Collections.Generic.List[object]]::new()\n"
+                  "foreach ($p in @(0.0, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0)) { foreach ($pl in @('pre', 'lookup', 'post')) { foreach ($ps in @($false, $true)) { foreach ($du in @(-1.0, 0.5, 2.55, 30.0)) {\n"
+                  "    $global:vt = 0.0; $global:reads = 0; $global:P = $p; $global:place = $pl; $global:persist = $ps; $global:arm = $true\n"
+                  "    $s = & $script:ClaimRetryClockPair $vc ($global:t0.AddSeconds($du))\n"
+                  "    $rows.Add([pscustomobject]@{ p = $p; place = $pl; persist = $ps; du = $du; endOnClock = [double]$s.endOnClock; now = [double]$s.now; vtEnd = $global:vt }) } } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script, timeout=120)["rows"]
+        self.assertEqual(len(rows), 264, rows[:3])
+        eps = 1e-6
+        for r in rows:
+            self.assertLessEqual(r["endOnClock"], r["du"] + eps, f"the joint sample placed the end LATER than it is (fail open): {r}")
+            self.assertAlmostEqual(r["now"], r["vtEnd"], delta=eps, msg=f"`now` is not the last stopwatch read (a stale allowance): {r}")
+            charged = r["du"] - r["endOnClock"]
+            if r["persist"]:
+                self.assertLessEqual(charged, r["p"] + eps, f"a persistent stall was charged more than once: {r}")
+            else:
+                self.assertLessEqual(charged, 0.02 + eps, f"a once-only stall was charged although a clean sample followed: {r}")
 
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
