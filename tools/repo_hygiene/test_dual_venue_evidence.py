@@ -7513,8 +7513,11 @@ exit 0
     # printed its refusal and was then cut at the cap (TIMEOUT) was never read for one at all.
     # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A1): a directory squatting on the supplementary transcript's path makes the copy's WriteAllText throw. Injected right
     # after the child returns, so it is the same on the old and the new line that writes the copy.
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5: the name is PINNED across the child now (no delete sharing), so a directory can no longer squat on it after the child returns, and
+    # the copy goes to the pinned path. The write is made to fail at that path instead: the fixture points it into a folder that does not exist (WriteChecked answers FAILED,
+    # Write-ChainFile throws), which still proves the failed copy costs neither the child's refusal nor its row.
     SUPP_RUN_ANCHOR = "        $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec\n"
-    SUPP_SQUAT = SUPP_RUN_ANCHOR + "        if ($env:DVT_SUPP_SQUAT) { $null = New-Item -ItemType Directory -Path $sOut -Force }   # TEST FIXTURE: the transcript path cannot be written\n"
+    SUPP_SQUAT = SUPP_RUN_ANCHOR + "        if ($env:DVT_SUPP_SQUAT) { $sOutPinned = Join-Path $RunDir 'dvt-no-such-folder\\leg.out.txt' }   # TEST FIXTURE: the transcript path cannot be written\n"
 
     def supp_swap_run(self, *extra: str, hang: bool = False, squat: bool = False):
         dv = self.mutated_runner([("Invoke-VenueChain.ps1", self.SUPP_RUN_ANCHOR, self.SUPP_SQUAT)] if squat else [])
@@ -7582,7 +7585,9 @@ exit 0
     FOREIGN_DIGEST = "f" * 64
     # (r2, adversary pass 1 A7: injected AFTER the operator's copy is written, so a primary that re-read the transcript for its refusal would publish the foreign digest)
     # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A1: the operator's copy goes through the identity-checked writer, Write-ChainFile)
-    CHAIN_FOREIGN_ANCHOR = "            try { Write-ChainFile $out (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag \"leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\\s+', ' ')\" }\n"
+    # (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3: the copy is written to the name's PINNED final path, $legOutPinned; the foreign writer below still writes the bare name $out,
+    # as another run sharing the RunDir would, through the pin's read/write sharing)
+    CHAIN_FOREIGN_ANCHOR = "            try { Write-ChainFile $legOutPinned (($legLines | ForEach-Object { $_ + [Environment]::NewLine }) -join '') } catch { Write-ChainDiag \"leg transcript write failed for $($leg.name): $($_.Exception.Message -replace '\\s+', ' ')\" }\n"
     CHAIN_FOREIGN_INJECT = ("            if ($env:DVT_FOREIGN_TRANSCRIPT -and $legCode -ne 0) { [IO.File]::WriteAllText($out, $env:DVT_FOREIGN_TRANSCRIPT + [Environment]::NewLine + "
                             "$(if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllText($out) } else { '' })) }   # TEST FIXTURE: another run sharing the RunDir wrote the leg's transcript first\n")
 
