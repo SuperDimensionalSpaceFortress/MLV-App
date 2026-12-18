@@ -326,9 +326,22 @@ def agent_b64(s: str) -> str:
     return base64.b64encode(s.encode("utf-16-le", "surrogatepass")).decode("ascii")
 
 
+_REGEX_RUNTIME: list[str] = []
+
+
+def agent_regex_runtime() -> str:
+    # r10 (adversary-da922c67.json A1): the regexRuntime the agent publishes ([Environment]::Version), here the test host's own pwsh's, so a fixture line stands for an
+    # agent on the reader's own engine (a non-ASCII id or pattern is judged only then)
+    if not _REGEX_RUNTIME:
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "[Environment]::Version.ToString()"], capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0 and out.stdout.strip(), out.stdout + out.stderr
+        _REGEX_RUNTIME.append(out.stdout.strip())
+    return _REGEX_RUNTIME[0]
+
+
 def agent_published_fields(culture: str = AGENT_RECEIPT_CULTURE) -> dict[str, str]:
     exempt, stage = agent_default_patterns()
-    return {"gateExemptJobPatternB64": agent_b64(exempt), "gateStageJobPatternB64": agent_b64(stage), "cultureName": culture}
+    return {"gateExemptJobPatternB64": agent_b64(exempt), "gateStageJobPatternB64": agent_b64(stage), "cultureName": culture, "regexRuntime": agent_regex_runtime()}
 
 
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the agent's receipt line for a batch lease it ended (ultra-magnus-agent.ps1 Close-LeaseBatch writes logs\lease-batch-<token>.jsonl at
@@ -2615,6 +2628,18 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # r8 (adversary-35b95289.json A1, A2, A4): a line of today's agent publishes its patterns and culture (agent_published_fields: its defaults, en-US) and the lease's
         # untilEpoch (1797318360, the until= every job-stopped-lease-end row names); legacy=True is an agent that predates the published fields
         pub = {} if legacy else agent_published_fields()
+        # r10 (adversary-a4e9ab76.json A2): today's agent publishes its exact why with its patterns (a line with one and not the other is no writer's), so a line of it
+        # carries whyB64 of its why when that why is the writer's printable text already (no '?': a '?' stands for an unknown character, which a row gives itself)
+        if not legacy and "whyB64" not in kw and isinstance(why, str) and "?" not in why and all(ord(c) <= 0x7E or c in "\x85  " for c in why):
+            pub["whyB64"] = agent_b64(why)
+        # r10 (adversary-a4e9ab76.json A1): a why that says the lease's wrapper had exited is written with releaseRc "not-needed" (Stop-QuietLease makes no release call
+        # for an exited wrapper), so a line of it carries that unless a row gives its own
+        if "releaseRc" not in kw and isinstance(why, str) and re.search(r"exited: lease request exited rc=|lease wrapper pid=\S* exited rc=", why):
+            kw = {**kw, "releaseRc": "not-needed"}
+        # r10 (adversary-a4e9ab76.json A5): the pre-launch flag refusal names the lease's own active slot and owner pid, which the line publishes as slot and held
+        fm = re.match(r"pre-launch holder-lost: pre-launch lease renew rc=-?[0-9]+ did not return this lease's active flag \(slot (-?[0-9]+), pid (-?[0-9]+)\): out=\[", why) if isinstance(why, str) else None
+        if fm and "slot" not in kw and "held" not in kw:
+            kw = {**kw, "slot": int(fm.group(1)), "held": f"{fm.group(1)}:{fm.group(2)}"}
         return json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": reason, "why": why,
                            "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", "untilEpoch": 1797318360, **pub, **kw})
 
@@ -3420,7 +3445,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "release_number": ("other-job", "job=mix42", "0", 0),
             "release_absent": ("other-job", "job=mix42", "0", None),
             "ok": ("other-job", "job=mix42", "0", "0"),
-            "ok_lease_ended": ("lease-ended", exited, "1", "0"),
+            # r10 (adversary-a4e9ab76.json A1): lease-ended with the exited why and releaseRc "0" is no line the writer can produce (its Stop-QuietLease makes no release
+            # call for an exited wrapper): test_foreign_job_admit_r10_adv20_a1_an_exited_wrapper_why_is_written_only_with_no_release_call
         }
         lines = {}
         for k, (reason, why, wrc, rrc) in rows.items():
@@ -3475,7 +3501,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a2_slot_neg": (ln("job-not-completed", flag.format(s=-1)), None),
             "ok_timeout_1": (ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: did not return within 1 s"), "LEASE_AGENT_ENDED"),
             "ok_timeout_30": (ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: did not return within 30 s"), "LEASE_AGENT_ENDED"),
-            "ok_slot_0": (ln("job-not-completed", flag.format(s=0)), "LEASE_AGENT_ENDED"),
+            # r10 (adversary-a4e9ab76.json A5): the line's own slot and held name the slot and pid the why names
+            "ok_slot_0": (ln("job-not-completed", flag.format(s=0), slot=0, held="0:4242"), "LEASE_AGENT_ENDED"),
             "a3_pad_bits": (ln("other-job", "job=caf?", whyB64="agBvAGIAPQBjAGEAZgDpAB=="), None),
             "a3_pad_bits_one": (ln("other-job", "job=mix4", whyB64="agBvAGIAPQBtAGkAeAA0AB=="), None),
             "a3_pattern_pad_bits": (ln("other-job", "job=mix42", gateExemptJobPatternB64="XgB4AB=="), None),
@@ -3546,6 +3573,171 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 b1 = self.batches()[0]
                 self.assertEqual(b1["endReason"], want, (b1, r.stdout[-2000:], r.stderr[-2000:]))
 
+    # ---------------------------------------------------------------- r10: adversary-a4e9ab76.json (pass 20) A1-A5, adversary-da922c67.json (pass 19) A1, A5
+    def test_foreign_job_admit_r10_adv20_rows_each_line_is_one_the_writer_can_produce(self) -> None:
+        # pass 20 A1: lease-ended "exited: ..." with releaseRc "0" was accepted and confirmed, but the agent's Stop-QuietLease makes no release call for an exited wrapper
+        # (releaseRc "not-needed"), so the writer never pairs that why with "0"; the same for its siblings (the own job's "found it exited", job-stopped-lease-lost's
+        # wrapper exit, the pre-launch wrapper exit). pass 20 A2: a line with published patterns and no whyB64 judged "caf?" as a literal id, and one with whyB64 and no
+        # patterns was read as a legacy line; the writer publishes whyB64, both patterns, cultureName and regexRuntime together or (an older agent) none. pass 20 A4: the
+        # culture name of a custom culture (en-XX) was refused. pass 20 A5: the pre-launch flag refusal's slot and pid are the line's own slot and held. pass 19 A1: a
+        # non-ASCII id or pattern is judged only on the writer's own regex engine (regexRuntime equal to the reader's)
+        tok = "0123456789ab"
+        own = f"job=leg-lb{tok}"
+        ln = self._r6_line
+        b = self._b64
+        exited = "exited: lease request exited rc=0 after it was active: x"
+        lost = f"{own} lease wrapper pid=4242 exited rc=1"
+        pre_exit = "pre-launch holder-lost: quiet lease wrapper pid=4242 exited: lease request exited rc=1 after it was active: e"
+        flag = "pre-launch holder-lost: pre-launch lease renew rc=2 did not return this lease's active flag (slot 1, pid 4242): out=[] err=[]"
+        whole = json.loads(ln("agent-exit", "the agent is stopping"))
+        five = ("whyB64", "gateExemptJobPatternB64", "gateStageJobPatternB64", "cultureName", "regexRuntime")
+        other_rt = "4.0.30319.42000" if agent_regex_runtime() != "4.0.30319.42000" else "10.0.0"
+        cafe = {"gateExemptJobPatternB64": b("^café$"), "gateStageJobPatternB64": b("(?!)")}
+        rows = {
+            # A1: the adversary's input, then each exited why with "0" and with the writer's "not-needed"
+            "a1_lease_ended_rc0": (ln("lease-ended", exited, releaseRc="0"), None),
+            "a1_lease_ended_absent": (self._r8_without(ln("lease-ended", exited), "releaseRc"), None),
+            "a1_lease_ended_failed": (ln("lease-ended", exited, releaseRc="1"), None),
+            "a1_lease_ended_job_rc0": (ln("lease-ended", f"{own} found it {exited}", releaseRc="0"), None),
+            "a1_lease_lost_rc0": (ln("job-stopped-lease-lost", lost, releaseRc="0"), None),
+            "a1_prelaunch_exit_rc0": (ln("job-not-completed", pre_exit, releaseRc="0"), None),
+            "ok_a1_lease_ended": (ln("lease-ended", exited, releaseRc="not-needed"), "LEASE_AGENT_ENDED"),
+            "ok_a1_lease_ended_job": (ln("lease-ended", f"{own} found it {exited}", releaseRc="not-needed"), "LEASE_AGENT_ENDED"),
+            "ok_a1_lease_lost": (ln("job-stopped-lease-lost", lost, releaseRc="not-needed"), "LEASE_AGENT_ENDED"),
+            "ok_a1_prelaunch_exit": (ln("job-not-completed", pre_exit, releaseRc="not-needed"), "LEASE_AGENT_ENDED"),
+            "ok_a1_no_batch_lease": (ln("job-stopped-lease-lost", f"{own} no active batch lease"), "LEASE_AGENT_ENDED"),
+            "ok_a1_left_or_exited": (ln("lease-ended", "the batch job left without a normal end, or the wrapper exited"), "LEASE_AGENT_ENDED"),
+            # A2: the adversary's input (patterns, no whyB64), its control (the exact why: cafe-acute is light), the reverse hybrid, and each one of the five missing
+            "a2_patterns_without_why": (ln("other-job", "job=caf?", **cafe), None),
+            "a2_control_exact_light": (ln("other-job", "job=caf?", **cafe, whyB64=b("job=café")), None),
+            "a2_control_exact_gated": (ln("other-job", "job=caf?", **cafe, whyB64=b("job=cafè")), "FOREIGN_JOB_IN_LEASE"),
+            "a2_why_without_patterns": (ln("other-job", "job=mix42", legacy=True, whyB64=b("job=mix42")), None),
+            "ok_a2_legacy": (ln("other-job", "job=mix42", legacy=True), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_whole": (json.dumps(whole), "LEASE_AGENT_ENDED"),
+            **{f"a2_without_{n}": (self._r8_without(json.dumps(whole), n), None) for n in five},
+            # A4: a custom culture the writer's runtime holds; a name the runtime spells otherwise is not that culture
+            "ok_a4_custom_culture": (ln("other-job", "job=mix42", cultureName="en-XX"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a4_custom_turkish": (ln("other-job", "job=MIX-render", cultureName="tr-XX", gateExemptJobPatternB64=b("\\Amix-")), "FOREIGN_JOB_IN_LEASE"),
+            "a4_custom_light": (ln("other-job", "job=mix42", cultureName="en-XX", gateExemptJobPatternB64=b("^MIX")), None),
+            "a4_respelled": (ln("other-job", "job=mix42", cultureName="EN-us"), None),
+            # A5: the adversary's input (slot 0 for a why naming slot 1), a pid other than held's, a slot as text, no slot
+            "a5_slot_contradiction": (ln("job-not-completed", flag, slot=0, held="0:4242"), None),
+            "a5_pid_contradiction": (ln("job-not-completed", flag, slot=1, held="1:4243"), None),
+            "a5_slot_text": (ln("job-not-completed", flag, slot="1", held="1:4242"), None),
+            "a5_no_slot": (self._r8_without(ln("job-not-completed", flag), "slot", "held"), None),
+            "ok_a5": (ln("job-not-completed", flag, slot=1, held="1:4242"), "LEASE_AGENT_ENDED"),
+            # pass 19 A1: another engine judges ASCII only
+            "p19_a1_other_engine_non_ascii_id": (ln("other-job", "job=J?", whyB64=b("job=J\u1c89"), regexRuntime=other_rt), None),
+            "p19_a1_other_engine_non_ascii_pattern": (ln("other-job", "job=mix42", regexRuntime=other_rt, gateExemptJobPatternB64=b("^\u00e9")), None),
+            "ok_p19_a1_other_engine_ascii": (ln("other-job", "job=mix42", regexRuntime=other_rt), "FOREIGN_JOB_IN_LEASE"),
+            "ok_p19_a1_own_engine_non_ascii": (ln("other-job", "job=J?", whyB64=b("job=J\u1c89")), "FOREIGN_JOB_IN_LEASE"),
+            "p19_a1_runtime_not_a_version": (ln("other-job", "job=mix42", regexRuntime="x"), None),
+            "p19_a1_runtime_number": (ln("other-job", "job=mix42", regexRuntime=10), None),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}, tok), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r10_adv20_the_agents_writer_publishes_what_the_reader_judges(self) -> None:
+        # pass 20 A1: the agent's OWN Stop-QuietLease on a wrapper that had exited answers releaseRc "not-needed" (no release call). pass 20 A3: the agent's OWN writer
+        # published a pattern holding an unpaired surrogate as U+FFFD ([Text.Encoding]::Unicode), a pattern that matches other ids, so a genuine other-job end for
+        # "caf<U+FFFD>" under '^caf<U+D800>$' read light; and the reader decoded an unpaired surrogate as U+FFFD. Both now carry the code units themselves. pass 19 A1: the
+        # line carries the writer's regexRuntime. pass 20 A4: a line written under a custom culture (en-XX) reads back as evidence.
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}{self.R6_LOAD}"
+            f"{ps_parse_source(agent)}\n"
+            "foreach ($n in 'Write-LeaseBatchReceipt', 'ConvertTo-LeaseBatchReceiptB64', 'Stop-QuietLease') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }; function Update-QuietLeaseRequest { param($Lease) }\n"
+            f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateStageJobPattern = '(?!)'\n"
+            "$p = [Diagnostics.Process]::Start('cmd.exe', '/c exit 1'); $p.WaitForExit()\n"
+            "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'L1'; jobId = 'j'; label = 'x'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
+            " outLines = @(); recordFile = (Join-Path $logs 'none.lease.json'); active = [pscustomobject]@{ slot = 1; held = '1:4242'; ownerPid = 4242; until = 1797318360.0 }; activeAt = $null;"
+            " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$stop = Stop-QuietLease -Lease $lease -Why 'w'\n"
+            "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $lease; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
+            "$hi = [string][char]0xD800; $fffd = [string][char]0xFFFD\n"
+            "$GateExemptJobPattern = '^caf' + $hi + '$'\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=caf' + $fffd) -Stop $stop\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::new('en-XX'); $GateExemptJobPattern = '^mix-'\n"
+            "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=render' -Stop $stop\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::InvariantCulture\n"
+            "$wl = @([IO.File]::ReadAllLines((Join-Path $logs 'lease-batch-0123456789ab.jsonl'), [Text.Encoding]::ASCII))\n"
+            "$cls = @(foreach ($x in $wl) { $script:line = $x\n"
+            "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $r = $script:line | ConvertFrom-Json; [pscustomobject]@{ state = 'FOUND'; record = $r; records = @([pscustomobject]@{ record = $r; line = $script:line }); error = $null } }\n"
+            "  $AgentShare = 'X:\\none'; $ae = Get-LeaseAgentEnd '0123456789ab' 'L1'; $(if ($null -eq $ae) { 'none' } else { Get-LeaseAgentEndClass $ae }) })\n"
+            "$dec = ConvertFrom-AgentB64Text (ConvertTo-LeaseBatchReceiptB64 ('^caf' + $hi + '$'))\n"
+            "[ordered]@{ releaseRc = $stop.releaseRc; lines = $wl; cls = $cls; units = @([int[]][char[]]$dec); rt = [Environment]::Version.ToString() } | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(got["releaseRc"], "not-needed", got)
+        recs = [json.loads(x) for x in got["lines"]]
+        self.assertEqual(len(recs), 2, got)
+        self.assertEqual(recs[0]["gateExemptJobPatternB64"], self._b64("^caf\ud800$"), recs[0])
+        self.assertEqual(recs[0]["whyB64"], self._b64("job=caf\ufffd"), recs[0])
+        self.assertEqual([r["regexRuntime"] for r in recs], [got["rt"]] * 2, recs)
+        self.assertEqual(recs[1]["cultureName"], "en-XX", recs[1])
+        self.assertEqual(got["units"], [ord(c) for c in "^caf\ud800$"], got)
+        self.assertEqual(got["cls"], ["FOREIGN_JOB_IN_LEASE", "FOREIGN_JOB_IN_LEASE"], got)
+
+    def test_foreign_job_admit_r10_adv20_a3_the_b64_fields_round_trip_every_code_unit_differential(self) -> None:
+        # pass 20 A3 (FIX-ROUND-CLASS-SWEEP-1 item 4): generated UTF-16 strings, unpaired surrogates of both halves among them, through the agent's own
+        # ConvertTo-LeaseBatchReceiptB64 and the runner's ConvertFrom-AgentB64Text, against the exact oracle: Python's base64 of the code units (utf-16-le, surrogatepass),
+        # and the decode returns every code unit as it was
+        import random
+        rnd = random.Random(20261218)
+        pool = ["a", "?", "\u00e9", "\ufffd", "\ud800", "\udbff", "\udc00", "\udfff", "\U0001F600", "\u1c89", "\x00", "\x7f"]
+        texts = ["", "^caf\ud800$", "\udc00\ud800"] + ["".join(rnd.choice(pool) for _ in range(rnd.randrange(1, 9))) for _ in range(150)]
+        self.assertTrue(any(("\ud800" in t or "\udc00" in t) for t in texts))
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "units.json"
+        enc = [t.encode("utf-16-le", "surrogatepass") for t in texts]
+        units = [[int.from_bytes(e[i:i + 2], "little") for i in range(0, len(e), 2)] for e in enc]
+        lf.write_text(json.dumps(units), encoding="ascii")
+        script = (
+            f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}"
+            f"{ps_parse_source(agent)}\n"
+            "$fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'ConvertTo-LeaseBatchReceiptB64' }, $true); . ([scriptblock]::Create($fn.Extent.Text))\n"
+            f"$u = @([IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json)\n"
+            "$out = @(foreach ($x in $u) { $s = [string]::new([char[]]@($x | ForEach-Object { [char][int]$_ })); $e = ConvertTo-LeaseBatchReceiptB64 $s; $d = ConvertFrom-AgentB64Text $e;"
+            " [ordered]@{ b64 = $e; units = $(if ($null -eq $d) { $null } else { , @([int[]][char[]]$d) }) } })\n"
+            "ConvertTo-Json -Compress -Depth 4 -InputObject $out\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(len(got), len(texts))
+        bad = [(t, g) for t, u, g in zip(texts, units, got) if g["b64"] != self._b64(t) or (g["units"] or []) != u]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(texts)} texts do not round-trip their code units")
+
+    def test_foreign_job_admit_r10_adv19_a5_the_read_instant_is_stamped_before_the_read_starts(self) -> None:
+        # pass 19 A5: the worker stamped readUtc in the statement AFTER ReadAllLines, so a worker descheduled between the two returned a stamp after the read (07:06:01 for a
+        # read that returned at 07:05:59) and the clamp let a later agent endedUtc stand. No statement after the read can be bound to its return; the stamp is taken before
+        # the read starts. The read is replaced (in the worker's own script text) by one that records the instant it starts and then takes 300 ms: readUtc is no later
+        # than that start, through the REAL reader and worker.
+        case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        (case / "share" / "logs").mkdir(parents=True)
+        tok = "0123456789ab"
+        (case / "share" / "logs" / f"lease-batch-{tok}.jsonl").write_text(json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job",
+                                                                                    "why": "job=x", "endedUtc": "2026-12-15T07:05:03.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) + "\n", encoding="ascii")
+        mark = case / "read-start.txt"
+        slow = ("(& { param($p) [IO.File]::WriteAllText('" + psq(mark) + "', [DateTime]::UtcNow.ToString('o')); [Threading.Thread]::Sleep(300); [IO.File]::ReadAllLines($p) } $args[0])")
+        script = (
+            f"$m = Import-Module '{psq(DV / 'VenueChain.psm1')}' -Force -DisableNameChecking -PassThru\n"
+            "& $m { $script:origRead = ${function:Invoke-VenueBoundedRead}; $script:slow = $args[0]\n"
+            "  function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec) $script:hits = ([regex]::Matches($ScriptText, [regex]::Escape('[IO.File]::ReadAllLines($args[0])'))).Count;"
+            " & $script:origRead -ScriptText $ScriptText.Replace('[IO.File]::ReadAllLines($args[0])', $script:slow) -Argument $Argument -TimeoutSec $TimeoutSec } } '" + slow.replace("'", "''") + "'\n"
+            f"$ar = Read-VenueLeaseBatchReceipt -AgentShare '{psq(case / 'share')}' -Token '{tok}' -LeaseId 'L1' -All\n"
+            f"$start = [DateTime]::Parse([IO.File]::ReadAllText('{psq(mark)}'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)\n"
+            "[ordered]@{ hits = (& $m { $script:hits }); state = $ar.state; n = @($ar.records).Count; readType = $ar.readUtc.GetType().Name; notAfterStart = ($ar.readUtc -le $start);"
+            " lagMs = [int]($ar.readUtc - $start).TotalMilliseconds } | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual((got["hits"], got["state"], got["n"], got["readType"], got["notAfterStart"]), (1, "FOUND", 1, "DateTime", True), got)
+
     def test_foreign_job_admit_r8_adv17_a3_a4_a5_each_value_is_one_the_batch_lease_writes(self) -> None:
         # adversary-35b95289.json A3: job-not-completed took any "pre-launch busy|holder-lost: <text>", and lease-ended took owner-mismatch and pending whys, which a batch
         # lease never writes (it was active: Update-QuietLeaseRequest answers active or exited; its pre-launch check is Confirm-QuietLeaseHeldForLaunch, holder-lost only).
@@ -3568,14 +3760,15 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a3_prelaunch_timeout_tenth": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: did not return within 30.0 s"),
             "a3_prelaunch_pending": ln("job-not-completed", "pre-launch holder-lost: quiet lease wrapper pid=4242 pending: pending 3s"),
             # A3: the batch lease's own whys
-            "ok_exited": ln("lease-ended", "exited: lease request exited rc=1 after it was active: "),
-            "ok_exited_job": ln("lease-ended", f"{own} found it exited: lease request exited rc=-1 after it was active: Traceback (most recent call last):"),
-            "ok_prelaunch_wrapper": ln("job-not-completed", "pre-launch holder-lost: quiet lease wrapper pid=4242 exited: lease request exited rc=1 after it was active: e"),
+            # r10 (adversary-a4e9ab76.json A1): an exited wrapper's why carries releaseRc "not-needed" (Stop-QuietLease makes no release call for it)
+            "ok_exited": ln("lease-ended", "exited: lease request exited rc=1 after it was active: ", releaseRc="not-needed"),
+            "ok_exited_job": ln("lease-ended", f"{own} found it exited: lease request exited rc=-1 after it was active: Traceback (most recent call last):", releaseRc="not-needed"),
+            "ok_prelaunch_wrapper": ln("job-not-completed", "pre-launch holder-lost: quiet lease wrapper pid=4242 exited: lease request exited rc=1 after it was active: e", releaseRc="not-needed"),
             "ok_prelaunch_timeout": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: did not return within 30 s"),
             "ok_prelaunch_python": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: python not found (C:\\py (x)\\python.exe)"),
             "ok_prelaunch_script": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py not found (C:\\hs\\heavy-slot.py)"),
             "ok_prelaunch_start": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py lease renew --label mlv-agent x failed to start: Access is denied. (after the process started; postStartStop=stopped)"),
-            "ok_prelaunch_flag": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew rc=2 did not return this lease's active flag (slot 1, pid 4242): out=[{\"state\": \"ended\"}] err=[a\r\nb]"),
+            "ok_prelaunch_flag": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew rc=2 did not return this lease's active flag (slot 1, pid 4242): out=[{\"state\": \"ended\"}] err=[a\r\nb]", slot=1, held="1:4242"),
             # A4: the adversary's input, and the receipt's own until
             "a4_other_epoch": ln("job-stopped-lease-end", f"{own} 0s left before until=1797318360 (guard 10s)", untilEpoch=1797319000),
             "a4_max": ln("job-stopped-lease-end", f"{own} 0s left before until=9223372036854775807 (guard 10s)", untilEpoch=9.223372036854775807e18),

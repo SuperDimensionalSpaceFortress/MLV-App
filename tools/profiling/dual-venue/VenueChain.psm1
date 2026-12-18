@@ -1780,7 +1780,11 @@ function Read-VenueLeaseBatchReceipt {
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r5 (adversary-1af4fe24.json A5): the worker stamps the instant ReadAllLines returned (this host's clock, the same process) as
     # its FIRST output, before any line, so the stamp is taken on the read's own thread: never after the caller's wake, EndInvoke and the worker's disposal, where a caller
     # descheduled after the answer moved the clamp bound past the read
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $l = [IO.File]::ReadAllLines($args[0]); [DateTime]::UtcNow; $l } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # r10 (adversary-da922c67.json A5): stamped immediately BEFORE ReadAllLines starts, never after it returns: a stamp taken in a later statement can be descheduled past
+    # the read (the read returned at 07:05:59, the stamp said 07:06:01, and the clamp let an agent endedUtc of 07:06:00 stand), and no statement after the read can be
+    # bound to its return. A stamp before the read is never after its return; an end the agent wrote DURING the read is lowered to the read's start, by at most the
+    # read's own duration (the worker's -TimeoutSec bound)
+    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $t = [DateTime]::UtcNow; $l = [IO.File]::ReadAllLines($args[0]); $t; $l } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
     # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
     # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
     $readUtc = [DateTime]::UtcNow

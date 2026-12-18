@@ -4279,8 +4279,13 @@ function Complete-LeaseBatchJob {
 function ConvertTo-LeaseBatchReceiptB64 {
     # Pure. BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 pass 13: a receipt text field, lossless through the receipt's printable-ASCII rule: base64 of its UTF-16 code units
     # ([Text.Encoding]::Unicode). r7 (adversary-453e83b8.json A4): a [string] parameter binds $null as "", so $null gives "" (no null branch: it was unreachable)
+    # r10 (adversary-a4e9ab76.json A3): the code units THEMSELVES (little-endian), never [Text.Encoding]::Unicode.GetBytes, which writes an unpaired surrogate as U+FFFD,
+    # so a pattern '^caf<U+D800>$' was published as '^caf<U+FFFD>$', a pattern that matches other ids than the one the agent ran with
     param([AllowEmptyString()][string]$Text)
-    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($Text))
+    $ch = $Text.ToCharArray()
+    $b = [byte[]]::new(2 * $ch.Length)
+    [Buffer]::BlockCopy($ch, 0, $b, 0, $b.Length)
+    return [Convert]::ToBase64String($b)
 }
 
 function Write-LeaseBatchReceipt {
@@ -4306,6 +4311,9 @@ function Write-LeaseBatchReceipt {
         # r8 (adversary-35b95289.json A1): and the culture Get-GateExemptClass matched them under: its -match ignores case, and .NET builds an ignore-case regex for the
         # current culture ('\Amix-' matches MIX-render under en-US, not under tr-TR), so a reader matches the published patterns under this name ("" is the invariant culture)
         cultureName = [Globalization.CultureInfo]::CurrentCulture.Name
+        # r10 (adversary-da922c67.json A1): and the runtime whose regex engine matched them (the CLR version): Windows PowerShell 5.1 and PowerShell 7 classify non-ASCII
+        # text differently (\w and a newer Unicode letter), so a reader on another engine judges only ASCII ids and patterns
+        regexRuntime = [Environment]::Version.ToString()
     }
     try {
         # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9: -creplace, so the line is printable ASCII before it is encoded (an ignore-case -replace kept U+0130, U+0131 and
