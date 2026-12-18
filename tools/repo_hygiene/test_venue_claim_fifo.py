@@ -57,6 +57,11 @@ def utc_iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def ps_quote(p) -> str:
+    """A path for a single-quoted PowerShell literal (adversary-23a23a5b.json A4: an apostrophe in the temp path ended the literal)."""
+    return str(p).replace("'", "''")
+
+
 @requires_windows_pwsh
 class VenueClaimFifoTests(unittest.TestCase):
     @classmethod
@@ -2145,14 +2150,17 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                     self.assertRegex(text, r"(?m)^QUIET mean=", text)
                     raw = log.read_bytes()
                     self.assertTrue(raw.startswith(bom), raw[:8])
-                    decoded = raw[len(bom):].decode(codec, errors="replace")
+                    # r1 pass 2 (adversary-23a23a5b.json A3): the whole file decodes STRICTLY in its own codec (a mixed file can fail here, and the reader rows below catch the rest)
+                    try:
+                        decoded = raw[len(bom):].decode(codec)
+                    except UnicodeDecodeError as e:
+                        self.fail(f"the gate log holds bytes its own encoding cannot read (mixed encodings): {e} {raw[:160]!r}")
                     lines = decoded.splitlines()
                     self.assertEqual(lines[0], "PRIOR é line", decoded[:200])
-                    self.assertNotIn("�", decoded, f"the gate log holds bytes its own encoding cannot read (mixed encodings): {raw[:160]!r}")
                     self.assertTrue(any(l.startswith("PROBE venue-quiet-probe-") for l in lines), f"no PROBE line in the file's own encoding: {decoded[:400]!r}")
                     # r1 (adversary-5ce9bd15.json A3): the reader returns ONE array (`, $records.ToArray()`), so @(...) around it always counted 1; its own count and states are read
                     read = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-                                          f"Import-Module '{MODULE}' -Force; $r = ConvertFrom-VenueGateLog -Path @('{log}') -Venue bachelor; "
+                                          f"Import-Module '{ps_quote(MODULE)}' -Force; $r = ConvertFrom-VenueGateLog -Path @('{ps_quote(log)}') -Venue bachelor; "
                                           "ConvertTo-Json -Compress -InputObject ([ordered]@{ n = $r.Count; states = @($r | ForEach-Object { [string]$_.state }) })"],
                                          capture_output=True, text=True, timeout=120)
                     self.assertEqual(read.returncode, 0, read.stdout + read.stderr)
@@ -2163,11 +2171,13 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     # shared WRITE, so a writer that had already sought to the end (another hard-cutoff probe on the same log) wrote over the line Add-Content had just reported written. A2: Add-Content
     # opens read/write, so a reader sharing write only made it fail and the PROBE record was lost where the base's write-only append succeeded. The appender line lifted from the
     # script, each holder in place: a line the appender reports written is in the file after the holder closes (A1: refused like the base, or kept), and A2's append succeeds.
+    # r1 pass 2 (adversary-23a23a5b.json A1, introduced by 23a23a5b): a reader sharing ReadWrite holds a byte-range lock at offset 32 of a 171-byte UTF-8 BOM log; the mark read
+    # (a StreamReader buffer over the file) crossed it and threw past the fallback, losing the line the base wrote at the end. The append must succeed, in the file's encoding.
     def test_encoding_preserve_1_r1_a1_a2_the_appender_keeps_the_base_sharing(self) -> None:
         src = QUIET.read_text(encoding="utf-8").replace("\r\n", "\n")
         appender = [l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")]
         self.assertEqual(len(appender), 1)
-        a1, a2 = self.case / "gate-a1.log", self.case / "gate-a2.log"
+        a1, a2, a3 = (ps_quote(self.case / f"gate-{k}.log") for k in ("a1", "a2", "a3-lock"))
         script = (
             "$ErrorActionPreference = 'Stop'\n" + appender[0] + "\n"
             "$seed = [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::UTF8.GetBytes(\"PRIOR line`r`n\")\n"
@@ -2178,18 +2188,25 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
             f"$h = [IO.FileStream]::new('{a2}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Write)\n"
             f"$r2 = try {{ & $script:GateLogAppender '{a2}' \"PROBE venue-quiet-probe-20261217T180000003Z`r`n\"; 'ok' }} catch {{ 'failed: ' + $_.Exception.Message }}\n"
             "$h.Dispose()\n"
-            "ConvertTo-Json -Compress -InputObject ([ordered]@{ a1 = $r1; a2 = $r2 })\n"
+            f"[IO.File]::WriteAllBytes('{a3}', [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::ASCII.GetBytes('PRIOR ' + ('x' * 160) + \"`r`n\"))\n"
+            f"$h = [IO.FileStream]::new('{a3}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $h.Lock(32, 1)\n"
+            f"$r3 = try {{ & $script:GateLogAppender '{a3}' \"PROBE venue-quiet-probe-20261217T180000004Z`r`n\"; 'ok' }} catch {{ 'failed: ' + $_.Exception.Message }}\n"
+            "$h.Unlock(32, 1); $h.Dispose()\n"
+            "ConvertTo-Json -Compress -InputObject ([ordered]@{ a1 = $r1; a2 = $r2; a3 = $r3 })\n"
         )
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         got = json.loads(out.stdout.strip().splitlines()[-1])
-        t1 = a1.read_bytes().decode("utf-8-sig")
+        t1 = (self.case / "gate-a1.log").read_bytes().decode("utf-8-sig")
         self.assertIn("PROBE venue-quiet-probe-20261217T180000002Z\r\n", t1, t1)
         if got["a1"] == "ok":
             self.assertIn("PROBE venue-quiet-probe-20261217T180000001Z\r\n", t1, f"A1: the appender reported the line written and another writer overwrote it: {t1!r}")
         self.assertEqual(got["a2"], "ok", f"A2: a reader sharing write only made the append fail: {got}")
-        t2 = a2.read_bytes().decode("utf-8-sig")
+        t2 = (self.case / "gate-a2.log").read_bytes().decode("utf-8-sig")
         self.assertEqual(t2, "PRIOR line\r\nPROBE venue-quiet-probe-20261217T180000003Z\r\n", t2)
+        self.assertEqual(got["a3"], "ok", f"pass 2 A1: a byte-range lock past the mark made the append fail: {got}")
+        raw3 = (self.case / "gate-a3-lock.log").read_bytes()
+        self.assertEqual(raw3, b"\xef\xbb\xbfPRIOR " + b"x" * 160 + b"\r\nPROBE venue-quiet-probe-20261217T180000004Z\r\n", raw3[-80:])
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,
