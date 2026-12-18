@@ -578,7 +578,7 @@ $here = Split-Path -Parent $Runner
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
-$want = @('Stop-Usage', 'Stop-PathLookupTimeout', 'Test-ChainNativeDrive', 'ConvertTo-ChainLookupPath', 'New-ChainLookupArgument', 'Invoke-ChainPathLookup', 'Expand-PathList')
+$want = @('Stop-Usage', 'Stop-PathLookupTimeout', 'Test-ChainNativeDrive', 'ConvertTo-ChainLookupPath', 'New-ChainLookupArgument', 'Invoke-ChainPathLookup', 'Confirm-ChainLookupInTime', 'Expand-PathList')
 $TestPathLookupSite = $(if ($Mode -eq 'A7') { [string][char]0xAD } else { '' })
 $LegSet = ''
 foreach ($st in $ast.EndBlock.Statements) {
@@ -588,6 +588,8 @@ foreach ($st in $ast.EndBlock.Statements) {
 }
 if ($Mode -eq 'A3b') { $chainPathLookupHead = $chainPathLookupHead.Replace('[DateTime]::UtcNow.Ticks', '([DateTime]::UtcNow.Ticks + 36000000000)') }   # the worker sees a wall clock stepped 1 h on
 if ($Mode -eq 'P3A2') { $chainPathLookupHead = $chainPathLookupHead.Replace('[DateTime]::UtcNow.Ticks', '([DateTime]::UtcNow.Ticks - 36000000000)') }   # the worker sees a wall clock 1 h behind
+# (pass 5 A3: the worker's FIRST wall clock read is pulsed 11 min on, every later one is real)
+if ($Mode -eq 'P5A3') { $chainPathLookupHead = $chainPathLookupHead.Replace('[DateTime]::UtcNow.Ticks', '$(if (-not $a.pulsed) { $a.pulsed = $true; [DateTime]::UtcNow.Ticks + 6600000000 } else { [DateTime]::UtcNow.Ticks })') }
 $specReadCapSec = 120.0; $planDeadlineHit = $false; $TestPathLookupDelaySec = 0
 $deadline = [DateTime]::UtcNow.AddSeconds(300)
 [void](Invoke-ChainPathLookup 'split' 'Test-Path -LiteralPath $a.p' @{ p = $Work })   # warm-up: the first worker runspace of a process is the slow one
@@ -743,6 +745,61 @@ switch ($Mode) {
         "WORKER_SAW_CUT=$($arg.seen)"
         "BY=$($box.by)"
     }
+    'P5A3' {
+        # pass 5 A3 (blocker): ten minutes left (the cap is the bound); the worker's first wall clock read is pulsed past the deadline and the next is real. The cut it records
+        # is the UTC end it SAW (DEADLINE), never 'end' from a re-read (PATH_LOOKUP_TIMEOUT after half a second of a 120 s cap)
+        $planDeadlineHit = $false
+        $deadline = [DateTime]::UtcNow.AddSeconds(600)
+        $TestPathLookupDelaySec = 0.5
+        "STATE=$((Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p' @{ p = $Work }).state)"
+    }
+    'P5A4' {
+        # pass 5 A4 + TIMING_SWEEP: the WORKER records the cut (by=utc) at t = 0, 0.5, 1.0, 1.5 s and keeps running to 4 s; the waiter's own clocks see no end (10 s and
+        # ten minutes). The wait must end within one slice of the recorded cut, not at the worker's answer
+        foreach ($at in 0, 500, 1000, 1500) {
+            $box = [hashtable]::Synchronized(@{ cut = $false; by = '' })
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $r = & (Get-Module VenueChain) { param($b, $c, $t) Invoke-VenueBoundedRead -ScriptText 'param($a) [Threading.Thread]::Sleep([int]$a.at); $a.box.by = ''utc''; $a.box.cut = $true; [Threading.Thread]::Sleep(4000 - [int]$a.at); ''late''' -Argument @{ box = $b; at = $t } -TimeoutSec 10 -Clock $c -EndSec 10 -EndUtc ([DateTime]::UtcNow.AddSeconds(600)) -CutState $b } $box $sw $at
+            "POINT at=$at answered=$($r.answered) by=$($box.by) elapsed=$([Math]::Round($sw.Elapsed.TotalSeconds, 2))"
+        }
+    }
+    'P5A2' {
+        # pass 5 A2: a caller default Set-Location:PassThru; the relative lookup on the caller's own PSDrive replays its location in the worker, which printed a PathInfo
+        $g = Join-Path $Work 'g'
+        New-Item -ItemType Directory -Force -Path $g | Out-Null
+        New-PSDrive -Name SPDRV -PSProvider FileSystem -Root $g | Out-Null
+        Set-Location SPDRV:\
+        $global:PSDefaultParameterValues['Set-Location:PassThru'] = $true
+        $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p[0] -PathType Leaf' (New-ChainLookupArgument @('absent.json'))
+        $global:PSDefaultParameterValues.Remove('Set-Location:PassThru')
+        "FOUND=$($q.state)/$(@($q.value) -join '')"
+    }
+    'P5A5' {
+        # pass 5 A5: an in-time answer, then the caller is descheduled past the deadline before it USES it
+        $deadline = [DateTime]::UtcNow.AddSeconds(3.5)
+        $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p -PathType Leaf' @{ p = (Join-Path $Work 'absent.json') }
+        "FIRST=$($q.state)"
+        Start-Sleep -Milliseconds 2000
+        if (Get-Command Confirm-ChainLookupInTime -ErrorAction Ignore) { $q = Confirm-ChainLookupInTime $q }
+        "USED=$($q.state)"
+        "HIT=$planDeadlineHit"
+    }
+    'P5A1' {
+        # pass 5 A1: a home-relative spelling keeps its PowerShell meaning (the provider's home), never the location joined to a folder named '~'
+        $c = Join-Path $Work 'c'
+        New-Item -ItemType Directory -Force -Path $c | Out-Null
+        Set-Location -LiteralPath $c
+        "HOME=$(ConvertTo-ChainLookupPath '~\fx.json')"
+        $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p[0] -PathType Container' (New-ChainLookupArgument @('~'))
+        "TILDE=$($q.state)/$(@($q.value) -join '')"
+    }
+    'P5A9' {
+        # pass 5 A9: a lookup was abandoned and the caller disposed Console.Error: the usage refusal still exits (2) past the worker
+        & (Get-Module VenueChain) { $script:VenueAbandonedReads = 1 }
+        $sw = [IO.StringWriter]::new(); $sw.Dispose(); [Console]::SetError($sw)
+        Stop-Usage 'probe'
+        [Console]::Out.WriteLine('AFTER_STOP_USAGE')
+    }
     'P3A1' {
         # r1 pass 3 A1: a PSDrive that is not a native drive letter keeps its provider's answer: '..' past its root is refused by the provider, never rewritten to a native path
         $g = Join-Path $Work 'g'
@@ -758,14 +815,14 @@ switch ($Mode) {
 }
 """
 
-    def path_lookup_harness(self, mode: str, runner: Path = RUNNER) -> str:
+    def path_lookup_harness(self, mode: str, runner: Path = RUNNER, expect_rc: int = 0) -> str:
         h = self.case / "path-lookup-harness.ps1"
         h.write_text(self.PATH_LOOKUP_HARNESS, encoding="utf-8")
         work = self.case / f"work-{mode}"
         work.mkdir()
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(h), "-Runner", str(runner), "-Mode", mode, "-Work", str(work)],
                            capture_output=True, text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, expect_rc, r.stdout + r.stderr)
         return r.stdout
 
     def test_scalar_path_r1_a2_the_worker_floor_never_grants_more_than_the_bound(self) -> None:
@@ -862,7 +919,9 @@ switch ($Mode) {
         call = text[text.index("Invoke-VenueBoundedRead -ScriptText $t"):]
         call = call[:call.index("\n")]
         self.assertIn("-Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $u -CutState $k", call)
-        self.assertIn("$a.cut.cut -or", text)
+        # (r3, pass 5 A3: the worker reads the shared cut into one sample, $seenCut, with its two clock samples)
+        self.assertIn("$seenCut = [bool]$a.cut.cut", text)
+        self.assertIn("if ($seenCut -or", text)
         self.assertIn("$cut.cut = $true", text)
 
     # ---- r2 (r1 pass 3, adversary-e8d6b2e1.json), each RED on e8d6b2e1
@@ -974,7 +1033,7 @@ switch ($Mode) {
         A5: on the deadline route -RunDir 'NoSuchProvider::C:\\run' (Purpose) and the CHAIN_START claim are text, so the chain still ends exit 3 with CHAIN_RESULT and starts no
         claim resolution. RED on 4eb1a354."""
         text = RUNNER.read_text(encoding="utf-8")
-        self.assertIn("Assert-LookupInTime; Remove-PSDrive", text)
+        self.assertIn("Assert-LookupInTime; $null = Remove-PSDrive", text)   # (r3, pass 5 A2: the worker's drive steps print nothing)
         self.assertIn("Assert-LookupInTime; [void](New-PSDrive", text)
         self.assertNotIn('(Join-Path $here "legs\\$ref")', text)
         self.assertIn("here = $here; ref = $ref", text)
@@ -983,6 +1042,93 @@ switch ($Mode) {
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(chain_result(r.stdout)["stopReason"], "DEADLINE")
         self.assertIn(f"claim=NOT_RESOLVED(deadline) claimDir='{self.claims}'", r.stdout)
+
+    # ---- r3 (r2 pass 5, adversary-5c343786.json), each RED on 5c343786
+    def test_scalar_path_p5_a3_a_pulsed_utc_cut_seen_by_the_worker_stays_the_deadlines(self) -> None:
+        """pass 5 A3 (blocker): the worker's guard read the wall clock twice; a pulse past the deadline on the first read and a real second read recorded by=end, so an observed
+        UTC cut became PATH_LOOKUP_TIMEOUT half a second into a 120 s cap. The worker samples each clock once, every writer of the cut holds its lock, and TIMEOUT needs the cap
+        spent on the monotonic clock: DEADLINE. RED on 5c343786 (TIMEOUT)."""
+        self.assertIn("STATE=DEADLINE", self.path_lookup_harness("P5A3"))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("[Threading.Monitor]::Enter($a.cut.SyncRoot)", text)
+        self.assertIn("[Threading.Monitor]::Enter($cut.SyncRoot)", text)
+        self.assertIn("-and $clock.Elapsed.TotalSeconds -ge $bound) { return [pscustomobject]@{ state = 'TIMEOUT'", text)
+        self.assertIn("[Threading.Monitor]::Enter($CutState.SyncRoot)", (DV / "VenueChain.psm1").read_text(encoding="utf-8"))
+
+    def test_scalar_path_p5_a4_timing_sweep_a_cut_the_worker_records_ends_the_wait(self) -> None:
+        """pass 5 A4 + TIMING_SWEEP (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the waiter ignored a cut the WORKER recorded and waited for its answer (4 s here; up to the
+        120 s cap). Swept over the cut time (0, 0.5, 1.0, 1.5 s) against a worker that answers at 4 s and waiter ends at 10 s and ten minutes: each wait ends no later than
+        the cut plus one slice (0.25 s) and a 0.6 s margin, unanswered, with the worker's cause kept. RED on 5c343786 (every point waits 4 s and answers)."""
+        out = self.path_lookup_harness("P5A4")
+        pts = re.findall(r"POINT at=(\d+) answered=(\w+) by=(\w*) elapsed=([0-9.]+)", out)
+        self.assertEqual(len(pts), 4, out)
+        for at, answered, by, el in pts:
+            with self.subTest(at=at):
+                self.assertEqual((answered, by), ("False", "utc"), out)
+                self.assertLess(float(el), int(at) / 1000.0 + 0.85, out)
+
+    def test_scalar_path_p5_a2_a_callers_passthru_default_never_hides_the_answer(self) -> None:
+        """pass 5 A2: a caller default Set-Location:PassThru made the worker's location replay print a PathInfo before the answer, which then read as no answer
+        (PATH_LOOKUP_TIMEOUT for a lookup that answered in time). The worker's own steps print nothing: OK, not found. RED on 5c343786 (TIMEOUT)."""
+        self.assertIn("FOUND=OK/False", self.path_lookup_harness("P5A2"))
+
+    def test_scalar_path_p5_a5_an_answer_is_judged_where_it_is_used(self) -> None:
+        """pass 5 A5: an answer judged in time was used after the deadline (a refusal, exit 2, instead of DEADLINE, exit 3). Every consumer judges it again where it uses it
+        (Confirm-ChainLookupInTime): DEADLINE, sticky. RED on 5c343786 (no such judgement: the answer is still OK when used)."""
+        out = self.path_lookup_harness("P5A5")
+        self.assertIn("FIRST=OK", out)
+        self.assertIn("USED=DEADLINE", out)
+        self.assertIn("HIT=True", out)
+        text = RUNNER.read_text(encoding="utf-8")
+        for var in ("q", "sq", "rq", "lq"):
+            self.assertIn(f"${var} = Confirm-ChainLookupInTime ${var}", text, var)
+
+    def test_scalar_path_p5_a1_a_home_relative_path_keeps_its_meaning(self) -> None:
+        """pass 5 A1: '~\\fx.json' was joined to the location (<cwd>\\~\\fx.json) and looked up there. It goes to the worker as given, where the provider expands its home.
+        RED on 5c343786."""
+        out = self.path_lookup_harness("P5A1")
+        self.assertIn("HOME=~\\fx.json\n", out)
+        self.assertIn("TILDE=OK/True", out)
+
+    def test_scalar_path_p5_a9_a_disposed_stderr_never_skips_the_usage_exit(self) -> None:
+        """pass 5 A9: Stop-Usage wrote to a disposed Console.Error before Complete-VenueProcess, so the write threw and the exit past an abandoned worker never ran. The line
+        is best-effort now and the exit code is 2. RED on 5c343786 (exit 1)."""
+        out = self.path_lookup_harness("P5A9", expect_rc=2)
+        self.assertNotIn("AFTER_STOP_USAGE", out)
+
+    def test_scalar_path_p5_a8_a_callers_drive_root_is_compared_ordinally(self) -> None:
+        """pass 5 A8: the worker kept its own Temp drive when the caller's root differed only by case (two folders on a case-sensitive directory). The roots are compared
+        ordinally. (Source pin: per-directory case sensitivity cannot be enabled on a test host without fsutil rights.) RED on 5c343786."""
+        text = RUNNER.read_text(encoding="utf-8")
+        head = text[text.index("$chainPathLookupHead = "):text.index("$chainPathLookupTail = ")]
+        self.assertIn("[string]::Equals($e.Root, $d.r, [StringComparison]::Ordinal)", head)
+        self.assertNotIn("OrdinalIgnoreCase", head)
+
+    def test_scalar_path_p5_a6_a_resolve_default_never_runs_after_a_deadline_cut(self) -> None:
+        """pass 5 A6: with $PSDefaultParameterValues Join-Path:Resolve and Split-Path:Resolve, the default -QuietScript/-LegScript join (no such script beside the runner) threw
+        PathNotFound after the deadline had cut the plan: no CHAIN_RESULT. Those joins are lexical now (-Resolve:$false): exit 3 with CHAIN_RESULT. RED on 5c343786."""
+        anchor = "$ErrorActionPreference = 'Stop'\n# DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3)"
+        mut = self.mutated_runner(anchor, anchor.replace("\n", "\n$PSDefaultParameterValues['Join-Path:Resolve'] = $true; $PSDefaultParameterValues['Split-Path:Resolve'] = $true\n", 1), count=1)
+        self.assertFalse((mut.parent / "Wait-VenueQuiet.ps1").exists())
+        args = self.chain_args(self.case / "lane-SP-P5A6", [], deadline_sec=-60, runner=mut)
+        args[args.index("-LegSpec") + 1] = "a.json,b.json"
+        for p in ("-QuietScript", "-LegScript"):
+            i = args.index(p); del args[i:i + 2]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(), cwd=self.case)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(chain_result(r.stdout)["stopReason"], "DEADLINE")
+
+    def test_scalar_path_p5_a7_the_rate_table_never_reads_an_undecided_list(self) -> None:
+        """pass 5 A7: -QuietRateTable read the parts of a -GateLogPath list the deadline left undecided (guessed files), reported their rates and exited 0. It refuses typed now:
+        QUIET_RATE_TABLE_NOT_RUN reason=DEADLINE, exit 3. (A copy of the runner starts with the deadline hit, as a cut comma lookup leaves it.) RED on 5c343786 (exit 0)."""
+        mut = self.mutated_runner("$specReadCapSec = 120.0\n$planDeadlineHit = $false\n", "$specReadCapSec = 120.0\n$planDeadlineHit = $true\n", count=1)
+        (self.case / "a.log").write_text("PROBE venue-quiet-probe-20261217T120000000Z bachelor samples=1 mean=95 state=BUSY\n", encoding="utf-8")
+        (self.case / "b.log").write_text("", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(mut), "-QuietRateTable", "-Venue", "bachelor", "-GateLogPath", "a.log,b.log"],
+                           capture_output=True, text=True, timeout=300, env=self.env(), cwd=self.case)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("QUIET_RATE_TABLE_NOT_RUN reason=DEADLINE", r.stdout)
+        self.assertNotIn("QUIET_RATE_SOURCES", r.stdout)
 
     def test_scalar_path_p3_a7_the_worker_honours_the_callers_whatif(self) -> None:
         """r1 pass 3 A7: the worker runspace did not inherit $WhatIfPreference, so `& Invoke-VenueChain.ps1` under -WhatIf created -RunDir. It runs under the caller's
