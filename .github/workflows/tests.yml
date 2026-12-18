@@ -817,8 +817,8 @@ jobs:
       # head older than it); tools/repo_hygiene/test_ci_bounded_child_wait.py keeps the copies identical and bounded.
       #
       # r3 (adversary r2 A1-A4, r3 pass 1 A1-A5): the job log gets any timeout or undrained note at once (Write-Host); then a
-      # runspace of its own, behind a bounded wait ($ReadMilliseconds), writes that note to the child's file and the suite log
-      # ($LogPath) and only then reads the spools, so no stalled write or read holds the step past its bound. The spools stay
+      # runspace of its own, behind a bounded wait ($ReadMilliseconds), writes that note to the child's file (r4: the suite log
+      # is the caller's alone) and only then reads the spools, so no stalled write or read holds the step past its bound. The spools stay
       # open for writing (shared for reading only) until that read is over, so no other writer can truncate them first. Any
       # note that cannot be written, spool that cannot be read, or read that does not finish (or finishes) after the deadline
       # by the reader's own clock makes the result incomplete (Drained=false, which every caller refuses), because the lost
@@ -829,9 +829,12 @@ jobs:
       # wait that began by its own deadline saw it exit, so an exit first seen after the deadline is a timeout. A stress batch
       # is judged in ONE call: each child's exit wait starts by its own deadline (children launch in order, so their deadlines
       # do too) and each overdue child is killed as its wait ends, before any child's grace, drain or read wait. Nothing between
-      # a batch's first launch and that call writes a file (the suite log gets a launch failure from STRESS-ABORT). The note
-      # file and the suite log are written in separate tries; when the read outlives its deadline the reader closes the
-      # spools itself once it is done.
+      # a batch's first launch and that call writes a file (the suite log gets a launch failure from STRESS-ABORT).
+      # r4 fix iteration 1: the clock starts before Process.Start, and the clock is read again after each exit wait (an exit
+      # is in time only when it was observed by the deadline). Every child's exit wait comes before any kill. The runner
+      # writes only the child's own note file; the suite log has one writer, the caller, which appends the result's Output
+      # (it carries the note). The reader gets the pumps and closes the spools once they have ended (at most one grace after
+      # its read), so spools are released whichever of caller, reader and pumps finishes last, and never under a live pump.
       #
       # Notes moved out of the run body in r3 (the body is ONE GitHub expression, capped at 21000 characters):
       # - Coverage proof (r4): every discovered test name is in exactly one shard.
@@ -945,7 +948,7 @@ jobs:
           Write-Output ("PIPELINE-PART-TESTS part={0} {1}" -f $part, ($myTestNames -join ','))
           function Start-BoundedPipelineChild {
             param([string]$Name, [string[]]$Arguments, [string]$OutputPath)
-            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi = [Diagnostics.ProcessStartInfo]::new()
             $psi.FileName = (Resolve-Path "tests\build-ci-pipeline\release\pipeline_tests.exe").Path
             $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
             $psi.UseShellExecute = $false
@@ -954,12 +957,13 @@ jobs:
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
             $sinks = @()
             try {
-              foreach ($stream in 'stdout', 'stderr') { $sinks += [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'Read', 1) }
-              $process = [System.Diagnostics.Process]::new()
+              foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'Read', 1) }
+              $process = [Diagnostics.Process]::new()
               $process.StartInfo = $psi
+              $clock = [Diagnostics.Stopwatch]::StartNew()
               if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
             } catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }
-            return [pscustomobject]@{ Name = $Name; Process = $process; Clock = [System.Diagnostics.Stopwatch]::StartNew(); OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
+            return [pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
             param(
@@ -968,33 +972,34 @@ jobs:
               [int]$GraceMilliseconds = 15000,
               [ValidateRange(0, 3600000)]
               [int]$ReadMilliseconds = 15000,
-              [string]$LogPath = '',
               [ValidateRange(0, 3600000)]
               [int]$WaitMilliseconds = 240000
             )
             $kids = @($Child)
-            $kills = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; $kill = ''; if (-not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)))) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; Write-Host "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill" }; $kill })
+            $late = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) })
+            $i = 0
+            $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; Write-Host "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill" }; $kill })
             for ($i = 0; $i -lt $kids.Count; $i++) {
               $Child = $kids[$i]
               $process = $Child.Process
-              $timedOut = [bool]$kills[$i]
+              $timedOut = $late[$i]
               $note = ''
               if ($timedOut) { $note = "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $($kills[$i]) exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))" }
               $drained = $false
-              try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+              try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
               $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
               if (-not $drained) { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
               $note = $note.Trim()
               if ($note) { Write-Host $note }
               $box = [hashtable]::Synchronized(@{})
               $watch = [Diagnostics.Stopwatch]::StartNew()
-              $reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $LogPath, $Box, $Watch) foreach ($target in @($Path, $LogPath) -ne '') { if ($Note) { try { [IO.File]::AppendAllText($target, "$Note`n") } catch { $Box.Note += "note=unwritten($($_.Exception.GetBaseException().Message)) " } } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box["$stream-fault"] = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; foreach ($sink in $Box.Close) { $sink.Dispose() } }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding).AddArgument($note).AddArgument($LogPath).AddArgument($box).AddArgument($watch)
+              $reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $Box, $Watch, $Pumps, $Sinks, $Grace) if ($Note) { try { [IO.File]::AppendAllText($Path, "$Note`n") } catch { $Box.Note = "note=unwritten($($_.Exception.GetBaseException().Message))" } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box["$stream-fault"] = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; try { $ended = [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) } catch { $ended = $_ }; if ($ended) { foreach ($sink in $Sinks) { $sink.Dispose() } } }).AddParameters(@($Child.OutputPath, $Child.Encoding, $note, $box, $watch, $Child.Pumps, $Child.Sinks, $GraceMilliseconds))
               $pending = $reader.BeginInvoke()
               $left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)
               if ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $box.Failed = "reader=failed($($_.Exception.GetBaseException().Message))" } finally { $reader.Dispose() } }
               $closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
               $done = $box.Done
-              if ($closed) { $box.Close = $Child.Sinks; if ($null -ne $box.Done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } }
+              if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }
               $faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { "spool=read-timeout(readMs=$ReadMilliseconds)" } elseif ($done -gt $ReadMilliseconds) { "spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)" }) | Where-Object { $_ })
               if ($faults.Count -ne 0) { $drained = $false; $note = "$note $($faults -join ' ')".Trim() }
               $combined = "$($box['stdout'])$($box['stderr'])"
@@ -1005,7 +1010,7 @@ jobs:
           foreach ($shard in $myShards) {
             $shardOutput = Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $shard.Name)
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} =====" -f $shard.Name, $shard.Filter)
-            $shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput) -LogPath $suiteOutput
+            $shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @("--gtest_filter=$($shard.Filter)") -OutputPath $shardOutput)
             Add-Content -Path $suiteOutput -Value ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $shardResult.Output
             Write-Output ("===== SHARD {0} FILTER {1} EXIT {2} =====" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)
@@ -1060,7 +1065,7 @@ jobs:
               '--check-golden',
               '--hash-output', $goldenActualOutput,
               "--gtest_filter=$goldenProducerFilter"
-            ) -OutputPath $goldenOutput) -LogPath $suiteOutput
+            ) -OutputPath $goldenOutput)
             Add-Content -Path $suiteOutput -Value ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
             Add-Content -Path $suiteOutput -Value $goldenResult.Output
             Write-Output ("===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====" -f $goldenProducerFilter, $goldenResult.ExitCode)
@@ -1095,7 +1100,7 @@ jobs:
                 $name = "stress-b{0:D2}-r{1:D2}-a{2:D3}" -f $batch, $run, $attempt
                 try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @("--gtest_filter=$stressFilter") -OutputPath (Join-Path $env:RUNNER_TEMP ("pipeline-tests-{0}.txt" -f $name)) } catch { $batchFailures += "$($name):start-failed($($_.Exception.GetBaseException().Message))"; Write-Output "STRESS-START-FAILED $($batchFailures[-1])"; break }
               }
-              foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses -LogPath $suiteOutput) {
+              foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses) {
                 $stressOutput = $stressResult.Output
                 $stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { "$($stressResult.ExitCode)-undrained" })
                 Add-Content -Path $suiteOutput -Value ("===== STRESS {0} FILTER {1} EXIT {2} =====" -f $stressResult.Name, $stressFilter, $stressExit)
@@ -1147,7 +1152,7 @@ jobs:
           # The bounded child runner of the pipeline step, repeated verbatim (see the notes above that step).
           function Start-BoundedPipelineChild {
             param([string]$Name, [string[]]$Arguments, [string]$OutputPath)
-            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi = [Diagnostics.ProcessStartInfo]::new()
             $psi.FileName = (Resolve-Path "tests\build-ci-pipeline\release\pipeline_tests.exe").Path
             $psi.WorkingDirectory = $env:GITHUB_WORKSPACE
             $psi.UseShellExecute = $false
@@ -1156,12 +1161,13 @@ jobs:
             foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }
             $sinks = @()
             try {
-              foreach ($stream in 'stdout', 'stderr') { $sinks += [System.IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'Read', 1) }
-              $process = [System.Diagnostics.Process]::new()
+              foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new("$OutputPath.$stream.txt", 'Create', 'Write', 'Read', 1) }
+              $process = [Diagnostics.Process]::new()
               $process.StartInfo = $psi
+              $clock = [Diagnostics.Stopwatch]::StartNew()
               if (-not $process.Start()) { throw "failed to start pipeline child $Name" }
             } catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }
-            return [pscustomobject]@{ Name = $Name; Process = $process; Clock = [System.Diagnostics.Stopwatch]::StartNew(); OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [System.Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
+            return [pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }
           }
           function Wait-BoundedPipelineChild {
             param(
@@ -1170,33 +1176,34 @@ jobs:
               [int]$GraceMilliseconds = 15000,
               [ValidateRange(0, 3600000)]
               [int]$ReadMilliseconds = 15000,
-              [string]$LogPath = '',
               [ValidateRange(0, 3600000)]
               [int]$WaitMilliseconds = 240000
             )
             $kids = @($Child)
-            $kills = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; $kill = ''; if (-not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)))) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; Write-Host "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill" }; $kill })
+            $late = @(foreach ($c in $kids) { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) })
+            $i = 0
+            $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; Write-Host "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill" }; $kill })
             for ($i = 0; $i -lt $kids.Count; $i++) {
               $Child = $kids[$i]
               $process = $Child.Process
-              $timedOut = [bool]$kills[$i]
+              $timedOut = $late[$i]
               $note = ''
               if ($timedOut) { $note = "BOUNDED-CHILD-TIMEOUT name=$($Child.Name) waitMs=$WaitMilliseconds $($kills[$i]) exitedAfterKill=$($process.WaitForExit($GraceMilliseconds))" }
               $drained = $false
-              try { $drained = [System.Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
+              try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += " pump=failed($($_.Exception.GetBaseException().Message))" }
               $drained = $drained -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0
               if (-not $drained) { $note += " BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds" }
               $note = $note.Trim()
               if ($note) { Write-Host $note }
               $box = [hashtable]::Synchronized(@{})
               $watch = [Diagnostics.Stopwatch]::StartNew()
-              $reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $LogPath, $Box, $Watch) foreach ($target in @($Path, $LogPath) -ne '') { if ($Note) { try { [IO.File]::AppendAllText($target, "$Note`n") } catch { $Box.Note += "note=unwritten($($_.Exception.GetBaseException().Message)) " } } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box["$stream-fault"] = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; foreach ($sink in $Box.Close) { $sink.Dispose() } }).AddArgument($Child.OutputPath).AddArgument($Child.Encoding).AddArgument($note).AddArgument($LogPath).AddArgument($box).AddArgument($watch)
+              $reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $Box, $Watch, $Pumps, $Sinks, $Grace) if ($Note) { try { [IO.File]::AppendAllText($Path, "$Note`n") } catch { $Box.Note = "note=unwritten($($_.Exception.GetBaseException().Message))" } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open("$Path.$stream.txt", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box["$stream-fault"] = "$stream=unreadable($($_.Exception.GetBaseException().Message))" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; try { $ended = [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) } catch { $ended = $_ }; if ($ended) { foreach ($sink in $Sinks) { $sink.Dispose() } } }).AddParameters(@($Child.OutputPath, $Child.Encoding, $note, $box, $watch, $Child.Pumps, $Child.Sinks, $GraceMilliseconds))
               $pending = $reader.BeginInvoke()
               $left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)
               if ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $box.Failed = "reader=failed($($_.Exception.GetBaseException().Message))" } finally { $reader.Dispose() } }
               $closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0
               $done = $box.Done
-              if ($closed) { $box.Close = $Child.Sinks; if ($null -ne $box.Done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } } }
+              if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }
               $faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { "spool=read-timeout(readMs=$ReadMilliseconds)" } elseif ($done -gt $ReadMilliseconds) { "spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)" }) | Where-Object { $_ })
               if ($faults.Count -ne 0) { $drained = $false; $note = "$note $($faults -join ' ')".Trim() }
               $combined = "$($box['stdout'])$($box['stderr'])"
