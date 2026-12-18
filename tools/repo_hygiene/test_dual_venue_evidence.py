@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25879,10 +25880,13 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
             "session glued to a quote": (self.log(cpu_recon_line("412", tail=' note="x"session=4')), "names session more than once"),
             "session named again, any case": (self.log(cpu_recon_line("412", tail=" SESSION=3")), "names session more than once"),
             # r1 fix iteration 2 (the probes of the r1 re-pass on ebfa0f3d): a malformed record beside a good one is never skipped
+            # r4 (sol r3 B4): the quoted `=` makes the ` (` the location, so the body is cut inside the quote: not the app's exact record (the cut text is
+            # no longer read; before r4 this row was refused for the session=4 in it)
             "session in the cut location text": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced (session=4)"')
-                                                          + " (C:/build/platform/qt/MainWindow.cpp:39445)"), "names session more than once"),
+                                                          + " (C:/build/platform/qt/MainWindow.cpp:39445)"), "is not the app's exact record"),
             "a quote between session and =": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session"=4')), "names session more than once"),
-            "session=4 in the location path": (self.log(cpu_recon_line("412", tail=" (C:/build/session=4/MainWindow.cpp:39445)")), "names session more than once"),
+            # r4 (sol r3 B4): the row "session=4 in the location path" that stood here expected a false failure; a valid Qt location is a path, not a
+            # declaration, so it now PASSES (test_r4_sol_b4_a_valid_qt_location_never_fails_a_reduced_run)
             "a zero-padded alias beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0", session="03")), "in another spelling"),
             "a zero-padded alias alone": (self.log(cpu_recon_line("412", session="03")), "in another spelling"),
             "a doubled space beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0").replace(" session=", "  session=")), "is not a whole"),
@@ -25954,6 +25958,221 @@ class CpuReducedReconFramesCriterionTests(unittest.TestCase):
         self.assertIn("PLAYBACK_NOT_FROM_EVIDENCE: playback.cpuReducedReconFrames", out["lie"][0])
         self.assertEqual(len(out["reason"]), 1, out)
         self.assertEqual((out["same"], out["old"]), ([], []), out)
+
+    # ---- r4: sol r3 B1-B4 on 3ef7eaf3 (and fable r3's CRLF-after-session note). Each RED row PASSED every cpu-reduced spec at its count on 3ef7eaf3.
+    MARK = "playback_smoke.cpu_dualiso_recon_scale_summary"
+
+    def test_red_r4_sol_b1_b2_an_ambiguous_split_or_cut_record_is_could_not_check(self) -> None:
+        good = cpu_recon_line("412")
+        cases = {
+            # B1: a spaced declaration inside a quote, and a lone or upper-case SESSION
+            "B1 note=\"session =4\"": (self.log(cpu_recon_line("412", tail=' note="session =4"')), "names session more than once"),
+            "B1 lone upper-case SESSION=3": (self.log(f"{self.MARK} SESSION=3 reduced_recon_frames=412"), "is not a whole"),
+            "B1 whole record, upper-case SESSION=3": (self.log(good.replace(" session=3 ", " SESSION=3 ")), "is not a whole"),
+            "B1 upper-case marker": (self.log(good.replace(self.MARK, self.MARK.upper())), "is not a whole"),
+            # B2: cut at EOF with no terminator (after a valid summary), split by CRLF after the count, a vertical tab between fields
+            "B2 EOF-truncated after the summary": ("\n".join([*self.HEAD, self.SUMMARY, f"{self.MARK} session=3 reduced_recon_frames=4"]), "no line terminator"),
+            "B2 a whole record with no terminator": ("\n".join([*self.HEAD, self.SUMMARY, good]), "no line terminator"),
+            "B2 CRLF after the count": (self.log(good.replace(" full_recon_frames=", "\r\nfull_recon_frames=")), "is not the app's exact record"),
+            "B2 LF after the count": (self.log(good.replace(" full_recon_frames=", "\nfull_recon_frames=")), "is not the app's exact record"),
+            "B2 vertical tab after session": (self.log(good.replace(" reduced_recon_frames=", "\x0breduced_recon_frames=")), "is not a whole"),
+            "B2 vertical tab after the count": (self.log(good.replace(" full_recon_frames=", "\x0bfull_recon_frames=")), "is not the app's exact record"),
+            "B2 an added field": (self.log(cpu_recon_line("412", tail=" extra=1")), "is not the app's exact record"),
+            "B2 a field dropped after the count": (self.log(good.replace(" recon_scale_last=2", "")), "is not the app's exact record"),
+            # fable r3 note: split by CRLF right after session=3
+            "fable CRLF after session=3": (self.log(good.replace(" reduced_recon_frames=", "\r\nreduced_recon_frames=")), "names reduced_recon_frames 0 time(s)"),
+            # opus key3 r3 note (same class: a marker record no reader saw): a fourth bracket prefix group beside a good record
+            "a fourth prefix group beside it": (self.log(good, "[a] [b] [c] [d] " + cpu_recon_line("0")), "is not a whole"),
+            # another session's record is skipped only when it is the app's exact record
+            "another session's split record beside it": (self.log(good, cpu_recon_line("0", session="2").replace(" full_recon_frames=", "\r\nfull_recon_frames=")),
+                                                          "is not the app's exact record"),
+        }
+        rows = self.judge({k: v[0] for k, v in cases.items()})
+        for name, (_, why) in cases.items():
+            self.assert_fails_on_recon(rows[name], could_not_check=why)
+
+    def test_red_r4_sol_b3_replacement_text_in_the_record_is_could_not_check(self) -> None:
+        """B3 at the reader: what a replacement decode makes of a raw FF (U+FFFD) inside fallback_reason_last is not the app's ASCII reason."""
+        cases = {"U+FFFD in the reason": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\ufffdb"')),
+                 "U+00A0 in the reason": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\u00a0b"'))}
+        rows = self.judge(cases)
+        for name in cases:
+            self.assert_fails_on_recon(rows[name], could_not_check="is not the app's exact record")
+
+    def test_red_r4_sol_b3_invalid_utf8_bytes_are_could_not_check_on_both_paths(self) -> None:
+        """B3 literal: a raw FF byte, correctly hashed, in the run log (inside the record's quoted reason, or in another record the exact shape never reads).
+        Collection (Invoke-VenueLeg: ConvertFrom-DvRunLogBytes -> Get-DvPlaybackEvidence -LogNotStrictUtf8) and receipt validation (Read-DvEvidenceSet ->
+        Test-DvReceiptValid's Get-DvPlaybackEvidence call) both read CouldNotCheck; the same log as valid UTF-8 reads 412 on both."""
+        good = self.log(cpu_recon_line("412")).encode("utf-8")
+        in_reason = self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\x01b"')).encode("utf-8").replace(b"\x01", b"\xff")
+        elsewhere = good.replace(b"site=gui-smoke-entry", b"site=gui-smoke-\xffentry")
+        script = (
+            "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($c in $cases) {\n"
+            "  $b = [Convert]::FromBase64String([string]$c.b64); $sha = Get-DvSha256OfBytes $b\n"
+            "  $manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = $sha } }\n"
+            "  $result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = $sha } } }\n"
+            "  $r = ConvertFrom-DvRunLogBytes -Bytes $b\n"
+            "  $collect = Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $manifest -ResultJson $result -LogText $r.text -LogSha256 $sha -ExpectedClipId 'M16-1243' -LogNotStrictUtf8:(-not $r.strictUtf8)\n"
+            "  $dir = Join-Path $env:DVE_TMP ([string]$c.name); [void](New-Item -ItemType Directory -Force -Path (Join-Path $dir 'logs'))\n"
+            "  $j = [Text.Encoding]::UTF8.GetBytes('{}')\n"
+            "  foreach ($n in 'summary.json', 'result.json', 'um-run.json') { [IO.File]::WriteAllBytes((Join-Path $dir $n), $j) }\n"
+            "  [IO.File]::WriteAllBytes((Join-Path $dir 'logs\\smoke-run.log'), $b)\n"
+            "  $jh = Get-DvSha256OfBytes $j\n"
+            "  $receipt = [pscustomobject]@{ evidence = [pscustomobject]@{ summaryJsonSha256 = $jh; resultJsonSha256 = $jh; umRunJsonSha256 = $jh; logSha256 = $sha } }\n"
+            "  $ev = Read-DvEvidenceSet -Receipt $receipt -EvidenceDir $dir\n"
+            "  $validate = Get-DvPlaybackEvidence -Summary $ev.summary -EvidenceManifest $manifest -ResultJson $result -LogText $ev.logText -LogSha256 $ev.logSha -ExpectedClipId 'M16-1243' -LogNotStrictUtf8:(-not $ev.logStrictUtf8)\n"
+            "  $o[[string]$c.name] = [ordered]@{ strict = $r.strictUtf8; evComplete = $ev.complete; evStrict = $ev.logStrictUtf8; sameText = ($ev.logText -ceq $r.text);"
+            " collect = (Get-DvProp $collect 'cpuReducedReconFrames'); collectWhy = (Get-DvProp $collect 'cpuReducedReconFramesCouldNotCheck');"
+            " validate = (Get-DvProp $validate 'cpuReducedReconFrames'); validateWhy = (Get-DvProp $validate 'cpuReducedReconFramesCouldNotCheck') }\n"
+            "}\n"
+            "ConvertTo-Json -InputObject $o -Compress -Depth 4")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"name": n, "b64": base64.b64encode(b).decode("ascii")} for n, b in
+                                        (("good", good), ("ff in the reason", in_reason), ("ff elsewhere", elsewhere))]), encoding="utf-8")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_NONCE=NONCE, DVE_TMP=d)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out["good"], {"strict": True, "evComplete": True, "evStrict": True, "sameText": True, "collect": 412, "collectWhy": None,
+                                       "validate": 412, "validateWhy": None}, out)
+        for name in ("ff in the reason", "ff elsewhere"):
+            with self.subTest(case=name):
+                got = out[name]
+                self.assertEqual((got["strict"], got["evComplete"], got["evStrict"], got["sameText"], got["collect"], got["validate"]),
+                                 (False, True, False, True, None, None), got)
+                for why in (got["collectWhy"], got["validateWhy"]):
+                    self.assertIn("is not valid UTF-8", why or "", got)
+
+    def test_r4_sol_b3_both_callers_pass_the_strict_utf8_decision(self) -> None:
+        """The two production callers of Get-DvPlaybackEvidence carry the decision from the one shared decode (a caller that dropped it would read the
+        replacement text as before)."""
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertIn("$runLogRead = ConvertFrom-DvRunLogBytes -Bytes $logBytes", leg)
+        self.assertNotIn("$runLogText = [Text.Encoding]::UTF8.GetString(", leg)
+        self.assertEqual(len(re.findall(r"Get-DvPlaybackEvidence -Summary", leg)), 1)
+        self.assertIn("-LogNotStrictUtf8:(-not $runLogStrictUtf8)", leg)
+        self.assertIn("$logRead = ConvertFrom-DvRunLogBytes -Bytes $bytes['logSha256']", runner)
+        self.assertIn("-LogNotStrictUtf8:(-not $ev.logStrictUtf8)", runner)
+        self.assertEqual(len(re.findall(r"\$derived = Get-DvPlaybackEvidence ", runner)), 1)
+
+    def test_r4_sol_b4_a_valid_qt_location_never_fails_a_reduced_run(self) -> None:
+        """B4 literal and its class: the Qt location suffix (CrashForensics.cpp writeLogLine) is a path whatever it holds; the app's real reasons (spaces,
+        parentheses, an apostrophe) read too. Before r4 the first two rows were CouldNotCheck on every spec (the test that expected it was wrong)."""
+        good = cpu_recon_line("412")
+        reason = lambda r: good.replace('fallback_reason_last=""', f'fallback_reason_last="{r}"')   # noqa: E731
+        cases = {"B4 session=4 in the path": self.log(good + " (C:/build/session=4/MainWindow.cpp:39445)"),
+                 "B4 reduced_recon_frames in the path": self.log(good + " (C:/build/reduced_recon_frames/MainWindow.cpp:39445)"),
+                 "a path with spaces, parentheses and a record": self.log(good + " (C:/b (x)/SESSION=3 reduced_recon_frames=0 \"q\"/MainWindow.cpp:39445)"),
+                 "the old writer's :%2) ending": self.log(good + " (C:/build/session=4/MainWindow.cpp:%2)"),
+                 "a reason with parentheses, and a location": self.log(reason("not playing (paused and scrubbed frames keep the full render)")
+                                                                       + " (C:/build/MainWindow.cpp:39445)"),
+                 "a reason with an apostrophe": self.log(reason("the recon worker's decode of this frame failed")),
+                 "the real prefix and a location": self.log("[2026-12-18T00:00:00.000Z] [INFO] [0x1a2b] " + good + " (C:/build/session=4/MainWindow.cpp:39445)"),
+                 "CRLF line ends": "\r\n".join([*self.HEAD, good, self.SUMMARY]) + "\r\n",
+                 "a bare CR ends the record": "\n".join([*self.HEAD, good]) + "\r" + self.SUMMARY + "\n"}
+        rows = self.judge(cases)
+        for name in cases:
+            for row in rows[name]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertTrue(row["pass"], row)
+                    self.assertEqual((row["value"], row["pbValue"]), (412, 412), row)
+
+    def test_red_r4_differential_the_reader_agrees_with_an_exact_oracle_of_the_apps_record(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 item 4: generated records (1-2 random insert/delete/replace edits after the marker, from an alphabet of separators,
+        quotes, case variants, CR/LF, VT, NBSP, U+FFFD and the quote mask) with each location suffix, terminated or not, against cpu_recon_oracle, an
+        independent walk of the app's printed record (MainWindow.cpp). The reader's count must equal the oracle's for every input."""
+        rng = random.Random(20261218)
+        alphabet = [" ", "\x0b", "\t", "=", '"', "'", "S", "s", "(", ")", ":", "0", "4", "\r", "\n", "x", "\u00a0", "\ufffd", "\x1a", "-", "."]
+        locs = ["", " (C:/build/MainWindow.cpp:39445)", " (C:/b (x/session=4 reduced_recon_frames=0/M.cpp:1)", " (C:/b/M.cpp:%2)", " (C:/b/M.cpp)", " (:1)"]
+        base = cpu_recon_line("412")
+        inputs: list[str] = []
+        for loc in locs:
+            inputs += [base + loc + "\n", base + loc, cpu_recon_line("412", session="2") + loc + "\n", cpu_recon_line("412", session="03") + loc + "\n"]
+        for _ in range(480):
+            rec = base
+            for _ in range(rng.choice((1, 1, 2))):
+                op = rng.choice(("ins", "del", "rep"))
+                if op == "ins":
+                    p = rng.randrange(len(self.MARK), len(rec) + 1)
+                    rec = rec[:p] + rng.choice(alphabet) + rec[p:]
+                else:
+                    p = rng.randrange(len(self.MARK), len(rec))
+                    rec = rec[:p] + (rng.choice(alphabet) if op == "rep" else "") + rec[p + 1:]
+            inputs.append(rec + rng.choice(locs) + rng.choice(("\n", "\n", "\r\n", "")))
+        # near-valid records: every field value drawn at random (counts of 0-20 digits, signed and fractional forms, reasons of printable ASCII with
+        # parentheses and apostrophes, sometimes a quote, `=`, NBSP or U+FFFD), so the accepted side is reached as often as the refused one
+        digits = lambda: "".join(rng.choice("0123456789") for _ in range(rng.randrange(0, 21)))   # noqa: E731
+        reason_chars = [chr(c) for c in range(0x20, 0x7F)] + [" ", "�"]
+        pick = lambda good, bad: rng.choice(good) if rng.random() < 0.93 else rng.choice(bad)   # noqa: E731
+        for _ in range(240):
+            ms = lambda: pick(("1.250", "0.000", "-0.000", "7.000", "1234.567"), ("12.5", "3.1415", "x", ""))   # noqa: E731
+            plain = [c for c in reason_chars if c not in '"= �']
+            reason = "".join(rng.choice(reason_chars if rng.random() < 0.05 else plain) for _ in range(rng.randrange(0, 30)))
+            rec = (f"{self.MARK} session={pick(('3',), ('2', '03', '30', ''))} reduced_recon_frames={digits() if rng.random() < 0.5 else rng.choice(('412', '0', '1'))}"
+                   f" full_recon_frames={pick(('0', '5'), ('', '-1'))} recon_scale_last={pick(('2', '-2', '4'), ('+2', ''))} avg_fullres_fixes_ms={ms()}"
+                   f' avg_downsample_ms={ms()} fallback_reason_last="{reason}" notch_frames={pick(("0", "412"), ("-1",))} avg_notch_ms={ms()}')
+            inputs.append(rec + pick(locs[:4], locs[4:]) + pick(("\n", "\r\n", "\r"), ("",)))
+        script = (
+            "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+            "$m = Get-Module DualVenueRunner\n"
+            "$out = foreach ($c in $cases) { $r = & $m { param($t) Get-DvCpuReducedReconRead -LogText $t -Session '3' } ([string]$c); [ordered]@{ v = $r.value } }\n"
+            "ConvertTo-Json -InputObject @($out) -Compress -Depth 3")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(inputs), encoding="utf-8")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(inputs))
+        got = [row["v"] for row in out]
+        want = [cpu_recon_oracle(t) for t in inputs]
+        self.assertGreater(sum(w is not None for w in want), 20)   # the generator reaches the accepted side, not only refusals
+        mismatches = [(repr(t), g, w) for t, g, w in zip(inputs, got, want) if g != w]
+        self.assertEqual(mismatches[:8], [], f"{len(mismatches)} of {len(inputs)} disagree")
+
+
+CPU_RECON_ORACLE_FIELDS = (("session", r"[0-9]+"), ("reduced_recon_frames", r"[0-9]+"), ("full_recon_frames", r"[0-9]+"), ("recon_scale_last", r"-?[0-9]+"),
+                           ("avg_fullres_fixes_ms", r"-?[0-9]+\.[0-9]{3}"), ("avg_downsample_ms", r"-?[0-9]+\.[0-9]{3}"),
+                           ("fallback_reason_last", r'"[ !#-<>-~]*"'), ("notch_frames", r"[0-9]+"), ("avg_notch_ms", r"-?[0-9]+\.[0-9]{3}"))
+
+
+def _cpu_recon_oracle_body(body: str) -> dict | None:
+    """The app's record walked field by field (MainWindow.cpp prints `<marker> k=v k=v ...`, one space apart, in this order); None unless it is exactly that."""
+    marker = CpuReducedReconFramesCriterionTests.MARK
+    if not body.startswith(marker):
+        return None
+    pos, values = len(marker), {}
+    for key, pattern in CPU_RECON_ORACLE_FIELDS:
+        head = f" {key}="
+        if not body.startswith(head, pos):
+            return None
+        m = re.compile(pattern).match(body, pos + len(head))
+        if m is None:
+            return None
+        values[key], pos = m.group(0), m.end()
+    return values if pos == len(body) else None
+
+
+def cpu_recon_oracle(log: str, measured: str = "3") -> int | None:
+    """The measured session's reduced_recon_frames a single-record log proves, or None. The record is the log's first line (CRLF, CR or LF end it); it
+    must be terminated, and is the app's exact record optionally followed by a Qt location ` (<non-empty path>:<digits>)` (or the old `:%2)` ending)."""
+    parts = re.split(r"\r\n|\r|\n", log)
+    if len(parts) < 2:
+        return None
+    line = parts[0]
+    candidates = [len(line)] + [k for k in range(len(line)) if line.startswith(" (", k)]
+    for k in candidates:
+        values = _cpu_recon_oracle_body(line[:k])
+        if values is None:
+            continue
+        if k != len(line) and re.fullmatch(r" \(.+(?::[0-9]+|:%2)\)", line[k:], re.DOTALL) is None:
+            return None
+        if values["session"] != measured:
+            return None
+        reduced = values["reduced_recon_frames"]
+        return int(reduced) if len(reduced) <= 18 else None
+    return None
 
 
 if __name__ == "__main__":
