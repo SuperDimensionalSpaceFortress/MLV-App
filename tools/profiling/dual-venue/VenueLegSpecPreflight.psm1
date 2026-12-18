@@ -80,6 +80,17 @@ public static class VenueLegSpecNative {
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
     }
+    // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5, DualVenueRunner.psm1 Get-DvLegSetPlan): File.ReadAllBytes's read (the same open: FileShare.Read), answering the
+    // file identity of the very handle the bytes came through ("" off Windows), so the leg-set planner's judgment names the file it read, not one sampled by another open.
+    public static byte[] ReadWithIdentity(string path, out string identity) {
+        identity = "";
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { identity = HandleKey(fs.SafeFileHandle, path); }
+            MemoryStream ms = new MemoryStream();
+            fs.CopyTo(ms);
+            return ms.ToArray();
+        }
+    }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {

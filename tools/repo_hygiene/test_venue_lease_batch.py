@@ -10155,6 +10155,128 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             self.assertEqual(row["writer"], oracle[s], f"oracle vs the leg's own conversion: {s!r} {row}")
             self.assertEqual(row["census"], oracle[s], f"census vs oracle: {s!r} {row}")
 
+    def test_vcsse1_r6_p9_a5_the_accepted_identity_must_be_the_judged_one(self) -> None:
+        """r6 (pass 9 A5, introduced blocker): the first-seen record (the alias check) and the accepted identity were both sampled OUTSIDE the judging reads, so A at the
+        path for the alias check, a byte-identical B there for the shape and budget reads, then A put back before the acceptance compared A with A and the census searched
+        for A while B (the file judged) sat under a copy name. The acceptance now also compares the identity every judging read answered from its own handle
+        ($script:JudgedInputIds, keyed by the spelled path): reads that disagree, or a judged identity that is not the accepted one, are refused before any claim."""
+        text = RUNNER.read_text(encoding="utf-8")
+        start = "foreach ($g in $script:guardedInputs) {\n    $acc = $null"
+        self.assertIn(start, text)
+        block = start + text.split(start, 1)[1].split("# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names this plan's legs can write", 1)[0]
+        spec = self.case / "r6a5-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+
+        def run(seen: str, judged: list, now: str, kind: str = "spec", table: bool = True) -> str:
+            ids = ""
+            if table:
+                ids = "$script:JudgedInputIds = [hashtable]::new([StringComparer]::Ordinal)\n"
+                if judged:
+                    ids += f"$script:JudgedInputIds['{psq(spec)}'] = [System.Collections.Generic.List[string]]::new(); " + "; ".join(f"$script:JudgedInputIds['{psq(spec)}'].Add('{j}')" for j in judged) + "\n"
+            script = ("function Get-PhysicalPath([string]$p) { 'C:\\case\\' + [IO.Path]::GetFileName($p) }; function Get-FileIdentity([string]$p) { [pscustomobject]@{ key = '" + now + "'; links = 1 } }\n"
+                      "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }; function Stop-InputIsOutput($h) { throw ('STOP ' + $h.kind + ' ' + $h.code) }\n"
+                      "$script:FirstSeenInputIds = [hashtable]::new([StringComparer]::Ordinal)" + (f"; $script:FirstSeenInputIds['{psq(spec)}'] = '{seen}'" if seen else "") + "\n"
+                      + ids +
+                      f"$script:guardedInputs = @([pscustomobject]@{{ kind = '{kind}'; item = 0; path = '{psq(spec)}' }})\n"
+                      "$blk = '" + block.replace("'", "''") + "'\n"
+                      "try { . ([scriptblock]::Create($blk)); 'OK ' + $script:guardedInputs[0].accepted.key } catch { $_.Exception.Message }\n")
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout.strip().splitlines()[-1].strip()
+
+        # the finding's input: the alias check saw A, both judging reads read B, A is back at the path when accepted
+        self.assertEqual(run("A", ["B"], "A"), "STOP spec", "the accepted identity A is not the judged B")
+        # the two judging reads read through two different files
+        self.assertEqual(run("A", ["A", "B"], "A"), "STOP spec", "the judging reads disagree")
+        self.assertEqual(run("", ["A", "B"], "A", kind="plan"), "STOP plan", "the plan's judging reads disagree")
+        # one judged file, accepted as it was judged: unchanged
+        self.assertEqual(run("A", ["A"], "A"), "OK A")
+        self.assertEqual(run("", ["A"], "A"), "OK A")
+        # a judged spec or plan with no identity record is refused on Windows (every judging read there answers one), never accepted unchecked
+        self.assertEqual(run("A", [], "A"), "STOP spec" if os.name == "nt" else "OK A")
+        self.assertEqual(run("A", [], "A", kind="plan"), "STOP plan" if os.name == "nt" else "OK A")
+        # a staged build manifest is not read by a judging spec read: no record is required for it
+        self.assertEqual(run("A", [], "A", kind="build"), "OK A")
+        # with no table (a body lifted alone) nothing changes
+        self.assertEqual(run("A", [], "A", table=False), "OK A")
+        self.assertIn("$script:JudgedInputIds = [hashtable]::new([StringComparer]::Ordinal)", text)
+
+    @unittest.skipUnless(os.name == "nt", "file identities are a kernel32 query")
+    def test_vcsse1_r6_p9_a5_the_bounded_read_answers_its_handles_identity(self) -> None:
+        """r6 (pass 9 A5): Read-SpecBytesWithin called the native overload that discarded the read handle's identity. It now answers it (identity): a hard link to the
+        same file answers the same identity, a byte-identical copy a different one, and Add-JudgedInputId keeps every distinct identity a judging read answered per spelled path."""
+        d = self.case / "r6a5-read"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir()
+        a = d / "fx-a.json"
+        a.write_text('{"legId":"fx-a"}', encoding="utf-8")
+        link = d / "fx-a-link.json"
+        os.link(a, link)
+        b = d / "fx-b.json"
+        b.write_bytes(a.read_bytes())
+        script = (f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking\n"
+                  f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in @('Read-SpecBytesWithin', 'Add-JudgedInputId')) { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  f"$ra = Read-SpecBytesWithin '{psq(a)}' 30; $rl = Read-SpecBytesWithin '{psq(link)}' 30; $rb = Read-SpecBytesWithin '{psq(b)}' 30\n"
+                  "$script:JudgedInputIds = [hashtable]::new([StringComparer]::Ordinal)\n"
+                  f"$p = '{psq(a)}'; Add-JudgedInputId $p $ra.identity; Add-JudgedInputId $p $rl.identity; $one = @($script:JudgedInputIds[$p]).Count; Add-JudgedInputId $p $rb.identity; Add-JudgedInputId $p ''\n"
+                  "@{ a = [string]$ra.identity; l = [string]$rl.identity; b = [string]$rb.identity; state = $ra.state; one = $one; two = @($script:JudgedInputIds[$p]).Count; keys = $script:JudgedInputIds.Count } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(got["state"], "OK", got)
+        self.assertRegex(got["a"], r"^[0-9a-f]{8}:[0-9a-f]{16}\Z", got)
+        self.assertEqual(got["a"], got["l"], "a hard link is the same file")
+        self.assertNotEqual(got["a"], got["b"], "a byte-identical copy is another file")
+        self.assertEqual(got["one"], 1, got)
+        self.assertEqual(got["two"], 2, got)
+        self.assertEqual(got["keys"], 1, got)
+
+    def test_vcsse1_r6_p9_a5_the_content_guard_rereads_the_accepted_file(self) -> None:
+        """r6 (pass 9 A5 sibling: the content guard's re-reads after the acceptance, Get-InputContentRefusal): a byte-identical file swapped in at the path passed the sha256
+        comparison, so the guard judged a file that was not the accepted one. Both re-reads (the -LegPlan route through Get-LegSpecRefusal, which now answers its read's identity
+        as a fourth element, and the scalar route's Read-SpecBytesWithin) refuse SPEC_CHANGED_AFTER_PREFLIGHT when the handle they read through is not the accepted identity."""
+        text = RUNNER.read_text(encoding="utf-8")
+        g = text.split("function Get-LegSpecRefusal(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("return '', '', [string]$rf.sha256, [string]$specRead.identity", g)
+        f = text.split("function Get-InputContentRefusal", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("if ($g.accepted -and [string]$sr[3] -and [string]$sr[3] -cne [string]$g.accepted.key) {", f)
+        self.assertIn("if ($g.accepted -and $specRead.identity -and [string]$specRead.identity -cne [string]$g.accepted.key) {", f)
+        line = [ln.strip() for ln in f.splitlines() if ln.strip().startswith("if ($g.accepted -and $specRead.identity")][0]
+        script = ("$g = [pscustomobject]@{ item = 3; path = 'C:\\case\\fx.json'; accepted = [pscustomobject]@{ key = 'A' } }\n"
+                  "$sb = [scriptblock]::Create('" + line.replace("'", "''") + "')\n"
+                  "$rows = foreach ($id in @('A', 'B', '')) { $specRead = [pscustomobject]@{ identity = $id }; $hit = & $sb; [pscustomobject]@{ id = $id; code = $(if ($hit) { [string]$hit.code } else { '' }) } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        got = {row["id"]: row["code"] for row in self._pwsh_json(script)}
+        self.assertEqual(got, {"A": "", "B": "SPEC_CHANGED_AFTER_PREFLIGHT", "": ""}, got)
+
+    def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
+        """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read
+        through, under the path as spelled: the shape check (Get-LegSpecRefusal, Get-ScalarLegShapeRefusal), the export budget read, the leg-id read, the plan read and the
+        leg-set planner (its entry carries specIdentity, which the -LegSet loop records). The planner's own read answers that identity on Windows."""
+        text = RUNNER.read_text(encoding="utf-8")
+        body = lambda name: text.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("[VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id)", body("Read-SpecBytesWithin"))
+        self.assertIn("identity = [string]$id", body("Read-SpecBytesWithin"))
+        for name in ("Get-LegSpecRefusal", "Get-ExportBudgetRefusal", "Get-ScalarLegShapeRefusal", "Get-LegSpecId"):
+            self.assertIn("Add-JudgedInputId $Path $specRead.identity", body(name), name)
+        self.assertIn("Add-JudgedInputId $planPath $planRead.identity", text)
+        self.assertIn("Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)", text)
+        self.assertIn("'Add-JudgedInputId')", text.split("$script:GuardWorkerFunctions = @(", 1)[1].split("\n$", 1)[0])
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertIn("$specBytes = $nativeReader::ReadWithIdentity($full, [ref]$specIdentity)", runner, "the planner's read keeps its handle's identity")
+        self.assertIn("specIdentity = $c.specIdentity", runner)
+        if os.name != "nt":
+            return
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking; Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -DisableNameChecking\n"
+                  f"$p = Get-DvLegSetPlan -LegSetPath '{psq(DV / 'legsets' / 'display-matrix.json')}' -Repeats 1\n"
+                  "@{ n = @($p.plan).Count; sha = @($p.plan | ForEach-Object { [string]$_.specSha256 }); ids = @($p.plan | ForEach-Object { [string]$_.specIdentity }) } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertGreater(got["n"], 0, got)
+        for s in got["sha"]:
+            self.assertRegex(s, r"^[0-9a-f]{64}\Z", got)
+        for i in got["ids"]:
+            self.assertRegex(i, r"^[0-9a-f]{8}:[0-9a-f]{16}\Z", got)
+
     def test_vcsse1_r4_p8_a7_every_leaf_pattern_call_spells_the_sheet_copy_switch(self) -> None:
         """r4 (pass 8 A7, introduced major): the default strip folder's call omitted -SheetCopy, so a caller's $PSDefaultParameterValues['Get-VenueSheetStripLeafPattern:SheetCopy']
         gave it sheet names and refused a non-output. Every call in the runner and the chain spells the switch; and the default-folder call is not affected by the ambient value."""

@@ -617,6 +617,8 @@ $script:AcceptedCensusOff = $false   # (r5 pass 9 A3: set only around a -LegSet'
 # (r3, pass 6 A4: the input's path AS SPELLED -> the file identity Get-RunDirOutputRefusal first saw there; pass 7 A1, A2: keyed by the spelled path, ordinal, never the resolved
 # path case-folded: a junction retargeted after the first check keeps its record, and two case-distinct files in a case-sensitive folder keep two)
 $script:FirstSeenInputIds = [hashtable]::new([StringComparer]::Ordinal)
+# (r6, pass 9 A5: the input's path AS SPELLED -> every file identity a JUDGING read answered from its own handle, Add-JudgedInputId; the acceptance compares it with the accepted one)
+$script:JudgedInputIds = [hashtable]::new([StringComparer]::Ordinal)
 
 function Remove-TrailingSeparator([string]$Path) {
     # r12 (adversary r12 A2): TrimEnd('\') turns the drive root C:\ into C:, which every file API reads as the drive's CURRENT directory, so a guard that listed a root zone looked at the
@@ -1267,7 +1269,7 @@ $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefu
     'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones',   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A3, A4, A5)
     'Get-GuardUtcNow', 'Get-GuardEndHit',   # r3 (pass 6 A1, pass 7 A4): Test-GuardAskRoom's UTC read of the absolute end; no read starts past it
     'Test-GuardReadStart', 'Select-GuardEndAnswer',   # r4 (pass 8 A4, A6): no zone or census read starts past the window; the sticky answers outrank the end hit
-    'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
+    'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256', 'Add-JudgedInputId')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
@@ -1664,12 +1666,15 @@ function Get-InputContentRefusal {
                 if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { return $noAnswerHit }
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
+                # r6 (pass 9 A5 sibling): byte-identical bytes from ANOTHER file are not the accepted file's (the census protects the accepted identity, not this one)
+                if ($g.accepted -and [string]$sr[3] -and [string]$sr[3] -cne [string]$g.accepted.key) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) was read through file identity $($sr[3]), not the accepted $($g.accepted.key): another file now sits at its path; no lease is spent on a file the checks did not judge" } }
             } elseif ($g.specSha256) {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
                 if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
                 if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_READ_FAILED'; why = "the leg spec $($g.path) could not be read again after the preflight ($($specRead.error -replace '\s+', ' ')), so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" } }
                 $nowSha = Get-BytesSha256 $specRead.bytes
                 if ($nowSha -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $nowSha, judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
+                if ($g.accepted -and $specRead.identity -and [string]$specRead.identity -cne [string]$g.accepted.key) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) was read through file identity $($specRead.identity), not the accepted $($g.accepted.key): another file now sits at its path; no lease is spent on a file the checks did not judge" } }   # r6 (pass 9 A5 sibling)
             }
         } elseif ($g.kind -ceq 'build') {
             # adversary r1 A2, r2 A1: this guard runs between the claim grant and the keeper's start, so it must end inside $ClaimTtlSec less $ClaimRenewSec of the grant or the claim is let go
@@ -1748,7 +1753,7 @@ function Resolve-LegSpecPath([string]$Ref, [string]$BesideDir) {
 
 function Get-LegSpecId([string]$Path) {
     # r19 (sol r18 B2 sibling sweep): a bounded read (no answer before -DeadlineUtc names the leg by its file, as an unreadable spec always did; the spec's content was judged already)
-    $legId = try { $specRead = Read-SpecBytesWithin $Path (Get-SpecReadBoundSec); if ($specRead.state -cne 'OK') { '' } else { [string](([IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specRead.bytes), $true).ReadToEnd() | ConvertFrom-Json).legId) } } catch { '' }
+    $legId = try { $specRead = Read-SpecBytesWithin $Path (Get-SpecReadBoundSec); Add-JudgedInputId $Path $specRead.identity; if ($specRead.state -cne 'OK') { '' } else { [string](([IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specRead.bytes), $true).ReadToEnd() | ConvertFrom-Json).legId) } } catch { '' }
     # \z, not $: '$' also matches before a final LF, which would ride into the leg name and then into file names (sol r3 A3)
     if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\z') { $legId = [IO.Path]::GetFileNameWithoutExtension($Path) }
     $legId
@@ -1834,8 +1839,20 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the very handle the bytes were read through ('' off Windows), so a caller records the file it
+    # JUDGED (Add-JudgedInputId), never one sampled by another open before or after the read
+    $id = $null
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+}
+
+function Add-JudgedInputId([string]$Path, [string]$Identity) {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): every distinct file identity a judging read answered for an input, under the path AS SPELLED (ordinal, as
+    # $script:FirstSeenInputIds). The acceptance refuses reads that disagree and a judged identity that is not the accepted one. No table (a guard worker, a body lifted alone),
+    # no path or no identity (off Windows) records nothing.
+    if ($script:JudgedInputIds -isnot [hashtable] -or -not $Path -or -not $Identity) { return }
+    if (-not $script:JudgedInputIds.ContainsKey($Path)) { $script:JudgedInputIds[$Path] = [System.Collections.Generic.List[string]]::new() }
+    if (-not $script:JudgedInputIds[$Path].Contains($Identity)) { $script:JudgedInputIds[$Path].Add($Identity) }
 }
 
 function Get-BytesSha256([byte[]]$Bytes) {
@@ -1859,7 +1876,8 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # SPEC_READ_TIMEOUT, never a read that holds the batch past its deadline. A read that threw stays what it was (not a JSON object).
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
     $specRead = Read-SpecBytesWithin $Path $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
-    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
+    Add-JudgedInputId $Path $specRead.identity   # r6 (pass 9 A5): the file these bytes came from
+    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT',"'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the judging moved to VenueLegSpecPreflight.psm1 (Get-VenueLegSpecRefusal), the ONE predicate Invoke-VenueChain.ps1 and this script's scalar
     # route (Get-ScalarLegShapeRefusal) call too: not one JSON object; R2-NARROW-1 r2 (adversary-7c5bfe86.json A7) a legType the strict reader cannot type ('unknown': the shape check
@@ -1871,7 +1889,8 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r20: and the third element of a '' answer, so the content guard compares THESE bytes with the judged ones (one read, after master's own typed refusals)
     if ($rf.judged -and $script:SpecShapeSha256 -is [hashtable]) { $script:SpecShapeSha256[(Get-SpecDigestKey $Path)] = [string]$rf.sha256 }   # (R9-R2 A3: keyed by the file's canonical name)
     if ($rf.code) { return [string]$rf.code, [string]$rf.message }
-    return '', '', [string]$rf.sha256
+    # (r6, pass 9 A5 sibling: and the identity of the file these bytes came from, so the content guard knows the bytes it compared are the accepted file's)
+    return '', '', [string]$rf.sha256, [string]$specRead.identity
 }
 
 function Get-ExportBudgetRefusal([string]$Path) {
@@ -1891,6 +1910,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
         if ($ExportBudgetSpecReadFault) { throw [IO.IOException]::new("EXPORT_BUDGET_SPEC_READ_FAULT seam: the process cannot access the file '$Path' because it is being used by another process") }
         $readBound = Get-SpecReadBoundSec
         $specRead = Read-SpecBytesWithin $Path $readBound ($ExportBudgetSpecReadDelaySec * 1000)
+        Add-JudgedInputId $Path $specRead.identity   # r6 (pass 9 A5): the file the budget judged
         if ($specRead.state -ceq 'TIMEOUT') { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight's read of the leg spec did not answer within $([Math]::Round([Math]::Max(0.0, $readBound), 1)) s (the time left before -DeadlineUtc, less 2 s, under a 120 s cap), so its job budget is unchecked; no claim or lease is taken on it" }
         if ($specRead.state -cne 'OK') { throw [IO.IOException]::new([string]$specRead.error) }
         $specBytes = [byte[]]$specRead.bytes
@@ -1968,6 +1988,7 @@ function Get-ScalarLegShapeRefusal([string]$Path, [string]$LegBackend = $Backend
     # r19 (sol r18 B2 sibling :1421): a bounded read (Read-SpecBytesWithin); no answer before -DeadlineUtc is the typed SPEC_READ_TIMEOUT (its caller stops on the code itself)
     if ($script:SpecShapeSha256 -is [hashtable]) { [void]$script:SpecShapeSha256.Remove((Get-SpecDigestKey $Path)) }   # BATCH-3 r9 (adversary pass 11 A2): only THIS read may answer for the path (a read that fails leaves no digest)
     $specRead = Read-SpecBytesWithin $Path (Get-SpecReadBoundSec)
+    Add-JudgedInputId $Path $specRead.identity   # r6 (pass 9 A5): the file the shape check judged
     if ($specRead.state -ceq 'TIMEOUT') { return "SPEC_READ_TIMEOUT '$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc; no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return "the leg spec is not valid JSON (it could not be read: $($specRead.error -replace '\s+', ' '))" }
     # r19 (sol r18 B1 sibling): the bytes this shape check judged. DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): recorded BEFORE the parse, so the
@@ -2001,6 +2022,7 @@ if ($legPlanMode) {
         if ($outputRefusal) { Stop-PlanRefused (Get-OutputRefusalCode 'LEG_PLAN_IS_RUN_OUTPUT') 0 "the plan file $outputRefusal" }
         # r19 (sol r18 B2 sibling sweep): the plan's read is bounded by the room before -DeadlineUtc too; no answer in it is the typed LEG_PLAN_UNREADABLE, never a read past the deadline
         $planRead = Read-SpecBytesWithin $planPath (Get-SpecReadBoundSec)
+        Add-JudgedInputId $planPath $planRead.identity   # r6 (pass 9 A5): the plan file these bytes came from
         if ($planRead.state -ceq 'TIMEOUT') { Stop-PlanRefused 'LEG_PLAN_UNREADABLE' 0 "'$planPath' could not be read within the time left before -DeadlineUtc" }
         $doc = try { if ($planRead.state -cne 'OK') { throw [string]$planRead.error }; [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$planRead.bytes), $true).ReadToEnd() | ConvertFrom-Json -NoEnumerate } catch { Stop-PlanRefused 'LEG_PLAN_UNREADABLE' 0 "'$planPath' is not JSON: $($_.Exception.Message)" }
         # Dot B1: the entries are kept exactly as written, nulls included, so each is shape-checked at its ORIGINAL position below. Nothing here filters, unrolls or wraps them.
@@ -2083,6 +2105,7 @@ if ($legPlanMode) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
     foreach ($e in $sp.plan) {
+        Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)   # r6 (pass 9 A5): the file the leg-set planner judged (its own read's handle)
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r19 (sol r18 B2 sibling): the read's own typed code (r2 A4: with the planner's hash, as the other -LegSet refusals)
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): the planner comparison comes BEFORE the shape and budget verdicts, so bytes that changed after
@@ -2184,6 +2207,19 @@ foreach ($g in $script:guardedInputs) {
     $seenKey = $(if ($script:FirstSeenInputIds -is [hashtable] -and $script:FirstSeenInputIds.ContainsKey([string]$g.path)) { $script:FirstSeenInputIds[[string]$g.path] } else { $null })
     if ($null -ne $seenKey -and [string]$seenKey -cne [string]$acc.key) {
         Stop-InputIsOutput ([pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' is no longer the file its alias check saw (file identity $seenKey then, $($acc.key) now): the file the checks judged may still sit under a name this run writes, so it is refused; nothing was claimed" })
+    }
+    # r6 (pass 9 A5): the first-seen record and the acceptance above are both sampled OUTSIDE the judging reads, so A at the path for the alias check, a byte-identical B
+    # there for the shape and budget reads, then A put back compared A with A, and the census searched for A while B (the file judged) sat under a copy name. Every judging
+    # read answered the identity of the handle it read through (Add-JudgedInputId): reads that disagree, or a judged file that is not the accepted one, are refused here, before
+    # any claim; the census then searches for the identity that was judged. A spec or the plan with no judged identity on Windows (where every judging read answers one) is
+    # refused too (fail closed). A staged build manifest is read by no judging spec read (its digest binds it), so it needs no record.
+    if ($script:JudgedInputIds -is [hashtable] -and $g.kind -cne 'build') {
+        $judged = @($(if ($script:JudgedInputIds.ContainsKey([string]$g.path)) { $script:JudgedInputIds[[string]$g.path] }))
+        $judgedWhy = $null
+        if ($judged.Count -gt 1) { $judgedWhy = "'$($g.path)' was judged through more than one file (file identities $($judged -join ', ')): the reads that judged it did not read the same file, so it is refused; nothing was claimed" }
+        elseif ($judged.Count -eq 1 -and [string]$judged[0] -cne [string]$acc.key) { $judgedWhy = "'$($g.path)' is not the file its checks judged (file identity $($judged[0]) judged, $($acc.key) accepted): the judged file may sit under a name this run writes, so it is refused; nothing was claimed" }
+        elseif ($judged.Count -eq 0 -and $IsWindows) { $judgedWhy = "'$($g.path)' has no file identity from the reads that judged it, so the file judged cannot be told from the one accepted; it is refused; nothing was claimed" }
+        if ($judgedWhy) { Stop-InputIsOutput ([pscustomobject]@{ kind = $g.kind; item = $g.item; why = $judgedWhy }) }
     }
 }
 # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names this plan's legs can write, from each entry's JUDGED bytes (the leg's -ExpectSpecSha256 runs no other) and its backend;
