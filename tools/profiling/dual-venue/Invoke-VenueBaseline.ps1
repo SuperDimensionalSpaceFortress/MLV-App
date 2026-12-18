@@ -274,7 +274,7 @@ $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $script:RunDirResolved = $RunDir
 # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10, this script's sibling): each chain's transcript (<RunDir>\chain-<backend>.out.txt) is written AFTER that
 # chain ran, by a throwing WriteAllText, so a directory (or link or device) at that name lost every row and BASELINE_RESULT once the chain had run. It is refused here, before any
-# child or venue read: absent or a regular file only.
+# chain, hub-load sample or venue read (a -Fetch git child of the planning step above may already have run): absent or a regular file only. One made later costs only the copy.
 foreach ($b in $StandardBackends) {
     $tp = Join-Path $RunDir "chain-$b.out.txt"
     $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch { 'unreadable' }
@@ -341,7 +341,10 @@ function Invoke-BoundedChain([string]$Backend) {
     if ($timedOut) { $kill = Stop-ProcessConfirmed $p $startedAt }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
-    [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (adversary A10): the operator's copy is best-effort; the result below is read from the captured stdout, so a name that became a
+    # directory (or a read-only file) after the preflight never costs this chain's rows, the earlier chain's rows or BASELINE_RESULT
+    try { [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })) }
+    catch { try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err

@@ -412,29 +412,53 @@ if (-not $planDeadlineHit) {
 # name and clears it (it holds no spec), and opening it later threw before any verdict or CHAIN_RESULT (a probe's), or lost the transcript of a leg that ran anyway (a leg's).
 # A name that is a directory, a link or a device, or whose kind cannot be read, is judged HERE, before any probe, claim or leg: every leg NOT_RUN TRANSCRIPT_PATH_REFUSED,
 # exit 2, and the CHAIN_RESULT line. A name made after this check is the same typed stop at the probe's open (Invoke-QuietProbe).
-function Get-TranscriptPathRefusal([string]$Path) {
-    # '' for an absent name or a regular file; else 'path=<p> kind=directory|link|device|unreadable'
-    $a = try { [IO.File]::GetAttributes($Path) } catch [IO.FileNotFoundException] { return '' } catch [IO.DirectoryNotFoundException] { return '' } catch { return "path=$Path kind=unreadable" }
-    if ($a -band [IO.FileAttributes]::Directory) { return "path=$Path kind=directory" }
-    if ($a -band [IO.FileAttributes]::ReparsePoint) { return "path=$Path kind=link" }
-    if ($a -band [IO.FileAttributes]::Device) { return "path=$Path kind=device" }
-    ''
+$transcriptKindScript = {
+    # one 'path=<p> kind=directory|link|device|unreadable' line per name that is neither absent nor a regular file
+    param([string[]]$Paths)
+    foreach ($p in $Paths) {
+        $k = ''
+        try {
+            $a = [IO.File]::GetAttributes($p)
+            $k = $(if ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+        } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { $k = 'unreadable' }
+        if ($k) { "path=$p kind=$k" }
+    }
+}
+function Get-TranscriptPathRefusal([string]$Path) { [string](@(& $script:transcriptKindScript ([string[]]@($Path))) -join ', ') }
+function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$BoundSec) {
+    # r1 adversary A7: the kinds are read on a worker, waited for at most -BoundSec (the census's bound: what is left before -DeadlineUtc, 30 s cap); $null when it did not
+    # answer in time (the worker is abandoned, never joined: a stalled -RunDir share cannot hold the chain past its deadline)
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths)
+    $h = $ps.BeginInvoke()
+    if (-not $h.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Max(0.0, $BoundSec)))) { [void]$ps.BeginStop($null, $null); return $null }
+    $r = [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ })
+    $ps.Dispose()
+    , $r
 }
 $transcriptRefusal = ''
 if (-not $planDeadlineHit) {
     $suppNames = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary)
-    $tNames = foreach ($pe in $plan) {
+    # (r1 adversary A1: gate.log, which every probe appends to by name, is the same class: a directory there is refused here too. A name that turns non-file later keeps the
+    # r10 pin rule: the probe runs with no gate log.)
+    $tNames = @('gate.log') + @(foreach ($pe in $plan) {
         "quiet-$($pe.name)-pre-claim.out.txt"; "quiet-$($pe.name)-under-claim.out.txt"; "leg-$($pe.name).out.txt"
         if ($suppNames -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$pe.spec) -Backend ([string]$pe.backend) -SpecText ([string]$pe.specText))) {
             "quiet-$($pe.name)-um-suppl-held.out.txt"; "quiet-$($pe.name)-um-suppl-after-leg.out.txt"; "leg-$($pe.name)-ultra-magnus-supplementary.out.txt"
         }
+    })
+    # (the sibling -ChainLog: a directory there threw at CHAIN_START's own append, before any CHAIN_RESULT. It is the same refusal, a link included (r1 adversary A2: the
+    # header's rule, absent or a regular file), and the log is then never written: the lines and CHAIN_RESULT go to stdout.)
+    $tPaths = @($tNames | ForEach-Object { Join-Path $RunDir $_ }) + @($(if ($chainLogSafe) { $chainLogFs }))
+    $tBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    $tRefused = Get-TranscriptRefusalsWithin $tPaths $tBound
+    if ($null -eq $tRefused) {
+        # no answer: the deadline's own (the fall-through, exit 3) when it bounded the wait, else fail closed
+        if ($tBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true; $tRefused = @() }
+        else { $chainLogSafe = $false; $tRefused = @("path=$RunDir kind=unreadable (the transcript names did not answer within 30 s)") }
     }
-    $tRefused = @($tNames | ForEach-Object { Get-TranscriptPathRefusal (Join-Path $RunDir $_) } | Where-Object { $_ })
-    # (the sibling -ChainLog: a directory there threw at CHAIN_START's own append, before any CHAIN_RESULT. It is the same refusal, and the log is then never written: the
-    # lines and CHAIN_RESULT go to stdout. A link to a file that is no judged spec stays allowed, as the identity guard above already decided.)
-    $clWhy = $(if ($chainLogSafe) { Get-TranscriptPathRefusal $chainLogFs } else { '' })
-    if ($clWhy -and $clWhy -notlike '* kind=link') { $chainLogSafe = $false; $tRefused += $clWhy }
-    $transcriptRefusal = $tRefused -join ', '
+    if ($chainLogSafe -and @($tRefused | Where-Object { $_.StartsWith("path=$chainLogFs kind=", [StringComparison]::Ordinal) }).Count -gt 0) { $chainLogSafe = $false }
+    $transcriptRefusal = @($tRefused) -join ', '
 }
 
 function Get-LegSpecRefusalLine([string[]]$StdoutLines, [object]$Leg) {
@@ -486,12 +510,14 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     # it, a denied ACL) stopped the chain before any probe ran. The transcript is opened the same way here, through the identity check, before the child: a failure throws now.
     # r6 (adversary pass 8 A1): and the handle is HELD across the probe and the transcript written through it, as the base's redirect held it, so a reader that opens the file
     # during the probe cannot fail a second open; a write that still fails is reported on stderr and never replaces the observed verdict.
-    $tx = Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys
-    if ($tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
-    elseif ($tx.state -cne 'OPEN') {
-        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: a name that cannot be opened (a directory made after the preflight, a denied ACL) is the typed TRANSCRIPT_PATH_REFUSED, before the
-        # child; it threw here, so the chain ended with no verdict and no CHAIN_RESULT
-        $why = Get-TranscriptPathRefusal $out
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1: a name that is no longer absent or a regular file (a directory or link made after the preflight), or that cannot be opened (a denied
+    # ACL), is the typed TRANSCRIPT_PATH_REFUSED, before the child; it threw here, so the chain ended with no verdict and no CHAIN_RESULT. (r1 adversary A4: the kind is judged
+    # BEFORE the open too: the open follows a link, so a link made after the preflight truncated its target and the probe ran.)
+    $why = Get-TranscriptPathRefusal $out
+    $tx = $(if ($why) { $null } else { Open-VenueChainOutput -Path $out -SpecKeys $script:chainSpecKeys })
+    if ($tx -and $tx.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT $($tx.reason): the output was not written" }
+    elseif (-not $tx -or $tx.state -cne 'OPEN') {
+        if (-not $why) { $why = Get-TranscriptPathRefusal $out }
         return [pscustomobject]@{ verdict = 'TRANSCRIPT_PATH_REFUSED'; code = 'none'; mean = $null; waitedSec = $null; out = $out
             reason = $(if ($why) { $why } else { "path=$out kind=unopenable error=$($tx.reason -replace '\s+', '_')" }) }
     }
@@ -672,6 +698,8 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         if ($TestSupplementaryCapSec -gt 0) { $capSec = $TestSupplementaryCapSec }   # offline test seam only (header): production passes none
         if ($capSec -lt 60 -and $TestSupplementaryCapSec -eq 0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec after the probe" $false; return }
         $sOut = Join-Path $RunDir "leg-$($Leg.name)-ultra-magnus-supplementary.out.txt"
+        $sWhy = Get-TranscriptPathRefusal $sOut   # r1 adversary A8: judged again just before the child, as the primary leg's
+        if ($sWhy) { Write-SuppSkip $Leg $Trigger 'TRANSCRIPT_PATH_REFUSED' $sWhy $true; return }
         $sArgs = @('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $suppVenue, '-LegSpec', $Leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $built.sha256)
         if ($Leg.backend) { $sArgs += @('-Backend', $Leg.backend) }
         $sArgs += @('-ExpectSpecSha256', [string]$Leg.specSha256)   # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: the supplementary child runs the planned bytes or nothing
@@ -735,7 +763,7 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 }
 
 $rateTable = $null
-if ($PreferQuietWindows) {
+if ($PreferQuietWindows -and -not $transcriptRefusal) {   # r1 adversary A6: a refused plan reads no gate logs (a malformed one threw before the refusal was published)
     $rt = Get-RateTable
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
@@ -775,7 +803,7 @@ foreach ($leg in $plan) {
         if ($pre.foreignFloor) { $legPreFF = $true; $legPreFFLine = $pre.foreignFloorLine }
         L "QUIET leg=$($leg.name) phase=pre-claim exit=$($pre.code) verdict=$($pre.verdict) mean=$(Format-Mean $pre.mean) waitedSec=$($pre.waitedSec)$(if ($pre.reason) { " reason=$($pre.reason)" }) (no claim held)"
         if ($pre.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'wait-venuequiet-usage' }; L "LEG $($leg.name) NOT_RUN USAGE reason=wait-venuequiet-usage"; break }
-        if ($pre.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $pre.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = $pre.reason; phase = 'pre-claim' }; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; break }
+        if ($pre.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $pre.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = $pre.reason; phase = 'pre-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($pre.reason) phase=pre-claim"; break }
         if ($pre.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $pre.verdict; $exitCode = $(if ($pre.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $pre.verdict; reason = 'phase=pre-claim' }; L "LEG $($leg.name) NOT_RUN $($pre.verdict) phase=pre-claim"; break }
         if ($pre.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $pre.reason 'pre-claim'; break }
         if ($pre.verdict -ceq 'VENUE_QUIET_UNKNOWN') {
@@ -831,7 +859,7 @@ foreach ($leg in $plan) {
             }
             Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting'
             if ($re.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN USAGE phase=under-claim"; break }
-            if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
+            if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
             if ($re.verdict -in @('GATE_UNREADABLE', 'HOST_MISMATCH')) { $stopReason = $re.verdict; $exitCode = $(if ($re.verdict -ceq 'GATE_UNREADABLE') { 4 } else { 5 }); Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN $($re.verdict) phase=under-claim"; break }
             if ($re.verdict -ceq 'VENUE_DRIVER_SCRIPT_MISSING') { Stop-DriverScriptMissing $leg $re.reason 'under-claim'; break }
             $legMissing = Get-VenueDriverScriptMissing -Path @($LegScript)
@@ -850,7 +878,10 @@ foreach ($leg in $plan) {
             }
             # (e) the leg
             $out = Join-Path $RunDir "leg-$($leg.name).out.txt"
-            $lArgs = @('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $BuildManifestSha256)
+            # r1 adversary A8: the leg's transcript name is judged again just before the child (a directory made there after the preflight lost the transcript of a leg that ran)
+            $legWhy = Get-TranscriptPathRefusal $out
+            if ($legWhy) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = $legWhy; phase = 'leg-launch' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $legWhy phase=leg-launch"; break }
+            $lArgs =@('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $SourceCommit, '-BuildManifestSha256', $BuildManifestSha256)
             if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3) + DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): the leg runs the bytes the planner
             # judged or nothing (Invoke-VenueLeg refuses DVE_LEG_SPEC_CHANGED before it generates or submits anything); every planned leg (set or -LegSpec) now carries its hash

@@ -272,6 +272,22 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8"))["reason"], "USAGE")
                 self.assertTrue((self.run_dir / f"chain-{b}.out.txt").is_dir())
 
+    def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
+        """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
+        away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""
+        wrap = self.case / "late-dir-chain.ps1"
+        wrap.write_text("$i = [Array]::IndexOf([string[]]$args, '-RunDir')\n"
+                        "New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path -Parent ([string]$args[$i + 1])) 'chain-cuda.out.txt') | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+        p = self.run_baseline()
+        self.assertTrue((self.run_dir / "chain-cuda.out.txt").is_dir(), p.stdout + p.stderr)
+        self.assertIn("chain transcript write failed for cuda", p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        self.assertEqual(len(self.chain_calls()), 2, "the cpu chain did not run after the cuda transcript was lost")
+        self.assertTrue((self.run_dir / "chain-cpu.out.txt").is_file())
+
     def test_whatif_default_venue_is_ultra_magnus(self) -> None:
         p = self.run_baseline("-WhatIf")
         self.assertIn("BASELINE_PLAN venue=ultra-magnus", p.stdout)

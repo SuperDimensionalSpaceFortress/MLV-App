@@ -737,15 +737,18 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
 
     # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10)
-    def assert_transcript_refused(self, r: subprocess.CompletedProcess, rd: Path, leaf: str, legs: int) -> dict:
+    def assert_transcript_refused(self, r: subprocess.CompletedProcess, rd: Path, leaf: str, legs: int, kind: str = "directory") -> dict:
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertNotIn("could not be written", r.stdout + r.stderr, "an unhandled throw, not the typed refusal")
         res = chain_result(r.stdout)
         self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["failed"], res["notRun"]), (2, "TRANSCRIPT_PATH_REFUSED", 0, 0, legs), res)
         self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "TRANSCRIPT_PATH_REFUSED")] * legs, res)
-        self.assertTrue(all(leaf in l["reason"] and "kind=directory" in l["reason"] for l in res["legs"]), res)
-        self.assertTrue(any(re.search(r" TRANSCRIPT_PATH_REFUSED path=.*" + re.escape(leaf) + " kind=directory", l) for l in r.stdout.splitlines()), r.stdout)
-        self.assertTrue((rd / leaf).is_dir(), "the squatting directory was touched")
+        self.assertTrue(all(leaf in l["reason"] and f"kind={kind}" in l["reason"] for l in res["legs"]), res)
+        # the CHAIN_STOP event and the LEG line both name the path (r1 adversary A15: the run-time stop too)
+        for tag in ("CHAIN_STOP", r"LEG \S+ NOT_RUN"):
+            self.assertTrue(any(re.search(tag + r" TRANSCRIPT_PATH_REFUSED path=.*" + re.escape(leaf) + f" kind={kind}", l) for l in r.stdout.splitlines()), r.stdout)
+        if kind == "directory":
+            self.assertTrue((rd / leaf).is_dir(), "the squatting directory was touched")
         self.assertEqual(self.leg_calls(), [], "a leg child launched")
         return res
 
@@ -754,7 +757,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         no CHAIN_RESULT. Every transcript name the chain opens (both probe phases and the leg's own, of every planned leg) is judged before any probe, claim or leg: a name that
         is anything but absent or a regular file is one typed TRANSCRIPT_PATH_REFUSED, every leg NOT_RUN, exit 2, and the CHAIN_RESULT line."""
         for leaf in ("quiet-01-fx-a-spec-pre-claim.out.txt", "quiet-01-fx-a-spec-under-claim.out.txt", "leg-01-fx-a-spec.out.txt", "quiet-02-fx-b-spec-pre-claim.out.txt",
-                     "leg-02-fx-b-spec.out.txt"):
+                     "leg-02-fx-b-spec.out.txt", "gate.log"):   # (r1 adversary A1: gate.log, appended to by name by every probe, is the same class)
             with self.subTest(leaf):
                 self.setUp()
                 rd = self.case / "lane-tdr1"
@@ -768,27 +771,63 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_tdr1_sibling_a_chainlog_that_is_a_directory_is_the_same_typed_refusal_on_stdout(self) -> None:
         """The sibling -ChainLog (default <RunDir>\\chain.log): a directory there threw at CHAIN_START's own append, exit 1 and no CHAIN_RESULT anywhere. It is the same refusal
         before any probe, and the lines and CHAIN_RESULT go to stdout only."""
-        rd = self.case / "lane-tdr1-chainlog"
-        (rd / "chain.log").mkdir(parents=True)
-        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
-        self.assert_transcript_refused(r, rd, "chain.log", 1)
-        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
-        self.assertFalse(self.claim_path.exists())
-        self.assertEqual(list((rd / "chain.log").iterdir()), [], "something was written inside the squatting directory")
+        with self.subTest("directory"):
+            rd = self.case / "lane-tdr1-chainlog"
+            (rd / "chain.log").mkdir(parents=True)
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            self.assert_transcript_refused(r, rd, "chain.log", 1)
+            self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+            self.assertFalse(self.claim_path.exists())
+            self.assertEqual(list((rd / "chain.log").iterdir()), [], "something was written inside the squatting directory")
+        with self.subTest("directory-with-a-malformed-rate-table-log"):
+            # r1 adversary A6: -PreferQuietWindows read the gate logs before the refusal was published, and a malformed one (month 13) threw: no CHAIN_RESULT
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-rate"
+            (rd / "chain.log").mkdir(parents=True)
+            prior = self.case / "prior.log"
+            prior.write_text("PROBE venue-quiet-probe-20261317T120000000Z bachelor samples=5 mean=5% state=QUIET\n", encoding="utf-8")
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(prior))
+            self.assert_transcript_refused(r, rd, "chain.log", 1)
+        with self.subTest("link-to-another-file"):
+            # r1 adversary A2: the header's rule is absent or a regular file; a -ChainLog link to a file that is no spec was exempted and appended through
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-link"
+            rd.mkdir(parents=True)
+            operator = rd / "operator.txt"
+            operator.write_text("keep", encoding="utf-8")
+            try:
+                os.symlink(operator, rd / "chain.log")
+            except OSError as e:
+                self.skipTest(f"this host cannot make a file symlink: {e}")
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            self.assert_transcript_refused(r, rd, "chain.log", 1, kind="link")
+            self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the chain log was appended through the link")
 
     def test_tdr1_a_transcript_directory_made_after_the_preflight_is_a_typed_stop_never_a_throw(self) -> None:
-        """The same class at run time: a directory made at the under-claim transcript name AFTER the preflight (here: by the pre-claim probe) fails the open before the child.
-        That is the typed TRANSCRIPT_PATH_REFUSED stop (the claim released, exit 2, CHAIN_RESULT), never an unhandled throw."""
-        rd = self.case / "lane-tdr1-late"
-        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
-        wrap = self.case / "late-dir-quiet.ps1"
-        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
-                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
-        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap)
-        res = self.assert_transcript_refused(r, rd, leaf, 1)
-        self.assertEqual(res["legs"][0].get("phase"), "under-claim", res)
-        self.assertEqual(len(self.quiet_calls()), 1, "only the pre-claim probe may have run\n" + r.stdout + r.stderr)
-        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+        """The same class at run time: a directory (or a link, r1 adversary A4) made at the under-claim transcript name AFTER the preflight (here: by the pre-claim probe) is judged
+        before the open and the child, and a directory made at the leg's own transcript name is judged before the leg child (r1 adversary A8). Each is the typed
+        TRANSCRIPT_PATH_REFUSED stop (the claim released, exit 2, CHAIN_STOP, CHAIN_RESULT), never an unhandled throw, a write through the link or a leg that loses its transcript."""
+        cases = (("quiet-01-fx-a-spec-under-claim.out.txt", "directory", "under-claim"), ("quiet-01-fx-a-spec-under-claim.out.txt", "link", "under-claim"),
+                 ("leg-01-fx-a-spec.out.txt", "directory", "leg-launch"))
+        for leaf, kind, phase in cases:
+            with self.subTest(f"{leaf}:{kind}"):
+                self.setUp()
+                rd = self.case / "lane-tdr1-late"
+                rd.mkdir(parents=True)
+                operator = rd / "operator.txt"
+                operator.write_text("keep", encoding="utf-8")
+                make = (f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null" if kind == "directory" else
+                        f"if (-not (Test-Path -LiteralPath '{rd / leaf}')) {{ New-Item -ItemType SymbolicLink -Path '{rd / leaf}' -Target '{operator}' | Out-Null }}")
+                wrap = self.case / "late-dir-quiet.ps1"
+                wrap.write_text(f"{make}\n& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap)
+                if kind == "link" and not (rd / leaf).is_symlink():
+                    self.skipTest("this host cannot make a file symlink")
+                res = self.assert_transcript_refused(r, rd, leaf, 1, kind=kind)
+                self.assertEqual(res["legs"][0].get("phase"), phase, res)
+                self.assertEqual(len(self.quiet_calls()), 1 if phase == "under-claim" else 2, "a probe ran after the name was refused\n" + r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "the claim was not released")
+                self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the open truncated or wrote the link's target")
 
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
