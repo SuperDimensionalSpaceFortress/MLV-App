@@ -706,7 +706,7 @@ PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenize
 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r2 pass 3 (adversary 3c2c703d A8): the functions Get-RunDirOutputRefusal calls that $script:GuardWorkerFunctions also names. A fixture that
 # builds the runner's guard worker (Invoke-InputGuard copies every listed function into the worker by name) must define them, or the worker cannot be built.
 VANISHED_NAME_WORKER_FUNCTIONS = ("'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', "
-                                  "'New-ListedScope', 'New-ListedAnchor', 'Test-AnchorThere'")
+                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing'")
 
 
 def psq(value: object) -> str:
@@ -12078,7 +12078,8 @@ class VanishedNameZoneTests(unittest.TestCase):
     refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
-            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Get-DirectoryAnchor", "New-ListedScope", "New-ListedAnchor", "Test-AnchorThere")
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Get-DirectoryAnchor", "New-ListedScope", "New-ListedAnchor", "Get-AnchorState",
+            "Get-HeldListing")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12139,8 +12140,12 @@ class VanishedNameZoneTests(unittest.TestCase):
                   "}\n"
                   "function Get-PhysicalPath([string]$Path) { Invoke-Seam 'physical' $Path; & $realPhys $Path }\n"
                   "function Get-FileIdentity([string]$Path) { Invoke-Seam 'identity' $Path; & $realId $Path }\n"
+                  # r4 (adversary af5c3aff A1): a listing is a HELD folder now (Get-HeldListing), so its 'list' seam fires right before the hold (a removal inside the hold
+                  # cannot happen: the folder and its parents are locked); a runner without Get-HeldListing (an older sha) keeps the seam on Get-ChildItem itself
+                  "$realHeld = ${function:Get-HeldListing}\n"
+                  "if ($realHeld) { function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) { Invoke-Seam 'list' $Path; & $realHeld @PSBoundParameters } }\n"
                   "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
-                  "    Invoke-Seam 'list' $LiteralPath; Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
+                  "    if (-not $realHeld) { Invoke-Seam 'list' $LiteralPath }; Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
                   + pre + call + post +
                   "$out | Add-Member fired $script:seam.fired\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $out))\n")
@@ -12319,16 +12324,15 @@ class VanishedNameZoneTests(unittest.TestCase):
         target = self._quiet_as_junction()
         quiet = self.run_dir / "quiet"
         child = quiet / "q1.out.txt"
-        pre = f"$script:seam.trigger = '{psq(child)}'\n"   # the listing's own spelling (through the junction), not the trigger's physical one
-        self._assert_unresolved(self._run("identity", child, (target,), dest=quiet, directory=True, pre=pre), dest=True)
+        # (r4, adversary af5c3aff A1: the held listing names the child by the held folder's physical path, quiet-target\q1.out.txt, which is the trigger's own spelling)
+        self._assert_unresolved(self._run("identity", child, (target,), dest=quiet, directory=True), dest=True)
 
     def test_r2_p2_a1_contrast_a_junction_destination_whose_child_alone_is_deleted_is_skipped(self) -> None:
         # the target stays (a real directory under the junction): the child gone alone names nothing, skipped
         self._quiet_as_junction()
         quiet = self.run_dir / "quiet"
         child = quiet / "q1.out.txt"
-        pre = f"$script:seam.trigger = '{psq(child)}'\n"
-        self._assert_skipped(self._run("identity", child, (self.case / "quiet-target" / "q1.out.txt",), dest=quiet, directory=True, pre=pre))
+        self._assert_skipped(self._run("identity", child, (self.case / "quiet-target" / "q1.out.txt",), dest=quiet, directory=True))
 
     def test_r2_p2_a2_a_kept_scan_failure_is_published_before_the_next_read(self) -> None:
         # r2 pass 2 (adversary a05435a0 A2): batch-01.json will not identify (denied); the ranked scan keeps that and reads on. The base THREW there, so its refusal was the pass's
@@ -12512,6 +12516,74 @@ class VanishedNameZoneTests(unittest.TestCase):
         got = self._run("identity", self.run_dir / "batch-01.json", deny=True, pre="Set-StrictMode -Version 2.0\n")
         self.assertFalse(got["unresolved"], got)
         self.assertIn("is a file this run writes into", got["why"])
+
+    # ---- r4 (adversary af5c3aff A1-A3)
+
+    def _swap_for_listing(self, nth: int, decoy_name: str) -> tuple[str, str]:
+        # a `pre` and `post`: at the nth listing of run\quiet, quiet is swapped for a decoy folder holding only decoy.txt; at decoy.txt's identity read the original is put back.
+        # The listing then named only the decoy, and the decoy's one name is gone at its read.
+        quiet = self.run_dir / "quiet"
+        decoy = self.case / decoy_name
+        decoy.mkdir()
+        (decoy / "decoy.txt").write_text("x", encoding="utf-8")
+        old, back = self.case / f"{decoy_name}-quiet-orig", self.case / f"{decoy_name}-back"
+        pre = ("$script:swapN = 0; $script:swapped = $false; $script:swapErr = ''\n"
+               "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
+               f"    if ($LiteralPath.TrimEnd('\\') -like '*\\run\\quiet') {{ $script:swapN++; if ($script:swapN -eq {nth}) {{ try {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(old)}'); "
+               f"[IO.Directory]::Move('{psq(decoy)}', '{psq(quiet)}'); $script:swapped = $true }} catch {{ $script:swapErr = $_.Exception.Message }} }} }}\n"
+               "    Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
+               + self._on_first("identity", "*\\quiet\\decoy.txt",
+                                f"if ($script:swapped) {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(back)}'); [IO.Directory]::Move('{psq(old)}', '{psq(quiet)}') }}"))
+        post = "$out | Add-Member swapN $script:swapN; $out | Add-Member swapped $script:swapped; $out | Add-Member swapErr $script:swapErr\n"
+        return pre, post
+
+    def test_r4_a1_a_folder_swapped_in_for_its_listing_and_restored_after_hides_no_alias(self) -> None:
+        # r4 (adversary af5c3aff A1): quiet holds alias.json, a hard link of the input. The folder's identity was read, then quiet was swapped for a decoy for the listing and put
+        # back before decoy.txt's read: the decoy carried the original's identity, decoy.txt was skipped as gone and the alias never scanned (clear; the folder destination:
+        # write permitted). The listing is a HELD folder now: the swap cannot happen, and the alias is found. RED on af5c3aff.
+        os.link(self.spec, self.run_dir / "quiet" / "alias.json")
+        pre, post = self._swap_for_listing(2, "decoy-scan")   # listing 1 is the nested-link walk, 2 the hard-link scan
+        got = self._run("identity", None, pre=pre, post=post)
+        self.assertGreaterEqual(got["swapN"], 2, got)
+        self.assertIn("alias.json", got["why"], f"a folder swapped in for its listing hid the alias: {got}")
+        pre, post = self._swap_for_listing(1, "decoy-dest")
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertGreaterEqual(dest["swapN"], 1, dest)
+        self.assertIn("alias.json", dest["why"], f"a folder destination swapped in for its listing hid the alias: {dest}")
+
+    def test_r4_a2_a_denied_folder_anchor_read_stays_a_denial_though_the_folder_is_gone_by_the_next_look(self) -> None:
+        # r4 (adversary af5c3aff A2): quiet\sub\deep.txt is gone at its identity read (not found); then sub's own anchor read is DENIED (Win32 5) and sub removed before the
+        # name was looked at again. The later absence let sub count as gone, so deep.txt was skipped: clear. A denied read stays a denial: OUTPUT_ZONE_UNRESOLVED. RED on af5c3aff.
+        sub = self.run_dir / "quiet" / "sub"
+        deep = sub / "deep.txt"
+        pre = ("$script:anchorDenied = $false; $anchor5 = ${function:Get-DirectoryAnchor}\n"
+               f"$script:sub5 = (& $realPhys '{psq(sub)}').TrimEnd('\\')\n"
+               "function Get-DirectoryAnchor([string]$Path) { if ($script:seam.fired -and -not $script:anchorDenied -and [IO.Path]::GetFullPath($Path).TrimEnd('\\') -ieq $script:sub5) {\n"
+               "    $script:anchorDenied = $true; [IO.Directory]::Delete($script:sub5, $true); throw [System.ComponentModel.Win32Exception]::new(5) }; & $anchor5 $Path }\n")
+        post = "$out | Add-Member anchorDenied $script:anchorDenied\n"
+        got = self._run("identity", deep, (deep,), pre=pre, post=post)
+        self.assertTrue(got["anchorDenied"], got)
+        self._assert_unresolved(got)
+        (sub).mkdir()
+        deep.write_text("d", encoding="utf-8")
+        dest = self._run("identity", deep, (deep,), dest=self.run_dir / "quiet", directory=True, pre=pre, post=post)
+        self.assertTrue(dest["anchorDenied"], dest)
+        self._assert_unresolved(dest, dest=True)
+
+    def test_r4_a2_contrast_a_folder_anchor_read_that_finds_nothing_is_still_gone(self) -> None:
+        # the same, but sub's anchor read itself fails not-found (sub removed first): sub and deep.txt name nothing, skipped
+        sub = self.run_dir / "quiet" / "sub"
+        deep = sub / "deep.txt"
+        self._assert_skipped(self._run("identity", deep, (sub,)))
+
+    def test_r4_a3_a_run_dir_renamed_with_a_soft_hyphen_behind_a_junction_is_a_lost_zone(self) -> None:
+        # r4 (adversary af5c3aff A3): after the hard-link scan lists run\batch-01.json, it is deleted, run renamed ru<U+00AD>n and a junction run -> ru<U+00AD>n put in its place. The
+        # zone anchor compared physical paths with -ieq, which ignores U+00AD, so the zone read as still there and batch-01.json was skipped: clear. Compared ordinally, the
+        # zone's physical path changed: a lost zone, OUTPUT_ZONE_UNRESOLVED. RED on af5c3aff.
+        renamed = self.case / "ru\u00adn"
+        ps = (f"[IO.File]::Delete('{psq(self.run_dir / 'batch-01.json')}'); [IO.Directory]::Move('{psq(self.run_dir)}', '{psq(renamed)}'); "
+              f"$null = New-Item -ItemType Junction -Path '{psq(self.run_dir)}' -Target '{psq(renamed)}'")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first("identity", "*\\run\\batch-01.json", ps)))
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
