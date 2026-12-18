@@ -135,9 +135,12 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
          * function pointer, so none of these conversions allocates or throws into the shutdown */
         killTree( child, std::cref( killSpent ) );
         process->kill();
-        const int processLeftMs = treeWaitBudgetMs( waitMs, elapsedMs() );
+        /* r12 (adversary a3864a6e A1): the process wait in slices of at most waitSliceMs, each sampled right before it */
+        const auto waitFor = [process]( int ms ) {
+            return process->waitForFinished( ms ) || process->state() == QProcess::NotRunning;
+        };
         const bool procFinished = process->state() == QProcess::NotRunning
-                               || ( processLeftMs > 0 && process->waitForFinished( processLeftMs ) );
+                               || waitProcess( waitMs, std::cref( elapsedMs ), std::cref( waitFor ) );
         /* Gone means the job counts no active process and every census handle is signaled (BatchManager cleans scratch
          * folders after this returns), inside what is left of the same waitMs. */
         const auto probe = [&child]( const std::function<bool()> &spent ) {
@@ -549,6 +552,18 @@ bool BatchWorkerPool::waitForTree( int waitMs, const std::function<qint64()> &el
     }
 }
 
+bool BatchWorkerPool::waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor )
+{
+    const int left = treeWaitBudgetMs( waitMs, elapsedMs() ); /* RED (r12): the old single wait of all that is left */
+    return left > 0 && waitFor( left );
+}
+
+bool BatchWorkerPool::settleTickSpent( qint64 tickElapsedMs )
+{
+    Q_UNUSED( tickElapsedMs ); /* RED (r12): the old settle() census had no deadline (neverSpent) */
+    return false;
+}
+
 void BatchWorkerPool::closeTree( Child &child )
 {
 #ifdef Q_OS_WIN
@@ -852,11 +867,17 @@ void BatchWorkerPool::settle( const QString &jobId )
     /* r6 (adversary b5b3d699 A3): the slot and the job's output are given back only once nothing of its tree runs. A
      * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed.
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
-     * ActiveProcesses at 0 (the kernel lowers that first). No deadline, as before: the slot is held until then. */
+     * ActiveProcesses at 0 (the kernel lowers that first). No deadline for the slot, as before: it is held until then.
+     * r12 (adversary a3864a6e A2): each tick has settleTickMs (settleTickSpent), so the UI thread runs no census step
+     * and no handle wait past it; a tick cut short leaves the tree not gone, and the next tick asks again. */
+    QElapsedTimer tick;
+    tick.start();
+    const auto tickSpent = [&tick]() { return settleTickSpent( ( tick.nsecsElapsed() + 999999 ) / 1000000 ); };
+    const std::function<bool()> spent = std::cref( tickSpent );
     const bool active = treeAlive( it.value() );
-    if( active || !it.value().owedPids.isEmpty() ) trackMembers( it.value(), &neverSpent ); /* r8 (5e4e1ad5 A1/A2) */
+    if( ( active || !it.value().owedPids.isEmpty() ) && !spent() ) trackMembers( it.value(), spent ); /* r8 (5e4e1ad5 A1/A2) */
     if( !treeGone( it.value().censusLost, !it.value().owedPids.isEmpty(), active, it.value().members,
-                   &neverSpent ) ) /* r7 (adversary 1159b71c A2); r8 (adversary 5e4e1ad5 A1/A2) */
+                   spent ) ) /* r7 (adversary 1159b71c A2); r8 (adversary 5e4e1ad5 A1/A2) */
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;

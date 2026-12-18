@@ -2297,6 +2297,125 @@ TEST(BatchWorkerPool, TheUnionAsksTheDeadlineBetweenEachLookupAndItsAppend)
     ASSERT_EQ(5 * 2 * 2, points);
 }
 
+/* r12, adversary a3864a6e A1 (the json's input: stopAndWaitAll(3000), the budget sampled at 2990 ms, the thread
+ * descheduled until 3005 ms before its wait starts). No code can stop a call its thread starts late, so the bound is on
+ * what a late call may cost: each process wait is handed at most waitSliceMs, sampled right before it, so a wait that
+ * starts late ends at most waitSliceMs after the thread resumed. The old single wait was handed all that was left: a
+ * deschedule right after a sample at 0 ms ran it to twice the budget. TB-01 sweep: waitMs 100 and 3000; the clock at the
+ * first sample 0, 50, waitMs-10 or waitMs-1; a deschedule of 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs or waitMs+100 ms
+ * before the 1st, 2nd or 5th wait; the process ending never, at 5 ms, at waitMs-1 or at waitMs+5. Every wait asks at most
+ * waitSliceMs and starts only after a sample that left budget; the last ends no later than waitSliceMs past the later of
+ * the deadline and the thread's last resume; the answer is whether a wait saw the process end. */
+TEST(BatchWorkerPool, AProcessWaitStartedLateEndsWithinOneSliceOfItsResume)
+{
+    int points = 0;
+    for (int waitMs : { 100, 3000 })
+        for (qint64 start : { qint64(0), qint64(50), qint64(waitMs - 10), qint64(waitMs - 1) })
+            for (int desched : { 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs, waitMs + 100 })
+                for (int at : { 1, 2, 5 })
+                    for (qint64 endsAt : { qint64(-1), qint64(5), qint64(waitMs - 1), qint64(waitMs + 5) })
+                    {
+                        qint64 now = start;
+                        int calls = 0;
+                        qint64 resumed = start;
+                        bool sawEnd = false;
+                        bool sampledLate = false;
+                        int widest = 0;
+                        const auto elapsed = [&]() { return now; };
+                        const auto waitFor = [&](int ms) {
+                            ++calls;
+                            if (now >= waitMs) sampledLate = true; /* the sample right before this call left nothing */
+                            if (calls == at) now += desched;       /* descheduled between that sample and the call */
+                            resumed = now;
+                            widest = qMax(widest, ms);
+                            if (endsAt >= 0 && now + ms >= endsAt)
+                            {
+                                if (endsAt > now) now = endsAt;
+                                sawEnd = true;
+                                return true;
+                            }
+                            now += ms;
+                            return false;
+                        };
+                        const bool finished = BatchWorkerPool::waitProcess(waitMs, elapsed, waitFor);
+                        const int slice = BatchWorkerPool::waitSliceMs;
+                        ASSERT_TRUE(widest <= slice);
+                        ASSERT_TRUE(!sampledLate);
+                        ASSERT_TRUE(now <= qMax(qint64(waitMs), resumed) + slice);
+                        ASSERT_EQ(sawEnd, finished);
+                        ++points;
+                    }
+    ASSERT_EQ(2 * 4 * 11 * 3 * 4, points);
+}
+
+/* r12, adversary a3864a6e A2 (the json's input: worker 8000 has finished, owedPids [9000], the job counts no active
+ * process, each census read is Whole and empty, each OpenProcess(9000) is denied after 25 ms). settle() is a timer on the
+ * UI thread; with no deadline its census asked the job censusReads times and opened 9000 each time: 100 ms per tick. A
+ * tick now has settleTickMs (settleTickSpent): no census step starts once it is spent. TB-01 sweep and scaling pin: a
+ * census as settle() takes it (takeCensus over holdPid, spent = settleTickSpent on the tick's clock); opens of 0, 1, 3,
+ * 9, 10, 11, 25 and 100 ms that are denied (5), find the object freed (87) or give a member's handle; reads that are Whole
+ * and empty, Failed, or Whole listing the owed, taking 0, 3 or 25 ms; n = 1, 2, 4, 8, 16 or 64 pids owed. No call starts
+ * once the tick has run settleTickMs, so the tick ends before settleTickMs plus its longest call, whatever n is; no owed
+ * pid leaves owed undecided; and a tick whose read and checks fit in settleTickMs decides every freed or held pid. */
+TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
+{
+    typedef BatchWorkerPool::CensusRead R;
+    const int tickMs = BatchWorkerPool::settleTickMs;
+    int points = 0;
+    for (int openMs : { 0, 1, 3, 9, 10, 11, 25, 100 })
+        for (unsigned long kind : { 5ul, 87ul, 0ul }) /* 0: the open gives a handle to a member */
+            for (int readKind : { 0, 1, 2 })           /* Whole and empty, Failed, Whole listing the owed */
+                for (int readMs : { 0, 3, 25 })
+                    for (int n : { 1, 2, 4, 8, 16, 64 })
+                    {
+                        QVector<quint32> owed;
+                        for (int i = 0; i < n; ++i) owed << quint32(9000 + 4 * i);
+                        const QVector<quint32> owedAtStart = owed;
+                        const qint64 tickStart = 1000;
+                        qint64 now = tickStart;
+                        bool lateStart = false;
+                        int longest = 0;
+                        QVector<quint32> held;
+                        const auto spent = [&]() { return BatchWorkerPool::settleTickSpent(now - tickStart); };
+                        const auto call = [&](int ms) {
+                            if (now - tickStart >= tickMs) lateStart = true;
+                            longest = qMax(longest, ms);
+                            now += ms;
+                        };
+                        BatchWorkerPool::takeCensus(
+                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
+                                call(readMs);
+                                assigned = 0;
+                                if (readKind == 1) return R::Failed;
+                                if (readKind == 2)
+                                {
+                                    for (quint32 p : owedAtStart) pids << p;
+                                    assigned = quint32(n);
+                                }
+                                return R::Whole;
+                            },
+                            [&](quint32 pid) {
+                                return BatchWorkerPool::holdPid(
+                                    pid, [&](quint32 p) { return held.contains(p); },
+                                    [&](quint32, unsigned long &error) -> void * {
+                                        call(openMs);
+                                        error = kind;
+                                        return kind == 0ul ? reinterpret_cast<void *>(quintptr(0x1000)) : nullptr;
+                                    },
+                                    [](void *, bool &in) { in = true; return true; }, [](void *) {},
+                                    [&](void *, quint32 p) { held << p; }, spent);
+                            },
+                            spent, owed);
+                        ASSERT_TRUE(!lateStart);
+                        ASSERT_TRUE(now - tickStart < tickMs + longest || now == tickStart);
+                        for (quint32 p : owedAtStart)
+                            ASSERT_TRUE(owed.contains(p) || held.contains(p) || kind == 87ul);
+                        if (kind != 5ul && readMs + n * openMs < tickMs) ASSERT_TRUE(owed.isEmpty());
+                        ++points;
+                    }
+    ASSERT_EQ(8 * 3 * 3 * 3 * 6, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles

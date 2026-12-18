@@ -175,6 +175,22 @@ public:
     static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs,
                              const std::function<bool( const std::function<bool()> &spent )> &probe,
                              const std::function<void( int )> &sleepMs );
+    /* r12 (adversary a3864a6e A1): the longest single wait or sleep stopAndWaitAll starts (waitProcess, waitForTree), and
+     * the longest a settle() tick runs census steps (settleTickSpent). */
+    enum { waitSliceMs = 10, settleTickMs = 10 };
+    /* r12 (adversary a3864a6e A1): stopAndWaitAll's process wait. waitFor(ms) waits up to ms for the child's process and
+     * answers whether it has ended. Each call is handed at most waitSliceMs of what is left of waitMs on the child's clock
+     * (elapsedMs), sampled right before it, and none starts once nothing is left. No code can stop a call its thread
+     * starts late (descheduled between that sample and the call): such a call then ends at most waitSliceMs after the
+     * thread resumed, never the whole budget it sampled later. Returns whether a wait saw the process end (public for
+     * tests). */
+    static bool waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor );
+    /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
+     * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up): no census step and no
+     * handle wait starts once the tick has run settleTickMs, so a tick costs at most settleTickMs plus the one call it
+     * started in time. A census it cuts short keeps every pid it had not decided owed (takeCensus), and the next tick
+     * asks again (public for tests). */
+    static bool settleTickSpent( qint64 tickElapsedMs );
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
