@@ -164,9 +164,9 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "drain made Timeout::Infinite": ("WaitAll($Child.Pumps, $GraceMilliseconds)", "WaitAll($Child.Pumps, [System.Threading.Timeout]::Infinite)"),
             "wait split across lines": ("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit(\n)"),
             # r3 (adversary r2 A2): the spool read runs in its own runspace, and the wait for it is bounded.
-            "read wait loses its bound": ("$pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)", "$pending.AsyncWaitHandle.WaitOne()"),
-            "read wait made infinite": ("$pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)", "$pending.AsyncWaitHandle.WaitOne(-1)"),
-            "read collected with no wait first": ("if ($pending.AsyncWaitHandle.WaitOne($ReadMilliseconds)) { try {", "if ($true) { try {"),
+            "read wait loses its bound": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne()"),
+            "read wait made infinite": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne(-1)"),
+            "read collected with no wait first": ("if ($pending.AsyncWaitHandle.WaitOne($left)) { try {", "if ($true) { try {"),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):
@@ -181,7 +181,9 @@ class BoundedWaitGuardTests(unittest.TestCase):
         self.assertEqual(len(launch), 1)
         # r3 (adversary r2 A3): the start-failed reason reaches the suite log and the job log AT the catch, before the waits on
         # the children already started (a job cap during those waits would otherwise lose it).
-        self.assertRegex(code[launch[0]], r"^try \{ \$stressProcesses \+= Start-BoundedPipelineChild .* \} catch \{ \$batchFailures \+= \"\$\(\$name\):start-failed\(\$\(\$_\.Exception\.GetBaseException\(\)\.Message\)\)\"; Write-Output \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\"; Add-Content -Path \$suiteOutput -Value \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\"; break \}$")
+        self.assertRegex(code[launch[0]], r"^try \{ \$stressProcesses \+= Start-BoundedPipelineChild .* \} catch \{ \$batchFailures \+= \"\$\(\$name\):start-failed\(\$\(\$_\.Exception\.GetBaseException\(\)\.Message\)\)\"; Write-Output \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\"; Add-Content -Path \$suiteOutput -Value \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\" -ErrorAction Continue; break \}$")
+        # r3 pass 2 A5: under the job shell's Stop preference a failed suite-log append in the catch would end the step before
+        # the children already started are collected; it is non-terminating (-ErrorAction Continue), the job log has it first.
         loop = max(i for i in range(launch[0]) if code[i].startswith("for ($run = 1;"))
         self.assertIn("$batchFailures = @()", code[loop - 2 : loop])
         waits = [i for i, line in enumerate(code) if line == "foreach ($stress in $stressProcesses) {"]
@@ -409,12 +411,15 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMillis
 $ms = $clock.ElapsedMilliseconds
 $entered = $enc.EnteredEvent.Wait(10000)
 $calls = $enc.Calls
+$held = @($child.Sinks | Where-Object { $_.CanWrite }).Count
 [BcGatedEncoding]::Gate.Set()
-[pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; drained = $r.Drained; output = $r.Output; ms = $ms; entered = $entered; calls = $calls
+[pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; drained = $r.Drained; output = $r.Output; ms = $ms; entered = $entered; calls = $calls; held = $held
   log = $enc.LogAtEntry; file = (Get-Content -LiteralPath $child.OutputPath -Raw) } | ConvertTo-Json -Compress
 """)
         self.assertTrue(out["entered"], "the read must have reached the first decode")
         self.assertEqual(out["calls"], 2, "the read must have stalled in the stderr decode")
+        # r3 pass 2 A4: the reader is still running, so the spools stay held (no other writer may truncate them under it).
+        self.assertEqual(out["held"], 2)
         self.assertEqual(out["exit"], 124)
         self.assertTrue(out["timedOut"])
         self.assertFalse(out["drained"], "a read that did not finish leaves the result incomplete")
@@ -428,6 +433,8 @@ $calls = $enc.Calls
         self.assertIn("BOUNDED-CHILD-TIMEOUT name=stall", out["file"])
         self.assertLess(out["ms"], 1500 + 2 * 5000 + 750 + 5000)
 
+    # r3 pass 2 A2: FileShare is advisory on Linux, so the refusal this pins holds on Windows only (the hosted runner).
+    @unittest.skipUnless(os.name == "nt", "FileShare is enforced between handles on Windows only")
     def test_a_spool_another_writer_would_truncate_is_kept_until_it_is_read(self) -> None:
         # r3 pass 1 A1 (blocker): the sinks were closed before the read, so another writer could truncate the stderr spool
         # between the stdout and stderr reads; the empty text read as complete and an exit-1 [FAIL] line was lost. The sinks
@@ -491,6 +498,21 @@ $r2 = Wait-BoundedPipelineChild -Child $second -WaitMilliseconds 3000 -GraceMill
         self.assertEqual(out["first"], 0)
         self.assertTrue(out["secondTimedOut"], out)
         self.assertEqual(out["second"], 124)
+
+    def test_a_child_that_exited_after_its_budget_before_collection_timed_out(self) -> None:
+        # r3 pass 2 A1 (blocker): a stress child collected after another one could exit after its own deadline but before its
+        # turn; WaitForExit(0) then returned true and the late exit counted as passed. The exit time is checked against the
+        # budget too. Child exits about 1.5 s after launch, the budget is 1 s, and it is collected only after it exited.
+        out = run_ps(_CHILD + r"""
+$child = Start-Stub 'lateexit' "$talk; Start-Sleep -Milliseconds 1500; exit 0"
+if (-not $child.Process.WaitForExit(60000)) { throw 'the stub did not exit' }
+$r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1000 -GraceMilliseconds 5000
+[pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; output = $r.Output; ran = ($child.Process.ExitTime - $child.Process.StartTime).TotalMilliseconds } | ConvertTo-Json -Compress
+""")
+        self.assertGreater(out["ran"], 1000)
+        self.assertTrue(out["timedOut"], out)
+        self.assertEqual(out["exit"], 124)
+        self.assertIn("BOUNDED-CHILD-TIMEOUT name=lateexit waitMs=1000", out["output"])
 
     def test_a_note_that_cannot_be_written_makes_the_result_incomplete(self) -> None:
         # r3 pass 1 A5: Set-Content/Add-Content of the note failed silently under the job shell's Continue preference (a
@@ -562,10 +584,14 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMillis
 $child = Start-Stub 'stuck' "$talk; Start-Sleep -Seconds 120"
 Wait-StubTalked $child
 $real = $child.Process
-$wrapper = [pscustomobject]@{ Real = $real; Waits = [System.Collections.Generic.List[object]]::new() }
+# r3 pass 2 A6: Write-Host is recorded, and each process wait records how many host lines were out when it began.
+$script:hostLines = [System.Collections.Generic.List[string]]::new()
+function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$Text) $script:hostLines.Add("$Text") }
+$wrapper = [pscustomobject]@{ Real = $real; Waits = [System.Collections.Generic.List[object]]::new(); HostAtWait = [System.Collections.Generic.List[int]]::new() }
 $wrapper | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
   param($Milliseconds)
   $this.Waits.Add($Milliseconds)
+  $this.HostAtWait.Add($script:hostLines.Count)
   if ($null -eq $Milliseconds) { throw 'a wait with no bound' }
   $this.Real.WaitForExit([int]$Milliseconds)
 }
@@ -578,8 +604,12 @@ $ms = $clock.ElapsedMilliseconds
 $alive = -not $real.HasExited
 $real.Kill($true); [void]$real.WaitForExit(10000)
 [pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; drained = $r.Drained; output = $r.Output; ms = $ms; alive = $alive
-  waits = @($wrapper.Waits); file = (Get-Content -LiteralPath "$($child.OutputPath).stdout.txt" -Raw); note = (Get-Content -LiteralPath $child.OutputPath -Raw) } | ConvertTo-Json -Compress
+  waits = @($wrapper.Waits); file = (Get-Content -LiteralPath "$($child.OutputPath).stdout.txt" -Raw); note = (Get-Content -LiteralPath $child.OutputPath -Raw)
+  hostAtWait = @($wrapper.HostAtWait); hostLines = @($script:hostLines) } | ConvertTo-Json -Compress
 """)
+        # r3 pass 2 A6: the job log has the timeout and the kill failure BEFORE the post-kill grace wait begins.
+        self.assertEqual(out["hostAtWait"], [0, 1])
+        self.assertIn("BOUNDED-CHILD-TIMEOUT name=stuck waitMs=1500 kill=failed(Win32Exception", out["hostLines"][0])
         self.assertTrue(out["alive"], "the stub kill must leave the child running")
         self.assertEqual(out["exit"], 124)
         self.assertTrue(out["timedOut"])
