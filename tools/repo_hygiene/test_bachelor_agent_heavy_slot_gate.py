@@ -596,7 +596,8 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A2): ignoring case through a regex built fresh under the current culture (PowerShell's
         # -match cache keeps the culture of its first use)
         self.assertIn("[regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($JobId)", classify)
-        self.assertIn("$JobId -cmatch $GateStageJobPattern", classify)
+        # r12 (adversary-a5272365.json A2): case-sensitively, through a regex built fresh (an inline "(?i:...)" group takes the current culture)
+        self.assertIn("[regex]::new($GateStageJobPattern, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId)", classify)
         queued = self.code[self.code.index("function Invoke-QueuedJob"):]
         queued = queued[:queued.index("\n}\n")]
         self.assertIn("$exemptClass = Get-GateExemptClass -JobId $jobId", queued)
@@ -605,7 +606,7 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         helper = helper[:helper.index("\n}\n")]
         self.assertNotIn("GateStageJobPattern", helper)
         self.assertNotIn("Get-GateExemptClass", helper)
-        self.assertEqual(len(re.findall(r"-c?match \$GateStageJobPattern", self.code)), 1,
+        self.assertEqual(len(re.findall(r"-c?match \$GateStageJobPattern|\[regex\]::new\(\$GateStageJobPattern, ", self.code)), 1,
                          "the stage pattern is matched in one place (Get-GateExemptClass), case-sensitively")
 
     def test_stage_exempt_hardening_bounds_override_and_run_time(self) -> None:
@@ -639,7 +640,9 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
         self.assertIn("$script:StageGrammarDefault = '" + default + "'", self.text)
         classify = self.code[self.code.index("function Get-GateExemptClass"):]
         classify = classify[:classify.index("\n}\n")]
-        self.assertIn("($JobId -cmatch $script:StageGrammarDefault) -and ($JobId -cmatch $GateStageJobPattern)", classify)
+        # r12 (BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1, adversary-a5272365.json A2): both regexes built fresh, the default grammar AND the effective pattern
+        self.assertIn("if ([regex]::new($script:StageGrammarDefault, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId) -and\n"
+                      "        [regex]::new($GateStageJobPattern, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId)) { return \"stage\" }", classify)
         adopt = self.code[self.code.index("function Invoke-AdoptStartedJob"):]
         adopt = adopt[:adopt.index("\n}\n")]
         self.assertIn("STAGE_EXEMPT_CEILING_EXCEEDED: adopted staging step", adopt)

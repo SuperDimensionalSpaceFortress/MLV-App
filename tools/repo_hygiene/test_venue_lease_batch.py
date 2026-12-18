@@ -357,7 +357,7 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
     $rec = [ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $Token; leaseId = $LeaseId
         endedUtc = $(if ($env:FAKE_AE_ENDED) { [string]$env:FAKE_AE_ENDED } else { [DateTimeOffset]::UtcNow.ToString('o') })
         heldSec = $(if ($env:FAKE_AE_HELD) { [int]$env:FAKE_AE_HELD } else { 130 }); endReason = $reason
-        why = $(if ($env:FAKE_AE_WHY) { [string]$env:FAKE_AE_WHY } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
+        why = $(if ($env:FAKE_AE_WHY) { ([string]$env:FAKE_AE_WHY).Replace('<TOKEN>', $Token) } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
     # the agent's Stop-QuietLease outcome (Write-LeaseBatchReceipt: [string] releaseRc and wrapperRc): released by default; FAKE_AE_WRAPPER_RC / FAKE_AE_RELEASE_RC override, 'none' omits
     foreach ($kv in @(@('releaseRc', [string]$env:FAKE_AE_RELEASE_RC), @('wrapperRc', [string]$env:FAKE_AE_WRAPPER_RC))) {
         if ($kv[1] -ne 'none') { $rec[$kv[0]] = $(if ($kv[1]) { $kv[1] } else { '0' }) }
@@ -1996,7 +1996,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             with self.subTest(reason=reason):
                 self.setUp()
                 # r6 (adversary-18da6038.json A3 class): superseded names the batch job that took a fresh lease (Open-LeaseBatch)
-                env = {**self.FJ_R1, "FAKE_AE_REASON": reason, **({"FAKE_AE_WHY": "job=leg-lbffffffffffff took a fresh lease"} if reason == "superseded" else {})}
+                # r12 (adversary-a5272365.json A5): a job of THIS batch (the fake writes the batch's own token for <TOKEN>)
+                env = {**self.FJ_R1, "FAKE_AE_REASON": reason, **({"FAKE_AE_WHY": "job=leg-lb<TOKEN> took a fresh lease"} if reason == "superseded" else {})}
                 r = self.run_batch(self.specs[:1], "-IdleEndedZeroLegMax", "1", **env)
                 self._assert_agent_end_then_leg_in_next_batch(r, end, self.FJ_R1_LEASE)
                 self.assertNotIn("LEASE_IDLE_CHURN", "\n".join(self._log_lines()))
@@ -2213,7 +2214,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r10 (adversary-a4e9ab76.json A2, adversary-da922c67.json A1): the writer's fields published together, the reader's own regex runtime
                " 'Test-AgentReceiptFieldsWhole', 'Get-AgentRegexRuntime',"
                # r11 (adversary-e4237b5d.json A2): the culture rule another engine is judged under
-               " 'Test-AgentCultureAsciiCaseInvariant') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Test-AgentCultureAsciiCaseInvariant',"
+               # r12 (adversary-a5272365.json A3): the agent's -GateStageJobPattern validator, verbatim
+               " 'Test-AgentStagePatternAdmitted') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -2706,7 +2709,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "stage_still_light_by_exempt": (self._r6_line("other-job", "job=venue-quiet-probe-x", **narrow_st), None),
             "exempt_widened": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=self._b64("^mix42-")), None),
             "exempt_ignores_case": (self._r6_line("other-job", "job=dve-x-health", gateExemptJobPatternB64=self._b64("^DVE-")), None),
-            "stage_cannot_widen": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPatternB64=self._b64(".*")), "FOREIGN_JOB_IN_LEASE"),
+            # r12 (adversary-a5272365.json A3): a widening override the agent's validator ADMITS (its near-miss samples never try a 41-character suffix), so the line is a
+            # writer's; the default grammar still bounds it. ".*" itself the validator refuses (no ^ and no staging stem): no writer's line
+            "stage_cannot_widen": (self._r6_line("other-job", f"job=playback-attr-3-cuda-stage-{tok}-q{'a' * 40}", gateStageJobPatternB64=self._b64("^playback-attr-3-cuda-stage-[0-9a-f]{12}-q[a-z]{40}\\z")), "FOREIGN_JOB_IN_LEASE"),
+            "stage_dot_star_refused": (self._r6_line("other-job", "job=mix42-ba", gateStageJobPatternB64=self._b64(".*")), None),
             "stage_kept_in_override": (self._r6_line("other-job", f"job=attr3-stage-fixture-tiny_dual_iso-{tok}", **narrow_st), None),
             "exempt_invalid": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=self._b64("(")), None),
             "exempt_number": (self._r6_line("other-job", "job=mix42-ba", gateExemptJobPatternB64=5), None),
@@ -2838,7 +2844,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "lease_ended_exit": ("lease-ended", "the batch job left without a normal end, or the wrapper exited", "LEASE_AGENT_ENDED"),
             "remaining_short_own": ("remaining-short", f"job=leg-lb{tok} found 10s left < 300s", "LEASE_AGENT_ENDED"),
             "remaining_short_hold": ("remaining-short", "10s left < 300s", "LEASE_AGENT_ENDED"),
-            "superseded_batch": ("superseded", "job=leg-lbffffffffffff took a fresh lease", "LEASE_AGENT_ENDED"),
+            # r12 (adversary-a5272365.json A5): only a job of THIS batch (Sync-LeaseBatchForJob ends the lease as other-job for any other token first)
+            "superseded_batch": ("superseded", f"job=leg-lb{tok} took a fresh lease", "LEASE_AGENT_ENDED"),
+            "superseded_other_batch": ("superseded", "job=leg-lbffffffffffff took a fresh lease", None),
             "superseded_light": ("superseded", "job=venue-quiet-probe-x-lbffffffffffff took a fresh lease", None),
             "superseded_nobatch": ("superseded", "job=mix42 took a fresh lease", None),
             "agent_exit": ("agent-exit", "the agent is stopping", "LEASE_AGENT_ENDED"),
@@ -2946,7 +2954,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         elif reason == "superseded":
             t = " took a fresh lease"
             j = why[4:len(why) - len(t)]
-            ok = why.startswith("job=") and why.endswith(t) and len(why) > 4 + len(t) and valid(j) and token(j) is not None and gated(j)
+            ok = why.startswith("job=") and why.endswith(t) and len(why) > 4 + len(t) and valid(j) and token(j) == tok and gated(j)   # r12 (pass 25 A5): THIS batch's job
         elif reason == "job-not-completed":
             ok = tail_ok(jnc, why)   # r8: each number in a pre-launch why is the agent's own text too
         elif reason == "agent-exit":
@@ -4130,6 +4138,111 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 bad.append(("answered-past-bound", g))
         self.assertEqual(bad, [], f"{len(bad)} of {len(points)} points act on an answer whose read window exceeds the bound")
         self.assertTrue(all(g["answered"] for g in got if g["p"][0] == 2 and g["p"][1] == 0 and g["p"][2] == 0), got)
+
+    # ---------------------------------------------------------------- r12: adversary-a5272365.json (pass 25) A1-A3, A5
+    def test_foreign_job_admit_r12_adv25_a1_a_result_naming_any_member_twice_carries_no_identity_on_any_route(self) -> None:
+        # adversary-a5272365.json A1: the ordinary open reads its result through um-run (Get-UmRunResultIfPresent: ConvertFrom-VenueJsonRawIdentity), not Get-VenueJobResult, so
+        # "exitCode": 124 then 0 and "label": "expired-not-after" then "clear" read 0 and clear (ConvertFrom-Json keeps the last) and the batch opened L1. The shared reader
+        # (VenueRawJson) now reads ANY member named twice as not exact, which carries no identity: no route takes a lease from it. Controls: each member once stays exact.
+        rows = {
+            "a1_input": '{"exitCode":124,"exitCode":0,"admission":{"label":"expired-not-after","label":"clear","leaseBatch":{"leaseId":"L1","token":"0123456789ab"}}}',
+            "a1_dup_root_only": '{"exitCode":124,"exitCode":0,"admission":{"label":"clear","leaseBatch":{"leaseId":"L1","token":"0123456789ab"}}}',
+            "a1_dup_in_lease_batch": '{"admission":{"leaseBatch":{"leaseId":"L1","token":"0123456789ab","untilEpoch":1,"untilEpoch":2}}}',
+            "a1_dup_case": '{"admission":{"leaseStop":{"reason":"lease-end"},"leaseBatch":{"leaseId":"L1","token":"0123456789ab"}},"Admission2":1,"admission2":2}',
+            "ok_once": '{"exitCode":0,"admission":{"label":"clear","leaseBatch":{"leaseId":"L1","token":"0123456789ab"}}}',
+        }
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "rows.json"
+        lf.write_text(json.dumps(rows), encoding="ascii")
+        script = (
+            f"Import-Module '{psq(DV / 'VenueRawJson.psm1')}' -Force -DisableNameChecking\n"
+            f"$rows = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json; $out = [ordered]@{{}}\n"
+            "foreach ($p in $rows.PSObject.Properties) { $o = [ordered]@{ threw = $false }\n"
+            "  try { $r = Read-VenueJsonRawIdentity -Text ([string]$p.Value); $o.exact = [bool]$r.exact; $o.leaseId = $r.value.admission.leaseBatch.leaseId; $o.token = $r.value.admission.leaseBatch.token } catch { $o.threw = $true }\n"
+            "  $out[$p.Name] = $o }\n"
+            "$out | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        want = {k: ({"threw": False, "exact": True, "leaseId": "L1", "token": "0123456789ab"} if k.startswith("ok_") else
+                    {"threw": False, "exact": False, "leaseId": None, "token": None}) for k in rows}
+        # a member pair that differs only by case may make ConvertFrom-Json itself throw: that is no identity either
+        for k in ("a1_dup_case",):
+            if got[k]["threw"]:
+                want[k] = got[k]
+        self.assertEqual(got, want)
+
+    def test_foreign_job_admit_r12_adv25_a2_the_agents_stage_match_follows_its_current_culture(self) -> None:
+        # adversary-a5272365.json A2: a case-sensitive stage pattern may ignore case INSIDE it ("(?i:i)"), and -cmatch's cached regex kept the culture of its first use for
+        # that group: warmed under tr-TR, the agent read playback-attr-3-cuda-stage-0123456789ab-I gated under en-US (the reader, en-US and fresh: stage). Both regexes are
+        # built fresh now. Both directions.
+        agent_path = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        script = (
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(agent_path)}', [ref]$null, [ref]$null)\n"
+            "foreach ($n in 'Get-GateExemptClass') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
+            "$script:StageGrammarDefault = '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\\z'\n"
+            "$GateExemptJobPattern = '(?!)'; $out = [ordered]@{}\n"
+            "foreach ($c in @(@('tr-TR', 'en-US', 'aaaaaaaaaaaa'), @('en-US', 'tr-TR', 'bbbbbbbbbbbb'))) {\n"
+            "  $GateStageJobPattern = '^playback-attr-3-cuda-stage-' + $c[2] + '-(?i:i)\\z'; $id = 'playback-attr-3-cuda-stage-' + $c[2] + '-I'\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($c[0]); $null = $id -cmatch $GateStageJobPattern\n"
+            "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($c[1])\n"
+            "  $out[$c[0] + '->' + $c[1]] = [string](Get-GateExemptClass -JobId $id) }\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::InvariantCulture\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {"tr-TR->en-US": "stage", "en-US->tr-TR": ""})
+        text = agent_path.read_text(encoding="ascii")
+        self.assertEqual(re.findall(r"-c?(?:not)?match \$(?:GateExemptJobPattern|GateStageJobPattern|script:StageGrammarDefault)\b", text), [])
+
+    def test_foreign_job_admit_r12_adv25_a3_a_stage_pattern_the_agents_validator_refuses_is_no_writers_line(self) -> None:
+        # adversary-a5272365.json A3: "^render$" compiles, so r12's compile check took an agent-exit line carrying it, yet the agent's -GateStageJobPattern validator refuses it
+        # at binding (no staging stem): no agent runs with it. The reader runs that validator VERBATIM (Test-AgentStagePatternAdmitted). Controls: the default and narrowed
+        # overrides the validator admits.
+        ln = self._r6_line
+        b = self._b64
+        tok = "0123456789ab"
+        stop = "the agent is stopping"
+        rows = {
+            "a3_input": (ln("agent-exit", stop, gateStageJobPatternB64=b("^render$")), None),
+            "a3_no_caret": (ln("agent-exit", stop, gateStageJobPatternB64=b("playback-attr-3-cuda-stage-[0-9a-f]{12}\\z")), None),
+            "a3_measured_id": (ln("agent-exit", stop, gateStageJobPatternB64=b("^playback-attr-3-cuda-stage-|^playback-attr-3-cuda-")), None),
+            "a3_loose_tail": (ln("other-job", "job=foreign-a", gateStageJobPatternB64=b("^attr3-stage-fixture-.*")), None),
+            "a3_optional_group": (ln("agent-exit", stop, gateStageJobPatternB64=b("^(playback-attr-3-cuda-stage-)?x")), None),
+            "ok_a3_default": (ln("agent-exit", stop), "LEASE_AGENT_ENDED"),
+            "ok_a3_narrowed": (ln("agent-exit", stop, gateStageJobPatternB64=b(f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z")), "LEASE_AGENT_ENDED"),
+            "ok_a3_narrowed_other_job": (ln("other-job", "job=foreign-a", gateStageJobPatternB64=b(f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z")), "FOREIGN_JOB_IN_LEASE"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r12_adv25_a3_the_readers_stage_validator_is_the_agents_verbatim(self) -> None:
+        # the reader's copy of the agent's -GateStageJobPattern ValidateScript body (Test-AgentStagePatternAdmitted) is the agent's, line for line (indentation aside)
+        agent = (DV.parent / "bachelor" / "ultra-magnus-agent.ps1").read_text(encoding="ascii").splitlines()
+        i = next(k for k, s in enumerate(agent) if "$gatedProbeIds = @('job-1'" in s)
+        j = next(k for k in range(i, len(agent)) if agent[k].strip() == "})]")
+        self.assertIn("[string]$GateStageJobPattern = ", agent[j + 1])
+        runner = RUNNER.read_text(encoding="utf-8")
+        fn = runner[runner.index("function Test-AgentStagePatternAdmitted"):].splitlines()
+        i2 = next(k for k, s in enumerate(fn) if "$gatedProbeIds = @('job-1'" in s)
+        j2 = next(k for k in range(i2, len(fn)) if fn[k].strip() == "return $true")
+        self.assertEqual(fn[j2 - 1].strip(), "}")
+        self.assertEqual([s.strip() for s in fn[i2:j2 - 1]], [s.strip() for s in agent[i:j]])
+        # and the default the reader admits unvalidated is the agent's parameter default
+        default = re.search(r"\[string\]\$GateStageJobPattern = '([^']+)'", "\n".join(agent)).group(1)
+        self.assertIn("[string]::Equals($Pattern, '" + default + "', [StringComparison]::Ordinal)", runner)
+
+    def test_foreign_job_admit_r12_adv25_a5_superseded_names_a_job_of_this_batch_only(self) -> None:
+        # adversary-a5272365.json A5: "job=leg-lbffffffffffff took a fresh lease" for token 0123456789ab typed LEASE_AGENT_ENDED and hid later evidence; the agent supersedes
+        # a parked lease only for a job of its own batch (Sync-LeaseBatchForJob ends it as other-job for any other token first). The genuine line after it then answers.
+        ln = self._r6_line
+        tok = "0123456789ab"
+        files = {
+            "a5_input_then_genuine": [ln("superseded", "job=leg-lbffffffffffff took a fresh lease"), ln("other-job", "job=foreign-a")],
+            "a5_no_batch_then_genuine": [ln("superseded", "job=leg took a fresh lease"), ln("other-job", "job=foreign-a")],
+            "ok_a5_own": [ln("superseded", f"job=leg-lb{tok} took a fresh lease"), ln("other-job", "job=foreign-a")],
+        }
+        self.assertEqual(self._r12_scan_classes(files), {"a5_input_then_genuine": "FOREIGN_JOB_IN_LEASE", "a5_no_batch_then_genuine": "FOREIGN_JOB_IN_LEASE", "ok_a5_own": "LEASE_AGENT_ENDED"})
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
