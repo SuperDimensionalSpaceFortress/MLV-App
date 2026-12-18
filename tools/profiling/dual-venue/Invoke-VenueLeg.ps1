@@ -110,6 +110,13 @@ if ($OfflineTestMode) {
         throw 'DVE_OFFLINE_TEST_REFUSES_REAL_UMRUN offline test mode can never use um-run.ps1 (by path or content): it would submit a job'
     }
 }
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4 sibling, A3): the shared preflight the chain and the batch import. Importing it, before this leg's first git
+# (its default receipt root, below, runs before it reads its spec), removes every GIT_TRACE* target from this process and sets the trace2 targets to 0 (overriding a config
+# target), so no git this leg or its children start appends a trace to the leg spec (Set-VenueGitTraceOff; tracing never changes what git prints). It also gives the leg the
+# write-new-then-rename copy its sheet and strips go through (Copy-VenueOutputByRename).
+# r2 (adversary 3be107bf A10): -Force and an explicit scrub, so a session that already loaded the module (where a plain import re-ran nothing) is scrubbed on EVERY run
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+Set-VenueGitTraceOff $null
 # r4 A2: the helper RETURNS the normalised full path it certified and the value used from here on is THAT one (a relative value is resolved once, against the PowerShell location)
 if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
     $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir
@@ -138,8 +145,12 @@ $generatorDefaulted = [string]::IsNullOrWhiteSpace($GeneratorScript)
 if ($generatorDefaulted) { $GeneratorScript = Join-Path $here '..\bachelor\playback-attr-3-cuda-job.ps1' }
 if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {
     # .claude-state is gitignored, so a worktree has none: resolve the MAIN checkout from the git common dir.
-    $common = (& git -C $RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null)
-    $mainRoot = if ($LASTEXITCODE -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $RepoRoot }
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A1, 1e878d90 A8): read through DualVenueRunner.psm1 Get-DvGitFirstLine, the function the chain's and
+    # the lease batch's strip-folder discovery reads it through (the same git on PATH, the same bytes, decoded as UTF-8; never PowerShell's console decoder), with a
+    # per-child environment that carries no GIT_TRACE
+    $commonGit = Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    $common = $commonGit.line
+    $mainRoot = if ($commonGit.exitCode -eq 0 -and $common) { Split-Path -Parent ([string]$common) } else { $RepoRoot }
     $ReceiptRoot = Join-Path $mainRoot '.claude-state\dual-venue\receipts'
 }
 $rrCert = $(if ($OfflineTestMode) { $ReceiptRoot } else { Test-DvLocalReceiptRoot -Path $ReceiptRoot })
@@ -348,7 +359,8 @@ $visualRequest = Get-DvVisualCaptureRequest -Spec $spec
 $role = $null
 if ($null -ne $table) { $role = Get-DvVenueRole -Table $table -Card ([string]$spec.card) -Venue $Venue }
 $methodRel = 'tools/profiling/dual-venue/Invoke-VenueLeg.ps1'
-$methodBlob = (& git -C $RepoRoot hash-object (Join-Path $here 'Invoke-VenueLeg.ps1') 2>$null)
+# r5 (adversary 1e878d90 A8): a per-child environment (Get-DvGitFirstLine: no GIT_TRACE reaches this git, whatever another runspace set after the process-wide scrub)
+$methodBlob = (Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('hash-object', (Join-Path $here 'Invoke-VenueLeg.ps1'))).line
 $receipt = New-DvReceipt -Card ([string]$spec.card) -LegId ([string]$spec.legId) -DeclaredVenue $Venue -Role $role -Actor $Actor `
     -Method $methodRel -MethodBlobId ([string]$methodBlob) -Backend $Backend -LookFlavor $lookFlavor
 $receipt.subject.buildManifestSha256 = $BuildManifestSha256
@@ -570,7 +582,7 @@ try {
         $paceReceiptLook = [pscustomobject]@{ receipt = [string]$spec.generatorArgs.lookReceipt; receiptSha256 = [string]$spec.generatorArgs.lookReceiptSha256 }
     }
     if ($isLook -or $null -ne $paceReceiptLook) {
-        $receiptCommit = if ($OfflineTestMode) { [string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null) } else { [string]$sources.headCommit }
+        $receiptCommit = if ($OfflineTestMode) { [string](Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')).line } else { [string]$sources.headCommit }
         $lookReceipt = Read-DvCommittedLookReceipt -RepoRoot $RepoRoot -Commit $receiptCommit.Trim() -Look $(if ($isLook) { $spec.look } else { $paceReceiptLook })
         if (-not $lookReceipt.ok) { Stop-Refused 'LOOK_RECEIPT_UNBOUND' }
         # (a pace leg that names the keys must name a receipt: empty or null values are refused, never read as "no receipt")
@@ -583,7 +595,7 @@ try {
     # EXPORT-VENUE-LEG-1: the export leg's batch receipt (-r), read the same way: COMMITTED at the admission head (offline: HEAD), bound by export.receiptSha256.
     $exportReceiptPath = $null
     if ($isExport) {
-        $exportCommit = if ($OfflineTestMode) { [string](& git -C $RepoRoot rev-parse --verify HEAD 2>$null) } else { [string]$sources.headCommit }
+        $exportCommit = if ($OfflineTestMode) { [string](Get-DvGitFirstLine -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')).line } else { [string]$sources.headCommit }
         $exportReceipt = Read-DvCommittedLookReceipt -RepoRoot $RepoRoot -Commit $exportCommit.Trim() -Look ([pscustomobject]@{ receipt = [string]$spec.export.receipt; receiptSha256 = [string]$spec.export.receiptSha256 })
         if (-not ($exportReceipt.ok -and $exportReceipt.present)) { Stop-Refused 'LOOK_RECEIPT_UNBOUND' }
         $exportReceiptPath = Join-Path $workDirResolved "$jobStem.export-receipt.marxml"
@@ -1087,7 +1099,7 @@ if ($isLook -and $artifactsShare) {
             $sheetCopy = Join-Path $SheetCopyDir "sheet-$($spec.legId)-$Venue-$Backend-$lookFlavor.png"
             Invoke-DvCollect 'copy' $sheetCopy {
                 New-Item -ItemType Directory -Force -Path $SheetCopyDir | Out-Null
-                Copy-Item -LiteralPath $sheetLocal -Destination $sheetCopy -Force
+                Copy-VenueOutputByRename -Source $sheetLocal -Destination $sheetCopy
             }
         }
     } elseif (Test-Path -LiteralPath $composeShare -PathType Leaf) {
@@ -1131,7 +1143,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
         $stripCopy = Join-Path $stripDir "strip-$($spec.legId)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
         Invoke-DvCollect 'copy' $stripCopy {
             New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-            Copy-Item -LiteralPath $receipt.visual.stripPath -Destination $stripCopy -Force
+            Copy-VenueOutputByRename -Source $receipt.visual.stripPath -Destination $stripCopy
         }
         $receipt.visual.stripCopyPath = $stripCopy
     }
@@ -1148,7 +1160,7 @@ if ($visualRequest.applies -and $visualRequest.requested -and $artifactsShare -a
                 $preStripCopy = Join-Path $stripDir "strip-$($spec.legId)-$($preDir.Name)-$Venue-$Backend-$($SourceCommit.Substring(0, 8))-$runStamp.png"
                 Invoke-DvCollect 'copy' $preStripCopy {
                     New-Item -ItemType Directory -Force -Path $stripDir | Out-Null
-                    Copy-Item -LiteralPath $preVisual.stripPath -Destination $preStripCopy -Force
+                    Copy-VenueOutputByRename -Source $preVisual.stripPath -Destination $preStripCopy
                 }
                 $preVisual.stripCopyPath = $preStripCopy
             }

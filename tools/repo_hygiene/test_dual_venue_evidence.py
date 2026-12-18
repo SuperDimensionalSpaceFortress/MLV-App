@@ -39,6 +39,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3414,6 +3415,149 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
         self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
         self.assertTrue((local / "sheet-unit-leg-ultra-magnus-cpu-classic.png").exists())
+
+    def test_poi1_a3_a_sheet_copy_name_linked_to_the_leg_spec_never_overwrites_the_spec(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3, blocker; r2: adversary 3be107bf A1-A6): the leg copied its contact sheet (and its visual strips) with
+        Copy-Item -Force, which opens the name and truncates whatever file it reaches, so a sheet name that became a hard link to the leg spec AFTER the parent's census
+        overwrote the judged bytes with PNG bytes. Every sheet and strip copy is now written to a NEW file and renamed over the name (Copy-VenueOutputByRename): the link at the
+        name is replaced, the spec keeps its bytes, and the leg PASSes with the sheet at its name. Control: test_the_sheet_copy_dir_must_be_under_claude_state (no link)."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1a3"
+        local.mkdir(parents=True)
+        spec = self.write_spec(leg_type="look")
+        before = spec.read_bytes()
+        sheet = local / "sheet-unit-leg-ultra-magnus-cpu-classic.png"
+        os.link(spec, sheet)
+        proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(spec.read_bytes(), before, "the sheet copy must never write into the leg spec. " + proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt.get("outcomeDetail"))
+        self.assertNotEqual(sheet.read_bytes(), before, "the name now holds the new sheet, not the spec")
+        self.assertEqual(os.stat(spec).st_nlink, 1, "the link at the name was replaced, so the spec has one name again")
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        for dest in ("$sheetCopy", "$stripCopy", "$preStripCopy"):
+            self.assertNotRegex(leg, r"Copy-Item [^\n]*-Destination " + re.escape(dest) + r" -Force", f"{dest} is written only through the write-new-then-rename copy")
+            self.assertRegex(leg, r"Copy-VenueOutputByRename -Source \S+ -Destination " + re.escape(dest) + r"\n")
+
+    def test_poi1_f933_a2_a_sheet_name_linked_to_another_planned_spec_is_never_overwritten(self) -> None:
+        """r1 fix iteration (adversary f933a521 A2) and r2 (adversary 3be107bf A2, A3, A4): a sheet name linked after the census to ANOTHER spec of the parent's plan was
+        overwritten. r1 handed the judged identities down in a process-wide variable, which a second chain in the same process overwrote (A4), the batch filled from the wrong
+        read (A2) and from a case-folded path list (A3). The rename copy needs no identity at all: no variable is inherited, and the other spec keeps its bytes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1f933a2"
+        local.mkdir(parents=True)
+        spec = self.write_spec(leg_type="look")
+        other = self.tmp / "other-planned-spec.json"
+        other.write_text(spec.read_text(encoding="utf-8").replace("unit-leg", "unit-other"), encoding="utf-8")
+        before = other.read_bytes()
+        os.link(other, local / "sheet-unit-leg-ultra-magnus-cpu-classic.png")
+        proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(other.read_bytes(), before, "a copy must never write into another judged spec. " + proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt.get("outcomeDetail"))
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            self.assertNotIn("MLV_VENUE_PROTECTED_FILE_KEYS", (DV / name).read_text(encoding="utf-8"), f"{name}: no process-wide identity list is written or read")
+
+    def test_poi1_f933_a5_a_read_only_ordinary_sheet_at_the_name_is_still_replaced(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A5, major): Copy-Item -Force replaced a READ-ONLY file at the sheet name. The rename copy
+        replaces a read-only name too (FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE), with no attribute cleared: the leg PASSes and the sheet holds the new bytes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1f933a5"
+        local.mkdir(parents=True)
+        old = local / "sheet-unit-leg-ultra-magnus-cpu-classic.png"
+        old.write_bytes(b"an older sheet")
+        os.chmod(old, stat.S_IREAD)
+        self.addCleanup(lambda: old.exists() and os.chmod(old, stat.S_IREAD | stat.S_IWRITE))
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", (receipt or {}).get("outcomeDetail", proc.stdout[-2000:] + proc.stderr[-2000:]))
+        self.assertNotEqual(old.read_bytes(), b"an older sheet", "the read-only sheet is replaced, as Copy-Item -Force replaced it")
+
+    def test_poi1_r2_a5_a_read_only_spec_linked_at_the_name_keeps_its_bytes_and_its_attribute(self) -> None:
+        """r2 (adversary 3be107bf A5, major; A1 by construction): r1 cleared the read-only attribute BY NAME after an identity check, so a name swapped to a link to a protected
+        read-only spec lost the spec's attribute; and the identity was sampled around a separate read (A1). The rename copy opens no existing file and clears no attribute:
+        the read-only spec linked at the sheet name keeps its bytes AND its read-only attribute, and the leg PASSes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1r2a5"
+        local.mkdir(parents=True)
+        spec = self.write_spec(leg_type="look")
+        before = spec.read_bytes()
+        os.chmod(spec, stat.S_IREAD)
+        self.addCleanup(lambda: spec.exists() and os.chmod(spec, stat.S_IREAD | stat.S_IWRITE))
+        os.link(spec, local / "sheet-unit-leg-ultra-magnus-cpu-classic.png")
+        proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(spec.read_bytes(), before, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertFalse(os.stat(spec).st_mode & stat.S_IWRITE, "the spec keeps its read-only attribute")
+        self.assertEqual(receipt["outcome"], "PASS", receipt.get("outcomeDetail"))
+        module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = module[module.index("function Copy-VenueOutputByRename {"):]
+        fn = "\n".join(l for l in fn[:fn.index("\n}\n")].splitlines() if not l.lstrip().startswith("#"))
+        self.assertIn("[VenueOutputCopyNative]::CopyNew($Source, $dest, [ref]$err)", fn, "the copy writes only a NEW file, through one native handle")
+        native = module[module.index("public static int CopyNew("):]
+        self.assertIn("CreateFileW(Extended(tmp), 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)", native, "CREATE_NEW, GENERIC_WRITE | DELETE, no sharing")
+        self.assertNotIn("ReadAllBytes", native, "streamed, never one whole-file array")
+        for banned in ("SetAttributes", "Open-VenueChainOutput", "FileMode]::Open", "FileMode]::Create,", "FileMode]::Truncate", "FileMode]::OpenOrCreate", "Copy-Item"):
+            self.assertNotIn(banned, fn, f"the copy never opens or re-attributes an existing file ({banned})")
+
+    def test_poi1_r5_a6_every_native_path_of_the_rename_copy_is_extended_length(self) -> None:
+        """r5 (adversary e4834b37 A6, major): the temporary sibling (+45 characters) went to CreateFileW without the \\\\?\\ prefix (only the rename target had it), so with
+        LongPathsEnabled=0 a destination near MAX_PATH could not be copied. Every path the copy hands to a native call now goes through Extended(). PIN (this host has
+        LongPathsEnabled=1, so the unprefixed create succeeds here and the row cannot go red functionally): no native call of VenueOutputCopyNative takes a raw path, plus
+        a functional copy to a destination whose temporary sibling is longer than MAX_PATH. RED on e4834b37 (CreateFileW(tmp, ...))."""
+        module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = module[module.index("public static class VenueOutputCopyNative {"):]
+        native = native[:native.index("\n'@")]
+        calls = re.findall(r"CreateFileW\((\w+(?:\(\w+\))?),", native)
+        self.assertEqual(calls, ["Extended(tmp)"], f"every created path is extended-length: {calls}")
+        self.assertIn("string target = Extended(destination);", native)
+        # A6's input shape: a 222-character directory and a 256-character destination (the temporary sibling is then 268 characters)
+        base = self.tmp / ".claude-state"
+        deep = base / ("a" * (222 - len(str(base)) - 1))
+        deep.mkdir(parents=True)
+        self.assertEqual(len(str(deep)), 222)
+        src = self.tmp / "src-poi1r5a6.png"
+        src.write_bytes(b"sheet bytes r5 a6")
+        dest = deep / ("s" * (256 - 222 - 1 - 4) + ".png")
+        self.assertEqual(len(str(dest)), 256)
+        self.assertGreater(len(str(deep / (".dvcopy-" + "0" * 32 + ".part"))), 260)
+        proc = run_pwsh(["-Command", f"$m = Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -PassThru; & $m {{ Initialize-VenueOutputCopyNative }}; $e = $null; "
+                         f"[VenueOutputCopyNative]::CopyNew('{src}', '{dest}', [ref]$e); [string]$e"])
+        self.assertEqual(proc.stdout.strip().splitlines()[0], "0", proc.stdout + proc.stderr)
+        self.assertEqual(dest.read_bytes(), b"sheet bytes r5 a6")
+
+    def test_poi1_r2_a6_a_directory_at_the_copy_name_receives_the_copy_inside_it(self) -> None:
+        """r2 (adversary 3be107bf A6, major): Copy-Item -Force copied into a directory that sat at the copy name, and r1's handle open refused it (UNRESOLVED). The rename copy
+        keeps Copy-Item's rule: the sheet lands inside the directory under its source name, and the leg PASSes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1r2a6"
+        target = local / "sheet-unit-leg-ultra-magnus-cpu-classic.png"
+        target.mkdir(parents=True)
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", (receipt or {}).get("outcomeDetail", proc.stdout[-2000:] + proc.stderr[-2000:]))
+        inside = [p for p in target.iterdir() if not p.name.startswith(".dvcopy-")]
+        self.assertEqual(len(inside), 1, f"one copy inside the directory: {list(target.iterdir())}")
+        self.assertEqual([p for p in local.rglob(".dvcopy-*")], [], "no temporary copy is left behind")
+
+    def test_poi1_r2_a10_an_in_session_leg_scrubs_git_trace_even_with_the_module_already_loaded(self) -> None:
+        """r2 (adversary 3be107bf A10, blocker): the leg imported the shared preflight WITHOUT -Force, so in a session that had already loaded it the import re-ran nothing and
+        GIT_TRACE set after that load reached the leg's own `& git` (its method blob, after the spec read): git appended its trace to the spec. The leg (and the baseline)
+        now import with -Force and call Set-VenueGitTraceOff on every run: in-session, with GIT_TRACE naming the spec, the spec is byte-identical."""
+        self.write_artifacts(sheet=True)
+        spec = self.write_spec(leg_type="look")
+        before = spec.read_bytes()
+        self.stamp_identity("ultra-magnus", self.build_sha)
+        cfg = {"log": str(self.log), "genLog": str(self.gen_log), "probe": HEALTHY_PROBE, "mainMode": "capture", "healthMode": "ok",
+               "artifactsAgentPath": "X:\\stub\\agent\\outbox\\unit.artifacts", "genRefusal": None, "clipContentSha256": CLIP_CONTENT_SHA, "token": None, "exitCode": 0}
+        self.stub_cfg.write_text(json.dumps(cfg), encoding="utf-8")
+        args = ["-Venue", "ultra-magnus", "-LegSpec", str(spec), "-SourceCommit", self.sha, "-BuildManifestSha256", self.build_sha, "-VenueTablePath", str(self.table),
+                "-ReceiptRoot", str(self.receipts), "-OfflineTestMode", "-UmRunScript", str(self.um), "-GeneratorScript", str(self.gen), "-WorkDir", str(self.tmp / "work"),
+                "-ConsentPath", str(self.consent), "-RepoRoot", str(ROOT), "-Actor", "unit-test", "-Backend", "cpu"]
+        quoted = " ".join("-" + a[1:] if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in args)
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; $env:GIT_TRACE = '{spec}'; "
+                  f"try {{ & '{DV / 'Invoke-VenueLeg.ps1'}' {quoted} }} catch {{ Write-Output $_.Exception.Message }}; 'IN_SESSION_DONE'")
+        proc = run_pwsh(["-Command", script], env_extra={"DVE_STUB": str(self.stub_cfg)})
+        self.assertIn("IN_SESSION_DONE", proc.stdout, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertEqual(spec.read_bytes(), before, "no git the in-session leg starts may append a trace to its spec. " + proc.stdout[-2000:] + proc.stderr[-2000:])
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueBaseline.ps1"):
+            text = (DV / name).read_text(encoding="utf-8")
+            self.assertIn("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking\nSet-VenueGitTraceOff $null\n", text, name)
 
     def test_mutation_without_the_sheet_copy_guard_an_owner_sheet_is_copied_anywhere(self) -> None:
         mutated = self.mutated_runner([("Invoke-VenueLeg.ps1", "    $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir", "    $null = Test-DvLocalReceiptRoot -Path $SheetCopyDir")])

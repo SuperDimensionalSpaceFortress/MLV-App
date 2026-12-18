@@ -601,7 +601,9 @@ $script:SheetCopyDirPath = $(if ($SheetCopyDir) { [string](Resolve-VenueFileSyst
 # r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1
 # $stripDir: -ReceiptRoot, which the batch forwards, else the leg's default under its main checkout). That folder is a fourth zone (strip names only: no look sheet is copied
 # without -SheetCopyDir), derived by the leg's own rule (VenueLegSpecPreflight.psm1 Get-VenueLegDefaultStripDir).
-$script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot $ReceiptRoot) } else { '' })
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7, the batch sibling): bounded by -DeadlineUtc (30 s cap, the 2 s reserve); a discovery it cut short is '' and refused below
+$script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot $ReceiptRoot -BoundSec (Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0) -NotAfterUtc ([DateTime]::new([Math]::Max(0L, $deadline.ToUniversalTime().Ticks - 20000000L), [DateTimeKind]::Utc)) -Detailed:$false) } else { '' })
+# r4 (adversary 22f3ecc5 A4): the 2 s reserve is taken on the ticks and clamped at 0, so a -DeadlineUtc within 2 s of DateTime.MinValue is a spent room (the typed refusal above), never a throw
 # r13 (adversary r12 A2, the batch sibling): '' is UNKNOWN, not "no folder" (a refused root and a root that could not be inspected, such as a venues.json held open, read the same),
 # and the cached '' kept the zone out of every later guard while the leg could still certify the root and copy its strip. It is refused before any claim (fail closed).
 if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }

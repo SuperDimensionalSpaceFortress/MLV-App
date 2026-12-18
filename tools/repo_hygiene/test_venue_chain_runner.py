@@ -1249,6 +1249,514 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(got[0], "", "a relative leg script the children would resolve in two places is UNKNOWN")
         self.assertEqual(os.path.normcase(got[2]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary pass 4 on 1219c14b: A2, A4, A7, A9)
+    def preflight_env(self, body: str, env: dict, timeout: int = 120) -> tuple[object, float]:
+        """preflight() with an explicit environment; returns (the JSON printed last, the wall seconds the pwsh took)."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        t0 = time.monotonic()
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=timeout, env=env)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1]), took
+
+    def _poi1_repo(self, name: str) -> tuple[Path, Path]:
+        """A git-initialised fixture repo with tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1; returns (repo, leg script)."""
+        repo = self.case / f"repo-{name}"
+        leg_dir = repo / "tools" / "profiling" / "dual-venue"
+        leg_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        leg = leg_dir / "Invoke-VenueLeg.ps1"
+        leg.write_text("# fixture", encoding="utf-8")
+        return repo, leg
+
+    def _poi1_stalled_git(self, seconds: int) -> dict:
+        """An environment whose first `git` on PATH is a stub that answers nothing for `seconds` (the stalled discovery of adversary A7's input)."""
+        bin_dir = self.case / "stalled-git-bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "git.cmd").write_text(f"@ping -n {seconds + 1} 127.0.0.1 >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        return self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
+    def test_poi1_a9_an_ambient_parameter_default_never_widens_the_read_bound(self) -> None:
+        """adversary 1219c14b A9 (major): Get-VenueLegSpecReadBoundSec was an advanced function, so a caller's $PSDefaultParameterValues entry for its -ReserveSec (or its -CapSec)
+        bound it: with -10 s as the reserve and 1.5 s to the deadline the bound was 11.5 s, and the planning read started with less than the 2 s reserve. It is now a plain function,
+        which no ambient default reaches: 1.5 s left is a bound <= 0, and an omitted -CapSec is the 120 s cap."""
+        body = ("$global:PSDefaultParameterValues['Get-VenueLegSpecReadBoundSec:ReserveSec'] = -10.0; $global:PSDefaultParameterValues['Get-VenueLegSpecReadBoundSec:CapSec'] = 1000000.0; "
+                "$near = Get-VenueLegSpecReadBoundSec -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(1.5)) -CapSec 120.0; "
+                "$far = Get-VenueLegSpecReadBoundSec -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(5000)); "
+                "ConvertTo-Json -Compress -InputObject @([double]$near, [double]$far)")
+        near, far = self.preflight(body)
+        self.assertLessEqual(near, 0.0, "1.5 s before the deadline less the 2 s reserve leaves no room, whatever the caller's defaults say")
+        self.assertEqual(far, 120.0, "an omitted -CapSec is the function's own 120 s cap, never an ambient default")
+
+    def test_poi1_a2_a_location_and_process_directory_that_differ_in_letter_case_are_two_directories(self) -> None:
+        """adversary 1219c14b A2 (blocker): the PowerShell location and the process directory were compared with OrdinalIgnoreCase, so in a CASE-SENSITIVE folder pair (Run and run,
+        two directories) a relative -LegScript was certified from one while the bounded child resolved it in the other. The comparison is now ordinal: spellings that differ only
+        in letter case are two directories, and the answer is UNKNOWN (''), which both callers refuse. (A case-sensitive folder needs fsutil setCaseSensitiveInfo, which a fixture
+        cannot rely on; on an ordinary folder the same two spellings reach one directory, so this row pins the decision, fail closed.) Control: the same spelling twice still derives."""
+        repo, _leg = self._poi1_repo("poi1a2")
+        rel = ".\\tools\\profiling\\dual-venue\\Invoke-VenueLeg.ps1"
+        upper = str(repo)[:-len("repo-poi1a2")] + "REPO-POI1A2"
+        # (Set-Location takes the folder's stored letter case; the process directory keeps the spelling it is given)
+        body = (f"Set-Location -LiteralPath '{repo}'; [Environment]::CurrentDirectory = '{upper}'; "
+                f"$split = [string](Get-VenueLegDefaultStripDir -LegScript '{rel}'); $loc = (Get-Location).ProviderPath; $proc = [Environment]::CurrentDirectory; "
+                f"[Environment]::CurrentDirectory = '{repo}'; "
+                f"$same = [string](Get-VenueLegDefaultStripDir -LegScript '{rel}'); "
+                "ConvertTo-Json -Compress -InputObject @($split, $loc, $proc, $same)")
+        split, loc, proc, same = self.preflight(body)
+        self.assertNotEqual(loc.rstrip("\\"), proc.rstrip("\\"), "the two spellings must differ for this row to mean anything")
+        self.assertEqual(loc.rstrip("\\").lower(), proc.rstrip("\\").lower(), "and differ only in letter case")
+        self.assertEqual(split, "", "two spellings that differ in letter case can be two directories: UNKNOWN")
+        self.assertEqual(os.path.normcase(same), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        self.assertNotIn("OrdinalIgnoreCase", fn[:fn.index("\n}\n")], "no case-blind directory comparison is left in the helper")
+
+    def test_poi1_a4_default_strip_discovery_never_writes_a_git_trace_into_the_spec(self) -> None:
+        """adversary 1219c14b A4 (blocker): the helper's bare `git` inherited GIT_TRACE (and trace2 targets, from the environment or the global git config), so a trace target
+        naming the judged leg spec had git APPEND to it during default-strip discovery, after the chain had judged its bytes. Every git the helper starts now runs with every
+        GIT_TRACE* target removed and the trace2 targets set to 0 (which also overrides a config target), and importing the module clears them from the process, so no child
+        the chain or the batch starts traces either. The answer is unchanged (tracing never changes rev-parse's output). End to end: a chain run with GIT_TRACE naming its spec
+        leaves the spec byte-identical."""
+        repo, leg = self._poi1_repo("poi1a4")
+        want = os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets"))
+        body = f"ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '{leg}'))"
+        # (r1 fix iteration, adversary f933a521 A4: Git for Windows' GIT_REDIRECT_STDOUT / _STDERR send git's own streams to a file, so they are cleared as well)
+        for label in ("GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "config-trace2.normalTarget", "config-trace2.eventTarget",
+                      "GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR"):
+            with self.subTest(label):
+                spec = self.case / f"spec-poi1a4-{label}.json"
+                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a4"}), encoding="utf-8")
+                before = spec.read_bytes()
+                env = dict(os.environ)
+                for k in [k for k in env if k.upper().startswith(("GIT_TRACE", "GIT_REDIRECT_"))]:
+                    del env[k]
+                if label.startswith("config-"):
+                    cfg = self.case / f"gitconfig-{label}"
+                    key = label.split(".", 1)[1]
+                    cfg.write_text(f"[trace2]\n\t{key} = {spec.as_posix()}\n", encoding="utf-8")
+                    env["GIT_CONFIG_GLOBAL"] = str(cfg)
+                else:
+                    env[label] = str(spec)
+                got, _ = self.preflight_env(body, env)
+                self.assertEqual(spec.read_bytes(), before, f"{label}: discovery must leave the spec's bytes untouched")
+                self.assertEqual([os.path.normcase(g) for g in got], [want])
+        spec = self.case / "spec-poi1a4-e2e.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a4"}), encoding="utf-8")
+        before = spec.read_bytes()
+        r = self.run_chain(self.case / "lane-poi1a4", [spec], "-NoSupplementary", "-Backend", "cpu", env=self.env(GIT_TRACE=str(spec)))
+        self.assertEqual(spec.read_bytes(), before, "the chain's discovery must not append a git trace to its judged spec")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # the leg's own `git` calls (its default receipt root, its method blob) run before and after it reads its spec: importing the shared preflight (which clears the
+        # process's trace targets) comes before the first one
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        scrub = leg_text.index("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1')")
+        # (r5, adversary 1e878d90 A8: the leg's gits run through Get-DvGitFirstLine, with a per-child environment, and no bare `& git` is left)
+        self.assertLess(scrub, leg_text.index("Get-DvGitFirstLine -RepoRoot"), "the leg clears every git trace target before its first git")
+        module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("\nSet-VenueGitTraceOff $null\n", module, "importing the preflight clears the process's git trace targets")
+
+    def test_poi1_a7_a_stalled_default_strip_discovery_is_bounded_by_the_deadline(self) -> None:
+        """adversary 1219c14b A7 (major): default-strip discovery (its git query and the venue-table read behind the receipt-root check) ran with no bound, so a git that
+        answered after 40 s held the chain synchronously past a deadline 12 s away before the census was even bounded. Discovery now takes -BoundSec and -NotAfterUtc (the
+        census's room, less the 2 s reserve): a git that does not answer in time is killed with its tree and the answer is TIMEOUT. The chain reads a discovery the deadline cut
+        short as the deadline's (exit 3, no probe, no claim, no leg) well before the stalled git would have answered."""
+        _repo, leg = self._poi1_repo("poi1a7")
+        env = self._poi1_stalled_git(40)
+        got, took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got, ["TIMEOUT", ""])
+        self.assertLess(took, 25.0, "the stalled git must be given up on at the bound, not waited for")
+
+    def test_poi1_f933_a3_a_stalled_receipt_root_check_is_given_up_on_at_the_bound(self) -> None:
+        """r1 fix iteration (adversary f933a521 A3, major): the receipt-root check (Test-DvLocalReceiptRoot: volume information, attributes and link targets, read
+        synchronously) ran after the bounded steps with no bound of its own, so a check that took 40 s (a drive that stopped answering) held discovery past a 3 s bound. It runs
+        on a worker runspace now, given up on when the room runs out: TIMEOUT within the bound. Input: a scratch copy of the dual-venue folder whose check sleeps 40 s first."""
+        scratch = self.case / "mut-poi1f933a3"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        runner = dv / "DualVenueRunner.psm1"
+        text = runner.read_text(encoding="utf-8")
+        anchor = "    param([Parameter(Mandatory)][string]$Path, [string[]]$AgentShares)\n"
+        self.assertEqual(text.count(anchor), 1)
+        runner.write_text(text.replace(anchor, anchor + "    Start-Sleep -Seconds 40\n"), encoding="utf-8")
+        rr = self.case / "x" / ".claude-state" / "dv" / "receipts"
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  f"$r = Get-VenueLegDefaultStripDir -LegScript '{dv / 'Invoke-VenueLeg.ps1'}' -ReceiptRoot '{rr}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -Detailed; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)")
+        t0 = time.monotonic()
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), ["TIMEOUT", ""])
+        self.assertLess(took, 25.0, "the stalled receipt-root check must be given up on at the bound, not waited for")
+
+    def test_poi1_f933_a6_the_discovery_cap_runs_on_a_monotonic_clock(self) -> None:
+        """r1 fix iteration (adversary f933a521 A6, major): the relative cap was an absolute wall-clock end, so a wall clock stepped back enlarged it (a 3 s cap became 63 s).
+        The cap now runs on a stopwatch started at entry, the wall clock only for -NotAfterUtc, and the room is the smaller of the two. (A wall-clock step cannot be made from a
+        fixture without elevation, so the rule is pinned on the helper.)"""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertIn("$sw = [Diagnostics.Stopwatch]::StartNew()", fn)
+        self.assertIn("$l = $capMs - $sw.ElapsedMilliseconds", fn)
+        self.assertIn("if ($na -gt 0) { $l = [Math]::Min($l,", fn)
+        self.assertNotIn("$endTicks", fn, "no wall-clock end stands for the relative cap")
+
+    def test_poi1_r2_a7_a_path_lookup_that_stalls_before_git_starts_is_bounded(self) -> None:
+        """r2 (adversary 3be107bf A7, major): the steps BEFORE the bounded git wait (Resolve-Path of the repo, finding git on PATH, Process.Start) ran synchronously on the
+        caller, so a PATH whose first entry is an unreachable share held discovery for the whole SMB timeout (about 21 s here) past a 3 s bound, and the chain read it as
+        UNKNOWN (exit 2) rather than its deadline's. They run on the worker now, which the caller gives up on in slices: TIMEOUT within the bound, timed around the call.
+        (The PATH is set after the module import, as a chain's would be; its first entry is a share on a fresh TEST-NET address, because the SMB client caches a server
+        that failed to answer. An uninterruptible OS lookup still runs on in the abandoned worker; the CALLER is not held. The caller's time is asserted always; the state
+        only when the lookup stalled, which this host does for about 21 s: where it answered at once the input was not built and the row is skipped.)"""
+        import random
+        _repo, leg = self._poi1_repo("poi1r2a7")
+        unc = f"\\\\{random.choice(('192.0.2', '198.51.100', '203.0.113'))}.{random.randint(1, 254)}\\nosuch\\bin;"
+        got, _took = self.preflight_env(
+            f"$env:PATH = '{unc}' + $env:PATH; $sw = [Diagnostics.Stopwatch]::StartNew(); "
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [double]$sw.Elapsed.TotalSeconds)", self.env(), timeout=180)
+        self.assertLess(got[2], 5.0, f"a PATH lookup that stalls must be given up on at the 3 s bound, not waited for ({unc})")
+        if got[0] == "OK":
+            self.skipTest(f"the unreachable PATH entry {unc} answered at once on this host, so the stall was not built")
+        self.assertEqual(got[:2], ["TIMEOUT", ""])
+
+    def test_poi1_r2_a8_the_discovery_wait_sees_a_wall_clock_step_within_one_slice_sweep(self) -> None:
+        """r2 (adversary 3be107bf A8, major) -- TIMING_SWEEP: the git and worker waits took the WHOLE remaining interval at once, so a forward wall-clock step past -NotAfterUtc
+        was seen only when the relative cap ran out. Wait-VenueSliced re-reads both clocks before every slice. Driven by a FAKE clock (no real sleep): cap 0..1000 ms in 25 ms
+        steps x work durations 500/680/750 ms x slice 25/100 ms x wall step none / at 1 ms / at 300 ms (+120 s past a -NotAfterUtc 90 s out). Every point: the wait answers
+        done iff the work finished before the effective end E = min(cap, the step instant), and it never runs past the cap, nor more than one slice past a wall step (a
+        real wait does not wake on a clock step, so the next slice boundary is where it is seen). Non-vacuity: test_poi1_r2_a8_mutant_*."""
+        out = self._poi1_r2_a8_sweep(DV / "VenueLegSpecPreflight.psm1")
+        self.assertEqual(out["bad"], [], "every sweep point must stop at its effective end")
+        self.assertEqual(out["points"], 41 * 3 * 2 * 3)
+
+    def test_poi1_r2_a8_mutant_a_whole_interval_wait_fails_the_sweep(self) -> None:
+        """Non-vacuity for the A8 sweep: Wait-VenueSliced with its slice removed (one wait of the whole remaining interval, r1's shape) misses the wall-clock step."""
+        scratch = self.case / "mut-poi1r2a8"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        mod = dv / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "[void](& $WaitMs ([int][Math]::Min($slice, $l)))"
+        self.assertEqual(text.count(anchor), 1)
+        mod.write_text(text.replace(anchor, "[void](& $WaitMs ([int]$l))"), encoding="utf-8")
+        out = self._poi1_r2_a8_sweep(mod)
+        self.assertTrue(out["bad"], "the whole-interval mutant must fail at least one sweep point")
+
+    def test_poi1_r5_a2_no_slice_starts_on_a_room_sample_taken_before_the_not_done_check_sweep(self) -> None:
+        """r5 (adversary e4834b37 A2, major) -- TIMING_SWEEP: Wait-VenueSliced sampled the room, then asked & $IsDone, then waited a slice on the OLD sample, so when the
+        not-done check itself took time across the end a slice still started after it. The room is now read again after the not-done observation. Driven by a FAKE clock
+        (no real sleep): end (cap) 0..1000 ms in 25 ms steps x the time one not-done check costs 0..1200 ms in 25 ms steps x slice 25/100 ms. Every point: no wait
+        starts at or after the end, and no wait reaches past it. RED on e4834b37 (A2's input LeftMs 1000, an IsDone that crosses the end, slice 100, fails)."""
+        out = self._poi1_r5_a2_sweep(DV / "VenueLegSpecPreflight.psm1")
+        self.assertEqual(out["bad"], [], "no slice may start on a stale room sample")
+        self.assertEqual(out["points"], 41 * 49 * 2)
+
+    def _poi1_r5_a2_sweep(self, mod: Path) -> dict:
+        body = (
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; "
+            "foreach ($slice in @(25, 100)) { for ($cost = 0; $cost -le 1200; $cost += 25) { for ($cap = 0; $cap -le 1000; $cap += 25) { "
+            "  $points++; $st = @{ t = 0L; late = '' }; "
+            "  $left = { [long]$cap - $st.t }; "
+            "  $isDone = { $st.t += [long]$cost; $false }; "
+            "  $wait = { param($ms) if ($st.t -ge $cap -or $st.t + [long]$ms -gt $cap) { $st.late = \"wait $ms at t=$($st.t)\" }; $st.t += [Math]::Max(1L, [long]$ms); $false }; "
+            "  $ok = Wait-VenueSliced -IsDone $isDone -WaitMs $wait -LeftMs $left -SliceMs $slice; "
+            "  if ([bool]$ok -or $st.late) { $bad.Add(\"slice=$slice cost=$cost cap=$cap ok=$ok $($st.late)\") } "
+            "} } }; "
+            "ConvertTo-Json -Compress -Depth 3 -InputObject @{ points = $points; bad = @($bad | Select-Object -First 20) }")
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r5_a2_the_start_gate_refuses_a_git_after_the_callers_end(self) -> None:
+        """r5 (adversary e4834b37 A2, major): the start gate checked only the stopped flag, so a worker that reached its git after the caller's end (the caller descheduled
+        before it could mark the handle stopped) still ran it. The kill handle now carries the caller's end (its stopwatch, cap and -NotAfterUtc ticks) and the gate refuses
+        a git past it while the git is still suspended; and the room is read again right before BeginInvoke. PIN (the descheduling cannot be forced from a fixture)."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("proc = $null; sw = $sw; capMs = $capMs; na = $na }", text)
+        worker = text[text.index("[void]$worker.AddScript(@'\n"):]
+        worker = worker[:worker.index("\n'@)")]
+        stopped = worker.index("if ($k['stopped'])")
+        expired = worker.index("if ($k['sw'].ElapsedMilliseconds -ge [long]$k['capMs'] -or ([long]$k['na'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge [long]$k['na']))")
+        assign = worker.index("AssignProcessToJobObject($k['job'], $proc.Handle)")
+        self.assertLess(stopped, expired)
+        self.assertLess(expired, assign, "the end is checked before the git joins the kill job (it is still suspended)")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        begin = fn.index("$async = $worker.BeginInvoke()")
+        self.assertIn("if ((& $leftMs) -le 0) { $worker.Dispose(); return (& $answer 'TIMEOUT' '') }", fn[begin - 200:begin])
+
+    def _poi1_r2_a8_sweep(self, mod: Path) -> dict:
+        body = (
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; "
+            "foreach ($slice in @(25, 100)) { foreach ($step in @(-1, 1, 300)) { foreach ($done in @(500, 680, 750)) { for ($cap = 0; $cap -le 1000; $cap += 25) { "
+            "  $points++; $st = @{ t = 0L }; "
+            "  $wall = { if ($step -ge 0 -and $st.t -ge $step) { $st.t + 120000L } else { $st.t } }; "
+            "  $left = { [Math]::Min([long]$cap - $st.t, 90000L - (& $wall)) }; "
+            "  $isDone = { $st.t -ge $done }; "
+            "  $wait = { param($ms) $adv = [long]$ms; if ($done -gt $st.t) { $adv = [Math]::Min($adv, [long]$done - $st.t) }; "
+            "            $st.t += [Math]::Max(1L, $adv); $st.t -ge $done }; "
+            "  $ok = Wait-VenueSliced -IsDone $isDone -WaitMs $wait -LeftMs $left -SliceMs $slice; "
+            "  $end = $(if ($step -ge 0) { [Math]::Min([long]$cap, [long]$step) } else { [long]$cap }); "
+            "  $limit = $(if ($step -ge 0) { [Math]::Min([long]$cap, [long]$step + $slice) } else { [long]$cap }); "
+            "  $want = $done -lt $end; "
+            "  if ([bool]$ok -ne $want -or $st.t -gt [Math]::Max($limit, 0L)) { $bad.Add(\"slice=$slice step=$step done=$done cap=$cap ok=$ok t=$($st.t) end=$end limit=$limit\") } "
+            "} } } }; "
+            "ConvertTo-Json -Compress -Depth 3 -InputObject @{ points = $points; bad = @($bad | Select-Object -First 20) }")
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r2_a9_a_git_child_that_holds_stderr_open_is_never_an_answer_and_is_killed(self) -> None:
+        """r2 (adversary 3be107bf A9, major): the discovery git waited only for stdout, so a git that printed its answer, exited 0 and left a child holding STDERR open was
+        accepted as OK (and Kill($true) on the exited parent could not reach that child). The query now runs through Invoke-DvGit (DualVenueRunner.psm1: started inside a job
+        object, every process it started killed, and a process that outlives git holding stdout or stderr is DV_GIT_PIPE_STRAGGLER): the answer is UNKNOWN, never OK, and the
+        holder is gone. Input: a git stub that prints a common dir, starts `ping -n 47` holding only stderr, and exits 0 at once."""
+        _repo, leg = self._poi1_repo("poi1r2a9")
+        bin_dir = self.case / "straggler-git-bin"
+        bin_dir.mkdir(exist_ok=True)
+        fake_common = self.case / "fake-main-poi1r2a9" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@start /b ping -n 47 127.0.0.1 1>nul\r\n@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 25.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "Start-Sleep -Milliseconds 500; "
+            "$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object { [string]$_.CommandLine -match '-n 47 127\\.0\\.0\\.1' }).Count; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [int]$left)", env, timeout=180)
+        self.assertEqual(got[:2], ["UNKNOWN", ""], "a git whose child still holds its stderr is never an answer")
+        self.assertEqual(got[2], 0, "the child holding the pipe is killed with the git's job")
+        self.assertLess(took, 40.0)
+
+    def test_poi1_r3_a10_the_venue_table_parse_runs_inside_the_bound_on_the_worker(self) -> None:
+        """r3 (adversary 1e878d90 A10, major): the venue table was decoded and parsed (ConvertFrom-Json) on the CALLER's thread, outside any bound, so a large accepted
+        table (here about 16 MB: the real venues plus a padding array, about 6 s to parse) held a 1 s discovery for the whole parse, and a worker was then started with its
+        room already negative. The table's bytes now go to the worker, which parses them inside the bound, and no worker starts once the room is gone. Input: a scratch
+        copy of the dual-venue folder with that table. The 1 s discovery answers within 2.5 s (timed in-process around the call); control: a 40 s discovery on the same
+        table still derives the sheets folder (the worker's parse works). (The adversary's other input, an ambient ConvertFrom-Json default in the caller's session, does
+        not reach the module's own cmdlet calls -- the module's session state has its own $PSDefaultParameterValues -- so it is not the input here.)"""
+        repo, leg = self._poi1_repo("poi1r3a10")
+        scratch = self.case / "mut-poi1r3a10"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        table = json.loads((dv / "venues.json").read_text(encoding="utf-8-sig"))
+        table["padding"] = [{"k": i, "v": f"x{i}"} for i in range(600000)]
+        (dv / "venues.json").write_text(json.dumps(table), encoding="utf-8")
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 1.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; $t1 = $sw.Elapsed.TotalSeconds; "
+                  f"$c = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 40.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [double]$t1, [string]$c.state, [string]$c.path)")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertLess(got[1], 2.5, f"parsing a large venue table must not hold a 1 s discovery: {got}")
+        self.assertEqual(got[0], "TIMEOUT", f"1 s of room cannot fit the git's 1 s margin: {got}")
+        self.assertEqual(got[2], "OK", f"control: the worker parses the table and derives the folder: {got}")
+        self.assertEqual(os.path.normcase(got[3]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        fn = fn[:fn.index("\n}\n")]
+        create = fn.index("$worker = [powershell]::Create()")
+        self.assertIn("if ($room -le 0) { return (& $answer 'TIMEOUT' '') }", fn[:create], "no worker starts with its room already gone")
+        caller_code = "\n".join(ln for ln in fn[:fn.index("AddScript(")].splitlines() if not ln.lstrip().startswith("#"))
+        self.assertNotIn("ConvertFrom-Json", caller_code, "the caller's thread parses no JSON")
+
+    def _poi1_r4_a3_wall_step(self, mod: Path, name: str, ping_n: int) -> list:
+        """Adversary 1e878d90 A3's input: -BoundSec 30, -NotAfterUtc 90 s out, a git (git.cmd -> `ping -n <ping_n>`) that stalls inside Invoke-DvGit's WaitForExit, and the
+        wall clock stepped +120 s at t=1 s (through the module's wall-clock seam: a real step needs elevation). Returns [state, caller seconds, stub pings left 0.5 s after]."""
+        # r4 fix iteration (adversary 22f3ecc5 A8): the stub pings a loopback address drawn at random for this run (127.a.b.c), so the count and the cleanup below match
+        # only the process this fixture started, never an independent `ping -n <n> 127.0.0.1` of the same user
+        import random
+        addr = f"127.{random.randint(1, 254)}.{random.randint(1, 254)}.{random.randint(2, 254)}"
+        _repo, leg = self._poi1_repo(name)
+        bin_dir = self.case / f"wallstep-git-bin-{name}"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "git.cmd").write_text(f"@ping -n {ping_n} {addr} >nul\r\n@exit /b 0\r\n", encoding="ascii")
+        rx = f"-n {ping_n} " + addr.replace(".", "\\.") + "$"
+        script = (f"$ErrorActionPreference='Stop'; $m = Import-Module '{mod}' -DisableNameChecking -PassThru; "
+                  f"$env:PATH = '{bin_dir}' + [IO.Path]::PathSeparator + $env:PATH; "
+                  "& $m { $script:FakeT0 = [DateTime]::UtcNow.Ticks; $script:VenueDiscoveryUtcTicks = { $n = [DateTime]::UtcNow.Ticks; if ($n - $script:FakeT0 -ge 10000000L) { $n + 1200000000L } else { $n } } }; "
+                  f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 30.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(90)) -Detailed; "
+                  "$took = $sw.Elapsed.TotalSeconds; Start-Sleep -Milliseconds 500; "
+                  f"$left = @(Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ ([string]$_.CommandLine).Trim() -match '{rx}' }}).Count; "
+                  f"Get-CimInstance Win32_Process -Filter \"Name = 'PING.EXE'\" | Where-Object {{ ([string]$_.CommandLine).Trim() -match '{rx}' }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Ignore }}; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [double]$took, [int]$left)")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r4_a3_a_wall_clock_step_never_leaves_the_discovery_git_running(self) -> None:
+        """r4 (adversary 1e878d90 A3, blocker): the worker's git runs on a monotonic limit fixed when it starts, so a forward wall-clock step past -NotAfterUtc made the caller
+        answer TIMEOUT (after BeginStop, which cannot interrupt WaitForExit) while that git and its children were still running. The caller now owns a kill job every discovery
+        git joins at its creation, and terminates it before it answers on every path. Input: A3's (see _poi1_r4_a3_wall_step). The answer is TIMEOUT within about one slice
+        of the step, and the stalled git's child is gone. RED on 5bd75826: the step is not seen (the answer waits ~15 s for the git's own limit). Non-vacuity: the mutant below."""
+        state, took, left = self._poi1_r4_a3_wall_step(DV / "VenueLegSpecPreflight.psm1", "poi1r4a3", 43)
+        self.assertEqual(state, "TIMEOUT")
+        self.assertLess(took, 5.0, "the caller answers at the wall step, not at the git's own monotonic limit")
+        self.assertEqual(left, 0, "no process the discovery git started outlives the caller's answer")
+
+    def test_poi1_r4_a3_mutant_without_the_caller_kill_the_git_outlives_the_answer(self) -> None:
+        """Non-vacuity for the A3 row: Stop-VenueDiscoveryGit made a no-op (the r3 shape: BeginStop only) answers TIMEOUT at the step with the git's child still running."""
+        scratch = self.case / "mut-poi1r4a3"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        mod = dv / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        anchor = "function Stop-VenueDiscoveryGit {\n    param($Kill)\n"
+        self.assertEqual(text.count(anchor), 1)
+        mod.write_text(text.replace(anchor, anchor + "    return\n"), encoding="utf-8")
+        state, took, left = self._poi1_r4_a3_wall_step(mod, "poi1r4a3m", 44)
+        self.assertEqual(state, "TIMEOUT")
+        self.assertLess(took, 5.0)
+        self.assertGreater(left, 0, "without the caller's kill the stalled git's child must still be running when the caller answers")
+
+    def test_poi1_r4_a6_a_healthy_git_cmd_shim_is_started_and_answers(self) -> None:
+        """r4 (adversary 1e878d90 A6, DISTINGUISH): the claim was that Start-DvGitInJob hands a .cmd shim's path straight to CreateProcessW, which then refuses it
+        (DV_GIT_START_FAILED -> UNKNOWN), so the stall and straggler rows (A7, A9) could pass with the fixture never started. CreateProcessW with no application name
+        runs a .cmd through the command interpreter, so the shim starts. Input: A6's (a PATH entry with a space and a `!`, whose git.cmd echoes a common dir and exits 0).
+        The answer is OK with the sheets folder derived from the shim's common dir: only a started shim can produce it."""
+        _repo, leg = self._poi1_repo("poi1r4a6")
+        bin_dir = self.case / "Fixtures !" / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        fake_common = self.case / "fake main-poi1r4a6" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, _took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 25.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got[0], "OK", "a healthy git.cmd shim is started (through the command interpreter) and answers")
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
+
+    def test_poi1_r4_fix_a3_a_healthy_git_that_answers_inside_the_room_is_used(self) -> None:
+        """r4 fix iteration (adversary 22f3ecc5 A3, major): the worker gave its git (room - 1 s) / 2, so a healthy git that answered inside the discovery room but after that
+        halved bound was killed and read as TIMEOUT (the chain then exits 3 with time left). Inside the caller's kill job the git now gets the whole room. Input: a git.cmd
+        that answers a common dir after about 4 s, with an 8 s bound (r2's bound: 3.5 s). The answer is OK with the derived folder. RED 22f3ecc5: TIMEOUT."""
+        _repo, leg = self._poi1_repo("poi1r4fa3")
+        bin_dir = self.case / "slow-git-bin-poi1r4fa3"
+        bin_dir.mkdir(exist_ok=True)
+        fake_common = self.case / "fake-main-poi1r4fa3" / ".git"
+        (bin_dir / "git.cmd").write_text(f"@ping -n 5 127.0.0.1 >nul\r\n@echo {fake_common.as_posix()}\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        got, _took = self.preflight_env(
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 8.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
+        self.assertEqual(got[0], "OK", f"a git that answers inside the room is used: {got}")
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(str(fake_common.parent / ".claude-state" / "dual-venue" / "sheets")))
+
+    def test_poi1_r5_a1_the_discovery_and_the_legs_own_code_name_one_folder_under_a_cp437_console(self) -> None:
+        """r5 (adversary e4834b37 A1 = 22f3ecc5 A5, blocker): the leg read its common dir with a bare `& git`, which PowerShell decodes with [Console]::OutputEncoding
+        (CP437 on a console host: byte 0x82 is an e-acute), while the discovery worker decoded git's bytes as UTF-8 (U+FFFD): two folders. Both now read through
+        DualVenueRunner.psm1 Get-DvGitFirstLine (the same git, the same bytes, UTF-8). Input: A1's (a console set to CP437, a healthy git.cmd that `type`s the raw bytes
+        <base>/Caf\\x82/.git CRLF, the default receipt root). The row runs the leg's OWN default-receipt-root lines (cut from Invoke-VenueLeg.ps1, so the row follows the
+        leg) in the same process: the folder they derive is the folder the discovery answered. Non-vacuity: in that process the console decoder and UTF-8 read the bytes
+        differently (so a leg still on the console decoder differs). RED on e4834b37."""
+        _repo, leg = self._poi1_repo("poi1r5a1")
+        bin_dir = self.case / "cp437-git-bin-poi1r5a1"
+        bin_dir.mkdir(exist_ok=True)
+        base = str(self.case / "cp437-main").replace("\\", "/")
+        raw = base.encode("ascii") + b"/Caf\x82/.git\r\n"
+        (bin_dir / "answer.bin").write_bytes(raw)
+        (bin_dir / "git.cmd").write_text(f"@type \"{bin_dir / 'answer.bin'}\"\r\n@exit /b 0\r\n", encoding="ascii")
+        env = self.env(PATH=str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+        leg_text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = leg_text.index("if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {\n") + len("if ([string]::IsNullOrWhiteSpace($ReceiptRoot)) {\n")
+        block = leg_text[start:leg_text.index("    $ReceiptRoot = Join-Path $mainRoot", start)]
+        self.assertIn("$mainRoot = ", block)
+        block_file = self.case / "leg-default-root-block-poi1r5a1.ps1"
+        block_file.write_text(block, encoding="utf-8")
+        got, _took = self.preflight_env(
+            "try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437) } catch { $null = $_ }; "
+            f"$r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 20.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+            f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking; "
+            f"$RepoRoot = '{leg.parent.parent.parent.parent}'; . '{block_file}'; "
+            "$want = [IO.Path]::GetFullPath((Join-Path (Join-Path (Join-Path ([string]$mainRoot) '.claude-state') 'dual-venue') 'sheets')); "
+            "$bare = [string](@(& git rev-parse --path-format=absolute --git-common-dir)[0]); "
+            f"$utf8 = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('{bin_dir / 'answer.bin'}')).TrimEnd(); "
+            "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path, [string]$want, [string]$bare, [string]$utf8)", env, timeout=180)
+        self.assertNotEqual(got[3], got[4], f"non-vacuity: this process's console decoder must read the bytes differently from UTF-8: {got}")
+        self.assertEqual(got[0], "OK", got)
+        self.assertEqual(os.path.normcase(got[1]), os.path.normcase(got[2]), f"the discovery's folder is the folder the leg's own lines derive: {got}")
+
+    def test_poi1_r5_a8_no_bare_git_in_the_leg_or_the_baseline_and_every_baseline_child_is_scrubbed(self) -> None:
+        """r5 (adversary 1e878d90 A8, blocker): the leg's and the baseline's gits inherited the PROCESS environment, scrubbed once, so a GIT_TRACE another runspace set
+        after the scrub reached them. Each now gets its own environment block: the leg's and the baseline's gits run through Get-DvGitFirstLine (Invoke-DvGit drops
+        GIT_TRACE* and GIT_REDIRECT_* from the child's copy), and every child the baseline starts scrubs its own ProcessStartInfo.Environment. Functional half: with
+        GIT_TRACE naming a file set in the session, Get-DvGitFirstLine answers and the file stays absent. RED on e4834b37 (bare `& git` at four leg lines)."""
+        for name in ("Invoke-VenueLeg.ps1", "Invoke-VenueBaseline.ps1"):
+            code = [ln for ln in (DV / name).read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")]
+            bare = [ln for ln in code if re.search(r"&\s*git(\.exe)?\s", ln)]
+            self.assertEqual(bare, [], f"{name}: a bare git inherits the process environment: {bare}")
+        text = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        starts = [m.start() for m in re.finditer(re.escape("[Diagnostics.Process]::Start($psi)"), text)]
+        self.assertGreaterEqual(len(starts), 3)
+        for s in starts:
+            psi = text.rindex("[Diagnostics.ProcessStartInfo]::new(", 0, s)
+            self.assertIn("Set-VenueGitTraceOff $psi.Environment", text[psi:s], "every child the baseline starts scrubs its own environment block")
+        repo, _leg = self._poi1_repo("poi1r5a8")
+        trace = self.case / "trace-poi1r5a8.txt"
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking; $env:GIT_TRACE = '{trace}'; "
+                  f"$g = Get-DvGitFirstLine -RepoRoot '{repo}' -GitArgs @('rev-parse', '--is-inside-work-tree'); "
+                  f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  "$psi = [Diagnostics.ProcessStartInfo]::new('git'); $psi.Environment['GIT_TRACE'] = 'x'; $psi.Environment['GIT_REDIRECT_STDOUT'] = 'y'; "
+                  "$o = @(Set-VenueGitTraceOff $psi.Environment); "
+                  "ConvertTo-Json -Compress -InputObject @([int]$g.exitCode, [string]$g.line, [int]$o.Count, [bool]$psi.Environment.ContainsKey('GIT_TRACE'), [bool]$psi.Environment.ContainsKey('GIT_REDIRECT_STDOUT'))")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # (the third value: scrubbing a ProcessStartInfo block writes NOTHING to the pipeline; Dictionary.Remove's bool once leaked out and made the baseline's
+        # Invoke-BoundedFetch return a value its caller read as a fetch kill record -- test_venue_baseline.py test_a_fetch_that_returns_in_time_is_run_once_*)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), [0, "true", 0, False, False], r.stdout)
+        self.assertFalse(trace.exists(), "the git's own environment carries no GIT_TRACE")
+
+    def test_poi1_r5_a3_the_discovery_worker_refuses_an_uncontained_git_start(self) -> None:
+        """r5 (adversary e4834b37 A3, blocker): when Invoke-DvGit's suspended start was unavailable (its own job not created, a native failure before the child exists,
+        or 32-bit) it fell back to Process.Start, which runs git BEFORE the start gate joins it to the caller's kill job. The worker now sets the runner's
+        DvRequireSuspendedStart while the caller holds a kill job, and Invoke-DvGit refuses the fallback (DV_GIT_START_UNCONTAINED, read as UNKNOWN). The runner half
+        is driven in test_dual_venue_git_calls.py (test_a_caller_that_requires_containment_never_gets_the_process_start_fallback); this pins the worker's half."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        worker = text[text.index("[void]$worker.AddScript(@'\n"):]
+        worker = worker[:worker.index("\n'@)")]
+        gate =worker.index("$script:DvRequireSuspendedStart = ($VenueDiscoveryKill['job'] -ne [IntPtr]::Zero)")
+        self.assertLess(gate, worker.index("Get-DvGitFirstLine -RepoRoot $Repo"), "the requirement is set before the git is started")
+        self.assertIn("if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }", worker)
+
+    def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
+        """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""
+        env = self._poi1_stalled_git(40)
+        spec = self.case / "spec-poi1a7.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a7"}), encoding="utf-8")
+        rd = self.case / "lane-poi1a7"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [spec], "-NoSupplementary", "-Backend", "cpu", env=env, deadline_sec=12)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertLess(took, 32.0, "the chain must end at its deadline, not after the stalled discovery answered")
+        self.assertEqual(self.quiet_calls(), [], "no quiet probe may run")
+        self.assertEqual(self.leg_calls(), [], "no leg may start")
+        self.assertFalse(self.claim_path.exists(), "no claim may be taken")
+
     def test_r13_a3_a_run_dir_junction_re_pointed_during_the_probe_never_takes_the_append_into_the_spec(self) -> None:
         """adversary r12 A3 (blocker), end to end: -RunDir is a junction to folder A; folder B holds gate.log as a hard link to the judged spec. The probe (the stand-in, with the
         real append by name) re-points the RunDir junction to B and then appends to its -GateLog. Before the fix the pin held A\\gate.log only and the append reached the spec;
