@@ -2791,7 +2791,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
             # r6 pass 13 (adversary-bd83d992.json A1): a pattern and an id with a character the writer prints as '?' ([char]0xE9) survive through the B64 fields
             "$GateExemptJobPattern = '^venue-quiet-probe-|^mix42-\\p{P}+$|^mix' + [char]0xE9 + '42$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
-            "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=dve-x-health' -Stop $null\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix42-' + [char]0xE9) -Stop $null\n"
@@ -3037,7 +3038,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }\n"
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
             "$GateExemptJobPattern = '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
-            "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             + "".join(f"Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix' + [char]{c} + '42') -Stop $null\n" for c in chars)
             + f"[IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}')\n"
@@ -3282,7 +3284,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "$GateExemptJobPattern = '\\Amix-'; $GateStageJobPattern = $script:StageGrammarDefault\n"
             "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')\n"
             "$cls = [ordered]@{ upper = [string](Get-GateExemptClass -JobId 'MIX-render'); lower = [string](Get-GateExemptClass -JobId 'mix-render') }\n"
-            "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=MIX-render' -Stop $null\n"
             f"[ordered]@{{ cls = $cls; line = [IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}').Trim() }} | ConvertTo-Json -Compress\n"
@@ -3333,7 +3336,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }\n"
             "$LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateExemptJobPattern = '\\Amix-'; $GateStageJobPattern = '^x\\z'\n"
             f"$whys = @([IO.File]::ReadAllText('{psq(wf)}') | ConvertFrom-Json)\n"
-            "$l = [pscustomobject]@{ id = 'L1'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "$out = [ordered]@{ writer = [ordered]@{}; printable = [ordered]@{}; exact = [ordered]@{} }; $k = 0\n"
             f"foreach ($wc in {', '.join(repr(c) for c in writer_cultures)}) {{\n"
