@@ -1587,6 +1587,8 @@ function Get-DvPlaybackEvidence {
     $conformClipField = ConvertTo-DvDouble $conformFields['clip_fps']
     $wrappedField = ConvertTo-DvInt64 $f['wrapped']
     $visualBegin = Get-DvVisualCaptureBeginRecord -LogText $LogText
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's reduced CPU recon frame count, from the hashed run log only (Get-DvCpuReducedReconRead)
+    $cpuRecon = Get-DvCpuReducedReconRead -LogText $LogText -Session $(if ($null -ne $parsed.session) { [string]$parsed.session } else { '' })
     $bound =(-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
     $pb = [ordered]@{
         oracle = 'source_advanced >= required_source_frames >= ceil(20 s x native fps), paced at native fps (or the proven conform playback fps), no fps override, no wrap, the app echoed the nonce the launcher generated; all re-derived from the run log'
@@ -1642,6 +1644,10 @@ function Get-DvPlaybackEvidence {
         # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): burst_end's burst_captures and the invalidations logged after burst_end
         visualBurstCaptures = $visualBegin.burstCaptures
         visualPostBurstPrepDrops = $visualBegin.postBurstPrepDrops
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's playback_smoke.cpu_dualiso_recon_scale_summary reduced_recon_frames (an int64), or $null
+        # with the typed reason it could not be read; Get-DvCriteriaMetrics judges it as cpuReducedReconFrames (absent FAILS the criterion)
+        cpuReducedReconFrames = $cpuRecon.value
+        cpuReducedReconFramesCouldNotCheck = $cpuRecon.reason
         # r2 (sol r1 B2): the keys the measured conform line / summary line carry more than once with different values (left out above, so absent);
         # Get-DvCriteriaMetrics names them in its CouldNotCheck reasons and Get-DvPlaybackProblems refuses a summary that carries one.
         conformConflictingFields = @($conformConflicts)
@@ -3166,6 +3172,52 @@ function Get-DvSmokeSessionLineRead {
     @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
 }
 
+function Get-DvCpuReducedReconRead {
+    <#
+    .SYNOPSIS
+    CPU-REDUCED-RECON-FRAMES-CRITERION-1 (CPU-SCALE8-X8-LEG-SPEC-1 r2 adversary 93e0a51f A1): how many presented frames the measured session's CPU reduced dual-ISO
+    recon fed, the app's own `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=<k>` (MainWindow.cpp; counted only when the recon
+    scale was > 1 AND the process stage consumed the reduced recon). Read from the HASHED run log only, never from summary.json or any other lane-writable file.
+    Returns { value = [int64] or $null; reason = $null or why it is not readable }. FAIL CLOSED: every one of these is $null with a reason, never a number:
+    no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record counts only where its body STARTS with
+    the marker and names session=<n> right after it, so another session's record, the gpu twin or a mention inside another record is no record); a record that
+    lost its tail (LOCATION_UNREADABLE); a record that names session more than once, or names reduced_recon_frames other than exactly once (a quoted or
+    quote-masked mention counts, an identical repeat too), or whose cut location text names it; a value that is not a plain decimal of 1-18 digits; and records
+    of the measured session that disagree. Records that agree read as one. Pure.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session)
+    $marker = 'playback_smoke.cpu_dualiso_recon_scale_summary'
+    $key = 'reduced_recon_frames'
+    $no = { param([string]$why) [pscustomobject]@{ value = $null; reason = $why } }
+    if ([string]::IsNullOrEmpty($Session) -or $Session -cnotmatch '^[0-9]+\z') { return (& $no "the hashed run log names no readable measured session, so its $marker record cannot be chosen") }
+    if ([string]::IsNullOrEmpty($LogText)) { return (& $no "no run log text, so no $marker record for the measured session $Session") }
+    # the raw lines and the record bodies split by the ONE record-break rule, index for index ($script:DvLogLineBreak)
+    $raw = $LogText -split $script:DvLogLineBreak
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    $pattern = $script:DvRecordStart + [regex]::Escape($marker) + ' session=' + [regex]::Escape($Session) + '(\s|$)'
+    $mention = '(?<!' + $script:DvNameChar + ')' + $key + '(?!' + $script:DvNameChar + ')'
+    $values = [System.Collections.Generic.List[int64]]::new()
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        $body = $bodies[$i]
+        if (-not [regex]::IsMatch($body, $pattern, $script:DvCi)) { continue }
+        $line = $i + 1
+        if ($body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { return (& $no "the measured session's $marker record (log line $line) lost its tail to an unreadable location, so $key may be cut from it") }
+        $sessions = [regex]::Matches($body, '(?<!\S)session=', $script:DvCi).Count
+        if ($sessions -ne 1) { return (& $no "the measured session's $marker record (log line $line) names session more than once, so which session it is cannot be read") }
+        $named = [regex]::Matches($body, $mention, $script:DvCi).Count
+        if ($named -ne 1) { return (& $no "the measured session's $marker record (log line $line) names $key $named time(s), not exactly once") }
+        if ([regex]::IsMatch((Get-DvLogRecordDiscardedText -Line $raw[$i]), $mention, $script:DvCi)) { return (& $no "the measured session's $marker record (log line $line) names $key in the text cut as its location, so a second reading cannot be ruled out") }
+        $read = ConvertFrom-DvRecordKeyValues -Record $body
+        $text = $(if ($read.fields.ContainsKey($key)) { [string]$read.fields[$key] } else { '' })
+        if ($text -cnotmatch '^[0-9]{1,18}\z') { return (& $no "the measured session's $marker record (log line $line) carries $key='$text', which is not a plain decimal") }
+        $values.Add([int64]$text)
+    }
+    if ($values.Count -eq 0) { return (& $no "no $marker record for the measured session $Session in the hashed run log") }
+    $distinct = @($values | Sort-Object -Unique)
+    if ($distinct.Count -ne 1) { return (& $no "the measured session's $marker records disagree ($key=$($distinct -join ', ')), so the count is unreadable") }
+    [pscustomobject]@{ value = [int64]$distinct[0]; reason = $null }
+}
+
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
 # marker is read from it, and a whole-line match (the prep_route record) fails on it: the record is unreadable, never absent and never forged.
 $script:DvLocationUnreadable = ' (LOCATION_UNREADABLE)'
@@ -3584,9 +3636,11 @@ $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'na
 $script:PlaybackComparedFieldsWhenStored = @('conformRepeats', 'conformPresented', 'conformConflictingFields', 'summaryConflictingFields',
     'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops',   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the tail-credit inputs
     'conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureBeginUtc', 'visualCaptureClipChanged', 'visualTailPrepDrops',   # r4 (adversary A2 on 2e941c3a): the r4 tail-credit inputs
-    'visualBurstCaptures', 'visualPostBurstPrepDrops')   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'visualBurstCaptures', 'visualPostBurstPrepDrops',   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')   # CPU-REDUCED-RECON-FRAMES-CRITERION-1
 # r4 adversary fix 2 (A5 on b6c53917): the r4 fields compare EXACTLY (an integer as Int64, never through a double; a string ordinally, so "3" plus a NUL is not "3")
-$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops')
+$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops',
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')
 
 function Get-DvStoredPlaybackFieldProblems {
     <#
@@ -8864,6 +8918,19 @@ function Get-DvCriteriaMetrics {
             $m["${name}CouldNotCheck"] = $why + $conflictNote
         }
         elseif ($m.Contains("${name}CouldNotCheck")) { $m.Remove("${name}CouldNotCheck") }
+    }
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1 (93e0a51f A1): cpuReducedReconFrames is the hashed run log's measured-session reduced_recon_frames, as
+    # Get-DvPlaybackEvidence re-derived it (Get-DvCpuReducedReconRead), never a summary.json key of that name (any casing is removed first). A value that is not
+    # an integer >= 0 is absent with a typed CouldNotCheck, so a criterion naming it (the cpu-reduced / receipt specs' cpuReducedReconFrames gt 0) FAILS.
+    foreach ($rrKey in 'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck') { if ($m.Contains($rrKey)) { $m.Remove($rrKey) } }
+    $rrRaw = $(if ($null -ne $Playback) { Get-DvProp $Playback 'cpuReducedReconFrames' } else { $null })
+    $rrValue = $(if (($rrRaw -is [int] -or $rrRaw -is [long]) -and [int64]$rrRaw -ge 0) { [int64]$rrRaw } else { $null })
+    $m['cpuReducedReconFrames'] = $rrValue
+    if ($null -eq $rrValue) {
+        $rrWhy = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'cpuReducedReconFramesCouldNotCheck') } else { '' })
+        $m['cpuReducedReconFramesCouldNotCheck'] = $(if ($null -eq $Playback) { 'no playback block was derived from the run log' }
+                                                     elseif ($rrWhy -ne '') { $rrWhy }
+                                                     else { 'the playback block carries no readable measured-session reduced_recon_frames' })
     }
     # HFR-NATIVE-60FPS-FULLRES-1 r28 fix iteration 1 (adversary A2 on e052947c): a frozen presentation tail never passes. max_jump and source_fps are
     # measured between the first and the LAST presented frame, so a run that stops presenting at frame 1400 while the engine (the debt cap skipping)

@@ -25772,5 +25772,173 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
 
 
+# CPU-REDUCED-RECON-FRAMES-CRITERION-1 (CPU-SCALE8-X8-LEG-SPEC-1 r2 adversary 93e0a51f A1): a passing cpu-reduced leg did not prove the reduced CPU
+# reconstruction ran. With MLVAPP_DISABLE_CPU_DUALISO_PREVIEW_SCALE_RECON=1 inherited, video_mlv.c refuses the reduced plan, the full-size recon feeds
+# Processed8, the app prints `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=0` (MainWindow.cpp), and the leg still read PASS:
+# nothing under tools/profiling read reduced_recon_frames. The runner now derives cpuReducedReconFrames from the HASHED run log only (the measured session's
+# record, whole-record prefix, int64), fail closed (absent, unreadable or disagreeing is a typed CouldNotCheck, which FAILS), and every cpu-reduced / receipt
+# spec binds cpuReducedReconFrames gt 0.
+CPU_REDUCED_RECON_CRITERION = {"metric": "cpuReducedReconFrames", "op": "gt", "value": 0}
+CPU_REDUCED_RECON_SPECS = (*CPU_REDUCED_LEGS, *CPU_REDUCED_PACE_LEGS, CPU_RECEIPT_HEAVY_LEG)
+
+
+def cpu_recon_line(reduced: str = "412", session: str = "3", tail: str = "") -> str:
+    """The app's playback_smoke.cpu_dualiso_recon_scale_summary record (MainWindow.cpp), field order as printed."""
+    return (f"playback_smoke.cpu_dualiso_recon_scale_summary session={session} reduced_recon_frames={reduced} full_recon_frames=0 recon_scale_last=2 "
+            f'avg_fullres_fixes_ms=1.250 avg_downsample_ms=0.500 fallback_reason_last="" notch_frames={reduced} avg_notch_ms=0.300' + tail)
+
+
+@requires_windows_pwsh
+class CpuReducedReconFramesCriterionTests(unittest.TestCase):
+    """The shipped chain in Invoke-VenueLeg's order (Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria) against every committed
+    cpu-reduced / receipt spec's cpu criteria in both roles. Each RED row passed every one of these specs on fork/master 8c6e586b."""
+
+    HEAD = ["interaction_trace event=automation.pacing_isolated site=gui-smoke-entry persisted_fps_override=0 persisted_frame_rate=23.976 drop_frame=1 settings_store=run_scoped",
+            "playback_smoke.measured_session id=3"]
+    SUMMARY = (f"playback_smoke.summary session=3 reason=play-stop elapsed_ms=25000.000 presented_frames=599 wrapped=0 wrap_count=0 source_advanced=599 "
+               f"required_source_frames=480 native_fps=23.976 pace_fps=23.976 fps_override=0 source_start_frame=0 run_nonce={NONCE}")
+
+    def log(self, *records: str) -> str:
+        return "\n".join([*self.HEAD, *records, self.SUMMARY]) + "\n"
+
+    def judge(self, cases: dict[str, str], summary_extra: dict | None = None) -> dict[str, list[dict]]:
+        """{case: log} -> {case: one row per (spec, role)}; one pwsh for the whole table."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"name": k, "log": v} for k, v in cases.items()]), encoding="utf-8")
+            script = (
+                "$extra = $env:DVE_EXTRA | ConvertFrom-Json -AsHashtable\n"
+                "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                "$out = foreach ($case in $cases) {\n"
+                "  $log = [string]$case.log\n"
+                "  $sha = (Get-DvSha256OfBytes ([Text.UTF8Encoding]::new($false).GetBytes($log)))\n"
+                "  $s = [ordered]@{ sourceFrames = [pscustomobject]@{ sourceAdvanced = 599; requiredSourceFrames = 480; failures = @() }; fixtureRehearsal = $false;"
+                " clipId = 'M16-1243'; lookAssistForced = $true; lookFlavorReported = 'cinematic' }\n"
+                "  foreach ($k in $extra.Keys) { $s[$k] = $extra[$k] }\n"
+                "  $summary = [pscustomobject]$s\n"
+                "  $manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = $sha } }\n"
+                "  $result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = $sha } } }\n"
+                "  $pb = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $result -LogText $log -LogSha256 $sha -ExpectedClipId 'M16-1243'\n"
+                "  $m = Get-DvCriteriaMetrics -Metrics (Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest) -Playback $pb\n"
+                "  foreach ($rel in ($env:DVE_SPECS -split ';')) {\n"
+                "    $spec = Get-Content -Raw -LiteralPath (Join-Path $env:DVE_DV $rel) | ConvertFrom-Json\n"
+                "    foreach ($role in 'acceptance', 'supplementary') {\n"
+                "      $v = Test-DvCriteria -Criteria $spec.criteria.$role.cpu -Metrics $m\n"
+                "      [ordered]@{ case = [string]$case.name; spec = $rel; role = $role; pass = $v.pass; failures = @($v.failures);"
+                " value = $m.cpuReducedReconFrames; pbValue = (Get-DvProp $pb 'cpuReducedReconFrames') }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 5")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_NONCE=NONCE, DVE_DV=str(DV), DVE_SPECS=";".join(CPU_REDUCED_RECON_SPECS),
+                                      DVE_EXTRA=json.dumps(summary_extra or {}))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        rows: dict[str, list[dict]] = {}
+        for row in out:
+            rows.setdefault(row["case"], []).append(row)
+        self.assertEqual(sorted(rows), sorted(cases))
+        for name, got in rows.items():
+            self.assertEqual(len(got), 2 * len(CPU_REDUCED_RECON_SPECS), name)
+        return rows
+
+    def assert_fails_on_recon(self, rows: list[dict], *, could_not_check: str | None = None) -> None:
+        for row in rows:
+            with self.subTest(case=row["case"], spec=row["spec"], role=row["role"]):
+                self.assertFalse(row["pass"], row)
+                self.assertEqual([f.split(" ")[0].rstrip(":") for f in row["failures"]], ["cpuReducedReconFrames"], row)
+                if could_not_check is not None:
+                    self.assertTrue(row["failures"][0].startswith("cpuReducedReconFrames: "), row)
+                    self.assertIn(could_not_check, row["failures"][0], row)
+
+    def test_red_a_refused_reduced_plan_fails_every_cpu_reduced_spec(self) -> None:
+        """93e0a51f A1 literal: reduced_recon_frames=0 (the full-size recon fed Processed8). fork/master: PASS on all 9 specs."""
+        self.assert_fails_on_recon(self.judge({"zero": self.log(cpu_recon_line("0"))})["zero"])
+
+    def test_red_an_absent_or_unreadable_record_is_a_typed_could_not_check(self) -> None:
+        loc_bad = cpu_recon_line("412", tail=" (C:/build/MainWindow.cpp")   # a location with no :<line>) -> LOCATION_UNREADABLE
+        cases = {
+            "absent": (self.log(), "no playback_smoke.cpu_dualiso_recon_scale_summary record for the measured session 3"),
+            "another session only": (self.log(cpu_recon_line("500", session="2")), "no playback_smoke.cpu_dualiso_recon_scale_summary record for the measured session 3"),
+            "the gpu twin only": (self.log(cpu_recon_line("500").replace("cpu_dualiso", "gpu_dualiso")), "no playback_smoke.cpu_dualiso_recon_scale_summary record"),
+            "not at the record start": (self.log("interaction_trace note " + cpu_recon_line("500")), "no playback_smoke.cpu_dualiso_recon_scale_summary record"),
+            "field dropped": (self.log(cpu_recon_line("412").replace("reduced_recon_frames=412 ", "")), "names reduced_recon_frames 0 time(s)"),
+            "empty value": (self.log(cpu_recon_line("")), "is not a plain decimal"),
+            "signed": (self.log(cpu_recon_line("+412")), "is not a plain decimal"),
+            "negative": (self.log(cpu_recon_line("-1")), "is not a plain decimal"),
+            "suffix": (self.log(cpu_recon_line("412x")), "is not a plain decimal"),
+            "nineteen digits": (self.log(cpu_recon_line("1" * 19)), "is not a plain decimal"),
+            "location unreadable": (self.log(loc_bad), "lost its tail"),
+            "repeated key in one record": (self.log(cpu_recon_line("412", tail=" reduced_recon_frames=0")), "names reduced_recon_frames 2 time(s)"),
+            "quoted mention": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced_recon_frames=0"')), "names reduced_recon_frames 2 time(s)"),
+            "session named twice": (self.log(cpu_recon_line("412", tail=" session=4")), "names session more than once"),
+            "records disagree": (self.log(cpu_recon_line("412"), cpu_recon_line("0")), "disagree"),
+            "no measured session": ("\n".join([self.HEAD[0], "playback_smoke.measured_session id=3x", cpu_recon_line("412"), self.SUMMARY]) + "\n", "no readable measured session"),
+        }
+        rows = self.judge({k: v[0] for k, v in cases.items()})
+        for name, (_, why) in cases.items():
+            self.assert_fails_on_recon(rows[name], could_not_check=why)
+            for row in rows[name]:
+                self.assertIsNone(row["value"], row)
+
+    def test_red_a_summary_json_claim_never_supplies_the_count(self) -> None:
+        """summary.json is lane-writable: a cpuReducedReconFrames there (any casing) is dropped; the hashed log's 0 stands."""
+        for key in ("cpuReducedReconFrames", "CPUREDUCEDRECONFRAMES"):
+            rows = self.judge({"zero": self.log(cpu_recon_line("0"))}, summary_extra={key: 600})
+            self.assert_fails_on_recon(rows["zero"])
+
+    def test_a_reduced_run_passes_every_cpu_reduced_spec(self) -> None:
+        good_loc = cpu_recon_line("412", tail=" (C:/build/platform/qt/MainWindow.cpp:39445)")
+        cases = {"one record": self.log(cpu_recon_line("412")),
+                 "with its location suffix": self.log(good_loc),
+                 "a prefixed record": self.log("[2026-12-18T00:00:00.000Z] [INFO] [0x1a2b] " + cpu_recon_line("412")),
+                 "an identical repeat": self.log(cpu_recon_line("412"), cpu_recon_line("412")),
+                 "another session's zero beside it": self.log(cpu_recon_line("0", session="2"), cpu_recon_line("412")),
+                 "the gpu twin's zero beside it": self.log(cpu_recon_line("0").replace("cpu_dualiso", "gpu_dualiso"), cpu_recon_line("412"))}
+        rows = self.judge(cases)
+        for name in cases:
+            for row in rows[name]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertTrue(row["pass"], row)
+                    self.assertEqual((row["value"], row["pbValue"]), (412, 412), row)
+
+    def test_red_every_cpu_reduced_spec_binds_the_criterion_in_both_roles(self) -> None:
+        for rel in CPU_REDUCED_RECON_SPECS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                with self.subTest(spec=rel, role=role):
+                    self.assertEqual(spec["criteria"][role]["cpu"].count(CPU_REDUCED_RECON_CRITERION), 1, rel)
+
+    def test_red_class_every_committed_cpu_receipt_leg_above_scale_1_binds_the_criterion(self) -> None:
+        """The class, not the nine: any committed spec that runs cpu on the receipt (Processed8) route at a reduced scale promises the reduced CPU recon,
+        so it must bind cpuReducedReconFrames gt 0 in every cpu array (a later cpu-reduced spec, e.g. the s8 pair, cannot land without it)."""
+        found = []
+        for path in sorted((DV / "legs").glob("*.json")):
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            args = spec.get("generatorArgs") or {}
+            if "cpu" in spec.get("backends", []) and args.get("playbackProcessing") == "receipt" and int(spec.get("scaleFactor", 1)) > 1:
+                found.append(f"legs/{path.name}")
+                for role in ("acceptance", "supplementary"):
+                    with self.subTest(spec=path.name, role=role):
+                        self.assertIn(CPU_REDUCED_RECON_CRITERION, spec["criteria"][role]["cpu"], path.name)
+        self.assertEqual(sorted(found), sorted(CPU_REDUCED_RECON_SPECS))
+
+    def test_red_a_stored_count_the_log_does_not_derive_is_refused(self) -> None:
+        """Get-DvStoredPlaybackFieldProblems (Test-DvReceiptValid): a receipt whose stored playback.cpuReducedReconFrames is not the hashed log's is
+        PLAYBACK_NOT_FROM_EVIDENCE, and so is a stored reason the log does not give; a receipt from before the field (no key) is not re-judged for it."""
+        script = (
+            "$d = [ordered]@{ cpuReducedReconFrames = [int64]0; cpuReducedReconFramesCouldNotCheck = $null }\n"
+            "$cases = [ordered]@{ lie = [ordered]@{ cpuReducedReconFrames = 600 }; reason = [ordered]@{ cpuReducedReconFramesCouldNotCheck = 'x' };"
+            " same = [ordered]@{ cpuReducedReconFrames = 0; cpuReducedReconFramesCouldNotCheck = $null }; old = [ordered]@{ sourceAdvanced = 1 } }\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($k in $cases.Keys) { $o[$k] = @(Get-DvStoredPlaybackFieldProblems -Stored $cases[$k] -Derived $d | Where-Object { $_ -match 'cpuReducedRecon' }) }\n"
+            "ConvertTo-Json -InputObject $o -Compress -Depth 4")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out["lie"]), 1, out)
+        self.assertIn("PLAYBACK_NOT_FROM_EVIDENCE: playback.cpuReducedReconFrames", out["lie"][0])
+        self.assertEqual(len(out["reason"]), 1, out)
+        self.assertEqual((out["same"], out["old"]), ([], []), out)
+
+
 if __name__ == "__main__":
     unittest.main()
