@@ -151,27 +151,44 @@ $planDeadlineHit = $false
 # Test-Path, the -QuietScript/-LegScript check, -RunDir's New-Item and Resolve-Path, each -LegSpec's Test-Path and Resolve-Path) ran synchronously, so a share that stopped
 # answering consumed -DeadlineUtc before the spec read, the guard or any typed line. Each now runs on VenueChain.psm1's bounded worker (Invoke-VenueBoundedRead: given up on and
 # abandoned, never joined, at its bound; Complete-VenueProcess exits past it) under the spec read's own bound (what is left before -DeadlineUtc less 2 s, under the 120 s cap) and
-# the deadline itself as its absolute end. state OK (value) | FAILED (the lookup threw: error) | TIMEOUT (it used its whole cap while the deadline is further off: the typed
-# `CHAIN_USAGE PATH_LOOKUP_TIMEOUT`, exit 2) | DEADLINE (the deadline was the bound and it ran out: $planDeadlineHit, the fall-through to exit 3 and CHAIN_RESULT, as a cut spec
-# read). STICKY like Read-PlanSpec: once the deadline cut one, no later lookup starts. -TestPathLookupDelaySec is the offline seam (a lookup that stalls; -TestPathLookupSite
-# names the one site that stalls, blank = every site); production passes neither.
-$chainPathLookupText = 'param($a) $ErrorActionPreference = ''Stop''; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Set-Location -LiteralPath $a.cwd; $v = @(& ([scriptblock]::Create($a.body)) $a); [pscustomobject]@{ ok = $true; value = $v; error = $null } } catch { [pscustomobject]@{ ok = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
+# its end. state OK (value) | FAILED (the lookup threw: error) | TIMEOUT (it used its whole cap while the deadline is further off: the typed `CHAIN_USAGE PATH_LOOKUP_TIMEOUT`,
+# exit 2) | DEADLINE (the deadline was the bound and it ran out: $planDeadlineHit, the fall-through to exit 3 and CHAIN_RESULT, as a cut spec read). STICKY like Read-PlanSpec:
+# once the deadline cut one, no later lookup starts. -TestPathLookupDelaySec is the offline seam (a lookup that stalls; -TestPathLookupSite names the one site that stalls,
+# blank = every site); production passes neither.
+# r1 adversary (adversary-fb729403.json): A2 the bound is measured from ONE sample (the stopwatch started before it) and its end, less the 2 s reserve, is the end of the wait
+# AND of any answer acted on (-Clock/-EndSec and -EndUtc), so the worker's 1 s floor never grants more than the bound; A3 the WORKER holds both ends too and starts no path step
+# (the seam's stall, each test, the creation, each resolution) once either has passed (a late worker is the deadline's, never FAILED); A1 the body is spliced into the worker's
+# own text (no script block built at run time); A6 every path is made absolute HERE first (ConvertTo-ChainLookupPath: lexical, no I/O), so a drive-relative 'C:fx.json' keeps
+# the caller's per-drive location, which a fresh worker runspace does not have, and no lookup depends on the worker's own location.
+$chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; function Assert-LookupInTime { if ([DateTime]::UtcNow.Ticks -ge $a.endTicks -or $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec) { throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; $v = @('
+$chainPathLookupTail = '); [pscustomobject]@{ ok = $true; late = $false; value = $v; error = $null } } catch [TimeoutException] { [pscustomobject]@{ ok = $false; late = $true; value = @(); error = $_.Exception.Message } } catch { [pscustomobject]@{ ok = $false; late = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
+function ConvertTo-ChainLookupPath([string]$Path) {
+    # the FileSystem path a caller's spelling names, made absolute against THIS session's locations (per drive); another provider's path is handed on as given
+    $prov = $null; $drv = $null
+    $fs = try { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$prov, [ref]$drv) } catch { $null }
+    $(if ($fs -and $null -ne $prov -and $prov.Name -ceq 'FileSystem') { $fs } else { $Path })
+}
 function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argument) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = 0.0 } }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
-    # (no room is no lookup, as Read-PlanSpec starts no read; a room under the worker's 1 s floor is waited for at most 1 s, and never past -DeadlineUtc itself: -EndUtc)
+    # (no room is no lookup, as Read-PlanSpec starts no read)
     if (-not ($bound -gt 0.0)) { $script:planDeadlineHit = $true; return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = $bound } }
-    $delayMs = $(if (-not $TestPathLookupSite -or $TestPathLookupSite -ceq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })
-    $a = @{ body = $Body; delayMs = $delayMs; cwd = (Get-Location -PSProvider FileSystem).ProviderPath } + $Argument
-    $q = & (Get-Module VenueChain) { param($t, $a, $s, $e) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -EndUtc $e } $chainPathLookupText $a ([Math]::Max(1.0, $bound)) $deadline
+    $endUtc = $deadline.AddSeconds(-2.0)
+    $delayMs = $(if (-not $TestPathLookupSite -or $TestPathLookupSite -eq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })   # (r1 A8: the site binds case-blind, so it compares so)
+    $a = @{ delayMs = $delayMs; endTicks = $endUtc.Ticks; clock = $clock; clockEndSec = $bound } + $Argument
+    $q = & (Get-Module VenueChain) { param($t, $a, $s, $c, $n, $e) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $e } `
+        ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound $endUtc
     $r = @($q.value)
+    $err = [string]$q.error
     if ($q.answered -and $r.Count -eq 1 -and $null -ne $r[0].PSObject.Properties['ok']) {
         if ($r[0].ok) { return [pscustomobject]@{ state = 'OK'; value = @($r[0].value); error = $null; bound = $bound } }
-        return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound }
+        if (-not $r[0].late) { return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound } }
+        $err = [string]$r[0].error
     }
-    if ($bound -ge $specReadCapSec -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = [string]$q.error; bound = $bound } }
+    if ($bound -ge $specReadCapSec -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound } }
     $script:planDeadlineHit = $true
-    [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = [string]$q.error; bound = $bound }
+    [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $err; bound = $bound }
 }
 function Stop-PathLookupTimeout([string]$What, [object]$Lookup) {
     Stop-Usage "PATH_LOOKUP_TIMEOUT $What could not be looked up within $([Math]::Round($Lookup.bound, 1)) s ($($Lookup.error)); no probe or claim is taken"
@@ -179,15 +196,16 @@ function Stop-PathLookupTimeout([string]$What, [object]$Lookup) {
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
-# VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: only an entry with a comma is looked up (the lookup decided nothing for any other), through the bounded lookup; one the deadline
-# cut short is split, as the pwsh -File array it most likely is (that plan runs nothing: it falls through to exit 3)
+# VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: only an entry with a comma is looked up (the lookup decided nothing for any other), through the bounded lookup. r1 adversary A5:
+# one the deadline cut short is kept WHOLE, as given: whether it is one path or a list was never decided, so it is reported as the caller spelled it (never as paths it was
+# split into, and never dropped: a file named ',' would split into nothing), and that plan runs nothing (it falls through to exit 3)
 function Expand-PathList([string[]]$Items) {
     foreach ($i in $Items) {
         if ([string]::IsNullOrWhiteSpace($i)) { continue }
         if ($i -notlike '*,*') { $i; continue }
-        $q = Invoke-ChainPathLookup 'split' 'param($a) Test-Path -LiteralPath $a.p' @{ p = $i }
+        $q = Invoke-ChainPathLookup 'split' 'Assert-LookupInTime; Test-Path -LiteralPath $a.p' @{ p = (ConvertTo-ChainLookupPath $i) }
         if ($q.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "'$i'" $q }
-        if ($q.state -ceq 'OK' -and [bool]@($q.value)[0]) { $i; continue }
+        if ($q.state -ceq 'DEADLINE' -or ($q.state -ceq 'OK' -and [bool]@($q.value)[0])) { $i; continue }
         $i -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
     }
 }
@@ -225,13 +243,14 @@ if ($PSCmdlet.ParameterSetName -eq 'Status') {
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 # (VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: the script check and -RunDir's creation and resolution run on the bounded lookup; a lookup the deadline cut short leaves -RunDir as
-# given, and the plan falls through to exit 3 with nothing written there)
-$sq = Invoke-ChainPathLookup 'scripts' 'param($a) foreach ($s in $a.p) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { $s; break } }' @{ p = @($QuietScript, $LegScript) }
+# given, and the plan falls through to exit 3 writing no file there. r1 adversary A4: the FOLDER itself may exist by then, when the creation answered before the cut, exactly
+# as base, which always created it before -DeadlineUtc was even read; the worker starts no creation or resolution once the end has passed)
+$sq = Invoke-ChainPathLookup 'scripts' 'for ($k = 0; $k -lt $a.p.Count; $k++) { Assert-LookupInTime; if (-not (Test-Path -LiteralPath $a.p[$k] -PathType Leaf)) { $k; break } }' @{ p = @((ConvertTo-ChainLookupPath $QuietScript), (ConvertTo-ChainLookupPath $LegScript)) }
 if ($sq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "the scripts '$QuietScript', '$LegScript'" $sq }
 if ($sq.state -ceq 'FAILED') { throw $sq.error }
-if ($sq.state -ceq 'OK' -and @($sq.value).Count -gt 0) { Stop-Usage "no script at '$(@($sq.value)[0])'" }
+if ($sq.state -ceq 'OK' -and @($sq.value).Count -gt 0) { Stop-Usage "no script at '$(@($QuietScript, $LegScript)[[int]@($sq.value)[0]])'" }
 if (($LegSpec.Count -gt 0) -eq [bool]$LegSet) { Stop-Usage 'name the legs with exactly one of -LegSpec <path>... or -LegSet <name>' }
-$rq = Invoke-ChainPathLookup 'rundir' 'param($a) New-Item -ItemType Directory -Force -Path $a.p | Out-Null; (Resolve-Path -LiteralPath $a.p).Path' @{ p = $RunDir }
+$rq = Invoke-ChainPathLookup 'rundir' 'Assert-LookupInTime; New-Item -ItemType Directory -Force -Path $a.p | Out-Null; Assert-LookupInTime; (Resolve-Path -LiteralPath $a.p).Path' @{ p = (ConvertTo-ChainLookupPath $RunDir) }
 if ($rq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "-RunDir '$RunDir'" $rq }
 if ($rq.state -ceq 'FAILED') { throw $rq.error }
 if ($rq.state -ceq 'OK') { $RunDir = [string]@($rq.value)[0] }
@@ -332,7 +351,7 @@ if ($LegSet) {
         $seq++
         # VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: the leaf tests and the resolution run on the bounded lookup (header of Invoke-ChainPathLookup); one the deadline cut short
         # leaves the entry as given, and Read-PlanSpec below (sticky) then starts no read: the plan falls through to exit 3 with CHAIN_RESULT
-        $lq = Invoke-ChainPathLookup 'legspec' 'param($a) foreach ($p in $a.c) { if (Test-Path -LiteralPath $p -PathType Leaf) { (Resolve-Path -LiteralPath $p).Path; break } }' @{ c = @($ref, (Join-Path $here "legs\$ref")) }
+        $lq = Invoke-ChainPathLookup 'legspec' 'foreach ($p in $a.c) { Assert-LookupInTime; if (Test-Path -LiteralPath $p -PathType Leaf) { Assert-LookupInTime; (Resolve-Path -LiteralPath $p).Path; break } }' @{ c = @((ConvertTo-ChainLookupPath $ref), (Join-Path $here "legs\$ref")) }
         if ($lq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "the leg spec '$ref'" $lq }
         if ($lq.state -ceq 'FAILED') { throw $lq.error }
         if ($lq.state -ceq 'OK' -and @($lq.value).Count -eq 0) { Stop-Usage "no leg spec at '$ref'" }

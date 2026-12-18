@@ -542,12 +542,15 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
                 self.assertLess(took, 40.0, f"the stalled {site or 'every-site'} lookup held the chain {took:.1f} s")
                 res = chain_result(r.stdout)
-                self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE"), ("NOT_RUN", "DEADLINE")], r.stdout)
+                # (r1 adversary A5: a split the deadline cut is kept whole, as given: ONE entry; past it, the two entries)
+                legs = 1 if site in ("split", "") else 2
+                self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE")] * legs, r.stdout)
                 self.assertEqual(res["stopReason"], "DEADLINE")
                 self.assertEqual(self.quiet_calls(), [])
                 self.assertEqual(self.leg_calls(), [])
                 self.assertFalse(self.claim_path.exists())
-                self.assertFalse((rd / "chain.log").exists(), "a plan the deadline ended before the output guard writes no chain log")
+                # (r1 adversary A4: the folder may exist when its creation answered before the cut, as on base; the chain writes no file into it)
+                self.assertEqual(sorted(rd.rglob("*")) if rd.exists() else [], [], "a plan the deadline ended before the output guard writes nothing into -RunDir")
 
     def test_scalar_path_a_lookup_that_uses_its_whole_cap_is_typed_path_lookup_timeout(self) -> None:
         """The lookup's own cap (the spec read's, 120 s, cut to 2 s in a copy of the runner): a lookup that does not answer within it while the deadline is still far is the typed
@@ -567,6 +570,97 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertEqual(self.quiet_calls(), [])
                 self.assertEqual(self.leg_calls(), [])
                 self.assertFalse(self.claim_path.exists())
+
+    # r1 adversary (adversary-fb729403.json): the lookup's own functions, lifted out of the runner by its AST (the top-level functions named below and the $chainPathLookup*
+    # texts) into a harness, so a timing or location input reaches the one function it attacks
+    PATH_LOOKUP_HARNESS = r"""param([string]$Runner, [string]$Mode, [string]$Work)
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $Runner
+Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
+$want = @('Stop-Usage', 'Stop-PathLookupTimeout', 'ConvertTo-ChainLookupPath', 'Invoke-ChainPathLookup', 'Expand-PathList')
+foreach ($st in $ast.EndBlock.Statements) {
+    $fn = $st -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $st.Name
+    $tx = $st -is [System.Management.Automation.Language.AssignmentStatementAst] -and $st.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $st.Left.VariablePath.UserPath -like 'chainPathLookup*'
+    if ($fn -or $tx) { . ([scriptblock]::Create($st.Extent.Text)) }
+}
+$specReadCapSec = 120.0; $planDeadlineHit = $false; $TestPathLookupSite = ''; $TestPathLookupDelaySec = 0
+$deadline = [DateTime]::UtcNow.AddSeconds(300)
+[void](Invoke-ChainPathLookup 'split' 'Test-Path -LiteralPath $a.p' @{ p = $Work })   # warm-up: the first worker runspace of a process is the slow one
+switch ($Mode) {
+    'A2' {
+        $TestPathLookupDelaySec = 0.5
+        $deadline = [DateTime]::UtcNow.AddSeconds(2.1)
+        "STATE=$((Invoke-ChainPathLookup 'split' 'Test-Path -LiteralPath $a.p' @{ p = $Work }).state)"
+    }
+    'A3' {
+        # the worker first runs its path step 2 s in, past its 1.5 s bound, while the waiter is descheduled for 3 s right after BeginInvoke (VenueChain.psm1's own pre-wait
+        # seam), so nothing has abandoned or stopped it yet when it reaches the step
+        $TestPathLookupDelaySec = 2.0
+        & (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 3000 }
+        $deadline = [DateTime]::UtcNow.AddSeconds(3.5)
+        $late = Join-Path $Work 'late-dir'
+        "STATE=$((Invoke-ChainPathLookup 'rundir' 'New-Item -ItemType Directory -Force -Path $a.p | Out-Null' @{ p = $late }).state)"
+        & (Get-Module VenueChain) { $script:VenueTestPreWaitDelayMs = 0 }
+        Start-Sleep -Seconds 3
+        "LATE_DIR=$(Test-Path -LiteralPath $late)"
+    }
+    'A6' {
+        $a = Join-Path $Work 'a'; $g = Join-Path $Work 'g'
+        New-Item -ItemType Directory -Force -Path $a, $g | Out-Null
+        Set-Content -LiteralPath (Join-Path $a 'fx,a.json') -Value '{}'
+        New-PSDrive -Name SPDRV -PSProvider FileSystem -Root $g | Out-Null
+        Set-Location -LiteralPath $a
+        Set-Location SPDRV:\
+        "ENTRIES=$(@(Expand-PathList @("$($Work.Substring(0, 2))fx,a.json")) -join '|')"
+    }
+}
+"""
+
+    def path_lookup_harness(self, mode: str, runner: Path = RUNNER) -> str:
+        h = self.case / "path-lookup-harness.ps1"
+        h.write_text(self.PATH_LOOKUP_HARNESS, encoding="utf-8")
+        work = self.case / f"work-{mode}"
+        work.mkdir()
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(h), "-Runner", str(runner), "-Mode", mode, "-Work", str(work)],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_scalar_path_r1_a2_the_worker_floor_never_grants_more_than_the_bound(self) -> None:
+        """r1 adversary A2: with 2.1 s left the bound is 0.1 s, but the worker's 1 s floor waited 1 s and acted on a lookup that answered 0.5 s after the sample. The bound's
+        own end (its stopwatch and the deadline less the 2 s reserve) now ends the wait and refuses the late answer: DEADLINE, never OK. RED on fb729403 (OK)."""
+        self.assertIn("STATE=DEADLINE", self.path_lookup_harness("A2"))
+
+    def test_scalar_path_r1_a3_an_abandoned_worker_starts_no_path_step_after_its_end(self) -> None:
+        """r1 adversary A3: only the waiter held the cutoff, so a worker that first ran after the end (the 3 s seam stall, past a 1.5 s bound) still created -RunDir after the
+        chain had given it up. The worker checks both ends before every path step now: no folder. RED on fb729403 (the folder appears after the cut)."""
+        out = self.path_lookup_harness("A3")
+        self.assertIn("STATE=DEADLINE", out)
+        self.assertIn("LATE_DIR=False", out)
+
+    def test_scalar_path_r1_a6_a_drive_relative_path_keeps_the_callers_drive_location(self) -> None:
+        """r1 adversary A6: a fresh worker runspace has only the caller's CURRENT location, not its per-drive ones, so 'C:fx,a.json' (C: left at <work>\\a, the caller now on
+        another drive) was tested against the wrong folder and split. Paths are made absolute in the caller's session first: the existing file is kept whole. RED on fb729403."""
+        out = self.path_lookup_harness("A6")
+        drive = str(self.case)[:2]
+        self.assertIn(f"ENTRIES={drive}fx,a.json", out)
+
+    def test_scalar_path_r1_a5_a_deadline_cut_split_keeps_the_entry_as_given(self) -> None:
+        """r1 adversary A5: a deadline-cut split lookup split the entry anyway, so one existing 'fx,comma.json' became two fictitious NOT_RUN legs, and a file named ',' split
+        into nothing (exit 2, no CHAIN_RESULT). The cut entry is kept whole, as given: one NOT_RUN DEADLINE leg naming it, exit 3 with CHAIN_RESULT. RED on fb729403."""
+        comma = self.case / "fx,comma.json"
+        comma.write_text(json.dumps({**VALID_SPEC, "legId": "fx-comma"}), encoding="utf-8")
+        (self.case / ",").write_text(json.dumps({**VALID_SPEC, "legId": "fx-bare-comma"}), encoding="utf-8")
+        for label, spec in (("comma-name", str(comma)), ("bare-comma", ",")):
+            with self.subTest(label):
+                args = self.chain_args(self.case / f"lane-SP-A5-{label}", [], "-TestPathLookupDelaySec", "60", "-TestPathLookupSite", "split", deadline_sec=12)
+                args[args.index("-LegSpec") + 1] = spec
+                r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(), cwd=self.case)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual([(l["status"], l["verdict"], l["spec"]) for l in res["legs"]], [("NOT_RUN", "DEADLINE", spec)], r.stdout)
 
     def test_scalar_path_lookups_keep_their_answers(self) -> None:
         """Parity (green on 8c6e586b and on the bounded head): a spec whose own name holds a comma is kept whole, a bare name resolves under legs\\, a relative -RunDir
