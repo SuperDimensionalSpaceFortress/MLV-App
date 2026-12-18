@@ -4032,10 +4032,11 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
                 (td / name / "Fixture.psm1").write_text(f"function Probe {{\n    Write-Output {value}\n}}\n", encoding="utf-8")
             self.make_junction(td / "Link", td / "B")
             try:
-                # r13 (sol r12 pass 3 A5): the stub reports A's stamp as the real resolver does, so Read-ModuleFile's held-file check holds.
-                script = self.scanner_function_script(["Read-ModuleFile", "Get-FileStamp"]) + (
-                    f"function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {{ $p = '{td / 'A' / 'Fixture.psm1'}'; "
-                    "if ($Stamp -is [ref]) { $i = Get-Item -LiteralPath $p; $Stamp.Value = Get-FileStamp $i.CreationTimeUtc $i.LastWriteTimeUtc $i.Length }; return $p }\n"
+                # r13 (sol r12 pass 3 A5; r13 pass 1 A3): the stub hands back A held open, as the real resolver does (-Hold), so
+                # Read-ModuleFile reads A's bytes from that handle.
+                script = self.scanner_function_script(["Read-ModuleFile", "Read-AllStreamBytes"]) + (
+                    f"function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {{ $p = '{td / 'A' / 'Fixture.psm1'}'; "
+                    "if ($Hold -is [ref]) { $Hold.Value = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) }; return $p }\n"
                     f"$read = Read-ModuleFile '{td / 'Link' / 'Fixture.psm1'}'\n"
                     "@{ physical = $read.physical; text = $read.text } | ConvertTo-Json -Compress\n")
                 out = SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r12-p13a8p-")
@@ -4338,7 +4339,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "control-switch": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:$true\n", []),
         }
         self.assert_rows(rows, "attr3-r13-p16a4-")
-        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand"]) + (
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand"]) + (
             "$script:sessionCommands = @{}\n"
             "$out = [ordered]@{}\n"
             "foreach ($row in @(@('string', \"Invoke-Command -ScriptBlock { 7 } -NoNewScope:'bad'\"), @('variable', 'Invoke-Command -ScriptBlock { 7 } -NoNewScope:$x'),\n"
@@ -4351,7 +4352,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "}\n"
             "$out | ConvertTo-Json -Compress\n")
         got = json.loads(self.run_probe(script, "attr3-r13-p16a4p-"))
-        self.assertEqual(got, {"string": True, "variable": True, "number": True, "true": False, "false": False, "bare": False})
+        # r13 pass 1 A1: the binder converts a number, $null and a parenthesised Boolean to a switch (only a string is refused).
+        self.assertEqual(got, {"string": True, "variable": True, "number": False, "true": False, "false": False, "bare": False})
 
     def test_r13_p16_a5_a_module_replaced_between_resolution_and_read_has_no_identity(self) -> None:
         """pass 3 A5 (deterministic race): Get-PhysicalPath is wrapped so that, right after it resolves Real\\Extractor.psm1, the file at
@@ -4385,7 +4387,10 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                           "@{ threw = $threw; physical = $(if ($null -ne $read) { $read.physical } else { $null }); text = $(if ($null -ne $read) { $read.text } else { $null }) } | ConvertTo-Json -Compress\n")
                 verdicts[label] = json.loads(self.run_probe(script, f"attr3-r13-p16a5p-{label}-"))
         replaced = verdicts["replaced"]
-        self.assertTrue(replaced["threw"] or replaced["physical"] is None, f"a replaced module kept its identity: {replaced}")
+        # r13 pass 1 A3: the module is held from its resolution, so the replacement may be refused outright; either way the resolved
+        # identity never carries the replacement's bytes.
+        self.assertTrue(replaced["threw"] or replaced["physical"] is None or "Write-Output 22" not in (replaced["text"] or ""),
+                        f"a replaced module kept its identity with the replacement's bytes: {replaced}")
         self.assertIn("Write-Output 1", verdicts["control"]["text"] or "", verdicts["control"])
         self.assertFalse(verdicts["control"]["threw"], verdicts["control"])
 
@@ -4441,6 +4446,103 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "p16-a7-nested-module": (module_body(nested), ("treeWalkWork",)),
             "p16-a2-wildcard-commands": (one_source(wildcard_commands), ("routeNodes", "routeChars")),
         })
+
+    def test_r13b_a1_a_switch_value_the_binder_converts_still_binds(self) -> None:
+        """r13 pass 1 A1 verbatim: `-NoNewScope:2`, `:$null` and `:($true)` are converted by PowerShell's binder (the call returns 7), so
+        E4 must still read the literal block; S1's `Out-Null -Verbose:0` still discards. A string value stays a binding problem."""
+        rows = {
+            "number": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:2\n", []),
+            "null": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:$null\n", []),
+            "paren-true": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:($true)\n", []),
+            "s1-out-null": ("Get-Command Get-Date | Out-Null -Verbose:0\n", []),
+            "string": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:'2'\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r13b-a1-")
+
+    def test_r13b_a2_unc_spellings_of_one_share_are_one_module(self) -> None:
+        """r13 pass 1 A2: the module is supplied as '\\\\localhost\\C$\\...\\Extractor.psm1' and the call names it as
+        '\\\\LOCALHOST\\c$\\...' and as '\\\\?\\UNC\\LOCALHOST\\c$\\...': server and share names ignore case, so all are one file and bind.
+        Skipped when this host has no administrative share."""
+        if not os.path.exists("\\\\localhost\\C$\\Windows"):
+            self.skipTest("this host has no \\\\localhost\\C$ administrative share")
+        with tempfile.TemporaryDirectory(prefix="attr3-r13b-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            local = td / "Extractor.psm1"
+            local.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            tail = str(local)[2:]
+            supplied = "\\\\localhost\\C$" + tail
+            spellings = {"upper": "\\\\LOCALHOST\\c$" + tail, "device": "\\\\?\\UNC\\LOCALHOST\\c$" + tail}
+            for label, spelled in spellings.items():
+                (td / f"{label}.ps1").write_text(f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{spelled}'\n", encoding="utf-8")
+            result = run_scan(modules=[supplied], splice_sources=[td / f"{label}.ps1" for label in spellings])
+        got = {label: self.call_tokens(result, f"{label}.ps1") for label in spellings}
+        self.assertEqual(got, {"upper": [], "device": []}, describe(result["splicedViolations"]))
+
+    def test_r13b_a3_a_record_swapped_under_one_stamp_never_lends_its_bytes(self) -> None:
+        """r13 pass 1 A3: right after Get-PhysicalPath resolves Real\\Extractor.psm1, its text is replaced by text of the SAME length whose
+        Probe emits 2, and the creation and last-write times are set back (one stamp, two records). The resolved identity must never carry
+        the second record's bytes: the read is refused, or the swap itself is (the file is held from its resolution)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r13b-a3-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Real").mkdir()
+            module = td / "Real" / "Extractor.psm1"
+            module.write_text("function Probe {\n    Write-Output 1\n}\n", encoding="utf-8")
+            script = ("$t = $null; $e = $null\n"
+                      f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{SCANNER}', [ref]$t, [ref]$e)\n"
+                      "foreach ($f in @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and [object]::ReferenceEquals($x.Parent.Parent, $ast) }, $true))) {\n"
+                      "  . ([scriptblock]::Create($f.Extent.Text))\n}\n"
+                      "${function:Get-PhysicalPathReal} = ${function:Get-PhysicalPath}\n"
+                      "$script:swapped = $false; $script:swapRefused = $false\n"
+                      "function Get-PhysicalPath {\n"
+                      "  $r = Get-PhysicalPathReal @args\n"
+                      "  if (-not $script:swapped -and $null -ne $r) {\n"
+                      "    $script:swapped = $true\n"
+                      "    try {\n"
+                      "      $c = [IO.File]::GetCreationTimeUtc($r); $w = [IO.File]::GetLastWriteTimeUtc($r)\n"
+                      "      [IO.File]::WriteAllBytes($r, [byte[]]@([IO.File]::ReadAllBytes($r) | ForEach-Object { if ($_ -eq 0x31) { 0x32 } else { $_ } }))\n"
+                      "      [IO.File]::SetCreationTimeUtc($r, $c); [IO.File]::SetLastWriteTimeUtc($r, $w)\n"
+                      "    } catch { $script:swapRefused = $true }\n"
+                      "  }\n"
+                      "  return $r\n"
+                      "}\n"
+                      "$read = $null; $threw = $false\n"
+                      f"try {{ $read = Read-ModuleFile '{module}' }} catch {{ $threw = $true }}\n"
+                      "@{ threw = $threw; refused = $script:swapRefused; physical = $(if ($null -ne $read) { $read.physical } else { $null }); text = $(if ($null -ne $read) { $read.text } else { $null }) } | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r13b-a3p-"))
+        self.assertFalse(got["physical"] is not None and "Write-Output 2" in (got["text"] or ""), f"the second record's bytes under the identity: {got}")
+
+    def test_r13b_a4_one_command_with_many_wildcard_names_is_capped(self) -> None:
+        """r13 pass 1 A4 verbatim: ONE Get-Variable lists 65 patterns 'q*<i>Z?' (all filed under head 'q', none matching $q0001). The cap
+        counts patterns, not commands, so 65 fail closed and 64 bind."""
+        def listing(count):
+            return "if (Get-Variable -Name " + ", ".join(f"'q*{i:04d}Z?'" for i in range(count)) + " -ErrorAction SilentlyContinue) {}\n"
+        rows = {
+            "past-cap": (listing(65) + self.CARRIER, ["unproven-binding"]),
+            "under-cap": (listing(64) + self.CARRIER, []),
+        }
+        self.assert_rows(rows, "attr3-r13b-a4-")
+
+    def test_r13b_a5_destination_parameter_lookup_is_linear_over_nested_blocks(self) -> None:
+        """r13 pass 1 A5 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): a template whose $Work line is followed by n nested
+        `if ($true) { $d<i> = $Work; Write-Output 7 > $d<i>` blocks, no parameters anywhere. Each distinct destination name walked every
+        enclosing block to look for a parameter of that name."""
+        counts = []
+        with tempfile.TemporaryDirectory(prefix="attr3-r13b-a5-") as tmp:
+            td = _long_path(Path(tmp))
+            empty = None
+            for size in (0, ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N):
+                template = td / f"T{size}.ps1"
+                body = "".join(f"if ($true) {{\n$d{i:04d} = $Work\nWrite-Output 7 > $d{i:04d}\n" for i in range(1, size + 1)) + "}\n" * size
+                template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + body, encoding="utf-8")
+                total = int(run_scan(templates=[template], cost_counters=True)["costCounters"]["treeWalkWork"])
+                if empty is None:
+                    empty = total
+                else:
+                    counts.append(total - empty)
+        print(f"SCALING r13b-a5-destination-parameters: counts at n, 2n, 4n = {counts}")
+        self.assertGreater(counts[0], 0, counts)
+        self.assertLessEqual(counts[1] / counts[0], ENGINE_COUNT_DOUBLING_RATIO, counts)
+        self.assertLessEqual(counts[2] / counts[0], ENGINE_COUNT_QUADRUPLING_RATIO, counts)
 
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):

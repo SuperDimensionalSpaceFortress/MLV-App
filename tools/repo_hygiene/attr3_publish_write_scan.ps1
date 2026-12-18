@@ -1188,10 +1188,14 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
         if ($parameter.SwitchParameter) {
             if ($switchesNamed.Contains($parameter.Name) -or $result.named.ContainsKey($parameter.Name)) { $result.problem = "-$($parameter.Name) is repeated"; return $result }
             # r13 (sol r12 pass 3 A4; pass 2 A5): an explicit value (-NoNewScope:'bad') is converted by the binder, which refuses a string
-            # (CannotConvertArgument); only the literal $true or $false is a value the scan can read, so any other is a binding problem.
-            if ($null -ne $value -and -not ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $value.Splatted -and
-                                            @('true', 'false') -contains $value.VariablePath.UserPath.ToLowerInvariant())) {
-                $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result
+            # (CannotConvertArgument). r13 pass 1 A1: it converts a number, $true, $false and $null (also in parentheses: -NoNewScope:2,
+            # :($true), Out-Null -Verbose:0), so those bind; any other value (a string, or one the scan cannot read) is a binding problem.
+            if ($null -ne $value) {
+                $switchValue = Get-GroupedOperand $value
+                $convertible = ($switchValue -is [System.Management.Automation.Language.ConstantExpressionAst] -and $switchValue -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) -or
+                               ($switchValue -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $switchValue.Splatted -and
+                                @('true', 'false', 'null') -contains $switchValue.VariablePath.UserPath.ToLowerInvariant())
+                if (-not $convertible) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
             }
             $switchesNamed.Add($parameter.Name); continue
         }
@@ -2014,6 +2018,8 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             if ($nameArguments.Count -eq 0) { return "$commandName with no variable name (it reaches every variable)" }
             foreach ($argument in $nameArguments) {
                 foreach ($operand in @(Expand-Operands $argument)) {
+                    # r13 pass 1 A4: each name pattern compared is charged, not only the command that lists it.
+                    $script:scanCost.routeChars++
                     $constant = Get-ConstantString $operand
                     if ($null -eq $constant) { return "$commandName with a variable name the scan cannot read as a string constant" }
                     $bare = $constant -replace '^[A-Za-z]+:', ''
@@ -2136,6 +2142,20 @@ function Get-TreeTop($Ast) {
 }
 
 $script:enclosingParameterMemo = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+$script:treeParameterNames = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-TreeParameterNameSet($Top) {
+    # r13 pass 1 A5: every parameter name a script block or function of tree $Top declares, by one walk, cached per tree.
+    $set = $null
+    if ($script:treeParameterNames.TryGetValue($Top, [ref]$set)) { return , $set }
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($parameter in @($Top.FindAll({ param($x) $x -is [System.Management.Automation.Language.ParameterAst] }, $true))) {
+        $script:scanCost.treeWalkWork++
+        [void]$set.Add((Get-VariableName $parameter.Name).name)
+    }
+    $script:treeParameterNames[$Top] = $set
+    return , $set
+}
 
 function Test-EnclosingParameter($Ast, [string]$Name) {
     # r13 (sol r12 pass 3 A7 sibling): true when a script block or function that encloses $Ast declares a parameter named $Name. Memoized
@@ -2144,6 +2164,9 @@ function Test-EnclosingParameter($Ast, [string]$Name) {
     if (-not $script:enclosingParameterMemo.ContainsKey($Name)) {
         $script:enclosingParameterMemo[$Name] = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
     }
+    # r13 pass 1 A5: a name no parameter of the tree declares has no enclosing one: answered from the tree's parameter-name set (read once
+    # per tree), with no walk, so n distinct undeclared destination names nested n blocks deep cost n lookups, not n(n+1)/2 links.
+    if (-not (Get-TreeParameterNameSet (Get-TreeTop $Ast)).Contains($Name)) { return $false }
     $memo = $script:enclosingParameterMemo[$Name]
     $walked = [System.Collections.Generic.List[object]]::new()
     $answer = $false
@@ -2796,7 +2819,11 @@ function Get-RouteCandidates($Root) {
                  bySuffix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
                  headTrie = (New-RouteTrieNode); tailTrie = (New-RouteTrieNode)
                  byInfix = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase); infixTrie = (New-RouteTrieNode)
-                 order = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
+                 order = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+                 # r13 pass 1 A4: the PATTERNS filed in each head, tail or infix bucket (one command may file several in one bucket), which
+                 # the per-name cap counts; and wide, set when one variable command lists more names than the cap.
+                 patternCounts = [System.Collections.Generic.Dictionary[object, int]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+                 wide = '' }
     $script:routeCensus[$Root] = $census
     if ((Get-AliasContext $Root).problem -or (Get-CommandPrefixes $Root).problem) { $census.global = $true; return $census }
     $renameCommands = @('rename-item', 'rni', 'ren', 'move-item', 'mi', 'move', 'mv', 'copy-item', 'cpi', 'copy', 'cp')
@@ -2867,6 +2894,8 @@ function Get-RouteCandidates($Root) {
         # two of its buckets meets it twice, and the merge (Get-RouteBucketNodes) keeps it once.
         foreach ($filing in $filings) {
             $script:scanCost.routeChars++
+            # r13 pass 1 A4: a command listing more names than the per-name cap may reach any name (each name's proof would read all of them).
+            if ($filing.ContainsKey('wide')) { if (-not $census.wide) { $census.wide = [string]$filing.wide }; continue }
             if ($filing.ContainsKey('exact')) {
                 $key = [string]$filing.exact
                 if (-not $census.byName.ContainsKey($key)) { $census.byName[$key] = [System.Collections.Generic.List[object]]::new() }
@@ -2899,6 +2928,7 @@ function Get-RouteCandidates($Root) {
             }
             $tailBucket = $census.bySuffix[$tailRun]
             if ($tailBucket.Count -eq 0 -or -not [object]::ReferenceEquals($tailBucket[$tailBucket.Count - 1], $node)) { $tailBucket.Add($node) }
+            $census.patternCounts[$tailBucket] = 1 + $(if ($census.patternCounts.ContainsKey($tailBucket)) { $census.patternCounts[$tailBucket] } else { 0 })
             continue
         }
         if (-not $census.byPrefix.ContainsKey($head)) {
@@ -2907,6 +2937,7 @@ function Get-RouteCandidates($Root) {
         }
         $headBucket = $census.byPrefix[$head]
         if ($headBucket.Count -eq 0 -or -not [object]::ReferenceEquals($headBucket[$headBucket.Count - 1], $node)) { $headBucket.Add($node) }
+        $census.patternCounts[$headBucket] = 1 + $(if ($census.patternCounts.ContainsKey($headBucket)) { $census.patternCounts[$headBucket] } else { 0 })
         if ($head.Length -gt $census.maxPrefix) { $census.maxPrefix = $head.Length }
     }
     # r11 pass 13 A5: each infix pattern is filed, in tree order, under the literal run the fewest patterns share (ties: the longest run).
@@ -2922,6 +2953,7 @@ function Get-RouteCandidates($Root) {
         }
         $infixBucket = $census.byInfix[$best]
         if ($infixBucket.Count -eq 0 -or -not [object]::ReferenceEquals($infixBucket[$infixBucket.Count - 1], $pending[0])) { $infixBucket.Add($pending[0]) }
+        $census.patternCounts[$infixBucket] = 1 + $(if ($census.patternCounts.ContainsKey($infixBucket)) { $census.patternCounts[$infixBucket] } else { 0 })
     }
     Complete-RouteInfixAutomaton $census.infixTrie
     return $census
@@ -2990,6 +3022,13 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
             $filings.Add($filing)
         }
     }
+    # r13 pass 1 A4: past the per-name cap of names in ONE command, each name's proof would compare all of them (n carriers x n names):
+    # the command may reach any name instead (fail closed), read once per tree (Get-EngineVariableRoute).
+    if ($filings.Count -gt $script:routeInfixLimit) {
+        $wide = [System.Collections.Generic.List[object]]::new()
+        $wide.Add(@{ wide = "a variable command with more than $($script:routeInfixLimit) name patterns ($(($Command.Extent.Text -split "`n")[0].Substring(0, [Math]::Min(60, ($Command.Extent.Text -split "`n")[0].Length))))" })
+        return , $wide
+    }
     return , $filings
 }
 
@@ -2998,6 +3037,8 @@ function Get-EngineVariableRoute($Root, [string]$Name) {
     # and read over the census candidates alone otherwise (r2, r1 pass 3 A10).
     $census = Get-RouteCandidates $Root
     if (-not $census.global -and $census.nodes.Count -eq 0) { return '' }
+    # r13 pass 1 A4: a variable command with more names than the per-name cap may reach any name; it is read once, not per name.
+    if (-not $census.global -and $census.wide) { return $census.wide }
     # r3 (r2 pass 5 A2): the general candidates and this name's own bucket only (Get-RouteCandidates), merged back into tree order.
     $own = $null
     # r5 (pass 6 A2): the buckets are keyed by ASCII names (letters, digits, '_'), compared ordinal-ignore-case, while a route compares by
@@ -3052,7 +3093,8 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
             $node = $child
             if ($null -ne $node.bucket) {
                 $lists.Add($node.bucket)
-                $patternRead += $node.bucket.Count
+                # r13 pass 1 A4: the patterns filed there, not the commands (one command may file 65 under one head).
+                $patternRead += $(if ($Census.patternCounts.ContainsKey($node.bucket)) { $Census.patternCounts[$node.bucket] } else { $node.bucket.Count })
                 if ($patternRead -gt $script:routeInfixLimit) { $script:routeInfixOverflow = $true; return $null }
             }
         }
@@ -3077,7 +3119,7 @@ function Get-RouteBucketNodes($Census, [string]$Name) {
                 $lists.Add($hit.bucket)
                 # r11 pass 13 A5: at most $script:routeInfixLimit infix patterns are read for one name; past it the name's route is
                 # unreadable (Get-EngineVariableRoute reports it), so patterns that all share their runs cannot cost every name all of them.
-                $infixRead += $hit.bucket.Count
+                $infixRead += $(if ($Census.patternCounts.ContainsKey($hit.bucket)) { $Census.patternCounts[$hit.bucket] } else { $hit.bucket.Count })
                 if ($infixRead -gt $script:routeInfixLimit) { $script:routeInfixOverflow = $true; return $null }
                 $hit = $hit.out
             }
@@ -4308,14 +4350,17 @@ function ConvertFrom-DevicePathSpelling([string]$Full) {
     return $null
 }
 
-function Get-FileStamp([datetime]$Created, [datetime]$Written, [long]$Length) {
-    # r13 (sol r12 pass 3 A5): what a file is when its identity is resolved: creation and last-write times (UTC ticks) and length.
-    return "$($Created.Ticks)|$($Written.Ticks)|$Length"
+function Read-AllStreamBytes($Stream) {
+    # Every byte of $Stream from its current position, as one array.
+    $buffer = [IO.MemoryStream]::new()
+    $Stream.CopyTo($buffer)
+    return , $buffer.ToArray()
 }
 
-function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {
-    # r13 (sol r12 pass 3 A5): $Stamp, a [ref] when given, receives Get-FileStamp of the file the path resolves to, read in the same
-    # Get-Item that resolved its last component, so a reader can prove the file it opens later is that file.
+function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
+    # r13 (sol r12 pass 3 A5; r13 pass 1 A3): $Hold, a [ref] when given, receives the file the path resolves to, OPENED at its resolution
+    # (read access, no write or delete sharing), so it cannot be replaced or rewritten while the caller holds it. A file creation and
+    # last-write times and length cannot tell two records apart (one stamp, two texts); holding the file from its resolution can.
     # r10 (sol r9 pass 10 A1, A8): the full path of the FILE $Path opens, spelled as the file system stores each component, or $null when
     # no file answers to it. A component spelled exactly as a directory entry is that entry (on any file system); otherwise the file system
     # opened it ignoring case, and a directory where it opens can hold only one entry equal to it ignoring case, so that entry is the one.
@@ -4329,6 +4374,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {
     if (-not [IO.File]::Exists($full)) { return $null }
     $root = [IO.Path]::GetPathRoot($full)
     if ($root -cmatch '^[A-Za-z]:\\$') { $root = $root.ToUpperInvariant() }
+    # r13 pass 1 A2: a UNC root's server and share names ignore case (\\scanbox\Fixtures is \\SCANBOX\FIXTURES), and no enumeration
+    # below the root respells them, so the root is upper-cased as a drive letter is; names below it keep their on-disk spelling.
+    elseif ($root -match '^\\\\[^\\]+\\[^\\]+\\?$') { $root = $root.ToUpperInvariant() }
     $current = $root
     $options = [IO.EnumerationOptions]::new()
     $options.MatchCasing = [IO.MatchCasing]::CaseInsensitive
@@ -4361,11 +4409,11 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Stamp = $null) {
             try { $target = $item.ResolveLinkTarget($false) } catch { $target = $null }
             if ($null -eq $target) { return $null }
             $rest = @($components | Select-Object -Skip ($index + 1))
-            return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1) $Stamp)
+            return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1) $Hold)
         }
-        if ($index -eq $components.Count - 1 -and $Stamp -is [ref]) {
+        if ($index -eq $components.Count - 1 -and $Hold -is [ref]) {
             if ($item -isnot [IO.FileInfo]) { return $null }
-            $Stamp.Value = Get-FileStamp $item.CreationTimeUtc $item.LastWriteTimeUtc $item.Length
+            try { $Hold.Value = [IO.FileStream]::new($current, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } catch { return $null }
         }
     }
     return $current
@@ -4380,25 +4428,25 @@ function Read-ModuleFile([string]$Path) {
     # r13 (sol r12 pass 3 A6): the file-system path (ProviderPath), never the provider-qualified one that a '\\?\' spelling makes of .Path.
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
     $none = [pscustomobject]@{ physical = $null; text = $null }
-    $stamp = $null
-    $physical = Get-PhysicalPath $full 0 ([ref]$stamp)
-    if ($null -eq $physical -or $null -eq $stamp) { return $none }
-    # r13 (sol r12 pass 3 A5): the file is opened ONCE and held with no write or delete sharing while it is checked and read, so it cannot
-    # be replaced under the read. The held file must be the one the identity was resolved to (the same creation and last-write times and
-    # length as Get-PhysicalPath saw), and the spelled path must still resolve to the same physical path; otherwise the module was replaced
-    # or retargeted between resolution and read, and it has no identity (the caller ends the run nonzero).
-    $stream = $null
+    # r13 (sol r12 pass 3 A5; r13 pass 1 A3): the file is held from its resolution (Get-PhysicalPath -Hold: no write or delete sharing),
+    # so it cannot be replaced or rewritten before or during the read, and its bytes are read from that handle. The spelled path is then
+    # resolved AGAIN while it is held, and must reach the same physical path and the same bytes; otherwise the module changed between
+    # resolution and read, and it has no identity (the caller ends the run nonzero).
+    $held = $null
     try {
-        $stream = [IO.FileStream]::new($physical, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-        $handle = $stream.SafeFileHandle
-        $held = Get-FileStamp ([IO.File]::GetCreationTimeUtc($handle)) ([IO.File]::GetLastWriteTimeUtc($handle)) $stream.Length
-        if ($held -cne $stamp) { return $none }
-        if ((Get-PhysicalPath $full) -cne $physical) { return $none }
-        $reader = [IO.StreamReader]::new($stream, [Text.UTF8Encoding]::new($false), $true)
-        $text = $reader.ReadToEnd()
+        $physical = Get-PhysicalPath $full 0 ([ref]$held)
+        if ($null -eq $physical -or $held -isnot [IO.FileStream]) { return $none }
+        $first = Read-AllStreamBytes $held
+        $again = $null
+        try {
+            if ((Get-PhysicalPath $full 0 ([ref]$again)) -cne $physical -or $again -isnot [IO.FileStream]) { return $none }
+            $second = Read-AllStreamBytes $again
+        } finally { if ($again -is [IDisposable]) { $again.Dispose() } }
+        if (-not [System.Linq.Enumerable]::SequenceEqual([byte[]]$first, [byte[]]$second)) { return $none }
+        $text = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$first), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
         return [pscustomobject]@{ physical = $physical; text = $text }
     } catch { return $none }
-    finally { if ($null -ne $stream) { $stream.Dispose() } }
+    finally { if ($held -is [IDisposable]) { $held.Dispose() } }
 }
 
 $moduleTexts = New-ModuleMap
