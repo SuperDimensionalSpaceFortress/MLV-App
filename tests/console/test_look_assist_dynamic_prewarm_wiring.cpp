@@ -417,9 +417,13 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // Site 2b (r2 pass 1, A2; r2 pass 3, A3): a pass in progress resumes on every other draw, but that site only CONTINUES:
     // mayStartPass=false, so it never starts a pass of its own. It also carries on a start a start-capable call deferred
     // (r6 pass on ddc974af, A1), keyed only under that same identity.
+    // r4 (adversary pass 4 on dc4fae50, A1): not playing, a completed walk waiting for its worker installs, or a pass a
+    // not-playing install ended and granted a re-walk, is carried on there too (the Stop redraw re-walks it).
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "if\\( !dynamicPrewarmContinuedThisDraw\\s*"
-        "&& \\( m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\|\\| m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\) \\) \\)\\s*\\{\\s*"
+        "&& \\( m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\|\\| m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\)\\s*"
+        "\\|\\| \\( !ui->actionPlay->isChecked\\(\\)\\s*"
+        "&& \\( m_dynamicGpuConfigInstallWait\\.active\\(\\) \\|\\| m_dynamicGpuConfigRewalkDigest != 0 \\) \\) \\) \\)\\s*\\{\\s*"
         "prewarmDynamicGpuConfigCacheForActiveCurve\\( dynamic_prewarm::Site::Draw, false \\);"))));
 
     // Exactly those call sites (and the definition); no caller is left on a whole-pass entry point.
@@ -712,9 +716,11 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
         "if\\( !playing \\)\\s*\\{\\s*const bool handedBuilds = m_dynamicGpuConfigInstallWait\\.active\\(\\)\\s*"
         "\\|\\| m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, epoch \\) > 0;\\s*"
-        "const uint64_t endedPass = m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\)[^;]*"
-        "m_dynamicGpuConfigPrewarmSlicer\\.digest\\(\\)[^;]*m_dynamicGpuConfigInstallWait\\.active\\(\\) \\? "
-        "m_dynamicGpuConfigInstallWait\\.digest\\(\\)\\s*:\\s*0;\\s*"
+        "const uint64_t cursorPass = m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\? m_dynamicGpuConfigPrewarmSlicer\\.digest\\(\\)\\s*"
+        ": m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\) \\? m_dynamicGpuConfigPrewarmSlicer\\.deferredDigest\\(\\)\\s*:\\s*0;\\s*"
+        "const bool cursorKnown = m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\|\\| m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\);\\s*"
+        "const uint64_t endedPass = cursorKnown \\? \\( cursorPass != 0 \\? cursorPass : 1ULL \\)\\s*"
+        ": m_dynamicGpuConfigInstallWait\\.active\\(\\) \\? m_dynamicGpuConfigInstallWait\\.digest\\(\\)\\s*:\\s*0;\\s*"
         "m_dynamicGpuConfigBuildQueue\\.cancel\\(\\);\\s*m_dynamicGpuConfigInstallWait\\.drop\\(\\);\\s*"
         // f5075fe1 A3: a pass that handed builds over is ended and its digest cleared; the next start walks synchronously.
         "if\\( handedBuilds \\)\\s*\\{\\s*abandonDynamicGpuConfigPrewarmPass\\(\\);\\s*"

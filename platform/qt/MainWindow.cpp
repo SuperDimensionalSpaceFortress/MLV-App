@@ -9004,8 +9004,13 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     // (mayStartPass=false): when the curve, base or cache epoch moved (a seek moves the classic-route fallback digest) it ends the
     // pass instead of dropping the cache and restarting from frame 0, which the base never did on a draw (adversary r2 pass 3, A3).
     // A start deferred by a start-capable call (stale base) is carried on here too (adversary r6 pass on ddc974af, A1).
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r4 (adversary pass 4 on dc4fae50, A1): not playing, a pass whose walk completed while its
+    // builds were on the worker (the install wait), or one a not-playing install already ended and granted a re-walk, is carried
+    // on here too, so the Stop redraw re-walks it synchronously instead of leaving its tuples unbuilt.
     if( !dynamicPrewarmContinuedThisDraw
-     && ( m_dynamicGpuConfigPrewarmSlicer.active() || m_dynamicGpuConfigPrewarmSlicer.deferred() ) )
+     && ( m_dynamicGpuConfigPrewarmSlicer.active() || m_dynamicGpuConfigPrewarmSlicer.deferred()
+       || ( !ui->actionPlay->isChecked()
+         && ( m_dynamicGpuConfigInstallWait.active() || m_dynamicGpuConfigRewalkDigest != 0 ) ) ) )
     {
         prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site::Draw, false );
     }
@@ -26896,10 +26901,14 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen, const std::fun
     {
         const bool handedBuilds = m_dynamicGpuConfigInstallWait.active()
                                || m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch ) > 0;
-        const uint64_t endedPass = m_dynamicGpuConfigPrewarmSlicer.active()
-                                       ? ( m_dynamicGpuConfigPrewarmSlicer.digest() != 0 ? m_dynamicGpuConfigPrewarmSlicer.digest() : 1ULL )
-                                   : m_dynamicGpuConfigInstallWait.active() ? m_dynamicGpuConfigInstallWait.digest()
-                                                                            : 0;
+        // The pass in progress (its cursor), else a start a playing call deferred, else the completed walk waiting for installs.
+        const uint64_t cursorPass = m_dynamicGpuConfigPrewarmSlicer.active() ? m_dynamicGpuConfigPrewarmSlicer.digest()
+                                  : m_dynamicGpuConfigPrewarmSlicer.deferred() ? m_dynamicGpuConfigPrewarmSlicer.deferredDigest()
+                                                                               : 0;
+        const bool cursorKnown = m_dynamicGpuConfigPrewarmSlicer.active() || m_dynamicGpuConfigPrewarmSlicer.deferred();
+        const uint64_t endedPass = cursorKnown ? ( cursorPass != 0 ? cursorPass : 1ULL )
+                                 : m_dynamicGpuConfigInstallWait.active() ? m_dynamicGpuConfigInstallWait.digest()
+                                                                          : 0;
         m_dynamicGpuConfigBuildQueue.cancel();
         m_dynamicGpuConfigInstallWait.drop();
         if( handedBuilds )

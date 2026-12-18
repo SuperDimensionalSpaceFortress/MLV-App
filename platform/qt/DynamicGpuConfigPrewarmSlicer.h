@@ -590,6 +590,7 @@ public:
     // A1: a continue-only call may key it too, since it is the pass that call would continue).
     bool deferredFor( uint64_t digest ) const { return m_deferred && m_deferredDigest == digest; }
     bool deferred( void ) const { return m_deferred; }
+    uint64_t deferredDigest( void ) const { return m_deferredDigest; } // meaningful while deferred()
 
     bool active( void ) const { return m_active; }
     // Distinct tuples the pass in progress has visited. Inside the build callback this is the 1-based walk index of the tuple
