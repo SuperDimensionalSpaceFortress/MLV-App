@@ -2933,13 +2933,15 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on d3a2d9e5): the leg writes the backend it is handed into its receipt verbatim, and the receipt validator binds it
         to the committed spec's backends CASE-SENSITIVELY (LEG_SPEC_MISMATCH; r3: Test-DvLegSpecBackend, which the helper calls): cpu against a spec's ["CPU"] is
         BACKEND_NOT_IN_SPEC (no claim or probe for evidence that can never bind). PR #1000 A8 (a chain run with -Backend CPU) is closed where the spelling enters: the chain
-        hands the helper the canonical cpu (test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus)."""
+        hands the helper the canonical cpu (test_a_chain_asked_for_backend_CPU_still_offers_the_leg_on_ultra_magnus).
+        r13 (adversary pass 27 A2 on d37fe89a; r12 pass 26 A2): the spec's own CPU, explicit or derived, binds membership but never the receipt (the validator compares the
+        receipt's backend ordinally with the summary's derived cuda/cpu, BACKEND_MISMATCH), so ["CPU"] is BACKEND_NOT_IN_SPEC under -Backend CPU and under no -Backend too."""
         lower = self.case / "lower.json"
         lower.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "lower", "backends": ["cuda", "cpu"], "criteria": {"acceptance": {"cuda": [], "cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
         upper = self.case / "upper.json"   # the spec spells the backend in capitals
         upper.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "upper", "backends": ["CPU"], "criteria": {"acceptance": {"CPU": []}, "supplementary": {"CPU": []}}}), encoding="utf-8")
         for path, backend, want in ((lower, "cpu", "NONE"), (lower, "cuda", "NO_SUPPLEMENTARY_CRITERIA"), (lower, "gpu", "BACKEND_NOT_IN_SPEC"),
-                                    (upper, "cpu", "BACKEND_NOT_IN_SPEC"), (upper, "CPU", "NONE"), (upper, "", "NONE")):
+                                    (upper, "cpu", "BACKEND_NOT_IN_SPEC"), (upper, "CPU", "BACKEND_NOT_IN_SPEC"), (upper, "", "BACKEND_NOT_IN_SPEC")):
             with self.subTest(spec=path.name, backend=backend):
                 got = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueSupplementarySpecSkip -SpecPath '{path}' -Backend '{backend}'; if ($null -eq $r) {{ 'NONE' }} else {{ $r }}")
                 self.assertEqual(got, want)
@@ -3044,7 +3046,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         ]
         # r6 (adversary pass 13 A1 on 25daff76): a member is a backend only when it IS one string, so [true] under '' (its first backend, "True") and [1] under '1' are
         # BACKEND_NOT_IN_SPEC now (they were bound by the [string] cast and then found no block); the U+00AD row still finds no block
-        want = ["BACKEND_NOT_IN_SPEC"] * 3 + ["NONE"] * 4 + ["BACKEND_NOT_IN_SPEC"] * 2 + ["NO_SUPPLEMENTARY_CRITERIA"]
+        # r13 (adversary pass 27 A2 on d37fe89a): the U+00AD -Backend binds membership but no receipt (BACKEND_MISMATCH against the derived cpu): BACKEND_NOT_IN_SPEC
+        want = ["BACKEND_NOT_IN_SPEC"] * 3 + ["NONE"] * 4 + ["BACKEND_NOT_IN_SPEC"] * 3
         self.assertEqual(self._skip_many(rows), want)
 
     def _pwsh_script(self, name: str, body: str, timeout: int = 180) -> list:
@@ -3081,7 +3084,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             lines.append(f"$b = {ps(backend)}; $r = Get-VenueSupplementarySpecSkip -SpecPath '{p}' -Backend $b; $spec = [IO.File]::ReadAllText('{p}') | ConvertFrom-Json; "
                          # r6 (adversary pass 13 A1): the oracle keeps only members that ARE one string (it cast every member with [string] up to r6, so [["cpu"]] bound cpu)
                          "$specBackends = @(); if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @(foreach ($m in @($spec.backends)) { if ($m -is [string]) { $m } }) }; "
-                         "\"$($r -ceq 'BACKEND_NOT_IN_SPEC') $($b -cnotin $specBackends)\"")
+                         # r13 (adversary pass 27 A2 on d37fe89a): and the receipt's backend must be exactly cuda or cpu (the summary's derived backend, compared ordinally)
+                         "\"$($r -ceq 'BACKEND_NOT_IN_SPEC') $(($b -cnotin $specBackends) -or [Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0)\"")
         out = self._pwsh_script("r3a1.ps1", "\n".join(lines) + "\n")
         self.assertEqual(len(out), len(rows), out[-3:])
         bad = [(rows[i], o) for i, o in enumerate(out) if o.split()[0] != o.split()[1]]
@@ -4450,6 +4454,92 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertEqual(at_claim.read_text(encoding="utf-8"), spec_text)
                 self.assertNotIn("ultra-magnus", [v for _, v, _ in self.starts()])
                 at_claim.unlink(missing_ok=True)
+
+    def test_r13_p27_a1_an_offer_the_admission_floor_left_unjudged_is_the_deadline_skip(self) -> None:
+        """r13 (adversary pass 27 A1 on d37fe89a): r12 left the decision table empty when the deadline was already under the offer's 60 s admission floor at planning, and
+        the run-time offer then threw SUPPLEMENTARY_DECISION_MISSING, one final SUPPLEMENTARY_ERROR row, where the same leg was a DEADLINE_NEAR skip before r12. An entry the
+        floor left unjudged is the DEADLINE_NEAR skip (time only runs down, so no offer of the invocation can clear the floor).
+        (1) FAKE-CLOCK SWEEP (the premise): Test-VenueSupplementaryRoom false at planning stays false at every later offer instant, over remaining time at planning from -5 s
+        to 125 s in 0.25 s steps and the elapsed time to the offer over 0, 0.25, 1, 5, 30 and 120 s, against the exact oracle floor(remaining - elapsed) >= 60 (Fraction).
+        (2) DEADLINE SWEEP through the chain, both offer sites ('held' under -SupplementaryHeldSec 0, 'after-leg' under the default): deadlines 10, 30, 45 and 55 s ahead (under
+        the floor at planning) and 75, 120 and 180 s ahead (above it). Whatever instant the offer lands at, every supplementary row is DEADLINE_NEAR or RAN, never
+        SUPPLEMENTARY_ERROR; the points under the floor are DEADLINE_NEAR and start nothing on ultra-magnus, and the 180 s point still runs the offer (control)."""
+        plan_steps = [Fraction(k, 4) for k in range(-20, 501)]
+        elapsed = [Fraction(0), Fraction(1, 4), Fraction(1), Fraction(5), Fraction(30), Fraction(120)]
+        now = "[datetime]::SpecifyKind([datetime]'2026-12-18T00:00:00', 'Utc')"
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking", f"$n = {now}", "$m = Get-Module VenueChain",
+                 "$f = { param($d, $t) Test-VenueSupplementaryRoom -DeadlineUtc $d -NowUtc $t }"]
+        rows = []
+        for s in plan_steps:
+            for e in elapsed:
+                rows.append((s, e))
+                lines.append(f"[string](& $m $f $n.AddTicks({int(s * 10_000_000)}) $n) + ' ' + [string](& $m $f $n.AddTicks({int(s * 10_000_000)}) $n.AddTicks({int(e * 10_000_000)}))")
+        got = self._pwsh_script("p27a1-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        want = [f"{(s.numerator // s.denominator) >= 60} {((s - e).numerator // (s - e).denominator) >= 60}" for s, e in rows]
+        self.assertEqual([r for r, g, w in zip(rows, got, want) if g != w], [])
+        self.assertEqual(len(got), len(rows))
+        self.assertEqual([r for r, g in zip(rows, got) if g == "False True"], [], "a plan under the floor would let a later offer clear it")
+        for ahead in (10, 30, 45, 55, 75, 120, 180):
+            for trigger, extra in (("held", ("-SupplementaryHeldSec", "0")), ("after-leg", ())):
+                with self.subTest(deadline_ahead=ahead, trigger=trigger):
+                    for f in (self.leg_log, self.quiet_log):
+                        f.unlink(missing_ok=True)
+                    rd = self.case / f"lane-P27A1-{ahead}-{trigger}"
+                    args = self.chain_args(rd, [self.specs[0]], "-Backend", "cpu", *extra, deadline_sec=ahead)
+                    r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                    out = r.stdout[-3000:] + r.stderr[-3000:]
+                    self.assertNotIn("SUPPLEMENTARY_DECISION_MISSING", r.stdout + r.stderr, out)
+                    log = self.chain_log(rd)
+                    self.assertEqual([l for l in log if "SUPPLEMENTARY_ERROR" in l or "SUPPLEMENTARY_DECISION_MISSING" in l], [], log)
+                    sup = chain_result(r.stdout)["supplementary"]
+                    self.assertTrue(sup, out)
+                    self.assertEqual([s for s in sup if not (s["status"] == "RAN" or (s["status"] == "SKIPPED" and s["reason"] == "DEADLINE_NEAR"))], [], sup)
+                    if ahead <= 55:
+                        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+                        self.assertIn(trigger, {s["trigger"] for s in sup})
+                        self.assertNotIn("ultra-magnus", [v for _, v, _ in self.starts()])
+                    if ahead == 180:
+                        self.assertIn("RAN", [s["status"] for s in sup], sup)
+
+    def test_r13_p27_a2_no_backend_but_exactly_cuda_or_cpu_is_offered_whatever_its_source(self) -> None:
+        """r13 (adversary pass 27 A2 on d37fe89a): r12 refused a non-canonical DERIVED backend (no -Backend) but kept any explicit one, and the -LegSet planner hands the
+        offer the spec's own spelling (-Backend CPU for backends ["CPU"]) with no -Backend given, so that spelling was offered, censused (ultra-magnus's claim) and launched,
+        for a receipt the validator refuses (BACKEND_MISMATCH: the summary's derived backend is cuda or cpu, compared ordinally). The judged backend must be exactly 'cuda'
+        or 'cpu' whatever its source. (1) The helper over explicit spellings the spec lists byte for byte; controls cpu and cuda. (2) The adversary's input end to end:
+        -LegSet with no -Backend over a leg listing ["CPU"] is one BACKEND_NOT_IN_SPEC skip and starts nothing on ultra-magnus; the same set listing ["cpu"] is offered (control)."""
+        def spec(backends: list, key: str) -> dict:
+            return {**SUPP_SPEC_BASE, "legId": "p27a2", "backends": backends, "criteria": {"acceptance": {key: []}, "supplementary": {key: []}}}
+        shy = "('c' + [char]0x00AD + 'pu')"
+        rows = [(spec(["CPU"], "CPU"), "'CPU'"), (spec(["Cpu"], "Cpu"), "'Cpu'"), (spec(["CUDA"], "CUDA"), "'CUDA'"), (spec(["c­pu"], "c­pu"), shy),
+                (spec(["cpu"], "cpu"), "'cpu'"), (spec(["cuda"], "cuda"), "'cuda'"), (spec(["cuda", "cpu"], "cpu"), "'cpu'")]
+        self.assertEqual(self._skip_many(rows), ["BACKEND_NOT_IN_SPEC"] * 4 + ["NONE"] * 3)
+        for i, (backends, want_um) in enumerate(((["CPU"], False), (["cpu"], True))):
+            with self.subTest(backends=backends):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                d = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1).parent
+                (d / "legs").mkdir()
+                (d / "legsets").mkdir()
+                key = backends[0]
+                leg = {**json.loads(self.specs[0].read_text(encoding="utf-8")), "legId": "r12-cpu", "backends": backends, "clipId": "M16-1243",
+                       "criteria": {"acceptance": {key: []}, "supplementary": {key: []}}}
+                (d / "legs" / "r12-cpu.json").write_text(json.dumps(leg), encoding="utf-8")
+                (d / "legsets" / "r12-set.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": "r12-set", "card": leg["card"], "clipId": "M16-1243",
+                                                                        "legs": ["legs/r12-cpu.json"]}), encoding="utf-8")
+                rd = self.case / f"lane-P27A2-{i}"
+                args = self.chain_args(rd, [self.specs[0]], runner=d / RUNNER.name)
+                j = args.index("-LegSpec")
+                args[j:j + 2] = ["-LegSet", "r12-set"]
+                r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-3000:])
+                self.assertEqual("ultra-magnus" in [v for _, v, _ in self.starts()], want_um, r.stdout[-3000:])
+                skips = [l for l in self.chain_log(rd) if " SUPPLEMENTARY_SKIPPED " in l]
+                if want_um:
+                    self.assertEqual(skips, [])
+                else:
+                    self.assertEqual(len(skips), 1, skips)
+                    self.assertIn("reason=BACKEND_NOT_IN_SPEC", skips[0])
+                    self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [])
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

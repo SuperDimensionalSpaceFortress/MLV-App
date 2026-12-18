@@ -970,8 +970,10 @@ function Get-VenueSupplementarySpecSkip {
     if (-not $b) { return 'NO_SUPPLEMENTARY_CRITERIA' }
     # r12 (adversary pass 26 A2 on 7979cc29): with no -Backend the leg runs the spec's FIRST member verbatim (Invoke-VenueLeg.ps1) and writes it into its receipt, while the
     # job's summary names the canonical backend; the receipt validator compares the two ordinally (BACKEND_MISMATCH), so a derived member that is not exactly 'cuda' or
-    # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered. An explicit -Backend is the chain's canonical spelling already.
-    if (-not $Backend -and [Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
+    # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered.
+    # r13 (adversary pass 27 A2 on d37fe89a): whatever its source. An explicit -Backend is not always the chain's canonical spelling: the -LegSet planner hands each entry
+    # the spec's own member (-Backend CPU for ["CPU"]) when no -Backend was given, and the receipt validator refuses that spelling exactly as it refuses a derived one.
+    if ([Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
     if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
     # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy

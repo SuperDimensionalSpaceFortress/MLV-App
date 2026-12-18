@@ -764,6 +764,12 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
     # r9 (adversary pass 19 A1, pass 20 A1): the one decision the census read for this entry, from the table, never a second call
     $suppD = $suppDecision[[string]$Leg.name]
+    # r13 (adversary pass 27 A1 on d37fe89a): an entry the admission floor left unjudged ($suppRoom false at planning, r12 pass 26 A4) is the DEADLINE_NEAR skip it was
+    # before r12, never a SUPPLEMENTARY_ERROR: time only runs down, so this offer is under the same floor (the run-time rule below). Retried like that skip; it reads nothing.
+    if ($null -eq $suppD -and -not $suppRoom) {
+        if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
+        Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$([Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)) (under the admission floor since planning)" $false; return
+    }
     if ($null -eq $suppD) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
     if ($null -ne $suppD.err) { throw $suppD.err }
     $why = $suppD.why
