@@ -1170,7 +1170,8 @@ foreach ($leg in $plan) {
                 continue
             }
             # (r2 pass 5 A5: under a transcript refusal the ticket's close is best effort, so a ticket it cannot delete never pre-empts the typed stop below)
-            if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' } catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
+            # (r7, pass 12 A2: a check the deadline cut is the typed DEADLINE stop, exit 3: its close is best effort too)
+            if ($re.verdict -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE')) { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' } catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
             else { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-starting' }
             if ($re.verdict -ceq 'USAGE') { $stopReason = 'USAGE'; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = 'USAGE'; reason = 'phase=under-claim' }; L "LEG $($leg.name) NOT_RUN USAGE phase=under-claim"; break }
             if ($re.verdict -ceq 'TRANSCRIPT_PATH_REFUSED') { $stopReason = $re.verdict; $exitCode = 2; Add-Result $leg 'NOT_RUN' @{ verdict = $re.verdict; reason = $re.reason; phase = 'under-claim' }; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; L "LEG $($leg.name) NOT_RUN TRANSCRIPT_PATH_REFUSED $($re.reason) phase=under-claim"; break }
@@ -1311,7 +1312,7 @@ foreach ($leg in $plan) {
             if (-not $released) {
                 # r2 pass 5 A5: under a transcript stop, a release that throws (a claim file it cannot delete) is reported on the line, never thrown past the typed stop and
                 # CHAIN_RESULT; every other path keeps the base behaviour
-                if ($stopReason -ceq 'TRANSCRIPT_PATH_REFUSED') {
+                if ($stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE')) {   # r7 (pass 12 A2): a decided DEADLINE stop (exit 3) too
                     $relResult = try { Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir } catch { "RELEASE_FAILED error=$($_.Exception.Message -replace '\s+', '_')" }
                     L "CLAIM_RELEASED leg=$($leg.name) result=$relResult"
                 } else { L "CLAIM_RELEASED leg=$($leg.name) result=$(Release-VenueClaim -Venue $Venue -Nonce $claim.nonce -ClaimDir $ClaimDir)" }
@@ -1321,7 +1322,7 @@ foreach ($leg in $plan) {
     }
     # r7 (r6 pass 11 A4 sibling): a pre-claim transcript refusal can stop the chain with a ticket KEPT across a GATE_BUSY under the claim; under a transcript stop this close is
     # best effort as the leg-starting one is (r2 pass 5 A5), so a ticket it cannot delete never costs the typed stop or CHAIN_RESULT. Every other path keeps the base behaviour.
-    if ($stopReason -ceq 'TRANSCRIPT_PATH_REFUSED') { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up' } catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
+    if ($stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE')) { try { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up' }   <# r7 (pass 12 A2): and a DEADLINE stop #> catch { Write-ChainDiag "ticket close failed for $($leg.name): $($_.Exception.Message -replace '\s+', ' ')" } }
     else { Close-LegTicket $leg.name 'TICKET_ENDED' 'leg-given-up' }
     if ($ran) { Invoke-Supplementary $leg 'after-leg' }   # the Bachelor leg is done and its claim released; the cooldown below is unchanged and still runs in full
     if ($ran -and $legIndex -lt $plan.Count -and $null -eq $stopReason -and $CooldownSec -gt 0) {

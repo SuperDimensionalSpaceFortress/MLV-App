@@ -1022,6 +1022,32 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("injected: the ticket file cannot be deleted", r.stderr, "the failed close is reported, not silent")
                 self.assertEqual(self.leg_calls(), [], "a leg child launched")
 
+    def test_r7_p12_a2_a_deadline_cut_check_keeps_exit_3_and_the_chain_result_when_a_close_throws(self) -> None:
+        """r7 (adversary pass 12 on 220be86e, A2): the r7 A4 guard covered only a TRANSCRIPT_PATH_REFUSED stop. An under-claim transcript check the deadline cut is the typed
+        DEADLINE stop (exit 3), and its leg-starting ticket close, the leg's claim release and the final close still threw past it: exit 1, no CHAIN_RESULT. The cut check is
+        injected (the under-claim probe returns the DEADLINE answer a cut check returns), and so is a ticket delete or a claim release that throws."""
+        probe = "$re = Invoke-QuietProbe $leg.name 'under-claim' 0 -UnderClaim $claim"
+        cut = "$re = [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; reason = 'injected: the transcript check was cut by -DeadlineUtc'; foreignFloor = $false; foreignFloorLine = '' }"
+        throwers = (
+            ("ticket-delete", "    param([Parameter(Mandatory)]$Ticket)\n    $nonce = [string]$Ticket.nonce\n", "    throw 'injected: the ticket file cannot be deleted'\n"),
+            ("claim-release", "    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)\n", "    throw 'injected: the claim file cannot be deleted'\n"),
+        )
+        for name, anchor, throw in throwers:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(probe, cut, count=1)
+                mod = runner.parent / "VenueChain.psm1"
+                mtext = mod.read_text(encoding="utf-8")
+                self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+                mod.write_text(mtext.replace(anchor, anchor + throw), encoding="utf-8")
+                rd = self.case / f"lane-r7-p12-a2-{name}"
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (3, "DEADLINE", "DEADLINE", "under-claim"), res)
+                self.assertIn("injected:", r.stdout + r.stderr, "the failed close or release is reported, not silent")
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
+
     def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
         """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
         caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s
