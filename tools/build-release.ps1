@@ -84,6 +84,22 @@ try {
         -RepoRoot $SourceRoot -Owner "qmake-release:$env:USERNAME" -FilePath "$QtBin\qmake.exe" `
         -WorkingDirectory $bd -ArgumentListBase64 $qmakeArgsBase64
     if ($LASTEXITCODE -ne 0) { throw "qmake failed ($LASTEXITCODE)" }
+    $oraclePro = Join-Path $SourceRoot 'tests\pipeline\pipeline_tests.pro'
+    $oracleBd = $null
+    if (Test-Path -LiteralPath $oraclePro -PathType Leaf) {
+        $oracleBd = Join-Path $bd 'oracle'
+        New-Item -ItemType Directory -Force -Path $oracleBd | Out-Null
+        foreach ($shim in $toolShims.GetEnumerator()) {
+            $shimText = "@echo off`r`n`"$($shim.Value)`" %*`r`n"
+            [System.IO.File]::WriteAllText((Join-Path $oracleBd $shim.Key), $shimText, [System.Text.Encoding]::ASCII)
+        }
+        $oracleQmakeArgsJson = ConvertTo-Json -InputObject @($oraclePro, 'CONFIG+=release') -Compress
+        $oracleQmakeArgsBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($oracleQmakeArgsJson))
+        & pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$SourceRoot\tools\coordination\invoke-mlv-exclusive.ps1" `
+            -RepoRoot $SourceRoot -Owner "qmake-oracle:$env:USERNAME" -FilePath "$QtBin\qmake.exe" `
+            -WorkingDirectory $oracleBd -ArgumentListBase64 $oracleQmakeArgsBase64
+        if ($LASTEXITCODE -ne 0) { throw "oracle qmake failed ($LASTEXITCODE)" }
+    }
     # BUILD-GUARD-1: the compile runs under the host-global build gate (memory floor, one build slot,
     # -j4 or -j2 beside another MinGW build) instead of a fixed job count; a refusal exits 3 (BUILD_MEM_REFUSED).
     . (Join-Path $SourceRoot 'tools\coordination\build-guard.ps1') -Library
@@ -95,10 +111,18 @@ try {
             -RepoRoot $SourceRoot -Owner "build-release:$env:USERNAME" -FilePath "$MingwBin\mingw32-make.exe" -WorkingDirectory $bd `
             -ArgumentListBase64 $makeArgsBase64
         if ($LASTEXITCODE -ne 0) { throw "make failed ($LASTEXITCODE)" }
+        if ($oracleBd) {
+            & pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$SourceRoot\tools\coordination\invoke-mlv-exclusive.ps1" `
+                -RepoRoot $SourceRoot -Owner "build-oracle:$env:USERNAME" -FilePath "$MingwBin\mingw32-make.exe" -WorkingDirectory $oracleBd `
+                -ArgumentListBase64 $makeArgsBase64
+            if ($LASTEXITCODE -ne 0) { throw "oracle make failed ($LASTEXITCODE)" }
+        }
     }
 } finally { Pop-Location }
 $builtExe = Join-Path $bd "release\MLVApp.exe"
 if (-not (Test-Path $builtExe)) { throw "no exe produced" }
+$builtOracleExe = if ($oracleBd) { Join-Path $oracleBd "release\pipeline_tests.exe" } else { $null }
+if ($builtOracleExe -and -not (Test-Path $builtOracleExe)) { throw "no oracle exe produced" }
 
 # fail-closed: verify the EXACT uniquely-tagged provenance stamp compiled into the binary == HEAD.
 # (Strict: not "some 40-hex string in the exe matches" -- match MLVAPP_BUILDSTAMP_v1|sha=...|dirty=...)
@@ -345,6 +369,17 @@ if (Test-Path -LiteralPath $priorManifest) {
 }
 $destExe = Join-Path $dest ("MLVApp-" + $tag + ".exe")
 Copy-Item -LiteralPath $builtExe -Destination $destExe -Force
+$destOracleExe = $null
+if ($builtOracleExe) {
+    $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
+    $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
+    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head) {
+        Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        exit 6
+    }
+    $destOracleExe = Join-Path $dest 'pipeline_tests.exe'
+    Copy-Item -LiteralPath $builtOracleExe -Destination $destOracleExe -Force
+}
 
 # ---------------------------------------------------------------------------
 # Make the artifact SELF-CONTAINED. The exe load-time imports the Qt6 DLLs and the
@@ -540,6 +575,8 @@ $manifest = [ordered]@{
     provenanceStampShaMatchesHead = $shaOk; provenanceStampSha = $stampSha; provenanceStampDirty = $stampDirty
     embeddedShas = @($embedded)
     exe = (Split-Path $destExe -Leaf); sha256 = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash
+    oracle = if ($destOracleExe) { (Split-Path $destOracleExe -Leaf) } else { $null }
+    oracleSha256 = if ($destOracleExe) { (Get-FileHash -LiteralPath $destOracleExe -Algorithm SHA256).Hash } else { $null }
     qt = "6.10.2"; toolchain = "mingw1310"; builtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     host = $env:COMPUTERNAME
     selfContained = $deploy.selfContained; deploy = $deploy; launchProbe = $launchProbe

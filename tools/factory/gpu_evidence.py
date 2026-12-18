@@ -527,8 +527,14 @@ def build_identity(plan, folder, archive):
     dll = cuda['files']['igpu_recon_cuda.dll'].lower()
     debayer = cuda['files']['igpu_amaze_debayer_cuda.dll'].lower()
     require(all(HEX.fullmatch(h) for h in (exe, dll, debayer)), 'bad artifact identity')
-    return dict(source=source, host=plan['host'], exe=exe, dll=dll, debayer=debayer, archive=archive,
-                release_manifest=digest(app), cuda_manifest=digest(pair))
+    identity = dict(source=source, host=plan['host'], exe=exe, dll=dll, debayer=debayer, archive=archive,
+                    release_manifest=digest(app), cuda_manifest=digest(pair))
+    if 'mesh' in plan['cases']:
+        harness = cuda['files']['dll_test.exe'].lower()
+        oracle = build['oracleSha256'].lower()
+        require(HEX.fullmatch(harness) and HEX.fullmatch(oracle), 'bad mesh artifact identity')
+        identity.update(harness=harness, oracle=oracle)
+    return identity
 
 
 def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
@@ -540,9 +546,10 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     if 'mesh' in plan['cases']:
         require(harness and oracle, 'mesh needs both harness and oracle')
         require(harness.resolve() != oracle.resolve(), 'mesh harness and oracle must be distinct')
+        require(digest(harness) == binding['harness'], 'staged harness mismatch')
+        require(digest(oracle) == binding['oracle'], 'staged oracle mismatch')
         require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
         require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
-        binding.update(harness=digest(harness), oracle=digest(oracle))
         if vectors is not None:
             binding['vectors'] = vectors_digest(vectors)
     require(stamp in read_no_reparse(exe, label='exe'), 'missing clean stamp')

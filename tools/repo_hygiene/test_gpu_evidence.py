@@ -362,10 +362,11 @@ function Get-Process {
             oracle.write_bytes(b'oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
             build = dict(head=SHA, describe=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                          provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
-                         sha256=gate.digest(exe).upper())
+                         sha256=gate.digest(exe).upper(), oracleSha256=gate.digest(oracle).upper())
             pair = dict(schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
                         sourceArchiveSha256=HEX,
-                        files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer)},
+                        files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer),
+                               harness.name: gate.digest(harness)},
                         reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True))
             gate.publish(root / 'build-manifest.json', build)
             for change in (dict(sourceCommit='0'*40), dict(sourceArchiveSha256='0'*64),
@@ -380,6 +381,14 @@ function Get-Process {
                 with self.assertRaises(ValueError):
                     gate.bind(root, exe, dll, HEX, harness, oracle)
             gate.publish(root / 'build-manifest.json', build)
+            fake_harness = root / 'fake_dll_test.exe'
+            fake_harness.write_bytes(b'fake-harness|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            with self.assertRaisesRegex(ValueError, 'staged harness mismatch'):
+                gate.bind(root, exe, dll, HEX, fake_harness, oracle)
+            fake_oracle = root / 'fake_pipeline_tests.exe'
+            fake_oracle.write_bytes(b'fake-oracle|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            with self.assertRaisesRegex(ValueError, 'staged oracle mismatch'):
+                gate.bind(root, exe, dll, HEX, harness, fake_oracle)
             self.assertFalse((root / 'binding.json').exists())
             gate.bind(root, exe, dll, HEX, harness, oracle)
             binding = json.loads((root / 'binding.json').read_text())
@@ -742,16 +751,21 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(mroot / 'build-manifest.json', dict(
                 head=SHA, describe=SHA, dirty=False, provenanceStampShaMatchesHead=True,
                 provenanceStampSha=SHA, provenanceStampDirty=0, selfContained=True,
-                sha256=gate.digest(exe)))
-            gate.publish(mroot / 'recon-manifest.json', dict(
+                sha256=gate.digest(exe), oracleSha256=gate.digest(oracle)))
+            mpair = dict(
                 schema='mlvapp.playback-attr-3-cuda-dll-pair-manifest.v1', sourceCommit=SHA,
-                sourceArchiveSha256=HEX, files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer)},
-                reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True)))
+                sourceArchiveSha256=HEX,
+                files={dll.name: gate.digest(dll), debayer.name: gate.digest(debayer),
+                       harness.name: gate.digest(harness)},
+                reconBackendScript=dict(exitCode=0, parityHarnessRequired=True, parityHarnessPassed=True))
+            gate.publish(mroot / 'recon-manifest.json', mpair)
             with self.assertRaisesRegex(ValueError, 'distinct'):
                 gate.bind(mroot, exe, dll, HEX, harness, harness)
             with self.assertRaisesRegex(ValueError, 'missing clean stamp in harness'):
                 gate.bind(mroot, exe, dll, HEX, harness, oracle)
             harness.write_bytes(b'harness|MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0')
+            mpair['files'][harness.name] = gate.digest(harness)
+            gate.publish(mroot / 'recon-manifest.json', mpair)
             with self.assertRaisesRegex(ValueError, 'missing clean stamp in oracle'):
                 gate.bind(mroot, exe, dll, HEX, harness, oracle)
 
