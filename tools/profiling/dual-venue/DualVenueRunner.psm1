@@ -3821,7 +3821,9 @@ function Read-DvContactFrames {
     }
     if ($listed.Count -eq 0) { $reasons.Add('CONTACT_FRAMES_UNLISTED: the manifest lists no frame'); return (& $done) }
     if (-not (Test-Path -LiteralPath $rawDir -PathType Container)) { $reasons.Add('CONTACT_FRAMES_UNLISTED: the evidence directory has no contact-sheet\raw directory'); return (& $done) }
-    foreach ($actual in @(Get-ChildItem -LiteralPath $rawDir -Force)) {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B2): -ErrorAction Stop whatever the caller's preference, so a directory removed after the Test-Path above throws
+    # ItemNotFoundException (typed EVIDENCE_UNREADABLE by Test-DvReceiptValid's guard) instead of listing as empty under Continue
+    foreach ($actual in @(Get-ChildItem -LiteralPath $rawDir -Force -ErrorAction Stop)) {
         $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
         if ($actual.PSIsContainer -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {
             $reasons.Add("CONTACT_FRAME_UNLISTED: contact-sheet\raw holds '$($actual.Name)', which the hashed manifest does not list as a plain file")
@@ -4238,7 +4240,8 @@ function Get-DvPairedSeekVerdict {
     $inPassBytes = @{}
     foreach ($f in @($InPassFiles)) { if ($null -ne $f) { $inPassBytes[[string](Get-DvProp $f 'name')] = (Get-DvProp $f 'bytes') } }
     if (-not [string]::IsNullOrEmpty($SeekDir) -and (Test-Path -LiteralPath $SeekDir -PathType Container)) {
-        foreach ($actual in @(Get-ChildItem -LiteralPath $SeekDir -Force | Sort-Object Name)) {
+        # (r10, fable r9 B2 / sol r9 finding 3: -ErrorAction Stop, as Read-DvContactFrames' listing; a directory removed after the Test-Path is a typed unreadable one)
+        foreach ($actual in @(Get-ChildItem -LiteralPath $SeekDir -Force -ErrorAction Stop | Sort-Object Name)) {
             $isReparse = (($actual.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)
             if ($actual.PSIsContainer -or $isReparse -or -not $listedSha.ContainsKey($actual.Name)) { $mismatches.Add("'$($actual.Name)' is in paired-seek\contact-sheet\raw but the paired-still listing does not name it as a plain file (every collected still is listed and checked)") }
         }
@@ -7084,13 +7087,20 @@ function Test-DvExportReceiptValid {
         $umClaim = [string](Get-DvProp $evidence 'umRunJsonSha256')
         $umFile = Join-Path $dir 'um-run.json'
         if ($umClaim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $umFile -PathType Leaf)) { $Incomplete.Add('EVIDENCE_ABSENT: um-run.json (evidence.umRunJsonSha256) is not in the evidence') }
-        elseif ((Get-DvSha256OfFile $umFile) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
         else {
-            $parsed = $false
-            try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
-            # adversary r1 A2: JSON null parses without an exception and is no um-run record
-            if ($parsed -and $umRun -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not one JSON object'); $umRun = $null }
-            if ($null -ne $umRun -and [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
+            # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B1, opus key3 INV-2, sol r9 A2 note): ONE read, outside any catch. The file was hashed by one read and
+            # parsed from a second read inside a catch-all, so a file locked or removed between the two was typed INVALID 'not valid JSON' and the writer ended the
+            # leg INVALID. The hash and the parse are now of the same bytes (no window between them), and a read that fails reaches the validator's guard:
+            # INCOMPLETE EVIDENCE_UNREADABLE, so the writer ends the leg UNRESOLVED. The catch below covers the parse only.
+            $umBytes = [IO.File]::ReadAllBytes($umFile)
+            if ((Get-DvSha256OfBytes $umBytes) -cne $umClaim) { $Invalid.Add('EVIDENCE_HASH_MISMATCH: um-run.json does not hash to the sha256 the receipt claims') }
+            else {
+                $parsed = $false
+                try { $umRun = (ConvertTo-DvText $umBytes) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not valid JSON') }
+                # adversary r1 A2: JSON null parses without an exception and is no um-run record
+                if ($parsed -and $umRun -isnot [System.Management.Automation.PSCustomObject]) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not one JSON object'); $umRun = $null }
+                if ($null -ne $umRun -and [string](Get-DvProp $umRun 'schema') -cne $script:UmRunSchema) { $Invalid.Add('EVIDENCE_UNPARSABLE: um-run.json is not a dual-venue um-run record'); $umRun = $null }
+            }
         }
         $files = Get-DvProp $exportBlock 'files'
         if ($null -eq $files) { $Incomplete.Add('EVIDENCE_ABSENT: export.files lists no published file') }
@@ -7168,7 +7178,8 @@ $script:DvReceiptValidGuardHeld = $false
 
 # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 fix 1 (adversary A4 on 29866a79): the first quoted absolute path (drive or UNC) in a .NET I/O message, read from the RAW message so
 # a double space survives, and closed only by a quote that ends the quoted span (followed by whitespace, punctuation or the end), so an apostrophe inside the path
-# (C:\evidence\owner's clip\...) does not cut it. '(validator)' when the message quotes no path. The validator's guard and Write-DvReceipt's catch share it.
+# that is followed by a letter (C:\evidence\owner's clip\...) does not cut it; one followed by a space (C:\evidence\owner' notes\...) still ends the path there
+# (sol r9 finding 1, successor EVIDENCE-UNREADABLE-PATH-SHAPE-1). '(validator)' when the message quotes no path. The validator's guard and Write-DvReceipt's catch share it.
 function Get-DvQuotedPathInMessage([string]$Message) {
     $m = [regex]::Match([string]$Message, '''((?:[A-Za-z]:\\|\\\\).+?)''(?=[\s.,:;)"]|$)')
     if ($m.Success) { return $m.Groups[1].Value }
@@ -7220,7 +7231,10 @@ function Test-DvReceiptValid {
     param([Parameter(Mandatory)]$Receipt, [string]$RepoRoot = '', [string]$EvidenceDir = '', [switch]$AllowOfflineTestMode, [byte[]]$OfflineLegSpecBytes = $null, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
     # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): an evidence read that throws must never escape the validator. Every read below (summary.json, the manifest, the
     # result, the log, um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the contact frames, the sheet, ...) runs under this ONE
-    # guard: an I/O failure (a file held with FileShare.None, one removed after Test-Path, access denied) ends the call as a typed INCOMPLETE verdict, EVIDENCE_UNREADABLE.
+    # guard: an I/O failure (a file held with FileShare.None, one removed after Test-Path, access denied, a listed directory removed after its Test-Path) ends the call
+    # as a typed INCOMPLETE verdict, EVIDENCE_UNREADABLE. No read sits inside a local catch that types its failure as anything but unreadable (r10: um-run.json was
+    # hashed, then re-read inside a parse catch that typed a failed re-read INVALID; it is now read once), and each directory listing runs with -ErrorAction Stop
+    # whatever the caller's preference (r10).
     # evidenceUnreadable keeps the path and the .NET message, and Write-DvReceipt re-throws them as DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>, so the writer still ends
     # the leg UNRESOLVED (CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5). The validator's own DVE_TAIL_VISUAL_UNREADABLE throw is typed the same way (its pinned text and the
     # writer's tag are unchanged). Any other throw (a defect, an injected failure) is not an unreadable file and still escapes.
@@ -7232,7 +7246,9 @@ function Test-DvReceiptValid {
         try { return (Test-DvReceiptValid @PSBoundParameters) }
         catch {
             $ioError = $null
-            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException]) { $ioError = $e; break } }
+            # r10 (fable r9 B2): a provider's not-found error (Get-ChildItem of a directory removed after its Test-Path) is ItemNotFoundException, not an IOException;
+            # it is an unreadable evidence path too. (.NET's FileNotFoundException and DirectoryNotFoundException are IOExceptions already.)
+            for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [System.IO.IOException] -or $e -is [System.UnauthorizedAccessException] -or $e -is [System.Management.Automation.ItemNotFoundException]) { $ioError = $e; break } }
             # the validator's own DVE_TAIL_VISUAL_UNREADABLE throw (app-visual.json or a tail still could not be re-read) is an unreadable evidence file too; its text is pinned
             $ioType = $(if ($null -ne $ioError) { $ioError.GetType().Name } elseif (([string]$_.Exception.Message).StartsWith('DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence ', [StringComparison]::Ordinal)) { 'DVE_TAIL_VISUAL_UNREADABLE' } else { $null })
             if ($null -eq $ioType) { throw }

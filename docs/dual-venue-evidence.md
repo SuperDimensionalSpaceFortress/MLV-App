@@ -137,7 +137,11 @@ receipt oracle and refuses to believe a receipt that does not carry the oracle's
     manifest is optional only on a product-failure terminal (the job writes none); a capture without it is `INCOMPLETE`.
     An evidence file that exists but cannot be read (held with `FileShare.None`, removed after the existence check, access
     denied) is `INCOMPLETE` with `EVIDENCE_UNREADABLE: <path> could not be read (<type>)`, never an exception out of
-    `Test-DvReceiptValid` (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4). `<path>` is relative to the evidence dir when the file is under it.
+    `Test-DvReceiptValid` (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4). So is a listed evidence directory (`contact-sheet\raw`,
+    `paired-seek\contact-sheet\raw`) removed after its existence check, under any `$ErrorActionPreference` (r10). No evidence
+    read sits inside a local catch that types its failure as anything but unreadable (r10: `um-run.json` was hashed, then re-read
+    inside its parse catch, so a failed re-read was `INVALID`; it is now read once, and its hash and parse are of the same bytes). `<path>` is relative to the evidence dir when the dir is given as an absolute path and the file is under it;
+    otherwise it is the path .NET quotes.
     The dir and the path .NET quotes are compared in their expanded forms, so an 8.3 short spelling of the dir (`C:\Users\RUNNER~1\...`)
     matches the long form in the message (r7). `Write-DvReceipt` re-throws it as
     `DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>`, so the runner still writes the leg `UNRESOLVED`.

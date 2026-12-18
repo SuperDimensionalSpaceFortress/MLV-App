@@ -3837,6 +3837,14 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                     self.assertNotIn("not valid JSON", text)
                     self.assertEqual((status, text), want)
 
+    def test_r10_b1_mutant_a_parse_that_rereads_um_run_json_is_caught(self) -> None:
+        """non-vacuity: the fixed reader with its parse reading the file again (the 6e4a18f1 shape) is INVALID 'not valid JSON' at the after-hash seam."""
+        receipt, spec = self.r10_passing_export()
+        mutant = self.mutated_runner([("DualVenueRunner.psm1", "try { $umRun = (ConvertTo-DvText $umBytes) |",
+                                       "try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) |")])
+        status, text, fired = self.r10_um_run_seam(receipt, spec, "b1-mutant", "after-hash", "lock", dv=mutant)
+        self.assertEqual((status, text, fired), ("INVALID", "EVIDENCE_UNPARSABLE: um-run.json is not valid JSON", 1))
+
     def test_r10_every_export_evidence_file_held_with_file_share_none_is_a_typed_incomplete_never_a_throw(self) -> None:
         """fable r9 hardening EVIDENCE-UNREADABLE-EXPORT-LEG-HOLD-TEST-1 / opus key3 H2: the r4 hold sweep ran on a paired look leg only. On an export receipt each
         evidence file held with FileShare.None for the whole call is INCOMPLETE EVIDENCE_UNREADABLE naming it, never INVALID and never a throw."""
