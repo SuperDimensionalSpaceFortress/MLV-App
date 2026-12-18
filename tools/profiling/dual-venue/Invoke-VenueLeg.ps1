@@ -94,7 +94,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
+# (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10, adversary r10 A1: the module object THIS import loaded, so a module-scope call reaches this copy even when the session holds
+# another DualVenueRunner imported from another path; Get-Module by name returned both, and & on that array threw before the receipt was written)
+$dvRunnerModule = Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -PassThru | Where-Object { $_.Name -ceq 'DualVenueRunner' } | Select-Object -First 1
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
 foreach ($seam in 'ConsentPath', 'VenueTablePath', 'RepoRoot', 'WorkDir', 'UmRunScript', 'GeneratorScript') {
@@ -834,7 +836,7 @@ $evidenceDir = Join-Path $evidenceBase $receipt.receiptId
 # <evidence>\export, hashed there into receipt.export.files, and read back by Get-DvExportEvidence; the outcome is Get-DvExportOutcome's, the same rule
 # Test-DvReceiptValid re-derives. A captured run whose identity, evidence or dual-ISO class does not bind is INVALID, never PASS or FAIL.
 if ($isExport) {
-    $exportFiles = [ordered]@{}; $exportTexts = @{}; $collected = $false
+    $exportFiles = [ordered]@{}; $exportTexts = @{}; $collected = $false; $exportNotUtf8 = [System.Collections.Generic.List[string]]::new()
     if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Container)) {
         $exportDir = Join-Path $evidenceDir 'export'
         Invoke-DvCollect 'mkdir' $exportDir { New-Item -ItemType Directory -Force -Path $exportDir | Out-Null }
@@ -846,6 +848,9 @@ if ($isExport) {
             $exportBytes = [byte[]](Invoke-DvCollect 'read' $dst { , [IO.File]::ReadAllBytes($dst) })
             $exportFiles[$name] = Get-DvSha256OfBytes $exportBytes
             $exportTexts[$name] = [Text.UTF8Encoding]::new($false).GetString($exportBytes).TrimStart([char]0xFEFF)
+            # r10 (adversary r10 A3): a JSON document is checked as the BYTES the receipt hashes. The text above replaces a byte that is not UTF-8 with U+FFFD, which the
+            # strict reader then accepted; the validator refuses the same bytes with the same reason (Test-DvExportJsonNotUtf8, module-private)
+            if (& $dvRunnerModule { param($n, $b) Test-DvExportJsonNotUtf8 -Name $n -Bytes $b } $name $exportBytes) { $exportNotUtf8.Add($name) }
         }
         $umRunLocal = Join-Path $evidenceDir 'um-run.json'
         $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
@@ -857,13 +862,15 @@ if ($isExport) {
     }
     $receipt.export.files = $exportFiles
     $exportSummary = $null
-    if ($exportTexts.ContainsKey('summary.json')) { try { $exportSummary = $exportTexts['summary.json'] | ConvertFrom-Json -ErrorAction Stop } catch { $exportSummary = $null } }
+    # (r10, adversary r10 A4: a summary ConvertFrom-Json cannot read -- members whose names differ only by case -- is EVIDENCE_UNPARSABLE, as the validator types it, not ABSENT)
+    $exportSummaryUnparsable = $false
+    if ($exportTexts.ContainsKey('summary.json')) { try { $exportSummary = $exportTexts['summary.json'] | ConvertFrom-Json -ErrorAction Stop } catch { $exportSummary = $null; $exportSummaryUnparsable = $true } }
     # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the summary is read as the validator reads it (Test-DvExportReceiptValid), through the module's ONE strict refusal
     # (Get-DvExportStrictJsonRefusal, called in the module's scope: it is not exported) on the same text: one JSON object, no member named twice (ConvertFrom-Json keeps only the
     # last, so "venue" twice was bound by its last value). A refusal is typed below.
     $exportSummaryStrict = $null
     if ($null -ne $exportSummary) {
-        $exportSummaryStrict = & (Get-Module DualVenueRunner) { param($t) Get-DvExportStrictJsonRefusal $t } ([string]$exportTexts['summary.json'])
+        $exportSummaryStrict = & $dvRunnerModule { param($t) Get-DvExportStrictJsonRefusal $t } ([string]$exportTexts['summary.json'])
         if ($null -ne $exportSummaryStrict) { $exportSummary = $null }
     }
     $exportEvidence = Get-DvExportEvidence -Format ([string]$spec.export.format) -MaxFrames ([int]$spec.export.maxFrames) -DualIsoExpected ([bool]$spec.export.dualIsoExpected) `
@@ -876,7 +883,10 @@ if ($isExport) {
     $receipt.export.containmentAdvisory = @($exportEvidence.containmentAdvisory)
     # the run IS the leg the receipt names: the hashed summary.json's own identity (the validator checks the same fields)
     $identityProblems = @()
+    foreach ($name in $exportNotUtf8) { $identityProblems += "EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read" }
     if (-not $collected) { $identityProblems += 'EVIDENCE_ABSENT: the job published no artifacts directory' }
+    elseif ($exportNotUtf8 -ccontains 'summary.json') { }   # (typed by the loop above; its replaced text is not read)
+    elseif ($exportSummaryUnparsable) { $identityProblems += 'EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON' }
     elseif ($null -ne $exportSummaryStrict) { $identityProblems += "EVIDENCE_UNPARSABLE: export/summary.json $exportSummaryStrict, so it is not read" }
     elseif ($null -eq $exportSummary) { $identityProblems += 'EVIDENCE_ABSENT: the job published no readable summary.json' }
     else {

@@ -3903,8 +3903,14 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         for name, (old, new) in self.R10_NOT_UTF8.items():
             with self.subTest(at="write", file=name):
                 self.write_export_artifacts(30)
+                # (run_leg stamps the identity into summary.json through json.loads, which a byte that is not UTF-8 cannot pass: stamp first, then edit, then skip it)
+                self.stamp_identity("bachelor", self.build_sha)
                 self.r10_bytes_edit(self.artifacts / name, old, new)
-                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.stamp_identity = lambda *_: None
+                try:
+                    proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                finally:
+                    del self.stamp_identity
                 self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
                 self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
                 self.assertIn(f"EVIDENCE_UNPARSABLE: export/{name} is not UTF-8 text, so it is not read", receipt["outcomeDetail"])

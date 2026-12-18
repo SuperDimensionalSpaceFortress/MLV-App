@@ -6007,7 +6007,9 @@ function Test-DvExportCdngProfileRecords {
         # (r5, A3: a schema timing whose exact text is past the ceiling, which its [double] value hid; one the value check already refused is not counted twice)
         if ($rawOver.ContainsKey($rowAt[$i])) {
             foreach ($name in $rawOver[$rowAt[$i]]) {
-                if ($schemaFields -notcontains $name -or $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
+                # (r10, adversary r10 A2: every numeric *_ms member the walk read, as the number-form check above does; a writer timing outside the schema table, such as
+                # raw_read_decode_unpack_ms or frame_total_ms, was found past the ceiling and then dropped here)
+                if ($schemaFields -contains $name -and $null -ne (Get-DvExportTimingProblem (Get-DvProp $r $name))) { continue }
                 & $note $name "is past the $($script:ExportTimingMaxMs) ms ceiling" $i
             }
         }
@@ -6027,6 +6029,15 @@ function Test-DvExportCdngProfileRecords {
         if ($missing.Count -gt 0) { $problems.Add("EXPORT_PROFILE_ABSENT: a successful profile frame carries no $($missing -join ' / '), so the stage share and the clip's dual-ISO class cannot be read") }
     }
     [pscustomobject]@{ rows = @($rows); ok = @($ok); problems = @($problems) }
+}
+
+function Test-DvExportJsonNotUtf8 {
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (adversary r10 A3): $true when $Name is a published JSON document (*.json) whose BYTES are not UTF-8. The writer and the validator
+    # decode those bytes with replacement (a byte that is not UTF-8 becomes U+FFFD), and the strict reader re-encodes that text, so it never saw the byte the receipt
+    # hashes. Both call this on the hashed bytes and refuse the document as EVIDENCE_UNPARSABLE. Module-private; pure; never throws.
+    param([string]$Name, [AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes -or -not ([string]$Name).EndsWith('.json', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    try { $null = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes); return $false } catch { return $true }
 }
 
 function Get-DvExportStrictJsonRefusal {
@@ -6664,7 +6675,14 @@ function Get-DvExportEvidence {
         if ([string]::IsNullOrEmpty($ProfileText)) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is absent') }
         else {
             $parsed = $false
-            try { $profile = $ProfileText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true } catch { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json does not parse') }
+            # (r10, adversary r10 A4: ConvertFrom-Json throws on two members whose names differ only by case; that is a member named twice, the record refusal the
+            # strict reader gives, not an absent profile)
+            try { $profile = $ProfileText | ConvertFrom-Json -NoEnumerate -ErrorAction Stop; $parsed = $true }
+            catch {
+                $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText
+                if ($null -ne $strictWhy -and $strictWhy.StartsWith('names a member twice', [StringComparison]::Ordinal)) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read") }
+                else { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json does not parse') }
+            }
             if ($parsed -and $profile -isnot [System.Management.Automation.PSCustomObject]) { $problems.Add('EXPORT_PROFILE_ABSENT: export-profile.json is not one JSON object'); $profile = $null }
             # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the strict reader too, on the same text, so a frame that names a timing twice is not read as its last value
             if ($null -ne $profile) { $strictWhy = Get-DvExportStrictJsonRefusal $ProfileText; if ($null -ne $strictWhy) { $problems.Add("EXPORT_RECORD_INVALID: export-profile.json $strictWhy, so the record is not read"); $profile = $null } }
@@ -7112,6 +7130,8 @@ function Test-DvExportReceiptValid {
                 if ($claim -cnotmatch '^[0-9a-f]{64}$' -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { $Incomplete.Add("EVIDENCE_ABSENT: export/$name is not in the evidence"); continue }
                 $b = [IO.File]::ReadAllBytes($file)
                 if ((Get-DvSha256OfBytes $b) -cne $claim) { $Invalid.Add("EVIDENCE_HASH_MISMATCH: export/$name does not hash to the sha256 the receipt claims"); continue }
+                # r10 (adversary r10 A3): the hashed BYTES of a JSON document must be UTF-8; the text below replaces a byte that is not, and the writer refuses the same bytes
+                if (Test-DvExportJsonNotUtf8 -Name $name -Bytes $b) { $Invalid.Add("EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read") }
                 $texts[$name] = ConvertTo-DvText $b
             }
         }
