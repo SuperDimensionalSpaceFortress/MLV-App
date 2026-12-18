@@ -2334,10 +2334,158 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
         # pass 4b0179b1 A1: the bracket's width is judged BEFORE a live answer; A2: the label measures the wall at the bracket's midpoint; A3: a wall end seen spent
         # by any reading of the judgement stays spent (the clock steps cannot be scheduled from a test: pinned on the code)
-        self.assertLess(judge.index("> SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }"), judge.index("if (left > 0 && !wallSeenOnce) { return left; }"))
-        self.assertIn("wall1 + (wall2 - wall1) / 2, monoEnd, monoNow, freq)", judge)
-        self.assertIn("if (notAfter > 0 && wallNow >= notAfter) { wallSeenOnce = true; }", judge)
-        self.assertIn("if (left > 0) { wall = true; return 0; }", judge)
+        # r13 (adversary 2d0dc447 A1): a live answer also needs the late monotonic reading (after the bracket) to be live; A2: the midpoint stays the same-snapshot
+        # estimate and an earlier sighting is carried forward; A3: the sighting is recorded once
+        self.assertLess(judge.index("> SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }"), judge.index("if (left > 0 && leftLate > 0 && !wallSeenOnce) { return Math.Min(left, leftLate); }"))
+        self.assertIn("wall1 + (wall2 - wall1) / 2", judge)
+        self.assertIn("if (notAfter > 0 && wallNow >= notAfter && !wallSeenOnce) { wallSeenOnce = true;", judge)
+        self.assertIn("if (left > 0 && wallSeenOnce) { wall = true; return 0; }", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a1_a_final_judgement_paused_in_every_bracket_never_answers_live_past_its_cap(self) -> None:
+        """adversary pass 2d0dc447 A1 (blocker, introduced by r12): a wide bracket was taken again at most four times, and the FOURTH was accepted whatever its width,
+        so a final judgement paused after its monotonic reading in every attempt answered live from a monotonic reading older than the last pause: the read that
+        completed before its cap was handed back OK after it. A live answer is now judged on a monotonic reading taken AFTER the bracket (monoLate) too.
+        Swept on the native seams (TestSamplePausePoint 1 = after the monotonic reading, TestJudgeSampleSkip 1 = the final judgement, the new
+        TestJudgeSamplePauseRepeat = how many of its brackets are paused): pause 150 ms x repeats 1 and 4 x cap 520, 560, 1500, 30000 ms (no wall end), after one
+        warm-up read. Four pauses (about 600 ms) pass caps 520 and 560 between the fourth monotonic reading and the answer: TIMEOUT, labelled the cap's; one pause
+        (a tight retake) and the wide caps stay OK."""
+        p = self.case / "r13-2d0dc447-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(rep, cap) for rep in (1, 4) for cap in (520, 560, 1500, 30000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({rep}, {cap})" for rep, cap in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSamplePausePoint = 1; $T::TestJudgeSampleSkip = 1; "
+                "$T::TestJudgeSamplePauseRepeat = [int]$row[0]; $T::TestJudgeSamplePauseMs = 150; "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSamplePauseRepeat = 0; $T::TestJudgeSampleSkip = 0; $T::TestSamplePausePoint = 0; $o.Add(@($rc, $w)) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (rep, cap), (rc, wall) in zip(rows, got):
+            with self.subTest(repeats=rep, cap_ms=cap):
+                if rep * 150 >= cap + 30:
+                    self.assertEqual(rc, 2, "a judgement paused in every bracket answered live after its cap (A1)")
+                if rep * 150 + 500 <= cap:
+                    self.assertEqual(rc, 0, "a judgement whose pauses all ended well before its cap was not OK")
+                if rc == 2:
+                    self.assertFalse(wall, "a cap-bound timeout (no wall end) was labelled the wall end's")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        # A1: the late monotonic reading comes after the bracket's second wall reading
+        self.assertLess(judge.index("long wall2 = DateTime.UtcNow.Ticks;"), judge.index("long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();"))
+        # A2 (the rollback case; a clock step cannot be scheduled from a test: pinned on the code): an earlier snapshot's sighting is carried forward on the
+        # monotonic clock to the labelling reading, never replaced by a later pre-expiry estimate
+        self.assertIn("if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a3_a_wall_step_inside_the_room_starts_no_read_after_the_wall_end(self) -> None:
+        """adversary pass 2d0dc447 A3 (blocker, introduced): the load's room read the wall clock ONCE, before its last elapsed reading, so a forward step between the
+        two (the caller paused there) was judged on the stale wall reading and a read, decode, parse or lift step was granted after the wall end. The room now reads
+        the wall clock again after its last elapsed reading and the deadline's end is the nearer of the two mappings. Swept on the load's fake clock: the
+        monotonic clock stands still, the caller's end is 10 s away (8 s of room after the 2 s reserve), and the wall clock steps forward by 0, 5, 7.9, 8.1, 12 or
+        60 s right after the FIRST room's first wall reading. Exact oracle: a step at or past the room (8 s) starts no read and is the deadline's timeout; a
+        smaller one loads every file."""
+        steps = (0.0, 5.0, 7.9, 8.1, 12.0, 60.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($step in @(" + ", ".join(repr(s) for s in steps) + ")) { "
+                "$s = & $m { param($step) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); step = [double]$step; walls = 0; reads = 0 }; $global:FC.w = $global:FC.w0; "
+                "$script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { $global:FC.walls += 1; $r = [datetime]$global:FC.w; "
+                "if ($global:FC.walls -eq 1) { $global:FC.w = $global:FC.w0.AddSeconds($global:FC.step) }; $r } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(10) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $step; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for step, res in zip(steps, got):
+            with self.subTest(step_s=step):
+                if Fraction(step).limit_denominator(1000) >= 8:
+                    self.assertEqual(res["reads"], 0, f"a read started after the wall end the room's own readings saw: {res}")
+                    self.assertTrue(res["timeout"] and res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        room = native[native.index("    $room = {"):native.index("    $loaded = $false")]
+        self.assertLess(room.index("$el = $(if"), room.index("$wall2 = $(if"))
+
+    def test_vpgvp1_r13_2d0dc447_a4_no_attribute_extraction_or_scriptblock_build_starts_outside_the_room(self) -> None:
+        """adversary pass 2d0dc447 A4 (major, introduced): after the parse, the attributes of EVERY parameter were extracted with no room check between them, and the
+        two lifted scriptblocks were built in one statement with no check between the builds, so a step that returned past the room still started the next one.
+        ConvertTo-VenueGeneratorContract now asks -Live before each parameter's extraction and after the last; the lift checks the room between the two builds.
+        Swept on a counting -Live that answers live for its first K questions (K = 0..8) over a generator with three parameters: the contract is spent exactly
+        when the room ended before the last question (decode, parse, after the parse, one per parameter, after the last: 7 questions), and complete otherwise."""
+        gen = self.case / "r13-a4-gen.ps1"
+        gen.write_text("param([int]$A, [string]$B, [switch]$C)\n'x'\n", encoding="utf-8")
+        ks = list(range(0, 9))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                f"$bytes = [IO.File]::ReadAllBytes('{gen}'); "
+                "foreach ($k in @(" + ", ".join(str(k) for k in ks) + ")) { "
+                "$global:LC = 0; $global:LK = [int]$k; "
+                "$c = & $m { param($b) ConvertTo-VenueGeneratorContract -Path 'gen.ps1' -Bytes $b -Live { $global:LC += 1; $global:LC -le $global:LK } } $bytes; "
+                "$o.Add([pscustomobject]@{ spent = [bool]$c.spent; params = $(if ($null -ne $c.params) { $c.params.Count } else { -1 }); asked = [int]$global:LC }) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(ks))
+        for k, res in zip(ks, got):
+            with self.subTest(live_answers=k):
+                if k < 7:
+                    self.assertTrue(res["spent"], f"an extraction step started after the room ended: {res}")
+                    self.assertEqual(res["asked"], k + 1, f"work went on after the room answered spent: {res}")
+                else:
+                    self.assertFalse(res["spent"], res)
+                    self.assertEqual(res["params"], 3, res)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        lift = native[native.index("$x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): before the scriptblocks are built"):native.index("    # r7 (adversary 51bb0120 A2): the export generator's own job time budget")]
+        self.assertLess(lift.index("$tbSb = $tbAst.Body.GetScriptBlock()"), lift.index("# r13 (adversary 2d0dc447 A4): and between the two builds"))
+        self.assertLess(lift.index("# r13 (adversary 2d0dc447 A4): and between the two builds"), lift.index("$psAst.Body.GetScriptBlock()"))
+
+    def test_vpgvp1_r13_2d0dc447_a5_the_claim_guard_spec_reread_spends_the_budgets_absolute_end(self) -> None:
+        """adversary pass 2d0dc447 A5 (major, introduced): the lease batch's content guard handed each spec re-read only the RELATIVE remainder of its budget, sampled
+        before the read, so a guard worker suspended between that sample and the read got a fresh bound at the read and opened the spec after the budget ended. The
+        budget now carries the monotonic instant it started (New-GuardBudget's start), and every re-read gets the budget's absolute monotonic end. Run on the
+        batch's own functions (lifted from its AST) with the real bounded reader: the budget is 2.5 s and its clock still reads 0.1 s elapsed (the stale sample a
+        suspended worker holds), while its true start lies `off` seconds in the past, for off = 0, 1, 2, 2.3, 2.7, 3, 5 s, on all three spec branches (the plan
+        form's matched-digest read, the plan form's Get-LegSpecRefusal read, the scalar form's matched-digest read). Oracle: the read is TIMEOUT exactly when the
+        budget's end has passed (off >= 2.5 s), OK otherwise."""
+        spec = self.case / "r13-a5-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        sha = hashlib.sha256(spec.read_bytes()).hexdigest()
+        offs = (0.0, 1.0, 2.0, 2.3, 2.7, 3.0, 5.0)
+        branches = (("plan-digest", "$true", sha), ("plan-refusal", "$true", ""), ("scalar-digest", "$false", sha))
+        runner = DV / "Invoke-VenueLeaseBatch.ps1"
+        names = ("'Get-InputContentRefusal', 'Set-GuardProgress', 'Wait-GuardReadSeam', 'Read-SpecBytesWithin', 'Get-BytesSha256', 'Get-SpecReadBoundSec', "
+                 "'Get-SpecReadMonoEnd', 'Get-LegSpecRefusal', 'Get-SpecReadTimestamp', 'New-SpecReadClock', 'Get-BatchNotAfterUtc'")
+        body = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null); "
+                f"foreach ($n in @({names})) {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}; "
+                "$min = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardReadMinSec' }, $true); "
+                "if ($min) { . ([scriptblock]::Create($min.Extent.Text)) }; "
+                "$real = ${function:Read-SpecBytesWithin}; $global:states = [Collections.Generic.List[string]]::new(); "
+                "function Read-SpecBytesWithin { $r = & $real @args; $global:states.Add([string]$r.state); $r }; "
+                "$script:guardProgress = $null; $script:guardDelaySeam = $null; $o = [Collections.Generic.List[object]]::new(); $fq = [Diagnostics.Stopwatch]::Frequency; "
+                "foreach ($row in @(" + ", ".join(f"@('{name}', {mode}, '{s}', {off!r})" for name, mode, s in branches for off in offs) + ")) { "
+                "$legPlanMode = [bool]$row[1]; $global:states.Clear(); "
+                f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 1; path = '{spec}'; backend = 'cpu'; specSha256 = [string]$row[2] }}); "
+                "$script:guardBudget = [pscustomobject]@{ clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(0.1) }; sec = 2.5; what = 'the test budget'; code = 'SHARE_UNREACHABLE'; "
+                "contentOff = $false; seam = 'claim'; artifactsOff = $true; start = [Diagnostics.Stopwatch]::GetTimestamp() - [long]([double]$row[3] * $fq) }; "
+                "$code = try { [string](Get-InputContentRefusal).code } catch { 'THREW' }; "
+                "$o.Add([pscustomobject]@{ branch = $row[0]; off = [double]$row[3]; state = ($global:states -join ','); code = $code }) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(branches) * len(offs))
+        for res in got:
+            with self.subTest(branch=res["branch"], off_s=res["off"]):
+                if res["off"] >= 2.5:
+                    self.assertEqual(res["state"], "TIMEOUT", f"the re-read opened the spec after the guard's budget ended: {res}")
+                    self.assertEqual(res["code"], "SHARE_UNREACHABLE", res)
+                else:
+                    self.assertEqual(res["state"], "OK", res)
+
 
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
@@ -2793,7 +2941,9 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$global:FC.w = $global:FC.w0; "
                 # the room after the first read: its wall reading is where the caller slept (monotonic to m1, the wall clock stepped back by `back`)
                 "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; "
-                "if ($global:FC.walls -eq 2) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
+                # r13 (adversary 2d0dc447 A3): a room reads the wall clock twice when the caller has an end (once with none), so the post-read room's FIRST wall
+                # reading is call 3 with an end and call 2 without one
+                "if ($global:FC.walls -eq $(if ($null -ne $na) { 3 } else { 2 })) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
                 "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0) "
                 "$global:FC.reads += 1; if ($global:FC.reads -eq 1) { $global:FC.m = 9.0; $global:FC.w = $global:FC.w0.AddSeconds(9.0) }; "

@@ -143,10 +143,13 @@ public static class VenueLegSpecNative {
     // r12 (adversary 0d93e1bc A2, A5): offline test seam only, 0 in production: WHERE the entry's and the caller's judgement seams pause: 0 between the first wall
     // reading and the monotonic reading (r11's place), 1 after the monotonic reading (before the wall clock is read again)
     public static int TestSamplePausePoint;
+    // r13 (adversary 2d0dc447 A1): offline test seam only, 0 in production: the caller's judgement pause repeats this many times in all (0 or 1 = once), so
+    // test_venue_chain_runner.py can widen EVERY bracket of one judgement (the last attempt, which is never taken again, included)
+    public static int TestJudgeSamplePauseRepeat;
     static void PauseBetweenJudgeSamples() {
         if (TestJudgeSamplePauseMs > 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
             if (System.Threading.Interlocked.Decrement(ref TestJudgeSampleSkip) >= 0) { return; }
-            int pause = System.Threading.Interlocked.Exchange(ref TestJudgeSamplePauseMs, 0);
+            int pause = System.Threading.Interlocked.Decrement(ref TestJudgeSamplePauseRepeat) > 0 ? TestJudgeSamplePauseMs : System.Threading.Interlocked.Exchange(ref TestJudgeSamplePauseMs, 0);
             if (pause > 0) { System.Threading.Thread.Sleep(pause); }
         }
     }
