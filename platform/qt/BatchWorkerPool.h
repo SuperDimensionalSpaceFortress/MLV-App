@@ -283,7 +283,11 @@ private:
      * exited process whose object is freed answers ERROR_INVALID_PARAMETER and is then Gone. A census whose own
      * bookkeeping throws loses the tree the same way, whenever it runs (r9, censusOrLost), but since r10 (adversary
      * cb701453 A1) only one that may have dropped a listed pid: its setup copies nothing (censusOf) and an allocation
-     * that fails before or after the read is a read asked again (takeCensus). */
+     * that fails before or after the read is a read asked again (takeCensus).
+     * r12 (adversary a3864a6e A2): a settle() tick runs census steps for at most settleTickMs (settleTickSpent). A tree
+     * whose checks are so slow that every tick is cut short before its census or its member waits end is held, as one
+     * that owes a pid is (fail closed); a tick cut short drops nothing owed. The kill census (killTree, from stop() and
+     * finish()) is not cut by a tick: it runs once per kill, and one cut short before a whole one would lose the tree. */
     static void killTree( Child &child, const std::function<bool()> &spent );
     static bool trackMembers( Child &child, const std::function<bool()> &spent );
     static bool treeAlive( const Child &child );

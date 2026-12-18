@@ -548,20 +548,25 @@ bool BatchWorkerPool::waitForTree( int waitMs, const std::function<qint64()> &el
         const int left = treeWaitBudgetMs( waitMs, elapsedMs() );
         if( left <= 0 ) return false; /* a probe that ended after the wait does not count */
         if( gone ) return true;
-        sleepMs( qMin( 10, left ) );
+        sleepMs( qMin( int( waitSliceMs ), left ) ); /* r12 (adversary a3864a6e A1 sibling): one slice, sampled right before */
     }
 }
 
 bool BatchWorkerPool::waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor )
 {
-    const int left = treeWaitBudgetMs( waitMs, elapsedMs() ); /* RED (r12): the old single wait of all that is left */
-    return left > 0 && waitFor( left );
+    /* r12 (adversary a3864a6e A1): never the whole budget in one call, so a call its thread starts late (descheduled
+     * after the sample) ends at most waitSliceMs after the thread resumed */
+    for( ;; )
+    {
+        const int left = treeWaitBudgetMs( waitMs, elapsedMs() );
+        if( left <= 0 ) return false;
+        if( waitFor( qMin( int( waitSliceMs ), left ) ) ) return true;
+    }
 }
 
 bool BatchWorkerPool::settleTickSpent( qint64 tickElapsedMs )
 {
-    Q_UNUSED( tickElapsedMs ); /* RED (r12): the old settle() census had no deadline (neverSpent) */
-    return false;
+    return tickElapsedMs >= settleTickMs; /* r12 (adversary a3864a6e A2) */
 }
 
 void BatchWorkerPool::closeTree( Child &child )
