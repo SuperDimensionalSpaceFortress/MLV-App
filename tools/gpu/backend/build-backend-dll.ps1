@@ -199,12 +199,10 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
 # from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
 # expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
-$stampRepo = Split-Path -Parent (Split-Path -Parent $gpuRoot)
-$stampHead = (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim()
+$stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
+$stampHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
 if (-not $stampHead) { $stampHead = 'unknown' }
-$stampDirty = if ((& git -C $stampRepo status --porcelain 2>$null) | Where-Object { $_ }) { 1 } else { 0 }
-$stampHeader = Join-Path $Dir 'dll_test_stamp.h'
-Set-Content -LiteralPath $stampHeader -Encoding ASCII -Value "#define MLVAPP_BUILD_STAMP `"MLVAPP_BUILDSTAMP_v1|sha=$stampHead|dirty=$stampDirty`""
+$stampDirty = if ($stampRepo -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
 
 $hitId = [guid]::NewGuid().ToString('N')
 @(
@@ -237,7 +235,7 @@ $hitId = [guid]::NewGuid().ToString('N')
     "`"$nvcc`" $archArgLine -O3 --fmad=false -shared -allow-unsupported-compiler -Xcompiler `"/MD`" -Xlinker `"/DEF:$def`" -I `"$Dir`" -I `"$gpuRoot`" `"$src`" -o `"$dll`"",
     'if errorlevel 1 exit /b 11',
     'echo === building dll_test.exe (cl, LoadLibrary harness, no CUDA link) ===',
-    "cl /nologo /EHsc /O2 /FI`"$stampHeader`" /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" opengl32.lib user32.lib gdi32.lib",
+    "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" /DMLVAPP_BUILD_SHA=$stampHead /DMLVAPP_BUILD_DIRTY=$stampDirty opengl32.lib user32.lib gdi32.lib",
     'if errorlevel 1 exit /b 12',
     'exit /b 0'
 ) | Set-Content -Encoding ASCII $cmdFile

@@ -41,10 +41,16 @@
 #include "igpu_recon.h"
 #include "iso_pattern_alternate.h"
 
-#ifndef MLVAPP_BUILD_STAMP
-#  define MLVAPP_BUILD_STAMP "MLVAPP_BUILDSTAMP_v1|sha=unknown|dirty=0"
+#define MLV_STR_HELPER(x) #x
+#define MLV_STR(x) MLV_STR_HELPER(x)
+#ifndef MLVAPP_BUILD_SHA
+#  define MLVAPP_BUILD_SHA unknown
 #endif
-extern "C" __declspec(dllexport) const char kMlvAppBuildStamp[] = MLVAPP_BUILD_STAMP;
+#ifndef MLVAPP_BUILD_DIRTY
+#  define MLVAPP_BUILD_DIRTY 0
+#endif
+extern "C" __declspec(dllexport) const char kMlvAppBuildStamp[] =
+    "MLVAPP_BUILDSTAMP_v1|sha=" MLV_STR(MLVAPP_BUILD_SHA) "|dirty=" MLV_STR(MLVAPP_BUILD_DIRTY);
 #include "dll_test_alloc.h"
 
 extern "C" {
