@@ -678,15 +678,20 @@ function Lock-VenueChainOutputName {
 # names (trace 1 is set only by the environment) and to a trace2 target from the environment OR from the system or global git config; a target naming a judged leg spec
 # had git append into the judged bytes. Every GIT_TRACE* variable is removed and the three trace2 targets are set to 0, which disables them and overrides a config target.
 # Tracing never changes what git prints on stdout, so the answers are the ones an untraced git gives (the leg's own default receipt root included).
+# r1 fix iteration (adversary f933a521 A4): Git for Windows also sends its own stdin, stdout or stderr to the file a GIT_REDIRECT_STDIN / _STDOUT / _STDERR variable names (it
+# wrote rev-parse's answer INTO a spec named by GIT_REDIRECT_STDOUT). Those are removed too: git's streams are then the pipes its caller gave it, as an unredirected git's are.
 $script:VenueGitTraceOff = @('GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF')
+function Test-VenueGitFileTargetName([string]$Name) {
+    $Name.StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase) -or $Name.StartsWith('GIT_REDIRECT_', [StringComparison]::OrdinalIgnoreCase)
+}
 function Set-VenueGitTraceOff([System.Collections.IDictionary]$Environment) {
     # -Environment: a ProcessStartInfo.Environment; $null = this PROCESS's environment (which every child it starts inherits)
     if ($null -eq $Environment) {
-        foreach ($k in @([Environment]::GetEnvironmentVariables().Keys)) { if (([string]$k).StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { [Environment]::SetEnvironmentVariable([string]$k, $null) } }
+        foreach ($k in @([Environment]::GetEnvironmentVariables().Keys)) { if (Test-VenueGitFileTargetName ([string]$k)) { [Environment]::SetEnvironmentVariable([string]$k, $null) } }
         foreach ($k in $script:VenueGitTraceOff) { [Environment]::SetEnvironmentVariable($k, '0') }
         return
     }
-    foreach ($k in @($Environment.Keys)) { if (([string]$k).StartsWith('GIT_TRACE', [StringComparison]::OrdinalIgnoreCase)) { $Environment.Remove($k) } }
+    foreach ($k in @($Environment.Keys)) { if (Test-VenueGitFileTargetName ([string]$k)) { $Environment.Remove($k) } }
     foreach ($k in $script:VenueGitTraceOff) { $Environment[$k] = '0' }
 }
 # Imported by the venue chain and the lease batch before either starts any git or child: so neither their own git calls (VenueChain.psm1 Get-VenueMainRoot) nor any leg,
@@ -738,10 +743,16 @@ function Get-VenueLegDefaultStripDir {
     apart from a refusal; without it, the path alone ('' for both). Every caller passes all four parameters explicitly.
     #>
     param([Parameter(Mandatory)][string]$LegScript, [string]$ReceiptRoot = '', [double]$BoundSec = 30.0, $NotAfterUtc = $null, [switch]$Detailed)
-    $endTicks = [DateTime]::UtcNow.Ticks + [long](ConvertTo-VenueBoundMs $BoundSec) * [TimeSpan]::TicksPerMillisecond
+    # r1 fix iteration (adversary f933a521 A6): the relative cap runs on a MONOTONIC clock (a stopwatch started now), the wall clock only for -NotAfterUtc, and the room is the
+    # smaller of the two, so a wall-clock step cannot enlarge the cap
+    $capMs = [long](ConvertTo-VenueBoundMs $BoundSec)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $na = ConvertTo-VenueNotAfterTicks $NotAfterUtc
-    if ($na -gt 0 -and $na -lt $endTicks) { $endTicks = $na }
-    $leftMs = { [long][Math]::Floor(($endTicks - [DateTime]::UtcNow.Ticks) / [double][TimeSpan]::TicksPerMillisecond) }
+    $leftMs = {
+        $l = $capMs - $sw.ElapsedMilliseconds
+        if ($na -gt 0) { $l = [Math]::Min($l, [long][Math]::Floor(($na - [DateTime]::UtcNow.Ticks) / [double][TimeSpan]::TicksPerMillisecond)) }
+        [long]$l
+    }
     $answer = { param($State, $Path) if ($Detailed) { [pscustomobject]@{ state = [string]$State; path = [string]$Path } } else { [string]$Path } }
     try {
         if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
@@ -762,14 +773,24 @@ function Get-VenueLegDefaultStripDir {
             $ReceiptRoot = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
         }
         # (the venue table Test-DvLocalReceiptRoot reads by itself: the venues file beside the module that defines it, decoded as File.ReadAllText decodes it)
-        $table = Join-Path (Split-Path -Parent ([string](Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function -ErrorAction Stop).ScriptBlock.File)) 'venues.json'
-        $tr = Read-VenueLegSpecBytesWithin -Path $table -BoundSec ((& $leftMs) / 1000.0) -DelayMs 0 -NotAfterUtc ([datetime]::new($endTicks, [DateTimeKind]::Utc))
-        if ($tr.state -ceq 'TIMEOUT') { return (& $answer 'TIMEOUT' '') }
+        $runnerModule = [string](Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function -ErrorAction Stop).ScriptBlock.File
+        $table = Join-Path (Split-Path -Parent $runnerModule) 'venues.json'
+        $tr = Read-VenueLegSpecBytesWithin -Path $table -BoundSec ((& $leftMs) / 1000.0) -DelayMs 0 -NotAfterUtc $NotAfterUtc
+        if ($tr.state -ceq 'TIMEOUT' -or (& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
         if ($tr.state -cne 'OK') { return (& $answer 'UNKNOWN' '') }
         $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$tr.bytes), [Text.UTF8Encoding]::new($false), $true)
         $doc = try { $rdr.ReadToEnd() | ConvertFrom-Json } finally { $rdr.Dispose() }
         $shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $rrCert = Test-DvLocalReceiptRoot -Path $ReceiptRoot -AgentShares $shares
+        # r1 fix iteration (adversary f933a521 A3): the receipt-root check itself reads volumes, attributes and link targets synchronously (GetVolumeInformationW on a drive
+        # that stopped answering), so it runs on a worker runspace (the leg's own module, from the PowerShell location the leg resolves a relative root against) that is
+        # given up on when the room runs out; an abandoned worker is a background thread and never holds the caller's exit
+        $worker = [powershell]::Create()
+        [void]$worker.AddScript('param($Module, $Here, $Root, $Shares) Set-Location -LiteralPath $Here; Import-Module $Module -DisableNameChecking; [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $Shares)')
+        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($ReceiptRoot).AddArgument($shares)
+        $async = $worker.BeginInvoke()
+        $waitMs = (& $leftMs)
+        if ($waitMs -le 0 -or -not $async.AsyncWaitHandle.WaitOne([int][Math]::Min([long][int]::MaxValue, $waitMs))) { $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
+        $rrCert = try { $got = @($worker.EndInvoke($async)); if ($worker.HadErrors -or $got.Count -ne 1) { '' } else { [string]$got[0] } } catch { '' } finally { $worker.Dispose() }
         # an answer that arrives after the end is not used: the caller's census has no room left for it
         if ((& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
         if (-not $rrCert) { return (& $answer 'UNKNOWN' '') }

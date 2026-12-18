@@ -303,6 +303,9 @@ if ($null -ne $table) {
 # r10 (sol r9 item 1): a leg bound to a planned hash whose spec is missing or unreadable at launch (deleted, or a directory now sits at the path) is a typed refusal too: the anchored
 # STDOUT record below names the planned hash, so a matrix parent shows it as SPEC_UNREADABLE (a prelaunch refusal that never ran), not a NO_RECEIPT leg counted in `ran`.
 # Nothing has been generated or submitted yet. Without -ExpectSpecSha256 (a single leg) the read error is rethrown unchanged.
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A1): the spec's file identity is read BEFORE the read below as well as after it, and both are
+# protected, so a spec renamed aside and replaced by a byte-identical file between the two reads keeps the file whose bytes were read protected
+$specIdBefore = try { Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null } catch { $null }
 $specBytes = $null
 try { $specBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LegSpec).Path) }
 catch {
@@ -315,9 +318,19 @@ function Copy-LegOutputChecked([string]$Source, [string]$Destination) {
     # opened the name and truncated whatever file it reached, so a name made a hard link (or a link) to this leg's spec after the census overwrote the judged bytes. The copy
     # now opens the destination ONCE, compares that handle's file identity with the spec's (the handle its bytes were read through), and writes only through a handle that
     # is not the spec. A refusal throws (Invoke-DvCollect: a typed UNRESOLVED receipt) and no byte of the spec changes.
-    if (-not $legSpecIdentity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the leg spec's file identity is unknown, so the copy cannot be told apart from it" }
+    if (-not $legSpecIdentityBound) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the leg spec's file identity is unknown, so the copy cannot be told apart from it" }
     $bytes = [IO.File]::ReadAllBytes($Source)
-    $o = Open-VenueChainOutput -Path $Destination -SpecKeys @($legSpecIdentity)
+    $keys = [string[]]@($legProtectedKeys)
+    $o = Open-VenueChainOutput -Path $Destination -SpecKeys $keys
+    # r1 fix iteration (adversary f933a521 A5): Copy-Item -Force replaced a READ-ONLY file at the name; a write open of one fails. Its identity is read first, through a handle
+    # of its own (a protected file is refused, attribute untouched), then the attribute is cleared and the name opened once more, again identity-checked before any write
+    if ($o.state -ceq 'FAILED' -and (Test-Path -LiteralPath $Destination -PathType Leaf) -and ((Get-Item -LiteralPath $Destination -Force).Attributes -band [IO.FileAttributes]::ReadOnly)) {
+        $ro = Read-VenueLegSpecBytesWithin -Path $Destination -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null
+        if ($ro.state -cne 'OK' -or -not $ro.identity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the read-only file at the name could not be identified ($($ro.state))" }
+        if ($keys -ccontains [string]$ro.identity) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: '$Destination' is a judged leg spec (file identity $($ro.identity))" }
+        [IO.File]::SetAttributes($Destination, ((Get-Item -LiteralPath $Destination -Force).Attributes -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        $o = Open-VenueChainOutput -Path $Destination -SpecKeys $keys
+    }
     if ($o.state -cne 'OPEN') { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written ($($o.state)): $($o.reason)" }
     try { $o.stream.Write($bytes, 0, $bytes.Length); $o.stream.Flush() } finally { $o.stream.Dispose() }
 }
@@ -328,11 +341,20 @@ if ($ExpectSpecSha256) {
     if ($readSpecSha -cne $ExpectSpecSha256) { Write-Output "DVE_LEG_SPEC_REFUSED planned_sha256=$ExpectSpecSha256 read_sha256=$readSpecSha" }
     if ($readSpecSha -cne $ExpectSpecSha256) { throw "DVE_LEG_SPEC_CHANGED the leg spec '$LegSpec' read as sha256 $readSpecSha, not the $ExpectSpecSha256 the lease batch's export budget preflight judged; nothing is generated or submitted" }
 }
-# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): the file identity of the spec this leg runs, read with the bytes through ONE handle and kept only when those
-# bytes are the ones read above (Copy-LegOutputChecked refuses every copy while it is unknown, fail closed)
-$legSpecIdentity = ''
-$specIdRead = Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null
-if ($specIdRead.state -ceq 'OK' -and $null -ne $specIdRead.bytes -and [Linq.Enumerable]::SequenceEqual([byte[]]$specIdRead.bytes, [byte[]]$specBytes)) { $legSpecIdentity = [string]$specIdRead.identity }
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A3): the file identities a sheet or strip copy must never write into (Copy-LegOutputChecked):
+# - the spec's, read with its bytes through ONE handle before and after the read above (r1 fix iteration, f933a521 A1: every identity seen is kept, so a rename between
+#   the reads leaves the file whose bytes were read protected); at least one of them must hold the very bytes read, or every copy is refused (fail closed);
+# - every judged spec of the parent's plan (r1 fix iteration, f933a521 A2): the chain and the lease batch put their judged identities in MLV_VENUE_PROTECTED_FILE_KEYS
+#   before they start a leg, so a sheet name linked to ANOTHER planned spec after their census is refused too (an inherited value can only add refusals).
+$specIdAfter = try { Read-VenueLegSpecBytesWithin -Path (Resolve-Path -LiteralPath $LegSpec).Path -BoundSec 60.0 -DelayMs 0 -NotAfterUtc $null } catch { $null }
+$legProtectedKeys = [System.Collections.Generic.List[string]]::new()
+$legSpecIdentityBound = $false
+foreach ($sr in @($specIdBefore, $specIdAfter)) {
+    if ($null -eq $sr -or $sr.state -cne 'OK' -or -not $sr.identity) { continue }
+    $legProtectedKeys.Add([string]$sr.identity)
+    if ($null -ne $sr.bytes -and [Linq.Enumerable]::SequenceEqual([byte[]]$sr.bytes, [byte[]]$specBytes)) { $legSpecIdentityBound = $true }
+}
+foreach ($pk in ([string]$env:MLV_VENUE_PROTECTED_FILE_KEYS).Split(';')) { if ($pk -cmatch '^[0-9a-f]{8}:[0-9a-f]{16}\z') { $legProtectedKeys.Add($pk) } }
 # Line endings are normalised on BOTH sides of the committed-spec lookup (Get-DvLegSpecSha256): on this VM's default checkout (autocrlf=true) the working
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes

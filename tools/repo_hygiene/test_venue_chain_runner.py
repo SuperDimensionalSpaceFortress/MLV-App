@@ -1321,13 +1321,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         repo, leg = self._poi1_repo("poi1a4")
         want = os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets"))
         body = f"ConvertTo-Json -Compress -InputObject @([string](Get-VenueLegDefaultStripDir -LegScript '{leg}'))"
-        for label in ("GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "config-trace2.normalTarget", "config-trace2.eventTarget"):
+        # (r1 fix iteration, adversary f933a521 A4: Git for Windows' GIT_REDIRECT_STDOUT / _STDERR send git's own streams to a file, so they are cleared as well)
+        for label in ("GIT_TRACE", "GIT_TRACE_SETUP", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "config-trace2.normalTarget", "config-trace2.eventTarget",
+                      "GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR"):
             with self.subTest(label):
                 spec = self.case / f"spec-poi1a4-{label}.json"
                 spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-poi1a4"}), encoding="utf-8")
                 before = spec.read_bytes()
                 env = dict(os.environ)
-                for k in [k for k in env if k.upper().startswith("GIT_TRACE")]:
+                for k in [k for k in env if k.upper().startswith(("GIT_TRACE", "GIT_REDIRECT_"))]:
                     del env[k]
                 if label.startswith("config-"):
                     cfg = self.case / f"gitconfig-{label}"
@@ -1365,6 +1367,72 @@ class VenueChainRunnerTests(unittest.TestCase):
             "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)", env, timeout=180)
         self.assertEqual(got, ["TIMEOUT", ""])
         self.assertLess(took, 25.0, "the stalled git must be given up on at the bound, not waited for")
+
+    def test_poi1_f933_a3_a_stalled_receipt_root_check_is_given_up_on_at_the_bound(self) -> None:
+        """r1 fix iteration (adversary f933a521 A3, major): the receipt-root check (Test-DvLocalReceiptRoot: volume information, attributes and link targets, read
+        synchronously) ran after the bounded steps with no bound of its own, so a check that took 40 s (a drive that stopped answering) held discovery past a 3 s bound. It runs
+        on a worker runspace now, given up on when the room runs out: TIMEOUT within the bound. Input: a scratch copy of the dual-venue folder whose check sleeps 40 s first."""
+        scratch = self.case / "mut-poi1f933a3"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        runner = dv / "DualVenueRunner.psm1"
+        text = runner.read_text(encoding="utf-8")
+        anchor = "    param([Parameter(Mandatory)][string]$Path, [string[]]$AgentShares)\n"
+        self.assertEqual(text.count(anchor), 1)
+        runner.write_text(text.replace(anchor, anchor + "    Start-Sleep -Seconds 40\n"), encoding="utf-8")
+        rr = self.case / "x" / ".claude-state" / "dv" / "receipts"
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  f"$r = Get-VenueLegDefaultStripDir -LegScript '{dv / 'Invoke-VenueLeg.ps1'}' -ReceiptRoot '{rr}' -BoundSec 3.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(6)) -Detailed; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [string]$r.path)")
+        t0 = time.monotonic()
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), ["TIMEOUT", ""])
+        self.assertLess(took, 25.0, "the stalled receipt-root check must be given up on at the bound, not waited for")
+
+    def test_poi1_f933_a6_the_discovery_cap_runs_on_a_monotonic_clock(self) -> None:
+        """r1 fix iteration (adversary f933a521 A6, major): the relative cap was an absolute wall-clock end, so a wall clock stepped back enlarged it (a 3 s cap became 63 s).
+        The cap now runs on a stopwatch started at entry, the wall clock only for -NotAfterUtc, and the room is the smaller of the two. (A wall-clock step cannot be made from a
+        fixture without elevation, so the rule is pinned on the helper.)"""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        fn = fn[:fn.index("\n}\n")]
+        self.assertIn("$sw = [Diagnostics.Stopwatch]::StartNew()", fn)
+        self.assertIn("$l = $capMs - $sw.ElapsedMilliseconds", fn)
+        self.assertIn("if ($na -gt 0) { $l = [Math]::Min($l,", fn)
+        self.assertNotIn("$endTicks", fn, "no wall-clock end stands for the relative cap")
+
+    def test_poi1_f933_a2_the_chain_hands_its_judged_identities_to_the_leg(self) -> None:
+        """r1 fix iteration (adversary f933a521 A2, blocker): the leg protected only its own spec. The chain now puts every judged identity of its plan in
+        MLV_VENUE_PROTECTED_FILE_KEYS, which each leg child inherits. Input: a two-spec plan; a stand-in leg records what it inherited."""
+        record = self.case / "protected-keys.txt"
+        leg = self.case / "leg-records-keys.ps1"
+        anchor = "$leaf = Split-Path -Leaf $LegSpec\n"
+        self.assertEqual(FAKE_LEG.count(anchor), 1)
+        leg.write_text(FAKE_LEG.replace(anchor, f"Add-Content -LiteralPath '{record}' -Value ([string]$env:MLV_VENUE_PROTECTED_FILE_KEYS)\n" + anchor), encoding="utf-8")
+        specs = []
+        for name in ("fx-poi1f933a2-a", "fx-poi1f933a2-b"):
+            p = self.case / f"{name}.json"
+            p.write_text(json.dumps({**VALID_SPEC, "legId": name}), encoding="utf-8")
+            specs.append(p)
+        keys = self.preflight("ConvertTo-Json -Compress -InputObject @(" + ", ".join(
+            f"[string](Read-VenueLegSpecBytesWithin -Path '{p}' -BoundSec 10.0 -DelayMs 0 -NotAfterUtc $null).identity" for p in specs) + ")")
+        sheets = self.case / "cs-poi1f933a2" / ".claude-state" / "sheets"
+        sheets.mkdir(parents=True)
+        args = self.chain_args(self.case / "lane-poi1f933a2", specs, "-NoSupplementary", "-Backend", "cpu", "-SheetCopyDir", str(sheets))
+        args[args.index("-LegScript") + 1] = str(leg)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        seen = [set(l.strip().split(";")) for l in record.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(seen, "the stand-in leg ran")
+        for got in seen:
+            self.assertTrue(set(keys) <= got, f"every judged identity reaches every leg: {keys} vs {got}")
 
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""

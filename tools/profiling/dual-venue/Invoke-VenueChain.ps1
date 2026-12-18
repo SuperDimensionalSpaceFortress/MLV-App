@@ -405,6 +405,9 @@ if (-not $planDeadlineHit) {
     else {
         # (r2 adversary pass 2 A4: the identities the census saw AND the identities whose bytes were judged, so a spec renamed aside and back is protected either way)
         $chainSpecKeys = [string[]]@(@($og.specKeys) + @($plan | ForEach-Object { [string]$_.specIdentity }) | Where-Object { $_ } | Sort-Object -Unique)
+        # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A2): every leg and supplementary child inherits these identities, and refuses a sheet or
+        # strip copy into any of them (Invoke-VenueLeg.ps1 Copy-LegOutputChecked), so a sheet name linked to another planned spec after this census never overwrites it
+        [Environment]::SetEnvironmentVariable('MLV_VENUE_PROTECTED_FILE_KEYS', ($chainSpecKeys -join ';'))
         $chainLogSafe = $true
     }
 }

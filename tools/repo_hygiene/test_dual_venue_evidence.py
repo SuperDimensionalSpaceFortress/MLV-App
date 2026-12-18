@@ -39,6 +39,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3434,6 +3435,59 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         for dest in ("$sheetCopy", "$stripCopy", "$preStripCopy"):
             self.assertNotRegex(leg, r"Copy-Item [^\n]*-Destination " + re.escape(dest) + r" -Force", f"{dest} is written only through the identity-checked copy")
             self.assertRegex(leg, r"Copy-LegOutputChecked -Source \S+ -Destination " + re.escape(dest) + r"\n")
+
+    def _poi1_identity(self, path: Path) -> str:
+        r = run_pwsh(["-Command", f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                                  f"[string](Read-VenueLegSpecBytesWithin -Path '{path}' -BoundSec 10.0 -DelayMs 0 -NotAfterUtc $null).identity"])
+        key = r.stdout.strip().splitlines()[-1]
+        self.assertRegex(key, r"^[0-9a-f]{8}:[0-9a-f]{16}$", r.stdout + r.stderr)
+        return key
+
+    def test_poi1_f933_a2_a_sheet_name_linked_to_another_planned_spec_is_refused(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A2, blocker): only the leg's OWN spec identity was protected, so a sheet name linked
+        after the census to ANOTHER spec of the parent's plan was truncated and overwritten. The chain and the batch now pass every judged identity in
+        MLV_VENUE_PROTECTED_FILE_KEYS, and the leg refuses a copy into any of them: the other spec is byte-identical and the receipt is a typed UNRESOLVED."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1f933a2"
+        local.mkdir(parents=True)
+        spec = self.write_spec(leg_type="look")
+        other = self.tmp / "other-planned-spec.json"
+        other.write_text(spec.read_text(encoding="utf-8").replace("unit-leg", "unit-other"), encoding="utf-8")
+        before = other.read_bytes()
+        os.link(other, local / "sheet-unit-leg-ultra-magnus-cpu-classic.png")
+        with unittest.mock.patch.dict(os.environ, {"MLV_VENUE_PROTECTED_FILE_KEYS": "not-a-key;" + self._poi1_identity(other)}):
+            proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(other.read_bytes(), before, "a copy must never write into another judged spec. " + proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt.get("outcomeDetail"))
+        self.assertIn("DVE_LEG_OUTPUT_REFUSED", json.dumps(receipt))
+
+    def test_poi1_f933_a5_a_read_only_ordinary_sheet_at_the_name_is_still_replaced(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A5, major): Copy-Item -Force replaced a READ-ONLY file at the sheet name, and the
+        identity-checked open failed on it (UNRESOLVED). The read-only file is now identified through a handle of its own, its attribute cleared when it is no spec, and the copy
+        written: the leg PASSes and the sheet holds the new bytes."""
+        self.write_artifacts(sheet=True)
+        local = self.tmp / ".claude-state" / "sheets-poi1f933a5"
+        local.mkdir(parents=True)
+        old = local / "sheet-unit-leg-ultra-magnus-cpu-classic.png"
+        old.write_bytes(b"an older sheet")
+        os.chmod(old, stat.S_IREAD)
+        self.addCleanup(lambda: old.exists() and os.chmod(old, stat.S_IREAD | stat.S_IWRITE))
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-SheetCopyDir", str(local), "-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", (receipt or {}).get("outcomeDetail", proc.stdout[-2000:] + proc.stderr[-2000:]))
+        self.assertNotEqual(old.read_bytes(), b"an older sheet", "the read-only sheet is replaced, as Copy-Item -Force replaced it")
+
+    def test_poi1_f933_a1_the_spec_identity_is_read_before_and_after_the_spec_read(self) -> None:
+        """VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A1, blocker): the identity was read once, AFTER the spec read, and kept only for the file
+        then at the name, so a spec renamed aside and replaced by byte-identical bytes between the two reads left the read file unprotected. The identity is read before AND
+        after, and every identity seen is protected. (The rename cannot be scheduled between two lines of the leg from a fixture, so the order is pinned on the leg.)"""
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        before = leg.index("$specIdBefore = try { Read-VenueLegSpecBytesWithin")
+        read = leg.index("try { $specBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $LegSpec).Path) }")
+        after = leg.index("$specIdAfter = try { Read-VenueLegSpecBytesWithin")
+        self.assertLess(before, read)
+        self.assertLess(read, after)
+        self.assertIn("foreach ($sr in @($specIdBefore, $specIdAfter)) {", leg)
+        self.assertIn("    $legProtectedKeys.Add([string]$sr.identity)\n", leg, "every identity seen is protected, not only the one holding the read bytes")
 
     def test_mutation_without_the_sheet_copy_guard_an_owner_sheet_is_copied_anywhere(self) -> None:
         mutated = self.mutated_runner([("Invoke-VenueLeg.ps1", "    $SheetCopyDir = Test-DvLocalReceiptRoot -Path $SheetCopyDir", "    $null = Test-DvLocalReceiptRoot -Path $SheetCopyDir")])

@@ -81,6 +81,9 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r1 fix iteration (adversary f933a521 A4 sibling): importing the shared preflight removes every git trace and Git for Windows stream
+# redirect target (GIT_TRACE*, GIT_REDIRECT_*) from this process before its git fetch and rev-parse, so no git here (or in the chain it starts) writes into a leg spec
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking
 
 $StandardLegs = @('legs\m16-1243-look.json', 'legs\m16-1243-display-fullscreen-s1.json')
 $StandardBackends = @('cuda', 'cpu')
