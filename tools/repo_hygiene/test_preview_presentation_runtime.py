@@ -373,6 +373,68 @@ def _function_body(text: str, signature: str) -> str:
     raise AssertionError(f"unbalanced body for {signature}")
 
 
+def _strip_comments(text: str) -> str:
+    """``text`` with /* */ and // comments blanked (a comment naming wait_until is not a wait)."""
+    text = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def _answer_wait_reasons(main: str, deadline: str) -> list[str]:
+    """r13 (r12 OPEN, class PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the session end waited for the backend-info answer
+    with std::future::wait_until on its steady deadline, which MinGW libstdc++ (no futex, no pthread_cond_clockwait) runs
+    on the wall clock, so a clock set back 60 s held the GUI thread 60 s past the 500 ms bound. The only wait is now
+    preview_evidence::waitBackendInfoAnswer (the steady poll plus the worker's after-publication stamp), the worker
+    publishes through a release store of an atomic flag and stamps after it, and only a publication by the deadline is
+    ready. Returns what is missing; [] when it holds."""
+    reasons = []
+    finish = _strip_comments(_function_body(main, "bool MainWindow::finishPreviewEvidenceSession("))
+    flat = " ".join(finish.split())
+    for wall in (r"\.\s*wait_until\s*\(", r"\.\s*wait_for\s*\(", r"\bstd::future\b", r"\bstd::promise\b",
+                 r"\bget_future\s*\(", r"\bset_value\s*\(", r"\bcondition_variable\b", r"\bsystem_clock\b"):
+        if re.search(wall, finish):
+            reasons.append(f"the session end has {wall}")
+    calls = len(re.findall(r"\bpreview_evidence::waitBackendInfoAnswer\s*\(", finish))
+    if calls != 1:
+        reasons.append(f"{calls} waitBackendInfoAnswer calls in the session end")
+    if ("[&answer]() { return answer->finished.load( std::memory_order_acquire ); }, answer->published, "
+            "backendInfoDeadline )") not in flat:
+        reasons.append("the wait does not peek the acquire-loaded finished flag, with the stamp, on the session deadline")
+    for decl in ("std::atomic<bool> finished{ false };", "steady_poll::PublishStamp published;"):
+        if decl not in flat:
+            reasons.append(f"no {decl}")
+    read = flat.find("answer->read = previewEvidenceReadBackendInfoInTime(")
+    answered = flat.find("answer->answeredAtNs = ")
+    store = flat.find("answer->finished.store( true, std::memory_order_release );")
+    stamp = flat.find("answer->published.stampAfterPublishing();")
+    if store < 0:
+        reasons.append("no release store of finished")
+    elif not 0 <= read < answered < store:
+        reasons.append("the answer is not written before the release store")
+    if stamp < 0 or stamp < store:
+        reasons.append("the stamp is not taken right after the release store")
+    if "const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;" not in flat:
+        reasons.append("ready is not exactly a publication by the deadline")
+    if "if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );" not in flat:
+        reasons.append("the wedge does not latch exactly an unanswered read")
+    try:
+        helper = _strip_comments(_function_body(deadline, "BackendInfoWait waitBackendInfoAnswer("))
+    except ValueError:
+        return reasons + ["no waitBackendInfoAnswer in PreviewEvidenceDeadline.h"]
+    hflat = " ".join(helper.split())
+    for wall in ("wait_until", "wait_for", "system_clock", "condition_variable", "future", "sleep_for"):
+        if wall in hflat:
+            reasons.append(f"the helper has {wall}")
+    if hflat.count("steady_poll::waitSteadyPolled(") != 1:
+        reasons.append("the helper does not make exactly one steady poll")
+    poll = hflat.find("if( steady_poll::waitSteadyPolled( finished, deadline, steady_poll::kSliceMs, now, sleep ) ) "
+                      "return BackendInfoWait::PublishedInTime;")
+    stamped = hflat.find("if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;")
+    late = hflat.find("return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;")
+    if not 0 <= poll < stamped < late:
+        reasons.append("the helper is not: the poll, then the after-publication stamp, then late or none")
+    return reasons
+
+
 class AppWiringContractTests(unittest.TestCase):
     """r2 (adversary 58c1e858): the app-side wiring the fixture cannot run (no playback here). Each test pins the
     source shape that closes one finding; the fixture scenarios above prove the writer's side of the same rule."""
@@ -526,16 +588,18 @@ class AppWiringContractTests(unittest.TestCase):
         worker = finish.index("std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {")
         call = finish.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, "
                             "backendInfoStartedAtNs,")
-        detach = finish.index("} ).detach();")
-        # r6 (A17): the wait is on an absolute deadline, and the verdict reads the reader's own stamp
-        wait = finish.index("answered.wait_until( backendInfoDeadline ) == std::future_status::ready")
+        # r13: a heap handle passed to detachOrKeep (a temporary's throwing detach was std::terminate)
+        detach = finish.index("(void)detachOrKeep( worker );")
+        # r6 (A17): the wait is on an absolute deadline; r13: through the steady poll only (test_r13_*)
+        wait = finish.index("preview_evidence::waitBackendInfoAnswer(")
         self.assertLess(worker, call)
         self.assertLess(call, detach)
         self.assertLess(detach, wait)
         self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin( &backendInfo", finish)   # never on this thread
         # r11: the gate's revoke now sits between the wait and the overrun (test_r11_a15_the_claim_is_between_...)
-        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[wait:wait + 1800])
-        self.assertIn("writer.abandon(", finish[wait:wait + 1800])
+        # r13: the wait call and its two flags take more text than the future's one line did
+        self.assertIn("PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN", finish[wait:wait + 2600])
+        self.assertIn("writer.abandon(", finish[wait:wait + 2600])
         self.assertLess(wait, finish.index("backendInfo = answer->info;"))
         self.assertLess(wait, finish.index("writer.end()"))
         self.assertIn("const int backendInfoMutexWaitMs = 400;", finish)
@@ -619,8 +683,9 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_c_a8_an_unanswered_read_latches_the_wedge_before_teardown(self):   # e5edc7ad A8
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
-        wait = finish.index("answered.wait_until(")
-        wedge = finish.index("if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );")
+        wait = finish.index("preview_evidence::waitBackendInfoAnswer(")
+        # r13: an answer published after the bound has let the mutex go; only an unanswered read latches the wedge
+        wedge = finish.index("if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );")
         self.assertLess(wait, wedge)
         self.assertLess(wedge, finish.index("writer.abandon( backendInfoStarted"))
 
@@ -1123,7 +1188,7 @@ class AppWiringContractTests(unittest.TestCase):
     def test_r8_a15_the_worker_loop_is_the_swept_loop(self):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         thread = finish.index("std::thread(")
-        lam = finish[thread:finish.index("} ).detach();", thread)]
+        lam = finish[thread:finish.index("(void)detachOrKeep( worker );", thread)]
         call = lam.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, "
                          "backendInfoStartedAtNs,")
         self.assertEqual(" ".join(lam[call:lam.index(";", call) + 1].split()),
@@ -1194,11 +1259,11 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_GATE 1", self.DEADLINE)
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         self.assertIn("preview_evidence::BackendInfoEntryGate gate;", finish)
-        wait = finish.index("answered.wait_until( backendInfoDeadline )")
+        wait = finish.index("preview_evidence::waitBackendInfoAnswer(")
         revoke = finish.index("? answer->gate.revoke() : preview_evidence::BackendInfoEntry::NotEntered;")
-        self.assertIn("( backendInfoStarted && !backendInfoReady )", finish[wait:revoke])
+        self.assertIn("( backendInfoStarted && !backendInfoAnswered )", finish[wait:revoke])
         self.assertLess(wait, revoke)
-        self.assertLess(revoke, finish.index("if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );"))
+        self.assertLess(revoke, finish.index("if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );"))
         self.assertLess(revoke, finish.index("writer.abandon( backendInfoStarted"))
         self.assertLess(revoke, finish.index("backendInfo = answer->info;"))
 
@@ -1210,11 +1275,71 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertLess(start, deadline)
         self.assertLess(deadline, thread)
         self.assertNotIn("answered.wait_for(", finish)
-        self.assertIn("answered.wait_until( backendInfoDeadline )", finish)
+        self.assertIn("backendInfoDeadline )", finish[finish.index("preview_evidence::waitBackendInfoAnswer("):])
         stamp = finish.index("answer->answeredAtNs = ")
-        self.assertLess(stamp, finish.index("answer->done.set_value();"))
+        self.assertLess(stamp, finish.index("answer->finished.store( true, std::memory_order_release );"))
         self.assertIn("preview_evidence::backendInfoVerdict(", finish)
         self.assertIn('#include "PreviewEvidenceDeadline.h"', self.MAIN)
+
+    # r13 (r12 OPEN, the class of PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): answered.wait_until( backendInfoDeadline )
+    # is std::future::wait_until on a steady deadline, which MinGW libstdc++ converts at entry into a system_clock one: a
+    # wall clock set back 60 s during the wait held the GUI thread 60 s past the 500 ms bound.
+    # tests/console/preview_evidence_answer_wait_sweep.cpp drives preview_evidence::waitBackendInfoAnswer with a fake clock
+    # over the answer time (0..1000 ms by 25 and 500 ms +-1 ns), the stamp delay, the oversleep and a 60 s wall step back;
+    # --old is the future's wait as 6c80fedd ran it.
+    def test_r13_the_answer_wait_follows_the_steady_clock_for_every_answer_oversleep_and_wall_step(self):
+        out = self._a15_sweep(name="preview_evidence_answer_wait_sweep")
+        self.assertIn("HEADER_STEADY_WAIT=1 rule=steady", out)
+        self.assertIn("WAIT_SWEEP_OK points=1620 bound_failures=0 sound_failures=0 live_failures=0 kind_failures=0", out)
+        self.assertIn("WALL_STEP_60S returned_ms=500", out)
+
+    def test_r13_the_future_wait_is_held_by_a_wall_clock_step(self):
+        out = self._a15_sweep("--old", name="preview_evidence_answer_wait_sweep")
+        self.assertIn("WAIT_SWEEP_RED", out)
+        self.assertIn("WALL_STEP_60S returned_ms=60500", out)
+        self.assertRegex(out, r"bound_failures=[1-9]")
+
+    def test_r13_the_session_end_waits_only_through_the_swept_steady_wait(self):
+        self.assertEqual([], _answer_wait_reasons(self.MAIN, self.DEADLINE))
+        self.assertNotIn("#include <future>", self.MAIN)   # nothing in MainWindow.cpp waits on a future any more
+        self.assertIn('#include "DetachedThread.h"', self.DEADLINE)
+        self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 1", self.DEADLINE)
+        for pro in (ROOT / "platform" / "qt" / "MLVApp.pro", ROOT / "tests" / "gui" / "gui_tests.pro"):
+            self.assertIn("DetachedThread.h", pro.read_text(encoding="utf-8"), str(pro))
+
+    def test_r13_each_answer_wait_mutant_is_reported(self):
+        main, deadline = self.MAIN, self.DEADLINE
+        call = main[main.index("preview_evidence::waitBackendInfoAnswer("):]
+        call = call[:call.index("backendInfoDeadline )") + len("backendInfoDeadline )")]
+        store = "answer->finished.store( true, std::memory_order_release );"
+        stamp = "answer->published.stampAfterPublishing();"
+        late = "return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;"
+        mutants = {
+            "the future's wait": (main.replace(call, "answered.wait_until( backendInfoDeadline ) == "
+                                                     "std::future_status::ready", 1), deadline),
+            "stamp before the store": (main.replace(store + "\n", "", 1).replace(stamp, stamp + "\n" + store, 1),
+                                       deadline),
+            "relaxed store": (main.replace(store, store.replace("release", "relaxed"), 1), deadline),
+            "late reads ready": (main.replace(
+                "backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;",
+                "backendInfoWait != preview_evidence::BackendInfoWait::NoAnswer;", 1), deadline),
+            "wedge on a late answer": (main.replace(
+                "if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );",
+                "if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );", 1), deadline),
+            "helper accepts a late answer": (main, deadline.replace(
+                late, "return finished() ? BackendInfoWait::PublishedInTime : BackendInfoWait::NoAnswer;", 1)),
+            "helper skips the stamp": (main, deadline.replace(
+                "if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;", "", 1)),
+            "helper waits on a future": (main, deadline.replace(late, "(void)std::future<void>().wait_until( deadline );\n"
+                                                                      "    " + late, 1)),
+        }
+        for name, (m, d) in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual((m, d), (main, deadline))
+                self.assertNotEqual([], _answer_wait_reasons(m, d))
+        # a comment that names the old wait is not a wait
+        commented = main.replace(store, store + " // not answered.wait_until( backendInfoDeadline )", 1)
+        self.assertEqual([], _answer_wait_reasons(commented, deadline))
 
     # r6 (adversary 8b07f68d A1): openMlvSet opens the clip twice (the import, then showFileInEditor's openMlv). The
     # pre-open guard used to be released by the first open's stamp, so the second loader read bytes no guard held. It now

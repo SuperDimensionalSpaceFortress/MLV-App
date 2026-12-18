@@ -4,7 +4,10 @@
 // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (adversary 8b07f68d A17): the verdict on the session-end backend-info read.
 // Standard C++ only, so tests/console/preview_evidence_deadline_sweep.cpp drives it with a fake clock.
 
+#include "DetachedThread.h"   // r13: steady_poll::waitSteadyPolled and PublishStamp (standard C++ only)
+
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 namespace preview_evidence
@@ -116,6 +119,37 @@ int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs,
         if( wedged() ) return 0;
         tick();
     }
+}
+
+// r13 (r12 OPEN, the class of PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the GUI thread's wait for the backend-info
+// answer. It was std::future::wait_until on the steady deadline, which MinGW libstdc++ (no futex, no
+// pthread_cond_clockwait) converts once, at entry, into a system_clock deadline: a wall clock set back during the wait
+// held the GUI thread for the step (60 s) past the 500 ms bound. The wait is now DetachedThread.h's steady poll: it reads
+// the worker's finished flag and the steady clock only, and sleeps relative durations no longer than what is left.
+// PublishedInTime is decided here and nowhere else: the poll saw the publication by the deadline, or (a waiter that
+// overslept the deadline) the worker's stamp, taken right AFTER its release store of finished, is at or before it.
+// AnsweredLate: published, not by the deadline (its read has returned and holds no backend mutex). NoAnswer: not
+// published when the wait ended (a read may be in flight). now and sleep are test seams; the app uses the defaults.
+// tests/console/preview_evidence_answer_wait_sweep.cpp drives this function with a fake clock.
+#define PREVIEW_EVIDENCE_BACKEND_INFO_STEADY_WAIT 1
+
+enum class BackendInfoWait
+{
+    PublishedInTime,
+    AnsweredLate,
+    NoAnswer
+};
+
+template <class Finished>
+BackendInfoWait waitBackendInfoAnswer( Finished finished, const steady_poll::PublishStamp &published,
+                                       std::chrono::steady_clock::time_point deadline,
+                                       steady_poll::NowFn now = steady_poll::steadyNow,
+                                       steady_poll::SleepFn sleep = steady_poll::relativeSleep )
+{
+    if( steady_poll::waitSteadyPolled( finished, deadline, steady_poll::kSliceMs, now, sleep ) )
+        return BackendInfoWait::PublishedInTime;
+    if( published.publishedBy( deadline ) ) return BackendInfoWait::PublishedInTime;
+    return finished() ? BackendInfoWait::AnsweredLate : BackendInfoWait::NoAnswer;
 }
 
 } // namespace preview_evidence

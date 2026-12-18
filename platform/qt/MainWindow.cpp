@@ -114,7 +114,6 @@ extern "C" {
 #include <chrono>
 #include <cstring>
 #include <functional>
-#include <future>
 #include <limits>
 #include <memory>
 #include <new>
@@ -1872,6 +1871,7 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "GpuDisplayWindow.h"
 #include "PreviewPresentationEvidence.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1
 #include "PreviewEvidenceDeadline.h"       // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6 (A17)
+#include "DetachedThread.h"                // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13: detachOrKeep, steady_poll
 #include "PreviewEvidenceStretch.h"        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A16)
 #include "PreviewEvidenceIndexBinding.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A4)
 #include "PreviewEvidenceClipHeader.h"     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r8 (pass-2 A4)
@@ -11751,13 +11751,14 @@ bool MainWindow::finishPreviewEvidenceSession()
     {
         llrpGpuPlaybackReconBackendInfo_t info;
         int read = 0;
-        std::int64_t answeredAtNs = 0;   // steady clock, stamped before set_value (published by it)
-        std::promise<void> done;
+        std::int64_t answeredAtNs = 0;   // steady clock, stamped before the finished store (published by it)
+        // r13: published by a release store (no future: MinGW's future::wait_until runs on the wall clock), then stamped
+        std::atomic<bool> finished{ false };
+        steady_poll::PublishStamp published;
         preview_evidence::BackendInfoEntryGate gate;   // r11: the worker claims each backend call; the bound revokes
     };
     const std::shared_ptr<BackendInfoAnswer> answer = std::make_shared<BackendInfoAnswer>();
     memset( &answer->info, 0, sizeof( answer->info ) );
-    std::future<void> answered = answer->done.get_future();
     bool backendInfoStarted = false;
     // r6 (adversary 8b07f68d A17): the deadline is absolute and taken before the thread exists, so the gap between
     // thread creation and the wait counts against the bound; and a ready future is not enough, because this thread can
@@ -11775,22 +11776,35 @@ bool MainWindow::finishPreviewEvidenceSession()
     const std::int64_t backendInfoBoundNs = std::int64_t( backendInfoBoundMs ) * 1000000;
     try
     {
-        std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {
+        std::thread *worker = new std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {
             answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, backendInfoStartedAtNs,
                                                                  backendInfoMutexWaitNs, backendInfoBoundNs );
             answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch() ).count();
-            answer->done.set_value();
-        } ).detach();
+            answer->finished.store( true, std::memory_order_release );
+            answer->published.stampAfterPublishing();
+        } );
         backendInfoStarted = true;
+        // r13: a temporary's detach that threw destroyed a joinable std::thread in the unwind (std::terminate). A worker
+        // whose detach fails is kept, still running, for the life of the process, and still answers (DetachedThread.h)
+        (void)detachOrKeep( worker );
     }
     catch( const std::exception & ) {}
-    const bool backendInfoReady = backendInfoStarted
-        && answered.wait_until( backendInfoDeadline ) == std::future_status::ready;
+    // r13 (r12 OPEN, the class of PLAYBACK-BACKEND-PROBE-WAIT-WALL-CLOCK-1): the steady poll, never a future's wait_until
+    // (MinGW hands its steady deadline to the wall clock: a clock set back 60 s held this thread 60 s). Ready means
+    // published by the deadline, decided in waitBackendInfoAnswer and swept in
+    // tests/console/preview_evidence_answer_wait_sweep.cpp; a late answer is not ready, and has let the backend go.
+    const preview_evidence::BackendInfoWait backendInfoWait = backendInfoStarted
+        ? preview_evidence::waitBackendInfoAnswer(
+              [&answer]() { return answer->finished.load( std::memory_order_acquire ); }, answer->published,
+              backendInfoDeadline )
+        : preview_evidence::BackendInfoWait::NoAnswer;
+    const bool backendInfoReady = backendInfoWait == preview_evidence::BackendInfoWait::PublishedInTime;
+    const bool backendInfoAnswered = backendInfoWait != preview_evidence::BackendInfoWait::NoAnswer;
     // r11 (luna r10 on d44c2803): the bound passed with no answer, so the worker is shut out of the backend here, on the
     // gate it claims before every call. InBackend: it had claimed a call before this point, a read in flight (the wedge
     // below covers it); NotEntered: it makes no backend call from now on, however late it is scheduled.
-    const preview_evidence::BackendInfoEntry backendInfoEntry = ( backendInfoStarted && !backendInfoReady )
+    const preview_evidence::BackendInfoEntry backendInfoEntry = ( backendInfoStarted && !backendInfoAnswered )
         ? answer->gate.revoke() : preview_evidence::BackendInfoEntry::NotEntered;
     const preview_evidence::BackendInfoVerdict backendInfoVerdict = preview_evidence::backendInfoVerdict(
         backendInfoStarted, backendInfoReady,
@@ -11802,11 +11816,11 @@ bool MainWindow::finishPreviewEvidenceSession()
         // r2 continuation (adversary e5edc7ad A8): an unanswered read may still hold the backend mutex (a stuck release).
         // The session is latched wedged, as a timed-out probe is (PlaybackBackend), so teardown's GL-window cleanup takes
         // that mutex only if it is free and never waits on the stuck holder. A late answer has let the mutex go.
-        if( backendInfoStarted && !backendInfoReady ) llrpGpuPlaybackReconSetWedged( 1 );
+        if( backendInfoStarted && !backendInfoAnswered ) llrpGpuPlaybackReconSetWedged( 1 );
         writer.abandon( backendInfoStarted
             ? QStringLiteral( "PREVIEW_EVIDENCE_BACKEND_INFO_OVERRUN bound_ms=%1 (%2)" )
                   .arg( backendInfoBoundMs )
-                  .arg( backendInfoReady ? QStringLiteral( "answered after the bound" )
+                  .arg( backendInfoAnswered ? QStringLiteral( "answered after the bound" )
                         : backendInfoEntry == preview_evidence::BackendInfoEntry::InBackend
                         ? QStringLiteral( "no answer in time; a read that entered within the bound is in flight" )
                         : QStringLiteral( "no answer in time; the worker is shut out of the backend" ) )
@@ -11814,7 +11828,7 @@ bool MainWindow::finishPreviewEvidenceSession()
         qInfo().noquote() << QStringLiteral( "preview_evidence.session_end ok=0 refused=%1" ).arg( writer.lastError() );
         return false;
     }
-    backendInfo = answer->info;   // ready: the thread wrote it before set_value
+    backendInfo = answer->info;   // ready: the thread wrote it before its release store of finished
     const int backendInfoRead = answer->read;
     const bool backendKnown = backendInfoRead != 0
                            && backendInfo.available && backendInfo.resolved_path[0] != '\0';
