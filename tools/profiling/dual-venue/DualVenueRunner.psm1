@@ -3341,17 +3341,25 @@ function Get-DvRecordMentionText {
     BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A2, its input: `playback_smoke.summary session=3 presented_fps=99.000 diagnostic=transform (pending) session=4
     (C:/build/MainWindow.cpp:7)`): the text of ONE RAW run-log line in which a reader counts its identity words (session, id). The body cut (Get-DvLogRecordBody) starts at the first
     ` (`, so an unquoted app value with ` (` (`transform (upside down) enabled`) makes it drop body text with a readable `:<line>)` ending and NO sentinel, and a second `session=4`
-    there was never counted. The text is the raw line itself, minus ONLY a tail that is ONE readable Qt location: the discarded text (Get-DvLogRecordDiscardedText) holds no other
-    ` (` and the body carries no LOCATION_UNREADABLE sentinel. So the location's own path (`C:/session/MainWindow.cpp:1`) is still no mention (the r12 controls), while any tail
-    that is more than one location is counted whole. It may refuse; it never forges: it only ever counts more text than the body.
+    there was never counted. The text is the raw line itself, minus ONLY a tail that IS a Qt location as the app writes one ($script:DvGenuineLocation).
+    r4 pass 9 (adversary-2ff6327f.json A1, A2): which tail is a location is decided by the writer's own grammar, never by counting ` (`. LogLineField.h locationSuffix writes
+    ` (<__FILE__>:<line>)`, and __FILE__ is a source file's path. So the tail is a location only when it is ` (`, a path that is legal on Windows (no `<>"|?*`, no control character,
+    a colon only as the drive separator, nested parentheses allowed: `C:/!build (id)/MainWindow.cpp`) ending in a source extension, then `:<digits>)` (or `:%2)`, the old writer's
+    one other ending, Get-DvLogRecordBody r5). A1: a genuine path with a nested ` (` contributes no identity word. A2: `(pending) session=4|x:7)` (a `|`) or `(pending) session=4
+    (C:/build/MainWindow.cpp:7)` (a second colon) is no location, so it is counted whole. The location's own path (`C:/session/MainWindow.cpp:1`) is still no mention (the r12 controls).
+    It may refuse; it never forges: it only ever counts more text than the body.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
     $discarded = Get-DvLogRecordDiscardedText -Line $Line
     if ($discarded.Length -eq 0) { return $Line }
-    $oneLocation = ($discarded.IndexOf(' (', 1, [StringComparison]::Ordinal) -lt 0) -and -not (Get-DvLogRecordBody -Line $Line).EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
-    $(if ($oneLocation) { $Line.Substring(0, $Line.Length - $discarded.Length) } else { $Line })
+    $(if ($script:DvGenuineLocation.IsMatch($discarded)) { $Line.Substring(0, $Line.Length - $discarded.Length) } else { $Line })
 }
+
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 9 (adversary-2ff6327f.json A1, A2): the WHOLE text of one Qt location as LogLineField.h locationSuffix writes it, ` (<__FILE__>:<line>)`:
+# an optional drive (`C:`), then path characters that are legal on Windows (no `<>"|?*`, no control character, no further colon), ending in a source file's extension, then the
+# line number (or `%2`, the pre-r5 writer's ending). Culture-free; only the extension is matched in any case.
+$script:DvGenuineLocation = [regex]::new('\A \((?:[A-Za-z]:)?[^<>"|?*:\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm):(?:[0-9]+|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
 # span of a record body becomes (ConvertTo-DvQuoteMaskedBody). U+001A is no name character, no whitespace, no quote and no `=`, and the app never writes it
@@ -9809,7 +9817,10 @@ function Get-DvLj92PrefetchAvg {
         # :38795) and never uses 0 (:34498-34499), so no sign, no leading zero, not 0 and at most 18446744073709551615; `session=0`, `04`, `+4` or a 20-digit id past uint64 is a claim
         $other = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[1-9][0-9]{0,19})(?= |\z)')
         $emittable = $other.Success -and ($other.Groups['dg'].Value.Length -lt 20 -or [string]::CompareOrdinal($other.Groups['dg'].Value, '18446744073709551615') -le 0)
-        if ($emittable -and [regex]::Matches($rawBody, $sessionWord, $script:DvCi).Count -eq 1 -and
+        # r4 pass 9 (adversary-2ff6327f.json A1 sibling): the session words are counted on the raw line minus only a GENUINE Qt location (Get-DvRecordMentionText), so a build path
+        # that names session is no second word, and any other tail still is
+        $mentionBody = [regex]::Replace((Get-DvRecordMentionText -Line ([string]$raw)), $script:DvRecordStart, '')
+        if ($emittable -and [regex]::Matches($mentionBody, $sessionWord, $script:DvCi).Count -eq 1 -and
             -not [string]::Equals($other.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { continue }
         $claimed.Add([string]$raw)
     }
@@ -9820,7 +9831,9 @@ function Get-DvLj92PrefetchAvg {
     $rawBody = [regex]::Replace($claimed[0], $script:DvRecordStart, '')
     $canon = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[0-9]+)(?= |\z)')
     if (-not $canon.Success -or -not [string]::Equals($canon.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
-    if (-not (Test-DvRecordNamesSessionOnce $rawBody)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
+    # r4 pass 9 (adversary-2ff6327f.json A1 sibling): on the raw line minus only a genuine Qt location (Get-DvRecordMentionText)
+    $mentionRecord = [regex]::Replace((Get-DvRecordMentionText -Line $claimed[0]), $script:DvRecordStart, '')
+    if (-not (Test-DvRecordNamesSessionOnce $mentionRecord)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
     # (a foreach, never @(): Get-DvLogRecordBodies returns its array comma-wrapped)
     $bodies = [Collections.Generic.List[string]]::new()
     foreach ($b in (Get-DvLogRecordBodies -LogText $claimed[0])) { $bodies.Add([string]$b) }
@@ -9837,7 +9850,8 @@ function Get-DvLj92PrefetchAvg {
     # (Kelvin sign) into a name character and hid a second mention such as `<U+212A>raw_prefetch_worker_lj92_ms_avg=27.430`
     # r3 pass 7 (adversary-ba570653.json A3): each key is counted on the RAW record too (only the log prefix cut), so a second mention in a Qt-location-shaped tail the body cut
     # drops, or inside a quoted value, is a repeat as well
-    $rawRecord = $rawBody
+    # r4 pass 9 (adversary-2ff6327f.json A1 sibling): the raw record minus only a genuine Qt location, so a key named in a build path is no repeat and any other tail's key is
+    $rawRecord = $mentionRecord
     $read = {
         param([string]$Key, [string]$ValuePattern)
         $m = [regex]::Matches($line, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi)

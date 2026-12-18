@@ -1528,6 +1528,60 @@ class HostSlowLj92CovariateR4ModuleTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class HostSlowLj92CovariateR4Pass9Tests(unittest.TestCase):
+    """r4 pass 9 (adversary-2ff6327f.json A1, A2): which record tail is a Qt location is decided by the writer's grammar (LogLineField.h locationSuffix, ` (<__FILE__>:<line>)`)."""
+
+    @staticmethod
+    def readers(log_tail: str) -> list:
+        """(summary session, summary presented_fps, conformActive, pace unreadable, overlap ms) with `log_tail` appended to the marker, summary, conform, pace and overlap records."""
+        mark = "playback_smoke.measured_session id=3\n"
+        last = "playback_smoke.summary session=3 presented_fps=99.000" + log_tail + "\n"
+        conform = "playback_smoke.conform session=3 clip_fps=24.000 playback_fps=23.976 conform_active=1" + log_tail + "\n"
+        pace = "playback_smoke.pace_summary session=3 pace_fps=24.000" + log_tail + "\n"
+        return module_json(DV_RUNNER, f"(Get-DvSmokeSummaryFields -LogText {ps_str(mark + last)}).fields['presented_fps'], "
+                                      f"(Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $null -ResultJson $null -LogText {ps_str(mark + R3_SUM + conform)} -LogSha256 '' -ExpectedClipId 'x').conformActive, "
+                                      f"(Get-DvSmokeSessionLineRead -LogText {ps_str(mark + R3_SUM + pace)} -Marker 'pace_summary').unreadable, "
+                                      f"(Get-DvLj92PrefetchAvg -LogText {ps_str(R3_MARK + R3_SUM + R3_GOOD + log_tail + chr(10))}).ms")
+
+    def test_r4_p9_a1_its_input_a_genuine_location_with_a_nested_parenthesis_names_no_identity_word(self) -> None:
+        # adversary-2ff6327f.json A1, its input verbatim: the first marker's location `(C:/!build (id)/MainWindow.cpp:12403)` (a legal Windows path) made `id` ambiguous; the base selected 3
+        log = "playback_smoke.measured_session id=3 (C:/!build (id)/MainWindow.cpp:12403)\nplayback_smoke.summary session=3 presented_fps=19.400"
+        got = module_json(DV_RUNNER, f"$(Get-DvSmokeSummaryFields -LogText {ps_str(log)} | ForEach-Object {{ [pscustomobject]@{{ s = $_.session; u = $_.sessionUnreadable; f = $_.fields['presented_fps'] }} }})")[0]
+        self.assertEqual((got["s"], got["u"], got["f"]), ("3", False, "19.400"), got)
+        # its siblings: the summary, conform, session-line and overlap readers with such a location (its path naming session) read as they do with none
+        self.assertEqual(self.readers(" (C:/!build (session)/MainWindow.cpp:12403)"), ["99.000", 1, False, 27.43])
+
+    def test_r4_p9_a2_its_input_a_tail_with_a_character_no_path_holds_is_no_location(self) -> None:
+        # adversary-2ff6327f.json A2, its input verbatim: ` diagnostic=transform (pending) session=4|x:7)` (a `|`, illegal in a Windows path): no location, so `session=4` is a second word
+        self.assertEqual(self.readers(" diagnostic=transform (pending) session=4|x:7)"), [None, None, True, None])
+
+    def test_r4_p9_property_a_tail_names_no_word_iff_it_is_the_writers_location(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated tails against the generator's own construction. A GENUINE tail is ` (<path>:<line>)` with a path the writer can
+        # produce (optional drive, legal characters, nested parentheses and a `session` directory allowed, a source extension); a CORRUPT tail is the same with one defect (an illegal
+        # character, a second colon, a non-source extension, no line number) and `session=4` in it. A genuine tail reads; a corrupt one is refused by every reader
+        rng = random.Random(20261218 + 9)
+        tails, want = [], []
+        for i in range(24):
+            parts = [rng.choice(["build", "!build (id)", "session", "a b", "x(y)", "lane-1", "session=4"]) for _ in range(rng.randint(1, 3))]
+            path = rng.choice(["C:/", "D:\\", "", "../"]) + "/".join(parts) + "/" + rng.choice(["MainWindow", "moc_x", "LogLineField"]) + rng.choice([".cpp", ".h", ".c", ".CPP"])
+            line = str(rng.randint(1, 50000))
+            if i % 2 == 0:
+                tails.append(f" ({path}:{line})")
+                want.append(["99.000", 1, False, 27.43])
+            else:
+                defect = rng.choice(["|", "?", "*", "<", ":", "ext", "noline"])
+                bad = path + " session=4"
+                if defect in "|?*<:":
+                    bad = bad.replace("/", "/" + defect, 1) if "/" in bad else defect + bad
+                tail = f" (pending) {bad}" + {"ext": ".txt", "noline": ""}.get(defect, ".cpp") + ("" if defect == "noline" else f":{line}") + ")"
+                tails.append(tail)
+                want.append([None, None, True, None])
+        for t, w in zip(tails, want):
+            with self.subTest(tail=t):
+                self.assertEqual(self.readers(t), w)
+
+
+@requires_windows_pwsh
 class HostSlowLj92CovariateR4RunnerTests(unittest.TestCase):
     """r4 A4 through the lease batch: a leg line whose avg the app cannot print is no reading and never joins the reference pool."""
 
