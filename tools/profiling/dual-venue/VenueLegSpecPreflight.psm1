@@ -732,9 +732,12 @@ function Get-VenueSheetStripLeafPattern {
         $ltp = $j.PSObject.Properties['legType']
         $lt = $null
         if ($null -ne $ltp) { $lt = $ltp.Value }   # (a direct assignment: $( ) would unroll ["look"] to 'look')
-        $typeUnknown = ($null -ne $lt -and $lt -isnot [string])
+        # (r1 adversary A5: a PRESENT legType that is not one of the schema's strings, ordinally -- null, 'Look', an array -- is one the leg refuses: it counts as able to write
+        # both; an opt-out with no reason, which the leg refuses too, still counts as able to write the strip)
+        $typeUnknown = ($null -ne $ltp -and -not ($lt -is [string] -and @(@('speed', 'look', 'export') | Where-Object { [string]::Equals($_, $lt, [StringComparison]::Ordinal) }).Count -eq 1))
         $vcp = $j.PSObject.Properties['visualCapture']
-        $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value)
+        $vrp = $j.PSObject.Properties['visualCaptureOptOutReason']
+        $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and $null -ne $vrp -and -not [string]::IsNullOrWhiteSpace([string]$vrp.Value))
         $canSheet = $SheetCopy -and ($typeUnknown -or ($lt -is [string] -and $lt -ceq 'look'))
         $canStrip = $typeUnknown -or ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
         if (-not $canSheet -and -not $canStrip) { continue }
@@ -745,7 +748,7 @@ function Get-VenueSheetStripLeafPattern {
         $beRx = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) })
         $head = '(?:' + ($ids -join '|') + ')-'
         # (an entry may name its OWN venues, for a caller whose supplementary venue is per entry; else -Venues)
-        $ev = @($(if ($leg.PSObject.Properties['venues']) { @($leg.venues) | Where-Object { $_ } }))
+        $ev = @($(if ($leg -is [System.Collections.IDictionary]) { @($leg['venues']) | Where-Object { $_ } } elseif ($leg.PSObject.Properties['venues']) { @($leg.venues) | Where-Object { $_ } }))   # (r1 adversary A6: a hashtable row too)
         $venueAlt = $(if ($ev.Count -gt 0) { ($ev | ForEach-Object { [regex]::Escape([string]$_) }) -join '|' } else { $allVenueAlt })
         if ($canSheet) {
             # the leg's flavor: [string]$spec.look.lookFlavor, 'classic' when blank; a look block that is not one object (the leg refuses it) is any flavor

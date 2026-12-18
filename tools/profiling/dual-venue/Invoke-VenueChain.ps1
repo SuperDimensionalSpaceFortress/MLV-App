@@ -378,8 +378,10 @@ if (-not $planDeadlineHit) {
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): a name is this plan's output only when a planned leg CAN write it: the sheet only on a look leg, the
         # strip only on a leg whose visual capture is requested, the legId matched whole. The rule is VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern, the lease
         # batch's too; an entry whose spec text cannot be read keeps the broad pattern (fail closed).
-        $sheetLeaf = Get-VenueSheetStripLeafPattern -Venues (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() })) -SheetCopy:(-not $stripOnly) `
-            -Legs @($plan | ForEach-Object { [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId) } })
+        # (r1 adversary A1: ultra-magnus is a venue of an entry's names only when THAT entry can be offered there, by the predicate $suppPossible is built from above)
+        $sheetLeaf = Get-VenueSheetStripLeafPattern -Venues @($Venue) -SheetCopy:(-not $stripOnly) -Legs @($plan | ForEach-Object {
+                $um = ($suppPossible -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)))
+                [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId); venues = @(@($Venue) + $(if ($um) { @('ultra-magnus') } else { @() })) } })
         if ($sheetLeaf) {
             $topDirs += $sheetFs
             $topPatterns += $sheetLeaf

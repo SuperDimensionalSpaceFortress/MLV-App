@@ -9362,6 +9362,32 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         [b] = self.batches()
         self.assertEqual((b["endReason"], b["legsRan"]), ("ALL_LEGS_DONE", 1))
 
+    def test_vcsse1_adv_a2_the_post_plan_sheet_zone_recheck_hashes_no_artifact(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary A2 (introduced): the post-plan re-check of the inputs against the sheet/strip names ran Get-InputOutputRefusal,
+        whose content re-read hashed the plan's staged artifacts once more before the claim (a fresh 300 s bound, no regard for -DeadlineUtc). It is the preflight's LOCATION
+        check alone now: with -SheetCopyDir, or with the default strip folder, the artifacts are hashed exactly as often as without either."""
+        for label in ("sheet-copy-dir", "default-strip-folder"):
+            with self.subTest(label):
+                self._fresh_run_dir()
+                state = self.share / "fake-agent-state.json"
+                state.unlink(missing_ok=True)
+                artifact_calls = self.case / f"vcsse1-a2-{label}-calls.txt"
+                artifact_calls.unlink(missing_ok=True)
+                manifest_probe, artifact_probe = self._timed_probes(0, 0)
+                artifact_probe.write_text("param($items)\n" + f"$w = $(if (Test-Path -LiteralPath '{state}' -PathType Leaf) {{ 'open' }} else {{ 'before-open' }})\n"
+                                          + f"[IO.File]::AppendAllText('{artifact_calls}', $w + [Environment]::NewLine)\n", encoding="utf-8")
+                base = self.case / f"vcsse1-a2-{label}" / ".claude-state" / "dv"
+                shutil.rmtree(base.parent.parent, ignore_errors=True)
+                (base / "receipts").mkdir(parents=True)
+                (base / "sheets").mkdir(parents=True)
+                zone = ("-SheetCopyDir", str(base / "sheets")) if label == "sheet-copy-dir" else ("-ReceiptRoot", str(base / "receipts"))
+                args, e = self.plan_cmd(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]),
+                                        "-StagedBuildProbeScript", str(manifest_probe), "-ArtifactProbeScript", str(artifact_probe), *zone)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                calls = artifact_calls.read_text(encoding="utf-8").split() if artifact_calls.exists() else []
+                self.assertEqual(calls, ["before-open", "before-open", "open"], r.stdout + r.stderr)
+
     # r5 ITEM 2 (sol r4 B1; key3 r4 H-B): once Invoke-InputGuard gave up on a location read (locationUnknown), Test-OpenOutputAlias re-resolved -RunDir (Get-PhysicalPath) and read
     # its identity on the main thread, unbounded, and the claim-time refusal probed batch.log: a -RunDir that stopped answering (a UNC share, a junction whose target went away) then
     # held the run before the typed refusal and the lease close. '<guard>:rundir=<sec>' stalls every read of -RunDir in that guard and after it; GUARD_READ_DELAY_SEAM on stderr names

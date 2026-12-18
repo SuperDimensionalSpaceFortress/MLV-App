@@ -611,6 +611,7 @@ $script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegD
 # and the cached '' kept the zone out of every later guard while the leg could still certify the root and copy its strip. It is refused before any claim (fail closed).
 if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
 $script:DefaultStripDirOutputLeafPatterns = @()   # (strip names only, set with the -SheetCopyDir ones once the plan is built)
+$script:SheetZonesOnly = $false   # (Get-OutputZones lists only those two zones while it is set: the post-plan re-check)
 
 function Remove-TrailingSeparator([string]$Path) {
     # r12 (adversary r12 A2): TrimEnd('\') turns the drive root C:\ into C:, which every file API reads as the drive's CURRENT directory, so a guard that listed a root zone looked at the
@@ -636,6 +637,7 @@ function Get-OutputZones {
     if ($script:DefaultStripDirPath -and (Test-Path -LiteralPath $script:DefaultStripDirPath -PathType Container)) {   # (r10, pass 13 A3: the leg's default strip folder)
         $zones += [pscustomobject]@{ label = 'the leg''s default strip folder'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:DefaultStripDirPath)); leaf = $script:DefaultStripDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
     }
+    if ($script:SheetZonesOnly) { return @($zones | Where-Object { $_.PSObject.Properties['leafDirsDeep'] }) }   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the post-plan re-check (the two copy zones)
     $zones
 }
 
@@ -1938,7 +1940,21 @@ foreach ($g in $script:guardedInputs) {
 $sheetStripLegs = @($plan | ForEach-Object { $k = Get-SpecDigestKey ([string]$_.spec); [pscustomobject]@{ specText = $(if ($script:SpecJudgedText.ContainsKey($k)) { [string]$script:SpecJudgedText[$k] } else { '' }); backend = [string]$_.backend } })
 if ($script:SheetCopyDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue) -SheetCopy; $script:SheetCopyDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
 if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue); $script:DefaultStripDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
-if ($LegSet -or $script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
+# (r1 adversary A2: the scalar and -LegPlan forms re-run only the LOCATION check the preflight ran on each input, against the two sheet/strip zones alone, typed as the preflight types
+# it: never Get-InputOutputRefusal's content re-read, which hashed a plan's staged artifacts a second time with no regard for -DeadlineUtc)
+if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripDirOutputLeafPatterns.Count -gt 0)) {
+    $script:SheetZonesOnly = $true
+    try {
+        foreach ($g in $script:guardedInputs) {
+            $outputRefusal = Get-RunDirOutputRefusal $g.path
+            if (-not $outputRefusal) { continue }
+            $alias = $(if ($g.kind -ceq 'plan') { 'LEG_PLAN_IS_RUN_OUTPUT' } elseif ($g.kind -ceq 'build') { 'BUILD_MANIFEST_IS_RUN_OUTPUT' } else { 'LEG_SPEC_IS_RUN_OUTPUT' })
+            $label = $(if ($g.kind -ceq 'plan') { 'the plan file' } elseif ($g.kind -ceq 'build') { 'the staged build manifest' } else { 'the leg spec' })
+            if ($legPlanMode) { Stop-PlanRefused (Get-OutputRefusalCode $alias) $g.item "$label $outputRefusal" } else { Stop-Usage "$(Get-OutputRefusalCode $alias) $label $outputRefusal" }
+        }
+    } finally { $script:SheetZonesOnly = $false }
+}
+if ($LegSet) { $hit = Get-InputOutputRefusal; if ($hit) { Stop-InputIsOutput $hit } }
 # r5 (sol r4 B1, key3 H-B): -RunDir's physical path and file identity as the preflight found them, read ONCE here, before any claim. A guard that gave up on a location read
 # (locationUnknown) may have given up on -RunDir itself, so Test-OpenOutputAlias then never reads -RunDir again unbounded (a stalled UNC or junction would hold it). r7 (sol r6 B2):
 # after the open these only add a spelling refusal of TEMP there; they never stand in for where -RunDir is now (a re-read that does not answer fails the redirect closed).

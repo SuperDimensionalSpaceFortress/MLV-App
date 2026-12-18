@@ -1695,6 +1695,17 @@ class VenueChainRunnerTests(unittest.TestCase):
         own = pat([(speed, "cpu", "ultra-magnus")])
         self.assertTrue(hits(own, "strip-fx-ultra-magnus-cpu-a669e33e-20261204121530.png"))
         self.assertFalse(hits(own, "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"))
+        # r1 adversary A5: a legType the leg refuses (null, another case) counts as able to write both; an opt-out with no reason (refused) still counts for the strip
+        for odd_spec in ({**VALID_SPEC, "legType": None}, {**VALID_SPEC, "legType": "Look"}):
+            p = pat([(json.dumps(odd_spec), "cpu", "")])
+            for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"):
+                self.assertTrue(hits(p, leaf), (odd_spec["legType"], leaf))
+        p = pat([(json.dumps({**VALID_SPEC, "visualCapture": False}), "cpu", "")])
+        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"), p)
+        # r1 adversary A6: a hashtable row's own venues replace -Venues too
+        res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @(@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; venues = @('ultra-magnus') }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
+        self.assertTrue(hits(res["p"], "strip-fx-ultra-magnus-cpu-a669e33e-20261204121530.png"), res)
+        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"), res)
 
     def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
         """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""
@@ -2533,6 +2544,27 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.staged_sha = hashlib.sha256(staged.read_bytes()).hexdigest()
         self.empty_share = self.case / "um-share-empty"  # NOT staged
         (self.empty_share / "cache").mkdir(parents=True)
+
+    def test_vcsse1_adv_a1_an_entry_that_cannot_be_offered_names_no_ultra_magnus_strip(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary A1 (introduced on the rewritten census call): ultra-magnus was a venue of EVERY entry's sheet/strip names once ANY
+        entry could be offered there. Entry B (no supplementary block, never offered) hard-linked under its own ultra-magnus strip name was refused; it is not B's output. The
+        offered entry A's own ultra-magnus strip name stays refused (control)."""
+        a = self.case / "vcsse1-a1-a.json"
+        a.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "fx-a", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        for label, linked, refused in (("unoffered-entry", "fx-b", False), ("offered-entry-control", "fx-a", True)):
+            with self.subTest(label):
+                b = self.case / f"vcsse1-a1-b-{label}.json"
+                b.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "fx-b", "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
+                sheets = self.case / f"sheets-vcsse1-a1-{label}"
+                sheets.mkdir()
+                os.link(b if linked == "fx-b" else a, sheets / f"strip-{linked}-ultra-magnus-cpu-a669e33e-20261204121530.png")
+                rd = self.case / f"lane-vcsse1-a1-{label}"
+                r = self.run_chain(rd, [a, b], "-Backend", "cpu", "-SheetCopyDir", str(sheets))
+                if refused:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                else:
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
 
     # ---------------------------------------------------------------- helpers
     def env(self, **extra: str) -> dict:
