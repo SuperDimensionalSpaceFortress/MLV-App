@@ -4456,6 +4456,9 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "paren-true": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:($true)\n", []),
             "s1-out-null": ("Get-Command Get-Date | Out-Null -Verbose:0\n", []),
             "string": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:'2'\n", ["unproven-binding"]),
+            # r13 pass 2 A1: a BigInteger literal is not convertible to a switch (CannotConvertArgument), in E4 and in S1's discard.
+            "big-integer": ("Invoke-Command -ScriptBlock { 7 } -NoNewScope:1n\n", ["unproven-binding"]),
+            "s1-big": ("Get-Command Get-Date | Out-Null -Verbose:1n\n", ["unproven-binding"]),
         }
         self.assert_rows(rows, "attr3-r13b-a1-")
 
@@ -4516,9 +4519,15 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         counts patterns, not commands, so 65 fail closed and 64 bind."""
         def listing(count):
             return "if (Get-Variable -Name " + ", ".join(f"'q*{i:04d}Z?'" for i in range(count)) + " -ErrorAction SilentlyContinue) {}\n"
+        def unicode_listing(count):
+            # r13 pass 2 A6: a first pattern the census cannot file (non-ASCII) must not skip the width check.
+            return ("if (Get-Variable -Name 'Ω*', " + ", ".join(f"'z*{i:04d}?'" for i in range(1, count))
+                    + " -ErrorAction SilentlyContinue) {}\n")
         rows = {
             "past-cap": (listing(65) + self.CARRIER, ["unproven-binding"]),
             "under-cap": (listing(64) + self.CARRIER, []),
+            "unicode-over": (unicode_listing(65) + self.CARRIER, ["unproven-binding"]),
+            "unicode-within": (unicode_listing(64) + self.CARRIER, []),
         }
         self.assert_rows(rows, "attr3-r13b-a4-")
 

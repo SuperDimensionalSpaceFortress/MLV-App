@@ -1192,7 +1192,10 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
             # :($true), Out-Null -Verbose:0), so those bind; any other value (a string, or one the scan cannot read) is a binding problem.
             if ($null -ne $value) {
                 $switchValue = Get-GroupedOperand $value
-                $convertible = ($switchValue -is [System.Management.Automation.Language.ConstantExpressionAst] -and $switchValue -isnot [System.Management.Automation.Language.StringConstantExpressionAst]) -or
+                # r13 pass 2 A1: only a constant of a convertible primitive type (IConvertible: int, long, double, decimal...) converts;
+                # a BigInteger literal (1n) is refused by the binder (CannotConvertArgument), so it is a binding problem too.
+                $convertible = ($switchValue -is [System.Management.Automation.Language.ConstantExpressionAst] -and $switchValue -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                                $switchValue.Value -is [System.IConvertible] -and $switchValue.Value -isnot [string]) -or
                                ($switchValue -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $switchValue.Splatted -and
                                 @('true', 'false', 'null') -contains $switchValue.VariablePath.UserPath.ToLowerInvariant())
                 if (-not $convertible) { $result.problem = "-$($parameter.Name) has a switch value the scan cannot read ($($value.Extent.Text))"; return $result }
@@ -3011,6 +3014,16 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
     # does); a wildcard name under its literal head, tail or infix run, where the per-name cap of Get-RouteBucketNodes bounds it (n
     # `Get-Variable -Name 'z*'` no longer sit in the uncapped general list every carrier reads). Any other name keeps the node general.
     $filings = [System.Collections.Generic.List[object]]::new()
+    # r13 pass 2 A6: the width check comes FIRST, before any name can send the command to the general list: a first name the census cannot
+    # file ('Ω*') no longer lets 65+ names skip it and sit in the uncapped general list every carrier reads.
+    $operandCount = 0
+    foreach ($argument in $arguments) { $operandCount += @(Expand-Operands $argument).Count }
+    if ($operandCount -gt $script:routeInfixLimit) {
+        $wide = [System.Collections.Generic.List[object]]::new()
+        $firstLine = ($Command.Extent.Text -split "`n")[0]
+        $wide.Add(@{ wide = "a variable command with more than $($script:routeInfixLimit) name patterns ($($firstLine.Substring(0, [Math]::Min(60, $firstLine.Length))))" })
+        return , $wide
+    }
     foreach ($argument in $arguments) {
         foreach ($operand in @(Expand-Operands $argument)) {
             $constant = Get-ConstantString $operand
@@ -3021,13 +3034,6 @@ function Get-ConstantVariableCommandNames($Command, $Names) {
             if ($null -eq $filing) { return $null }
             $filings.Add($filing)
         }
-    }
-    # r13 pass 1 A4: past the per-name cap of names in ONE command, each name's proof would compare all of them (n carriers x n names):
-    # the command may reach any name instead (fail closed), read once per tree (Get-EngineVariableRoute).
-    if ($filings.Count -gt $script:routeInfixLimit) {
-        $wide = [System.Collections.Generic.List[object]]::new()
-        $wide.Add(@{ wide = "a variable command with more than $($script:routeInfixLimit) name patterns ($(($Command.Extent.Text -split "`n")[0].Substring(0, [Math]::Min(60, ($Command.Extent.Text -split "`n")[0].Length))))" })
-        return , $wide
     }
     return , $filings
 }
@@ -4396,8 +4402,15 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
         # so C:\case\Link\Extractor.psm1 through a junction to C:\case\Real is the module C:\case\Real\Extractor.psm1. A link that does
         # not resolve, or more than 32 of them, binds nothing (fail closed). A hard link is a second NAME of one file, which this
         # spelling-based identity cannot see: two hard-linked names stay two modules (refused as ambiguous, never merged).
+        # r13 pass 2 A4: the last component is OPENED before it is classified, so no record can be swapped in between the check that it is
+        # a plain file and the open (a swap before the open is the record the handle holds, and the caller's second resolution compares it).
+        $opened = $null
+        if ($index -eq $components.Count - 1 -and $Hold -is [ref]) {
+            try { $opened = [IO.FileStream]::new($current, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } catch { return $null }
+        }
         $item = $null
-        try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop } catch { return $null }
+        try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop } catch { if ($null -ne $opened) { $opened.Dispose() }; return $null }
+        if ($null -ne $item.LinkTarget -and $null -ne $opened) { $opened.Dispose(); $opened = $null }
         if ($null -ne $item.LinkTarget) {
             if ($Hops -ge 32) { return $null }
             # r12 (sol r11 pass 13 A9): ONE link per hop (its immediate target), so a chain of 33 links is 33 hops and binds nothing; the
@@ -4411,9 +4424,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
             $rest = @($components | Select-Object -Skip ($index + 1))
             return (Get-PhysicalPath ([IO.Path]::Combine([string[]](@($target.FullName) + $rest))) ($Hops + 1) $Hold)
         }
-        if ($index -eq $components.Count - 1 -and $Hold -is [ref]) {
-            if ($item -isnot [IO.FileInfo]) { return $null }
-            try { $Hold.Value = [IO.FileStream]::new($current, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } catch { return $null }
+        if ($null -ne $opened) {
+            if ($item -isnot [IO.FileInfo]) { $opened.Dispose(); return $null }
+            $Hold.Value = $opened
         }
     }
     return $current
