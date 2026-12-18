@@ -3491,10 +3491,36 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         fn = "\n".join(l for l in fn[:fn.index("\n}\n")].splitlines() if not l.lstrip().startswith("#"))
         self.assertIn("[VenueOutputCopyNative]::CopyNew($Source, $dest, [ref]$err)", fn, "the copy writes only a NEW file, through one native handle")
         native = module[module.index("public static int CopyNew("):]
-        self.assertIn("CreateFileW(tmp, 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)", native, "CREATE_NEW, GENERIC_WRITE | DELETE, no sharing")
+        self.assertIn("CreateFileW(Extended(tmp), 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)", native, "CREATE_NEW, GENERIC_WRITE | DELETE, no sharing")
         self.assertNotIn("ReadAllBytes", native, "streamed, never one whole-file array")
         for banned in ("SetAttributes", "Open-VenueChainOutput", "FileMode]::Open", "FileMode]::Create,", "FileMode]::Truncate", "FileMode]::OpenOrCreate", "Copy-Item"):
             self.assertNotIn(banned, fn, f"the copy never opens or re-attributes an existing file ({banned})")
+
+    def test_poi1_r5_a6_every_native_path_of_the_rename_copy_is_extended_length(self) -> None:
+        """r5 (adversary e4834b37 A6, major): the temporary sibling (+45 characters) went to CreateFileW without the \\\\?\\ prefix (only the rename target had it), so with
+        LongPathsEnabled=0 a destination near MAX_PATH could not be copied. Every path the copy hands to a native call now goes through Extended(). PIN (this host has
+        LongPathsEnabled=1, so the unprefixed create succeeds here and the row cannot go red functionally): no native call of VenueOutputCopyNative takes a raw path, plus
+        a functional copy to a destination whose temporary sibling is longer than MAX_PATH. RED on e4834b37 (CreateFileW(tmp, ...))."""
+        module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = module[module.index("public static class VenueOutputCopyNative {"):]
+        native = native[:native.index("\n'@")]
+        calls = re.findall(r"CreateFileW\((\w+(?:\(\w+\))?),", native)
+        self.assertEqual(calls, ["Extended(tmp)"], f"every created path is extended-length: {calls}")
+        self.assertIn("string target = Extended(destination);", native)
+        # A6's input shape: a 222-character directory and a 256-character destination (the temporary sibling is then 268 characters)
+        base = self.tmp / ".claude-state"
+        deep = base / ("a" * (222 - len(str(base)) - 1))
+        deep.mkdir(parents=True)
+        self.assertEqual(len(str(deep)), 222)
+        src = self.tmp / "src-poi1r5a6.png"
+        src.write_bytes(b"sheet bytes r5 a6")
+        dest = deep / ("s" * (256 - 222 - 1 - 4) + ".png")
+        self.assertEqual(len(str(dest)), 256)
+        self.assertGreater(len(str(deep / (".dvcopy-" + "0" * 32 + ".part"))), 260)
+        proc = run_pwsh(["-Command", f"$m = Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -PassThru; & $m {{ Initialize-VenueOutputCopyNative }}; $e = $null; "
+                         f"[VenueOutputCopyNative]::CopyNew('{src}', '{dest}', [ref]$e); [string]$e"])
+        self.assertEqual(proc.stdout.strip().splitlines()[0], "0", proc.stdout + proc.stderr)
+        self.assertEqual(dest.read_bytes(), b"sheet bytes r5 a6")
 
     def test_poi1_r2_a6_a_directory_at_the_copy_name_receives_the_copy_inside_it(self) -> None:
         """r2 (adversary 3be107bf A6, major): Copy-Item -Force copied into a directory that sat at the copy name, and r1's handle open refused it (UNRESOLVED). The rename copy

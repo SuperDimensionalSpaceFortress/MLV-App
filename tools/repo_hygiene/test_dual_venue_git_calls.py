@@ -441,6 +441,38 @@ class GitCallsAreBoundedTests(unittest.TestCase):
         self.assertEqual(len(control_spawns), 1, control)
 
     @unittest.skipUnless(sys.platform == "win32", "the suspended start is Windows only")
+    def test_a_contained_git_dies_with_its_process_even_when_no_cleanup_runs(self) -> None:
+        # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r5 (adversary e4834b37 A4, major): the process exits (here: inside the start gate) while its git child is created
+        # and still suspended, so no cleanup of this call runs. Measured on e4834b37's r4 wall-step row: two such children (cmd.exe running a git.cmd shim) stayed
+        # SUSPENDED in no job, forever, holding the test's stdout pipe (the pytest hang of r4 and r5). With DvRequireSuspendedStart the child joins the call's job at
+        # once and the job is KILL_ON_JOB_CLOSE, so the process exit ends it. Control: without the requirement (the default path, assignment after the gate) the same
+        # exit leaves the child alive, so the row is not vacuous. RED on e4002168: the required case leaves it alive too.
+        repo = self.make_repo()
+        results = {}
+        for label, require in (("required", "$true"), ("control", "$false")):
+            pid_file = Path(tempfile.mkdtemp(prefix="dve-a4-")) / "pid.txt"
+            self.addCleanup(shutil.rmtree, pid_file.parent, True)
+            body = ("& (Get-Module DualVenueRunner) {\n"
+                    f"$script:DvRequireSuspendedStart = {require}\n"
+                    f"$script:DvStartGate = {{ [IO.File]::WriteAllText('{pid_file}', [string]$proc.Id); [Environment]::Exit(0) }}\n"
+                    f"$null = Invoke-DvGit -RepoRoot '{repo}' -GitArgs @('rev-parse', '--is-inside-work-tree')\n"
+                    "}\n")
+            # (no pipes: a surviving child inherits every inheritable handle, and a captured stdout would then never reach EOF)
+            subprocess.run([PWSH, *PWSH_ARGS, "-Command", _import(body)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, stdin=subprocess.DEVNULL)
+            child = int(pid_file.read_text(encoding="utf-8"))
+            deadline = time.monotonic() + 5
+            alive = True
+            while alive and time.monotonic() < deadline:
+                alive = subprocess.run(["tasklist", "/FI", f"PID eq {child}", "/NH"], capture_output=True, text=True).stdout.find(str(child)) >= 0
+                if alive:
+                    time.sleep(0.25)
+            if alive:
+                subprocess.run(["taskkill", "/F", "/PID", str(child)], capture_output=True)
+            results[label] = alive
+        self.assertTrue(results["control"], "control: on the default path a child created before the exit survives it (the row's input is real)")
+        self.assertFalse(results["required"], "a contained git never outlives its process, even when no cleanup runs")
+
+    @unittest.skipUnless(sys.platform == "win32", "the suspended start is Windows only")
     def test_a_failed_resume_is_a_typed_refusal_and_no_second_git_starts(self) -> None:
         # I1: ResumeThread's return was dropped; 0xFFFFFFFF means the thread was never resumed and the call then waited out the whole bound.
         started = time.monotonic()

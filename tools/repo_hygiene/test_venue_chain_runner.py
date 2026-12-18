@@ -1456,6 +1456,49 @@ class VenueChainRunnerTests(unittest.TestCase):
         out = self._poi1_r2_a8_sweep(mod)
         self.assertTrue(out["bad"], "the whole-interval mutant must fail at least one sweep point")
 
+    def test_poi1_r5_a2_no_slice_starts_on_a_room_sample_taken_before_the_not_done_check_sweep(self) -> None:
+        """r5 (adversary e4834b37 A2, major) -- TIMING_SWEEP: Wait-VenueSliced sampled the room, then asked & $IsDone, then waited a slice on the OLD sample, so when the
+        not-done check itself took time across the end a slice still started after it. The room is now read again after the not-done observation. Driven by a FAKE clock
+        (no real sleep): end (cap) 0..1000 ms in 25 ms steps x the time one not-done check costs 0..1200 ms in 25 ms steps x slice 25/100 ms. Every point: no wait
+        starts at or after the end, and no wait reaches past it. RED on e4834b37 (A2's input LeftMs 1000, an IsDone that crosses the end, slice 100, fails)."""
+        out = self._poi1_r5_a2_sweep(DV / "VenueLegSpecPreflight.psm1")
+        self.assertEqual(out["bad"], [], "no slice may start on a stale room sample")
+        self.assertEqual(out["points"], 41 * 49 * 2)
+
+    def _poi1_r5_a2_sweep(self, mod: Path) -> dict:
+        body = (
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; "
+            "foreach ($slice in @(25, 100)) { for ($cost = 0; $cost -le 1200; $cost += 25) { for ($cap = 0; $cap -le 1000; $cap += 25) { "
+            "  $points++; $st = @{ t = 0L; late = '' }; "
+            "  $left = { [long]$cap - $st.t }; "
+            "  $isDone = { $st.t += [long]$cost; $false }; "
+            "  $wait = { param($ms) if ($st.t -ge $cap -or $st.t + [long]$ms -gt $cap) { $st.late = \"wait $ms at t=$($st.t)\" }; $st.t += [Math]::Max(1L, [long]$ms); $false }; "
+            "  $ok = Wait-VenueSliced -IsDone $isDone -WaitMs $wait -LeftMs $left -SliceMs $slice; "
+            "  if ([bool]$ok -or $st.late) { $bad.Add(\"slice=$slice cost=$cost cap=$cap ok=$ok $($st.late)\") } "
+            "} } }; "
+            "ConvertTo-Json -Compress -Depth 3 -InputObject @{ points = $points; bad = @($bad | Select-Object -First 20) }")
+        script = f"$ErrorActionPreference='Stop'; Import-Module '{mod}' -DisableNameChecking; " + body
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_poi1_r5_a2_the_start_gate_refuses_a_git_after_the_callers_end(self) -> None:
+        """r5 (adversary e4834b37 A2, major): the start gate checked only the stopped flag, so a worker that reached its git after the caller's end (the caller descheduled
+        before it could mark the handle stopped) still ran it. The kill handle now carries the caller's end (its stopwatch, cap and -NotAfterUtc ticks) and the gate refuses
+        a git past it while the git is still suspended; and the room is read again right before BeginInvoke. PIN (the descheduling cannot be forced from a fixture)."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("proc = $null; sw = $sw; capMs = $capMs; na = $na }", text)
+        worker = text[text.index("[void]$worker.AddScript(@'\n"):]
+        worker = worker[:worker.index("\n'@)")]
+        stopped = worker.index("if ($k['stopped'])")
+        expired = worker.index("if ($k['sw'].ElapsedMilliseconds -ge [long]$k['capMs'] -or ([long]$k['na'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge [long]$k['na']))")
+        assign = worker.index("AssignProcessToJobObject($k['job'], $proc.Handle)")
+        self.assertLess(stopped, expired)
+        self.assertLess(expired, assign, "the end is checked before the git joins the kill job (it is still suspended)")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        begin = fn.index("$async = $worker.BeginInvoke()")
+        self.assertIn("if ((& $leftMs) -le 0) { $worker.Dispose(); return (& $answer 'TIMEOUT' '') }", fn[begin - 200:begin])
+
     def _poi1_r2_a8_sweep(self, mod: Path) -> dict:
         body = (
             "$bad = [Collections.Generic.List[string]]::new(); $points = 0; "
@@ -1676,10 +1719,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         trace = self.case / "trace-poi1r5a8.txt"
         script = (f"$ErrorActionPreference='Stop'; Import-Module '{DV / 'DualVenueRunner.psm1'}' -DisableNameChecking; $env:GIT_TRACE = '{trace}'; "
                   f"$g = Get-DvGitFirstLine -RepoRoot '{repo}' -GitArgs @('rev-parse', '--is-inside-work-tree'); "
-                  "ConvertTo-Json -Compress -InputObject @([int]$g.exitCode, [string]$g.line)")
+                  f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  "$psi = [Diagnostics.ProcessStartInfo]::new('git'); $psi.Environment['GIT_TRACE'] = 'x'; $psi.Environment['GIT_REDIRECT_STDOUT'] = 'y'; "
+                  "$o = @(Set-VenueGitTraceOff $psi.Environment); "
+                  "ConvertTo-Json -Compress -InputObject @([int]$g.exitCode, [string]$g.line, [int]$o.Count, [bool]$psi.Environment.ContainsKey('GIT_TRACE'), [bool]$psi.Environment.ContainsKey('GIT_REDIRECT_STDOUT'))")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120, env=self.env())
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), [0, "true"], r.stdout)
+        # (the third value: scrubbing a ProcessStartInfo block writes NOTHING to the pipeline; Dictionary.Remove's bool once leaked out and made the baseline's
+        # Invoke-BoundedFetch return a value its caller read as a fetch kill record -- test_venue_baseline.py test_a_fetch_that_returns_in_time_is_run_once_*)
+        self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), [0, "true", 0, False, False], r.stdout)
         self.assertFalse(trace.exists(), "the git's own environment carries no GIT_TRACE")
 
     def test_poi1_r5_a3_the_discovery_worker_refuses_an_uncontained_git_start(self) -> None:

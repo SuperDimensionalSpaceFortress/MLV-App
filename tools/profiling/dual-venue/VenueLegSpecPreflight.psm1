@@ -396,9 +396,16 @@ public static class VenueOutputCopyNative {
         try { Marshal.Copy(data, 0, buf, data.Length); return SetFileInformationByHandle(h, cls, buf, (uint)data.Length) ? 0 : Marshal.GetLastWin32Error(); }
         finally { Marshal.FreeHGlobal(buf); }
     }
+    // r5 (adversary e4834b37 A6): the extended-length form of a full path, for EVERY path handed to the native calls (the new copy's CreateFileW too, not only the rename):
+    // the temporary sibling is 45 characters longer than the name it replaces, so near MAX_PATH with LongPathsEnabled=0 it could not be created without the prefix
+    static string Extended(string path) {
+        string target = Path.GetFullPath(path);
+        if (!target.StartsWith(@"\\")) { return @"\\?\" + target; }
+        if (!target.StartsWith(@"\\?\") && !target.StartsWith(@"\\.\")) { return @"\\?\UNC\" + target.Substring(2); }
+        return target;
+    }
     static int RenameHandle(SafeFileHandle h, string destination, int cls, int flags) {
-        string target = Path.GetFullPath(destination);
-        if (!target.StartsWith(@"\\")) { target = @"\\?\" + target; } else if (!target.StartsWith(@"\\?\") && !target.StartsWith(@"\\.\")) { target = @"\\?\UNC\" + target.Substring(2); }
+        string target = Extended(destination);
         byte[] name = Encoding.Unicode.GetBytes(target);
         int lenOff = IntPtr.Size * 2;                   // Flags (or the BOOLEAN ReplaceIfExists), then RootDirectory (NULL), aligned to a pointer
         byte[] data = new byte[lenOff + 4 + name.Length + 2];
@@ -420,7 +427,7 @@ public static class VenueOutputCopyNative {
             catch (Exception e) { try { File.Delete(tmp); } catch (Exception) { } error = e.Message; return 1; }
         }
         // GENERIC_WRITE | DELETE, share none, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
-        using (SafeFileHandle h = CreateFileW(tmp, 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)) {
+        using (SafeFileHandle h = CreateFileW(Extended(tmp), 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)) {
             if (h.IsInvalid) { int c = Marshal.GetLastWin32Error(); error = "the new copy could not be created (error " + c + ")"; return c == 0 ? 1 : c; }
             bool placed = false;
             try {
@@ -779,7 +786,8 @@ function Set-VenueGitTraceOff([System.Collections.IDictionary]$Environment) {
         foreach ($k in $script:VenueGitTraceOff) { [Environment]::SetEnvironmentVariable($k, '0') }
         return
     }
-    foreach ($k in @($Environment.Keys)) { if (Test-VenueGitFileTargetName ([string]$k)) { $Environment.Remove($k) } }
+    # r5: [void], because a ProcessStartInfo.Environment is a Dictionary whose Remove returns a bool, which would otherwise become this function's output
+    foreach ($k in @($Environment.Keys)) { if (Test-VenueGitFileTargetName ([string]$k)) { [void]$Environment.Remove($k) } }
     foreach ($k in $script:VenueGitTraceOff) { $Environment[$k] = '0' }
 }
 # Imported by the venue chain and the lease batch before either starts any git or child: so neither their own git calls (VenueChain.psm1 Get-VenueMainRoot) nor any leg,
@@ -799,6 +807,9 @@ function Wait-VenueSliced {
         $l = [long](& $LeftMs)
         if ($l -le 0) { return $false }
         if (& $IsDone) { return ([long](& $LeftMs) -gt 0) }
+        # r5 (adversary e4834b37 A2): the room is read AGAIN after the not-done observation, so no slice starts on the sample taken before it (& $IsDone can take time)
+        $l = [long](& $LeftMs)
+        if ($l -le 0) { return $false }
         [void](& $WaitMs ([int][Math]::Min($slice, $l)))
     }
 }
@@ -890,9 +901,14 @@ function Get-VenueLegDefaultStripDir {
         # r4 fix iteration (adversary 22f3ecc5 A1): made BEFORE the room is read for the last time (a cold Get-DvJobNative costs ~45 ms), so no worker starts on a stale room
         # r4 fix iteration (adversary 22f3ecc5 A2): on Windows a kill job that could not be created is UNKNOWN (fail closed): a discovery git is never started uncontained
         $native = & (Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function).Module { Get-DvJobNative }
-        $kill = @{ stopped = $false; job = [IntPtr]::Zero; native = $native; proc = $null }
+        # r5 (adversary e4834b37 A2): the kill handle also carries the caller's END (the stopwatch and cap of the relative bound, the -NotAfterUtc ticks), which the start
+        # gate checks itself: a worker that reaches its git after the end (the caller descheduled before it could mark the handle stopped) never runs it
+        $kill = @{ stopped = $false; job = [IntPtr]::Zero; native = $native; proc = $null; sw = $sw; capMs = $capMs; na = $na }
         if ($null -ne $native) { $kill['job'] = $native::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero) }
         if ($IsWindows -and $kill['job'] -eq [IntPtr]::Zero) { return (& $answer 'UNKNOWN' '') }
+        # r5 (adversary e4834b37 A4): the kill job is KILL_ON_JOB_CLOSE, so closing it (Stop-VenueDiscoveryGit, on every path) ends every member even when the terminate
+        # call fails, and so does this process exiting with the job still open; a job that cannot be made so is UNKNOWN (fail closed)
+        if ($kill['job'] -ne [IntPtr]::Zero -and -not (& (Get-Command -Name Test-DvLocalReceiptRoot -CommandType Function).Module { param($N, $J) Set-DvJobKillOnClose -Native $N -Job $J } $native $kill['job'])) { return (& $answer 'UNKNOWN' '') }
         $room = [long](& $leftMs)
         if ($room -le 0) { return (& $answer 'TIMEOUT' '') }
         $worker = [powershell]::Create()
@@ -921,6 +937,8 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
         # r5 (adversary e4834b37 A3): with the caller's kill job held, the git may only start suspended inside Invoke-DvGit's job (the Process.Start fallback runs it
         # before the start gate below can join it to the kill job): a fallback is DV_GIT_START_UNCONTAINED, read as UNKNOWN (fail closed)
         $script:DvRequireSuspendedStart = ($VenueDiscoveryKill['job'] -ne [IntPtr]::Zero)
+        # r5 (adversary e4834b37 A3/A4): the caller's lock is held from before the git is created until it is in the caller's kill job (Start-DvGitInJob)
+        if ($script:DvRequireSuspendedStart) { $script:DvCreateLock = $VenueDiscoveryKill }
         # r4 (adversary 1e878d90 A3): the runner's start gate runs once git exists (Start-DvGitInJob: still suspended, before its own job; the Process.Start path: just
         # started). It reads $proc and $VenueDiscoveryKill from its callers' scopes in this module instance, joins the git to the CALLER's kill job under the caller's lock,
         # and kills it at once when the caller has already answered (a throw there is a typed start failure, and the runner terminates the child with its job).
@@ -929,6 +947,8 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
             [Threading.Monitor]::Enter($k)
             try {
                 if ($k['stopped']) { try { $proc.Kill($true) } catch { $null = $_ }; throw 'DISCOVERY_ABANDONED the caller answered before this git started' }
+                # r5 (adversary e4834b37 A2): the caller's end, read here (the git is still suspended), so an expired discovery never runs a git
+                if ($k['sw'].ElapsedMilliseconds -ge [long]$k['capMs'] -or ([long]$k['na'] -gt 0 -and [DateTime]::UtcNow.Ticks -ge [long]$k['na'])) { try { $proc.Kill($true) } catch { $null = $_ }; throw 'DISCOVERY_EXPIRED the caller''s end passed before this git started' }
                 $kn = $k['native']
                 if ($k['job'] -ne [IntPtr]::Zero -and -not $kn::AssignProcessToJobObject($k['job'], $proc.Handle)) { try { $proc.Kill($true) } catch { $null = $_ }; throw 'the git could not join the caller''s kill job' }
                 $k['proc'] = $proc
@@ -950,6 +970,8 @@ $cert = [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $shares)
 if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert) 'sheets')) } else { 'UNKNOWN|' }
 '@)
         [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument([byte[]]$tr.bytes).AddArgument($room).AddArgument($kill)
+        # r5 (adversary e4834b37 A2): the room is read once more right before the worker starts (the setup above takes time)
+        if ((& $leftMs) -le 0) { $worker.Dispose(); return (& $answer 'TIMEOUT' '') }
         $async = $worker.BeginInvoke()
         $inTime = Wait-VenueSliced -IsDone { $async.IsCompleted } -WaitMs { param($ms) $async.AsyncWaitHandle.WaitOne($ms) } -LeftMs $leftMs
         if (-not $inTime) { Stop-VenueDiscoveryGit $kill; $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
