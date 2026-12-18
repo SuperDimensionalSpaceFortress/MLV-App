@@ -2267,7 +2267,9 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
             if not self._closed:
                 self._children.append(p)
                 return
-        stop_children([p])
+        problems = stop_children([p])
+        if problems:   # adversary 97fbcc38 A4: a late child that could not be stopped is reported to whoever is still waiting on the launch, never discarded
+            raise AssertionError(f"a child started after tearDown could not be stopped: {problems}")
 
     def sleeper(self) -> subprocess.Popen:
         # r8: a live process of its own for a ticket owner that is not the scenario's pwsh (the same helper as VenueClaimFifoTests.sleeper)
@@ -2653,7 +2655,8 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         "public static class FifoRaceLook {\n"
         "    public static int Exists(string path, double msLeft) {\n"
         "        if (!(msLeft > 0)) { return -1; }\n"
-        "        var t = System.Threading.Tasks.Task.Run(() => System.IO.File.Exists(path));\n"
+        "        var sw = System.Diagnostics.Stopwatch.StartNew();   // adversary 97fbcc38 A3: a delegate the pool starts late never starts its look past the deadline\n"
+        "        var t = System.Threading.Tasks.Task.Run(() => sw.Elapsed.TotalMilliseconds < msLeft && System.IO.File.Exists(path));\n"
         "        return t.Wait(System.TimeSpan.FromMilliseconds(System.Math.Min(msLeft, 3600000.0))) ? (t.Result ? 1 : 0) : -1;\n"
         "    }\n"
         "}\n"
@@ -2905,9 +2908,9 @@ $res | ConvertTo-Json -Compress -Depth 5
         "remove-venueticketfile": "D3E5D2AB5F0B8327", "request-venueclaim": "C0F8C2EC28E988D9", "resolve-venuenow": "8C22BF2A2EF5B31D",
         "select-venuehead": "28E1E578443C3EC1", "test-venueadoptedbyname": "8CA037859DCB5396", "test-venueownticketrow": "44E7E982EDFACDCB",
         "test-venueticketphaseready": "8BBBEBA8CE70027D", "update-venueticket": "DE873FB6D4552663", "write-venueticketatomic": "F73101C5E355A0F1",
-        "<top level>": "341EEB6FF77E9CDD",
+        "<top level>": "5F837A952BB5343D",
     }
-    REVIEWED_RACE_CLOSURE_SHA256 = "B304657344F03F982EB044659C5F1C17A58DF6EAF38C2CFF88AADC6AC940D8F1"
+    REVIEWED_RACE_CLOSURE_SHA256 = "F6C4CEAB97DF0611607B8F0576FC97E86043BA59D439A54E2070EAA2CC4AF187"
     CLOSURE_PROBE = r"""
 $bytes = [IO.File]::ReadAllBytes(@@FILE@@); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
@@ -2947,10 +2950,24 @@ foreach ($block in $ast.BeginBlock, $ast.ProcessBlock, $ast.EndBlock, $ast.Dynam
     if ($null -eq $block) { continue }
     foreach ($s in $block.Statements) {
         if (& $isFn $s) { continue }
-        if ($s -is [System.Management.Automation.Language.PipelineAst] -and $s.PipelineElements.Count -eq 1 -and (& $isCmd $s.PipelineElements[0]) -and $s.PipelineElements[0].InvocationOperator -eq 'Unknown' -and [string]$s.PipelineElements[0].GetCommandName() -ceq 'Export-ModuleMember') { continue }
+        # adversary 97fbcc38 A1/A2: a statement is left out ONLY when it can run nothing: every node of it is of an inert kind (an ALLOWLIST of node types, so a $(...) in an
+        # export list or an assignment nested in an assignment is never inert). (1) Export-ModuleMember -Function <bare names>; (2) $Venue<Name> = <literal> (a constant, a
+        # single-quoted string, $null/$true/$false, or an array of those), for a name no pinned function names (a preference variable such as $ErrorActionPreference or $OFS
+        # changes the pinned code's behaviour, so only the module's own Venue* names qualify).
+        $nodes = @($s.FindAll({ param($a) $true }, $true))
+        $kinds = @($nodes | ForEach-Object { $_.GetType().Name } | Sort-Object -Unique)
+        if ($s -is [System.Management.Automation.Language.PipelineAst] -and $s.PipelineElements.Count -eq 1 -and (& $isCmd $s.PipelineElements[0]) -and $s.PipelineElements[0].InvocationOperator -eq 'Unknown' -and
+            [string]$s.PipelineElements[0].GetCommandName() -ceq 'Export-ModuleMember' -and @($kinds | Where-Object { $_ -notin 'PipelineAst', 'CommandAst', 'CommandParameterAst', 'StringConstantExpressionAst', 'ArrayLiteralAst' }).Count -eq 0 -and
+            @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -cne 'Function' }).Count -eq 0 -and
+            @($nodes | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -ne 'BareWord' }).Count -eq 0) { continue }
         if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Operator -eq 'Equals' -and $s.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
-            -not $names.Contains(($s.Left.VariablePath.UserPath -replace '^(script|global|local|private):', '')) -and
-            @($s.Right.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -or $a -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)).Count -eq 0) { continue }
+            ($s.Left.VariablePath.UserPath -replace '^script:', '') -match '^Venue[A-Za-z0-9]+$' -and -not $names.Contains(($s.Left.VariablePath.UserPath -replace '^script:', ''))) {
+            $rnodes = @($s.Right.FindAll({ param($a) $true }, $true))
+            $inert = @($rnodes | Where-Object { $_.GetType().Name -notin 'CommandExpressionAst', 'PipelineAst', 'StatementBlockAst', 'ArrayExpressionAst', 'ArrayLiteralAst', 'ConstantExpressionAst', 'StringConstantExpressionAst', 'VariableExpressionAst' }).Count -eq 0 -and
+                      @($rnodes | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.VariablePath.UserPath -notin 'null', 'true', 'false' }).Count -eq 0 -and
+                      @($rnodes | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $_.StringConstantType -notin 'SingleQuoted', 'SingleQuotedHereString' }).Count -eq 0
+            if ($inert) { continue }
+        }
         $top.Add((Get-Code $s.Extent.StartOffset $s.Extent.EndOffset))
     }
 }
@@ -3272,6 +3289,11 @@ $res | ConvertTo-Json -Compress -Depth 5
             "A04 a duplicated claim attempt outside the counted seam": (src.replace(attempt_fn.group(0), attempt_fn.group(0) + "\n" + dup).replace(
                 attempt_call.group(0), f"{attempt_call.group(1)}$pre = Invoke-VenueClaimPreflightAttempt @attemptArgs\n{attempt_call.group(1)}if ($pre.granted) {{ [void](Release-VenueClaim -Venue $Venue -Nonce $pre.claim.nonce -ClaimDir $ClaimDir) }}\n" + attempt_call.group(0)), "request-venueclaim"),
             "a top-level alias that shadows a command the pinned code runs": (src + "\nSet-Alias -Name ConvertFrom-Json -Value Get-Date\n", "<top level>"),
+            # adversary 97fbcc38 A1/A2, the findings' own inputs: code inside an export list, and an assignment nested in an excluded-looking one
+            "97fbcc38 A1 code run inside the Export-ModuleMember list": (src + "\nExport-ModuleMember -Function $([IO.File]::WriteAllText((Join-Path $PSScriptRoot 'unreviewed.txt'), 'ran'); '*')\n", "<top level>"),
+            "97fbcc38 A2 a pinned variable set inside another assignment": (src + "\n$fifoUnused = ($script:TicketSchema = 'mlv-app/venue-ticket/not-reviewed')\n", "<top level>"),
+            "97fbcc38 A2 (sibling) the same inside a Venue* assignment": (src + "\n$script:VenueFifoUnused = @(($script:TicketSchema = 'x'))\n", "<top level>"),
+            "97fbcc38 A2 (sibling) a preference variable the pinned code obeys": (src + "\n$script:ErrorActionPreference = 'SilentlyContinue'\n", "<top level>"),
         }
         for name, (mut, changed) in mutants.items():
             with self.subTest(name):
@@ -3279,6 +3301,11 @@ $res | ConvertTo-Json -Compress -Depth 5
                 with self.assertRaises(AssertionError, msg=f"the closure pin accepted: {name}") as cm:
                     self.pin_race_closure(mut)
                 self.assertIn(changed, str(cm.exception))
+        # and what the pin leaves out stays out: a new exported name and a new inert Venue* test seam (the module's usual top-level churn) keep the shipped fingerprint
+        export = re.search(r"(?m)^Export-ModuleMember -Function ", src)
+        self.assertIsNotNone(export, "anchor moved: the module's Export-ModuleMember line")
+        benign = src.replace(export.group(0), export.group(0) + "Get-VenueFifoNotPinned, ", 1) + "\n$script:VenueTestFifoSeamMs = 0\n$script:VenueFifoNote = @('a', 'b', $null)\n"
+        self.assertEqual(self.pin_race_closure(benign)["digest"], self.REVIEWED_RACE_CLOSURE_SHA256)
         # the import-time half: a command the pinned code names that resolves to anything but its built-in cmdlet (here a global alias set before the import) fails the child
         resolve = self.resolve_check(shipped)
         ok = self.ps(resolve + "[pscustomobject]@{ ok = $true } | ConvertTo-Json -Compress")
@@ -3359,6 +3386,27 @@ $res | ConvertTo-Json -Compress -Depth 5
                 self._closed = False
             self._children = saved
         self.assertTrue(late_child.killed, "a child owned after tearDown was left running")
+        # adversary 97fbcc38 A4: a late child whose kill is refused and that stays alive is REPORTED, never discarded
+        class Unkillable:
+            pid = 11
+            def poll(self):
+                return None
+            def kill(self) -> None:
+                raise PermissionError("access denied")
+            def wait(self, timeout=None) -> int:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+        saved = self._children
+        self._children = []
+        with self._own_lock:
+            self._closed = True
+        try:
+            with self.assertRaises(AssertionError) as cm:
+                self.own(Unkillable())
+        finally:
+            with self._own_lock:
+                self._closed = False
+            self._children = saved
+        self.assertIn("pid 11: kill failed", str(cm.exception))
         # A09: a kill that takes 45 s and a child alive throughout: the teardown returns at 30 s; and a second teardown of the same list opens no second bound
         now = [0.0]
         class Slow:
