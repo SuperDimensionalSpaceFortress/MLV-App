@@ -535,7 +535,9 @@ if (-not $planDeadlineHit) {
     foreach ($sdV in $suppDecision.Values) { if ($sdV.eligible) { $suppAnyEligible = $true } }   # (r10 pass 22 A3: the judged entries; an unjudged plan has none)
     # r13 (adversary pass 27 A3 on acaa53cd): the floor is judged again HERE, at the census: the planning sample came before the decision work, so a census that ran with
     # 59 s left still listed ultra-magnus's claim off a 60 s answer. An eligible entry the census leaves out is never launched (Invoke-SupplementaryCore: NOT_CENSUSED).
-    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
+    # (r13: and the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
+    # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
+    $suppPossible = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
         [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
     if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
