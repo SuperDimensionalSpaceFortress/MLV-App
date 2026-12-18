@@ -63,7 +63,8 @@ public static class VenueLegSpecNative {
         // r9 fix 1 (adversary a4991426 A3): a TIMEOUT that the WALL end alone ended (the cap not yet run out when it was first seen) is answered 3, so the caller names the
         // end this read actually saw even if the wall clock is stepped back before the caller looks
         int rc = b.Over() ? 2 : ReadBounded(path, delayMs, b, out bytes, out error, out identity);
-        return (rc == 2 && b.WallFirst) ? 3 : rc;
+        // r10 fix 2 (adversary 7ca9d1da A2): 2 is now a cap end this read saw FIRST (the loader latches it), and 4 an end with no certain order (the loader's projection)
+        return rc != 2 ? rc : (b.WallFirst ? 3 : (b.CapFirst ? 2 : 4));
     }
     static int ReadBounded(string path, int delayMs, Bound b, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
@@ -150,7 +151,8 @@ public static class VenueLegSpecNative {
             while (true) {
                 long before = mono();
                 double left = capMs - ElapsedMs(before);
-                if (left <= 0) { expired = true; arm(0); return; }
+                // (r10 fix 2: a cap already over cancels the timer at once; the next look latches it, and names which end came first)
+                if (left <= 0) { arm(0); return; }
                 arm((long)Math.Min((double)int.MaxValue, Math.Ceiling(left)));
                 if (ElapsedMs(mono()) - ElapsedMs(before) <= ArmSlackMs) { return; }
             }
@@ -165,19 +167,31 @@ public static class VenueLegSpecNative {
         // bracket (the wall read is inside it), so a look that answers not-over saw neither end passed as of its last read. Every look LATCHES what it saw (expired,
         // and WallFirst), Over and LeftMs alike, so a wall end LeftMs saw is never lost to a wall clock stepped back before the next look (0819556b A2). WallFirst is
         // claimed only when the wall end, placed as LATE as the bracket allows, is still before the cap's end.
+        // r10 fix 2 (adversary 7ca9d1da A1): the wall read lies SOMEWHERE in the bracket, so its end is certainly passed by the last read only when the wall sample is
+        // already past it, and certainly still ahead only when it is more than the whole bracket away. In between the look is RETAKEN (fix 1 moved the sample on by
+        // the whole bracket and so named an end still ahead); each retake is a fresh bracket, and the cap's end, reached as time goes on, ends the retakes at the latest.
+        // (7ca9d1da A2) CapFirst is claimed, like WallFirst, only when the order is certain: the wall end placed as EARLY as the bracket allows is not before the cap's.
+        volatile bool capFirst;
+        public bool CapFirst { get { return capFirst; } }
         double Look() {
-            if (expired) { return 0; }
-            long m1 = mono(); long w = wall(); long m2 = mono();
-            double at = ElapsedMs(m2);
-            double width = at - ElapsedMs(m1);
-            double capLeft = capMs - at;
-            double wallRaw = notAfter > 0 ? (notAfter - w) / (double)TimeSpan.TicksPerMillisecond : double.PositiveInfinity;
-            double wallLeft = wallRaw - width;
-            if (capLeft <= 0 || wallLeft <= 0) {
-                if (wallLeft <= 0 && at + wallRaw < capMs) { wallFirst = true; }
-                expired = true; return 0;
+            while (true) {
+                if (expired) { return 0; }
+                long m1 = mono(); long w = wall(); long m2 = mono();
+                double at = ElapsedMs(m2);
+                double from = ElapsedMs(m1);
+                double width = at - from;
+                double capLeft = capMs - at;
+                double wallRaw = notAfter > 0 ? (notAfter - w) / (double)TimeSpan.TicksPerMillisecond : double.PositiveInfinity;
+                bool wallPast = wallRaw <= 0;
+                bool wallAhead = wallRaw > width;
+                if (capLeft > 0 && !wallPast && !wallAhead) { continue; }
+                if (capLeft <= 0 || wallPast) {
+                    if (wallPast && at + wallRaw < capMs) { wallFirst = true; }
+                    else if (capLeft <= 0 && from + wallRaw >= capMs) { capFirst = true; }
+                    expired = true; return 0;
+                }
+                return Math.Min(capLeft, wallRaw - width);
             }
-            return Math.Min(capLeft, wallLeft);
         }
         public bool Over() { return Look() <= 0; }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
@@ -510,7 +524,8 @@ function Read-VenueLegSpecBytesWithin {
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     # (r9 fix 1, adversary a4991426 A3: end names the end the read saw first: DEADLINE when the absolute end alone ended it (rc 3, -StartTimestamp reads only), TIMEOUT
     # for the cap or both, '' when it was not a timeout; the state of either is TIMEOUT, as before)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+    # (r10 fix 2, adversary 7ca9d1da A2: rc 4, -StartTimestamp reads only, is a TIMEOUT whose end came with no certain order: end BOTH)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE', 'BOTH')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
 function Import-VenueLegSetPlanHostWithin {
@@ -562,7 +577,9 @@ function Import-VenueLegSetPlanHostWithin {
         $state = [string]$read.state; $err = $read.error
         # (r9 fix 1, adversary a4991426 A3: an end the read itself saw first is LATCHED before the gate looks again, so a wall clock stepped back since cannot turn it
         # into the cap's answer; the latch keeps the first reason pushed)
+        # (r10 fix 2, adversary 7ca9d1da A2: and a cap end it saw first is latched TIMEOUT the same way, so a wall moved before the gate's look cannot make it DEADLINE)
         if ($state -ceq 'TIMEOUT' -and [string]$read.end -ceq 'DEADLINE') { & $dvr { param($gG) Close-DvLegSetPlanGate -Gate $gG -Reason 'DEADLINE' } $gate }
+        elseif ($state -ceq 'TIMEOUT' -and [string]$read.end -ceq 'TIMEOUT') { & $dvr { param($gG) Close-DvLegSetPlanGate -Gate $gG -Reason 'TIMEOUT' } $gate }
         $why = & $closedWhy
         # (a read the native bound ended that the gate's look does not see ended -- the wall stepped back since -- is the end the entry projection puts first; latched)
         # (r9 fix 1, adversary a4991426 A3: the end the native read itself saw first is that answer; the projection only when it saw both at one look)
@@ -577,7 +594,11 @@ function Import-VenueLegSetPlanHostWithin {
                 # decoded BOM-detected (UTF-8 default), as a script module file is read
                 $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
                 $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+                # r10 fix 2 (adversary 7ca9d1da A7): an error the host's construction WROTE (non-terminating: it reaches no catch) refuses it too. The session's newest
+                # error record is taken before the construction; any newer one after it is this construction's
+                $errTop = $(if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null })
                 $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
+                if ($global:Error.Count -gt 0 -and -not [object]::ReferenceEquals($global:Error[0], $errTop)) { throw "the module wrote an error while it was built ($([string]$global:Error[0]))" }
                 # r10 (adversary 6c007f2d A4): a host that does not export every command the planner calls is refused HERE, before any publication: an empty or truncated
                 # module published over the earlier host left that host's commands in place for the plan, and this load answered LOADED
                 $hostLacks = @(@($script:VenueLegSetPlanHostCommands) | Where-Object { -not $mod.ExportedFunctions.ContainsKey($_) })

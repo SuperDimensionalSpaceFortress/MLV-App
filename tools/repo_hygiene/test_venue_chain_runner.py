@@ -1471,8 +1471,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
         # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9/r10 restated this pin: still sticky; r10 judges both ends in ONE latching look, as of its last read)
-        self.assertRegex(bound, r"double Look\(\) \{\s*if \(expired\) \{ return 0; \}\s*long m1 = mono\(\); long w = wall\(\); long m2 = mono\(\);")
-        self.assertRegex(bound, r"if \(capLeft <= 0 \|\| wallLeft <= 0\) \{[^}]*\}\s*expired = true; return 0;")
+        self.assertRegex(bound, r"double Look\(\) \{\s*while \(true\) \{\s*if \(expired\) \{ return 0; \}\s*long m1 = mono\(\); long w = wall\(\); long m2 = mono\(\);")
+        self.assertRegex(bound, r"if \(capLeft <= 0 \|\| wallPast\) \{[\s\S]{0,300}?expired = true; return 0;")
         self.assertRegex(bound, r"public bool Over\(\) \{ return Look\(\) <= 0; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ Over\(\); expired = true; return false; \}")
 

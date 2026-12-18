@@ -733,7 +733,8 @@ if ($PreferQuietWindows -and -not $planDeadlineHit) {
 }
 # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 fix 3, adversary 57dd17e4 A5: the claim path on this DIAGNOSTIC line never throws, so a deadline-ended plan with a claim directory on a
 # missing drive still reaches its terminal, CHAIN_RESULT exit 3; the claim itself is resolved where it is taken)
-$claimForStart = try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { "<unresolvable: $($_.Exception.Message -replace '\s+', ' ')>" }
+# (r10 fix 2, adversary 7ca9d1da A5: and a plan the deadline ended does not resolve it at all: the default claim root is a git lookup that can stall past the deadline)
+$claimForStart = $(if ($planDeadlineHit) { '<not resolved: the deadline ended the plan>' } else { try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { "<unresolvable: $($_.Exception.Message -replace '\s+', ' ')>" } })
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$claimForStart deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
 if ($legSetUnplanned) {
