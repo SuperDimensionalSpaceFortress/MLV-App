@@ -81,6 +81,7 @@ $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking   # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2: Lock-VenueChainOutputName (the transcript copy's name pin)
 
 $StandardLegs = @('legs\m16-1243-look.json', 'legs\m16-1243-display-fullscreen-s1.json')
 $StandardBackends = @('cuda', 'cpu')
@@ -98,10 +99,13 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     # A refusal before any leg ran: one typed line, one result line, the exit code of the table above.
     $code = [int]$ExitCodes[$Reason]
     Out-Line "BASELINE_EXIT code=$code reason=$Reason detail=$Detail"
+    $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
     if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
-        $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
         try { [IO.File]::WriteAllText((Join-Path $script:RunDirResolved 'baseline-result.json'), ($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
     }
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A7): the "one result line" of this refusal is on STDOUT too, as the run's own BASELINE_RESULT is, so a refusal whose
+    # baseline-result.json cannot be written (a directory at that name, a RunDir not made yet) still hands its caller the typed result
+    Out-Line ('BASELINE_RESULT=' + ($r | ConvertTo-Json -Compress -Depth 6))
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
     Complete-VenueProcess -ExitCode $code
     exit $code
@@ -113,8 +117,13 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
-    if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))) {
+    $answered = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
+    # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
+    if ($answered -and $sw.Elapsed.TotalSeconds -gt $Sec) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "answered after the $Sec s cap" } }
+    if (-not $answered) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
@@ -275,12 +284,21 @@ $script:RunDirResolved = $RunDir
 # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10, this script's sibling): each chain's transcript (<RunDir>\chain-<backend>.out.txt) is written AFTER that
 # chain ran, by a throwing WriteAllText, so a directory (or link or device) at that name lost every row and BASELINE_RESULT once the chain had run. It is refused here, before any
 # chain, hub-load sample or venue read (a -Fetch git child of the planning step above may already have run): absent or a regular file only. One made later costs only the copy.
-foreach ($b in $StandardBackends) {
-    $tp = Join-Path $RunDir "chain-$b.out.txt"
-    $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch { 'unreadable' }
-    $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
-    if ($tk) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$tp kind=$tk (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
-}
+# r2 (r1 pass 3 A6 sibling): the kinds are read on the bounded worker (Invoke-Bounded: what is left before the deadline, 30 s cap), so a -RunDir share that stalls here never
+# holds the run unseen; a read that did not answer is the same typed refusal (kind=unanswered), never a guess.
+$tkSec = [int][Math]::Max(1.0, [Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
+$tkRead = Invoke-Bounded {
+    param([string]$Dir, [string[]]$Backends)
+    @(foreach ($b in $Backends) {
+        $tp = Join-Path $Dir "chain-$b.out.txt"
+        $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
+        $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+        if ($tk) { "path=$tp kind=$tk" }
+    }) -join "`n"
+} @($RunDir, [string[]]$StandardBackends) $tkSec
+if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
+$tkFirst = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ }) | Select-Object -First 1
+if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
 $hubStart = Get-HubLoad
 Out-Line "BASELINE_START venue=$Venue sourceCommit=$commit runDir=$RunDir deadlineUtc=$($deadline.ToString('o')) hubLoadStart=$($hubStart | ConvertTo-Json -Compress)"
 
@@ -343,8 +361,17 @@ function Invoke-BoundedChain([string]$Backend) {
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (adversary A10): the operator's copy is best-effort; the result below is read from the captured stdout, so a name that became a
     # directory (or a read-only file) after the preflight never costs this chain's rows, the earlier chain's rows or BASELINE_RESULT
-    try { [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })) }
+    # r2 (r1 pass 3 A2 sibling): the name is PINNED for the write (Lock-VenueChainOutputName: opened as itself, never followed, held without delete sharing), so a link put at
+    # chain-<backend>.out.txt during the chain is refused and never written through (its target keeps its bytes); a link on the way to it (a junctioned -RunDir) keeps the base write
+    $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
+    $tPin = try { Lock-VenueChainOutputName -Path $tPath } catch { [pscustomobject]@{ state = 'FAILED'; reason = $_.Exception.Message; pin = $null } }
+    $tLinkOnTheWay = ($tPin.state -ceq 'REFUSED' -and $tPin.reason -like '*is reached through a link*')
+    try {
+        if ($tPin.state -ceq 'PINNED' -or $tPin.state -ceq 'NOPIN' -or $tLinkOnTheWay) { [IO.File]::WriteAllText($tPath, $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })) }
+        else { throw "the name is not a regular file it can write: $($tPin.reason)" }
+    }
     catch { try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
+    finally { if ($tPin.pin) { $tPin.pin.Dispose() } }
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err

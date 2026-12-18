@@ -853,6 +853,111 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertFalse(self.claim_path.exists(), "the claim was not released")
                 self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the open truncated or wrote the link's target")
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 adversary pass 3, adversary-146ca49b.json)
+    def test_tdr2_a1_a_run_time_refusal_survives_a_chain_log_that_fails_at_its_event_line(self) -> None:
+        """r1 pass 3 A1: a run-time transcript refusal (a directory made at the under-claim transcript name after the preflight) set the stop state only AFTER its QUIET event
+        line, so a chain log that could not take that line threw: no CHAIN_STOP, no CHAIN_RESULT. The chain log's failure is injected at exactly that line (and every later one):
+        the typed stop, the claim release and CHAIN_RESULT still land, on stdout."""
+        anchor = "        $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys\n"
+        inject = anchor + ("        if ($Message -like 'QUIET leg=*TRANSCRIPT_PATH_REFUSED*') { $script:injectLogFail = $true }\n"
+                           "        if ($script:injectLogFail) { $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held by another process' } }\n")
+        runner = self.mutated_runner(anchor, inject, count=1)
+        rd = self.case / "lane-tdr2-a1"
+        rd.mkdir(parents=True)
+        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
+        wrap = self.case / "late-dir-quiet-a1.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner)
+        res = self.assert_transcript_refused(r, rd, leaf, 1)
+        self.assertEqual(res["legs"][0].get("phase"), "under-claim", res)
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
+    def test_tdr2_a3_a_transcript_directory_the_census_cannot_clear_is_still_the_typed_refusal(self) -> None:
+        """r1 pass 3 A3: the output census ran BEFORE the transcript kind preflight and walks a directory at a transcript name, so a directory it could not clear (here: one
+        holding the leg spec itself) ended in a LEG_SPEC_IS_CHAIN_OUTPUT usage refusal with no CHAIN_RESULT. The kind preflight runs first now: the typed TRANSCRIPT_PATH_REFUSED
+        stop, every leg NOT_RUN, CHAIN_RESULT on stdout, nothing written inside the directory and the spec untouched."""
+        rd = self.case / "lane-tdr2-a3"
+        leaf = "quiet-01-fx-a-spec-pre-claim.out.txt"
+        (rd / leaf).mkdir(parents=True)
+        spec = rd / leaf / self.specs[0].name
+        spec.write_bytes(self.specs[0].read_bytes())
+        before = spec.read_bytes()
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_transcript_refused(r, rd, leaf, 1)
+        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+        self.assertEqual(spec.read_bytes(), before, "the spec was written")
+        self.assertEqual(sorted(p.name for p in (rd / leaf).iterdir()), [spec.name], "something was written inside the transcript directory")
+
+    def test_tdr2_a5_a_plan_the_deadline_ended_reads_no_rate_table_and_keeps_its_chain_result(self) -> None:
+        """r1 pass 3 A5: a plan the deadline already ended (every leg NOT_RUN DEADLINE before any window is chosen) still read the -PreferQuietWindows gate logs, and a malformed
+        one (month 13) threw before CHAIN_START: exit 1, no CHAIN_RESULT. With a -ChainLog that is a directory too, the deadline's record is the fall-through: exit 3, stdout."""
+        for chain_log_dir in (False, True):
+            with self.subTest(chain_log_dir=chain_log_dir):
+                self.setUp()
+                rd = self.case / "lane-tdr2-a5"
+                rd.mkdir(parents=True)
+                if chain_log_dir:
+                    (rd / "chain.log").mkdir()
+                prior = self.case / "prior.log"
+                prior.write_text("PROBE venue-quiet-probe-20261317T120000000Z bachelor samples=5 mean=5% state=QUIET\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(prior), deadline_sec=-60)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [l["verdict"] for l in res["legs"]]), ("DEADLINE", ["DEADLINE"]), res)
+                self.assertEqual((self.quiet_calls(), self.leg_calls()), ([], []))
+
+    def test_tdr2_a2_a_link_put_at_the_leg_transcript_during_the_probe_is_never_written_through(self) -> None:
+        """r1 pass 3 A2: the run-time kind check and the transcript write were two steps, so a name made a link (to an operator file) after the check was written THROUGH: its
+        target truncated. The name is now pinned between the check and the open (the probe's) or the child and the write (the leg's), by Lock-TranscriptName, which opens the
+        name itself and refuses a link there. The link is injected exactly between the check and the next step; the typed stop follows and the operator file keeps its bytes."""
+        for leaf, anchor, phase in (("quiet-01-fx-a-spec-pre-claim.out.txt", "    $why = Get-TranscriptPathRefusal $out\n", "pre-claim"),
+                                    ("leg-01-fx-a-spec.out.txt", "            $legWhy = Get-TranscriptPathRefusal $out\n", "leg-launch")):
+            with self.subTest(phase):
+                self.setUp()
+                rd = self.case / "lane-tdr2-a2"
+                rd.mkdir(parents=True)
+                operator = rd / "operator.txt"
+                operator.write_text("keep", encoding="utf-8")
+                inject = anchor + f"    try {{ New-Item -ItemType SymbolicLink -Path $out -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n"
+                runner = self.mutated_runner(anchor, inject, count=1)
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                if not (rd / leaf).is_symlink():
+                    self.skipTest("this host cannot make a file symlink")
+                self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript was written through the link\n" + r.stdout + r.stderr)
+                res = self.assert_transcript_refused(r, rd, leaf, 1, kind="link")
+                self.assertEqual(res["legs"][0].get("phase"), phase, res)
+
+    def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
+        """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
+        caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s
+        (0.5 s steps, so the bound crosses 0 and the 30 s cap), the answer's elapsed time from 0 to 40 s (1 s steps, crossing every bound), the caller's read instant from
+        before to after the deadline, answered or not."""
+        cases = []
+        for room10 in range(-50, 401, 5):
+            room = room10 / 10.0
+            bound = min(30.0, room - 2.0)
+            for elapsed in range(0, 41):
+                for read_lag in (0.0, 1.0, 5.0):
+                    for answered in (True, False):
+                        now_off = elapsed + read_lag   # the caller reads the answer this long after the bound was taken
+                        ok = bound > 0 and answered and elapsed <= bound and now_off < room
+                        want = "OK" if ok else ("DEADLINE" if (bound < 30.0 or now_off >= room) else "TIMEOUT")
+                        cases.append({"bound": bound, "answered": answered, "elapsed": float(elapsed), "nowOff": now_off, "room": room, "want": want})
+        cf = self.case / "kind-sweep.json"
+        cf.write_text(json.dumps(cases), encoding="utf-8")
+        out = pwsh_text(
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptKindAnswerState' }, $true); "
+            "if (-not $f) { throw 'Get-TranscriptKindAnswerState not in the runner' }; . ([scriptblock]::Create($f.Extent.Text)); "
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); "
+            f"$cases = [IO.File]::ReadAllText('{cf}') | ConvertFrom-Json; $bad = 0; $n = 0; "
+            "foreach ($c in $cases) { $n++; $got = Get-TranscriptKindAnswerState ([double]$c.bound) 30.0 ([bool]$c.answered) ([double]$c.elapsed) $t0.AddSeconds([double]$c.nowOff) $t0.AddSeconds([double]$c.room); "
+            "if ($got -cne [string]$c.want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH $($c | ConvertTo-Json -Compress) got=$got\") } } }; "
+            "\"points=$n bad=$bad\"")
+        self.assertIn(f"points={len(cases)} bad=0", out, out)
+        self.assertGreater(len(cases), 20000)
+
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
         FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
@@ -2713,6 +2818,30 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_tdr2_a6_a_stalled_run_time_kind_read_never_holds_the_chain_nor_launches_the_supplementary_leg(self) -> None:
+        """r1 pass 3 A6: the run-time kind read of the supplementary leg's transcript name was synchronous, so a -RunDir share that stalled on it held the chain (past its
+        deadline) and the child was then launched with the cap read BEFORE the stall. The read is the bounded worker now (30 s cap), and a name whose kind did not answer is
+        one final typed skip (kind=unanswered), never a launch. The stall is injected (40 s) on that one name's run-time read only."""
+        anchor = '        if ($k) { "path=$p kind=$k" }\n'
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(anchor, "        if ($p -like '*-ultra-magnus-supplementary.out.txt' -and @($Paths).Count -eq 1) { [Threading.Thread]::Sleep(40000) }\n" + anchor),
+                                     encoding="utf-8")
+        rd = self.case / "lane-tdr2-a6"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+        self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
+        self.assertIn("kind=unanswered", res["supplementary"][0]["detail"])
+        self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched after a kind read that never answered")
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
+        self.assertLess(took, 200, "the chain waited on the stalled read")
 
     # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
     def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:

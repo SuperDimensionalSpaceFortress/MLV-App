@@ -272,6 +272,45 @@ class VenueBaselineTests(unittest.TestCase):
                 self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8"))["reason"], "USAGE")
                 self.assertTrue((self.run_dir / f"chain-{b}.out.txt").is_dir())
 
+    def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
+        """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout
+        (the run's own contract) got no typed result, and with baseline-result.json blocked (a directory there) no result at all. The line is on stdout now, the json's content."""
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                (self.run_dir / "chain-cuda.out.txt").mkdir(parents=True)
+                if blocked:
+                    (self.run_dir / "baseline-result.json").mkdir()
+                p = self.run_baseline()
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual((res["exitCode"], res["reason"]), (2, "USAGE"), res)
+                self.assertIn("TRANSCRIPT_PATH_REFUSED", res["detail"])
+                self.assertIn("chain-cuda.out.txt kind=directory", res["detail"])
+                self.assertEqual(self.chain_calls(), [], "a chain started")
+                if not blocked:
+                    self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8")), res)
+
+    def test_tdr2_a2_a_link_put_at_a_chain_transcript_during_the_run_is_never_written_through(self) -> None:
+        """r1 pass 3 A2 (this script's sibling): the copy chain-<backend>.out.txt was written by name with WriteAllText, which follows a link, so a link put there while the
+        chain ran (to an operator file) truncated its target. The name is pinned for the write now: the link is refused, the target keeps its bytes, and only the copy is lost."""
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        wrap = self.case / "late-link-chain.ps1"
+        wrap.write_text("$i = [Array]::IndexOf([string[]]$args, '-RunDir')\n"
+                        "$t = Join-Path (Split-Path -Parent ([string]$args[$i + 1])) 'chain-cuda.out.txt'\n"
+                        f"if (-not (Test-Path -LiteralPath $t)) {{ try {{ New-Item -ItemType SymbolicLink -Path $t -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }} }}\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+        p = self.run_baseline()
+        if not (self.run_dir / "chain-cuda.out.txt").is_symlink():
+            self.skipTest("this host cannot make a file symlink")
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript copy was written through the link\n" + p.stdout + p.stderr)
+        self.assertIn("chain transcript write failed for cuda", p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        self.assertEqual(len(self.chain_calls()), 2, "the cpu chain did not run")
+
     def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
         """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
         away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""
