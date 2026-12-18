@@ -2515,11 +2515,19 @@ class GeneratorTests(_GeneratorCase):
                      "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n"
                      "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n",
                      # r4 (adversary A1 on ecf8ffd5): every other inherited MLVAPP_* variable is removed from the job's process before the two switches are set
+                     "        $scrubbedNames = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)\n"
                      "        foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {\n"
                      "            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, "
                      "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n"
-                     "                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)\n            }\n        }\n"
+                     "                $scrubbedNames[$inheritedName] = ''\n"
+                     "                [Environment]::SetEnvironmentVariable($inheritedName, [NullString]::Value)\n            }\n        }\n",
+                     # r14 (r13 adversary pass-2 A1 on b3b1a1c5; r14 pass A1 on ec0bd66e named this seam): the names the scrub removed are judged by the verified
+                     # bundle's own guard in the job's process, and a refusal is the capture's, decided before anything launches
+                     "        if ($scrubbedNames.Count -gt 0) {\n"
+                     "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n"
+                     "            $scrubVerdict = @(& { . $scrubGuardPath; Test-GuiSmokeParentEnvironment -Environment $scrubbedNames })[-1]\n",
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
+                     "    if ($null -ne $captureRefusal) {\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
                      "$candidateInvalidMarker = $null\n$candidateQuarantined = $null\nif ($viewsChanged -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {\n",
                      "captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames; gpuPlaybackRecon = $GpuPlaybackRecon }\n",
@@ -4361,6 +4369,11 @@ class GateSpecReaderDifferentialTests(unittest.TestCase):
                                                                   {'"evidenceStatus": "__RAW__"': '"evidenceStatus": ' + nested(depth, kind)})))
                 cases.append((f"root-{kind}-{depth}", self.render(lambda spec, profile, clip: spec.__setitem__("zzDepth", "__RAW__"),
                                                                   {'"zzDepth": "__RAW__"': '"zzDepth": ' + nested(depth, kind)})))
+        # r14, adversary r14 pass A2 on ec0bd66e, its own inputs: keys equal ignoring case inside a free-form field are canonical (only the root and the
+        # profile and clip rows have a fixed key set), alone and wrapped in 65 arrays
+        for depth in (0, 1, 65):
+            cases.append((f"clip-case-variant-keys-{depth}", self.render(lambda spec, profile, clip: clip.__setitem__("evidenceStatus", "__RAW__"),
+                                                                         {'"evidenceStatus": "__RAW__"': '"evidenceStatus": ' + "[" * depth + '{"a":null,"A":null}' + "]" * depth})))
         payloads = [{"b64": base64.b64encode(data).decode("ascii"), "profile": self.PROFILE, "clip": CLIP_ID} for _, data in cases]
         results = _run_generator_functions(self.tmp, "Test-ReferenceFrameOrdinalMember,Read-ReferenceFrameGateSpec", "Read-ReferenceFrameGateSpec", payloads)
         self.assertEqual(len(results), len(cases))
