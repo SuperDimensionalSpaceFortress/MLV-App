@@ -1079,6 +1079,9 @@ function Publish-JobResult {
     # failure the result is kept at its tmp and PROMOTE FAILED is logged: never reported as published.
     $tmp = Join-Path $outbox "$JobId.result.$([guid]::NewGuid().ToString('N')).tmp"
     $fin = Join-Path $outbox "$JobId.result.json"
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 sibling): the result is ONE object whatever a caller's $PSDefaultParameterValues says
+    # (ConvertTo-Json:AsArray wrapped it in an array, which the runner's admission reader takes as no object): empty in this scope
+    $PSDefaultParameterValues = @{}
     $Result | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII -LiteralPath $tmp
     $mv = Move-FileChecked -Source $tmp -Destination $fin -Overwrite $true   # r2c: one replacing rename (no missing-result window)
     if (-not $mv.ok) { Add-AgentLogLine "PROMOTE FAILED $JobId $tmp $($mv.error) (result kept at the tmp; $fin not written)" }
@@ -4291,6 +4294,10 @@ function ConvertTo-LeaseBatchReceiptB64 {
 function Write-LeaseBatchReceipt {
     # RECEIPT (item 5): one line per released batch lease, logs\lease-batch-<token>.jsonl. Logging never stops the agent.
     param([Parameter(Mandatory = $true)]$Batch, [string]$Reason, [string]$Why, $Stop)
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4): the line's shape is this writer's, never a caller's: an empty $PSDefaultParameterValues in
+    # this scope hides any the agent's caller set (ConvertTo-Json:EscapeHandling=EscapeNonAscii wrote "café" where the reader expects the printable "caf?", and
+    # ConvertTo-Json:AsArray wrapped the line in a JSON array no reader takes as one object). Windows PowerShell 5.1 has neither parameter, so they are not named
+    $PSDefaultParameterValues = @{}
     $l = $Batch.lease
     $now = (Get-Date).ToUniversalTime()
     $heldSec = if ($null -ne $l.activeAt) { [int]($now - $l.activeAt.ToUniversalTime()).TotalSeconds } else { $null }

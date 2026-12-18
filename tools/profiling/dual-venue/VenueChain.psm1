@@ -1788,8 +1788,11 @@ function Read-VenueLeaseBatchReceipt {
     # at 07:05:01 on the corrected clock), so the worker also reads the wall clock after the read and subtracts the read's own monotonic duration (Stopwatch): that is
     # the pre-read instant in the post-read clock. The stamp is the EARLIER of the two readings of the read's start, so it is never after the read's return in either
     # clock. A worker suspended between its stamp and the read is indistinguishable from a slow read; that is part of the measured window (at most -TimeoutSec)
+    # r11 (adversary-e4237b5d.json A1): the post-read WALL reading ($w) is taken BEFORE the post-read monotonic one ($e), never after it. Taken after, any delay between
+    # the two (a deschedule of 5 s) was in the wall reading and not in the subtracted duration, so the stamp was that delay after the return (07:05:05 for 07:05:01). In
+    # this order every delay after the read lies inside ($e - $s) and is subtracted: $u = $w - ($e - $s) is never after the read's return on the post-read clock
     $r = Invoke-VenueBoundedRead -ScriptText ('if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $t = [DateTime]::UtcNow; $s = [Diagnostics.Stopwatch]::GetTimestamp(); ' +
-        '$l = [IO.File]::ReadAllLines($args[0]); $e = [Diagnostics.Stopwatch]::GetTimestamp(); $u = [DateTime]::UtcNow.AddTicks(-[long](($e - $s) * 10000000.0 / [Diagnostics.Stopwatch]::Frequency)); ' +
+        '$l = [IO.File]::ReadAllLines($args[0]); $w = [DateTime]::UtcNow; $e = [Diagnostics.Stopwatch]::GetTimestamp(); $u = $w.AddTicks(-[long](($e - $s) * 10000000.0 / [Diagnostics.Stopwatch]::Frequency)); ' +
         '$(if ($u -lt $t) { $u } else { $t }); $l } else { "<ABSENT>" }') -Argument $path -TimeoutSec $TimeoutSec
     # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
     # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
@@ -2468,6 +2471,9 @@ function Read-VenueLeaseLedger {
 function Add-VenueLeaseLedger {
     # Appends one lease to the ledger (the caller holds the venue claim).
     param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '', [Parameter(Mandatory)]$Row)
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 sibling): one ledger row is ONE object whatever the caller's $PSDefaultParameterValues says
+    # (ConvertTo-Json:AsArray wrapped it in an array, a row the ledger reader skips): empty in this scope
+    $PSDefaultParameterValues = @{}
     $path = Get-VenueLeaseLedgerPath -Venue $Venue -ClaimDir $ClaimDir
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     [IO.File]::AppendAllText($path, (($Row | ConvertTo-Json -Compress -Depth 4) + "`n"), [Text.UTF8Encoding]::new($false))

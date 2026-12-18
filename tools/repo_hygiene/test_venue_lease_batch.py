@@ -3625,7 +3625,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         whole = json.loads(ln("agent-exit", "the agent is stopping"))
         five = ("whyB64", "gateExemptJobPatternB64", "gateStageJobPatternB64", "cultureName", "regexRuntime")
         other_rt = "4.0.30319.42000" if agent_regex_runtime() != "4.0.30319.42000" else "10.0.0"
-        cafe = {"gateExemptJobPatternB64": b("^café$"), "gateStageJobPatternB64": b("(?!)")}
+        # r11 (adversary-e4237b5d.json A6): the stage pattern is one the agent's -GateStageJobPattern validator admits (its default), never '(?!)'
+        cafe = {"gateExemptJobPatternB64": b("^café$"), "gateStageJobPatternB64": b(agent_default_patterns()[1])}
         rows = {
             # A1: the adversary's input, then each exited why with "0" and with the writer's "not-needed"
             "a1_lease_ended_rc0": (ln("lease-ended", exited, releaseRc="0"), None),
@@ -3702,8 +3703,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "ok_a3_whole": (ln("agent-exit", stop), "LEASE_AGENT_ENDED"),
             "ok_a3_legacy": (ln("agent-exit", stop, legacy=True), "LEASE_AGENT_ENDED"),
             # A4: the adversary's inputs, and the literal mode; the older agents' spellings stay evidence on a legacy line
-            "a4_mode_q": (ln("mode-sta?tus", "job=x", gateExemptJobPatternB64=self._b64("(?!)"), gateStageJobPatternB64=self._b64("(?!)")), None),
-            "a4_mode_case": (ln("mode-StAtUs", "job=x", gateExemptJobPatternB64=self._b64("(?!)"), gateStageJobPatternB64=self._b64("(?!)")), None),
+            "a4_mode_q": (ln("mode-sta?tus", "job=x", gateExemptJobPatternB64=self._b64(agent_default_patterns()[0]), gateStageJobPatternB64=self._b64(agent_default_patterns()[1])), None),
+            "a4_mode_case": (ln("mode-StAtUs", "job=x", gateExemptJobPatternB64=self._b64(agent_default_patterns()[0]), gateStageJobPatternB64=self._b64(agent_default_patterns()[1])), None),
             "ok_a4_mode_literal": (ln("mode-status", "job=x"), "LEASE_AGENT_ENDED"),
             "ok_a4_legacy_mode_q": (ln("mode-sta?tus", "job=x", legacy=True), "LEASE_AGENT_ENDED"),
             "ok_a4_legacy_mode_case": (ln("mode-StAtUs", "job=x", legacy=True), "LEASE_AGENT_ENDED"),
@@ -3908,7 +3909,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             f"{ps_parse_source(agent)}\n"
             "foreach ($n in 'Write-LeaseBatchReceipt', 'ConvertTo-LeaseBatchReceiptB64', 'Stop-QuietLease') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); . ([scriptblock]::Create($fn.Extent.Text)) }\n"
             "function Get-QuietLeaseRenewOkGapSec { param($Lease) 3 }; function Add-AgentLogLine { param($m) }; function Update-QuietLeaseRequest { param($Lease) }\n"
-            f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateStageJobPattern = '(?!)'\n"
+            f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateStageJobPattern = '{agent_default_patterns()[1]}'\n"
             "$p = [Diagnostics.Process]::Start('cmd.exe', '/c exit 1'); $p.WaitForExit()\n"
             "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'L1'; jobId = 'j'; label = 'x'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
             " outLines = @(); recordFile = (Join-Path $logs 'none.lease.json'); active = [pscustomobject]@{ slot = 1; held = '1:4242'; ownerPid = 4242; until = 1797318360.0 }; activeAt = $null;"

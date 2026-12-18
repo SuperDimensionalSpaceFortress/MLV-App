@@ -2391,6 +2391,20 @@ function Test-AgentReceiptFieldsWhole($Rec, [string]$Line = '') {
     (Get-JsonRawStringMember $Line 'regexRuntime') -cmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}\z'
 }
 
+function Test-AgentCultureAsciiCaseInvariant([Globalization.CultureInfo]$Culture) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A2): is <Culture>'s casing of every ASCII character the invariant culture's (both ways, as this
+    # runtime builds the culture), and is it none of the languages .NET 7+ regex special-cases for ignore-case (tr, az). Only under such a culture does an ASCII id and
+    # pattern classify alike on Windows PowerShell 5.1 and PowerShell 7 (tr-TR: 'I' lowers to U+0131 and 'i' uppers to U+0130). $false for no culture
+    if ($null -eq $Culture) { return $false }
+    if ($Culture.TwoLetterISOLanguageName -cin 'tr', 'az') { return $false }
+    $ti = $Culture.TextInfo; $inv = [Globalization.CultureInfo]::InvariantCulture.TextInfo
+    for ($i = 0; $i -lt 128; $i++) {
+        $c = [char]$i
+        if ([int]$ti.ToLower($c) -ne [int]$inv.ToLower($c) -or [int]$ti.ToUpper($c) -ne [int]$inv.ToUpper($c)) { return $false }
+    }
+    $true
+}
+
 function Get-AgentRegexRuntime {
     # r10 (adversary-da922c67.json A1): the runtime whose regex engine and Unicode tables THIS process matches with, as the agent publishes its own (regexRuntime:
     # [Environment]::Version, the CLR version: 4.0.30319.42000 for Windows PowerShell 5.1, 8.0.x / 9.0.x / 10.0.x for PowerShell 7)
@@ -2640,6 +2654,10 @@ function Test-AgentLightJobId([string]$JobId, $Rec = $null, [string]$Line = '') 
     $rt = Get-JsonRawStringMember $Line 'regexRuntime'
     if ($null -eq $rt -or $rt -cnotmatch '\A[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}\z') { return $null }
     if (-not [string]::Equals($rt, (Get-AgentRegexRuntime), [StringComparison]::Ordinal) -and (($JobId + $ex.text + $st.text) -cmatch '[^\x00-\x7F]')) { return $null }
+    # r11 (adversary-e4237b5d.json A2): and ASCII classifies alike on both engines only under a culture whose ASCII casing is the invariant one. .NET Framework folds case
+    # through the culture's own casing and .NET 7+ through an invariant table with tr and az special-cased, so under tr-TR a Windows PowerShell 5.1 agent judged I-render
+    # gated where PowerShell 7 reads it light. On another engine a culture that is not ASCII-case-invariant (Test-AgentCultureAsciiCaseInvariant) leaves the class unknown
+    if (-not [string]::Equals($rt, (Get-AgentRegexRuntime), [StringComparison]::Ordinal) -and -not (Test-AgentCultureAsciiCaseInvariant $cul)) { return $null }
     try {
         if (Test-AgentRegexMatch $ex.text $JobId ([Text.RegularExpressions.RegexOptions]::IgnoreCase) $cul) { return $true }
         if (-not ($JobId -cmatch '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z')) { return $false }
@@ -2680,6 +2698,15 @@ function Get-JsonObjectMember($Object, [string]$Name) {
     $p = $Object.PSObject.Properties[$Name]
     if ($null -eq $p) { return $null }
     , $p.Value
+}
+
+function Test-JsonObjectHasMember($Object, [string]$Name) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A3): does ONE JSON object (Test-JsonObject) carry the member <Name>, whatever its value. Member
+    # access answers $null alike for "<Name>": null and for no such member, so a present null was read as absence; presence is read here from the object's own keys
+    # (a dictionary's Contains, a PSCustomObject's property, ignoring case as member access does)
+    if (-not (Test-JsonObject $Object)) { return $false }
+    if ($Object -is [System.Collections.IDictionary]) { return [bool]$Object.Contains($Name) }
+    $null -ne $Object.PSObject.Properties[$Name]
 }
 
 function Get-AdmissionLeaseBatch($Result) {
@@ -2930,6 +2957,9 @@ function Write-ReceiptFile([int]$Batch, [string]$Path, [scriptblock]$Write) {
     }
 }
 function Write-BatchReceipt([System.Collections.IDictionary]$B) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 sibling): batch-NN.json and each batches.jsonl line are ONE object whatever the caller's
+    # $PSDefaultParameterValues says (ConvertTo-Json:AsArray wrapped them in an array): empty in this scope, which the write blocks below run under
+    $PSDefaultParameterValues = @{}
     $B.endedUtc = [DateTime]::UtcNow.ToString('o')
     $rec = [pscustomobject]$B
     $perBatch = Join-Path $RunDir ('batch-{0:00}.json' -f $B.batch); $jsonl = Join-Path $RunDir 'batches.jsonl'
@@ -3853,7 +3883,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r10 (adversary-eadb2531.json A1): a leaseStop that is THERE but is no usable stop (an array, a reason that is not one non-empty string) still says the agent stopped
                 # the job at a lease bound, so the leg cannot be read as on this lease: it goes the off-lease way (this lease's own receipt, else LEASE_LOST), never counted.
                 # The base enumerated a one-element array into its reason and kept the leg uncounted; r9 dropped the stop and, with slotContinuity absent, counted the leg
-                $stopUnusable = ($null -ne $lsv -and $null -eq $agentStop)
+                # r11 (adversary-e4237b5d.json A3): a stop is THERE when the member is (Test-JsonObjectHasMember), whatever its value: "leaseStop": null read $null like no member,
+                # yet the agent adds the member only to a job it stopped (Invoke-QueuedJob), so a present null is an unusable stop as an array is: never counted
+                $stopUnusable = ((Test-JsonObjectHasMember $ja 'leaseStop') -and $null -eq $agentStop)
                 $onLease = ($jobLeaseOwn -and [string]$ja.slotContinuity -cne 'lost' -and -not $stopUnusable)
                 if ($onLease) { $e2 = Get-LeaseEndUtc $jr.result; if ($null -ne $e2 -and $e2 -lt $leaseEnd) { $leaseEnd = $e2; $b.leaseEndUtc = $leaseEnd.ToString('o') } }
                 # CAPS e: the longest gap between the lease's successful renews up to this leg's end (the agent's own measure). Over -RenewGapMaxSec heavy-slot.py
