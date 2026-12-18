@@ -204,6 +204,12 @@ public static class VenueLegSpecNative {
     // checked file. 0 pinned (pin set; the caller disposes it), 1 refused (a spec, a link or a directory at the name; error names it), 3 FAILED (error).
     public static int PinChecked(string path, string[] specKeys, out SafeFileHandle pin, out string error) {
         pin = null; error = null;
+        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4: the open below CREATES an absent name (OPEN_ALWAYS), so a name refused only after it for a link on the way had already left
+        // an empty file in the folder the link points at. The way is checked first (WayRefusal), and refused with nothing created; the checks after the open stay, for a
+        // link put on the way between the two.
+        string way;
+        try { way = WayRefusal(path); } catch (Exception e) { error = e.Message; return 3; }
+        if (way != null) { error = way; return 1; }
         SafeFileHandle h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
         if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); error = new Win32Exception(code, "cannot pin '" + path + "'").Message; return 3; }
         try {
@@ -229,6 +235,21 @@ public static class VenueLegSpecNative {
             pin = h;
             return 0;
         } catch (Exception e) { h.Dispose(); error = e.Message; return 3; }
+    }
+    // r4: the refusal PinChecked would give after its open for the WAY to `path` (a junction or symbolic link among its folders, or a folder whose final path is not its
+    // spelling: a substituted or mapped drive letter), read before anything is opened or created; null when the way is plain. An unreadable folder throws (fail closed).
+    static string WayRefusal(string path) {
+        string link = LinkOnTheWay(path);
+        if (link != null) { return "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; }
+        string dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir)) { return null; }
+        SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); throw new Win32Exception(code, "cannot open the folder of '" + path + "'"); }
+        string fin;
+        try { fin = FinalPath(d, dir); } finally { d.Dispose(); }
+        string lex = LongPath(dir);
+        if (!string.Equals(fin.TrimEnd('\\'), lex.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { return "'" + path + "' is reached through a link (a junction, symbolic link or substituted drive on its way: its folder's final path is '" + fin + "'), which a later write by name could follow elsewhere"; }
+        return null;
     }
     // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1): a transcript the chain (or the baseline) writes BY NAME was admitted UNPINNED when PinChecked refused a link on
     // the way (a junctioned -RunDir), so a leaf replaced by a link after the kind check was opened through. The name is now pinned at its folder's FINAL path (every junction,

@@ -1611,6 +1611,45 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         self.assertLess(text.index("string link = LinkOnTheWay(path);"), text.index("string fin = FinalPath(h, path);"), "the walk runs before the case-blind comparison")
 
+    def test_tdr4_a_pin_refused_for_a_link_on_the_way_creates_no_file_behind_the_link(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4 (r3 OPEN, probe_junction_pin.py): PinChecked opened the name with OPEN_ALWAYS and only THEN checked the way to it, so a
+        name refused for a junction on the way (Lock-VenueChainOutputName for gate.log under a junctioned -RunDir) had already CREATED an empty file in the folder the
+        junction points at. The way is now checked before the open: a junction on the way, and a folder whose final path is not its spelling (a substituted drive), are
+        refused with no file created. A plain name is still created and PINNED."""
+        base = self.case / "tdr4-way"
+        real = base / "real"
+        (real / "sub").mkdir(parents=True)
+        j = base / "j"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = (f"$a = Lock-VenueChainOutputName -Path '{j / 'sub' / 'gate.log'}'; if ($a.pin) {{ $a.pin.Dispose() }}; "
+                f"$ax = Test-Path -LiteralPath '{real / 'sub' / 'gate.log'}'; "
+                f"$b = Lock-VenueChainOutputName -Path '{real / 'sub' / 'plain.log'}'; if ($b.pin) {{ $b.pin.Dispose() }}; "
+                f"$bx = Test-Path -LiteralPath '{real / 'sub' / 'plain.log'}'; "
+                "ConvertTo-Json -Compress -InputObject @([string]$a.state, [string]$a.reason, $ax, [string]$b.state, $bx)")
+        got = self.preflight(body)
+        self.assertEqual(got[0], "REFUSED", got)
+        self.assertIn("reached through a link", got[1])
+        self.assertFalse(got[2], "a refused pin left a created file behind the junction")
+        self.assertEqual(got[3:], ["PINNED", True])
+        # a substituted drive has no reparse point of its own: the folder's final path differs from its spelling, and that is refused before the open too
+        free = next((f"{c}:" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\")), None)
+        if free is None:
+            self.skipTest("no free drive letter for subst")
+        sub = subprocess.run(["subst", free, str(real)], capture_output=True, text=True, timeout=60)
+        if sub.returncode != 0:
+            self.skipTest("subst unavailable: " + sub.stdout + sub.stderr)
+        try:
+            body = (f"$c = Lock-VenueChainOutputName -Path '{free}\\sub\\subst.log'; if ($c.pin) {{ $c.pin.Dispose() }}; "
+                    f"$cx = Test-Path -LiteralPath '{real / 'sub' / 'subst.log'}'; "
+                    "ConvertTo-Json -Compress -InputObject @([string]$c.state, [string]$c.reason, $cx)")
+            got = self.preflight(body)
+        finally:
+            subprocess.run(["subst", free, "/D"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(got[0], "REFUSED", got)
+        self.assertIn("reached through a link", got[1])
+        self.assertFalse(got[2], "a refused pin left a created file behind the substituted drive")
+
     def test_r13_pass_a3_a_relative_leg_script_is_resolved_from_the_powershell_location(self) -> None:
         """adversary r13 pass A3 (major, on the r13 A2 helper): a relative -LegScript is the script the child runs from the POWERSHELL location, but the helper resolved it
         with GetFullPath, against the process directory that Set-Location does not move, and so derived another checkout's strip folder. It now resolves it from the
