@@ -695,6 +695,54 @@ switch ($Mode) {
         "STATE=$st"
         "MADE=$(Test-Path -LiteralPath $made)"
     }
+    'P4A1' {
+        # pass 4 A1: a caller's PSDrive named with ONE free letter (no such volume): 'L:\x.json' is fully qualified, but the drive is still the caller's
+        $g = Join-Path $Work 'g'
+        New-Item -ItemType Directory -Force -Path $g | Out-Null
+        Set-Content -LiteralPath (Join-Path $g 'x.json') -Value '{}'
+        $L = @([char[]](77..90) | Where-Object { -not [IO.DriveInfo]::GetDrives().Name.Contains("$($_):\") -and -not (Get-PSDrive -LiteralName "$_" -ErrorAction Ignore) })[0]
+        New-PSDrive -Name "$L" -PSProvider FileSystem -Root $g | Out-Null
+        $arg = $(if (Get-Command New-ChainLookupArgument -ErrorAction Ignore) { New-ChainLookupArgument @("${L}:\x.json") } else { @{ p = @(ConvertTo-ChainLookupPath "${L}:\x.json") } })
+        $q = Invoke-ChainPathLookup 'legspec' 'Test-Path -LiteralPath $a.p[0] -PathType Leaf' $arg
+        "FOUND=$($q.state)/$(@($q.value) -join '')"
+    }
+    'P4A3' {
+        # pass 4 A3: the helper SAW the UTC end (it marks -CutState by=utc) after the 0.5 s cap was spent; a later re-sample of a far deadline must not turn it into TIMEOUT
+        $specReadCapSec = 0.5
+        function Get-VenueLegSpecReadBoundSec { 0.5 }
+        $deadline = [DateTime]::UtcNow.AddSeconds(300)
+        & (Get-Module VenueChain) { function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec, $Clock, $EndSec, [switch]$EndIsBoundEnd, $EndUtc, $CutState) Start-Sleep -Milliseconds 600; if ($null -ne $CutState) { $CutState['by'] = 'utc'; $CutState['cut'] = $true }; [pscustomobject]@{ answered = $false; value = @(); error = 'no answer before the caller''s absolute end' } } }
+        "STATE=$((Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p' @{ p = $Work }).state)"
+    }
+    'P4A14' {
+        # pass 4 A14: the helper failed to start the worker, with ten minutes left: FAILED with its error, never a sticky DEADLINE
+        $deadline = [DateTime]::UtcNow.AddSeconds(600)
+        & (Get-Module VenueChain) { function script:Invoke-VenueBoundedRead { [pscustomobject]@{ answered = $false; value = @(); error = 'runspace startup failed' } } }
+        $q = Invoke-ChainPathLookup 'scripts' 'Test-Path -LiteralPath $a.p' @{ p = $Work }
+        "STATE=$($q.state)"
+        "ERR=$($q.error)"
+        "HIT=$planDeadlineHit"
+    }
+    'P4A8' {
+        # pass 4 A8: a caller default New-Item:WhatIf = $true (no -WhatIf preference): the worker must not create the folder
+        $made = Join-Path $Work 'pdv-dir'
+        $global:PSDefaultParameterValues['New-Item:WhatIf'] = $true
+        $st = (Invoke-ChainPathLookup 'rundir' 'New-Item -ItemType Directory -Force -Path $a.p | Out-Null; $true' @{ p = $made }).state
+        $global:PSDefaultParameterValues.Remove('New-Item:WhatIf')
+        "STATE=$st"
+        "MADE=$(Test-Path -LiteralPath $made)"
+    }
+    'P4A2' {
+        # pass 4 A2: the helper's observation of an end is shared AT the observation (-CutState), before the waiter returns: a worker that checks it after waking sees it
+        $box = [hashtable]::Synchronized(@{ cut = $false; by = '' })
+        $arg = @{ box = $box; seen = $null }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $r = & (Get-Module VenueChain) { param($a, $b, $c) Invoke-VenueBoundedRead -ScriptText 'param($a) [Threading.Thread]::Sleep(1500); $a.seen = [bool]$a.box.cut' -Argument $a -TimeoutSec 10 -Clock $c -EndSec 10 -EndUtc ([DateTime]::UtcNow.AddSeconds(0.5)) -CutState $b } $arg $box $sw
+        Start-Sleep -Milliseconds 2000
+        "ANSWERED=$($r.answered)"
+        "WORKER_SAW_CUT=$($arg.seen)"
+        "BY=$($box.by)"
+    }
     'P3A1' {
         # r1 pass 3 A1: a PSDrive that is not a native drive letter keeps its provider's answer: '..' past its root is refused by the provider, never rewritten to a native path
         $g = Join-Path $Work 'g'
@@ -813,9 +861,9 @@ switch ($Mode) {
         text = RUNNER.read_text(encoding="utf-8")
         call = text[text.index("Invoke-VenueBoundedRead -ScriptText $t"):]
         call = call[:call.index("\n")]
-        self.assertIn("-Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $u", call)
-        self.assertIn("$a.cut.Value -or", text)
-        self.assertIn("$cut.Value = $true", text)
+        self.assertIn("-Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $u -CutState $k", call)
+        self.assertIn("$a.cut.cut -or", text)
+        self.assertIn("$cut.cut = $true", text)
 
     # ---- r2 (r1 pass 3, adversary-e8d6b2e1.json), each RED on e8d6b2e1
     def test_scalar_path_p3_a2_a_utc_end_crossed_during_the_stall_ends_the_wait_and_the_worker(self) -> None:
@@ -881,7 +929,7 @@ switch ($Mode) {
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         res = chain_result(r.stdout)
         self.assertEqual(res.get("undecidedEntries"), [{"parameter": "-LegSpec", "entry": "a.json,b.json", "reportedAs": "list", "parts": ["a.json", "b.json"]}], r.stdout)
-        self.assertIn("CHAIN_PLAN UNDECIDED_ENTRY parameter=-LegSpec reportedAs=list parts=2 entry='a.json,b.json' reason=deadline-cut-the-lookup", r.stdout)
+        self.assertIn('CHAIN_PLAN UNDECIDED_ENTRY parameter=-LegSpec reportedAs=list parts=2 entry="a.json,b.json" reason=deadline-cut-the-lookup', r.stdout)
         args = self.chain_args(self.case / "lane-SP-P3A5-set", [], deadline_sec=-60)
         args[args.index("-LegSpec") + 1] = ","
         r = subprocess.run([*args, "-LegSet", "display-matrix"], capture_output=True, text=True, timeout=300, env=self.env(), cwd=self.case)
@@ -889,6 +937,52 @@ switch ($Mode) {
         res = chain_result(r.stdout)
         self.assertEqual((res["stopReason"], res["legs"]), ("DEADLINE", []))
         self.assertEqual([u["reportedAs"] for u in res["undecidedEntries"]], ["dropped"])
+
+    # ---- r2 fix iteration 2 (pass 4, adversary-4eb1a354.json), each RED on 4eb1a354
+    def test_scalar_path_p4_a1_a_one_letter_psdrive_with_no_volume_is_still_the_callers(self) -> None:
+        """pass 4 A1: 'L:\\x.json' on a caller PSDrive L (no L volume) took the fully-qualified shortcut, so the worker, which has no L drive, missed the leaf. RED on 4eb1a354."""
+        self.assertIn("FOUND=OK/True", self.path_lookup_harness("P4A1"))
+
+    def test_scalar_path_p4_a2_the_helper_shares_its_cut_at_the_observation(self) -> None:
+        """pass 4 A2 (blocker): the waiter's observation of the UTC end stayed private until it returned, so a worker could pass its guard after the observation. The helper
+        marks -CutState AT the observation now; the worker that wakes later sees it. RED on 4eb1a354 (no -CutState)."""
+        out = self.path_lookup_harness("P4A2")
+        self.assertIn("ANSWERED=False", out)
+        self.assertIn("WORKER_SAW_CUT=True", out)
+        self.assertIn("BY=utc", out)
+
+    def test_scalar_path_p4_a3_an_observed_utc_cut_stays_the_deadlines(self) -> None:
+        """pass 4 A3: an observed UTC cut was re-classified PATH_LOOKUP_TIMEOUT by re-sampled clocks once the cap had also run out. The cut is typed by what was SEEN. RED on
+        4eb1a354 (TIMEOUT)."""
+        self.assertIn("STATE=DEADLINE", self.path_lookup_harness("P4A3"))
+
+    def test_scalar_path_p4_a14_a_helper_failure_with_time_left_is_failed_not_deadline(self) -> None:
+        """pass 4 A14: a helper that could not start the worker (answered=false, an error, no end seen, ten minutes left) became a sticky DEADLINE with the error dropped. It is
+        FAILED with the error now. RED on 4eb1a354 (DEADLINE)."""
+        out = self.path_lookup_harness("P4A14")
+        self.assertIn("STATE=FAILED", out)
+        self.assertIn("runspace startup failed", out)
+        self.assertIn("HIT=False", out)
+
+    def test_scalar_path_p4_a8_the_worker_honours_the_callers_parameter_defaults(self) -> None:
+        """pass 4 A8: a caller's $PSDefaultParameterValues['New-Item:WhatIf'] = $true held for base's New-Item but not in the worker. The worker runs under a copy of them now.
+        RED on 4eb1a354 (MADE=True)."""
+        self.assertIn("MADE=False", self.path_lookup_harness("P4A8"))
+
+    def test_scalar_path_p4_a4_a5_a6_source_and_deadline_route(self) -> None:
+        """pass 4 A4: every worker drive operation (Remove-PSDrive, New-PSDrive) is guarded; A6: the legs\\ fallback is joined in the worker only when the spec as given is no leaf;
+        A5: on the deadline route -RunDir 'NoSuchProvider::C:\\run' (Purpose) and the CHAIN_START claim are text, so the chain still ends exit 3 with CHAIN_RESULT and starts no
+        claim resolution. RED on 4eb1a354."""
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("Assert-LookupInTime; Remove-PSDrive", text)
+        self.assertIn("Assert-LookupInTime; [void](New-PSDrive", text)
+        self.assertNotIn('(Join-Path $here "legs\\$ref")', text)
+        self.assertIn("here = $here; ref = $ref", text)
+        args = self.chain_args(Path("NoSuchProvider::C:\\run"), [self.specs[0]], deadline_sec=-60)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(chain_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertIn(f"claim=NOT_RESOLVED(deadline) claimDir='{self.claims}'", r.stdout)
 
     def test_scalar_path_p3_a7_the_worker_honours_the_callers_whatif(self) -> None:
         """r1 pass 3 A7: the worker runspace did not inherit $WhatIfPreference, so `& Invoke-VenueChain.ps1` under -WhatIf created -RunDir. It runs under the caller's

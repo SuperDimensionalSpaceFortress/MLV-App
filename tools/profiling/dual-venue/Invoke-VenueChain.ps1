@@ -165,7 +165,7 @@ $planDeadlineHit = $false
 # end and back) never lets it go on after the waiter gave it up; A7 the worker runs under the caller's $WhatIfPreference and $ConfirmPreference (a fresh runspace inherits
 # neither); A1 a PSDrive that is not a native drive letter is handed to the worker as itself (its name, root and location: $a.drv), never rewritten to its root, so the
 # provider's own answer (a path outside the drive's base is refused) is the one acted on.
-$chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; $WhatIfPreference = [bool]$a.whatIf; $ConfirmPreference = $a.confirm; function Assert-LookupInTime { if ($a.cut.Value -or [DateTime]::UtcNow.Ticks -ge $a.endTicks -or $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec) { $a.cut.Value = $true; throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; foreach ($d in $a.drv) { Assert-LookupInTime; $e = Get-PSDrive -LiteralName $d.n -ErrorAction Ignore; if ($e -and -not [string]::Equals($e.Root, $d.r, [StringComparison]::OrdinalIgnoreCase)) { Remove-PSDrive -LiteralName $d.n -Force; $e = $null }; if (-not $e) { [void](New-PSDrive -Name $d.n -PSProvider FileSystem -Root $d.r -WhatIf:$false -Confirm:$false) }; if ($d.l) { Assert-LookupInTime; Set-Location -LiteralPath ($d.n + '':\'' + $d.l) } }; if ($a.loc) { Assert-LookupInTime; Set-Location -LiteralPath $a.loc }; Assert-LookupInTime; $v = @('
+$chainPathLookupHead = 'param($a) $ErrorActionPreference = ''Stop''; $WhatIfPreference = [bool]$a.whatIf; $ConfirmPreference = $a.confirm; if ($a.pdv) { $PSDefaultParameterValues = $a.pdv }; function Assert-LookupInTime { if ($a.cut.cut -or [DateTime]::UtcNow.Ticks -ge $a.endTicks -or $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec) { if (-not $a.cut.by) { $a.cut.by = $(if ($a.cut.cut) { ''end'' } elseif ([DateTime]::UtcNow.Ticks -ge $a.endTicks) { ''utc'' } else { ''end'' }) }; $a.cut.cut = $true; throw [TimeoutException]::new(''the lookup end had passed; no further path was touched'') } }; try { if ($a.delayMs -gt 0) { [Threading.Thread]::Sleep([int]$a.delayMs) }; Assert-LookupInTime; foreach ($d in $a.drv) { Assert-LookupInTime; $e = Get-PSDrive -LiteralName $d.n -ErrorAction Ignore; if ($e -and -not [string]::Equals($e.Root, $d.r, [StringComparison]::OrdinalIgnoreCase)) { Assert-LookupInTime; Remove-PSDrive -LiteralName $d.n -Force; $e = $null }; if (-not $e) { Assert-LookupInTime; [void](New-PSDrive -Name $d.n -PSProvider FileSystem -Root $d.r -WhatIf:$false -Confirm:$false) }; if ($d.l) { Assert-LookupInTime; Set-Location -LiteralPath ($d.n + '':\'' + $d.l) } }; if ($a.loc) { Assert-LookupInTime; Set-Location -LiteralPath $a.loc }; Assert-LookupInTime; $v = @('
 $chainPathLookupTail = '); [pscustomobject]@{ ok = $true; late = $false; value = $v; error = $null } } catch [TimeoutException] { [pscustomobject]@{ ok = $false; late = $true; value = @(); error = $_.Exception.Message } } catch { [pscustomobject]@{ ok = $false; late = $false; value = @(); error = ($_.Exception.Message -replace ''\s+'', '' '') } }'
 function Test-ChainNativeDrive([object]$Drive) {
     # a native drive letter: a one-letter ASCII name whose root is that letter's own root (ordinal compares only: a culture-aware -eq reads 'Tem<U+00AD>p' as 'Temp')
@@ -178,16 +178,19 @@ function ConvertTo-ChainLookupPath([string]$Path, [System.Collections.Generic.Li
     # r2 A1 (r1 pass 3): only a NATIVE drive letter is rewritten (Test-ChainNativeDrive; the drive name matched ordinally, case-blind as PowerShell's drive names are). Any other
     # FileSystem PSDrive (Temp:, one of the caller's own) keeps its spelling, and its definition goes to the worker in -Drives, so its provider rules (a '..' past its root is
     # refused) still decide; a relative path on such a drive or on another provider's location keeps the caller's location ($a.loc, New-ChainLookupArgument).
+    # r2 iteration 2 (adversary-4eb1a354.json A1): the drive is looked up BEFORE the fully-qualified shortcut, so 'Q:\x' on a caller's PSDrive named Q (no Q volume) still hands
+    # its definition to the worker; only a UNC or other prefix-less fully qualified path skips it
     try {
-        if ([IO.Path]::IsPathFullyQualified($Path)) { return $Path }
         $m = [regex]::Match($Path, '^(?<d>[^\\/:]+):(?<r>(?!:).*)\z', [Text.RegularExpressions.RegexOptions]::Singleline)
+        if (-not $m.Success -and ([IO.Path]::IsPathFullyQualified($Path) -or $Path -match '::')) { return $Path }
         $dr = $(if ($m.Success) { @($ExecutionContext.SessionState.Drive.GetAllForProvider('FileSystem') | Where-Object { [string]::Equals($_.Name, $m.Groups['d'].Value, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1 }
-            elseif ($Path -notmatch '::') { $ExecutionContext.SessionState.Drive.Current })
+            else { $ExecutionContext.SessionState.Drive.Current })
         if ($null -eq $dr) { return $Path }
         if ($dr.Provider.Name -cne 'FileSystem' -or -not (Test-ChainNativeDrive $dr)) {
             if ($null -ne $Drives -and $dr.Provider.Name -ceq 'FileSystem') { $Drives.Add(@{ n = [string]$dr.Name; r = [string]$dr.Root; l = [string]$dr.CurrentLocation }) }
             return $Path
         }
+        if ([IO.Path]::IsPathFullyQualified($Path)) { return $Path }
         $rest = $(if ($m.Success) { $m.Groups['r'].Value } else { $Path })
         $base = $(if ($rest -match '^[\\/]') { $dr.Root } else { [IO.Path]::Join($dr.Root, $dr.CurrentLocation) })
         [IO.Path]::Join($base, $rest.TrimStart([char]'\', [char]'/'))
@@ -212,13 +215,16 @@ function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argume
     if (-not ($bound -gt 0.0)) { $script:planDeadlineHit = $true; return [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $null; bound = $bound } }
     $endUtc = $deadline.AddSeconds(-2.0)
     $delayMs = $(if (-not $pathLookupSite -or $pathLookupSite -ceq $Site) { [int][Math]::Round($TestPathLookupDelaySec * 1000.0) } else { 0 })
-    $cut = [System.Runtime.CompilerServices.StrongBox[bool]]::new($false)
-    $a = @{ delayMs = $delayMs; endTicks = $endUtc.Ticks; clock = $clock; clockEndSec = $bound; cut = $cut; whatIf = [bool]$WhatIfPreference; confirm = $ConfirmPreference } + $Argument
+    # r2 iteration 2 (adversary-4eb1a354.json): A2/A3 $cut is the helper's -CutState too (set AT the statement that observes an end, with what ended it); A8 the worker runs
+    # under a copy of the caller's $PSDefaultParameterValues (as base's cmdlets did: a caller's New-Item:WhatIf default still holds)
+    $cut = [hashtable]::Synchronized(@{ cut = $false; by = '' })
+    $pdv = $(if ($null -ne $PSDefaultParameterValues -and $PSDefaultParameterValues.Count -gt 0) { $PSDefaultParameterValues.Clone() } else { $null })
+    $a = @{ delayMs = $delayMs; endTicks = $endUtc.Ticks; clock = $clock; clockEndSec = $bound; cut = $cut; whatIf = [bool]$WhatIfPreference; confirm = $ConfirmPreference; pdv = $pdv } + $Argument
     # r2 adversary A6 / r2 A2 (r1 pass 3): the WAIT ends at the EARLIER of the monotonic end (-Clock/-EndSec, the bound from this one sample) and the UTC end (-EndUtc), so a
     # deadline crossing while the worker sleeps or blocks on a share ends the wait there, not at the 120 s cap. Whichever end the waiter gives up on, it sets the shared $cut
     # below before it decides, and the worker reads $cut before every step: the two can no longer see different ends.
-    $q = & (Get-Module VenueChain) { param($t, $a, $s, $c, $n, $u) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $u } `
-        ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound $endUtc
+    $q = & (Get-Module VenueChain) { param($t, $a, $s, $c, $n, $u, $k) Invoke-VenueBoundedRead -ScriptText $t -Argument $a -TimeoutSec $s -Clock $c -EndSec $n -EndIsBoundEnd -EndUtc $u -CutState $k } `
+        ($chainPathLookupHead + $Body + $chainPathLookupTail) $a ([Math]::Max(1.0, $bound)) $clock $bound $endUtc $cut
     $r = @($q.value)
     $err = [string]$q.error
     if ($q.answered -and $r.Count -eq 1 -and $null -ne $r[0].PSObject.Properties['ok']) {
@@ -228,9 +234,14 @@ function Invoke-ChainPathLookup([string]$Site, [string]$Body, [hashtable]$Argume
         if (-not $r[0].ok -and -not $r[0].late -and $inTime) { return [pscustomobject]@{ state = 'FAILED'; value = @(); error = [string]$r[0].error; bound = $bound } }
         $err = $(if ($r[0].error) { [string]$r[0].error } else { 'the answer came after the lookup end' })
     }
-    $cut.Value = $true   # (r2 A2: the worker, still running or not yet started, starts no further path step)
-    # r2 adversary A3: TIMEOUT only when the lookup used its WHOLE cap on its own monotonic clock while the deadline is still further off; any other cut is the deadline's
-    if ($bound -ge $specReadCapSec -and $clock.Elapsed.TotalSeconds -ge $bound -and ($deadline - [DateTime]::UtcNow).TotalSeconds -gt 2.0) { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound } }
+    # r2 iteration 2 A14: no answer, while NO end was seen (by the helper or the worker) and both ends still hold, is the helper's own failure (the worker could not start):
+    # FAILED with its error, never a deadline
+    if (-not $q.answered -and -not $cut.cut -and $clock.Elapsed.TotalSeconds -lt $bound -and [DateTime]::UtcNow -lt $endUtc) { $cut.cut = $true; return [pscustomobject]@{ state = 'FAILED'; value = @(); error = "the lookup could not be run: $err"; bound = $bound } }
+    if (-not $cut.by) { $cut.by = $(if ([DateTime]::UtcNow -ge $endUtc) { 'utc' } else { 'end' }) }   # (an end seen only here, on an answer judged above)
+    $cut.cut = $true   # (r2 A2: the worker, still running or not yet started, starts no further path step)
+    # r2 adversary A3 / r2 iteration 2 A3: TIMEOUT only when the cap WAS the bound and the end SEEN was the monotonic one ($cut.by, recorded where it was observed, never
+    # re-sampled here); a UTC end seen first stays the deadline's
+    if ($bound -ge $specReadCapSec -and $cut.by -ceq 'end') { return [pscustomobject]@{ state = 'TIMEOUT'; value = @(); error = $err; bound = $bound } }
     $script:planDeadlineHit = $true
     [pscustomobject]@{ state = 'DEADLINE'; value = @(); error = $err; bound = $bound }
 }
@@ -322,7 +333,8 @@ if ($rq.state -ceq 'OK') { $RunDir = [string]@($rq.value)[0] }
 # one keeps base's Join-Path
 if (-not $ChainLog) { $ChainLog = $(if ($rq.state -ceq 'OK') { Join-Path $RunDir 'chain.log' } else { [IO.Path]::Join($RunDir, 'chain.log') }) }
 $pwshExe = [Environment]::ProcessPath
-if (-not $Purpose) { $Purpose = "Invoke-VenueChain $(Split-Path -Leaf $RunDir)" }
+# (r2 iteration 2 A5: an unresolved -RunDir names the purpose by text, never through a provider: 'NoSuchProvider::C:\run' made Split-Path throw before CHAIN_RESULT)
+if (-not $Purpose) { $Purpose = "Invoke-VenueChain $(if ($rq.state -ceq 'OK') { Split-Path -Leaf $RunDir } else { [IO.Path]::GetFileName($RunDir.TrimEnd([char]'\', [char]'/')) })" }
 
 function L([string]$Message) {
     $line = "$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')) $Message"
@@ -418,7 +430,9 @@ if ($LegSet -and -not $planDeadlineHit) {
         $seq++
         # VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1: the leaf tests and the resolution run on the bounded lookup (header of Invoke-ChainPathLookup); one the deadline cut short
         # leaves the entry as given, and Read-PlanSpec below (sticky) then starts no read: the plan falls through to exit 3 with CHAIN_RESULT
-        $lq = Invoke-ChainPathLookup 'legspec' 'foreach ($p in $a.p) { Assert-LookupInTime; if (Test-Path -LiteralPath $p -PathType Leaf) { Assert-LookupInTime; (Resolve-Path -LiteralPath $p).Path; break } }' (New-ChainLookupArgument @($ref, (Join-Path $here "legs\$ref")))
+        # (r2 iteration 2 A6: the legs\ fallback is joined IN the worker, and only when the spec as given is no leaf, exactly when base evaluated it: a caller default such as
+        # Join-Path:Resolve never throws for a spec base found directly, and nothing is joined once the deadline cut the plan)
+        $lq = Invoke-ChainPathLookup 'legspec' 'Assert-LookupInTime; if (Test-Path -LiteralPath $a.p[0] -PathType Leaf) { Assert-LookupInTime; (Resolve-Path -LiteralPath $a.p[0]).Path } else { Assert-LookupInTime; $f = Join-Path $a.here ("legs\" + $a.ref); Assert-LookupInTime; if (Test-Path -LiteralPath $f -PathType Leaf) { Assert-LookupInTime; (Resolve-Path -LiteralPath $f).Path } }' ((New-ChainLookupArgument @($ref)) + @{ here = $here; ref = $ref })
         if ($lq.state -ceq 'TIMEOUT') { Stop-PathLookupTimeout "the leg spec '$ref'" $lq }
         if ($lq.state -ceq 'FAILED') { throw $lq.error }
         if ($lq.state -ceq 'OK' -and @($lq.value).Count -eq 0) { Stop-Usage "no leg spec at '$ref'" }
@@ -833,7 +847,7 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 # (no leg can wait for a window), and a plan the deadline left unread (the set planner was not started) still ends DEADLINE, exit 3, with CHAIN_RESULT
 if ($planDeadlineHit -and $plan.Count -eq 0) { $stopReason = 'DEADLINE'; $exitCode = 3; L "CHAIN_PLAN NOT_READ DEADLINE reason=deadline-before-plan legSet=$LegSet" }
 # (r2 A5: each entry the deadline left undecided, typed, before CHAIN_START; CHAIN_RESULT.undecidedEntries carries the same records)
-foreach ($u in $undecidedEntries) { L "CHAIN_PLAN UNDECIDED_ENTRY parameter=$($u.parameter) reportedAs=$($u.reportedAs) parts=$(@($u.parts).Count) entry='$($u.entry)' reason=deadline-cut-the-lookup" }
+foreach ($u in $undecidedEntries) { L "CHAIN_PLAN UNDECIDED_ENTRY parameter=$($u.parameter) reportedAs=$($u.reportedAs) parts=$(@($u.parts).Count) entry=$(ConvertTo-Json -Compress -InputObject ([string]$u.entry)) reason=deadline-cut-the-lookup" }   # (iteration 2 A13: JSON-quoted, one physical line)
 $rateTable = $null
 if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
@@ -842,7 +856,8 @@ if ($PreferQuietWindows -and -not $planDeadlineHit) {
 }
 # (r2 A4: on the deadline route the claim path was never resolved before this line; one that cannot be named (-ClaimDir on a drive that does not exist) is printed as such,
 # never thrown before CHAIN_RESULT. Every other route resolved it in the output guard first, so nothing changes there.)
-$chainStartClaim = try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { if (-not $planDeadlineHit) { throw }; "UNRESOLVED($($_.Exception.Message -replace '\s+', ' '))" }
+# (r2 iteration 2 A5: on the deadline route it is not resolved at all -- no Join-Path, no git child for the default folder, nothing a stalled share could hold)
+$chainStartClaim = $(if ($planDeadlineHit) { "NOT_RESOLVED(deadline)$(if ($ClaimDir) { " claimDir='$ClaimDir'" })" } else { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir })
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$chainStartClaim deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
 $legIndex = 0

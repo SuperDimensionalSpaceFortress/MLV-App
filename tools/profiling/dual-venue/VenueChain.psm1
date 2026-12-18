@@ -1294,8 +1294,12 @@ function Invoke-VenueBoundedRead {
     # in slices of $script:VenueUtcWaitSliceSec, and re-reads BOTH on every wake: either one past its end ends the wait with no answer (the caller's typed unknown), and an answer seen
     # after either end is never acted on. A UTC left that is not one finite number reads as passed (Get-VenueUtcLeftSec, the clock the consumption guard reads too). Absent: unchanged.
     param([Parameter(Mandatory)][string]$ScriptText, [Parameter(Mandatory)]$Argument, [Parameter(Mandatory)][ValidateRange(1.0, 600.0)][double]$TimeoutSec,
-        [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0, [switch]$EndIsBoundEnd, [DateTime]$EndUtc)
+        [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0, [switch]$EndIsBoundEnd, [DateTime]$EndUtc, [hashtable]$CutState = $null)
+    # VENUE-CHAIN-SCALAR-PATH-BOUNDED-RESOLVE-1 r2 (adversary-4eb1a354.json A2/A3): -CutState (optional, a synchronized hashtable the caller's worker also reads) is set AT the
+    # statement that observes an end -- cut = $true, by = 'utc' (the absolute end) or 'end' (-TimeoutSec or -EndSec) -- before anything else, so a worker that checks it starts no
+    # step after the observation, and the caller types the cut by what was SEEN, never by clocks re-read later. Absent: unchanged.
     $hasUtc = $PSBoundParameters.ContainsKey('EndUtc')
+    $markCut = { param([string]$By) if ($null -ne $CutState) { if (-not $CutState['by']) { $CutState['by'] = $By }; $CutState['cut'] = $true } }
     # r28 (sol r27 blocker VENUE-STAGE-NONFINITE-ENDPOINT-ERASES-CAP-1, catalogue B-03, sibling of Get-VenueStagedBuildManifest -CallBudgetEndSec): an -EndSec that is not a
     # finite number is REFUSED, typed, before the worker starts. NaN skipped both the clamp (NaN -lt x is false: the full -TimeoutSec wait) and the late-answer rejection
     # (Elapsed - NaN -gt 0 is false), so an answer past the caller's end was acted on.
@@ -1305,9 +1309,11 @@ function Invoke-VenueBoundedRead {
     # check below protects the result, never the I/O. Every caller that hands over -Clock/-EndSec (Read-VenueFileBytesBounded, so Get-VenueLegHostLoad's second read, the chain's and the
     # batch's host-load reads, and the staged-manifest reads) gets this one check, so no per-site copy can miss it.
     if ($null -ne $Clock -and ($EndSec - $Clock.Elapsed.TotalSeconds) -le 0) {
+        & $markCut 'end'
         return [pscustomobject]@{ answered = $false; value = @(); error = "no time is left of the caller's budget to start the read (its end passed $([Math]::Round($Clock.Elapsed.TotalSeconds - $EndSec, 2)) s ago); nothing was started" }
     }
     if ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0) {
+        & $markCut 'utc'
         return [pscustomobject]@{ answered = $false; value = @(); error = "the caller's absolute end had already passed; nothing was started" }
     }
     $ps = [powershell]::Create()
@@ -1319,9 +1325,11 @@ function Invoke-VenueBoundedRead {
         # its script and argument; a caller descheduled during that setup used to resume past its end and still start the I/O. (Disposed unstarted by the finally below.)
         if ($script:VenueTestPreBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreBeginDelayMs) }
         if ($null -ne $Clock -and ($EndSec - $Clock.Elapsed.TotalSeconds) -le 0) {
+            & $markCut 'end'
             return [pscustomobject]@{ answered = $false; value = @(); error = "no time is left of the caller's budget to start the read (its end passed $([Math]::Round($Clock.Elapsed.TotalSeconds - $EndSec, 2)) s ago, during the worker's setup); nothing was started" }
         }
         if ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0) {
+            & $markCut 'utc'
             return [pscustomobject]@{ answered = $false; value = @(); error = "the caller's absolute end passed during the worker's setup; nothing was started" }
         }
         $async = $ps.BeginInvoke()
@@ -1343,11 +1351,11 @@ function Invoke-VenueBoundedRead {
                 if ($null -ne $Clock) { $left = [Math]::Min($left, $EndSec - $Clock.Elapsed.TotalSeconds) }
                 if ($hasUtc) {
                     $utcLeft = Get-VenueUtcLeftSec -DeadlineUtc $EndUtc
-                    if ($utcLeft -le 0) { $utcCut = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
+                    if ($utcLeft -le 0) { & $markCut 'utc'; $utcCut = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
                     $left = [Math]::Min($left, $utcLeft)
                 }
                 # an end already passed still looks once (WaitOne(0), as the single wait did): a worker that HAS answered is then judged by the late-answer checks below, and disposed
-                if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
+                if (-not ($left -gt 0)) { & $markCut 'end'; $done = $async.AsyncWaitHandle.WaitOne(0); break }
                 if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $script:VenueUtcWaitSliceSec)))) { $done = $true; break }
             }
         }
@@ -1364,16 +1372,19 @@ function Invoke-VenueBoundedRead {
         # r2 (adversary-48578eab.json A1): the read's OWN bound is an end like the caller's. After a stall the last look (WaitOne(0), or the no-clock wait's remainder clamped at 0) can find a
         # worker that finished after -TimeoutSec ran out on $waitClock; that answer is never acted on, on every path (with or without -Clock/-EndSec and -EndUtc). The worker finished, so it is disposed.
         if (($ownLate = $seenSec - $TimeoutSec) -gt 0) {
+            & $markCut 'end'
             return [pscustomobject]@{ answered = $false; value = @(); error = "an answer seen $([Math]::Round($ownLate, 2)) s after the read's own bound ($([Math]::Round($TimeoutSec, 2)) s) is never acted on" }
         }
         # r12 fix iteration (adversary A2 on 09421b77): a caller descheduled past its fixed end finds the worker done and WaitOne(0) true; an answer the caller
         # sees only after -EndSec is never acted on (the worker finished, so it is disposed as usual)
         if ($null -ne $Clock -and ($late = $Clock.Elapsed.TotalSeconds - $EndSec) -gt 0) {
+            & $markCut 'end'
             return [pscustomobject]@{ answered = $false; value = @(); error = "an answer seen $([Math]::Round($late, 2)) s after the call's end is never acted on" }
         }
         # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r1: and on the UTC end too, re-read on the wake that saw the answer. adversary-9bc903a3.json A1: an end the wait already SAW passed ($utcCut)
         # is final, so a later read that recovers (a clock stepped back, one read that threw or answered null) never turns an answer found by that last look into one acted on
         if ($utcCut -or ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0)) {
+            & $markCut 'utc'
             return [pscustomobject]@{ answered = $false; value = @(); error = "an answer seen after the caller's absolute end is never acted on" }
         }
         [pscustomobject]@{ answered = $true; value = @($ps.EndInvoke($async)); error = $null }
