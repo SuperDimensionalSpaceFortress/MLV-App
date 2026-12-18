@@ -549,6 +549,27 @@ class SplicedBodyScanHeaderTests(unittest.TestCase):
         self.assertGreaterEqual(text.count("[System.Management.Automation.Language.Parser]::ParseInput("), 1)
         self.assertGreaterEqual(text.count("[System.Management.Automation.Language.Parser]::ParseFile("), 1)
 
+    def test_r15c_every_class_that_runs_pwsh_or_cmd_is_guarded(self) -> None:
+        """r15 (sol r15 pass 2 A1, blocker): a TestCase class whose body runs cmd.exe or a junction must skip off Windows, and one that runs a
+        scan or a pwsh probe must skip without pwsh; SplicedBodyScanR12SoundnessTests had neither, so an ubuntu shard raised FileNotFoundError.
+        Read from this file's own syntax tree (no subprocess), so it runs on every platform."""
+        source = Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        # The needles are built, so this test's own text does not match them.
+        cmd_call = re.compile(r'\[\s*"' + "cmd" + r'\.exe"')
+        pwsh_call = re.compile(r"\b(?:run_" + "scan|run_" + r"probe)\(|\[\s*" + "PW" + "SH\\b")
+        missing = []
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            body = ast.get_source_segment(source, node) or ""
+            decorators = " ".join(ast.get_source_segment(source, d) or "" for d in node.decorator_list)
+            if cmd_call.search(body) and 'os.name == "nt"' not in decorators:
+                missing.append(f"{node.name}: runs cmd but has no Windows guard")
+            if pwsh_call.search(body) and "requires_pwsh" not in decorators:
+                missing.append(f"{node.name}: runs pwsh but has no pwsh guard")
+        self.assertEqual(missing, [])
+
 
 @requires_pwsh
 @unittest.skipUnless(os.name == "nt", "the ATTR-3 host jobs and their helpers are Windows-only")
@@ -5047,6 +5068,64 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
             result = run_scan(modules=[td / "Extractor.psm1", td / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
         self.assertEqual(self.call_tokens(result, "src.ps1"), [], describe(result["splicedViolations"]))
+
+    def test_r15c_a2_a_prefix_the_scan_cannot_read_hides_no_extractor_call(self) -> None:
+        """r15 pass 2 A2 (blocker) verbatim: `$p = 'X'; Import-Module M.psm1 -Prefix $p`, then the only call `Get-XAttrCudaEmbeddedFunctionSource
+        -Name 'Probe'`. The prefix is unreadable, so the name may be the extractor; the call was dropped from the inventory with no finding.
+        Sibling: the same name run by `&` from a reduced string. Control: a readable -Prefix 'Y' with a call to another Get-X... name and a
+        literal extractor call binds."""
+        rows = {
+            "verbatim": ("$p = 'X'\nImport-Module (Join-Path $PSScriptRoot 'Extractor.psm1') -Prefix $p\nGet-XAttrCudaEmbeddedFunctionSource -Name 'Probe'\n", ["unproven-binding"]),
+            "reduced": ("$p = 'X'\nImport-Module (Join-Path $PSScriptRoot 'Extractor.psm1') -Prefix $p\n$c = 'Get-X' + 'AttrCudaEmbeddedFunctionSource'\n& $c -Name 'Probe'\n", ["unproven-binding"]),
+            "control": ("Import-Module (Join-Path $PSScriptRoot 'Other.psm1') -Prefix 'Y'\n$null = Get-XOtherThing\nGet-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", []),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-r15c-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"{label}.ps1").write_text(body, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+        got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
+        self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
+    def test_r15c_a4_a_redirected_carrier_is_not_tested_in_place(self) -> None:
+        """r15 pass 2 A4 verbatim: `if (Get-Command Get-Date > 'capture.txt') {}` writes the CommandInfo to the file before the if reads
+        anything, so S1 does not contain it. Siblings: `*>&1` and `2>` on the carrier in a while condition. Control: the same if with no
+        redirection is S1."""
+        rows = {
+            "verbatim": ("if (Get-Command Get-Date > 'capture.txt') {}\n", ["unproven-binding"]),
+            "append": ("if (Get-Command Get-Date >> 'capture.txt') {}\n", ["unproven-binding"]),
+            "while-merge": ("while (Get-Command Get-Date *>&1) { break }\n", ["unproven-binding"]),
+            "control": ("if (Get-Command Get-Date) {}\n", []),
+        }
+        self.assert_rows(rows, "attr3-r15c-a4-")
+
+    def test_r15c_a5_a_literal_value_the_scan_cannot_read_fails_closed(self) -> None:
+        """r15 pass 2 A5 verbatim: `Invoke-Command -ScriptBlock { 7 } -OutBuffer:(0-1)`, `-OutBuffer:((- $true))`, `-OutBuffer:([int]-1)` and
+        `-OutBuffer:@(1;2)` are refused by the binder. The last three are read by PowerShell's safe evaluator; (0-1) is built only from
+        literals the scan cannot read, so on a validated Int32 parameter it fails closed. Control: -OutBuffer:([int]2) binds."""
+        rows = {
+            "difference": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:(0-1)\n", ["unproven-binding"]),
+            "negated-true": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:((- $true))\n", ["unproven-binding"]),
+            "cast": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:([int]-1)\n", ["unproven-binding"]),
+            "statements": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:@(1;2)\n", ["unproven-binding"]),
+            "control-cast": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:([int]2)\n", []),
+        }
+        self.assert_rows(rows, "attr3-r15c-a5-")
+
+    def test_r15c_a6_path_bound_calls_against_many_modules_stay_linear(self) -> None:
+        """r15 pass 2 A6 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n inert modules and one source with n literal calls to Probe in
+        M0001.psm1 by path. The path selector compared every module per call (n x n), outside every counter; moduleNameWork counts it."""
+        def build(run_dir, size):
+            modules = []
+            for k in range(1, max(size, 1) + 1):
+                text = standard_extractor_module(["Probe"]) if k == 1 else f"function Inert{k:04d} {{\n    {k}\n}}\n"
+                (run_dir / f"M{k:04d}.psm1").write_text(text, encoding="utf-8")
+                modules.append(run_dir / f"M{k:04d}.psm1")
+            call = f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{run_dir / 'M0001.psm1'}'\n"
+            (run_dir / "src.ps1").write_text(call * max(size, 1), encoding="utf-8")
+            return modules, [run_dir / "src.ps1"]
+        self.assert_linear({"r15c-a6-path-calls-many-modules": (build, ("moduleNameWork",))})
 
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
