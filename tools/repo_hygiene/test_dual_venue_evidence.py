@@ -3489,7 +3489,10 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         module = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         fn = module[module.index("function Copy-VenueOutputByRename {"):]
         fn = "\n".join(l for l in fn[:fn.index("\n}\n")].splitlines() if not l.lstrip().startswith("#"))
-        self.assertIn("[IO.FileMode]::CreateNew", fn, "the copy writes only a NEW file")
+        self.assertIn("[VenueOutputCopyNative]::CopyNew($Source, $dest, [ref]$err)", fn, "the copy writes only a NEW file, through one native handle")
+        native = module[module.index("public static int CopyNew("):]
+        self.assertIn("CreateFileW(tmp, 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)", native, "CREATE_NEW, GENERIC_WRITE | DELETE, no sharing")
+        self.assertNotIn("ReadAllBytes", native, "streamed, never one whole-file array")
         for banned in ("SetAttributes", "Open-VenueChainOutput", "FileMode]::Open", "FileMode]::Create,", "FileMode]::Truncate", "FileMode]::OpenOrCreate", "Copy-Item"):
             self.assertNotIn(banned, fn, f"the copy never opens or re-attributes an existing file ({banned})")
 

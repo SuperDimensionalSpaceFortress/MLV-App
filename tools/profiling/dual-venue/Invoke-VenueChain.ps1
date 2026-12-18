@@ -360,7 +360,7 @@ if (-not $planDeadlineHit) {
     # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A7): discovery is bounded by the census's own room (30 s cap, the 2 s reserve, -DeadlineUtc); a discovery the
     # deadline cut short is the deadline's (the fall-through, exit 3: the census below then has no room either), one that used its whole cap is refused as UNKNOWN below
     $dsBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $ds = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot '' -BoundSec $dsBound -NotAfterUtc $deadline -Detailed:$true } else { [pscustomobject]@{ state = 'OK'; path = '' } })
+    $ds = $(if ($stripOnly) { Get-VenueLegDefaultStripDir -LegScript $LegScript -ReceiptRoot '' -BoundSec $dsBound -NotAfterUtc $deadline.AddSeconds(-2.0) -Detailed:$true } else { [pscustomobject]@{ state = 'OK'; path = '' } })
     $defaultStripDir = [string]$ds.path
     if ($ds.state -ceq 'TIMEOUT' -and ($dsBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)) { $planDeadlineHit = $true }
     # r13 (adversary r12 A2): '' is UNKNOWN, not "no folder": the helper returns it for a root the leg refuses AND for one it could not inspect (a venues.json held open, any
@@ -394,6 +394,8 @@ if (-not $planDeadlineHit) {
             $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
         }
     }
+    # r2 (adversary 1e878d90 A5): a discovery the deadline cut short ends the plan HERE (exit 3): no census without the undiscovered strip zone, so -ChainLog stays untouched
+    if (-not $planDeadlineHit) {
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
         -OutputTopPatterns $topPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
@@ -406,6 +408,7 @@ if (-not $planDeadlineHit) {
         # (r2 adversary pass 2 A4: the identities the census saw AND the identities whose bytes were judged, so a spec renamed aside and back is protected either way)
         $chainSpecKeys = [string[]]@(@($og.specKeys) + @($plan | ForEach-Object { [string]$_.specIdentity }) | Where-Object { $_ } | Sort-Object -Unique)
         $chainLogSafe = $true
+    }
     }
 }
 

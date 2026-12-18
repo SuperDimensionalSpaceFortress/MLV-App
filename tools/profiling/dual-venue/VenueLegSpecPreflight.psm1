@@ -370,41 +370,75 @@ public static class VenueLegSpecNative {
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
+}
+'@
+}
 
-    // VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 3be107bf A1-A6): source (a NEW file this process just wrote) REPLACES the directory entry `destination`. Nothing that
-    // already exists is ever opened for writing: a hard link, symlink or junction at the name has its directory entry replaced, never its target's bytes or attributes changed.
-    // FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE replaces a read-only name as Copy-Item -Force did, with no attribute cleared by
-    // name. Where that class is not supported (ERROR_INVALID_PARAMETER / ERROR_NOT_SUPPORTED: before Windows 10 1809, a non-NTFS volume) and off Windows, the replacing
-    // rename is File.Move(overwrite) (MoveFileEx REPLACE_EXISTING / rename(2)), which also never writes into an existing file. 0 = replaced, else the error code.
+function Initialize-VenueOutputCopyNative {
+    # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 1e878d90 A2): a type of its OWN, compiled on first use (only a leg that copies pays the compile), so a session that
+    # loaded an older VenueLegSpecNative (whose guard above skips recompiling) still gets this copy, never a missing method
+    if ('VenueOutputCopyNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class VenueOutputCopyNative {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, IntPtr info, uint size);
-    public static int ReplaceByRename(string source, string destination) {
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
-            string target = Path.GetFullPath(destination);
-            if (!target.StartsWith(@"\\")) { target = @"\\?\" + target; } else if (!target.StartsWith(@"\\?\") && !target.StartsWith(@"\\.\")) { target = @"\\?\UNC\" + target.Substring(2); }
-            int rc;
-            // DELETE access, share read|write|delete, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT (the source is never followed)
-            using (SafeFileHandle h = CreateFileW(source, 0x00010000, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero)) {
-                if (h.IsInvalid) { return Marshal.GetLastWin32Error(); }
-                byte[] name = Encoding.Unicode.GetBytes(target);
-                int handleOff = IntPtr.Size;            // after the 4-byte Flags, aligned to a pointer
-                int lenOff = handleOff + IntPtr.Size;
-                int nameOff = lenOff + 4;
-                int size = nameOff + name.Length + 2;
-                IntPtr buf = Marshal.AllocHGlobal(size);
-                try {
-                    Marshal.Copy(new byte[size], 0, buf, size);
-                    Marshal.WriteInt32(buf, 0, 0x1 | 0x2 | 0x40);
-                    Marshal.WriteInt32(buf, lenOff, name.Length);
-                    Marshal.Copy(name, 0, buf + nameOff, name.Length);
-                    if (SetFileInformationByHandle(h, 22, buf, (uint)size)) { return 0; }
-                    rc = Marshal.GetLastWin32Error();
-                } finally { Marshal.FreeHGlobal(buf); }
-            }
-            if (rc != 87 && rc != 50) { return rc; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FlushFileBuffers(SafeFileHandle handle);
+    static int SetInfo(SafeFileHandle h, int cls, byte[] data) {
+        IntPtr buf = Marshal.AllocHGlobal(data.Length);
+        try { Marshal.Copy(data, 0, buf, data.Length); return SetFileInformationByHandle(h, cls, buf, (uint)data.Length) ? 0 : Marshal.GetLastWin32Error(); }
+        finally { Marshal.FreeHGlobal(buf); }
+    }
+    static int RenameHandle(SafeFileHandle h, string destination, int cls, int flags) {
+        string target = Path.GetFullPath(destination);
+        if (!target.StartsWith(@"\\")) { target = @"\\?\" + target; } else if (!target.StartsWith(@"\\?\") && !target.StartsWith(@"\\.\")) { target = @"\\?\UNC\" + target.Substring(2); }
+        byte[] name = Encoding.Unicode.GetBytes(target);
+        int lenOff = IntPtr.Size * 2;                   // Flags (or the BOOLEAN ReplaceIfExists), then RootDirectory (NULL), aligned to a pointer
+        byte[] data = new byte[lenOff + 4 + name.Length + 2];
+        BitConverter.GetBytes(flags).CopyTo(data, 0);
+        BitConverter.GetBytes(name.Length).CopyTo(data, lenOff);
+        name.CopyTo(data, lenOff + 4);
+        return SetInfo(h, cls, data);
+    }
+    // VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 r2 (adversary 3be107bf A1-A6; 1e878d90 A7, A9): copy `source` to a NEW file beside `destination` and rename THAT handle over the
+    // name. The new file is created CREATE_NEW with GENERIC_WRITE | DELETE and NO sharing, the bytes are streamed in (no whole-file array), flushed, and the same handle is
+    // renamed (FileRenameInfoEx: REPLACE_IF_EXISTS | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE) or, on failure, deleted (FileDispositionInfo). No name is ever reopened, so
+    // nothing can be swapped in between, and nothing that already exists is opened for writing: a link at the name has its directory entry replaced, never its target's
+    // bytes or attributes. FileRenameInfo (REPLACE_IF_EXISTS only) is the fallback where the Ex class is unsupported (error 87 or 50). 0 = placed, else the error code.
+    public static int CopyNew(string source, string destination, out string error) {
+        error = null;
+        string tmp = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(destination)), ".dvcopy-" + Guid.NewGuid().ToString("N") + ".part");
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
+            try { File.Copy(source, tmp, false); File.Move(tmp, destination, true); return 0; }
+            catch (Exception e) { try { File.Delete(tmp); } catch (Exception) { } error = e.Message; return 1; }
         }
-        try { File.Move(source, destination, true); return 0; }
-        catch (Exception e) { return e.HResult == 0 ? 1 : e.HResult; }
+        // GENERIC_WRITE | DELETE, share none, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+        using (SafeFileHandle h = CreateFileW(tmp, 0x40010000, 0, IntPtr.Zero, 1, 0x80, IntPtr.Zero)) {
+            if (h.IsInvalid) { int c = Marshal.GetLastWin32Error(); error = "the new copy could not be created (error " + c + ")"; return c == 0 ? 1 : c; }
+            bool placed = false;
+            try {
+                using (FileStream src = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16)) {
+                    byte[] buf = new byte[1 << 16];
+                    long off = 0;
+                    int n;
+                    while ((n = src.Read(buf, 0, buf.Length)) > 0) { RandomAccess.Write(h, new ReadOnlySpan<byte>(buf, 0, n), off); off += n; }
+                }
+                if (!FlushFileBuffers(h)) { int c = Marshal.GetLastWin32Error(); error = "the new copy could not be flushed (error " + c + ")"; return c == 0 ? 1 : c; }
+                int rc = RenameHandle(h, destination, 22, 0x1 | 0x2 | 0x40);
+                if (rc == 87 || rc == 50) { rc = RenameHandle(h, destination, 3, 1); }
+                if (rc != 0) { error = "the new copy could not replace the name (error " + rc + ")"; return rc; }
+                placed = true;
+                return 0;
+            } catch (Exception e) { error = e.Message; return e.HResult == 0 ? 1 : e.HResult; }
+            finally { if (!placed) { SetInfo(h, 4, new byte[] { 1 }); } }
+        }
     }
 }
 '@
@@ -718,19 +752,14 @@ function Copy-VenueOutputByRename {
     # moves. No file identity has to be known, so nothing is sampled, inherited or compared. A directory at the name receives the copy inside it, as Copy-Item copies
     # into a directory. Any failure throws (the leg's Invoke-DvCollect: a typed UNRESOLVED receipt) and removes the new file.
     param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
-    Initialize-VenueLegSpecNative
+    # r2 (adversary 1e878d90 A2, A7, A9): the new file is created, streamed, flushed and renamed (or deleted on failure) through ONE unshared handle in its own native type
+    # ([VenueOutputCopyNative]::CopyNew: CREATE_NEW, no whole-file array), so no name is reopened in between and no older loaded type can lack the method
+    Initialize-VenueOutputCopyNative
     $dest = [IO.Path]::GetFullPath($Destination)
     if ([IO.Directory]::Exists($dest)) { $dest = [IO.Path]::Combine($dest, [IO.Path]::GetFileName($Source)) }
-    $bytes = [IO.File]::ReadAllBytes($Source)
-    $tmp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($dest), ('.dvcopy-' + [guid]::NewGuid().ToString('N') + '.part'))
-    $placed = $false
-    try {
-        $fs = [IO.FileStream]::new($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
-        $rc = [VenueLegSpecNative]::ReplaceByRename($tmp, $dest)
-        if ($rc -ne 0) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: the new copy could not replace the name (error $rc)" }
-        $placed = $true
-    } finally { if (-not $placed) { try { [IO.File]::Delete($tmp) } catch { $null = $_ } } }
+    $err = $null
+    $rc = [VenueOutputCopyNative]::CopyNew($Source, $dest, [ref]$err)
+    if ($rc -ne 0) { throw "DVE_LEG_OUTPUT_REFUSED '$Destination' was not written: $err" }
 }
 
 # VENUE-CHAIN-PREFLIGHT-OUTPUT-IDENTITY-1 (adversary 1219c14b A4): no git started under this module writes a trace file. git appends its trace to the file a GIT_TRACE* variable
@@ -762,7 +791,9 @@ function Wait-VenueSliced {
     # clocks: the monotonic cap and the wall -NotAfterUtc) again before every slice, so a forward wall-clock step past the absolute end is seen within one slice, never only
     # when a whole-interval wait returns. $true = done with room left, $false = the room ran out first. & $WaitMs <ms> blocks at most <ms> (it may return early when done).
     # The three scriptblocks are the seam the timing sweep drives with a fake clock (test_venue_chain_runner.py test_poi1_r2_a8_*).
-    param([Parameter(Mandatory)][scriptblock]$IsDone, [Parameter(Mandatory)][scriptblock]$WaitMs, [Parameter(Mandatory)][scriptblock]$LeftMs, [int]$SliceMs = 100)
+    # r2 (adversary 1e878d90 A4): a PLAIN function (no [Parameter] attribute), so no caller's $PSDefaultParameterValues can widen -SliceMs; and the slice is clamped to 1..100 ms
+    param([scriptblock]$IsDone, [scriptblock]$WaitMs, [scriptblock]$LeftMs, [int]$SliceMs = 100)
+    $SliceMs = [int][Math]::Min(100, [Math]::Max(1, $SliceMs))
     while ($true) {
         $l = [long](& $LeftMs)
         if ($l -le 0) { return $false }
@@ -787,13 +818,15 @@ if ([string]::IsNullOrWhiteSpace($Root)) {
     $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
     if ($exe.Count -eq 0) { return 'UNKNOWN|' }
     # (1 s under the caller's room: the git and everything it started are killed with its job BEFORE the caller gives up, so no process outlives the caller's answer)
-    $ms = [long]$CapMs - $sw.ElapsedMilliseconds - 1000
+    # r2 (adversary 1e878d90 A3): halved, because Invoke-DvGit may drain a straggler's pipes for up to its bound again after git exits, then kills the job
+    $ms = [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2)
     if ($ms -le 0) { return 'TIMEOUT|' }
     $git = & (Get-Module DualVenueRunner) {
         param($Exe, $Ms, $Repo)
         # this worker's OWN instance of the runner module (a fresh runspace): its git and its bound, set here, reach no other caller
         $script:DvGitExecutable = $Exe
-        Set-Item -LiteralPath 'function:script:Get-DvGitTimeoutMilliseconds' -Value ([scriptblock]::Create([string][Math]::Max(1L, [long]$Ms)))
+        $script:VenueDiscoveryGitMs = [int][Math]::Min([long][int]::MaxValue, [Math]::Max(1L, [long]$Ms))
+        function script:Get-DvGitTimeoutMilliseconds { $script:VenueDiscoveryGitMs }
         Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
     } ([string]$exe[0].Source) $ms $repo
     if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
