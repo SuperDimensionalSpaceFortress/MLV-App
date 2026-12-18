@@ -4755,15 +4755,17 @@ function Select-ModuleKeysByFullPath($Keys, $FullPaths, [string]$Path) {
     }
     $work = 0L
     $entry = $null
-    if (-not $script:modulePathIndex.TryGetValue($FullPaths, [ref]$entry) -or $entry.count -ne $FullPaths.Count) {
+    # r15 (sol r15 pass 3 A1): the map is read through PSBase (a module labelled 'Keys' or 'Count' is a KEY, which PowerShell's member lookup
+    # on a dictionary answers before the property), as every module-map read is (r12 pass 1 A2).
+    if (-not $script:modulePathIndex.TryGetValue($FullPaths, [ref]$entry) -or $entry.count -ne $FullPaths.PSBase.Count) {
         $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-        foreach ($k in @($FullPaths.Keys)) {
+        foreach ($k in @($FullPaths.PSBase.Keys)) {
             $work++
             $p = [string]$FullPaths[$k]
             if (-not $index.ContainsKey($p)) { $index[$p] = [System.Collections.Generic.List[string]]::new() }
             $index[$p].Add([string]$k)
         }
-        $entry = @{ count = $FullPaths.Count; index = $index }
+        $entry = @{ count = $FullPaths.PSBase.Count; index = $index }
         $script:modulePathIndex[$FullPaths] = $entry
     }
     $keySet = $null
