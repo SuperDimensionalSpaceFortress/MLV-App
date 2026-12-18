@@ -1648,6 +1648,9 @@ function Get-InputContentRefusal {
             # r19 (sol r18 B1, B2): the spec's bytes, read within what is left of the guard's budget, must be the bytes the export-budget preflight judged. A change is the typed
             # SPEC_CHANGED_AFTER_PREFLIGHT before the lease opens (the claim guard) and before any leg runs (the open guard); a read with no answer in the budget is SHARE_UNREACHABLE
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
+            # r5 pass 12 (adversary-4ee212ab.json A2): the stopwatch instant the read is sized at, sampled BEFORE the room (so the time charged to the read below is never less
+            # than what really passed since the room was read)
+            $specSizedSec = $(if ($null -ne $script:guardBudget) { [double]$script:guardBudget.clock.Elapsed.TotalSeconds } else { 0.0 })
             $specBound = $(if ($null -ne $script:guardBudget) { & $contentRoom } else { Get-SpecReadBoundSec })   # r4 A1: the lesser of the stopwatch and the UTC content end
             # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after the progress step, which can take the room the
             # check above saw): a read is never started with less, with the same answer as the check above (the scalar form skips it only at the open guard)
@@ -1659,6 +1662,10 @@ function Get-InputContentRefusal {
             # bounded native walk), so it runs once the read is sized, never between the floor check and the sizing: there it read as room taken before the read and refused a
             # read sized with room. Production passes no seam and this returns at once; the progress step is still re-checked by the sizing check above.
             Wait-GuardReadSeam 'spec'
+            # r5 pass 12 (adversary-4ee212ab.json A2): the read's own clock starts only at the call below, so it is handed what is LEFT of the allowance sized above (the time
+            # since $specSizedSec, the seam's simulated duration or a real suspension, comes out of it), never the whole allowance again: the read ends where the sizing put its
+            # end, and a spent remainder goes over as it is (Get-LegSpecRefusal and Read-SpecBytesWithin read a bound under 0 as no time, never as a default; r4 A3)
+            if ($null -ne $script:guardBudget) { $specBound = [double]$specBound - ([double]$script:guardBudget.clock.Elapsed.TotalSeconds - $specSizedSec) }
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
