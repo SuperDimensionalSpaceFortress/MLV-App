@@ -3413,14 +3413,15 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r3 pass 6 (adversary-d1fb1bf8.json A4): the child's stdout is split on CRLF, a bare CR or LF (the run-log rule, DualVenueRunner.psm1 $script:DvLogLineBreak), never on LF
                 # alone, so `notice<CR>DVE_OUTCOME=INVALID` or `notice<CR>dve_lj92_prefetch_ms=...` is a line of its own and a claim like any other
                 $hsStdoutLines = @(([string]$lp.stdout) -split '\r\n|\r|\n')
-                $hsLines = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_LJ92_PREFETCH_MS\s*=' })
+                # (r3 pass 7, adversary-ba570653.json A5: a bare marker with no `=` is a claim too)
+                $hsLines = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_LJ92_PREFETCH_MS(?![A-Za-z0-9_])' })
                 $hsLine = $(if ($hsLines.Count -eq 1 -and [string]$hsLines[0] -cmatch '^DVE_LJ92_PREFETCH_MS=') { [string]$hsLines[0] } else { $null })
                 $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsUnbounded = ''
                 $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } elseif ($hsLines.Count -eq 1) { 'the leg printed its DVE_LJ92_PREFETCH_MS line in a non-canonical spelling' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
                 if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { $hsLine = $null; $hsWhy = "outcome $outcome is not a measurement" }
                 # r3 (adversary-2a050564.json A4): the value is read from the child's STDOUT, so the outcome it belongs to is the child's STDOUT outcome too, never the merged-stream selector
                 # above ($outcome, the last DVE_OUTCOME over stdout + stderr, which a stderr line can set): exactly ONE DVE_OUTCOME line on stdout, PASS or FAIL, and the same as $outcome
-                $hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_OUTCOME\s*=' })
+                $hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\s*DVE_OUTCOME(?![A-Za-z0-9_])' })
                 $hsOutcome = $(if ($hsOutcomes.Count -eq 1 -and [string]$hsOutcomes[0] -cmatch '^DVE_OUTCOME=(?<o>\S+)$') { $Matches['o'] } else { '' })
                 if ($hsLine -and -not ((Test-DvOrdinalIn $hsOutcome @('PASS', 'FAIL')) -and [string]::Equals($hsOutcome, [string]$outcome, [StringComparison]::Ordinal))) {
                     $hsLine = $null

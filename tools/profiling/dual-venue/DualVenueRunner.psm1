@@ -9766,9 +9766,12 @@ function Get-DvLj92PrefetchAvg {
     foreach ($raw in $candidates) {
         $rawBody = [regex]::Replace([string]$raw, $script:DvRecordStart, '')
         if (-not [regex]::IsMatch($rawBody, $marker, $script:DvCi)) { continue }
-        $other = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<sg>[+\-]?)(?<dg>[0-9]+)(?= |\z)')
-        if ($other.Success -and [regex]::Matches($rawBody, $sessionWord, $script:DvCi).Count -eq 1 -and
-            -not [string]::Equals((ConvertTo-DvSessionKey -Sign $other.Groups['sg'].Value -Digits $other.Groups['dg'].Value), $want, [StringComparison]::Ordinal)) { continue }
+        # r3 pass 7 (adversary-ba570653.json A8): and only an id the app can EMIT is another session's: it prints its uint64 session id plainly (MainWindow.h:1518, MainWindow.cpp
+        # :38795) and never uses 0 (:34498-34499), so no sign, no leading zero, not 0 and at most 18446744073709551615; `session=0`, `04`, `+4` or a 20-digit id past uint64 is a claim
+        $other = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[1-9][0-9]{0,19})(?= |\z)')
+        $emittable = $other.Success -and ($other.Groups['dg'].Value.Length -lt 20 -or [string]::CompareOrdinal($other.Groups['dg'].Value, '18446744073709551615') -le 0)
+        if ($emittable -and [regex]::Matches($rawBody, $sessionWord, $script:DvCi).Count -eq 1 -and
+            -not [string]::Equals($other.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { continue }
         $claimed.Add([string]$raw)
     }
     if ($claimed.Count -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
@@ -9793,9 +9796,13 @@ function Get-DvLj92PrefetchAvg {
     # (the app's only delimiter, MainWindow.cpp), so a token joined by another whitespace character is no field
     # r2 fix 1 (adversary-83bea53f.json A3): the key's boundary is $script:DvNameChar (ASCII, matched case-sensitively), never a bare [A-Za-z0-9_] under ignore-case, which folds U+212A
     # (Kelvin sign) into a name character and hid a second mention such as `<U+212A>raw_prefetch_worker_lj92_ms_avg=27.430`
+    # r3 pass 7 (adversary-ba570653.json A3): each key is counted on the RAW record too (only the log prefix cut), so a second mention in a Qt-location-shaped tail the body cut
+    # drops, or inside a quoted value, is a repeat as well
+    $rawRecord = $rawBody
     $read = {
         param([string]$Key, [string]$ValuePattern)
         $m = [regex]::Matches($line, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi)
+        if ($m.Count -eq 1 -and [regex]::Matches($rawRecord, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count -gt 1) { return "$Key-key-repeated" }
         if ($m.Count -ne 1) { return $(if ($m.Count -eq 0) { "no-$Key-key" } else { "$Key-key-repeated" }) }
         $v = [regex]::Match($line, '(?:^| )' + $Key + '=(?<v>' + $ValuePattern + ')(?= |$)')
         $d = [decimal]0
@@ -9821,6 +9828,10 @@ function Get-DvLj92PrefetchAvg {
     # double sum's last-ulp error could in principle lift a mean of equal decodes across a 0.0005 boundary; that is refused too: the fail-closed side.)
     $half = [decimal]0.0005
     if ($max -lt $avg) { return (& $none 'lj92-max-below-avg') }
+    # r3 pass 7 (adversary-ba570653.json A1, A2): one decode puts the same duration in sum and max (video_mlv.c:1987-1989), formatted twice by the same formatter, so with one decode the
+    # printed max IS the printed avg; and the app runs at most MLV_RAW_UINT16_PREFETCH_MAX_DECODERS = 4 prefetch decoders (src/mlv/mlv_object.h:31)
+    if ($decodes -eq 1 -and $max -ne $avg) { return (& $none 'lj92-one-decode-max-is-not-its-avg') }
+    if ($decoders -gt 4) { return (& $none 'lj92-decoders-above-the-app-cap-of-4') }
     if ($max - $half -gt ($avg + $half) * $decodes) { return (& $none 'lj92-max-above-the-sum-of-all-decodes') }
     [pscustomobject]@{ ms = $avg; maxMs = $max; decodes = [long]$decodes; decoders = [int]$decoders; why = '' }
 }

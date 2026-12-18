@@ -3056,6 +3056,8 @@ function Get-VenueLj92StraddleBounds {
     if ($avg -le 0 -or -not (& $plain $avg) -or -not (& $plain $max) -or $n -le 0 -or $n -ge $scale -or $d -le 0 -or $d -gt 9999 -or $n -ne [decimal]::Truncate($n) -or $d -ne [decimal]::Truncate($d)) {
         return (& $no 'lj92-bound-input-unreadable')
     }
+    # r3 pass 7 (adversary-ba570653.json A2 sibling): the app runs at most 4 prefetch decoders (src/mlv/mlv_object.h:31 MLV_RAW_UINT16_PREFETCH_MAX_DECODERS): more is no record
+    if ($d -gt 4) { return (& $no 'lj92-decoders-above-the-app-cap-of-4') }
     if ($n -le $d) { return (& $no "too-few-decodes-to-bound-the-reset-straddle: decodes=$n decoders=$d") }
     # r3 pass 6 (adversary-d1fb1bf8.json A1 sibling): avg and max are printed by the same 3-place formatter, so a printed max below the printed avg cannot exist (no tolerance)
     if ($max -lt $avg) { return (& $no 'lj92-max-below-avg') }

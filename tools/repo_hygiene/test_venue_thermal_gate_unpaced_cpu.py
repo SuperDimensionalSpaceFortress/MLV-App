@@ -939,6 +939,9 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         got = bounds(cases)
         for (a, m, n, d), g in zip(cases, got):
             with self.subTest(case=(a, m, n, d)):
+                if int(d) > 4:   # (r3 pass 7, adversary-ba570653.json A2: the app runs at most 4 prefetch decoders, src/mlv/mlv_object.h:31)
+                    self.assertEqual(g["why"], "lj92-decoders-above-the-app-cap-of-4", g)
+                    continue
                 if Fraction(m) - Fraction(1, 2000) > (Fraction(a) + Fraction(1, 2000)) * int(n):   # (r2 fix 1, A5: a max no record can carry is refused, by the same exact rule)
                     self.assertEqual(g["why"], "lj92-max-above-the-sum-of-all-decodes", g)
                     continue
@@ -987,8 +990,8 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "$receipt"):
             self.assertNotIn(forbidden, block)
         self.assertIn("$hsStdoutLines = @(([string]$lp.stdout) -split '\\r\\n|\\r|\\n')", block)   # (r3 pass 6 A4: stdout alone, split on CRLF / CR / LF)
-        self.assertIn("$hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_LJ92_PREFETCH_MS\\s*=' }", block)   # (r3: any spelling is a claim)
-        self.assertIn("$hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_OUTCOME\\s*=' })", block)   # (r3 A4: the stdout outcome alone)
+        self.assertIn("$hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_LJ92_PREFETCH_MS(?![A-Za-z0-9_])' }", block)   # (r3: any spelling, a bare marker too, is a claim)
+        self.assertIn("$hsOutcomes = @($hsStdoutLines | Where-Object { $_ -match '^\\s*DVE_OUTCOME(?![A-Za-z0-9_])' })", block)   # (r3 A4: the stdout outcome alone)
         # adversary-8d8a7762.json A3: no log write of its own (a guarded write can stall); the tag rides on the LEG line the batch already writes
         self.assertNotIn("HOST_SPEED", src)
         self.assertNotIn("LogBest", block)
@@ -1161,7 +1164,7 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-repeated-for-the-measured-session")] * 3, got)
         # controls: the app's own canonical record of ANOTHER session (4, 30, 04) never makes the reading ambiguous, and the genuine record alone reads. (pass 6: a record that names
         # two sessions, `session=4 session=31`, is not provably another session's, so it is a claim: Test-DvRecordMentionsSession's inverted rule)
-        others = ["playback_smoke.overlap_summary session=4", "playback_smoke.overlap_summary session=30", "playback_smoke.overlap_summary session=04"]
+        others = ["playback_smoke.overlap_summary session=4", "playback_smoke.overlap_summary session=30", "playback_smoke.overlap_summary session=40"]   # (pass 7 A8: 04 is a claim)
         got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=o) + "\n") for o in others] + [ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n")])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, "")] * 4, got)
         # alone, a record that names the measured session only in a non-canonical spelling is no reading either
@@ -1184,7 +1187,8 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
                 opening = "playback_smoke.overlap_summary" + space + " ".join(f"session={z}{t}" for z, t in zip(zeros, tokens))
                 avg = f"{rng.randint(20000, 70000) / 1000:.3f}"
                 recs.append(r3_record(avg, "200.000", "1000", opening=opening))
-                if not (space == " " and len(tokens) == 1 and tokens[0] != m):
+                # (pass 7 A8: only an id the app can emit -- plain digits, no leading zero, not 0 -- is provably another session)
+                if not (space == " " and len(tokens) == 1 and zeros[0] == "" and tokens[0] != m and tokens[0] != 0):
                     claims += 1
                     canon = avg if (space == " " and len(tokens) == 1 and zeros[0] == "") else None
             logs.append(f"playback_smoke.measured_session id={m}\nplayback_smoke.summary session={m} presented_fps=16.100\n" + "\n".join(recs) + "\n")
@@ -1223,6 +1227,8 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
             cases.append(r3_record(a, m, str(n)))
             if mx < avg:   # (pass 6 A1: one formatter prints both, so any printed max below the printed avg is impossible, no tolerance)
                 want.append((None, "lj92-max-below-avg"))
+            elif n == 1 and mx != avg:   # (pass 7 A1: one decode's max IS its avg; the reader says so before the sum rule)
+                want.append((None, "lj92-one-decode-max-is-not-its-avg"))
             elif mx - half > (avg + half) * n:
                 want.append((None, "lj92-max-above-the-sum-of-all-decodes"))
             else:
@@ -1231,7 +1237,7 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         for c, g, w in zip(cases, got, want):
             with self.subTest(record=c):
                 self.assertEqual((g["ms"], g["why"]), w, g)
-        self.assertEqual({w[1] for w in want}, {"", "lj92-max-below-avg", "lj92-max-above-the-sum-of-all-decodes"}, "the generator must cover every outcome")
+        self.assertLessEqual({"", "lj92-max-below-avg", "lj92-max-above-the-sum-of-all-decodes"}, {w[1] for w in want}, "the generator must cover every outcome")
 
     def test_r3_p6_a1_its_input_a_printed_max_below_the_printed_avg_is_no_reading(self) -> None:
         # adversary-d1fb1bf8.json A1, its input: avg 27.430, max 27.429 over 2 decodes. The app prints both with the same 3-place formatter (MainWindow.cpp :38774-38775) and a mean
@@ -1262,7 +1268,7 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         spell = ["+3", "\uff13", "3x", "3.4"]
         got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in spell])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-repeated-for-the-measured-session")] * 4, got)
-        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in ("30", "04")])
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + r3_record("45.680", "60.000", "1000", opening=f"playback_smoke.overlap_summary session={s}") + "\n") for s in ("30", "4")])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, "")] * 2, got)
 
     def test_r3_p6_a7_a_first_reading_with_an_unbounded_window_says_so(self) -> None:
@@ -1275,6 +1281,32 @@ class HostSlowLj92CovariateR3ModuleTests(unittest.TestCase):
         got = module_json(VENUE_CHAIN, "(Get-VenueHostSpeedTag -Cell x -Backend cpu -Lj92Ms ([decimal]39) -Reference @(@{cell=@('x');lj92Ms=@([decimal]25);lowMs=@();highMs=@()})), "
                                        "(Get-VenueHostSpeedTag -Cell x -Backend cpu -Lj92Ms ([decimal]39) -Reference @([pscustomobject]@{cell=@('x');lj92Ms=@([decimal]25);lowMs=@();highMs=@()}))")
         self.assertEqual([(g["hostSpeed"], g["refN"]) for g in got], [("UNKNOWN", 0), ("UNKNOWN", 0)], got)
+
+    def test_r3_p7_a1_a2_its_inputs_one_decode_whose_max_is_not_its_avg_or_more_decoders_than_the_app_has_is_no_reading(self) -> None:
+        # adversary-ba570653.json A1: one decode puts the same duration in sum and max (video_mlv.c:1987-1989), so 27.430 / max 27.431 / 1 decode cannot exist; A2: the app caps the
+        # prefetch decoders at 4 (src/mlv/mlv_object.h:31 MLV_RAW_UINT16_PREFETCH_MAX_DECODERS), so decoders=5 cannot exist. The reader and the bound helper refuse both
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + r3_record("27.430", "27.431", "1") + "\n"), ps_str(R3_MARK + R3_SUM + r3_record("27.430", "60.000", "1000", decoders="5") + "\n"),
+                         ps_str(R3_MARK + R3_SUM + r3_record("27.430", "27.430", "1") + "\n"), ps_str(R3_MARK + R3_SUM + r3_record("27.430", "60.000", "1000", decoders="4") + "\n")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "lj92-one-decode-max-is-not-its-avg"), (None, "lj92-decoders-above-the-app-cap-of-4"), (27.43, ""), (27.43, "")], got)
+        self.assertEqual([g["why"] for g in bounds([("27.430", "60.000", "1000", "5"), ("27.430", "60.000", "1000", "4")])], ["lj92-decoders-above-the-app-cap-of-4", ""])
+
+    def test_r3_p7_a3_its_input_a_second_lj92_key_in_the_cut_tail_is_a_repeat(self) -> None:
+        # adversary-ba570653.json A3, its input: `... diagnostic=transform (pending) RAW_PREFETCH_WORKER_LJ92_MS_AVG=45.680 (C:/build/MainWindow.cpp:7)`: the location cut hid the second
+        # key from the counter; each of the four keys is counted on the RAW line too
+        tail = " diagnostic=transform (pending) {k}=45.680 (C:/build/MainWindow.cpp:7)"
+        keys = ["RAW_PREFETCH_WORKER_LJ92_MS_AVG", "raw_prefetch_worker_lj92_ms_max", "raw_prefetch_worker_decodes", "raw_prefetch_decoders"]
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + tail.format(k=k) + "\n") for k in keys])
+        self.assertEqual([g["ms"] for g in got], [None] * 4, got)
+        self.assertTrue(all(g["why"].endswith("-key-repeated") for g in got), got)
+
+    def test_r3_p7_a8_its_input_a_session_id_the_app_never_emits_is_not_provably_another_session(self) -> None:
+        # adversary-ba570653.json A8, its input: a second record `session=18446744073709551616` (past uint64, MainWindow.h:1518) or `session=0` (the app skips 0, MainWindow.cpp
+        # :34498-34499) is no Play's own record, so it is a claim; so is a leading zero (the app prints the id plainly). Controls: 4, 30 and the uint64 maximum are other sessions
+        claims = ["18446744073709551616", "0", "04", "+4"]
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + f"playback_smoke.overlap_summary session={s}" + "\n") for s in claims])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-repeated-for-the-measured-session")] * 4, got)
+        got = lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + "\n" + f"playback_smoke.overlap_summary session={s}" + "\n") for s in ("4", "30", "18446744073709551615")])
+        self.assertEqual([(g["ms"], g["why"]) for g in got], [(27.43, "")] * 3, got)
 
     def test_r3_a8_a_dictionary_references_bounds_are_read_and_a_malformed_one_is_skipped(self) -> None:
         # advisory A8, its input: a hashtable reference with lowMs 20 / highMs 35 and a reading of 39 between the thresholds 26 and 45.5: UNKNOWN, never HOSTSLOW_PROVISIONAL;
@@ -1333,6 +1365,13 @@ class HostSlowLj92CovariateR3RunnerTests(unittest.TestCase):
         [b] = self.batches()
         self.assertEqual([(l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(27.43, 0), (None, 0), (31.91, 1)], b["legs"])
         self.assertIn("more than one", b["legs"][1]["hostSpeedReason"])
+
+    def test_r3_p7_a5_its_input_a_bare_marker_line_is_a_second_claim(self) -> None:
+        # adversary-ba570653.json A5, its input: after the genuine lines, a bare `DVE_LJ92_PREFETCH_MS` (no `=`) and a bare `DVE_OUTCOME` line: each is a second claim (no reading)
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},bare:{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(27.43, 0), (None, 0), (31.91, 1)], b["legs"])
 
     def test_r3_a2_class_a_second_reading_line_in_another_spelling_is_ambiguous(self) -> None:
         # the batch sibling of A2: leg 2 prints its canonical line and then `dve_lj92_prefetch_ms=45.680 ...` (lower case): two claims, UNKNOWN, never the first one
