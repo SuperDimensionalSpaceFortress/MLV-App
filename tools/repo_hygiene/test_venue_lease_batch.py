@@ -2822,7 +2822,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a4_mode_lease": ("mode-lease", "job=foreign", None), "a4_mode_exclusive": ("mode-exclusive", "job=foreign", None),
             "a4_MODE_STATUS_light": ("MODE-STATUS", "job=venue-quiet-probe-x", None), "a4_MODE_STATUS": ("MODE-STATUS", "job=foreign", None),
             "mode_Lease": ("mode-Lease", "job=foreign", None),
-            "mode_status": ("mode-status", "job=foreign", "LEASE_AGENT_ENDED"), "mode_upper_status": ("mode-STATUS", "job=foreign", "LEASE_AGENT_ENDED"),
+            "mode_status": ("mode-status", "job=foreign", "LEASE_AGENT_ENDED"), "mode_upper_status": ("mode-STATUS", "job=foreign", None),  # r10 (adversary-eadb2531.json A4): a current line's mode end is "mode-status"
             "mode_status_own": ("mode-status", f"job=leg-lb{tok}", "LEASE_AGENT_ENDED"),
             "demoted_job_foreign": ("demoted", "job=foreign-lbffffffffffff found a 131s gap between successful renews > 120s", None),
             "demoted_job_own": ("demoted", f"job=leg-lb{tok} found a 131s gap between successful renews > 120s", "LEASE_AGENT_ENDED"),
@@ -2982,7 +2982,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             if rnd.random() < 0.35:
                 w = {"agent-exit": "the agent is stopping", "job-not-completed": "queue expired after admission, before launch"}.get(r, "job=" + j + genuine.get(r, ""))
             whys.append((r, w))
-        want = [self._r6_reason_oracle(r, w, tok) for r, w in whys]
+        # r10 (adversary-eadb2531.json A4): these are lines of today's agent (published fields), which writes its mode end as "mode-status" only
+        want = [None if (r.startswith("mode-") and r != "mode-status") else self._r6_reason_oracle(r, w, tok) for r, w in whys]
         self.assertGreater(sum(1 for x in want if x is not None), 80)
         self.assertGreater(sum(1 for x in want if x is None), 150)
         got = self._r6_classes({f"c{i}": self._r6_line(r, w) for i, (r, w) in enumerate(whys)})
