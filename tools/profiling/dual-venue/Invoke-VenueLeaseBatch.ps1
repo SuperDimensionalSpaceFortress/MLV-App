@@ -782,6 +782,28 @@ function Test-NothingAtName([string]$Path) {
     try { $null = [IO.File]::GetAttributes($Path); $false } catch [IO.FileNotFoundException] { $true } catch [IO.DirectoryNotFoundException] { $true } catch { $false }
 }
 
+function Test-GuardAskRoom {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A3): may the guard ask once more (a 200 ms pause, then one more read) inside its budget? Always, with no budget (an inline guard).
+    $gb = $script:guardBudget
+    ($null -eq $gb) -or ($gb.clock.Elapsed.TotalSeconds + 0.2 -lt $gb.sec)
+}
+
+function Find-AcceptedIdentityInCopyZones([string]$Key) {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A4): '' unless a file at a sheet/strip name the planned legs copy to (or inside a directory at such a name, which the copy
+    # writes into) IS the file of identity $Key; else that file and its zone. Lists the copy zones only ($script:SheetZonesOnly); a read that fails throws (the guard refuses).
+    if (-not $Key) { return '' }
+    foreach ($z in @(Get-OutputZones)) {
+        foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop)) {
+            $own = $false
+            foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $own = $true; break } }
+            if (-not $own) { continue }
+            $files = $(if ($c.PSIsContainer) { @(Get-ChildItem -LiteralPath $c.FullName -Force -File -Recurse -ErrorAction Stop) } else { @($c) })
+            foreach ($f in $files) { if ((Get-FileIdentity $f.FullName).key -ceq $Key) { return "$($f.FullName), a file this run writes under $($z.label)" } }
+        }
+    }
+    ''
+}
+
 function Get-InputOutputRefusal {
     # r11 (sol r10 blocker 3): the first validated input (the plan file, then each leg spec) that is now a file this run writes; $null when none is. Defined once the plan is built;
     # the very guard the preflight uses (Get-RunDirOutputRefusal), run again once the claim is held, because an alias can appear while the batch waits for a foreign claim.
@@ -795,6 +817,8 @@ function Get-InputOutputRefusal {
         # a staged build manifest that is gone has no location to compare; Get-InputContentRefusal types that (BUILD_NOT_STAGED). r5b (adversary r5b A1): a folder at its name is not gone.
         # r6 (adversary r6 A1 sibling): gone means not found; a manifest whose lookup is denied is still there (Test-Path said gone)
         if ($g.kind -ceq 'build') { Wait-GuardReadSeam 'existence' }
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: a manifest found gone is NOT asked again, unlike a spec: the r5 hub ruling below makes a gone-then-back manifest that pass's
+        # refusal, fail closed; r2 pass 5 A5's build half is DISTINGUISHED on it)
         if ($g.kind -ceq 'build' -and (Test-NothingAtName $g.path)) {
             if ($script:guardProgress) { $script:guardProgress.answeredFailure = "BUILD_NOT_STAGED $($g.path)" }   # r3 adversary pass 2 A1, r4: read by Invoke-InputGuard if a later read stalls or the pass ends with no room
             if (-not $goneBuild) { $goneBuild = $g }   # r5 (sol r4 B1): sticky, below
@@ -807,12 +831,13 @@ function Get-InputOutputRefusal {
         # moment): the guard is asked again, at most three times, and an input that never stays open is unresolved, never a runner output.
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A5): a first answer of INPUT_VANISHED or INPUT_UNREADABLE no longer ends the asking: the rename may be restored
         # a moment later, so each of the three asks lists again, 200 ms apart (inside the guard worker's bound, which gives up on the whole pass), and the LAST answer stands
+        # (pass 5 A3: and no ask starts once the guard's budget is spent: an answer reached in the 0.5 s grace by an ask started after it would authorize a late pass)
         $code = ''
         for ($ask = 1; $ask -le 3; $ask++) {
             $why = Get-RunDirOutputRefusal $g.path
             if (-not $why -or -not $script:refusalInputUnopened) { $code = ''; break }
             $code = Get-InputUnresolvedCode $g.path
-            if ($ask -lt 3) { [Threading.Thread]::Sleep(200) }
+            if ($ask -lt 3) { if (-not (Test-GuardAskRoom)) { break }; [Threading.Thread]::Sleep(200) }
         }
         if ($why -and $script:refusalInputUnopened -and -not $code) { $code = 'INPUT_UNREADABLE' }
         if ($why -and $script:refusalOutputUnresolved) {
@@ -823,8 +848,22 @@ function Get-InputOutputRefusal {
             $why = ''   # no answer about this input: it is still checked as an input below
         }
         # r5b (adversary r5b A1): no output, but the input may be a folder now (it opens, and reads as nothing)
-        if (-not $why) { $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
-        if (-not $code) { if ($why) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = $why } }; continue }
+        if (-not $why) {
+            $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build')
+            # (r2 pass 5 A5: a data open that failed for a moment after the listing is asked again as well, 200 ms apart, at most three times, inside the budget)
+            for ($k = 2; $code -and $k -le 3 -and (Test-GuardAskRoom); $k++) { [Threading.Thread]::Sleep(200); $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
+        }
+        if (-not $code) {
+            if ($why) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = $why } }
+            # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A4): the post-plan copy-folder pass also compares the file the input was ACCEPTED as (its identity at acceptance)
+            # with every name the planned legs copy to: an accepted spec renamed aside after the plan, its path refilled with a one-link copy, would otherwise stay hard-linked
+            # under a sheet or strip name and be overwritten by the leg's forced copy
+            if ($script:SheetZonesOnly -and $g.PSObject.Properties['accepted'] -and $g.accepted) {
+                $acceptedAt = Find-AcceptedIdentityInCopyZones ([string]$g.accepted.key)
+                if ($acceptedAt) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' was accepted as the file now at $acceptedAt" } }
+            }
+            continue
+        }
         if (-not $unresolved) {
             if ($script:guardProgress) { $script:guardProgress.answeredFailure = "$code $($g.path)" }   # r3 adversary A2: read by Invoke-InputGuard if a later read stalls
             $label = $(if ($g.kind -ceq 'plan') { 'the plan file' } elseif ($g.kind -ceq 'build') { 'the staged build manifest' } else { 'the leg spec' })
@@ -1086,6 +1125,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
+    'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones',   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A3, A4, A5)
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
@@ -1126,10 +1166,18 @@ function Invoke-InputGuard {
         $ps = [powershell]::Create($iss)
         [void]$ps.AddScript($script:GuardWorker.ToString())
         [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars })
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A2): a budget with an absolute end (endUtc: the post-plan copy-folder check's, -DeadlineUtc less its reserve and
+        # grace) starts no worker once that end has passed (a caller stalled between its room read and here), and its wait never runs past it plus the grace
+        $endUtc = $(if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc) { [DateTime]$gb.endUtc } else { $null })
+        if ($null -ne $endUtc -and [DateTime]::UtcNow -ge $endUtc) {
+            return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
+                why = "the inputs could not be checked: $($gb.what) had reached its end ($($endUtc.ToString('o'))) before its worker could start, so no listing was started; nothing was claimed" }
+        }
         $async = $ps.BeginInvoke()
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A4): the wait is what is left of the budget NOW, on its own clock, plus the 0.5 s grace: the worker's setup above
         # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
         $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec - $gb.clock.Elapsed.TotalSeconds) + 0.5 })
+        if ($null -ne $endUtc) { $waitSec = [Math]::Min($waitSec, [Math]::Max(0.0, ($endUtc - [DateTime]::UtcNow).TotalSeconds) + 0.5) }
         if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSec))) {
             $abandoned = $true
             & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
@@ -1964,10 +2012,12 @@ if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $s
     # between this read and its own)
     if ($sheetZoneRoom -lt $script:GuardReadMinSec + 1) {
         Stop-InputIsOutput ([pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
-            why = "the inputs could not be checked against the sheet/strip copy folders: $([Math]::Round([Math]::Max(0.0, $sheetZoneRoom), 2)) s were left before -DeadlineUtc (less $($script:SheetZoneCheckReserveSec) s), under the $($script:GuardReadMinSec) s a listing starts with; nothing was claimed" })
+            why = "the inputs could not be checked against the sheet/strip copy folders: a $([Math]::Round([Math]::Max(0.0, $sheetZoneRoom), 2)) s budget was left before -DeadlineUtc (less $($script:SheetZoneCheckReserveSec) s and the $($script:ClaimRetryGuardGraceSec) s grace), under the $($script:GuardReadMinSec + 1) s a listing starts with; nothing was claimed" })
     }
     $script:SheetZonesOnly = $true
     $script:guardBudget = New-GuardBudget $sheetZoneRoom "the sheet/strip copy-folder check ($([Math]::Round($sheetZoneRoom, 1)) s, the room before -DeadlineUtc less $($script:SheetZoneCheckReserveSec) s, under a $($script:SheetZoneCheckMaxSec) s cap)" 'SHARE_UNREACHABLE' $true 'sheet' $true
+    # (r2 pass 5 A2: and its absolute end, so a stall between the room read above and the worker's start is spent from the deadline, never added after it)
+    $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue $deadline.AddSeconds(-($script:SheetZoneCheckReserveSec + $script:ClaimRetryGuardGraceSec))
     try { $sheetZoneHit = Invoke-InputGuard } finally { $script:guardBudget = $null; $script:SheetZonesOnly = $false }
     if ($sheetZoneHit) { Stop-InputIsOutput $sheetZoneHit }
 }

@@ -1744,8 +1744,25 @@ class VenueChainRunnerTests(unittest.TestCase):
             stamps.append("".join(rng.choice("0123456789٠٦๑１דת'\"-ab") for _ in range(rng.randrange(1, 20))))
         prefixes = {"strip-fx-bachelor-cpu-aaaaaaaa-": True, "strip-fx-pre-3-bachelor-cpu-aaaaaaaa-": True, "strip-fx-bachelor-cpu-bbbbbbbb-": False,
                     "strip-fx-extra-bachelor-cpu-aaaaaaaa-": False, "strip-fx-bachelor-cuda-aaaaaaaa-": False, "strip-fx-ultra-magnus-cpu-aaaaaaaa-": False}
-        wrong = [(pre, s) for pre, own in prefixes.items() for s in stamps if bool(p.match(f"{pre}{s}.png")) != own]
+        # (r2 pass 5 A1: a stamp never holds a '-', so a longer legId's tail is never read as this leg's stamp)
+        wrong = [(pre, s) for pre, own in prefixes.items() for s in stamps if bool(p.match(f"{pre}{s}.png")) != (own and "-" not in s)]
         self.assertEqual(wrong[:20], [], f"{len(wrong)} names disagree with the oracle")
+
+    def test_vcsse1_r2_p5_a1_no_culture_writes_a_hyphen_in_the_stamp(self) -> None:
+        """r2 pass 5 A1 (introduced): with the stamp '.+', leg fx-a claimed strip-fx-a-bachelor-cpu-aaaaaaaa-bachelor-cpu-aaaaaaaa-<stamp>.png, a LONGER legId's name. The stamp
+        is '[^-]+' now: every culture .NET knows, under every optional calendar it offers, formats yyyyMMddHHmmss with no '-' (formatted here every 997 h over 2020..2044)."""
+        pat = self._vcsse1_strip_pattern(VALID_SPEC)
+        body = ("$rx = [regex]::new('" + pat.replace("'", "''") + "', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)\n"
+                "$bad = [Collections.Generic.List[string]]::new(); $n = 0\n"
+                "foreach ($c in [Globalization.CultureInfo]::GetCultures([Globalization.CultureTypes]::AllCultures)) { foreach ($cal in @($c.OptionalCalendars)) { $ci = $c.Clone()\n"
+                "  try { $ci.DateTimeFormat.Calendar = $cal } catch { continue }\n"
+                "  for ($t = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $t -lt [DateTime]::new(2045, 1, 1); $t = $t.AddHours(997)) { $n++; $s = $t.ToString('yyyyMMddHHmmss', $ci)\n"
+                "    if ($s.Contains('-') -or -not $rx.IsMatch('strip-fx-bachelor-cpu-aaaaaaaa-' + $s + '.png')) { if ($bad.Count -lt 10) { $bad.Add(\"$($c.Name) $($cal.GetType().Name) $s\") } } } } }\n"
+                "@{ n = $n; bad = @($bad) } | ConvertTo-Json -Compress")
+        got = self.preflight(body)
+        self.assertGreater(got["n"], 50000)
+        self.assertEqual(got["bad"], [])
+        self.assertFalse(re.match(pat.replace(r"\z", r"\Z"), "strip-fx-bachelor-cpu-aaaaaaaa-bachelor-cpu-aaaaaaaa-20261218121530.png", re.I), "a longer legId's strip")
 
     def test_vcsse1_r2_a3_a5_any_pre_n_stays_claimed_and_an_export_spec_with_a_visual_field_is_conservative(self) -> None:
         """r2 adversary A3 (blocker): the leg copies every self-heal\\pre-<n> folder present in its artifacts share, and a reused job publication folder can hold a prior

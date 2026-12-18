@@ -8705,7 +8705,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         manifest_probe, _ = self._timed_probes(8000, 0, when=f"$p -like '*{stall_commit[:12]}*' -and [IO.File]::Exists('{psq(flag)}')")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
-                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
                   "$cut = 'if ($Phase -ceq ''content'') { $b = $script:guardBudget; if ($b.cutKind -ceq $Input_.kind -and $b.cutItem -eq $Input_.item) { $b.sec = $b.clock.Elapsed.TotalSeconds + $b.room } }'\n"
@@ -8779,7 +8779,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                         f"if ([IO.File]::Exists('{psq(changed)}')) {{ [IO.File]::AppendAllText($Input_.path, ' ') }} }}\n", encoding="utf-8")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
-                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   # the manifest is put back at the content step's progress line, after the location step found it gone and before the content read
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -8837,7 +8837,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator',\n"
-                  "    'Test-NothingAtName', 'Get-HitRefusal', 'Get-WriteDestinationHit', 'Test-RunDirWrite', 'Register-WriteRefusal', 'Stop-InputIsOutput') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  "    'Test-NothingAtName', 'Get-HitRefusal', 'Get-WriteDestinationHit', 'Test-RunDirWrite', 'Register-WriteRefusal', 'Stop-InputIsOutput', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones') { . ([scriptblock]::Create((Get-Def $n))) }\n"
                   # adversary r5 pass 2 A1: a build read's share is capped at 330 s, under a larger budget; the cap is 6 s here (the extracted function's literal), so a share runs out in seconds
                   "$c = Get-Def 'Get-InputContentRefusal'; if (-not $c.Contains('[Math]::Min(330.0,')) { throw 'the 330 s share cap moved' }; . ([scriptblock]::Create($c.Replace('[Math]::Min(330.0,', '[Math]::Min(6.0,')))\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -9476,7 +9476,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 spec.write_text("{}", encoding="utf-8")
                 calls = Path(tmp.name) / "calls.txt"
                 script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
-                          "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-InputOutputRefusal' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+                          "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
                           "function Set-GuardProgress { }; function Wait-GuardReadSeam { }; function Test-NothingAtName { $false }; function Get-InputContentRefusal { $null }\n"
                           f"$script:n = 0; $script:misses = {misses}\n"
                           f"function Get-RunDirOutputRefusal([string]$p) {{ $script:n++; [IO.File]::AppendAllText('{psq(calls)}', 'list '); if ($script:n -le $script:misses) {{ $script:refusalInputUnopened = $true; $script:refusalOutputUnresolved = $false; return 'cannot be resolved' }}; $script:refusalInputUnopened = $false; '' }}\n"
@@ -9487,6 +9487,96 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(r.stdout.strip().splitlines()[-1], want, r.stdout + r.stderr)
                 self.assertEqual(calls.read_text(encoding="utf-8").split(), ["list"] * lists, "the listing was asked again")
+
+    def _p5_refusal(self, body: str) -> str:
+        """Get-InputOutputRefusal, Test-GuardAskRoom and Find-AcceptedIdentityInCopyZones lifted from the runner; $body sets the stubs and the inputs. Prints NONE or HIT <kind> <code>."""
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Get-InputOutputRefusal', 'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "function Set-GuardProgress { }; function Wait-GuardReadSeam { }; function Get-InputContentRefusal { $null }\n"
+                  "$script:guardProgress = $null; $script:guardBudget = $null; $script:SheetZonesOnly = $false\n"
+                  + body +
+                  "$h = Get-InputOutputRefusal; if ($null -eq $h) { 'NONE' } else { 'HIT ' + $h.kind + ' ' + $h.code }\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr
+
+    def test_vcsse1_r2_p5_a3_a5_misses_are_asked_again_only_inside_the_budget(self) -> None:
+        """r2 pass 5 A5 (introduced): a data open that failed for a moment AFTER the listing, and a build manifest renamed away for the first existence look, were final (no
+        re-ask). A3: a re-ask started after the budget was spent could authorize a late pass in the grace. Both now: asked again only while Test-GuardAskRoom holds."""
+        spec = self.case / "p5-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        inputs = f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}' }})\n"
+        clean = "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\nfunction Test-NothingAtName { $false }\n"
+        # (A5) the data open fails once after a clean listing, then opens
+        self.assertEqual(self._p5_refusal(clean + "$script:k = 0; function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { $script:k++; if ($script:k -eq 1) { 'INPUT_UNREADABLE' } else { '' } }\n" + inputs), "NONE")
+        # (A5's build half is DISTINGUISHED: a manifest gone at the first look stays that pass's BUILD_NOT_STAGED, the r5 hub ruling, fail closed)
+        build = f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'build'; item = 1; path = '{psq(spec)}' }})\n"
+        self.assertEqual(self._p5_refusal("function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\n"
+                                          "$script:k = 0; function Test-NothingAtName { $script:k++; $script:k -eq 1 }\nfunction Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n" + build),
+                         "HIT content BUILD_NOT_STAGED")
+        # (A3) a spent budget: no re-ask, the first miss stands
+        spent = "$script:guardBudget = [pscustomobject]@{ sec = 1.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(0.95) } }\n"
+        self.assertEqual(self._p5_refusal(clean + spent + "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'INPUT_UNREADABLE' }\n" + inputs), "HIT unresolved INPUT_UNREADABLE")
+
+    def test_vcsse1_r2_p5_a3_timing_sweep_no_ask_starts_past_the_budget(self) -> None:
+        """TIMING_SWEEP (r2 pass 5 A3): Test-GuardAskRoom over budgets 0.5..10 s (step 0.5) x elapsed 0..budget+1 s (step 0.05) on a fake clock: an ask (200 ms pause + one read)
+        is allowed exactly when it starts at least 200 ms before the budget ends; never with the budget spent. With no budget (an inline guard) always."""
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Test-GuardAskRoom' }, $true); if (-not $f) { 'MISSING'; return }; . ([scriptblock]::Create($f.Extent.Text))\n"
+                  "$rows = foreach ($s in 1..20) { $sec = $s / 2; foreach ($q in 0..([int](($sec + 1) * 20))) { $el = $q / 20\n"
+                  "  $script:guardBudget = [pscustomobject]@{ sec = $sec; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($el) } }; [pscustomobject]@{ sec = $sec; el = $el; ok = [bool](Test-GuardAskRoom) } } }\n"
+                  "$script:guardBudget = $null; @{ rows = @($rows); none = [bool](Test-GuardAskRoom) } | ConvertTo-Json -Compress -Depth 3\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        last = r.stdout.strip().splitlines()[-1]
+        self.assertTrue(last.startswith("{"), last)
+        got = json.loads(last)
+        self.assertTrue(got["none"])
+        for row in got["rows"]:
+            self.assertEqual(row["ok"], row["el"] + 0.2 < row["sec"], row)
+            if row["el"] >= row["sec"]:
+                self.assertFalse(row["ok"], row)
+
+    def test_vcsse1_r2_p5_a4_the_accepted_file_at_a_copy_name_is_refused(self) -> None:
+        """r2 pass 5 A4 (introduced, blocker): an accepted spec renamed aside after the plan, its path refilled by a one-link copy, stayed hard-linked under a sheet name the
+        leg's forced copy overwrites; the post-plan pass checked only the file now at the path. It also compares the ACCEPTED identity with every copy-zone name now."""
+        sheets = self.case / "p5a4-sheets"
+        shutil.rmtree(sheets, ignore_errors=True)
+        sheets.mkdir()
+        (sheets / "sheet-fx-bachelor-cpu-cinematic.png").write_text("x", encoding="utf-8")
+        (sheets / "unrelated.png").write_text("x", encoding="utf-8")
+        spec = self.case / "p5a4-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        body = (f"function Get-OutputZones {{ [pscustomobject]@{{ label = '-SheetCopyDir'; root = '{psq(sheets)}'; leaf = @('^sheet-fx-bachelor-cpu-cinematic\\.png\\z') }} }}\n"
+                "function Get-FileIdentity([string]$p) { [pscustomobject]@{ key = $(if ($p -like '*sheet-fx-*') { 'ACCEPTED' } else { 'OTHER' }); links = 1 } }\n"
+                "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\nfunction Test-NothingAtName { $false }\n"
+                "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n"
+                f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}'; accepted = [pscustomobject]@{{ key = 'ACCEPTED' }} }})\n")
+        self.assertEqual(self._p5_refusal(body + "$script:SheetZonesOnly = $true\n"), "HIT spec")
+        self.assertEqual(self._p5_refusal(body.replace("key = 'ACCEPTED' }", "key = 'NOT-HERE' }") + "$script:SheetZonesOnly = $true\n"), "NONE")
+        self.assertEqual(self._p5_refusal(body), "NONE", "the claim and receipt guards keep their own checks (the copy-zone identity scan is the post-plan pass's)")
+
+    def test_vcsse1_r2_p5_a2_a7_the_guard_starts_nothing_past_its_absolute_end(self) -> None:
+        """r2 pass 5 A2 (introduced, blocker): a caller stalled between the room read and the worker's start launched the worker late and waited a full budget after it.
+        The post-plan budget carries endUtc; Invoke-InputGuard starts no worker at or past it and caps its wait at it plus the grace (swept on a fake clock: ends 0..60 s
+        ahead, step 0.25, against budgets that outlast them). A7: the no-room refusal names the threshold it enforced."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        before, after = f.split("$async = $ps.BeginInvoke()", 1)
+        self.assertIn("if ($null -ne $endUtc -and [DateTime]::UtcNow -ge $endUtc) {", before)
+        cap = [ln.strip() for ln in after.splitlines() if ln.strip().startswith("if ($null -ne $endUtc) { $waitSec = ")]
+        self.assertEqual(len(cap), 1, after[:600])
+        self.assertIn("Add-Member -NotePropertyName endUtc -NotePropertyValue $deadline.AddSeconds(-($script:SheetZoneCheckReserveSec + $script:ClaimRetryGuardGraceSec))", text)
+        self.assertIn("under the $($script:GuardReadMinSec + 1) s a listing starts with", text)
+        script = ("$now = [DateTime]::new(2026, 12, 18, 3, 0, 0, [DateTimeKind]::Utc)\n"
+                  "$line = '" + cap[0].replace("'", "''") + "'\n"
+                  "$sb = [scriptblock]::Create(($line -replace '\\[DateTime\\]::UtcNow', '$now'))\n"
+                  "$rows = foreach ($q in 0..240) { $endUtc = $now.AddSeconds($q / 4); $waitSec = 120.5; . $sb; [pscustomobject]@{ end = $q / 4; wait = $waitSec } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for row in json.loads(r.stdout.strip().splitlines()[-1]):
+            self.assertLessEqual(row["wait"], row["end"] + 0.5 + 1e-9, row)
 
     # r5 ITEM 2 (sol r4 B1; key3 r4 H-B): once Invoke-InputGuard gave up on a location read (locationUnknown), Test-OpenOutputAlias re-resolved -RunDir (Get-PhysicalPath) and read
     # its identity on the main thread, unbounded, and the claim-time refusal probed batch.log: a -RunDir that stopped answering (a UNC share, a junction whose target went away) then

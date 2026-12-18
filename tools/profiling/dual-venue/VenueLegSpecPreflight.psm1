@@ -788,7 +788,9 @@ function Get-VenueSheetStripLeafPattern {
 # calendar writes the date in Hebrew LETTERS, test_vcsse1_r2_a2_every_stamp_the_leg_can_format_is_in_the_census). No date rule holds for every culture, so the stamp is any
 # text after this leg's own commit: the names stay this leg's alone (its whole legId, venue, backend and commit8 before it), and a name that only differs in its stamp
 # is refused (the fail-closed side; r1 adversary pass 3 A2 and r2 adversary A1 are DISTINGUISHED on this evidence).
-$script:VenueStripStampPattern = '.+'
+# r2 pass 5 A1: but never a '-': no culture or calendar .NET formats writes one in yyyyMMddHHmmss (every culture x every optional calendar is formatted in
+# test_vcsse1_r2_p5_a1_no_culture_writes_a_hyphen_in_the_stamp), while '.+' read a LONGER legId's tail (fx-a vs fx-a-bachelor-cpu-aaaaaaaa) as fx-a's stamp.
+$script:VenueStripStampPattern = '[^-]+'
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
