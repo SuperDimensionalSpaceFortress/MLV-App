@@ -381,7 +381,7 @@ if (-not $planDeadlineHit) {
         # (r1 adversary A1: ultra-magnus is a venue of an entry's names only when THAT entry can be offered there, by the predicate $suppPossible is built from above)
         $sheetLeaf = Get-VenueSheetStripLeafPattern -Venues @($Venue) -SheetCopy:(-not $stripOnly) -Legs @($plan | ForEach-Object {
                 $um = ($suppPossible -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)))
-                [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId); venues = @(@($Venue) + $(if ($um) { @('ultra-magnus') } else { @() })) } })
+                [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId); venues = @(@($Venue) + $(if ($um) { @('ultra-magnus') } else { @() })); commit = [string]$SourceCommit } })
         if ($sheetLeaf) {
             $topDirs += $sheetFs
             $topPatterns += $sheetLeaf

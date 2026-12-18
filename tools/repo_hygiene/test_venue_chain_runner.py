@@ -851,10 +851,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         cases = {   # (the refused rows first: they assert that no probe ran in this case yet)
             # (r8, pass 12 A1: the leg's backend here is cuda, VALID_SPEC's first listed one, since no -Backend is passed; a cpu name is no output of this run)
             "own-sheet": ("sheet-fx-p8a4-bachelor-cuda-cinematic.png", True),
-            "own-strip": ("strip-fx-p8a4-bachelor-cuda-a669e33e-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-a669e33e-20261204121530.png", True),
+            "own-strip": ("strip-fx-p8a4-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
             "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cuda-cinematic.png", False),
-            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
@@ -896,7 +896,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         a legId that is not one plain leaf (a separator) is refused, since its copy would land outside the listed folder."""
         cases = {
             "underscore-sheet": ("_fx-r7a3", "sheet-_fx-r7a3-bachelor-cuda-cinematic.png"),   # (r8: cuda, the blank -Backend's first listed backend)
-            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cuda-a669e33e-20261204121530.png"),
+            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cuda-aaaaaaaa-20261204121530.png"),
             "separator": ("fx-r7a3\\sub", None),
         }
         for label, (leg_id, leaf) in cases.items():
@@ -919,10 +919,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         as NTFS names do)."""
         cases = {   # label: (extra args, leaf, refused) -- VALID_SPEC lists backends cuda, cpu, so a blank -Backend runs cuda
             "cpu-run-own-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", True),
-            "cpu-run-own-strip-upper": (("-Backend", "cpu"), "STRIP-FX-P12A1-BACHELOR-CPU-a669e33e-20261204121530.PNG", True),
+            "cpu-run-own-strip-upper": (("-Backend", "cpu"), "STRIP-FX-P12A1-BACHELOR-CPU-aaaaaaaa-20261204121530.PNG", True),
             "blank-run-first-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", True),
             "cpu-run-cuda-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", False),
-            "cpu-run-cuda-strip": (("-Backend", "cpu"), "strip-fx-p12a1-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "cpu-run-cuda-strip": (("-Backend", "cpu"), "strip-fx-p12a1-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
             "blank-run-second-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", False),
         }
         for label, (extra, leaf, refused) in cases.items():
@@ -1013,10 +1013,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         sheets = repo / ".claude-state" / "dual-venue" / "sheets"
         sheets.mkdir(parents=True)
         cases = {   # label: (leaf, refused) -- -Backend cpu, so a cpu strip is this run's output
-            "own-strip": ("strip-fx-p13a3-bachelor-cpu-a669e33e-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "own-strip": ("strip-fx-p13a3-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
             "look-sheet-not-copied-without-sheetcopydir": ("sheet-fx-p13a3-bachelor-cpu-cinematic.png", False),
-            "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
@@ -1101,7 +1101,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spelled_sheets = leg_dir.parent.parent.parent / ".claude-state" / "dual-venue" / "sheets"
         target_sheets.mkdir()
         spelled_sheets.mkdir()
-        leaf = "strip-fx-r11b2-bachelor-cpu-a669e33e-20261204121530.png"
+        leaf = "strip-fx-r11b2-bachelor-cpu-aaaaaaaa-20261204121530.png"
         for label, folder, refused in (("beside-the-target", target_sheets, True), ("spelled-folder-the-leg-never-writes", spelled_sheets, False)):
             with self.subTest(label):
                 for d in (target_sheets, spelled_sheets):
@@ -1579,7 +1579,7 @@ class VenueChainRunnerTests(unittest.TestCase):
                 sheets = self.case / f"sheets-p2a2-{label}"
                 sheets.mkdir()
                 if label == "strip-name":
-                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cuda-a669e33e-20261204121530.png")   # (r8: the blank -Backend runs cuda)
+                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cuda-aaaaaaaa-20261204121530.png")   # (r8: the blank -Backend runs cuda)
                 else:
                     d = sheets / f"sheet-fx-p2a2-{label}-bachelor-cuda-cinematic.png"
                     d.mkdir()
@@ -1646,7 +1646,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): the census took sheet-<legId>-... for EVERY planned leg and the flavor as `.+`, though Invoke-VenueLeg
         copies the sheet only on a look leg (its own flavor) and the strip only when the leg's visual capture is requested. A spec hard-linked under a name no planned leg can
         write is not refused (fail-closed over-refusal); the names the legs do write stay refused (test_r1_adv3_a8..., test_r2_p2_a2..., test_r6_pass8_a4...)."""
-        strip_leaf = "strip-{}-bachelor-cuda-a669e33e-20261204121530.png"
+        strip_leaf = "strip-{}-bachelor-cuda-aaaaaaaa-20261204121530.png"
         opt_out = {**VALID_SPEC, "visualCapture": False, "visualCaptureOptOutReason": "fixture: no window captures"}
         cases = {   # label: ([(spec dict, legId)], leaf linked to the FIRST spec)
             "speed-leg-sheet-name": ([(VALID_SPEC, "fx-e1")], "sheet-fx-e1-bachelor-cuda-cinematic.png"),
@@ -1690,22 +1690,29 @@ class VenueChainRunnerTests(unittest.TestCase):
         def hits(p: str, leaf: str) -> bool:   # (.NET \z is Python's \Z)
             return bool(re.match(p.replace(r"\z", r"\Z"), leaf, re.I))
         odd = pat([(json.dumps({**VALID_SPEC, "legType": ["look"]}), "cpu", "")])
-        for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"):
+        for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"):
             self.assertTrue(hits(odd, leaf), leaf)
         own = pat([(speed, "cpu", "ultra-magnus")])
-        self.assertTrue(hits(own, "strip-fx-ultra-magnus-cpu-a669e33e-20261204121530.png"))
-        self.assertFalse(hits(own, "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"))
+        self.assertTrue(hits(own, "strip-fx-ultra-magnus-cpu-aaaaaaaa-20261204121530.png"))
+        self.assertFalse(hits(own, "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"))
         # r1 adversary A5: a legType the leg refuses (null, another case) counts as able to write both; an opt-out with no reason (refused) still counts for the strip
         for odd_spec in ({**VALID_SPEC, "legType": None}, {**VALID_SPEC, "legType": "Look"}):
             p = pat([(json.dumps(odd_spec), "cpu", "")])
-            for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"):
+            for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"):
                 self.assertTrue(hits(p, leaf), (odd_spec["legType"], leaf))
         p = pat([(json.dumps({**VALID_SPEC, "visualCapture": False}), "cpu", "")])
-        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"), p)
+        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"), p)
+        # r1 adversary pass 2 A3: the strip carries THIS leg's commit (first 8) and a real yyyyMMddHHmmss stamp; pass 2 A5: a reason with no opt-out keeps the strip names
+        res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @([pscustomobject]@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; commit = '" + "a" * 40 + "' }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
+        self.assertTrue(hits(res["p"], "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), res)
+        for leaf in ("strip-fx-bachelor-cpu-00000000-20261218121530.png", "strip-fx-bachelor-cpu-aaaaaaaa-00000000000000.png"):
+            self.assertFalse(hits(res["p"], leaf), (leaf, res))
+        p = pat([(json.dumps({**LOOK_SPEC, "visualCapture": True, "visualCaptureOptOutReason": "fixture"}), "cpu", "")], sheet=False)
+        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), p)
         # r1 adversary A6: a hashtable row's own venues replace -Venues too
         res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @(@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; venues = @('ultra-magnus') }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
-        self.assertTrue(hits(res["p"], "strip-fx-ultra-magnus-cpu-a669e33e-20261204121530.png"), res)
-        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-a669e33e-20261204121530.png"), res)
+        self.assertTrue(hits(res["p"], "strip-fx-ultra-magnus-cpu-aaaaaaaa-20261204121530.png"), res)
+        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"), res)
 
     def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
         """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""
@@ -2557,7 +2564,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 b.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "fx-b", "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
                 sheets = self.case / f"sheets-vcsse1-a1-{label}"
                 sheets.mkdir()
-                os.link(b if linked == "fx-b" else a, sheets / f"strip-{linked}-ultra-magnus-cpu-a669e33e-20261204121530.png")
+                os.link(b if linked == "fx-b" else a, sheets / f"strip-{linked}-ultra-magnus-cpu-aaaaaaaa-20261204121530.png")
                 rd = self.case / f"lane-vcsse1-a1-{label}"
                 r = self.run_chain(rd, [a, b], "-Backend", "cpu", "-SheetCopyDir", str(sheets))
                 if refused:

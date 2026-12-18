@@ -7176,7 +7176,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         such a name is where Invoke-VenueLeg's Copy-Item writes (inside it), so a spec hard-linked to a file in it, or a spec stored in it, was accepted and could be overwritten
         after the lease opened. Both are refused before any claim, open, probe or leg."""
         # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: a sheet name is a LOOK leg's, so those rows plan a look spec; the strip row a speed spec under the leg's exact strip layout)
-        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-a669e33e-20261204121530.png", "hardlink"),
+        for leaf, kind in (("sheet-fx-a-bachelor-cpu-cinematic.png", "hardlink"), ("strip-fx-a-bachelor-cpu-aaaaaaaa-20261204121530.png", "hardlink"),
                            ("sheet-fx-a-bachelor-cpu-cinematic.png", "inside"), ("SHEET-fx-a-bachelor-cpu-cinematic.PNG", "nested-inside")):
             with self.subTest(leaf=leaf, kind=kind):
                 self._fresh_run_dir()
@@ -7212,7 +7212,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         '^strip-.+\\.png\\z', so a spec hard-linked under a name NO planned leg can write was refused: a sheet name of a speed leg (Invoke-VenueLeg copies the sheet only on a
         look leg), a strip name of a look leg (the strip only when the leg's visual capture is requested), and a name of ANOTHER legId that starts with a planned one
         (fx-a never writes strip-fx-a-extra-...). The zone's names are now the planned legs' own (Get-VenueSheetStripLeafPattern, the chain's rule)."""
-        strip = "strip-{}-bachelor-cpu-a669e33e-20261204121530.png"
+        strip = "strip-{}-bachelor-cpu-aaaaaaaa-20261204121530.png"
         speed, look = self._valid_leg_spec_text(), self._valid_look_spec_text()
         cases = {   # label: (spec texts, leaf linked to the FIRST spec, extra args)
             "speed-leg-sheet-name": ([speed], "sheet-fx-a-bachelor-cpu-cinematic.png", ("-SheetCopyDir",)),
@@ -7272,7 +7272,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         """VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r10 (adversary pass 13 A3, the batch sibling): with no -SheetCopyDir the leg still copies its visual strip with -Force into
         <-ReceiptRoot>\\..\\sheets (Invoke-VenueLeg.ps1 $stripDir), a folder no zone listed, so a spec hard-linked to a strip name there was accepted and could be overwritten after
         the lease opened. That folder is now a zone (strip names only). Control: a look-sheet name there is no output (no sheet is copied without -SheetCopyDir)."""
-        for leaf, refused in (("strip-fx-a-bachelor-cpu-a669e33e-20261204121530.png", True), ("sheet-fx-a-bachelor-cpu-cinematic.png", False)):
+        for leaf, refused in (("strip-fx-a-bachelor-cpu-aaaaaaaa-20261204121530.png", True), ("sheet-fx-a-bachelor-cpu-cinematic.png", False)):
             with self.subTest(leaf=leaf):
                 self._fresh_run_dir()
                 base = self.case / "rr-vcpp-r10" / ".claude-state" / "dv"
@@ -11737,6 +11737,28 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
 
 
 @requires_windows_pwsh
+class SheetZoneRecheckTests(unittest.TestCase):
+    """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary pass 2 A1 (introduced): the post-plan re-check against the sheet/strip names went through Get-OutputZones, which opened
+    -RunDir (and the claim dir) before it kept the two copy zones, an unbounded read past -DeadlineUtc on a stalled -RunDir. With $script:SheetZonesOnly it lists only those zones.
+    Run on the runner's own function, lifted from its AST; any other location it opens throws."""
+
+    def test_vcsse1_adv_p2_a1_the_post_plan_recheck_lists_only_the_copy_zones(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-p2a1-")
+        self.addCleanup(tmp.cleanup)
+        sheets = Path(tmp.name) / "sheets"
+        sheets.mkdir()
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'Get-OutputZones', 'Remove-TrailingSeparator') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
+                  "function Wait-GuardReadSeam { }\n"
+                  f"function Get-PhysicalPath([string]$p) {{ if ($p -ceq '{psq(sheets)}') {{ return $p }}; throw ('opened ' + $p) }}\n"
+                  f"$RunDir = '{psq(Path(tmp.name) / 'no-such-run-dir')}'; $script:ClaimDirPath = '{psq(tmp.name)}'; $script:SheetZonesOnly = $true\n"
+                  f"$script:SheetCopyDirPath = '{psq(sheets)}'; $script:SheetCopyDirOutputLeafPatterns = @('^x\\z'); $script:DefaultStripDirPath = ''\n"
+                  "(@(Get-OutputZones) | ForEach-Object { $_.label }) -join ','\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip().splitlines()[-1], "-SheetCopyDir", r.stdout + r.stderr)
+
+
 class ScalarSpecGuardSeamTests(unittest.TestCase):
     """EXPORT-VENUE-LEG-1 r20 (adversary pass 24 A1 on 9b8c4753): the scalar forms (-LegSpec, -LegSet) skip a spec re-read they have no room for ONLY at the open guard,
     where the lease is held and the leg's own -ExpectSpecSha256 binds the bytes it runs (master read no spec there, so a lease whose room after the open held the leg

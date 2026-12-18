@@ -625,8 +625,9 @@ function Get-OutputZones {
     # The folders this run writes into: -RunDir, then the claim dir when it already exists (nothing can sit in one that does not). root = the PHYSICAL path.
     # r13: rootId / ownedIds are the zone's and each existing owned directory's file identity (Get-RunDirOutputRefusal fills them)
     Wait-GuardReadSeam 'rundir'
-    $zones = @([pscustomobject]@{ label = '-RunDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $RunDir)); leaf = $script:RunDirOutputLeafPatterns; dirs = $script:RunDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} })
-    if ($script:ClaimDirPath -and (Test-Path -LiteralPath $script:ClaimDirPath -PathType Container)) {
+    # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary pass 2 A1: the post-plan re-check, $script:SheetZonesOnly, lists the two copy zones alone and never opens -RunDir or the claim dir)
+    $zones = @($(if (-not $script:SheetZonesOnly) { [pscustomobject]@{ label = '-RunDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $RunDir)); leaf = $script:RunDirOutputLeafPatterns; dirs = $script:RunDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} } }))
+    if (-not $script:SheetZonesOnly -and $script:ClaimDirPath -and (Test-Path -LiteralPath $script:ClaimDirPath -PathType Container)) {
         $zones += [pscustomobject]@{ label = '-ClaimDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:ClaimDirPath)); leaf = $script:ClaimDirOutputLeafPatterns; dirs = $script:ClaimDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} }
     }
     if ($script:SheetCopyDirPath -and (Test-Path -LiteralPath $script:SheetCopyDirPath -PathType Container)) {   # (r2: the sheet copies, when that folder already exists)
@@ -637,7 +638,6 @@ function Get-OutputZones {
     if ($script:DefaultStripDirPath -and (Test-Path -LiteralPath $script:DefaultStripDirPath -PathType Container)) {   # (r10, pass 13 A3: the leg's default strip folder)
         $zones += [pscustomobject]@{ label = 'the leg''s default strip folder'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:DefaultStripDirPath)); leaf = $script:DefaultStripDirOutputLeafPatterns; dirs = @(); linked = @(); rootId = $null; ownedIds = @{}; leafDirsDeep = $true }
     }
-    if ($script:SheetZonesOnly) { return @($zones | Where-Object { $_.PSObject.Properties['leafDirsDeep'] }) }   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the post-plan re-check (the two copy zones)
     $zones
 }
 
@@ -1937,7 +1937,8 @@ foreach ($g in $script:guardedInputs) {
 }
 # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the sheet/strip names this plan's legs can write, from each entry's JUDGED bytes (the leg's -ExpectSpecSha256 runs no other) and its backend;
 # an entry with no judged text keeps the broad pattern (fail closed). Every input is then checked against them here, before any claim, as a -LegSet's always is.
-$sheetStripLegs = @($plan | ForEach-Object { $k = Get-SpecDigestKey ([string]$_.spec); [pscustomobject]@{ specText = $(if ($script:SpecJudgedText.ContainsKey($k)) { [string]$script:SpecJudgedText[$k] } else { '' }); backend = [string]$_.backend } })
+$sheetStripLegs = @($plan | ForEach-Object { $k = Get-SpecDigestKey ([string]$_.spec); [pscustomobject]@{ specText = $(if ($script:SpecJudgedText.ContainsKey($k)) { [string]$script:SpecJudgedText[$k] } else { '' }); backend = [string]$_.backend
+        commit = $(if ($legPlanMode) { [string]$_.sourceCommit } else { [string]$SourceCommit }) } })   # (r1 adversary pass 2 A3: the strip carries THIS leg's -SourceCommit)
 if ($script:SheetCopyDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue) -SheetCopy; $script:SheetCopyDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
 if ($script:DefaultStripDirPath) { $sl = Get-VenueSheetStripLeafPattern -Legs $sheetStripLegs -Venues @($Venue); $script:DefaultStripDirOutputLeafPatterns = @($(if ($sl) { $sl })) }
 # (r1 adversary A2: the scalar and -LegPlan forms re-run only the LOCATION check the preflight ran on each input, against the two sheet/strip zones alone, typed as the preflight types
@@ -1950,6 +1951,11 @@ if (-not $LegSet -and ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $s
             if (-not $outputRefusal) { continue }
             $alias = $(if ($g.kind -ceq 'plan') { 'LEG_PLAN_IS_RUN_OUTPUT' } elseif ($g.kind -ceq 'build') { 'BUILD_MANIFEST_IS_RUN_OUTPUT' } else { 'LEG_SPEC_IS_RUN_OUTPUT' })
             $label = $(if ($g.kind -ceq 'plan') { 'the plan file' } elseif ($g.kind -ceq 'build') { 'the staged build manifest' } else { 'the leg spec' })
+            # (r1 adversary pass 2 A2: an input that no longer opens is no alias: it keeps its unresolved type, INPUT_VANISHED or INPUT_UNREADABLE, as the claim guard types it)
+            if ($script:refusalInputUnopened) {
+                $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build'); if (-not $code) { $code = 'INPUT_UNREADABLE' }
+                Stop-InputIsOutput ([pscustomobject]@{ kind = 'unresolved'; input = $g.kind; item = $g.item; code = $code; path = $g.path; why = "$label '$($g.path)' $(if ($code -ceq 'INPUT_VANISHED') { 'is gone (nothing at that name any more)' } else { 'can no longer be opened as a file' }) since it was accepted" })
+            }
             if ($legPlanMode) { Stop-PlanRefused (Get-OutputRefusalCode $alias) $g.item "$label $outputRefusal" } else { Stop-Usage "$(Get-OutputRefusalCode $alias) $label $outputRefusal" }
         }
     } finally { $script:SheetZonesOnly = $false }

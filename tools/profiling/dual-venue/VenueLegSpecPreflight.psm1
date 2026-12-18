@@ -738,8 +738,10 @@ function Get-VenueSheetStripLeafPattern {
         $vcp = $j.PSObject.Properties['visualCapture']
         $vrp = $j.PSObject.Properties['visualCaptureOptOutReason']
         $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and $null -ne $vrp -and -not [string]::IsNullOrWhiteSpace([string]$vrp.Value))
-        $canSheet = $SheetCopy -and ($typeUnknown -or ($lt -is [string] -and $lt -ceq 'look'))
-        $canStrip = $typeUnknown -or ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
+        # (r1 adversary pass 2 A5: a visual-capture pair the leg refuses -- a non-boolean, a reason with no opt-out, an opt-out with no reason -- keeps the rule conservative too)
+        $vcOdd = ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or ($null -ne $vrp -and -not $optOut) -or ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and -not $optOut)
+        $canSheet = $SheetCopy -and ($typeUnknown -or $vcOdd -or ($lt -is [string] -and $lt -ceq 'look'))
+        $canStrip = $typeUnknown -or $vcOdd -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
         if (-not $canSheet -and -not $canStrip) { continue }
         $lidp = $j.PSObject.Properties['legId']
         $ids = @(@("$(if ($null -ne $lidp) { $lidp.Value })") + @(@($leg.ids) | Where-Object { $_ } | ForEach-Object { [string]$_ }) | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique -CaseSensitive)
@@ -761,11 +763,18 @@ function Get-VenueSheetStripLeafPattern {
             }
             $sheetAlts.Add($head + '(?:' + $venueAlt + ')-' + $beRx + '-' + $flRx)
         }
-        if ($canStrip) { $stripAlts.Add($head + '(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $beRx) }
+        if ($canStrip) {
+            # (r1 adversary pass 2 A3: the strip carries the first 8 characters of THIS leg's -SourceCommit, and a stamp the leg formats yyyyMMddHHmmss from the clock; an entry
+            # with no usable commit keeps any 8 hex. The pre-<n> part stays any number: the leg copies every self-heal pre-<n> folder the venue job publishes, which its spec
+            # does not bound.)
+            $cm = [string]$(if ($leg -is [System.Collections.IDictionary]) { $leg['commit'] } elseif ($leg.PSObject.Properties['commit']) { $leg.commit })
+            $cmRx = $(if ($cm -match '^[0-9a-fA-F]{8}') { [regex]::Escape($cm.Substring(0, 8)) } else { '[0-9a-f]{8}' })
+            $stripAlts.Add($head + '(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
+        }
     }
     $parts = @()
     if ($sheetAlts.Count -gt 0) { $parts += 'sheet-(?:' + ($sheetAlts -join '|') + ')' }
-    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-[0-9a-f]{8}-\d{14}' }
+    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d' }
     if ($parts.Count -eq 0) { return '' }
     '^(?:' + ($parts -join '|') + ')\.png\z'
 }
