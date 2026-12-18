@@ -522,19 +522,34 @@ public static class VenueLeaseBatchFinalPath {
         // access 0 (attributes only), share all, OPEN_EXISTING, BACKUP_SEMANTICS (a directory opens too); no OPEN_REPARSE_POINT, so a link is followed to its target
         using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
             if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            uint size = 1024;
-            while (true) {
-                StringBuilder sb = new StringBuilder((int)size);
-                uint n = GetFinalPathNameByHandleW(h, sb, size, 0);
-                if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (n < size) {
-                    string s = sb.ToString();
-                    if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + s.Substring(8); }
-                    if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
-                    return s;
-                }
-                size = n + 1;
+            return FinalPath(h);
+        }
+    }
+    static string FinalPath(SafeFileHandle h) {
+        uint size = 1024;
+        while (true) {
+            StringBuilder sb = new StringBuilder((int)size);
+            uint n = GetFinalPathNameByHandleW(h, sb, size, 0);
+            if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (n < size) {
+                string s = sb.ToString();
+                if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + s.Substring(8); }
+                if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
+                return s;
             }
+            size = n + 1;
+        }
+    }
+    // VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A5): a folder anchor read off ONE handle (Resolve's open): its final path, its identity and whether it is a
+    // directory, so no folder can be swapped in between three separate opens
+    public static string Anchor(string path, out string key, out bool isDir) {
+        using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            isDir = (info.Attributes & 0x10) != 0;
+            return FinalPath(h);
         }
     }
     // r5 (adversary r5 A1): the path's final path and identity read on a pool thread and given up on after timeoutMs, so a path that stopped answering cannot hold the caller.
@@ -648,6 +663,9 @@ function Get-RunDirOutputRefusal([string]$Path) {
         try { $full = Get-PhysicalPath $Path } catch { $script:refusalInputUnopened = $true; throw }
         $zones = @(Get-OutputZones)
         foreach ($z in $zones) {
+            # VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A1): the zone root's identity is read BEFORE it is listed, so every gone-name anchor of this zone (the link resolves
+            # below included) is this very folder: a root swapped for a prepared one after its listing is a lost zone, never a gone name
+            $z.rootId = (Get-FileIdentity $z.root).key
             # r3 (adversary-95105816.json A2): in a zone whose leaf names are copy destinations (leafDirsDeep: -SheetCopyDir), a DIRECTORY at such a name (a link to one included)
             # is an owned directory: the copy writes inside it. Listed once here, it then takes every owned-directory check below (nested links, hard links, inputs inside it).
             if ($z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep) {
@@ -655,7 +673,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $z.dirs = @(@($z.dirs) + $leafDirs)
             }
             # r2 pass 3 (adversary 3c2c703d A1): the zone's anchor for every gone-name skip below: its given name must still reach this physical root (-RunDir retargeted is lost)
-            $zoneAt = New-ListedAnchor -Name $(if ($z.PSObject.Properties['given'] -and $z.given) { [string]$z.given } else { $z.root }) -Phys $z.root
+            $zoneAt = New-ListedAnchor -Name $(if ($z.PSObject.Properties['given'] -and $z.given) { [string]$z.given } else { $z.root }) -Phys $z.root -Key ([string]$z.rootId)
             # a runner-owned name inside the zone that is itself a link: what the runner writes under that name lands at the link's target, so the target is the output
             $linked = @()
             foreach ($c in @(Get-ChildItem -LiteralPath $z.root -Force -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
@@ -682,7 +700,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
             $z.linked = $linked
             # r13 (Dot A2''): a final path has more than one SPELLING (\\localhost\C$\run\gate.log and C:\run\gate.log are one file, one link, no reparse point), so every location
             # below is also compared by identity (volume serial + file index), which no spelling changes. One that cannot be read refuses the input (the catch).
-            $z.rootId = (Get-FileIdentity $z.root).key
+            # (r3 A1: read before the listing above; a root that is another folder now is no zone this guard inspected, refused)
+            if ((Get-FileIdentity $z.root).key -cne $z.rootId) { throw "the output zone '$($z.root)' is no longer the folder that was listed" }
             # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: an owned directory seen present and gone at its identity names nothing (skipped); a link whose target will not identify is refused
             # unless the link entry itself is gone too (then it names nothing): a link that is still there with no target is a dangling link (fail closed)
             foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d; if (Test-Path -LiteralPath $dp -PathType Container) { $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt); if ($oid) { $z.ownedIds[$d] = $oid.key } } }
@@ -714,7 +733,8 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
                     # (pass 2 A4; r2 A2, A3: the zone root stays, and a link's target vanishes only with its entry)
                     $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' })
-                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $walk }) } }
+                    # (r3, adversary 7bec4817 A2-A4: each file's scope is the one its listing gave it, naming every folder it was listed from by identity)
+                    if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $c.listedScope }) } }
                 }
                 foreach ($s in $scan) {
                     # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file listed and gone before its identity (or its path) is read names nothing, so it is no second name of the input
@@ -727,7 +747,9 @@ function Get-RunDirOutputRefusal([string]$Path) {
                             # r2 pass 2 (adversary a05435a0 A2): the kept failure is this input's answer unless an alias is found, so it is published at once, as the base's thrown
                             # refusal was (Get-InputOutputRefusal :893): a read that then stalls the bounded worker still ends on an ANSWERED failure (noAnswer off), refused on this
                             # poll, never a no-answer retried. An alias found later still returns the alias; the worker reads answeredFailure only on a stall or no room.
-                            if ($script:guardProgress) { $script:guardProgress.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $Path" }
+                            # (r3, adversary 7bec4817 A6: read StrictMode-safe; an unset guardProgress threw out of this catch, ahead of the direct alias checks)
+                            $gp = $(try { $script:guardProgress } catch { $null })
+                            if ($gp) { $gp.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $Path" }
                         }
                     }
                     if ($hardLinkOf) { break }
@@ -835,45 +857,54 @@ function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
     #   mayVanish -- the top is a name a check just saw present (an owned directory under the zone root);
     #   entry -- the top was reached through this link entry: it may vanish only when nothing is at the entry either (A3: junction and target both gone name nothing; the
     #            entry still there with no target is a dangling link, refused).
-    # r2 pass 2 (adversary a05435a0 A1): "still there" for keep and top is a DIRECTORY there with its links followed (Test-DirectoryThere), never just an entry at the name: a
+    # r2 pass 2 (adversary a05435a0 A1): "still there" for keep and top is a DIRECTORY there with its links followed (Get-DirectoryAnchor), never just an entry at the name: a
     # destination that is a junction whose target was deleted is a dangling link with nothing under it, so a child gone with that target is the destination lost, refused.
     # r2 pass 3 (adversary 3c2c703d): A1, A2 -- a keep anchor is the very folder the walk began in, not any folder at its name: its name must still reach the same physical path
     # and the same file identity (Test-AnchorThere), so -RunDir retargeted, or a destination swapped for a prepared folder, is a lost anchor. A3 -- mayVanish lets the top go only
     # when NOTHING is at its name (a dangling junction put there is something). A5 -- every scope is a full New-ListedScope object, so no field read throws under StrictMode.
+    # r3 (adversary 7bec4817): A2 -- the top is the very folder the walk listed (its identity read at its listing, topAnchor), not any directory at its name. A3 -- a link's
+    # target is reached through its entry: the entry must still lead to that target (by path and identity), or be gone. A4 -- folder: every folder the name was listed from,
+    # up to the top, is still THE folder listed or has nothing at its name (a subfolder replaced by a dangling junction or a prepared folder is a location lost). A5 -- each
+    # anchor is read off one handle (Get-DirectoryAnchor).
     if (-not ((Test-GoneError $ErrorRecord) -and (Test-NothingAtName $Name))) { return $false }
     if ($null -eq $Scope) { return $true }
     foreach ($k in @($Scope.keep)) { if ($null -ne $k -and -not (Test-AnchorThere $k)) { return $false } }
+    for ($f = $Scope.folder; $null -ne $f -and -not $f.isTop; $f = $f.parent) {
+        if (-not (Test-AnchorThere $f) -and -not (Test-NothingAtName $f.name)) { return $false }
+    }
     if (-not $Scope.top) { return $true }
-    if (Test-DirectoryThere $Scope.top) { return $true }
-    if ($Scope.mayVanish -and (Test-NothingAtName $Scope.top)) { return $true }
-    [bool]$Scope.entry -and (Test-NothingAtName $Scope.entry)
+    $ta = $(if ($Scope.topAnchor) { $Scope.topAnchor } elseif ($Scope.entry) { New-ListedAnchor -Name $Scope.entry -Phys $Scope.top } else { New-ListedAnchor -Name $Scope.top })
+    if (Test-AnchorThere $ta) { return $true }
+    if ($Scope.entry) { return (Test-NothingAtName $Scope.entry) }
+    $Scope.mayVanish -and (Test-NothingAtName $Scope.top)
 }
 
-function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '') {
+function New-ListedScope([object[]]$Keep = @(), [string]$Top = '', [bool]$MayVanish = $false, [string]$Entry = '', $TopAnchor = $null, $Folder = $null) {
     # r2 pass 3 (adversary 3c2c703d A5): the one shape of a Test-ListedGone scope, every field present (a hashtable or object missing one threw PropertyNotFoundStrict under a
-    # caller's Set-StrictMode, and the guard read that as OUTPUT_ZONE_UNRESOLVED)
-    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry }
+    # caller's Set-StrictMode, and the guard read that as OUTPUT_ZONE_UNRESOLVED). r3: topAnchor, the walk's top as listed; folder, the folder record a name was listed from.
+    [pscustomobject]@{ keep = @($Keep | Where-Object { $null -ne $_ }); top = $Top; mayVanish = $MayVanish; entry = $Entry; topAnchor = $TopAnchor; folder = $Folder }
 }
 
-function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '') {
-    # r2 pass 3 (adversary 3c2c703d A1, A2): a folder a walk must not lose: the name it was reached by, and (when known) the physical path and identity it had then
-    [pscustomobject]@{ name = $Name; phys = $Phys; key = $Key }
+function New-ListedAnchor([string]$Name, [string]$Phys = '', [string]$Key = '', $Parent = $null, [bool]$IsTop = $false) {
+    # r2 pass 3 (adversary 3c2c703d A1, A2): a folder a walk must not lose: the name it was reached by, and (when known) the physical path and identity it had then.
+    # r3: a listed folder's record also names the folder that listed it (parent) and whether it is the walk's top
+    [pscustomobject]@{ name = $Name; phys = $Phys; key = $Key; parent = $Parent; isTop = $IsTop }
 }
 
 function Test-AnchorThere($Anchor) {
-    # still a directory at the name (links followed), reaching the same physical path and the same file identity as when the walk began; any failure is lost (fail closed)
-    try {
-        if ($Anchor.phys -and (([string](Get-PhysicalPath $Anchor.name)).TrimEnd('\') -ine ([string]$Anchor.phys).TrimEnd('\'))) { return $false }
-        if ($Anchor.key -and ((Get-FileIdentity $Anchor.name).key -cne $Anchor.key)) { return $false }
-        Test-DirectoryThere $Anchor.name
-    } catch { $false }
+    # still a directory at the name (links followed), reaching the same physical path and the same file identity as when the walk began, all read off ONE handle (r3 A5);
+    # any failure is lost (fail closed)
+    try { $a = Get-DirectoryAnchor $Anchor.name } catch { return $false }
+    $a.isDir -and (-not $Anchor.phys -or $a.phys.TrimEnd('\') -ieq ([string]$Anchor.phys).TrimEnd('\')) -and (-not $Anchor.key -or $a.key -ceq [string]$Anchor.key)
 }
 
-function Test-DirectoryThere([string]$Path) {
-    # r2 pass 2 (adversary a05435a0 A1): a directory at $Path with every link on the way followed. GetFileAttributes ([IO.Directory]::Exists, Test-Path) reads a junction's OWN entry,
-    # so a dangling junction looks like a directory; Get-PhysicalPath opens the name (links followed) and throws when it cannot. Any failure (a denied open, a dangling link) is
-    # $false: an anchor that cannot be seen is lost (fail closed).
-    try { [IO.Directory]::Exists((Get-PhysicalPath $Path)) } catch { $false }
+function Get-DirectoryAnchor([string]$Path) {
+    # r3 (adversary 7bec4817 A5): $Path's final path, identity and kind from one open with every link followed (a dangling link throws). GetFileAttributes ([IO.Directory]::Exists,
+    # Test-Path) reads a junction's OWN entry, so it is never used to say a folder is there (r2 pass 2, adversary a05435a0 A1).
+    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { $null = Get-PhysicalPath $env:SystemRoot }
+    $key = ''; $isDir = $false
+    $phys = [VenueLeaseBatchFinalPath]::Anchor([IO.Path]::GetFullPath($Path), [ref]$key, [ref]$isDir)
+    [pscustomobject]@{ phys = $phys; key = $key; isDir = $isDir }
 }
 
 function Get-ListedPhysicalPath([string]$Path, $Scope) {
@@ -891,19 +922,31 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
     # r1 pass 1 (adversary A2): a caller's $PSDefaultParameterValues (Get-ChildItem:File = $true) would hide every subfolder from a per-folder listing, so none is descended; this
     # scope's empty table shadows it (and reaches every cmdlet called from here)
     $PSDefaultParameterValues = @{}
-    $sc = $(if ($Scope) { New-ListedScope -Keep $Scope.keep -Top $LiteralPath -MayVanish ([bool]$Scope.mayVanish) -Entry ([string]$Scope.entry) } else { New-ListedScope -Top $LiteralPath })
-    $dirs =[System.Collections.Generic.Stack[string]]::new(); $dirs.Push($LiteralPath)
+    # r3 (adversary 7bec4817 A2-A4): each folder's identity is read BEFORE it is listed, and every entry returned carries .listedScope: the caller's keep anchors, the top as
+    # listed (through its link entry when it is a link's target) and the record of the folder it came from (each record naming its parent up to the top). A name gone at its
+    # read is then skipped only while each of those folders is still the one listed, or nothing. A folder swapped in before its listing is listed itself (its names are read).
+    $keep = @(); $mayVanish = $false; $entry = ''
+    if ($Scope) { $keep = @($Scope.keep); $mayVanish = [bool]$Scope.mayVanish; $entry = [string]$Scope.entry }
+    $topAnchor = $null
+    $dirs = [System.Collections.Generic.Stack[object]]::new(); $dirs.Push([pscustomobject]@{ path = $LiteralPath; parent = $null })
     while ($dirs.Count -gt 0) {
         $d = $dirs.Pop()
-        try { $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop) } catch { if (-not (Test-ListedGone $_ $d $sc)) { throw }; $items = @() }
+        try { $k = (Get-FileIdentity $d.path).key; $items = @(Get-ChildItem -LiteralPath $d.path -Force -ErrorAction Stop) } catch {
+            if (-not (Test-ListedGone $_ $d.path (New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $d.parent))) { throw }
+            continue
+        }
+        $isTop = ($null -eq $d.parent)
+        $rec = New-ListedAnchor -Name $d.path -Key $k -Parent $d.parent -IsTop $isTop
+        if ($isTop) { $topAnchor = $(if ($entry) { New-ListedAnchor -Name $entry -Phys $LiteralPath -Key $k -IsTop $true } else { New-ListedAnchor -Name $LiteralPath -Key $k -IsTop $true }) }
+        $at = New-ListedScope -Keep $keep -Top $LiteralPath -MayVanish $mayVanish -Entry $entry -TopAnchor $topAnchor -Folder $rec
         $subs = [System.Collections.Generic.List[string]]::new()
         foreach ($c in $items) {
             if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $subs.Add($c.FullName) }
-            if (-not ($File -and $c.PSIsContainer)) { $c }
+            if (-not ($File -and $c.PSIsContainer)) { Add-Member -InputObject $c -NotePropertyName listedScope -NotePropertyValue $at -Force; $c }
         }
         # Get-ChildItem -Recurse's shape (a folder's entries, then each subfolder in listing order, depth first). r2 (adversary f5b181d4 A1): that is PowerShell's per-folder
         # order, not the base's native one (__pycache__ before agent-share), so no caller may let the order decide: an alias outranks a failure wherever each is met (ranked).
-        for ($i = $subs.Count - 1; $i -ge 0; $i--) { $dirs.Push($subs[$i]) }
+        for ($i = $subs.Count - 1; $i -ge 0; $i--) { $dirs.Push([pscustomobject]@{ path = $subs[$i]; parent = $rec }) }
     }
 }
 
@@ -915,13 +958,15 @@ function Get-InputOutputRefusal {
     # r6 (sol r5b B1 = Dot A1; RPF-06): an output that could not be inspected is its own hit (kind output, OUTPUT_ZONE_UNRESOLVED), never an alias; a real alias outranks it, and it
     # outranks an unresolved input and a content hit (an output zone nobody inspected is never hidden behind them: the receipt guard asks file by file when it sees one)
     $unresolved = $null; $outputUnresolved = $null; $goneBuild = $null
+    # VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A6 siblings): read once, StrictMode-safe (unset off the bounded worker; a caller's Set-StrictMode threw on the read)
+    $gp = $(try { $script:guardProgress } catch { $null }); $gb = $(try { $script:guardBudget } catch { $null })
     foreach ($g in $script:guardedInputs) {
         Set-GuardProgress $g "the location of the $($g.kind) input $($g.path)" 'location'
         # a staged build manifest that is gone has no location to compare; Get-InputContentRefusal types that (BUILD_NOT_STAGED). r5b (adversary r5b A1): a folder at its name is not gone.
         # r6 (adversary r6 A1 sibling): gone means not found; a manifest whose lookup is denied is still there (Test-Path said gone)
         if ($g.kind -ceq 'build') { Wait-GuardReadSeam 'existence' }
         if ($g.kind -ceq 'build' -and (Test-NothingAtName $g.path)) {
-            if ($script:guardProgress) { $script:guardProgress.answeredFailure = "BUILD_NOT_STAGED $($g.path)" }   # r3 adversary pass 2 A1, r4: read by Invoke-InputGuard if a later read stalls or the pass ends with no room
+            if ($gp) { $gp.answeredFailure = "BUILD_NOT_STAGED $($g.path)" }   # r3 adversary pass 2 A1, r4: read by Invoke-InputGuard if a later read stalls or the pass ends with no room
             if (-not $goneBuild) { $goneBuild = $g }   # r5 (sol r4 B1): sticky, below
             continue
         }
@@ -941,23 +986,23 @@ function Get-InputOutputRefusal {
         if ($why -and $script:refusalOutputUnresolved) {
             # r12 (#704 merge): an output zone that will not resolve (-RunDir itself, a junction to it gone) under a guard budget is a location left unknown too (#705 r5 adversary
             # pass 2 A2), so -RunDir is not read again unbounded on the main thread (test_artifact_preflight_r5_adv_p2_a2_a_rundir_junction_removed_after_the_open_...)
-            if (-not $outputUnresolved) { $outputUnresolved = [pscustomobject]@{ kind = 'output'; input = $g.kind; item = $g.item; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $g.path; why = $why; locationUnknown = ($null -ne $script:guardBudget) } }
-            if ($script:guardProgress) { $script:guardProgress.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $($g.path)" }   # r3 adversary A2: read by Invoke-InputGuard if a later read stalls
+            if (-not $outputUnresolved) { $outputUnresolved = [pscustomobject]@{ kind = 'output'; input = $g.kind; item = $g.item; code = 'OUTPUT_ZONE_UNRESOLVED'; path = $g.path; why = $why; locationUnknown = ($null -ne $gb) } }
+            if ($gp) { $gp.answeredFailure = "OUTPUT_ZONE_UNRESOLVED $($g.path)" }   # r3 adversary A2: read by Invoke-InputGuard if a later read stalls
             $why = ''   # no answer about this input: it is still checked as an input below
         }
         # r5b (adversary r5b A1): no output, but the input may be a folder now (it opens, and reads as nothing)
         if (-not $why) { $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
         if (-not $code) { if ($why) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = $why } }; continue }
         if (-not $unresolved) {
-            if ($script:guardProgress) { $script:guardProgress.answeredFailure = "$code $($g.path)" }   # r3 adversary A2: read by Invoke-InputGuard if a later read stalls
+            if ($gp) { $gp.answeredFailure = "$code $($g.path)" }   # r3 adversary A2: read by Invoke-InputGuard if a later read stalls
             $label = $(if ($g.kind -ceq 'plan') { 'the plan file' } elseif ($g.kind -ceq 'build') { 'the staged build manifest' } else { 'the leg spec' })
             # r5 adversary pass 2 A2 (#705), kept through the #704 merge: under a guard budget, an input whose location could not be RESOLVED is a location left unknown, so the caller
             # neither reads it again unbounded (Test-OpenOutputAlias) nor probes batch.log (Stop-PlanRefused); the preflight's refusal of it is unchanged
-            $unresolved = [pscustomobject]@{ kind = 'unresolved'; input = $g.kind; item = $g.item; code = $code; path = $g.path; locationUnknown = ($null -ne $script:guardBudget)
+            $unresolved = [pscustomobject]@{ kind = 'unresolved'; input = $g.kind; item = $g.item; code = $code; path = $g.path; locationUnknown = ($null -ne $gb)
                 why = "$label '$($g.path)' $(if ($code -ceq 'INPUT_VANISHED') { 'is gone (nothing at that name any more)' } else { 'can no longer be opened as a file' }) since it was accepted" }
         }
     }
-    if ($script:guardProgress) { $script:guardProgress.locationsDone = $true }
+    if ($gp) { $gp.locationsDone = $true }
     if ($outputUnresolved) { return $outputUnresolved }
     if ($unresolved) { return $unresolved }
     $content = Get-InputContentRefusal
@@ -971,8 +1016,8 @@ function Get-InputOutputRefusal {
 
 function Wait-GuardReadSeam([string]$Read) {
     # r4: the -GuardReadDelay offline seam (refused with the real um-run.ps1); production passes none and this returns at once
-    $d = $script:guardDelaySeam
-    if ($null -ne $d -and $null -ne $script:guardBudget -and $d.guard -ceq $script:guardBudget.seam -and $d.read -ceq $Read) {
+    $d = $(try { $script:guardDelaySeam } catch { $null }); $gb = $(try { $script:guardBudget } catch { $null })   # (r3 A6 siblings: StrictMode-safe)
+    if ($null -ne $d -and $null -ne $gb -and $d.guard -ceq $gb.seam -and $d.read -ceq $Read) {
         if ($null -ne $d.left) { if ($d.left.n -le 0) { return }; $d.left.n-- }
         [Threading.Thread]::Sleep($d.ms)
     }
@@ -980,7 +1025,7 @@ function Wait-GuardReadSeam([string]$Read) {
 
 function Set-GuardProgress($Input_, [string]$At, [string]$Phase, [string]$Sub = '') {
     # the read the worker starts now: which one Invoke-InputGuard names if it gives up, and when it started, on the guard's own clock (Get-GuardTimingText)
-    $p = $script:guardProgress; if (-not $p) { return }
+    $p = $(try { $script:guardProgress } catch { $null }); if (-not $p) { return }   # (r3 A6 siblings: StrictMode-safe)
     $p.item = $Input_.item; $p.at = $At
     [void]$p.steps.Add(@("${Phase}:$($Input_.kind)$(if ($Input_.item -gt 0) { $Input_.item })$Sub", $script:guardBudget.clock.Elapsed.TotalSeconds))
 }
@@ -1205,7 +1250,7 @@ $script:ClaimRetryReleaseWorker = {
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
-    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Test-DirectoryThere', 'New-ListedScope', 'New-ListedAnchor', 'Test-AnchorThere',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Test-AnchorThere',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
@@ -1367,7 +1412,7 @@ function Get-WriteDestinationHit([string]$Path, [switch]$Directory) {
         $walk = New-ListedScope -Keep (New-ListedAnchor -Name $Path -Phys $phys -Key ([string]$di.key)) -Top $Path
         try { $items = @(Get-ListedChildItem -LiteralPath $Path -File -Recurse -Scope $walk) } catch { $dirFail = $_ }
         foreach ($c in $items) {
-            $ci = $(try { Get-ListedIdentity $c.FullName $walk } catch { if (-not $dirFail) { $dirFail = $_ }; $null })
+            $ci = $(try { Get-ListedIdentity $c.FullName $c.listedScope } catch { if (-not $dirFail) { $dirFail = $_ }; $null })   # (r3 A4: the scope its listing gave it)
             if (-not $ci) { continue }
             if ($inputKeys.ContainsKey($ci.key)) { $g = $inputKeys[$ci.key]; return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = "'$($g.path)' is '$($c.FullName)' (another name for it) inside '$Path', a folder this run writes into" } }
         }
