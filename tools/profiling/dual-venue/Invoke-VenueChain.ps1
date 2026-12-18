@@ -231,9 +231,13 @@ function Read-PlanSpec([string]$Path) {
     # r6 (adversary pass 8 A6): STICKY. Once the deadline has cut one planning read short, no later entry is read or judged (a wall clock stepped back would otherwise hand the next
     # read a fresh allowance and a usage refusal could pre-empt the recorded deadline): every later entry is the deadline's too, and the plan falls through to exit 3.
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r13 (adversary 2d0dc447 A5 sibling): the bound's ABSOLUTE monotonic end, from a timestamp sampled before it, so a
+    # caller suspended between the bound and the read (its relative bound restarts there) opens nothing after it, whatever the wall clock did meanwhile
+    $boundTs = [Diagnostics.Stopwatch]::GetTimestamp()
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
-    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    $boundMonoEnd = $(if ([double]::IsNaN($bound) -or $bound -le 0) { [long]1 } else { $boundTs + [long][Math]::Floor([Math]::Min(3600.0, $bound) * [Diagnostics.Stopwatch]::Frequency) })
+    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline -MonoEndTimestamp $boundMonoEnd
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
@@ -620,8 +624,10 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($built.artifactProblem) { $ap = $built.artifactProblem -split ' ', 2; Write-SuppSkip $Leg $Trigger $ap[0] "$($ap[1])" $true; return }
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
+    $sTs = [Diagnostics.Stopwatch]::GetTimestamp()   # r13 (adversary 2d0dc447 A5 sibling): the bound's absolute monotonic end, sampled before it
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
+    $sMonoEnd = $(if ([double]::IsNaN($sBound) -or $sBound -le 0) { [long]1 } else { $sTs + [long][Math]::Floor([Math]::Min(3600.0, $sBound) * [Diagnostics.Stopwatch]::Frequency) })
+    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline -MonoEndTimestamp $sMonoEnd
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
         $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)

@@ -1379,7 +1379,11 @@ function New-GuardBudget([double]$Sec, [string]$What, [string]$Code, [bool]$Cont
     # r4: ONE absolute deadline for every read of the guard (Invoke-InputGuard bounds them all by it). $Seam names the guard for -GuardReadDelay (claim | gate | open).
     # r5 (key3 r4 B1, Dot 6457724432): $ArtifactsOff: the specs and the manifests are re-read but no cached artifact is hashed -- a batch that holds no claim reads nothing more than
     # master's wait did from the venue's share; the artifacts are hashed again once the claim is held.
-    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff }
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r13 (adversary 2d0dc447 A5): start = the monotonic instant (a Stopwatch timestamp) sampled BEFORE the clock starts, so
+    # the budget's ABSOLUTE monotonic end (Get-SpecReadMonoEnd start sec, from whatever .sec holds when a read starts) is never later than the clock's; every spec re-read
+    # below hands it to the reader, so a guard worker suspended after it took its relative remainder can never open the spec after the budget ended
+    $start = [Diagnostics.Stopwatch]::GetTimestamp()
+    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff; start = $start }
 }
 
 function Get-InputContentRefusal {
@@ -1411,6 +1415,9 @@ function Get-InputContentRefusal {
             # SPEC_CHANGED_AFTER_PREFLIGHT before the lease opens (the claim guard) and before any leg runs (the open guard); a read with no answer in the budget is SHARE_UNREACHABLE
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
             $specBound = $(if ($null -ne $script:guardBudget) { $script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds } else { Get-SpecReadBoundSec })
+            # r13 (adversary 2d0dc447 A5): and the budget's ABSOLUTE monotonic end beside that remainder (0 = none: no budget, or one that carries no start), given to every
+            # read below, so a worker suspended between the remainder and its read opens nothing after the budget ended (the remainder alone restarts at the read)
+            $specMonoEnd = $(if ($null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['start'] -and [long]$script:guardBudget.start -gt 0) { Get-SpecReadMonoEnd ([long]$script:guardBudget.start) ([double]$script:guardBudget.sec) } else { [long]0 })
             $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode -and $g.specSha256) {
                 # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r4 (adversary pass 6 A5, 4c2f7edb A2): ONE bounded read of the spec. Bytes equal to the judged ones were judged in
@@ -1418,7 +1425,7 @@ function Get-InputContentRefusal {
                 # LEG_SPEC_INVALID because a generator file was share-locked after the lease opened, and a cold generator load never holds the claim past -DeadlineUtc. Changed
                 # bytes keep r20's order: master's typed refusals FIRST (LEG_SPEC_INVALID, BAD_BACKEND; judged on these same bytes, without the generator contract), else
                 # SPEC_CHANGED_AFTER_PREFLIGHT -- a refusal either way, so the generator's own judgement of bytes no leg will run is not needed.
-                $specRead = Read-SpecBytesWithin $g.path $specBound
+                $specRead = Read-SpecBytesWithin $g.path $specBound 0 $specMonoEnd   # r13 (2d0dc447 A5): the budget's absolute monotonic end
                 if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
                 if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'LEG_SPEC_INVALID'; why = "'$($g.path)' is not a JSON object" } }   # as Get-LegSpecRefusal
                 $nowSha = Get-BytesSha256 $specRead.bytes
@@ -1433,12 +1440,12 @@ function Get-InputContentRefusal {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
                 # is SPEC_CHANGED_AFTER_PREFLIGHT. Both come from ONE bounded read (Get-LegSpecRefusal answers '' with the sha256 of the bytes it judged), so no second read can differ.
-                $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound)
+                $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound $specMonoEnd)   # r13 (2d0dc447 A5 sibling): the same absolute end
                 if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { return $noAnswerHit }
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
             } elseif ($g.specSha256) {
-                $specRead = Read-SpecBytesWithin $g.path $specBound
+                $specRead = Read-SpecBytesWithin $g.path $specBound 0 $specMonoEnd   # r13 (2d0dc447 A5 sibling, the scalar matched-digest read): the same absolute end
                 if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
                 if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_READ_FAILED'; why = "the leg spec $($g.path) could not be read again after the preflight ($($specRead.error -replace '\s+', ' ')), so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" } }
                 $nowSha = Get-BytesSha256 $specRead.bytes
@@ -1521,7 +1528,7 @@ function Resolve-LegSpecPath([string]$Ref, [string]$BesideDir) {
 
 function Get-LegSpecId([string]$Path) {
     # r19 (sol r18 B2 sibling sweep): a bounded read (no answer before -DeadlineUtc names the leg by its file, as an unreadable spec always did; the spec's content was judged already)
-    $legId = try { $specRead = Read-SpecBytesWithin $Path (Get-SpecReadBoundSec); if ($specRead.state -cne 'OK') { '' } else { [string](([IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specRead.bytes), $true).ReadToEnd() | ConvertFrom-Json).legId) } } catch { '' }
+    $legId = try { $idStart = Get-SpecReadTimestamp; $idBound = Get-SpecReadBoundSec; $specRead = Read-SpecBytesWithin $Path $idBound 0 (Get-SpecReadMonoEnd $idStart $idBound); if ($specRead.state -cne 'OK') { '' } else { [string](([IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$specRead.bytes), $true).ReadToEnd() | ConvertFrom-Json).legId) } } catch { '' }
     # \z, not $: '$' also matches before a final LF, which would ride into the leg name and then into file names (sol r3 A3)
     if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\z') { $legId = [IO.Path]::GetFileNameWithoutExtension($Path) }
     $legId
@@ -1659,7 +1666,10 @@ function Get-SpecReadMonoEnd([long]$Start, [double]$BoundSec) {
     $Start + [long][Math]::Floor([Math]::Min(3600.0, $BoundSec) * [Diagnostics.Stopwatch]::Frequency)
 }
 
-function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec = -1) {
+function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec = -1, [long]$MonoEndTimestamp = 0) {
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r13 (adversary 2d0dc447 A5 sibling): -MonoEndTimestamp (a Stopwatch timestamp, <= 0 none) is the CALLER's absolute
+    # monotonic end (the claim guard's budget); the end this call spends is never later than it, so a guard worker suspended between its remainder and this call
+    # opens no spec and loads no generator file after its budget ended
     # sol r3 A4: the refusal Invoke-VenueLeg would throw (DVE_LEG_SPEC_INVALID) AFTER the lease is open, found before it. '' when the leg can take this backend.
     # Same reads as Invoke-VenueLeg: the file's bytes as UTF-8, ConvertFrom-Json, the schema, then the backend against the spec's own list.
     # sol r3 second pass A1: then the spec fields Invoke-VenueLeg casts or validates BEFORE its terminal try (playSeconds, visualCapture and its opt-out reason,
@@ -1678,6 +1688,7 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     $specBound = $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
     # r8 (adversary b1654656 A2): the read spends the same absolute end the load below gets, never a fresh relative bound after it
     $specMonoEnd = Get-SpecReadMonoEnd $readStart $specBound
+    if ($MonoEndTimestamp -gt 0 -and $specMonoEnd -gt $MonoEndTimestamp) { $specMonoEnd = $MonoEndTimestamp }   # r13 (2d0dc447 A5): never later than the caller's end
     $specRead = Read-SpecBytesWithin $Path $specBound 0 $specMonoEnd
     if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
@@ -1715,8 +1726,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # EXPORT_BUDGET_PREFLIGHT_TIMEOUT, which every caller turns into an exit 2 before any claim or lease.
     try {
         if ($ExportBudgetSpecReadFault) { throw [IO.IOException]::new("EXPORT_BUDGET_SPEC_READ_FAULT seam: the process cannot access the file '$Path' because it is being used by another process") }
+        $readStart = Get-SpecReadTimestamp   # r13 (adversary 2d0dc447 A5 sibling): sampled before the bound, so the read's absolute monotonic end is never later than it
         $readBound = Get-SpecReadBoundSec
-        $specRead = Read-SpecBytesWithin $Path $readBound ($ExportBudgetSpecReadDelaySec * 1000)
+        $specRead = Read-SpecBytesWithin $Path $readBound ($ExportBudgetSpecReadDelaySec * 1000) (Get-SpecReadMonoEnd $readStart $readBound)
         if ($specRead.state -ceq 'TIMEOUT') { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight's read of the leg spec did not answer within $([Math]::Round([Math]::Max(0.0, $readBound), 1)) s (the time left before -DeadlineUtc, less 2 s, under a 120 s cap), so its job budget is unchecked; no claim or lease is taken on it" }
         if ($specRead.state -cne 'OK') { throw [IO.IOException]::new([string]$specRead.error) }
         $specBytes = [byte[]]$specRead.bytes
@@ -1839,7 +1851,8 @@ if ($legPlanMode) {
         $outputRefusal = Get-RunDirOutputRefusal $planPath   # r9: the plan is an input too (leg-plan.json is written over it once the claim is held)
         if ($outputRefusal) { Stop-PlanRefused (Get-OutputRefusalCode 'LEG_PLAN_IS_RUN_OUTPUT') 0 "the plan file $outputRefusal" }
         # r19 (sol r18 B2 sibling sweep): the plan's read is bounded by the room before -DeadlineUtc too; no answer in it is the typed LEG_PLAN_UNREADABLE, never a read past the deadline
-        $planRead = Read-SpecBytesWithin $planPath (Get-SpecReadBoundSec)
+        $planStart = Get-SpecReadTimestamp; $planBound = Get-SpecReadBoundSec   # r13 (adversary 2d0dc447 A5 sibling): and its absolute monotonic end, sampled before the bound
+        $planRead = Read-SpecBytesWithin $planPath $planBound 0 (Get-SpecReadMonoEnd $planStart $planBound)
         if ($planRead.state -ceq 'TIMEOUT') { Stop-PlanRefused 'LEG_PLAN_UNREADABLE' 0 "'$planPath' could not be read within the time left before -DeadlineUtc" }
         $doc = try { if ($planRead.state -cne 'OK') { throw [string]$planRead.error }; [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$planRead.bytes), $true).ReadToEnd() | ConvertFrom-Json -NoEnumerate } catch { Stop-PlanRefused 'LEG_PLAN_UNREADABLE' 0 "'$planPath' is not JSON: $($_.Exception.Message)" }
         # Dot B1: the entries are kept exactly as written, nulls included, so each is shape-checked at its ORIGINAL position below. Nothing here filters, unrolls or wraps them.

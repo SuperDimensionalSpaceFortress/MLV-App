@@ -224,22 +224,36 @@ public static class VenueLegSpecNative {
             // than the pause: the read observed after its cap was OK); a wide bracket is taken again whatever it judged. A2: the wall clock AT the monotonic reading
             // is estimated by the bracket's midpoint (the first wall reading under-stated the wall end's overshoot by up to the bracket's width, and an earlier wall
             // end lost to the cap). A3: a wall end seen spent by ANY reading of this judgement stays spent (a retake after a step back no longer discards it).
+            // r13 (adversary 2d0dc447 A1): the LIVE answer is judged on a monotonic reading taken AFTER the bracket's second wall reading (monoLate), so a pause
+            // anywhere inside the bracket (the last attempt's included, which is never taken again) is spent before a live answer, never handed back: the read that
+            // completed after its cap no longer answers OK from a monotonic reading older than the pause. The label still comes from the bracket's own reading.
+            // r13 (adversary 2d0dc447 A2, the rollback case): a wall end seen spent by an EARLIER snapshot of this judgement keeps that sighting's overshoot: the wall
+            // reading that saw it, carried forward on the monotonic clock to the labelling reading (seenWall + the monotonic time since), so a retake after a step
+            // back never pairs the sighting with a later, pre-expiry wall estimate (a deadline stop labelled the cap's).
             long freq = System.Diagnostics.Stopwatch.Frequency;
             bool wallSeenOnce = false;
+            long seenWall = 0, seenMono = 0; int seenAttempt = 0;
             for (int attempt = 1; ; attempt++) {
                 long wall1 = DateTime.UtcNow.Ticks;
                 if (TestSamplePausePoint == 0) { PauseBetweenSamples(entry); }
                 long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (TestSamplePausePoint == 1) { PauseBetweenSamples(entry); }
                 long wall2 = DateTime.UtcNow.Ticks;
+                long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();
                 long wallNow = Math.Max(wall1, wall2);
-                if (notAfter > 0 && wallNow >= notAfter) { wallSeenOnce = true; }
+                // (the sighting is paired with monoLate, read after BOTH wall readings, so carrying it forward never over-states the wall's overshoot)
+                if (notAfter > 0 && wallNow >= notAfter && !wallSeenOnce) { wallSeenOnce = true; seenWall = wallNow; seenMono = monoLate; seenAttempt = attempt; }
                 long elapsedNow = (long)Math.Floor((monoNow - startTs) * 1000.0 / freq);
                 int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
                 if (Math.Abs(wall2 - wall1) > SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }
-                if (left > 0 && !wallSeenOnce) { return left; }
-                if (left > 0) { wall = true; return 0; }   // A3: only the wall end, seen spent by an earlier reading of this judgement, is spent
-                wall = FirstEndIsWall(wall || wallSeenOnce, capMs, startTs, notAfter, wall1 + (wall2 - wall1) / 2, monoEnd, monoNow, freq);
+                bool wallLate;
+                int leftLate = BoundLeftMs(capMs, (long)Math.Floor((monoLate - startTs) * 1000.0 / freq), notAfter, wallNow, monoEnd, monoLate, freq, out wallLate);
+                if (left > 0 && leftLate > 0 && !wallSeenOnce) { return Math.Min(left, leftLate); }
+                if (left > 0 && wallSeenOnce) { wall = true; return 0; }   // A3: only the wall end, seen spent by an earlier reading of this judgement, is spent
+                long labelMono = left > 0 ? monoLate : monoNow;   // spent only at monoLate (an end passed inside the bracket): labelled at that reading
+                long wallEst = left > 0 ? wall2 : wall1 + (wall2 - wall1) / 2;
+                if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }
+                wall = FirstEndIsWall(wall || wallLate || wallSeenOnce, capMs, startTs, notAfter, wallEst, monoEnd, labelMono, freq);
                 return 0;
             }
         }
@@ -936,7 +950,9 @@ function ConvertTo-VenueGeneratorContract {
     if (@($perr).Count -gt 0) { return @{ params = $null; ast = $null; sha256 = $sha; error = "GENERATOR_UNREADABLE '$Path' does not parse" } }
     if ($null -ne $Live -and -not (& $Live)) { return $spent }   # r12 (adversary 4b0179b1 A4): a parse that ran past the room starts no attribute extraction
     $params = @{}
-    if ($null -ne $ast.ParamBlock) { foreach ($pa in $ast.ParamBlock.Parameters) { $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') } }
+    # r13 (adversary 2d0dc447 A4): the room is judged before EACH parameter's attribute extraction (one that returned past the room starts no next one)
+    if ($null -ne $ast.ParamBlock) { foreach ($pa in $ast.ParamBlock.Parameters) { if ($null -ne $Live -and -not (& $Live)) { return $spent }; $params[$pa.Name.VariablePath.UserPath] = (@($pa.Attributes | ForEach-Object { $_.Extent.Text }) -join ' ') } }
+    if ($null -ne $Live -and -not (& $Live)) { return $spent }   # r13 (2d0dc447 A4): and after the last one
     @{ params = $params; ast = $ast; sha256 = $sha; error = $null }
 }
 
@@ -1014,6 +1030,10 @@ function Get-VenueGeneratorContractSet {
         # $el, a pause can only make the end look nearer.
         if ($MonoEndTimestamp -gt 0) { $tsEl = [Diagnostics.Stopwatch]::GetTimestamp(); $capEnd = [Math]::Min([double]$capEnd, $el + ($MonoEndTimestamp - $tsEl) / [double][Diagnostics.Stopwatch]::Frequency) }
         $dlEnd = $(if ($null -ne $dl) { $el0 + ($dl - $wall).TotalSeconds - 2.0 } else { [double]::PositiveInfinity })
+        # r13 (adversary 2d0dc447 A3): the wall clock is read AGAIN after the last elapsed reading ($el), and the deadline's end is the NEARER of the two mappings
+        # (each wall reading mapped from the elapsed reading taken before it, so neither ends later than its wall reading allows). A forward step between the first
+        # wall reading and $el (the caller paused there) was judged on the stale wall reading and granted a parse, a decode or a lift step after the wall end.
+        if ($null -ne $dl) { $wall2 = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow }); $dlEnd = [Math]::Min($dlEnd, $el + ($dl - $wall2).TotalSeconds - 2.0) }
         $byDl = ($dlEnd -le $capEnd)
         # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
         if ($el -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
@@ -1093,7 +1113,9 @@ function Get-VenueGeneratorContractSet {
             Set-Variable -Scope Script -Name $cn -Value $v
         }
         $x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): before the scriptblocks are built
-        $lifted = @{ timeBudget = $tbAst.Body.GetScriptBlock(); playSafetyMs = $psAst.Body.GetScriptBlock() }
+        $tbSb = $tbAst.Body.GetScriptBlock()
+        $x = & $outOfRoom; if ($x) { return $x }   # r13 (adversary 2d0dc447 A4): and between the two builds (the first can return past the room)
+        $lifted = @{ timeBudget = $tbSb; playSafetyMs = $psAst.Body.GetScriptBlock() }
         $loaded = $true
     }
     # r7 (adversary 51bb0120 A2): the export generator's own job time budget (Get-ExportJobTimeBudget), lifted from ITS bytes as the playback budget is from the module's:
