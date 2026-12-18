@@ -1179,7 +1179,11 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
         $parameter = $match[0]
         $value = $element.Argument
         # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 pass 2 A10: a switch takes no value but still selects the parameter set.
-        if ($parameter.SwitchParameter) { $switchesNamed.Add($parameter.Name); continue }
+        # r12 (sol r12 pass 2 A6): a switch named twice (-NoNewScope -NoNewScope, -Verbose -vb) is ParameterAlreadyBound, like a repeated value.
+        if ($parameter.SwitchParameter) {
+            if ($switchesNamed.Contains($parameter.Name) -or $result.named.ContainsKey($parameter.Name)) { $result.problem = "-$($parameter.Name) is repeated"; return $result }
+            $switchesNamed.Add($parameter.Name); continue
+        }
         if ($null -eq $value) {
             if ($i + 1 -ge $elements.Count -or $elements[$i + 1] -is [System.Management.Automation.Language.CommandParameterAst]) { $result.problem = "-$spelling has no value"; return $result }
             $i++
@@ -1252,6 +1256,14 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
     # r10 (sol r9 pass 10 A2): -Overlay (a tree read with the imported aliases, Get-AliasContext -Imported) never copies the imported map:
     # the result is an overlay whose base IS that map and whose own share holds only the keys this tree defines. n splice sources next to
     # n imported aliases copied all n of them each (n x n); now each copies only what it defines itself.
+    # r12 (sol r12 pass 2 A3): a wildcard list (distinct canonical names) longer than the closure limit puts every resolution of every
+    # name past it (Resolve-CommandNames), so the tree's aliases are unreadable whatever it defines: that is its problem, read without
+    # copying or re-canonicalizing the list. n sources next to n imported wildcard targets no longer copy all n each.
+    if ((Get-AliasTargetSetSize $InitialWildcard) -gt $script:aliasClosureLimit) {
+        $script:scanCost.aliasWork++
+        $unreadMap = if (-not $Overlay) { $InitialMap } else { [pscustomobject]@{ own = @{}; base = $(if ($InitialMap -is [hashtable]) { $InitialMap } else { $InitialMap.base }) } }
+        return @{ map = $unreadMap; wildcard = $InitialWildcard; problem = "aliases whose names the scan cannot read, with more than $($script:aliasClosureLimit) targets" }
+    }
     if ($Overlay) {
         $base = if ($InitialMap -is [hashtable]) { $InitialMap } else { $InitialMap.base }
         $ownMap = @{}
@@ -2738,7 +2750,11 @@ function Get-RouteCandidates($Root) {
                 # turned into '?': 'z[0-9]' is filed under its head 'z', not in the general list every name reads. Filing only narrows the
                 # candidates a name reads; the route itself still compares the real pattern. A malformed class stays general.
                 $shape = $tail
-                if ($tail -match '[\[\]]' -and $tail -match '^(?:[^\[\]]|\[[^\[\]]+\])*$' -and $tail -notmatch '[`$(\\/]') { $shape = $tail -replace '\[[^\[\]]+\]', '?' }
+                # r12 pass 2 A1: and only a class PowerShell's own matcher accepts ('z[z-a]', a reversed range, it rejects; the route proof
+                # then reads the pattern as one that may match any name, so it stays general).
+                $classValid = $false
+                if ($tail -match '[\[\]]') { try { [void][System.Management.Automation.WildcardPattern]::new($tail, [System.Management.Automation.WildcardOptions]::IgnoreCase).IsMatch(''); $classValid = $true } catch { $classValid = $false } }
+                if ($classValid -and $tail -match '^(?:[^\[\]]|\[[^\[\]]+\])*$' -and $tail -notmatch '[`$(\\/]') { $shape = $tail -replace '\[[^\[\]]+\]', '?' }
                 # r5 (pass 7 A9): any printable-ASCII tail with no wildcard ('*', '?', '[', ']', '`') and none of the characters
                 # Test-VariableTailReaches reads as computed ('$', '(', '\', '/') is a plain -like equality ('unrelated-00' included).
                 if ($tail -cmatch '^[!-~]+$' -and $tail -notmatch '[*?\[\]`$(\\/]') { $bucketKeys = @($tail) }
@@ -4233,6 +4249,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0) {
             if ($Hops -ge 32) { return $null }
             # r12 (sol r11 pass 13 A9): ONE link per hop (its immediate target), so a chain of 33 links is 33 hops and binds nothing; the
             # final target of the whole chain, charged as one hop, let any chain the file system can open through.
+            # r12 pass 2 A8: a link target with a '..' step (hop\..\Probe.psm1) is resolved lexically on one file system and after
+            # following hop on another, so the file it opens cannot be named: no identity (fail closed).
+            if (@(([string]$item.LinkTarget) -split '[\\/]') -contains '..') { return $null }
             $target = $null
             try { $target = $item.ResolveLinkTarget($false) } catch { $target = $null }
             if ($null -eq $target) { return $null }
@@ -4268,10 +4287,9 @@ foreach ($modulePath in $ModulePath) {
     $physical = $moduleFile.physical
     # r12 (sol r12 pass 1 A1): a module with no physical identity (more than 32 links, or no file answers) is never read or bound; it is
     # reported like a module that does not parse, so the run cannot pass on it.
-    if ($null -eq $physical) {
-        $moduleParseErrors.Add([pscustomobject]@{ source = $key; line = 0; text = "the -ModulePath '$modulePath' crosses more than 32 links or reaches no file, so the scan cannot read the module it names" })
-        continue
-    }
+    # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
+    # exits 0 would let a caller that reads only the exit code pass on it.
+    if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', or reaches no file, so the scan cannot read the module it names" }
     if (-not $modulePhysicalPaths.Add($physical)) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full

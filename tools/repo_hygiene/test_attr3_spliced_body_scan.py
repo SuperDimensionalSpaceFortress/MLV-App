@@ -4045,7 +4045,8 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
 
     def test_r12b_a1_a_module_path_crossing_more_than_32_links_is_never_read(self) -> None:
         """r12 pass 1 A1 verbatim: the 33-link chain J00 -> ... -> J32 -> Real, and -ModulePath J00\\Extractor.psm1 itself. The module has no
-        physical identity, so it is not read through its spelling: nothing is spliced and the run carries a finding. -ModulePath
+        physical identity, so it is not read through its spelling. r12 pass 2 A7: an unreadable supplied module ends the run nonzero with
+        no stdout verdict (as a module that vanishes before its read does), never a JSON verdict that exits 0. -ModulePath
         J01\\Extractor.psm1 (32 links) is the control and binds the default call."""
         with tempfile.TemporaryDirectory(prefix="attr3-r12b-a1-") as tmp:
             td = _long_path(Path(tmp))
@@ -4058,14 +4059,72 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
                     self.make_junction(links[i], links[i + 1] if i + 1 < 33 else td / "Real")
                     made.append(links[i])
                 (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
-                far = run_scan(modules=[links[0] / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+                far = run_bounded(scan_command(modules=[links[0] / "Extractor.psm1"], splice_sources=[td / "src.ps1"]), SCAN_TIMEOUT_SECONDS)
+                far_template = run_bounded(scan_command(modules=[links[0] / "Extractor.psm1"]), SCAN_TIMEOUT_SECONDS)
                 near = run_scan(modules=[links[1] / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
             finally:
                 for link in made:
                     os.rmdir(link)
-        self.assertEqual(far["spliced"], [], describe(far["splicedViolations"]))
-        self.assertNotEqual(far["splicedViolations"], [])
+        for label, proc in (("splice", far), ("modules-only", far_template)):
+            with self.subTest(mode=label):
+                self.assertNotEqual(proc.returncode, 0, proc.stdout[:400])
+                self.assertNotIn('"spliced"', proc.stdout)
         self.assertEqual(([s["name"] for s in near["spliced"]], self.call_tokens(near, "src.ps1")), (["Probe"], []), describe(near["splicedViolations"]))
+
+    def test_r12c_a8_a_relative_link_target_with_a_parent_step_binds_nothing(self) -> None:
+        """r12 pass 2 A8: Alias.psm1 is a symbolic link whose RELATIVE target is hop\\..\\Probe.psm1, and hop is a junction to real\\sub.
+        Whether '..' is taken before or after following hop differs by file system, so the scanner cannot name the file the extractor
+        opens: the module has no identity and the run ends nonzero (fail closed). Control: a link whose relative target is Probe.psm1."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r12c-a8-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "real" / "sub").mkdir(parents=True)
+            (td / "Probe.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            (td / "real" / "Probe.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            self.make_junction(td / "hop", td / "real" / "sub")
+            try:
+                try:
+                    os.symlink(Path("hop") / ".." / "Probe.psm1", td / "Alias.psm1")
+                    os.symlink(Path("Probe.psm1"), td / "Plain.psm1")
+                except OSError as error:
+                    self.skipTest(f"this host cannot make a symbolic link: {error}")
+                (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
+                parent_step = run_bounded(scan_command(modules=[td / "Alias.psm1"], splice_sources=[td / "src.ps1"]), SCAN_TIMEOUT_SECONDS)
+                plain = run_scan(modules=[td / "Plain.psm1"], splice_sources=[td / "src.ps1"])
+            finally:
+                os.rmdir(td / "hop")
+        self.assertNotEqual(parent_step.returncode, 0, parent_step.stdout[:400])
+        self.assertEqual(([s["name"] for s in plain["spliced"]], self.call_tokens(plain, "src.ps1")), (["Probe"], []), describe(plain["splicedViolations"]))
+
+    def test_r12c_a1_a_malformed_character_class_stays_a_route_for_every_name(self) -> None:
+        """r12 pass 2 A1 verbatim shape: 'variable:z[z-a]' (a reversed range) is a pattern PowerShell's wildcard matcher rejects, and the
+        route proof treats such a pattern as one that may match (fail closed). The census must not file it under 'z' (where $q0001 never
+        reads it): the carrier is refused. Control: the valid 'variable:z[a-z]' is filed under 'z' and the carrier binds."""
+        carrier = "$q0001 = Get-Command Get-Date\nif ($null -ne $q0001) {}\n"
+        rows = {
+            "reversed-range": ("$null = 'variable:z[z-a]'\n" + carrier, ["unproven-binding"]),
+            "control-valid": ("$null = 'variable:z[a-z]'\n" + carrier, []),
+        }
+        self.assert_rows(rows, "attr3-r12c-a1-")
+
+    def test_r12c_a6_a_repeated_switch_is_a_binding_problem(self) -> None:
+        """r12 pass 2 A6 verbatim: `Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }` is ParameterAlreadyBound in PowerShell, so
+        the scanner may not read it as a bound script block literal. Siblings: Get-Item -Force -Force, Get-Item -Verbose -vb (one common
+        switch by name and alias). The binder is probed directly (Get-BoundOperands) against the cmdlets PowerShell itself binds."""
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand"]) + (
+            "$script:sessionCommands = @{}\n"
+            "$out = [ordered]@{}\n"
+            "foreach ($row in @(@('nonewscope', 'Invoke-Command -NoNewScope -NoNewScope -ScriptBlock { 7 }', 'Invoke-Command'),\n"
+            "                   @('force', 'Get-Item -Force -Force -LiteralPath x', 'Get-Item'),\n"
+            "                   @('verbose-alias', 'Get-Item -Verbose -vb -LiteralPath x', 'Get-Item'),\n"
+            "                   @('control', 'Invoke-Command -NoNewScope -ScriptBlock { 7 }', 'Invoke-Command'))) {\n"
+            "  $t = $null; $e = $null\n"
+            "  $ast = [System.Management.Automation.Language.Parser]::ParseInput($row[1], [ref]$t, [ref]$e)\n"
+            "  $command = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)\n"
+            "  $out[$row[0]] = [bool](Get-BoundOperands $command $row[2]).problem\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(SplicedBodyScanR10SoundnessTests.run_probe(self, script, "attr3-r12c-a6-"))
+        self.assertEqual(got, {"nonewscope": True, "force": True, "verbose-alias": True, "control": False})
 
     def test_r12b_a2_a_module_labelled_values_or_keys_does_not_hide_the_others(self) -> None:
         """r12 pass 1 A2 verbatim: a copy of the scanner rooted at <td>/Repo, modules Repo/Values (FirstProbe) and Repo/Helpers.psm1
@@ -4151,7 +4210,15 @@ class SplicedBodyScanR12SoundnessTests(unittest.TestCase):
         def p13_a3_arguments(size):
             return ("function X { 7 }\nfunction Sink { param() }\nSink " + " ".join(["${function:X}"] * size) + "\n") if size else ""
 
+        def r12c_a3_imported_wildcard(run_dir, size):
+            module = standard_extractor_module(["Probe"]) + "".join(f"function ReviewTarget{i:04d} {{ [Alias('Review*')] param() 7 }}\n" for i in range(size))
+            (run_dir / "Extractor.psm1").write_text(module, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text(self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+
         self.assert_linear({
+            "r12c-a3-imported-wildcard": (r12c_a3_imported_wildcard, ("aliasWork",)),
             "p14-a2-unread-alias-name": (module_body(a2_unread_name), ("aliasWork",)),
             "p14-a2-unread-alias-name-cases": (module_body(a2_unread_name_cases), ("aliasWork",)),
             "p14-a3-shared-head": (one_source(a3_shared_head), ("routeNodes", "routeChars")),
