@@ -69,7 +69,7 @@
 # or the first one carried an owner-only detail token; the rest are NOT_RUN VENUE_UNHEALTHY_STREAK. 8 replaces 0 or 7 (it stops the chain, 7 does not); codes 2-6 above are kept.
 # -UnhealthyStreakStop 0 switches off the COUNT rule only: the owner-only first-occurrence stop applies whatever N is.
 # -QuietScript / -LegScript / -ClaimDir / -NowUtc / -SupplementaryAgentShare / -TestSupplementaryCapSec (a bound under 60 s for the supplementary child) / -TestSpecReadDelaySec (a spec read that
-# stalls) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
+# stalls, at most 600 s: every value it takes reaches both the leg-set planner's read and the -LegSpec route's) are seams for the offline tests (tools/repo_hygiene/test_venue_chain_runner.py); production passes none.
 # PLAN PREFLIGHT (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1; EVERY-FRAME-VISUAL-LEG-SPEC-1 r3 adversary A1/A5/A6/A8 and r1 A2). Before CHAIN_START, a probe or a claim, every planned spec
 # is judged by VenueLegSpecPreflight.psm1, the ONE preflight the lease batch calls too: its bytes are read with the bounded read (what is left before -DeadlineUtc less 2 s, under a
 # 120 s cap); the leg's own refusals (Get-VenueLegSpecRefusal: schema, backend, shape, visual-capture pair, scale, display, card, legId) are a usage refusal (exit 2, `CHAIN_USAGE
@@ -108,7 +108,7 @@ param(
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(60, 14400)][int]$SupplementaryMaxSec = 1800,
     [Parameter(ParameterSetName = 'Chain')][string]$SupplementaryAgentShare = '',
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 600)][int]$TestSupplementaryCapSec = 0,
-    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 3600.0)][double]$TestSpecReadDelaySec = 0,
+    [Parameter(ParameterSetName = 'Chain')][ValidateRange(0.0, 600.0)][double]$TestSpecReadDelaySec = 0,   # (r5, VENUE-LEGSET-PLANNER-BOUNDED-READ-1 adversary 55a889bf A6: the planner's seam ceiling, 600000 ms)
     [Parameter(ParameterSetName = 'Chain')][string]$ChainLog = '',
     [Parameter(ParameterSetName = 'Chain')][switch]$PreferQuietWindows,
     [Parameter(ParameterSetName = 'Chain')][ValidateRange(0, 50)][int]$UnhealthyStreakStop = 3,
@@ -124,6 +124,12 @@ param(
     [string]$LegScript = ''
 )
 $ErrorActionPreference = 'Stop'
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
+# core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
+# r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
+# r8 pass 2 (adversary 6bd99af6 A8): the refusal is the chain's documented usage exit (CHAIN_USAGE, exit 2), raised just after Stop-Usage exists, never a bare throw (exit 1).
+$backendRefusal = ''
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { $backendRefusal = "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind"; 'cpu' }) }
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
@@ -136,7 +142,8 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
-function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }   # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2, adversary dc761279 A2: a planner worker abandoned at its cap never holds the exit)
+if ($backendRefusal) { Stop-Usage $backendRefusal }   # (r8 pass 2, adversary 6bd99af6 A8)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -219,6 +226,7 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
+$legSetUnplanned = ''   # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the planner's DVE_LEGSET_READ_DEADLINE line when the deadline left the -LegSet planner no room (no entry was planned)
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -229,7 +237,9 @@ function Read-PlanSpec([string]$Path) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
-    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 fix 1, adversary a4991426 A7: -StartTimestamp 0 -CapMs 0 bound explicitly, so no $PSDefaultParameterValues entry turns this
+    # -BoundSec read into a cap counted from some other clock)
+    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline -StartTimestamp 0 -CapMs 0
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
@@ -255,8 +265,29 @@ function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecTex
 $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
+    # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
+    # typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
+    # r8 (adversary 40cfccfe A1 = 5034ba9b A2, blocker): through ONE bounded read under this chain's deadline and the planner's cap, never a synchronous Import-Module of
+    # the file (a host held for 130 s kept the chain from its exit-3 terminal); the plan below gets the cap this load left, so both share one cap.
+    # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, thrown into the catch below, and the plan counts the same cap on the
+    # loader's running clock; every seam is bound here, so no caller default reaches one)
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec $specReadCapSec -NotAfterUtc $deadline -DelayMs 0
     $setPath = Join-Path $here "legsets\$LegSet.json"
-    $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2): the planner's own reads of the set and its specs are the bounded read too, under this chain's deadline and
+    # read cap (it used to read both synchronously, BEFORE the bounded re-read below: a stalled share held the chain past -DeadlineUtc, and a sharing violation on an expired
+    # deadline was a usage exit 2 with no CHAIN_RESULT). A read the deadline cut short (DVE_LEGSET_READ_DEADLINE) is the deadline's: the set is left unplanned and the chain ends
+    # through the deadline guard (exit 3, CHAIN_RESULT); a read that used its whole cap with room left is the typed SPEC_READ_TIMEOUT, as the -LegSpec route's.
+    $sp = $null
+    try { if ($hostLoad.refusal) { throw $hostLoad.refusal }
+        $sp = Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline -ReadCapSec $specReadCapSec -CapClock $hostLoad.clock -ReadDelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -TestSeam $null }   # (r2, adversary dc761279 A9: both seams explicit, so no $PSDefaultParameterValues entry binds one)
+    catch {
+        $planMsg = [string]$_.Exception.Message
+        if ($planMsg -cmatch '^DVE_LEGSET_READ_DEADLINE ') { $planDeadlineHit = $true; $legSetUnplanned = $planMsg -replace '\s+', ' ' }
+        elseif ($planMsg -cmatch '^DVE_LEGSET_READ_TIMEOUT ') { Stop-Usage "SPEC_READ_TIMEOUT $planMsg; no probe or claim is taken" }
+        else { Stop-Usage $planMsg }
+    }
+    if ($null -eq $sp) { $sp = [pscustomobject]@{ plan = @() } }
     # r6 (adversary-de8e3799.json A3): the planned leg type is read HERE, at planning, before any leg runs; a spec replaced later never grants an exemption
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): no second read of the path. The type is the planner's own (Get-DvLegSetPlan judged it from the
     # bytes it hashed), and the planner's raw sha256 goes to the child as -ExpectSpecSha256, so the leg runs the planned bytes or refuses DVE_LEG_SPEC_CHANGED
@@ -599,7 +630,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
+    $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline -StartTimestamp 0 -CapMs 0
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
         $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
@@ -693,13 +724,26 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 }
 
 $rateTable = $null
-if ($PreferQuietWindows) {
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1 fix 2 (adversary dfb7ac4f A9): a plan the deadline already ended reads no gate log (a held or stalled log stopped the chain before its
+# deadline terminal, LEGSET_NOT_PLANNED and CHAIN_RESULT); the window choice is moot for a chain that runs no leg
+if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
 }
-L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
+# (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 fix 3, adversary 57dd17e4 A5: the claim path on this DIAGNOSTIC line never throws, so a deadline-ended plan with a claim directory on a
+# missing drive still reaches its terminal, CHAIN_RESULT exit 3; the claim itself is resolved where it is taken)
+# (r10 fix 2, adversary 7ca9d1da A5: and a plan the deadline ended does not resolve it at all: the default claim root is a git lookup that can stall past the deadline)
+$claimForStart = $(if ($planDeadlineHit) { '<not resolved: the deadline ended the plan>' } else { try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { "<unresolvable: $($_.Exception.Message -replace '\s+', ' ')>" } })
+L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$claimForStart deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
+if ($legSetUnplanned) {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the deadline ended the -LegSet planner before it produced an entry, so the leg loop below has no leg to stop: the plan ends here, as an
+    # expired deadline does (exit 3, CHAIN_RESULT stopReason DEADLINE), with no probe and no claim
+    $stopReason = 'DEADLINE'; $exitCode = 3
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 fix 3, adversary 40cfccfe A6: one physical record: no control or line/paragraph separator of -LegSet can split it)
+    L "LEGSET_NOT_PLANNED legSet=$($LegSet -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' ') DEADLINE reason=deadline-before-plan detail=$legSetUnplanned"
+}
 $legIndex = 0
 foreach ($leg in $plan) {
     $legIndex++

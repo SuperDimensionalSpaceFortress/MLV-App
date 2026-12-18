@@ -22,6 +22,11 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r10 (adversary 6c007f2d A4): every command of the planner host (DvLegSetPlanHost.psm1) the planner calls, the same list
+# DualVenueRunner.psm1's Import-DvLegSetPlanHost requires of the loaded host (plus the path answer it asks first); a host that lacks one is never published
+$script:VenueLegSetPlanHostCommands = @('Get-DvLegSetPlanHostPath', 'Resolve-DvLegSetPlanHostPath', 'New-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostWorkerState',
+    'Start-DvLegSetPlanHostWorker', 'Stop-DvLegSetPlanHostWorker', 'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount')
+
 function Initialize-VenueLegSpecNative {
     if ('VenueLegSpecNative' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -46,13 +51,29 @@ public static class VenueLegSpecNative {
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        Bound b = new Bound(timeoutMs, notAfterTicks);
+        return ReadBounded(path, delayMs, b, out bytes, out error, out identity);
+    }
+    // VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 (adversary 851a3c12 A1): the cap counted from the CALLER's clock start (a Stopwatch timestamp), never a relative allowance
+    // the caller sampled before a pause and this reader counted again on a fresh stopwatch: the cap's end is one fixed monotonic instant whenever this is entered, and no
+    // wall clock step moves it. notAfterTicks is the caller's absolute (wall) end, as for ReadWithin.
+    public static int ReadWithinFrom(string path, int delayMs, long startTimestamp, long capMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
+        bytes = null; error = null; identity = null;
+        Bound b = new Bound(startTimestamp, capMs, notAfterTicks);
+        // r9 fix 1 (adversary a4991426 A3): a TIMEOUT that the WALL end alone ended (the cap not yet run out when it was first seen) is answered 3, so the caller names the
+        // end this read actually saw even if the wall clock is stepped back before the caller looks
+        int rc = b.Over() ? 2 : ReadBounded(path, delayMs, b, out bytes, out error, out identity);
+        // r10 fix 2 (adversary 7ca9d1da A2): 2 is now a cap end this read saw FIRST (the loader latches it), and 4 an end with no certain order (the loader's projection)
+        return rc != 2 ? rc : (b.WallFirst ? 3 : (b.CapFirst ? 2 : 4));
+    }
+    static int ReadBounded(string path, int delayMs, Bound b, out byte[] bytes, out string error, out string identity) {
+        bytes = null; error = null; identity = null;
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
         // suspended between the launch and the wait can never take an answer that came after the bound.
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
-        Bound b = new Bound(timeoutMs, notAfterTicks);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -81,34 +102,118 @@ public static class VenueLegSpecNative {
         return 0;
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
+    // r10 OFFLINE SEAM (test_dual_venue_evidence.py, the r10_a1_a2 sweep): a Bound on a SCRIPTED timeline, in ms from the bound's start. Each clock read (monotonic or
+    // wall) and each arming of the cap timer first advances the timeline by the next of pausesMs (0 once they run out). The bound is built (its cap timer armed), then
+    // asked Over() once. Answers { over 1/0, WallFirst 1/0, the ms the cap timer is due at (-1: cancelled at once, the cap already over) }. Touches no file and no
+    // clock of the process; production never calls it.
+    public static long[] ProbeBound(long capMs, long wallEndMs, long[] pausesMs) {
+        long t = 0; int k = 0; long armedAt = -1; long armMs = -1;
+        long freq = System.Diagnostics.Stopwatch.Frequency;
+        const long wallBase = 630000000000000000L;
+        long[] pauses = pausesMs ?? new long[0];
+        Func<long> next = () => { if (k < pauses.Length) { t += pauses[k]; } k++; return t; };
+        Bound b = new Bound(0L, capMs, wallEndMs > 0 ? wallBase + wallEndMs * TimeSpan.TicksPerMillisecond : 0L,
+            () => next() * freq / 1000L, () => wallBase + next() * TimeSpan.TicksPerMillisecond, ms => { armedAt = next(); armMs = ms; });
+        bool over = b.Over();
+        // (r10 fix 1: and the timeline when Over answered, so a caller checks the answer against both ends as of that instant)
+        return new long[] { over ? 1L : 0L, b.WallFirst ? 1L : 0L, armMs <= 0 ? -1L : armedAt + armMs, t };
+    }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {
-        readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
+        // VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 (adversary 851a3c12 A1): the cap is counted from a fixed Stopwatch TIMESTAMP (this bound's own construction, or the
+        // caller's clock start), never from a stopwatch a caller could stop or a fresh one started after a pause
+        readonly long startTs;
         readonly long capMs; readonly long notAfter;
+        // r9 (adversary 851a3c12 A4): the cap is also a TIMER armed at construction, due at the cap's end. Every wait slice also waits on it, so a waiter descheduled
+        // between computing its slice and entering the wait (a 50 ms slice computed with 50 ms left, entered 45 ms later) is woken at the cap's end, not a slice after it.
+        readonly System.Threading.CancellationTokenSource capTimer = new System.Threading.CancellationTokenSource();
+        // r10 (the offline seam of ProbeBound only): the monotonic clock (Stopwatch ticks), the wall clock (UTC ticks) and the cap timer's arming (ms; 0 = cancel now).
+        // Production passes none of them: the real clocks and the real timer.
+        readonly Func<long> mono; readonly Func<long> wall; readonly Action<long> arm;
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
-        public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
-        public bool Over() {
-            if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
-            return false;
+        public Bound(int timeoutMs, long notAfterTicks) : this(System.Diagnostics.Stopwatch.GetTimestamp(), (long)timeoutMs, notAfterTicks) { }
+        public Bound(long startTimestamp, long capMilliseconds, long notAfterTicks) : this(startTimestamp, capMilliseconds, notAfterTicks, null, null, null) { }
+        internal Bound(long startTimestamp, long capMilliseconds, long notAfterTicks, Func<long> monoClock, Func<long> wallClock, Action<long> armTimer) {
+            startTs = startTimestamp; capMs = capMilliseconds; notAfter = notAfterTicks;
+            mono = monoClock ?? new Func<long>(System.Diagnostics.Stopwatch.GetTimestamp);
+            wall = wallClock ?? new Func<long>(() => DateTime.UtcNow.Ticks);
+            arm = armTimer ?? new Action<long>(ms => { if (ms <= 0) { capTimer.Cancel(); } else { capTimer.CancelAfter(TimeSpan.FromMilliseconds(Math.Min((double)ms, (double)int.MaxValue))); } });
+            ArmCap();
         }
+        // r10 (adversary 6c007f2d A2): the cap timer is armed with what is left of the cap on a sample taken BEFORE the arming, so a pause between the sample and the arming
+        // made it due that pause after the cap's end. The arming is BRACKETED: the clock is read before and after it, and the timer is armed again from a fresh sample until
+        // the two reads are at most ArmSlackMs apart, so the timer is due at most ArmSlackMs (plus 1 ms of rounding up) after the cap's fixed end. Each retake is taken only
+        // after more than ArmSlackMs has passed, so the cap's end is reached (and the timer cancelled at once) after finitely many.
+        const double ArmSlackMs = 2.0;
+        void ArmCap() {
+            while (true) {
+                long before = mono();
+                double left = capMs - ElapsedMs(before);
+                // (r10 fix 2: a cap already over cancels the timer at once; the next look latches it, and names which end came first)
+                if (left <= 0) { arm(0); return; }
+                arm((long)Math.Min((double)int.MaxValue, Math.Ceiling(left)));
+                if (ElapsedMs(mono()) - ElapsedMs(before) <= ArmSlackMs) { return; }
+            }
+        }
+        double ElapsedMs(long ts) { return (ts - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
+        // r9 fix 1 (adversary a4991426 A3): set when the bound was first seen over on the wall end ALONE (the cap still ahead at that look); sticky like expired
+        volatile bool wallFirst;
+        public bool WallFirst { get { return wallFirst; } }
+        // r10 fix 1 (adversary 6c007f2d A1, then 0819556b A1, A2): ONE look at both ends, judged as of its LAST read. Any order of one wall and one cap read leaves the
+        // first of them stale by the pause between them (r9 read the cap first, r10 the wall first: either answered not-over after an end had passed). The look reads
+        // the monotonic clock, the wall, and the monotonic clock again: the cap is judged at that last read, and the wall end too, its sample moved on by the whole
+        // bracket (the wall read is inside it), so a look that answers not-over saw neither end passed as of its last read. Every look LATCHES what it saw (expired,
+        // and WallFirst), Over and LeftMs alike, so a wall end LeftMs saw is never lost to a wall clock stepped back before the next look (0819556b A2). WallFirst is
+        // claimed only when the wall end, placed as LATE as the bracket allows, is still before the cap's end.
+        // r10 fix 2 (adversary 7ca9d1da A1): the wall read lies SOMEWHERE in the bracket, so its end is certainly passed by the last read only when the wall sample is
+        // already past it, and certainly still ahead only when it is more than the whole bracket away. In between the look is RETAKEN (fix 1 moved the sample on by
+        // the whole bracket and so named an end still ahead); each retake is a fresh bracket, and the cap's end, reached as time goes on, ends the retakes at the latest.
+        // (7ca9d1da A2) CapFirst is claimed, like WallFirst, only when the order is certain: the wall end placed as EARLY as the bracket allows is not before the cap's.
+        volatile bool capFirst;
+        public bool CapFirst { get { return capFirst; } }
+        double Look() {
+            while (true) {
+                if (expired) { return 0; }
+                long m1 = mono(); long w = wall(); long m2 = mono();
+                double at = ElapsedMs(m2);
+                double from = ElapsedMs(m1);
+                double width = at - from;
+                double capLeft = capMs - at;
+                double wallRaw = notAfter > 0 ? (notAfter - w) / (double)TimeSpan.TicksPerMillisecond : double.PositiveInfinity;
+                bool wallPast = wallRaw <= 0;
+                bool wallAhead = wallRaw > width;
+                if (capLeft > 0 && !wallPast && !wallAhead) { continue; }
+                if (capLeft <= 0 || wallPast) {
+                    if (wallPast && at + wallRaw < capMs) { wallFirst = true; }
+                    else if (capLeft <= 0 && from + wallRaw >= capMs) { capFirst = true; }
+                    expired = true; return 0;
+                }
+                return Math.Min(capLeft, wallRaw - width);
+            }
+        }
+        public bool Over() { return Look() <= 0; }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
-            return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
+            double left = Look();
+            // (a fraction of a ms left is a 1 ms slice, still ended at the cap by the timer: only no room at all is 0)
+            return left <= 0 ? 0 : (int)Math.Max(1.0, Math.Min((double)int.MaxValue, Math.Floor(left)));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
         // monotonic cap. The wait is now sliced and LeftMs (both clocks) is recomputed before every slice, so it ends within one slice of either end. A faulted task still
-        // throws its AggregateException to the caller, as Task.Wait did.
+        // throws its AggregateException to the caller, as Task.Wait did. r9 (A4): each slice also ends on the cap timer.
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
-                if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
+                if (expired || Over()) { return false; }
+                int left = LeftMs();
+                if (left <= 0) { Over(); expired = true; return false; }
+                // r9 fix 1 (adversary a4991426 A1): a task already complete is WAITED on, so a faulted one throws its AggregateException here, inside the caller's catch,
+                // never later from its Result
+                if (t.IsCompleted) { t.Wait(); return true; }
+                try { if (t.Wait(Math.Min(left, WaitSliceMs), capTimer.Token)) { return true; } }
+                catch (OperationCanceledException) { if (t.IsCompleted) { t.Wait(); return true; } Over(); expired = true; return false; }
             }
         }
     }
@@ -406,15 +511,158 @@ function ConvertTo-VenueBoundMs([double]$BoundSec) {
 function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 (adversary 851a3c12 A1): -StartTimestamp (a Stopwatch timestamp, the caller's clock start) with -CapMs is the cap counted from
+    # that start, in place of -BoundSec: the cap's end is then one fixed monotonic instant, whenever this read is entered and whatever the wall clock does.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$StartTimestamp = 0, [long]$CapMs = 0)
     Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    $rc = $(if ($StartTimestamp -gt 0) { [VenueLegSpecNative]::ReadWithinFrom($full, $DelayMs, $StartTimestamp, $CapMs, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id) }
+        else { [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id) })
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+    # (r9 fix 1, adversary a4991426 A3: end names the end the read saw first: DEADLINE when the absolute end alone ended it (rc 3, -StartTimestamp reads only), TIMEOUT
+    # for the cap or both, '' when it was not a timeout; the state of either is TIMEOUT, as before)
+    # (r10 fix 2, adversary 7ca9d1da A2: rc 4, -StartTimestamp reads only, is a TIMEOUT whose end came with no certain order: end BOTH)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE', 'BOTH')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+}
+
+function Import-VenueLegSetPlanHostWithin {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A1 = 5034ba9b A2, blocker): loads the leg-set planner's runspace host (DvLegSetPlanHost.psm1) for a planner
+    # caller (the leg, chain and lease-batch wrappers) through ONE bounded read of its bytes, Read-VenueLegSpecBytesWithin's (a pool-thread read given up on after the bound,
+    # never started or taken at or after -NotAfterUtc), and builds the module from those bytes in memory: the file is opened once, by the bounded read, never by Import-Module.
+    # The callers used to open it with a synchronous Import-Module before the planner's gate existed, so a host open/read held for 130 s kept the chain and the batch from
+    # their typed deadline terminal, and spent the standalone set's whole cap before the planner's own cap even started.
+    # The bound is -CapSec, and with -NotAfterUtc the room before it less the 2 s reserve (Get-VenueLegSpecReadBoundSec), so a stalled host is given up on in time for the
+    # planner's gate to answer its typed DEADLINE or TIMEOUT. capLeftSec is the cap LEFT after this load (never under 0.001 s, the planner's -ReadCapSec floor): the caller
+    # hands it to Get-DvLegSetPlan -ReadCapSec, so the host load and the plan share ONE cap. state LOADED | FAILED | TIMEOUT; a host not LOADED is left unloaded and the
+    # planner answers its typed refusal. The module is told the file its bytes came from (-ArgumentList), which the planner compares with its own folder's host.
+    # r8 pass 1 (adversary 0d8c3676 A2-A5): the load is ONE gate of its own, judged on two fixed ends: the RESERVED end (the deadline less the 2 s reserve, an absolute
+    # instant the read itself is handed, A3) and the cap on this loader's monotonic clock, which is RETURNED (clock) so the plan counts the same cap on it (Get-DvLegSetPlan
+    # -CapClock: no snapshot of the cap left, no 1 ms floor, A5). The answer is typed here (A2): DEADLINE once the reserved end is reached (a tie is the deadline's), else
+    # TIMEOUT once the cap ran out, each with its DVE_LEGSET_READ_* refusal the caller throws as the plan's answer. The gate is asked before the read, after it and after the
+    # install (A4): an answer that became late is never installed, and a host installed after an end is refused all the same.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    # r9 (adversary 851a3c12 A2, A8): the load is judged by the PLANNER's own gate (DualVenueRunner.psm1's New-DvLegSetPlanGate / Test-DvLegSetPlanGate), counted on this
+    # loader's clock: one reserved end (the deadline less the 2 s reserve, read as the planner reads it: an Unspecified time is UTC), one cap, the bracketed entry sample
+    # that places the end on this clock, the both-seen rule that names the end that ran out FIRST, and a sticky latch. r8's own look named the first end from one wall
+    # sample taken after the clock started (a pause between them moved the end earlier) and read an Unspecified deadline as local time.
+    $naGate = $null
+    if ($NotAfterUtc -is [datetime]) { if ($NotAfterUtc -lt [datetime]::MaxValue) { $naGate = $NotAfterUtc } }
+    elseif ($null -ne $NotAfterUtc) {
+        # (any other value: read as a UTC time, invariant culture; one that cannot be read is an end already passed, never "no end", as ConvertTo-VenueNotAfterTicks does)
+        $naTicks = ConvertTo-VenueNotAfterTicks $NotAfterUtc
+        if ($naTicks -gt 0) { $naGate = [datetime]::new($naTicks, [DateTimeKind]::Utc) }
+    }
+    $capSecGate = $(if ([double]::IsNaN($CapSec) -or -not ($CapSec -gt 0)) { 0.001 } else { [Math]::Min(120.0, $CapSec) })
+    # (the gate functions are DualVenueRunner.psm1's own, called in the scope of the copy beside this file, which this module imported)
+    $dvrPath = [IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')
+    $dvr = @(Get-Module -Name 'DualVenueRunner' | Where-Object { [string]::Equals([string]$_.Path, $dvrPath, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
+    if ($null -eq $dvr) { $dvr = Import-Module $dvrPath -PassThru -DisableNameChecking }
+    $gate = & $dvr { param($gNa, $gCap, $gPath, $gClock) New-DvLegSetPlanGate -NotAfterUtc $gNa -CapSec $gCap -LegSetPath $gPath -Seam $null -Clock $gClock } $naGate $capSecGate $Path $clock
+    $capMs = [double]$gate['capMs']
+    $closedWhy = { [string](& $dvr { param($gG) Test-DvLegSetPlanGate -Gate $gG } $gate) }
+    $state = ''; $err = $null; $mod = $null; $prevHost = $null; $prevFns = @{}
+    $why = & $closedWhy
+    if (-not $why) {
+        # r9 (adversary 851a3c12 A1): the reader counts the cap from THIS loader's clock start (a fixed monotonic instant) and is handed the gate's reserved end itself; no
+        # relative allowance and no wall projection of the cap (a wall clock step moved r8's projection, and a pause after sampling the allowance carried the open past the cap)
+        $readStartTs = [Diagnostics.Stopwatch]::GetTimestamp() - $clock.ElapsedTicks   # (the clock read after the timestamp: a pause between them only moves the start EARLIER)
+        $readCapMs = [long]$capMs
+        $boundSec = $capMs / 1000.0
+        $readEnd = $(if ([long]$gate['endTicks'] -gt 0) { [datetime]::new([long]$gate['endTicks'], [DateTimeKind]::Utc) } else { $null })
+        $read = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $boundSec -DelayMs $DelayMs -NotAfterUtc $readEnd -StartTimestamp $readStartTs -CapMs $readCapMs
+        $state = [string]$read.state; $err = $read.error
+        # (r9 fix 1, adversary a4991426 A3: an end the read itself saw first is LATCHED before the gate looks again, so a wall clock stepped back since cannot turn it
+        # into the cap's answer; the latch keeps the first reason pushed)
+        # (r10 fix 2, adversary 7ca9d1da A2: and a cap end it saw first is latched TIMEOUT the same way, so a wall moved before the gate's look cannot make it DEADLINE)
+        if ($state -ceq 'TIMEOUT' -and [string]$read.end -ceq 'DEADLINE') { & $dvr { param($gG) Close-DvLegSetPlanGate -Gate $gG -Reason 'DEADLINE' } $gate }
+        elseif ($state -ceq 'TIMEOUT' -and [string]$read.end -ceq 'TIMEOUT') { & $dvr { param($gG) Close-DvLegSetPlanGate -Gate $gG -Reason 'TIMEOUT' } $gate }
+        $why = & $closedWhy
+        # (a read the native bound ended that the gate's look does not see ended -- the wall stepped back since -- is the end the entry projection puts first; latched)
+        # (r9 fix 1, adversary a4991426 A3: the end the native read itself saw first is that answer; the projection only when it saw both at one look)
+        if (-not $why -and $state -ceq 'TIMEOUT') {
+            $why = $(if ([string]$read.end -ceq 'DEADLINE' -or [double]$gate['endMsAtEntry'] -le $capMs) { 'DEADLINE' } else { 'TIMEOUT' })
+            & $dvr { param($gG, $gWhy) Close-DvLegSetPlanGate -Gate $gG -Reason $gWhy } $gate $why
+            $why = & $closedWhy
+        }
+        if (-not $why -and $state -ceq 'OK') {
+            try {
+                $full = [IO.Path]::GetFullPath($Path)
+                # decoded BOM-detected (UTF-8 default), as a script module file is read
+                $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$read.bytes), [Text.Encoding]::UTF8, $true)
+                $text = try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+                # r10 fix 2 (adversary 7ca9d1da A7): an error the host's construction WROTE (non-terminating: it reaches no catch) refuses it too. The session's newest
+                # error record is taken before the construction; any newer one after it is this construction's
+                $errTop = $(if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null })
+                $mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full
+                if ($global:Error.Count -gt 0 -and -not [object]::ReferenceEquals($global:Error[0], $errTop)) { throw "the module wrote an error while it was built ($([string]$global:Error[0]))" }
+                # r10 (adversary 6c007f2d A4): a host that does not export every command the planner calls is refused HERE, before any publication: an empty or truncated
+                # module published over the earlier host left that host's commands in place for the plan, and this load answered LOADED
+                $hostLacks = @(@($script:VenueLegSetPlanHostCommands) | Where-Object { -not $mod.ExportedFunctions.ContainsKey($_) })
+                if ($hostLacks.Count -gt 0) { throw "the module does not export $($hostLacks -join ', ')" }
+                # r10 fix 1 (adversary 0819556b A5, A4 alias variant): the host exports FUNCTIONS only. An alias it exports wins a module-qualified call over the function
+                # of that name (so the checked function was not the command the planner ran) and is left behind by Remove-Module on a rollback.
+                $hostExtra = @(@($mod.ExportedAliases.Keys) + @($mod.ExportedCmdlets.Keys) + @($mod.ExportedVariables.Keys) | Where-Object { $_ })
+                if ($hostExtra.Count -gt 0) { throw "the module exports more than functions ($($hostExtra -join ', '))" }
+                # (r9 fix 1, adversary a4991426 A5: the host this publication replaces, re-published if this one is taken back)
+                $prevHost = @(Get-Module -Name 'DvLegSetPlanHost') | Select-Object -Last 1
+                # r10 (adversary 6c007f2d A5): every function this publication will overwrite, as it is NOW (a caller's own function included), put back if it is taken back
+                $prevFns = @{}
+                # (its scriptblock and module name are copied out NOW: a later definition of that name updates the same FunctionInfo object in place. It is read in the
+                # GLOBAL table, through an empty module of its own: this module's own scope also holds the copy an earlier publication from here left, which a caller's
+                # global function never replaces)
+                $globalView = New-Module -Name 'VenueLegSpecGlobalView' -ScriptBlock { } -ReturnResult:$false
+                foreach ($fnName in @($mod.ExportedFunctions.Keys)) {
+                    $fnNow = & $globalView { param($n) Get-Item -LiteralPath ('Function:\' + $n) -ErrorAction Ignore } $fnName
+                    $prevFns[$fnName] = $(if ($null -ne $fnNow) { [pscustomobject]@{ ModuleName = [string]$fnNow.ModuleName; ScriptBlock = $fnNow.ScriptBlock; Options = $fnNow.Options } } else { $null })
+                }
+                # r8 pass 2 (adversary 6bd99af6 A3): asked again after the decode and the construction, right before the GLOBAL publication: a load that became late
+                # here is never published. r10 (adversary 6c007f2d A12): and NOTHING runs between this look and the publication (the lookups above ran before it)
+                $why = & $closedWhy
+                if (-not $why) {
+                Import-Module -ModuleInfo $mod -Global -Force -DisableNameChecking
+                $state = 'LOADED'
+                }
+            } catch { $state = 'FAILED'; $err = $_.Exception.Message -replace '\s+', ' ' }
+            if (-not $why) { $why = & $closedWhy }
+            # r9 (adversary 851a3c12 A3): a publication that ended past an end (or failed half way) is TAKEN BACK, so no host this load refused stays in the session
+            # (Remove-Module run from this module's scope takes the module out of the table but leaves its global functions: each one this module object defined is
+            # removed by name too, and only that one)
+            if (($why -or $state -cne 'LOADED') -and $null -ne $mod) {
+                try { Remove-Module -ModuleInfo $mod -Force -ErrorAction Stop } catch { }
+                foreach ($fnName in @($mod.ExportedFunctions.Keys)) {
+                    $fnLeft = Get-Item -LiteralPath ('Function:\' + $fnName) -ErrorAction Ignore
+                    if ($null -ne $fnLeft -and $null -ne $fnLeft.Module -and $fnLeft.Module -eq $mod) { try { Remove-Item -LiteralPath ('Function:\' + $fnName) -Force -ErrorAction Stop } catch { } }
+                }
+                # (r9 fix 1, adversary a4991426 A5: and the host it replaced is published again, so a refused load leaves the session as it found it)
+                if ($null -ne $prevHost -and -not ($prevHost -eq $mod)) { try { Import-Module -ModuleInfo $prevHost -Global -Force -DisableNameChecking -ErrorAction Stop } catch { } }
+                # r10 (adversary 6c007f2d A5): and every function the publication overwrote that was NOT a host module's (a caller's own) is put back as it was, after the
+                # earlier host's re-publication, so a refused load leaves the session as it found it
+                foreach ($fnName in @($prevFns.Keys)) {
+                    $fnWas = $prevFns[$fnName]
+                    if ($null -ne $fnWas -and -not [string]::Equals([string]$fnWas.ModuleName, 'DvLegSetPlanHost', [StringComparison]::Ordinal)) {
+                        # (r10 fix 1, adversary 0819556b A4: with the options it had, ReadOnly or Constant included)
+                        try { Set-Item -LiteralPath ('Function:\global:' + $fnName) -Value $fnWas.ScriptBlock -Options $fnWas.Options -Force -ErrorAction Stop } catch { }
+                    }
+                }
+            }
+        }
+    }
+    $refusal = ''
+    if ($why) {
+        $state = $why
+        $refusal = "DVE_LEGSET_READ_$why the leg-set planner host module '$Path' was not loaded " + $(if ($why -ceq 'DEADLINE') { 'before the deadline less its 2 s reserve' } else { "within the planner's $([Math]::Round($capMs / 1000.0, 3)) s cap" })
+    } elseif ($state -cne 'LOADED') {
+        # r8 pass 2 (adversary 6bd99af6 A4): a host that could not be read or built is this plan's typed refusal, never a plan run on a host left over from an earlier load
+        $refusal = "DVE_LEGSET_UNREADABLE the leg-set planner host module '$Path' could not be loaded ($err)"
+    }
+    # (adversary 6bd99af6 A11: one physical line, whatever the path or the error carries)
+    $refusal = $refusal -replace '\s+', ' '
+    $spent = $clock.Elapsed.TotalSeconds
+    [pscustomobject]@{ state = $state; error = $err; refusal = $refusal; clock = $clock; capSec = [Math]::Max(0.001, $capMs / 1000.0); elapsedSec = $spent; capLeftSec = [Math]::Max(0.001, ($capMs / 1000.0) - $spent) }
 }
 
 function Get-VenueLegSpecSha256 {
@@ -708,4 +956,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Import-VenueLegSetPlanHostWithin,Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
