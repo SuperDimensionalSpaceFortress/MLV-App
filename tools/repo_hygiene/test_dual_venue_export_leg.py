@@ -3323,12 +3323,15 @@ class CdngTotalContainmentTests(unittest.TestCase):
             texts.append(f"{whole}{frac}")
         texts.extend(["86400000." + "0" * k + "1" for k in range(0, 9)])
         cases = []
+        # r10 (adversary r10 A2): raw_read_decode_unpack_ms and frame_total_ms are timings the writer prints (src/dng/dng.c) that the schema table does not list; the raw walk
+        # found them past the ceiling and the report dropped them, so the reader read PASS
         for t in texts:
-            for member in ("producer_frame_ms", "raw_read_ms"):
+            for member in ("producer_frame_ms", "raw_read_ms", "raw_read_decode_unpack_ms", "frame_total_ms"):
                 other = {"producer_frame_ms": "1.000000", "raw_read_ms": "1.000000"}
                 other[member] = t
+                extra = "".join(f',"{k}":{v}' for k, v in other.items() if k not in ("producer_frame_ms", "raw_read_ms"))
                 cases.append({"text": t, "member": member, "profile": '{"schema":"mlvapp.export_stage_profile.v1","build_id":"e","frame_count":1,"frames":[{"clip":"view-0",'
-                              f'"frame_index":0,"success":true,"producer_frame_ms":{other["producer_frame_ms"]},"raw_read_ms":{other["raw_read_ms"]},"llrawproc_dual_iso_ms":0}}]}}'})
+                              f'"frame_index":0,"success":true,"producer_frame_ms":{other["producer_frame_ms"]},"raw_read_ms":{other["raw_read_ms"]}{extra},"llrawproc_dual_iso_ms":0}}]}}'})
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "cases.json"
             path.write_text(json.dumps(cases), encoding="utf-8")
@@ -3868,6 +3871,98 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                     self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)"))
         for required in ("um-run.json", "export\\summary.json", "export\\export-profile.json", "export\\batch.log", "export\\output-manifest.json"):
             self.assertEqual(rows.get(required), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {required} could not be read (IOException)"), sorted(rows))
+
+    def test_r10_adv_a1_the_writer_reaches_its_own_module_when_the_session_holds_another_copy(self) -> None:
+        """adversary r10 A1 (on d2649c63): the writer called the strict summary reader through & (Get-Module DualVenueRunner), which returns EVERY loaded module of that
+        name; with another copy imported from another path, & on that array threw before the receipt was written. It now uses the module object its own import returned."""
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        # (the session first imports the repository's own copy, then the mutant's line imports the copy beside it: two modules named DualVenueRunner)
+        anchor = "$ErrorActionPreference = 'Stop'"
+        mutant = self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, anchor + f"; Import-Module '{DV / 'DualVenueRunner.psm1'}'")])
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"], dv=mutant)
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+
+    @staticmethod
+    def r10_bytes_edit(path: Path, old: bytes, new: bytes) -> bytes:
+        raw = path.read_bytes()
+        assert raw.count(old) >= 1, (path, old)
+        raw = raw.replace(old, new, 1)
+        path.write_bytes(raw)
+        return raw
+
+    # adversary r10 A3: one lone byte that is not UTF-8 inside a string value of each published JSON document
+    R10_NOT_UTF8 = {"summary.json": (b"{", b'{"memo": "\xff", '), "export-profile.json": (b'"raw_input_state": "x"', b'"raw_input_state": "\xff"'),
+                    "output-manifest.json": (b"{", b'{"memo": "\xff", ')}
+
+    def test_r10_adv_a3_a_json_document_whose_bytes_are_not_utf8_is_refused_at_write_and_at_verify(self) -> None:
+        """adversary r10 A3 (on d2649c63): the writer and the validator decoded each JSON document with replacement, so a byte that is not UTF-8 reached the strict reader
+        as U+FFFD (valid UTF-8 once re-encoded) and the receipt bound bytes no check had refused: PASS and VERIFIED. Both now refuse the hashed bytes, with one reason."""
+        spec = self.export_spec(maxframes=30)
+        for name, (old, new) in self.R10_NOT_UTF8.items():
+            with self.subTest(at="write", file=name):
+                self.write_export_artifacts(30)
+                self.r10_bytes_edit(self.artifacts / name, old, new)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(f"EVIDENCE_UNPARSABLE: export/{name} is not UTF-8 text, so it is not read", receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual(self.validate(receipt, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for name, (old, new) in self.R10_NOT_UTF8.items():
+            with self.subTest(at="verify", file=name):
+                work = self.tmp / f"ev-r10-a3-{name}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+                raw = self.r10_bytes_edit(work / "export" / name, old, new)
+                r = json.loads(json.dumps(receipt))
+                r["export"]["files"][name] = hashlib.sha256(raw).hexdigest()
+                if name == "summary.json" and r["evidence"].get("summaryJsonSha256"):
+                    r["evidence"]["summaryJsonSha256"] = r["export"]["files"][name]
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertIn(f"EVIDENCE_UNPARSABLE: export/{name} is not UTF-8 text, so it is not read", got["reasons"])
+
+    def test_r10_adv_a4_members_named_twice_by_case_are_typed_as_the_strict_reader_types_them(self) -> None:
+        """adversary r10 A4 (on d2649c63): ConvertFrom-Json throws on two members whose names differ only by case. The profile was then EXPORT_PROFILE_ABSENT 'does not parse'
+        (it is a record naming a member twice: EXPORT_RECORD_INVALID), and the writer typed such a summary EVIDENCE_ABSENT while the validator typed the same bytes
+        EVIDENCE_UNPARSABLE. The writer and the validator now give one reason for the summary, and the profile is the record refusal."""
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "export-profile.json", b'"raw_input_state": "x"', b'"RAW_INPUT_STATE": "z", "raw_input_state": "x"')
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        problems = receipt["export"]["problems"]
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: export-profile.json names a member twice") for p in problems), problems)
+        self.assertFalse(any(p.startswith("EXPORT_PROFILE_ABSENT: export-profile.json does not parse") for p in problems), problems)
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus", "Venue": "bachelor"')
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON", receipt["outcomeDetail"])
+        self.assertNotIn("EVIDENCE_ABSENT", receipt["outcomeDetail"])
+        # the validator, on a happy receipt whose summary is swapped for those bytes (hash claims updated), gives the same reason
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r10-a4"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus", "Venue": "bachelor"')
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON", got["reasons"])
 
     def test_a_summary_observed_on_another_venue_is_invalid_at_write_and_at_verify(self) -> None:
         """adversary r2 A4 (on c3768da1): summary.venue is the host the job MEASURED on (Get-AttrCudaMeasurementVenue); only summary.declaredVenue was compared, so
