@@ -703,6 +703,11 @@ def lease_end_leg_sec_ceiling(bound_sec: int, cleanup_sec: int) -> int:
 
 PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenizer treats as a single quote
 
+# VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r2 pass 3 (adversary 3c2c703d A8): the functions Get-RunDirOutputRefusal calls that $script:GuardWorkerFunctions also names. A fixture that
+# builds the runner's guard worker (Invoke-InputGuard copies every listed function into the worker by name) must define them, or the worker cannot be built.
+VANISHED_NAME_WORKER_FUNCTIONS = ("'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Test-DirectoryThere', "
+                                  "'New-ListedScope', 'New-ListedAnchor', 'Test-AnchorThere'")
+
 
 def psq(value: object) -> str:
     """`value` for the inside of a PowerShell single-quoted literal: every embedded single-quote character (the ASCII one and the four typographic ones PowerShell also accepts) is
@@ -8638,6 +8643,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  f"foreach ($n in {VANISHED_NAME_WORKER_FUNCTIONS}) {{ . ([scriptblock]::Create((Get-Def $n))) }}\n"   # r2 pass 3 (adversary 3c2c703d A8): every $script:GuardWorkerFunctions name
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
                   "$cut = 'if ($Phase -ceq ''content'') { $b = $script:guardBudget; if ($b.cutKind -ceq $Input_.kind -and $b.cutItem -eq $Input_.item) { $b.sec = $b.clock.Elapsed.TotalSeconds + $b.room } }'\n"
@@ -8712,6 +8718,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Test-NothingAtName') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  f"foreach ($n in {VANISHED_NAME_WORKER_FUNCTIONS}) {{ . ([scriptblock]::Create((Get-Def $n))) }}\n"   # r2 pass 3 (adversary 3c2c703d A8): every $script:GuardWorkerFunctions name
                   "foreach ($v in '$script:GuardReadMinSec', '$script:GuardWorkerFunctions', '$script:GuardWorker') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   # the manifest is put back at the content step's progress line, after the location step found it gone and before the content read
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -8770,6 +8777,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "function Get-Def([string]$n) { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Get-InputOutputRefusal', 'Wait-GuardReadSeam', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator',\n"
                   "    'Test-NothingAtName', 'Get-HitRefusal', 'Get-WriteDestinationHit', 'Test-RunDirWrite', 'Register-WriteRefusal', 'Stop-InputIsOutput') { . ([scriptblock]::Create((Get-Def $n))) }\n"
+                  f"foreach ($n in {VANISHED_NAME_WORKER_FUNCTIONS}) {{ . ([scriptblock]::Create((Get-Def $n))) }}\n"   # r2 pass 3 (adversary 3c2c703d A8)
                   # adversary r5 pass 2 A1: a build read's share is capped at 330 s, under a larger budget; the cap is 6 s here (the extracted function's literal), so a share runs out in seconds
                   "$c = Get-Def 'Get-InputContentRefusal'; if (-not $c.Contains('[Math]::Min(330.0,')) { throw 'the 330 s share cap moved' }; . ([scriptblock]::Create($c.Replace('[Math]::Min(330.0,', '[Math]::Min(6.0,')))\n"
                   "$t = Get-Def 'Set-GuardProgress'\n"
@@ -12070,7 +12078,7 @@ class VanishedNameZoneTests(unittest.TestCase):
     refuse. Run on the runner's own functions, lifted from its AST; the name is removed by a seam on the very read that resolves it (no sleep race)."""
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
-            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Test-DirectoryThere")
+            "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Test-DirectoryThere", "New-ListedScope", "New-ListedAnchor", "Test-AnchorThere")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12334,6 +12342,70 @@ class VanishedNameZoneTests(unittest.TestCase):
         self.assertTrue(got["unresolved"], got)
         self.assertTrue(got["atNextRead"].startswith("OUTPUT_ZONE_UNRESOLVED "), f"the kept failure was not published before the next read: {got}")
         self.assertIn("spec.json", got["atNextRead"])
+
+    def _on_first_identity(self, like: str, ps: str) -> str:
+        # a `pre` that runs `ps` once, right before the first identity read of a path matching `like` (then the read goes on through the seam)
+        return ("$script:onceDone = $false; $idSeam3 = ${function:Get-FileIdentity}\n"
+                f"function Get-FileIdentity([string]$Path) {{ if (-not $script:onceDone -and $Path -like '{like}') {{ $script:onceDone = $true; {ps} }}; & $idSeam3 $Path }}\n")
+
+    def test_r2_p3_a1_a_retargeted_run_dir_junction_is_a_lost_zone_not_a_gone_name(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A1): -RunDir is a junction to old-run. At batch-01.json's identity read in the hard-link scan, -RunDir is retargeted at a missing folder and
+        # old-run\batch-01.json removed; old-run itself stays. The cached physical root still passed as the anchor, so the name was skipped and the guard came back clear. The
+        # zone's given name no longer reaches its root: OUTPUT_ZONE_UNRESOLVED (the base). RED on 3c2c703d.
+        old = self.case / "old-run"
+        shutil.move(str(self.run_dir), str(old))
+        self._junction(self.run_dir, old)
+        missing = self.case / "missing"
+        ps = (f"[IO.File]::Delete('{psq(old / 'batch-01.json')}'); [IO.Directory]::Delete('{psq(self.run_dir)}'); "
+              f"$null = cmd /c mklink /J '{psq(self.run_dir)}' '{psq(missing)}'")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first_identity("*\\old-run\\batch-01.json", ps)))
+
+    def test_r2_p3_a2_a_directory_destination_swapped_for_a_prepared_folder_still_refuses(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A2): after quiet is listed (q1.out.txt only), quiet is swapped for a prepared folder holding a hard link of the input, right before q1's
+        # identity read. The name-only anchor passed; the destination's identity changed, so it is a lost destination: OUTPUT_ZONE_UNRESOLVED (the base). RED on 3c2c703d.
+        shutil.rmtree(self.run_dir / "quiet" / "sub")
+        prepared = self.case / "prepared"
+        prepared.mkdir()
+        os.link(self.spec, prepared / "probe.json")
+        quiet = self.run_dir / "quiet"
+        ps = f"[IO.Directory]::Move('{psq(quiet)}', '{psq(self.case / 'quiet-old')}'); [IO.Directory]::Move('{psq(prepared)}', '{psq(quiet)}')"
+        got = self._run("identity", None, dest=quiet, directory=True, pre=self._on_first_identity("*\\quiet\\q1.out.txt", ps))
+        self._assert_unresolved(got, dest=True)
+
+    def test_r2_p3_a3_an_owned_folder_replaced_by_a_dangling_junction_is_no_vanished_folder(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A3): once the hard-link walk lists quiet\q1.out.txt, ordinary quiet is replaced by a dangling junction before q1's identity read. mayVanish
+        # let the top go whatever was at its name; a dangling junction is something: OUTPUT_ZONE_UNRESOLVED (the base). RED on 3c2c703d.
+        quiet = self.run_dir / "quiet"
+        ps = (f"[IO.Directory]::Delete('{psq(quiet)}', $true); "
+              f"$null = cmd /c mklink /J '{psq(quiet)}' '{psq(self.case / 'missing')}'")
+        self._assert_unresolved(self._run("identity", None, pre=self._on_first_identity("*\\quiet\\q1.out.txt", ps)))
+
+    def test_r2_p3_a4_a_direct_alias_outranks_a_kept_scan_failure(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A4): the input IS a runner output by its own name (run\batch-02.json, a second hard-link name outside), and quiet\q1.out.txt will not
+        # identify. The ranked scan threw its kept failure before the direct checks: OUTPUT_ZONE_UNRESOLVED. The direct alias outranks it. RED on 3c2c703d.
+        self.spec = self.run_dir / "batch-02.json"
+        self.spec.write_text("{}", encoding="utf-8")
+        os.link(self.spec, self.case / "batch-02-second-name.json")
+        got = self._run("identity", self.run_dir / "quiet" / "q1.out.txt", deny=True)
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("is a file this run writes into", got["why"])
+
+    def test_r2_p3_a5_the_guards_run_under_a_caller_strict_mode(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A5): Set-StrictMode -Version 2.0 in the caller; a scope hashtable missing a field threw PropertyNotFoundStrict, read as
+        # OUTPUT_ZONE_UNRESOLVED. Full scope objects: a healthy folder destination and a healthy zone are clear. RED on 3c2c703d.
+        pre = "Set-StrictMode -Version 2.0\n"
+        self._assert_skipped(self._run("identity", None, dest=self.run_dir / "quiet", directory=True, pre=pre))
+        self._assert_skipped(self._run("identity", None, pre=pre))
+
+    def test_r2_p3_a8_every_guard_worker_function_is_lifted_by_the_worker_fixtures(self) -> None:
+        # r2 pass 3 (adversary 3c2c703d A8): the fixtures that build the runner's guard worker define every name $script:GuardWorkerFunctions lists that this card added
+        text = RUNNER.read_text(encoding="utf-8")
+        listed = re.search(r"\$script:GuardWorkerFunctions = @\((.*?)\n\$script:GuardWorker = ", text, re.S)
+        self.assertIsNotNone(listed)
+        for name in re.findall(r"'([A-Za-z-]+)'", VANISHED_NAME_WORKER_FUNCTIONS):
+            with self.subTest(name=name):
+                self.assertIn(f"'{name}'", listed.group(1))
+                self.assertIn(f"function {name}(", text)
 
     def test_r2_p2_a2_contrast_nothing_is_published_when_every_read_answers(self) -> None:
         pre = "$script:guardProgress = [pscustomobject]@{ answeredFailure = '' }\n"
