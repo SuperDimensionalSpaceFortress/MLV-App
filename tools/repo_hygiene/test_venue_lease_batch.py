@@ -4484,7 +4484,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$r.granted\n")
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.stdout.strip(), "True", out.stdout + out.stderr)
-        r = self.run_plan(self.ab_block_plan(), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=8)))
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r4: 20 s, not 8: the post-plan sheet/strip check, before the claim wait, needs $script:GuardReadMinSec + 1 s of room
+        # after its 2 s reserve and 0.5 s grace, and an 8 s deadline left under that once the preflight ran on a hosted runner: OUTPUT_ZONE_UNRESOLVED, exit 2)
+        r = self.run_plan(self.ab_block_plan(), "-DeadlineUtc", utc_iso(datetime.now(timezone.utc) + timedelta(seconds=20)))
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(self.kinds(), [], "no open: the venue claim was never held")
         self.assertEqual(keep.read_text(encoding="utf-8"), '{"preserved":"first invocation"}\n')
@@ -9824,6 +9826,52 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             self.assertEqual(row["withEnd"], "OUTPUT_ZONE_UNRESOLVED" if row["left"] < got["min"] else "LAUNCH", row)
             self.assertEqual(row["noEnd"], "LAUNCH", row)
 
+    def test_vcsse1_r4_ci_a_no_room_guard_still_reads_inside_its_2_s_window(self) -> None:
+        """TIMING_SWEEP (r4, hosted CI on a2b7122d, heavy 1/3/5/8/10 of run 50243727380): the post-open guard of a short lease has NO room (budget sec under
+        $script:GuardReadMinSec, often negative) and runs its location checks in the legacy 2 s window, after which the content check refuses with the budget's code
+        (LEG_BUDGET_EXCEEDS_LEASE). r3's Get-GuardEndHit read the budget's sec as the end of every read, so that guard refused SHARE_UNREACHABLE before its first read and
+        suppressed every later write (no batches.jsonl, no RECEIPT_PERSIST_FAILED line). The worker's read window now ends at $guardReadEndSec (the budget's sec, or the 2 s
+        window from the worker's start with no room); inline (unset) it is the budget's sec. Swept on a fake clock: elapsed 0..3 s step 0.05 x budget sec in
+        {-30, -1, 0, 1.9, 3} x window end in {unset, 2, sec} x endUtc absent/far: an ask (pause + read) only when it starts 200 ms before the window end, a read only before it."""
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Test-GuardAskRoom', 'Get-GuardEndHit') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($f.Extent.Text)) }\n"
+                  "$script:now = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); function Get-GuardUtcNow { $script:now }\n"
+                  "$rows = foreach ($sec in -30.0, -1.0, 0.0, 1.9, 3.0) { foreach ($win in 'unset', 'two', 'sec') { foreach ($hasEnd in $false, $true) { foreach ($q in 0..60) { $el = $q / 20\n"
+                  "  $script:guardReadEndSec = $(if ($win -ceq 'unset') { $null } elseif ($win -ceq 'two') { 2.0 } else { $sec })\n"
+                  "  $script:guardBudget = [pscustomobject]@{ sec = $sec; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds($el) }; endUtc = $(if ($hasEnd) { $script:now.AddSeconds(600) } else { $null }) }\n"
+                  "  $hit = Get-GuardEndHit ([pscustomobject]@{ kind = 'plan'; item = 0; path = 'p' }) 'the first read'\n"
+                  "  [pscustomobject]@{ sec = $sec; win = $win; hasEnd = $hasEnd; el = $el; ask = [bool](Test-GuardAskRoom); open = [bool](Test-GuardAskRoom 0); read = ($null -eq $hit) } } } } }\n"
+                  "@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(len(got["rows"]), 5 * 3 * 2 * 61)
+        for row in got["rows"]:
+            end = row["sec"] if row["win"] in ("unset", "sec") else 2.0
+            self.assertEqual(row["ask"], row["el"] + 0.2 < end, row)
+            self.assertEqual(row["open"], row["el"] < end, row)
+            self.assertEqual(row["read"], row["el"] < end, row)
+
+    def test_vcsse1_r4_ci_a_the_worker_is_handed_its_read_window_end(self) -> None:
+        """r4 (hosted CI on a2b7122d): Invoke-InputGuard hands its worker guardReadEndSec, set just before BeginInvoke: with no room, the budget clock now plus the 2 s window
+        (never later than the caller's own 2 s cutoff, whose clock starts after BeginInvoke); otherwise the budget's sec. Swept: room left -30..6 s step 0.25."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        self.assertIn("guardReadEndSec = $null", f.split("$ps = $null", 1)[0], "the worker's vars carry the read window's end")
+        before = f.split("$async = $ps.BeginInvoke()", 1)[0]
+        sets = [ln.strip() for ln in before.splitlines() if ln.strip().startswith("$vars['guardReadEndSec'] = ")]
+        self.assertEqual(len(sets), 1, before[-800:])
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$v = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardReadMinSec' }, $true); . ([scriptblock]::Create($v.Extent.Text))\n"
+                  "$line = '" + sets[0].replace("'", "''") + "'\n"
+                  "$rows = foreach ($q in -120..24) { $left = $q / 4; $vars = @{ guardReadEndSec = $null }; $gb = [pscustomobject]@{ sec = 10.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(10.0 - $left) } }\n"
+                  "  $noRoom = $left -lt $script:GuardReadMinSec; $bound = $(if ($noRoom) { 2 } else { $left + 0.5 }); . ([scriptblock]::Create($line))\n"
+                  "  [pscustomobject]@{ left = $left; end = [double]$vars['guardReadEndSec'] } }\n"
+                  "@{ min = $script:GuardReadMinSec; rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        for row in got["rows"]:
+            el = 10.0 - row["left"]
+            want = el + 2.0 if row["left"] < got["min"] else 10.0
+            self.assertAlmostEqual(row["end"], want, places=9, msg=row)
+
     # r5 ITEM 2 (sol r4 B1; key3 r4 H-B): once Invoke-InputGuard gave up on a location read (locationUnknown), Test-OpenOutputAlias re-resolved -RunDir (Get-PhysicalPath) and read
     # its identity on the main thread, unbounded, and the claim-time refusal probed batch.log: a -RunDir that stopped answering (a UNC share, a junction whose target went away) then
     # held the run before the typed refusal and the lease close. '<guard>:rundir=<sec>' stalls every read of -RunDir in that guard and after it; GUARD_READ_DELAY_SEAM on stderr names
@@ -10448,7 +10496,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         for bad in ("open:hash=5", "open:spec=١", "open:rundir=40x1"):
             r = self.run_plan(self.write_plan([self.item(self.specs[0], "A", self.commit_a)]), "-GuardReadDelay", bad)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-            self.assertIn("is not <claim|open>:<existence|identity|spec|rundir>=<sec>", r.stderr)
+            self.assertIn("is not <claim|open|sheet>:<existence|identity|spec|rundir>=<sec>", r.stderr)   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: the sheet guard)
         self.assertEqual(self.kinds(), [])
 
     # r4 ITEM 3 (key3 r3 H3): the claim guard runs before the batch try, so a throw in it once the claim was granted left the claim held, with no keeper, until its TTL (and the run
@@ -11893,7 +11941,9 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         text = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
         self.assertNotIn("-imatch $p", text, "the runner-owned leaf match is a culture-dependent -imatch")
         opt = "[System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant"
-        self.assertEqual(text.count(f"[regex]::IsMatch($c.Name, $p, {opt})"), 2, "both leaf-name matches go through the culture-invariant option")
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r4: Find-AcceptedIdentityInCopyZones is a third leaf-name match; every one goes through the option)
+        self.assertEqual(text.count(f"[regex]::IsMatch($c.Name, $p, {opt})"), 3, "every leaf-name match goes through the culture-invariant option")
+        self.assertEqual(text.count("[regex]::IsMatch($c.Name, $p,"), 3, "a leaf-name match with another option")
         self.assertEqual(text.count(f"[regex]::IsMatch($leaf, $p, {opt})"), 1, "the leaf match in the same guard goes through it too")
         # r10 C1: the claim guard runs these functions in a separate runspace that never receives a $script: variable, so the option is spelled out at the call (a $null third argument has no IsMatch overload)
         self.assertNotIn("$script:DvCultureFreeIgnoreCase", text, "no $script: option variable: the guard worker runspace would see $null")

@@ -792,8 +792,12 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A3): may the guard ask once more (a 200 ms pause, then one more read) inside its budget? Always, with no budget (an inline guard).
     # r3 (pass 6 A1): and before the budget's ABSOLUTE end (endUtc, on a fresh UTC read), not only its Stopwatch, which a caller stalled before it started reads late. Called with 0
     # AFTER the pause as well: a pause that overshot either end starts no more reads (the miss stands, fail closed).
+    # r4 (hosted CI on a2b7122d): the read window ends at $guardReadEndSec on the budget's clock when Invoke-InputGuard handed its worker one: the budget's sec, or, for a budget
+    # with NO room (a short lease's post-open guard), the legacy 2 s window in which the location checks still run (the content check then refuses with the budget's code). Unset
+    # (inline, or a lifted test) it is the budget's sec. A budget with an absolute end never takes the no-room window (its worker is not started under the floor).
     $gb = $script:guardBudget
-    ($null -eq $gb) -or (($gb.clock.Elapsed.TotalSeconds + $AheadSec -lt $gb.sec) -and -not ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc -and (Get-GuardUtcNow).AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc))
+    $endSec = $(if ($null -eq $gb) { 0.0 } elseif ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$gb.sec })
+    ($null -eq $gb) -or (($gb.clock.Elapsed.TotalSeconds + $AheadSec -lt $endSec) -and -not ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc -and (Get-GuardUtcNow).AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc))
 }
 
 function Get-GuardUtcNow {
@@ -805,9 +809,9 @@ function Get-GuardWaitSliceSec([double]$WaitSec, [double]$ElapsedSec, $EndUtc, [
     # r3 (pass 6 A2): the next slice of Invoke-InputGuard's wait: what is left of its relative wait and of the absolute end plus the 0.5 s grace (from a FRESH UTC read), at most
     # 0.1 s, so a UTC clock that moves past the end while the guard waits is seen within one slice; 0 ends the wait.
     $rem = $WaitSec - $ElapsedSec
-    if ($null -ne $EndUtc) { $rem = [Math]::Min($rem, ([DateTime]$EndUtc).AddSeconds(0.5).Subtract($NowUtc).TotalSeconds) }
+    if ($null -ne $EndUtc) { $rem = [Math]::Min([double]$rem, ([DateTime]$EndUtc).AddSeconds(0.5).Subtract($NowUtc).TotalSeconds) }
     if ($rem -le 0) { return 0.0 }
-    [Math]::Min($rem, 0.1)
+    [Math]::Min([double]$rem, 0.1)
 }
 
 function Get-GuardEndHit([object]$Input_, [string]$Read) {
@@ -1205,7 +1209,7 @@ function Invoke-InputGuard {
     $noRoom = $left -lt $script:GuardReadMinSec
     $bound = $(if ($noRoom) { 2 } else { $left + 0.5 })
     $prog = [hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })
-    $vars = @{ guardedInputs = $script:guardedInputs; guardBudget = $gb; guardProgress = $prog; GuardReadMinSec = $script:GuardReadMinSec; guardDelaySeam = $script:guardDelaySeam; legPlanMode = $legPlanMode; AgentShare = $AgentShare
+    $vars = @{ guardedInputs = $script:guardedInputs; guardBudget = $gb; guardReadEndSec = $null; guardProgress = $prog; GuardReadMinSec = $script:GuardReadMinSec; guardDelaySeam = $script:guardDelaySeam; legPlanMode = $legPlanMode; AgentShare = $AgentShare
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
@@ -1231,12 +1235,16 @@ function Invoke-InputGuard {
             return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
                 why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left when its worker was to start, so no listing was started; nothing was claimed" }
         }
+        # r4 (hosted CI on a2b7122d): the end of the worker's read window on the budget's clock, read by Test-GuardAskRoom and Get-GuardEndHit (no read starts past it): with no
+        # room, NOW plus the 2 s window (so never later than this thread's own 2 s cutoff, whose clock starts after BeginInvoke); otherwise the budget's sec. The worker reads
+        # $A.vars when it runs, so this value, set after AddArgument and before BeginInvoke, is the one it sees.
+        $vars['guardReadEndSec'] = $(if ($noRoom) { $gb.clock.Elapsed.TotalSeconds + [double]$bound } else { [double]$gb.sec })
         $async = $ps.BeginInvoke()
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (adversary A4): the wait is what is left of the budget NOW, on its own clock, plus the 0.5 s grace: the worker's setup above
         # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
         $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec - $gb.clock.Elapsed.TotalSeconds) + 0.5 })
         # (r3 pass 6 A2: a caller already past the end plus the grace is granted no wait at all; it was max(0, end - now) + 0.5)
-        if ($null -ne $endUtc) { $waitSec = [Math]::Min($waitSec, [Math]::Max(0.0, ($endUtc - [DateTime]::UtcNow).TotalSeconds + 0.5)) }
+        if ($null -ne $endUtc) { $waitSec = [Math]::Min([double]$waitSec,[Math]::Max(0.0, ($endUtc - [DateTime]::UtcNow).TotalSeconds + 0.5)) }
         # r3 (pass 6 A2): the wait is SLICED (Get-GuardWaitSliceSec, at most 0.1 s), each slice sized from a fresh UTC read, so a UTC clock that moves past the absolute end while
         # the guard waits ends the wait within one slice (one relative WaitOne never looked); and an answer is taken only while UTC is not past the end plus the grace (re-checked
         # before it is used, as VenueChain.psm1's absolute wait does): a late answer is given up on like a stalled one
@@ -2500,6 +2508,7 @@ $idleZeroLegRun = 0        # r3 (Grok G1): consecutive batches that ended LEASE_
 $idleAnchorTs = $null      # r3 pass 2 (adversary A1): monotonic instant of the last agent job seen to end under the batch lease (Get-IdleAllowanceSec)
 $probeIdleCap = 0
 $script:guardBudget = $null   # r3: the content guard's bound while one is in force (New-GuardBudget)
+$script:guardReadEndSec = $null   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r4: set only in a guard worker (Invoke-InputGuard's vars); on this thread Test-GuardAskRoom uses the budget's sec
 $batchNo = 0
 # LEASE-BATCH-RECEIPT-PERSIST-FAILURE-REPORTING-1 (Dot B6 on #684): a receipt file the run cannot write (batches.jsonl or batch-NN.json occupied by a directory, a held or full disk) is a
 # RESULT, not a throw. Each write is tried on its own; a failure keeps the in-memory row ($batches) and its error here, is logged once as RECEIPT_PERSIST_FAILED file=<path> reason=<msg>,
