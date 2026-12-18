@@ -5042,12 +5042,17 @@ TEST(PlaybackBackendApply, ADropOnlyChannelAtTheTeardownDrainStillReportsItsDrop
 // keeps no clip (unknown), never B with a GL identity B was never open under; before r5 it stored ";;3840x2160x12c".
 // 69460492:A4: also when 64 opens run during the read and the last reopens A, so the clip word reads the same at both ends
 // (r5 pass 1's 6-bit open count wrapped there and kept A).
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 (adversary pass 15 A2 on beac2610): with no GL identity, that unknown clip made the
+// key "unknown;unknown;unknown", the startup key, so with one startup-key loss stored 60 s earlier the ordinary loss counted as a
+// second startup-probe loss and set safe start. Such a loss now books no key: the store keeps exactly what it held (rows=0 with
+// an empty history, the seeded startup row alone otherwise) and no safe start is set.
 TEST(PlaybackBackendApply, AClipOpenedDuringTheCapturesGlReadLeavesTheClipUnknown)
 {
     static std::atomic<int> opensDuringTheRead{0};
     for (const int opens : {1, 64})
+    for (const bool seededStartup : {false, true})
     {
-        const std::string tag = "opens=" + std::to_string(opens);
+        const std::string tag = "opens=" + std::to_string(opens) + " seededStartup=" + std::to_string(seededStartup ? 1 : 0);
         Scope scope;
         BreakerScope breaker;
         breaker.stop();
@@ -5061,15 +5066,17 @@ TEST(PlaybackBackendApply, AClipOpenedDuringTheCapturesGlReadLeavesTheClipUnknow
             return GpuFieldTelemetry::GlIdentity();   // no GL surface when the worker reads it
         });
         pinTheHandlerClock();
-        seedEarlierLosses({});
+        if (seededStartup) seedEarlierLosses({startupLossKey()});
+        else seedEarlierLosses({});
         GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);   // clip A
         opensDuringTheRead.store(opens);
         loseTheDeviceOnARenderWorker();
         opensDuringTheRead.store(0);
         QCoreApplication::processEvents();
         const std::vector<std::string> keys = storedLossKeys();
-        ASSERT_EQ(tag + " rows=1", tag + " rows=" + std::to_string(keys.size()));
-        ASSERT_EQ(tag + " key=" + GpuDeviceLossBreakerCore::profileKey("", "", 0, 0, 0, false), tag + " key=" + keys.back());
+        ASSERT_TRUE(GpuDeviceLossBreaker::sessionLost());
+        ASSERT_EQ(tag + " rows=" + std::to_string(seededStartup ? 1 : 0), tag + " rows=" + std::to_string(keys.size()));
+        ASSERT_EQ(tag + " safe start=0", tag + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
     }
 }
 
