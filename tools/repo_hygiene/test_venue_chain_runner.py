@@ -1449,7 +1449,7 @@ class VenueChainRunnerTests(unittest.TestCase):
             shutil.copy2(src, dst)
         mod = dv / "VenueLegSpecPreflight.psm1"
         text = mod.read_text(encoding="utf-8")
-        anchor = "[void](& $WaitMs ([int][Math]::Min([long][Math]::Max(1, $SliceMs), $l)))"
+        anchor = "[void](& $WaitMs ([int][Math]::Min($slice, $l)))"
         self.assertEqual(text.count(anchor), 1)
         mod.write_text(text.replace(anchor, "[void](& $WaitMs ([int]$l))"), encoding="utf-8")
         out = self._poi1_r2_a8_sweep(mod)
@@ -1496,6 +1496,44 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(got[:2], ["UNKNOWN", ""], "a git whose child still holds its stderr is never an answer")
         self.assertEqual(got[2], 0, "the child holding the pipe is killed with the git's job")
         self.assertLess(took, 40.0)
+
+    def test_poi1_r3_a10_the_venue_table_parse_runs_inside_the_bound_on_the_worker(self) -> None:
+        """r3 (adversary 1e878d90 A10, major): the venue table was decoded and parsed (ConvertFrom-Json) on the CALLER's thread, outside any bound, so a large accepted
+        table (here about 16 MB: the real venues plus a padding array, about 6 s to parse) held a 1 s discovery for the whole parse, and a worker was then started with its
+        room already negative. The table's bytes now go to the worker, which parses them inside the bound, and no worker starts once the room is gone. Input: a scratch
+        copy of the dual-venue folder with that table. The 1 s discovery answers within 2.5 s (timed in-process around the call); control: a 40 s discovery on the same
+        table still derives the sheets folder (the worker's parse works). (The adversary's other input, an ambient ConvertFrom-Json default in the caller's session, does
+        not reach the module's own cmdlet calls -- the module's session state has its own $PSDefaultParameterValues -- so it is not the input here.)"""
+        repo, leg = self._poi1_repo("poi1r3a10")
+        scratch = self.case / "mut-poi1r3a10"
+        dv = scratch / "tools" / "profiling" / "dual-venue"
+        shutil.copytree(DV, dv)
+        for rel in cross_tree_modules(DV / "VenueLegSpecPreflight.psm1"):
+            src = DV.joinpath(*rel.split("\\")).resolve()
+            dst = dv.joinpath(*rel.split("\\")).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        table = json.loads((dv / "venues.json").read_text(encoding="utf-8-sig"))
+        table["padding"] = [{"k": i, "v": f"x{i}"} for i in range(600000)]
+        (dv / "venues.json").write_text(json.dumps(table), encoding="utf-8")
+        script = (f"$ErrorActionPreference='Stop'; Import-Module '{dv / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking; "
+                  f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 1.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; $t1 = $sw.Elapsed.TotalSeconds; "
+                  f"$c = Get-VenueLegDefaultStripDir -LegScript '{leg}' -BoundSec 40.0 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(60)) -Detailed; "
+                  "ConvertTo-Json -Compress -InputObject @([string]$r.state, [double]$t1, [string]$c.state, [string]$c.path)")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=240, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertLess(got[1], 2.5, f"parsing a large venue table must not hold a 1 s discovery: {got}")
+        self.assertEqual(got[0], "TIMEOUT", f"1 s of room cannot fit the git's 1 s margin: {got}")
+        self.assertEqual(got[2], "OK", f"control: the worker parses the table and derives the folder: {got}")
+        self.assertEqual(os.path.normcase(got[3]), os.path.normcase(str(repo.resolve() / ".claude-state" / "dual-venue" / "sheets")))
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = text[text.index("function Get-VenueLegDefaultStripDir {"):]
+        fn = fn[:fn.index("\n}\n")]
+        create = fn.index("$worker = [powershell]::Create()")
+        self.assertIn("if ($room -le 0) { return (& $answer 'TIMEOUT' '') }", fn[:create], "no worker starts with its room already gone")
+        caller_code = "\n".join(ln for ln in fn[:fn.index("AddScript(")].splitlines() if not ln.lstrip().startswith("#"))
+        self.assertNotIn("ConvertFrom-Json", caller_code, "the caller's thread parses no JSON")
 
     def test_poi1_a7_the_chain_ends_at_its_deadline_while_discovery_is_stalled(self) -> None:
         """adversary 1219c14b A7, end to end (the input's shape: a deadline 12 s away, a discovery that answers after 40 s): exit 3 at the deadline, no probe, claim or leg."""

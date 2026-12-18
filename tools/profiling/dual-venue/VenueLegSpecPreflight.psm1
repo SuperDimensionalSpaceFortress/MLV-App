@@ -793,12 +793,13 @@ function Wait-VenueSliced {
     # The three scriptblocks are the seam the timing sweep drives with a fake clock (test_venue_chain_runner.py test_poi1_r2_a8_*).
     # r2 (adversary 1e878d90 A4): a PLAIN function (no [Parameter] attribute), so no caller's $PSDefaultParameterValues can widen -SliceMs; and the slice is clamped to 1..100 ms
     param([scriptblock]$IsDone, [scriptblock]$WaitMs, [scriptblock]$LeftMs, [int]$SliceMs = 100)
-    $SliceMs = [int][Math]::Min(100, [Math]::Max(1, $SliceMs))
+    # r3 (adversary 1e878d90 A15, minor): a done observation is accepted only while room is left (the room is read again AFTER & $IsDone), and -SliceMs below 1 is read as 1
+    $slice = [long][Math]::Min(100, [Math]::Max(1, $SliceMs))
     while ($true) {
         $l = [long](& $LeftMs)
         if ($l -le 0) { return $false }
-        if (& $IsDone) { return $true }
-        [void](& $WaitMs ([int][Math]::Min([long][Math]::Max(1, $SliceMs), $l)))
+        if (& $IsDone) { return ([long](& $LeftMs) -gt 0) }
+        [void](& $WaitMs ([int][Math]::Min($slice, $l)))
     }
 }
 
@@ -807,36 +808,8 @@ function Wait-VenueSliced {
 # Invoke-DvGit (started suspended inside a job object, killed with EVERY process it started when its bound runs out, and a process that outlives git holding stdout OR
 # stderr open is a typed failure, never an answer), bounded by the room left when it starts, with the same git `& git` runs (the first application named git on PATH).
 # Answer: 'OK|<sheets folder>' | 'UNKNOWN|' | 'TIMEOUT|'.
-$script:VenueStripDiscoveryWorker = @'
-param($Module, $Here, $LegScript, $Root, $Shares, $CapMs)
-$sw = [Diagnostics.Stopwatch]::StartNew()
-Set-Location -LiteralPath $Here
-Import-Module $Module -DisableNameChecking
-if ([string]::IsNullOrWhiteSpace($Root)) {
-    $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path $Here $LegScript })
-    $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
-    $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
-    if ($exe.Count -eq 0) { return 'UNKNOWN|' }
-    # (1 s under the caller's room: the git and everything it started are killed with its job BEFORE the caller gives up, so no process outlives the caller's answer)
-    # r2 (adversary 1e878d90 A3): halved, because Invoke-DvGit may drain a straggler's pipes for up to its bound again after git exits, then kills the job
-    $ms = [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2)
-    if ($ms -le 0) { return 'TIMEOUT|' }
-    $git = & (Get-Module DualVenueRunner) {
-        param($Exe, $Ms, $Repo)
-        # this worker's OWN instance of the runner module (a fresh runspace): its git and its bound, set here, reach no other caller
-        $script:DvGitExecutable = $Exe
-        $script:VenueDiscoveryGitMs = [int][Math]::Min([long][int]::MaxValue, [Math]::Max(1L, [long]$Ms))
-        function script:Get-DvGitTimeoutMilliseconds { $script:VenueDiscoveryGitMs }
-        Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
-    } ([string]$exe[0].Source) $ms $repo
-    if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
-    $common = ([Text.Encoding]::UTF8.GetString([byte[]]$git.bytes) -split "`r?`n")[0]
-    $mainRoot = $(if ($git.exitCode -eq 0 -and $common) { Split-Path -Parent $common } else { $repo })
-    $Root = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
-}
-$cert = [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $Shares)
-if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert) 'sheets')) } else { 'UNKNOWN|' }
-'@
+# r3 (adversary 1e878d90 A1): the worker's text is the LITERAL handed to AddScript in Get-VenueLegDefaultStripDir below (no module-scope variable), so the launch-site
+# census (tests/coordination/Test-LaunchSites.ps1) resolves it as constant code.
 
 function Get-VenueLegDefaultStripDir {
     <#
@@ -890,16 +863,50 @@ function Get-VenueLegDefaultStripDir {
         $tr = Read-VenueLegSpecBytesWithin -Path $table -BoundSec ((& $leftMs) / 1000.0) -DelayMs 0 -NotAfterUtc $NotAfterUtc
         if ($tr.state -ceq 'TIMEOUT' -or (& $leftMs) -le 0) { return (& $answer 'TIMEOUT' '') }
         if ($tr.state -cne 'OK') { return (& $answer 'UNKNOWN' '') }
-        $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$tr.bytes), [Text.UTF8Encoding]::new($false), $true)
-        $doc = try { $rdr.ReadToEnd() | ConvertFrom-Json } finally { $rdr.Dispose() }
-        $shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         # r1 fix iteration (adversary f933a521 A3) + r2 (adversary 3be107bf A7, A8): everything that can block (repo resolution, git, the receipt-root check) runs on ONE
-        # worker runspace ($script:VenueStripDiscoveryWorker; the leg's own module, from the PowerShell location the leg resolves a relative path against), and the caller
+        # worker runspace (the literal below; the leg's own module, from the PowerShell location the leg resolves a relative path against), and the caller
         # waits for it in slices that re-read both clocks (Wait-VenueSliced), so neither a synchronous stall before the git nor a wall-clock step holds it past its room.
         # An abandoned worker is a background thread and never holds the caller's exit; its git is killed with its job when the worker's own bound runs out.
+        # r3 (adversary 1e878d90 A10): the venue table's bytes (read by the bounded native reader above) are decoded and parsed ON THE WORKER, inside the bound, never on
+        # the caller's thread (where an ambient ConvertFrom-Json default or a large table could stall it); and no worker starts with its room already gone.
+        $room = [long](& $leftMs)
+        if ($room -le 0) { return (& $answer 'TIMEOUT' '') }
         $worker = [powershell]::Create()
-        [void]$worker.AddScript($script:VenueStripDiscoveryWorker)
-        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument($shares).AddArgument([long](& $leftMs))
+        [void]$worker.AddScript(@'
+param($Module, $Here, $LegScript, $Root, $TableBytes, $CapMs)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+Set-Location -LiteralPath $Here
+Import-Module $Module -DisableNameChecking
+if ([string]::IsNullOrWhiteSpace($Root)) {
+    $legFull = $(if ([IO.Path]::IsPathFullyQualified($LegScript)) { $LegScript } else { Join-Path $Here $LegScript })
+    $repo = (Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($legFull))) '..\..\..') -ErrorAction Stop).Path
+    $exe = @(Get-Command -Name 'git' -CommandType Application -ErrorAction Ignore)
+    if ($exe.Count -eq 0) { return 'UNKNOWN|' }
+    # (1 s under the caller's room: the git and everything it started are killed with its job BEFORE the caller gives up, so no process outlives the caller's answer)
+    # r2 (adversary 1e878d90 A3): halved, because Invoke-DvGit may drain a straggler's pipes for up to its bound again after git exits, then kills the job
+    $ms = [long](([long]$CapMs - $sw.ElapsedMilliseconds - 1000) / 2)
+    if ($ms -le 0) { return 'TIMEOUT|' }
+    $git = & (Get-Module DualVenueRunner) {
+        param($Exe, $Ms, $Repo)
+        # this worker's OWN instance of the runner module (a fresh runspace): its git and its bound, set here, reach no other caller
+        $script:DvGitExecutable = $Exe
+        $script:VenueDiscoveryGitMs = [int][Math]::Min([long][int]::MaxValue, [Math]::Max(1L, [long]$Ms))
+        function script:Get-DvGitTimeoutMilliseconds { $script:VenueDiscoveryGitMs }
+        Invoke-DvGit -RepoRoot $Repo -GitArgs @('rev-parse', '--path-format=absolute', '--git-common-dir')
+    } ([string]$exe[0].Source) $ms $repo
+    if ($git.exitCode -eq -1) { if ([string]$git.stderr -clike 'DV_GIT_TIMEOUT*') { return 'TIMEOUT|' } else { return 'UNKNOWN|' } }
+    $common = ([Text.Encoding]::UTF8.GetString([byte[]]$git.bytes) -split "`r?`n")[0]
+    $mainRoot = $(if ($git.exitCode -eq 0 -and $common) { Split-Path -Parent $common } else { $repo })
+    $Root = Join-Path (Join-Path (Join-Path $mainRoot '.claude-state') 'dual-venue') 'receipts'
+}
+# r3 (adversary 1e878d90 A10): the venue table is decoded and parsed HERE, inside the bound (the same decode File.ReadAllText does: UTF-8, BOM honoured)
+$rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$TableBytes), [Text.UTF8Encoding]::new($false), $true)
+$doc = try { $rdr.ReadToEnd() | ConvertFrom-Json } finally { $rdr.Dispose() }
+$shares = [string[]]@($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+$cert = [string](Test-DvLocalReceiptRoot -Path $Root -AgentShares $shares)
+if ($cert) { 'OK|' + [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $cert) 'sheets')) } else { 'UNKNOWN|' }
+'@)
+        [void]$worker.AddArgument($runnerModule).AddArgument((Get-Location -PSProvider FileSystem).ProviderPath).AddArgument($LegScript).AddArgument($ReceiptRoot).AddArgument([byte[]]$tr.bytes).AddArgument($room)
         $async = $worker.BeginInvoke()
         $inTime = Wait-VenueSliced -IsDone { $async.IsCompleted } -WaitMs { param($ms) $async.AsyncWaitHandle.WaitOne($ms) } -LeftMs $leftMs
         if (-not $inTime) { $null = $worker.BeginStop($null, $null); return (& $answer 'TIMEOUT' '') }
