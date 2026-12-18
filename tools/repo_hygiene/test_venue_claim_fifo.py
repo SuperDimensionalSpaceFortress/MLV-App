@@ -2170,7 +2170,8 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         fn = src[src.index("function Add-GateLogLineByHardCutoff"):]
         fn = fn[:fn.index("\n}\n") + 3]
         self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)\n", fn, fn)
-        self.assertNotRegex(fn, r"\[Console\]::Error", fn)
+        # the one stderr write is the base's own, in the catch of a failed launch (pre-existing, adversary-fc8b0d70.json A5's :335 sibling); r3's note added a second
+        self.assertEqual(len(re.findall(r"\[Console\]::Error", fn)), 1, fn)
 
     # r4 DISTINGUISH (the premise the base's UTF-8 hard-cutoff append rests on): the only script under tools/ that passes -HardCutoffUtc/-HardCutoffTs to the probe is the lease batch,
     # and the -GateLog it passes is its own run output <RunDir>\gate.log, named in its output census and pinned before the probe (Lock-VenueChainOutputName creates it empty when
