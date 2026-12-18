@@ -2974,15 +2974,20 @@ function Test-DvPairedSeekLook {
     <#
     .SYNOPSIS
     LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): does this look block (a leg spec's `look`, or a receipt's `look`) carry paired stills? A look.pairedSeek
-    leg pauses its play at listed frames to take its stills, so its fps is no pace and it is never a measured matrix speed cell. Fails closed: any look.pairedSeek member
-    that is not the Boolean false (true, an object, a string, a number) and any look.pairedSeekFrames member count. Pure.
+    leg grabs in-pass partner stills during Play (the paused seeks come after the measured session closes), so its fps is capture-perturbed and it is never a measured matrix
+    speed cell. It reads a hashtable or an object alike (pass 11 A2: a receipt read -AsHashtable). Fails closed:
+      * a look.pairedSeekFrames member counts WHATEVER its value, null included (pass 11 A3: execution preflight refuses a non-list frame list, so the planner must not
+        admit the spec either);
+      * a look.pairedSeek member counts unless it is null or the Boolean false (true, an object, a string, a number all count). Null is NOT paired: the receipt writer
+        (Invoke-VenueLeg.ps1, receipt.look.pairedSeek = $pairedSeekInfo) writes null for every look leg that took no paired stills, and the runner pauses only on a true.
+    The caller decides whether the leg's type reads its look block at all (pass 11 A1: a speed leg ignores it). Pure.
     #>
     param([AllowNull()]$Look)
-    if ($null -eq $Look -or $null -eq $Look.PSObject) { return $false }
-    $paired = $Look.PSObject.Properties['pairedSeek']
-    if ($null -ne $paired -and $null -ne $paired.Value -and -not ($paired.Value -is [bool] -and -not $paired.Value)) { return $true }
-    $frames = $Look.PSObject.Properties['pairedSeekFrames']
-    ($null -ne $frames -and $null -ne $frames.Value)
+    if ($null -eq $Look) { return $false }
+    $has = $(if ($Look -is [System.Collections.IDictionary]) { $Look.Contains('pairedSeekFrames') } else { $null -ne $Look.PSObject.Properties['pairedSeekFrames'] })
+    if ($has) { return $true }
+    $paired = Get-DvProp $Look 'pairedSeek'
+    ($null -ne $paired) -and -not ($paired -is [bool] -and -not $paired)
 }
 
 function Test-DvPathHasLinkBelow {
@@ -3053,9 +3058,11 @@ function Get-DvLegSetPlan {
         if ((Test-DvVisualTwinName $spec.legId) -or (Test-DvVisualTwinName ([IO.Path]::GetFileName($full)))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a visual twin: its fps is capture-perturbed and is never a measured matrix speed cell"
         }
-        # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): a paired-seek still leg (the grade corpus, the q1 paired and same-frame legs) pauses mid-play
-        if (Test-DvPairedSeekLook (Get-DvProp $spec 'look')) {   # (Get-DvProp: a speed spec has no look member, and this module runs StrictMode Latest)
-            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a paired-seek still leg: it pauses its play at listed frames, so its fps is never a measured matrix speed cell"
+        # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): a paired-seek still leg (the grade corpus, the q1 paired and same-frame legs) is refused.
+        # (Get-DvProp: a speed spec has no look member, and this module runs StrictMode Latest.) Pass 11 A1: only a leg whose type reads its look block -- every type
+        # but speed, which ignores it (fails closed on an unknown type) -- so a speed spec carrying a stray look block still plans.
+        if (-not [string]::Equals([string](Get-DvProp $spec 'legType'), 'speed', [StringComparison]::Ordinal) -and (Test-DvPairedSeekLook (Get-DvProp $spec 'look'))) {
+            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a paired-seek still leg: it grabs in-pass partner stills during Play, so its fps is capture-perturbed and never a measured matrix speed cell"
         }
         # r11 (adversary r10 pass 3 A1, A2): the name the set reached is bound to the bytes read. Every committed spec under legs/ is named <legId>.json (pinned by
         # test_every_committed_leg_spec_is_named_by_its_leg_id), so a file reached under any other name (a hard link, a renamed copy, or a link flipped in after the walk above)
@@ -3457,7 +3464,7 @@ function Get-DvMatrixRow {
     }
     # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
     if (Test-DvPairedSeekLook (Get-DvProp $Receipt 'look')) {
-        $row.note = 'a paired-seek still leg (it pauses its play at listed frames) is never a measured speed cell'; return [pscustomobject]$row
+        $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
     }
     $display = Get-DvProp $Receipt 'display'
     if ($null -ne $display) {

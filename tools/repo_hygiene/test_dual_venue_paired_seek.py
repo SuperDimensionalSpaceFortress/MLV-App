@@ -2033,7 +2033,8 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
     @requires_windows_pwsh
     def test_r15_a2_the_matrix_planner_refuses_every_paired_seek_still_leg_as_a_speed_cell(self) -> None:
         """r15 (adversary pass 10 A2): a legset naming legs/m16-1456-grade-corpus-look-seek.json planned cpu-fullscreen-s2, and the matrix counted its fps as a
-        measured speed cell. A look.pairedSeek leg pauses its play at listed frames to take its stills, so its fps is no pace (NO_PACE_TWIN_BY_DESIGN: 'a look
+        measured speed cell. A look.pairedSeek leg grabs in-pass partner stills during Play (its paused seeks follow the measured session; pass 11 A5), so its
+        fps is capture-perturbed and no pace (NO_PACE_TWIN_BY_DESIGN: 'a look
         measurement, never a pace claim'). The planner refuses every such spec -- the three corpus legs and the six q1 paired/same-frame legs, the whole class --
         by the spec it resolves; an ordinary look leg of the same clip still plans (the control)."""
         import shutil
@@ -2102,9 +2103,93 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             for case in ("paired-block", "paired-empty-object", "paired-true", "paired-string"):
                 with self.subTest(case=case):
                     self.assertEqual(by[case]["outcome"], "PASS", "the outcome stays visible")
-                    self.assertIsNone(by[case]["presentedFps"], "a paired-seek leg pauses mid-play: its fps is never a measured cell")
+                    self.assertIsNone(by[case]["presentedFps"], "a paired-seek leg's fps is capture-perturbed (in-pass partner grabs): never a measured cell")
                     self.assertFalse(by[case]["measured"])
                     self.assertIn("paired-seek", by[case]["note"])
+
+    @requires_windows_pwsh
+    def test_r15_p11_a1_a3_the_planner_refuses_a_null_frame_list_and_still_plans_a_speed_spec_with_a_stray_look_block(self) -> None:
+        """r15 (adversary pass 11 A1, A3). A1: legs/m16-1243-speed.json plus look {pairedSeek: true} passes schema and preflight, and the runner ignores a speed
+        leg's look block, so the planner must still plan it. A3: the M16-1456 corpus spec with look.pairedSeek false and look.pairedSeekFrames null was admitted
+        while execution preflight refuses it (the frame list is not a list); a pairedSeekFrames member counts whatever its value."""
+        import shutil
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        speed = json.loads((DV / "legs" / "m16-1243-speed.json").read_text(encoding="utf-8"))
+        corpus = json.loads((DV / "legs" / "m16-1456-grade-corpus-look-seek.json").read_text(encoding="utf-8"))
+        variants = {
+            "speed-stray-look": dict(speed, legId="m16-1243-speed-stray-look", look={"contactSheetFrames": 6, "lookFlavor": "classic", "pairedSeek": True}),
+            "corpus-null-frames": dict(corpus, legId="m16-1456-grade-corpus-null-frames", look=dict(corpus["look"], pairedSeek=False, pairedSeekFrames=None)),
+            "corpus-frames-no-flag": dict(corpus, legId="m16-1456-grade-corpus-frames-no-flag",
+                                          look={k: v for k, v in corpus["look"].items() if k != "pairedSeek"}),
+            "corpus-null-flag-null-frames": dict(corpus, legId="m16-1456-grade-corpus-null-both", look=dict(corpus["look"], pairedSeek=None, pairedSeekFrames=None)),
+        }
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p11-") as tmp:
+            root = Path(tmp) / "dual-venue"
+            shutil.copytree(DV, root)
+            for name, spec in variants.items():
+                (root / "legs" / f"{spec['legId']}.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                (root / "legsets" / f"p11-{name}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"p11-{name}", "card": spec["card"],
+                                                                             "clipId": spec["clipId"], "legs": [f"legs/{spec['legId']}.json"]}), encoding="utf-8")
+            proc, got = run_pwsh_json(f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
+                                      f"$out = foreach ($f in Get-ChildItem -LiteralPath '{root / 'legsets'}' -Filter 'p11-*.json' | Sort-Object Name) {{\n"
+                                      "  try { $p = Get-DvLegSetPlan -LegSetPath $f.FullName; [ordered]@{ set = $f.BaseName; planned = @($p.plan).Count; why = '' } }\n"
+                                      "  catch { [ordered]@{ set = $f.BaseName; planned = 0; why = $_.Exception.Message } } }\n"
+                                      "@($out) | ConvertTo-Json -Compress -Depth 4 -AsArray")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            by = {r["set"][len("p11-"):]: r for r in got}
+            self.assertEqual(sorted(by), sorted(variants))
+            self.assertEqual(by["speed-stray-look"]["planned"], len(speed["backends"]), f"A1: a speed spec's look block is ignored by the runner: {by['speed-stray-look']['why']}")
+            for name in ("corpus-null-frames", "corpus-frames-no-flag", "corpus-null-flag-null-frames"):
+                with self.subTest(variant=name):
+                    self.assertEqual(by[name]["planned"], 0, "A3: a look leg with a pairedSeekFrames member is never a matrix speed cell")
+                    self.assertIn("paired-seek", by[name]["why"])
+
+    @requires_windows_pwsh
+    def test_r15_p11_a2_the_paired_seek_predicate_reads_a_hashtable_receipt_and_the_writers_null_as_not_paired(self) -> None:
+        """r15 (adversary pass 11 A2): Get-DvMatrixRow on a receipt read -AsHashtable published 24.0 fps for a paired-seek leg, because the predicate read only
+        object properties. The same receipt as a dictionary is now refused; and the receipt writer's own shape for a look leg with no paired stills
+        (receipt.look.pairedSeek = null, Invoke-VenueLeg.ps1) is read normally in both forms, so no ordinary look receipt loses its rate."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        writer = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("        pairedSeek = $pairedSeekInfo\n", writer, "the writer's receipt.look.pairedSeek is $pairedSeekInfo, null for a leg with no paired stills")
+        self.assertIn("    $pairedSeekInfo = $null\n", writer)
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p11-row-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1456-grade-corpus-look-seek' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "function New-R($look, [bool]$dict) { $r = [ordered]@{ outcome = 'PASS'; receiptId = 'r'; legId = 'm16-1456-grade-corpus-look-seek'; look = $look;\n"
+                "  evidence = [ordered]@{ localEvidenceDir = $env:DVE_EV; logSha256 = $env:DVE_SHA } }; if ($dict) { $r } else { [pscustomobject]@{ outcome = $r.outcome; receiptId = $r.receiptId; legId = $r.legId; look = $look; evidence = [pscustomobject]$r.evidence } } }\n"
+                "$cases = [ordered]@{\n"
+                "  'dict-paired' = (New-R ([ordered]@{ legType = 'look'; pairedSeek = [ordered]@{ count = 6; files = @() } }) $true)\n"
+                "  'dict-null' = (New-R ([ordered]@{ legType = 'look'; pairedSeek = $null }) $true)\n"
+                "  'obj-null' = (New-R ([pscustomobject]@{ legType = 'look'; pairedSeek = $null }) $false)\n"
+                "  'obj-paired' = (New-R ([pscustomobject]@{ legType = 'look'; pairedSeek = [pscustomobject]@{ count = 6; files = @() } }) $false) }\n"
+                "$rows = foreach ($k in $cases.Keys) { $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $cases[$k] -HostLoad $hl\n"
+                "  [ordered]@{ case = $k; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note } }\n"
+                "$pred = foreach ($look in @(@{ pairedSeek = $false }, @{ pairedSeek = $null }, @{ pairedSeek = $true }, @{ pairedSeek = 0 }, @{ pairedSeekFrames = $null },\n"
+                "  [pscustomobject]@{ pairedSeek = $false }, [pscustomobject]@{ pairedSeek = $null }, [pscustomobject]@{ pairedSeekFrames = $null }, [pscustomobject]@{ pairedSeek = 'false' }, $null)) {\n"
+                "  [bool](& $m { param($l) Test-DvPairedSeekLook $l } $look) }\n"
+                "[ordered]@{ rows = @($rows); pred = @($pred) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_EV=str(ev), DVE_SHA=sha)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            by = {r["case"]: r for r in got["rows"]}
+            for case in ("dict-null", "obj-null"):
+                self.assertEqual(by[case]["presentedFps"], 24.0, f"{case}: the writer's null pairedSeek is no paired leg ({by[case]['note']})")
+                self.assertTrue(by[case]["measured"], case)
+            for case in ("dict-paired", "obj-paired"):
+                with self.subTest(case=case):
+                    self.assertIsNone(by[case]["presentedFps"], "a paired-seek receipt never publishes a rate, dictionary or object")
+                    self.assertFalse(by[case]["measured"])
+                    self.assertIn("paired-seek", by[case]["note"])
+            self.assertEqual(got["pred"], [False, False, True, True, True, False, False, True, True, False],
+                             "false/null are not paired; true, 0, a string and any pairedSeekFrames member are (dictionary and object alike)")
 
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
