@@ -4846,6 +4846,92 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         for size, count in zip((ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N), counts):
             self.assertLessEqual(count, 8 * size, counts)
 
+    def test_r15_p3_a6_an_extractor_call_the_scan_cannot_name_is_a_splice_finding(self) -> None:
+        """r14 pass 3 A6 (blocker) verbatim: the whole source is `& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'`. E4
+        knows the command name is fixed but unreadable, yet the splice inventory looked only for calls with a literal name, so the file had
+        no call site and no finding. Siblings: a dot-sourced call, a name built by a format the bound cannot read, and a name that reduces to
+        the extractor through a variable (`$c = 'Get-AttrCudaEmbeddedFunctionSource'; & $c`). Controls: a literal call binds, and a
+        reduced name that is another command (`& $c` with $c = 'Get-Date') beside a literal call adds nothing."""
+        literal = "Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n"
+        rows = {
+            "verbatim": ("& (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'\n", ["unproven-binding"]),
+            "dot": (". (('Get-AttrCuda','EmbeddedFunctionSource') -join '') -Name 'Probe'\n", ["unproven-binding"]),
+            "cast-list": ("& ([string]@('Get-AttrCuda', 'EmbeddedFunctionSource')) -Name 'Probe'\n", ["unproven-binding"]),
+            "reduced": ("$c = 'Get-AttrCuda' + 'EmbeddedFunctionSource'\n& $c -Name 'Probe'\n", ["unproven-binding"]),
+            "control-literal": (literal, []),
+            "control-other": ("$c = 'Get-Date'\n$null = & $c\n" + literal, []),
+        }
+        with tempfile.TemporaryDirectory(prefix="attr3-r15-p3a6-") as tmp:
+            td = _long_path(Path(tmp))
+            (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for label, (body, _) in rows.items():
+                (td / f"{label}.ps1").write_text(body, encoding="utf-8")
+            result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / f"{label}.ps1" for label in rows])
+        got = {label: self.call_tokens(result, f"{label}.ps1") for label in rows}
+        self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
+
+    def test_r15_p3_a1_a_value_the_parameter_validation_refuses_is_a_binding_problem(self) -> None:
+        """r14 pass 3 A1 = pass 2 A1 verbatim: `Out-Null -OutBuffer:(- 1)` (S1) and `Invoke-Command -ScriptBlock { 7 } -OutBuffer:(- 1)` (E4)
+        convert to an Int32 but fail OutBuffer's [ValidateRange(0, 2147483647)], so the binder refuses both. Siblings: a quoted number the
+        binder converts ('-1', '2147483648') and a quoted value that is no number ('x'). Controls: -OutBuffer:'2' and -OutBuffer:(+ 2) bind."""
+        rows = {
+            "s1-outbuffer-negative": ("Get-Command Get-Date | Out-Null -OutBuffer:(- 1)\n", ["unproven-binding"]),
+            "e4-outbuffer-negative": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:(- 1)\n", ["unproven-binding"]),
+            "e4-outbuffer-quoted-negative": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:'-1'\n", ["unproven-binding"]),
+            "e4-outbuffer-quoted-big": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer '2147483648'\n", ["unproven-binding"]),
+            "s1-outbuffer-quoted-word": ("Get-Command Get-Date | Out-Null -OutBuffer 'x'\n", ["unproven-binding"]),
+            "e4-outbuffer-quoted-small": ("Invoke-Command -ScriptBlock { 7 } -OutBuffer:'2'\n", []),
+            "s1-outbuffer-signed-small": ("Get-Command Get-Date | Out-Null -OutBuffer:(+ 2)\n", []),
+        }
+        self.assert_rows(rows, "attr3-r15-p3a1-")
+        # POSITIONAL-NUMBER (carried OPEN): a positional value is converted and validated for the slot it binds, as a named one is.
+        script = self.scanner_function_script(["Get-BoundOperands", "Get-SessionCommand", "Get-GroupedOperand", "Test-SwitchValueConvertible", "Get-SignedNumber"]) + (
+            "$script:sessionCommands = @{}\n"
+            "$out = [ordered]@{}\n"
+            "foreach ($row in @(@('pos-negative', 'Start-Sleep (- 1)'), @('pos-quoted-negative', \"Start-Sleep '-1'\"), @('pos-word', \"Start-Sleep 'x'\"),\n"
+            "                   @('named-negative', 'Start-Sleep -Seconds:(- 1)'), @('pos-ok', 'Start-Sleep 1'), @('pos-quoted-ok', \"Start-Sleep '2'\"))) {\n"
+            "  $t = $null; $e = $null\n"
+            "  $cmd = [System.Management.Automation.Language.Parser]::ParseInput($row[1], [ref]$t, [ref]$e).Find({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)\n"
+            "  $out[$row[0]] = [bool](Get-BoundOperands $cmd 'Start-Sleep').problem\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress\n")
+        got = json.loads(self.run_probe(script, "attr3-r15-p3a1p-"))
+        self.assertEqual(got, {"pos-negative": True, "pos-quoted-negative": True, "pos-word": True, "named-negative": True, "pos-ok": False, "pos-quoted-ok": False})
+
+    def test_r15_p3_a2_a_private_function_is_no_recipient_for_a_nested_call(self) -> None:
+        """r14 pass 3 A2 verbatim: `function private:Write-Output { ... }` is visible only in the file's own scope, so `Write-Output
+        ${function:Produce}` inside `function Outer` runs the stock cmdlet and emits the script block. The recipient index read the bare name
+        and judged visibility by text. A private recipient is not proven at all (fail closed, also in its own scope). Siblings: Private: in
+        another case. Control: the same file without private: is S2."""
+        tail = "function Produce { 7 }\nfunction Outer { Write-Output ${function:Produce} }\nOuter\n"
+        rows = {
+            "verbatim": ("function private:Write-Output { param($Value) 'private function' }\n" + tail, ["unproven-binding"]),
+            "case": ("function PRIVATE:Write-Output { param($Value) 'private function' }\n" + tail, ["unproven-binding"]),
+            "same-scope": ("function private:Write-Output { param($Value) }\nfunction Produce { 7 }\nWrite-Output ${function:Produce}\n", ["unproven-binding"]),
+            "control": ("function Write-Output { param($Value) 'own function' }\n" + tail, []),
+        }
+        self.assert_rows(rows, "attr3-r15-p3a2-")
+
+    def test_r15_p3_a5_nested_item_operand_chains_stay_linear(self) -> None:
+        """r14 pass 3 A5 verbatim shape (TB-01 scaling, counts at n, 2n, 4n through -CostCounters): E0 = 'C:\\Attr3Fixture\\Extractor.psm1',
+        E(k+1) = (Get-Item -LiteralPath E(k)).FullName, then `$null = E(n)`. Each Get-Item's engine-origin test walked its whole operand
+        subtree (every inner Get-Item again) to learn whether it was built only from literals. Sibling: the same chain through Get-Content."""
+        def chain(command):
+            def build(run_dir, size):
+                expr = "'C:\\Attr3Fixture\\Extractor.psm1'"
+                for _ in range(size):
+                    expr = f"({command} -LiteralPath {expr}).FullName"
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                (run_dir / "src.ps1").write_text(f"$null = {expr}\n" + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+        every = ("routeNodes", "prefixSteps", "reduceVisits", "constantVisits", "prefixIndexWork", "aliasWork", "moduleNameWork",
+                 "sessionChainWork", "routeChars", "literalWork", "typedStoreWork", "positionWork", "treeWalkWork")
+        self.assert_linear({
+            "p3-a5-get-item-chain": (chain("Get-Item"), every),
+            "p3-a5-get-content-chain": (chain("Get-Content"), every),
+        })
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
