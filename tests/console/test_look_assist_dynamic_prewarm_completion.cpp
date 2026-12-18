@@ -1379,6 +1379,119 @@ TEST(LookAssistDynamic, PrewarmWorkerLifecycleCancelNeverWaitsOnTheQueueMutex)
     resetParking();
 }
 
+namespace
+{
+// A payload whose free costs g_freeCost on the fake clock g_clock, and records when it started (r5, pass on 1cd33c83, A2).
+double g_clock = 0.0;
+double g_freeCost = 0.0;
+std::vector<double> g_freeStarts;
+struct CostlyFreePayload
+{
+    int value = 0;
+    CostlyFreePayload( void ) = default;
+    explicit CostlyFreePayload( int v ) : value( v ) {}
+    CostlyFreePayload( CostlyFreePayload &&other ) noexcept : value( other.value ) { other.value = 0; }
+    CostlyFreePayload &operator=( CostlyFreePayload &&other ) noexcept
+    {
+        value = other.value;
+        other.value = 0;
+        return *this;
+    }
+    ~CostlyFreePayload()
+    {
+        if( value == 0 ) return;
+        g_freeStarts.push_back( g_clock );
+        g_clock += g_freeCost;
+    }
+};
+using CostlyFreeQueue = dynamic_prewarm::AsyncBuildQueue<AsyncFakeSource, CostlyFreePayload>;
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmWorkerPlayingDrainAdmitsEachFreeOfACancelledResult)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r5 (adversary pass on 1cd33c83, A2): a cancel left pending (the worker held the mutex) was
+    // applied inside the next playing drain by freeing every finished result at once, before admit() was asked, so the drain ran
+    // past its entry deadline by every free. Each free of a cancelled result is a unit: admitted before the deadline, one at a
+    // time; the rest wait for the next call and never count as outstanding or get installed. TIMING-BOUND-SWEEP on a fake clock:
+    // start offset x free cost x result count; every free starts before the deadline.
+    const double deadline = dynamic_prewarm::kSliceBudgetMs;
+    const double starts[] = { 0.0, 4.0, 5.9, 5.99, 6.001 };
+    const double freeCosts[] = { 0.05, 1.0, 3.0, 7.0 };
+    const int counts[] = { 1, 2, 4 };
+    int cases = 0;
+    for( const double start : starts )
+    {
+        for( const double freeCost : freeCosts )
+        {
+            for( const int count : counts )
+            {
+                resetParking();
+                CostlyFreeQueue queue;
+                const CostlyFreeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+                dynamic_prewarm::BuildJob job;
+                job.baseGen = 3;
+                job.epoch = 3;
+                for( int i = 0; i < count; ++i ) // finished results of the cancelled identity
+                {
+                    job.tuple = distinctTuple( i );
+                    ASSERT_TRUE( queue.submit( job, source, false ) );
+                    dynamic_prewarm::BuildJob taken;
+                    CostlyFreeQueue::SourcePtr src;
+                    ASSERT_TRUE( queue.take( taken, src ) );
+                    queue.finish( CostlyFreePayload( 100 + i ), 1.0 );
+                }
+                job.tuple = distinctTuple( 50 ); // the worker takes it while holding the mutex, and parks
+                ASSERT_TRUE( queue.submit( job, source, false ) );
+                std::thread worker( [&queue]() {
+                    dynamic_prewarm::BuildJob t;
+                    CostlyFreeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+                        parkHere();
+                        delete s;
+                    } );
+                    queue.take( t, held );
+                } );
+                ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+                std::atomic<bool> done( false );
+                std::thread gui( [&]() {
+                    queue.cancel();
+                    done = true;
+                } );
+                const bool didNotWait = waitFor( done, 500 );
+                g_release = true;
+                worker.join();
+                gui.join();
+                ASSERT_TRUE( didNotWait );
+                g_freeStarts.clear();
+                g_freeCost = freeCost;
+                g_clock = start;
+                const auto beforeDeadline = []() { return g_clock < dynamic_prewarm::kSliceBudgetMs; };
+                size_t installed = 0;
+                queue.drain( 3, 4, [&installed]( const dynamic_prewarm::BuildJob &, CostlyFreePayload && ) { ++installed; },
+                             beforeDeadline, CostlyFreeQueue::LockMode::Try );
+                ASSERT_EQ( static_cast<size_t>( 0 ), installed );
+                for( const double s : g_freeStarts ) ASSERT_TRUE( s < deadline );
+                size_t expected = 0;
+                for( double t = start; expected < static_cast<size_t>( count ) && t < deadline; t += freeCost ) ++expected;
+                ASSERT_EQ( expected, g_freeStarts.size() );
+                ASSERT_EQ( static_cast<size_t>( 1 ), queue.outstanding( 3, 3 ) ); // only the job in flight; cancelled results never count
+                // Finish the job in flight, then a not-playing drain frees the rest and installs nothing cancelled.
+                g_clock = 0.0;
+                g_freeCost = 0.0;
+                queue.finish( CostlyFreePayload( 7 ), 1.0 );
+                queue.drain( 3, 4, [&installed]( const dynamic_prewarm::BuildJob &, CostlyFreePayload && ) { ++installed; } );
+                ASSERT_EQ( static_cast<size_t>( 0 ), installed );
+                ASSERT_EQ( static_cast<size_t>( count + 1 ), g_freeStarts.size() );
+                g_freeStarts.clear();
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 5 * 4 * 3, cases );
+    g_clock = 0.0;
+    g_freeCost = 0.0;
+    resetParking();
+}
+
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
 {
     // Adversary pass on a86c7e0b, A1: a build in flight reads clip memory through its snapshot's clone, so the clip free waits

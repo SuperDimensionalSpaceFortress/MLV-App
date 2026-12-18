@@ -812,6 +812,7 @@ public:
         for( ;; )
         {
             std::list<Done> taken; // this iteration's unit; a result of another identity is freed here, after the unlock
+            bool cancelledUnit = false;
             {
                 std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
                 if( mode == LockMode::Try )
@@ -833,10 +834,20 @@ public:
                                    m_queue.end() );
                     prepared = true;
                 }
-                if( m_done.empty() ) break;
-                if( !admit() ) break;
-                taken.splice( taken.end(), m_done, m_done.begin() );
+                if( !m_cancelledDone.empty() ) // r5 (pass on 1cd33c83, A2): the free of a cancelled result is an admitted unit
+                {
+                    if( !admit() ) break;
+                    taken.splice( taken.end(), m_cancelledDone, m_cancelledDone.begin() );
+                    cancelledUnit = true;
+                }
+                else
+                {
+                    if( m_done.empty() ) break;
+                    if( !admit() ) break;
+                    taken.splice( taken.end(), m_done, m_done.begin() );
+                }
             }
+            if( cancelledUnit ) continue; // freed now, after the unlock
             Done &d = taken.back();
             if( d.job.baseGen != baseGen || d.job.epoch != epoch ) continue; // dropped: its payload is freed now
             install( d.job, std::move( d.payload ) );
@@ -885,6 +896,7 @@ public:
             droppedQueue.swap( m_queue );
             droppedDone.swap( m_done );
         }
+        droppedDone.splice( droppedDone.end(), m_cancelledDone );
         lock.unlock();
     }
 
@@ -898,6 +910,7 @@ public:
         m_cancelPending.store( false, std::memory_order_relaxed );
         m_queue.clear();
         m_done.clear();
+        m_cancelledDone.clear();
         m_idle.wait( lock, [this]() { return !m_inFlight; } );
         m_done.clear(); // the result of that build, if it finished in between
     }
@@ -915,6 +928,7 @@ public:
         std::lock_guard<std::mutex> lock( m_mutex );
         m_stopped = true;
         m_cancelPending.store( false, std::memory_order_relaxed );
+        m_cancelledDone.clear();
         m_queue.clear();
         m_done.clear();
         m_cv.notify_all();
@@ -1027,11 +1041,14 @@ private:
 
     // Under m_mutex (r5, adversary pass on 08afd594, A1): applies a cancel that found the mutex busy. Every holder that reads or
     // uses the queue calls it first.
+    // The finished results are MOVED (one O(1) splice) to m_cancelledDone, never freed here (r5, adversary pass on 1cd33c83, A2:
+    // a pending cancel applied inside a playing drain freed every result before admit() was asked): drain frees them one
+    // admitted unit at a time; cancel, cancelAndWaitIdle and stop free the rest. They never count and are never installed.
     void applyPendingCancelLocked( void )
     {
         if( !m_cancelPending.exchange( false, std::memory_order_acq_rel ) ) return;
         m_queue.clear();
-        m_done.clear();
+        m_cancelledDone.splice( m_cancelledDone.end(), m_done );
     }
 
     bool takeLocked( BuildJob &job, SourcePtr &source )
@@ -1054,6 +1071,7 @@ private:
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)
     std::deque<Queued> m_queue;
     std::list<Done> m_done; // a list, so finish() and drain() move a node in or out by splice (O(1), no allocation)
+    std::list<Done> m_cancelledDone; // r5: results a pending cancel dropped; drain frees one per admitted unit
     BuildJob m_current;
     bool m_inFlight = false;
     bool m_stopped = false;
