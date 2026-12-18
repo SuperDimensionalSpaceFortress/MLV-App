@@ -1782,10 +1782,12 @@ function Get-AliasContext($Root, [switch]$Imported) {
         # modules' functions and the session (Get-ImportedAliasesUnanswered); the overlay only ADDS targets, so one answered there is
         # answered here, and only the few it leaves unanswered are checked again, against this tree's own functions.
         $ownMap = if ($context.map -is [hashtable]) { $context.map } else { $context.map.own }
+        # r17 (sol r17 pass 2 A3 sibling): each distinct target is checked once (command names compare ignoring case), first-seen order.
         $targets = [System.Collections.Generic.List[string]]::new()
-        foreach ($list in $ownMap.Values) { foreach ($target in @($list)) { $targets.Add([string]$target) } }
-        foreach ($target in @($context.wildcard)) { $targets.Add([string]$target) }
-        if ($context.map -isnot [hashtable]) { foreach ($target in (Get-ImportedAliasesUnanswered)) { $targets.Add([string]$target) } }
+        $targetSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($list in $ownMap.Values) { foreach ($target in @($list)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
+        foreach ($target in @($context.wildcard)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } }
+        if ($context.map -isnot [hashtable]) { foreach ($target in (Get-ImportedAliasesUnanswered)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
         foreach ($target in $targets) {
             $script:scanCost.aliasWork++
             $script:aliasClosureOverflow = $false
@@ -1806,11 +1808,15 @@ function Get-ImportedAliasesUnanswered {
     # r10 (sol r9 pass 10 A2): the targets of the modules' imported aliases that neither a -ModulePath function nor a session command
     # answers through the imported map, in map order; read once, after every module's aliases are known ($script:importedAliasesFinal).
     if ($script:importedAliasesFinal -and $null -ne $script:importedUnanswered) { return , $script:importedUnanswered }
+    # r17 (sol r17 pass 2 A3): one entry per DISTINCT target (command names compare ignoring case), in first-seen order: n aliases of one
+    # target were n entries, which every tree that reads the imported map re-checked (n trees x n checks of one answer).
     $moduleNames = Get-ModuleFunctionNameSet
     $unanswered = [System.Collections.Generic.List[string]]::new()
+    $seenTargets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($list in $script:importedAliases.map.Values) {
         foreach ($target in @($list)) {
             $script:scanCost.aliasWork++
+            if (-not $seenTargets.Add([string]$target)) { continue }
             $answered = $false
             $script:aliasClosureOverflow = $false
             foreach ($resolved in @(Resolve-CommandNames ([string]$target) $script:importedAliases.map @())) {
@@ -1956,6 +1962,14 @@ function Test-ImportModuleMayEmit($Command) {
         ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and
          ('passthru'.StartsWith($_.ParameterName.ToLowerInvariant()) -or 'ascustomobject'.StartsWith($_.ParameterName.ToLowerInvariant())) -and
          -not ($null -ne $_.Argument -and (Test-SwitchValueProvenFalse $_.Argument))) -or
+        ($_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted) }).Count -gt 0)
+}
+
+function Test-AsCustomObjectSwitch($Command) {
+    # r17 (sol r17 pass 2 A1): an -AsCustomObject switch (any prefix of two or more letters) not proven false, or a splat that may hold one.
+    return (@($Command.CommandElements | Where-Object {
+        ($_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName.Length -ge 2 -and
+         'ascustomobject'.StartsWith($_.ParameterName.ToLowerInvariant()) -and -not ($null -ne $_.Argument -and (Test-SwitchValueProvenFalse $_.Argument))) -or
         ($_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted) }).Count -gt 0)
 }
 
@@ -2387,6 +2401,11 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                     if ($null -ne $constant -and $constant -match $script:variableRoute) {
                         $reducedRest = Get-ProviderLeaf $Matches[1]
                         if (Test-VariableTailReaches $reducedRest $Name) { return 'the variable: drive' }
+                        # r17 (sol r17 pass 2 A4 sibling): a route that may reach the name is charged as a variable command's pattern is.
+                        if (Test-PatternMayReachName $reducedRest $Name) {
+                            $compared++
+                            if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
+                        }
                     }
                     # An item command's path built only from literals the scan cannot reduce (a cast over a comma list, a -join) is
                     # decided by the source text but unreadable here: it could name variable:<the variable>, so it fails closed.
@@ -2435,6 +2454,13 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
                 # './PSScriptRoot', '.\PSScriptRoot' and '\\PSScriptRoot' name it too (Get-ProviderLeaf).
                 $rest = Get-ProviderLeaf $Matches[1]
                 if (Test-VariableTailReaches $rest $Name) { return 'the variable: drive' }
+                # r17 (sol r17 pass 2 A4): a route string whose pattern may reach the name (it shares the name's head, tail or an infix run)
+                # is compared, so it is charged against the same budget as a variable command's pattern: past $script:routeInfixLimit the
+                # route is unreadable (fail closed), as the indexed census is.
+                if (Test-PatternMayReachName $rest $Name) {
+                    $compared++
+                    if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
+                }
             }
             # r11 adversary pass 2 (A2): reflection reaches a member by a string (.PSObject.Properties['SessionState'], .Methods['GetVariableValue']).
             if ($script:sessionMemberNames -icontains ([string]$n.Value).Trim()) { return "a string naming the session-state API ('$($n.Value)'), which reflection reaches by name" }
@@ -2444,7 +2470,15 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             if ($null -ne $folded -and $script:sessionMemberNames -icontains $folded.Trim()) { return "a string built from literals naming the session-state API ('$folded'), which reflection reaches by name" }
         }
         elseif ($n -is [System.Management.Automation.Language.VariableExpressionAst]) {
-            if ($n.VariablePath.UserPath -match '^(?i:variable):(.*)$' -and (Test-VariableTailReaches (Get-ProviderLeaf $Matches[1]) $Name)) { return 'the variable: drive' }
+            if ($n.VariablePath.UserPath -match '^(?i:variable):(.*)$') {
+                $driveRest = Get-ProviderLeaf $Matches[1]
+                if (Test-VariableTailReaches $driveRest $Name) { return 'the variable: drive' }
+                # r17 (sol r17 pass 2 A4 sibling): a ${variable:...} read that may reach the name is charged as a route string is.
+                if (Test-PatternMayReachName $driveRest $Name) {
+                    $compared++
+                    if ($compared -gt $script:routeInfixLimit) { return "more than $($script:routeInfixLimit) variable name patterns (they may reach $Name)" }
+                }
+            }
             if ((Get-ProviderLeaf $n.VariablePath.UserPath) -ieq 'ExecutionContext') { return 'the session-state API ($ExecutionContext)' }
         }
         elseif ($n -is [System.Management.Automation.Language.MemberExpressionAst]) {
@@ -3966,6 +4000,12 @@ function Get-EngineRuntimeSite($Node, $Root) {
             elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $Node.CommandElements[0])) {
                 return "runtime code (a command name built from literals the scan cannot read: $(($Node.CommandElements[0].Extent.Text -split "`n")[0]))"
             }
+        }
+        # r17 (sol r17 pass 2 A1): a module's custom object (Import-Module / New-Module -AsCustomObject) carries the module's functions as
+        # script methods, so every member name may be one (`$m.Definition` hands back a PSScriptMethod whose .Script reaches the module):
+        # no member read of it is a data read, and the scan does not follow which object a member read receives. It fails closed here.
+        if (@($names | Where-Object { @('import-module', 'ipmo', 'new-module', 'nmo') -contains $_ }).Count -gt 0 -and (Test-AsCustomObjectSwitch $Node)) {
+            return "runtime code ($label -AsCustomObject, an object whose members are the module's functions)"
         }
         if (@($names | Where-Object { $script:engineRuntimeCommands -contains $_ }).Count -gt 0) { return "runtime code ($label)" }
         if (@($names | Where-Object { $script:engineBlockCommands -contains $_ }).Count -gt 0) {
