@@ -9,7 +9,10 @@
 #define SINGLEFRAMEEXPORTDIALOG_H
 
 #include <QDialog>
+#include "SingleFrameExportRunner.h"
 #include "../../src/mlv_include.h"
+
+class QCloseEvent;
 
 namespace Ui {
 class SingleFrameExportDialog;
@@ -23,15 +26,24 @@ public:
     explicit SingleFrameExportDialog(QWidget *parent = 0, mlvObject_t *pMlvObject = 0, QString fileName = QString( "" ), int frameNr = 0, double stretchX = 1.0, double stretchY = 1.0);
     ~SingleFrameExportDialog();
 
+public slots:
+    void reject() override;
+
+protected:
+    void closeEvent(QCloseEvent *event) override;
+
 private slots:
     void on_pushButtonCancel_clicked();
     void on_pushButtonOk_clicked();
+    void onExportFinished(const SingleFrameExportResult &result);
 
 private:
+    void setExportBusy(bool busy);
     void exportViaQt( void );
     void exportDng( void );
 
     Ui::SingleFrameExportDialog *ui;
+    SingleFrameExportRunner m_runner;
     mlvObject_t *m_pMlvObject;
     QString m_fileName;
     QString m_lastPath;
