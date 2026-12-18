@@ -2960,59 +2960,97 @@ if ($MaxWaitSec -eq 0 -and $env:FAKE_SWAP_CLAIM_TEXT) { [IO.File]::WriteAllText(
         self.assertEqual(len([c for c in self.leg_calls() if c.startswith("START")]), 1)
         self.assertNotIn("CLAIM_LOST", "\n".join(self.chain_log(rd)))
 
+    # r6 pass 10 (adversary-02aa8416.json A1, A2, A3): the sweep drives Get-ChainClaimLoss on a fake clock that the claim read itself advances (a read that blocks), with the
+    # launch margin and -MinLeftSec, against a claim file that is this claim, another chain's live claim, nothing, or a half-written record in its being-written grace.
     CLAIM_LOSS_SWEEP = r"""
-param([string]$Runner, [string]$Module, [string]$ClaimDir, [string]$Cmp)
+param([string]$Runner, [string]$Module, [string]$ClaimDir, [string]$Mutant = '')
 $ErrorActionPreference = 'Stop'
 Import-Module $Module -Force -DisableNameChecking
+$src = [IO.File]::ReadAllText($Runner)
 $t = $null; $e = $null
-$ast = [System.Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$t, [ref]$e)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$t, [ref]$e)
 $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ChainClaimLoss' }, $true)
 if (-not $fn) { 'NO_FUNCTION'; exit 3 }
+$mm = [regex]::Match($src, '(?m)^\$script:ClaimLaunchMarginSec = ([0-9.]+)')
+if (-not $mm.Success) { 'NO_MARGIN'; exit 3 }
+$script:ClaimLaunchMarginSec = [double]$mm.Groups[1].Value
 $text = $fn.Extent.Text
-if ($Cmp) { $text = $text.Replace('if ($now -ge $exp)', $Cmp) }
+if ($Mutant) { $parts = $Mutant -split '=>', 2; if (-not $text.Contains($parts[0])) { "MUTANT_ANCHOR_MISSING $($parts[0])"; exit 4 }; $text = $text.Replace($parts[0], $parts[1]) }
 . ([scriptblock]::Create($text))
+# the fake clock: the claim read (the module's own Get-VenueClaim, judged at the instant it is handed) blocks $readDelayMs, which moves the clock on
+$script:fakeNow = [DateTime]::MinValue; $script:readDelayMs = 0
+function Get-VenueClaim { param([string]$Venue, [string]$ClaimDir, [DateTime]$NowUtc)
+    $r = VenueChain\Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir -NowUtc $NowUtc
+    $script:fakeNow = $script:fakeNow.AddMilliseconds($script:readDelayMs)
+    $r
+}
+$clock = { $script:fakeNow }
 New-Item -ItemType Directory -Force -Path $ClaimDir | Out-Null
 $path = Join-Path $ClaimDir 'bachelor.claim.json'
 $created = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
-$exp = [DateTime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-$mine = [pscustomobject]@{ nonce = 'mine'; expiresUtc = $exp.ToString('o') }
+$margin = $script:ClaimLaunchMarginSec
 function Put([string]$Nonce, [DateTime]$Expires) {
     $j = [ordered]@{ schema = 'mlv-app/venue-claim/v1'; venue = 'bachelor'; ownerPid = $PID; ownerCreatedUtc = $created; host = $env:COMPUTERNAME; runDir = 'x'; purpose = 'sweep'
-        claimedUtc = $exp.AddHours(-1).ToString('o'); expiresUtc = $Expires.ToString('o'); nonce = $Nonce }
+        claimedUtc = $Expires.AddHours(-1).ToString('o'); expiresUtc = $Expires.ToString('o'); nonce = $Nonce }
     [IO.File]::WriteAllText($path, ($j | ConvertTo-Json -Compress))
 }
 $points = 0; $bad = 0
-foreach ($holder in 'ours', 'foreign', 'absent') {
-    for ($k = -40; $k -le 40; $k++) {   # the check instant swept across the claim's expiry, 250 ms steps (-10 s .. +10 s)
-        $now = $exp.AddMilliseconds(250 * $k)
-        switch ($holder) { 'ours' { Put 'mine' $exp } 'foreign' { Put 'other' $exp.AddHours(1) } 'absent' { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue } }
-        $got = Get-ChainClaimLoss $mine 'bachelor' $now
-        $want = $(if ($now -ge $exp) { 'reason=expired ' } elseif ($holder -ceq 'ours') { '' } else { 'reason=not-ours ' })
-        $points++
-        $ok = $(if ($want) { ([string]$got).StartsWith($want) } else { [string]$got -ceq '' })
-        if (-not $ok) { $bad++; "BAD holder=$holder k=$k got=[$got] want=[$want]" }
+foreach ($holder in 'ours', 'foreign', 'absent', 'grace') {
+    foreach ($delayMs in 0, 500, 3000, 6000) {
+        foreach ($minLeft in 0.0, 3.0) {
+            for ($k = -40; $k -le 40; $k++) {   # the check's start instant swept across the expiry AND the margin boundary, 250 ms steps (-10 s .. +10 s)
+                $base = [DateTime]::UtcNow
+                $exp = $base.AddSeconds(15)   # near the real clock, so a half-written record (grace) is still inside its 30 s being-written grace at every point
+                $mine = [pscustomobject]@{ nonce = 'mine'; expiresUtc = $exp.ToString('o') }
+                switch ($holder) {
+                    'ours' { Put 'mine' $exp }
+                    'foreign' { Put 'other' $exp.AddHours(1) }
+                    'absent' { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+                    'grace' { [IO.File]::WriteAllText($path, '{"nonce":"mine"}') }
+                }
+                $start = $exp.AddMilliseconds(250 * $k); $end = $start.AddMilliseconds($delayMs)
+                $script:fakeNow = $start; $script:readDelayMs = $delayMs
+                $got = [string](Get-ChainClaimLoss $mine 'bachelor' $clock $minLeft)
+                $need = $minLeft + $margin
+                $want = $(if ($start -ge $exp) { 'reason=expired ' } elseif (($exp - $start).TotalSeconds -lt $need) { 'reason=expiring ' } elseif ($holder -cne 'ours') { 'reason=not-ours ' }
+                    elseif ($end -ge $exp) { 'reason=expired ' } elseif (($exp - $end).TotalSeconds -lt $need) { 'reason=expiring ' } else { '' })
+                $points++
+                $ok = $(if ($want) { $got.StartsWith($want) } else { $got -ceq '' })
+                if (-not $ok) { $bad++; "BAD holder=$holder delayMs=$delayMs minLeft=$minLeft k=$k got=[$got] want=[$want]" }
+            }
+        }
     }
 }
 "points=$points bad=$bad"
 """
 
-    def test_r6_p9_a1_timing_sweep_a_claim_counts_as_held_only_before_its_expiry_and_only_with_its_nonce(self) -> None:
-        """TIMING-BOUND-SWEEP (r6, r5 pass 9 A1): the check instant is swept across the claim's expiry (-10 s .. +10 s, 250 ms steps) on a fake clock, against a claim file
-        that holds this claim, another chain's live claim, or nothing. Held iff the instant is before the expiry AND the file holds this nonce, and a loss at or past the
-        expiry is named expired. A mutant that moves the expiry comparison (-gt) is caught at the boundary point (there the claim is lost only through the claim file's own
-        staleness, under another reason)."""
+    def run_claim_loss_sweep(self, mutant: str, claims: Path) -> subprocess.CompletedProcess:
         sweep = self.case / "claim-loss-sweep.ps1"
         sweep.write_text(self.CLAIM_LOSS_SWEEP, encoding="utf-8")
-        def run(cmp: str, claims: Path) -> subprocess.CompletedProcess:
-            return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sweep), "-Runner", str(RUNNER), "-Module", str(MODULE), "-ClaimDir", str(claims), "-Cmp", cmp],
-                                  capture_output=True, text=True, timeout=300)
-        r = run("", self.case / "claims-sweep")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sweep), "-Runner", str(RUNNER), "-Module", str(MODULE), "-ClaimDir", str(claims), "-Mutant", mutant],
+                              capture_output=True, text=True, timeout=300)
+
+    def test_r6_p9_a1_timing_sweep_a_claim_counts_as_held_only_before_its_expiry_and_only_with_its_nonce(self) -> None:
+        """TIMING-BOUND-SWEEP (r6, r5 pass 9 A1; pass 10 A1, A2, A3): the check's start instant is swept across the claim's expiry and across the launch-margin boundary
+        (-10 s .. +10 s, 250 ms steps) on a fake clock, times a blocking claim read of 0, 0.5, 3 and 6 s (the read moves the clock), times -MinLeftSec 0 and 3, against a claim
+        file that holds this claim, another chain's live claim, nothing, or a half-written record in its being-written grace. Held iff the claim has the margin plus
+        -MinLeftSec left both BEFORE and AFTER the read AND the file holds this whole claim. One mutant per guard is caught: the expiry comparison (-gt), the margin, the
+        clock read after the claim read, and the whole-claim requirement."""
+        r = self.run_claim_loss_sweep("", self.case / "claims-sweep")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("points=243 bad=0", r.stdout, r.stdout + r.stderr)
-        m = run("if ($now -gt $exp)", self.case / "claims-sweep-mut")
-        self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
-        self.assertIn("BAD holder=ours k=0 ", m.stdout, "the sweep does not see a claim counted as held at its own expiry")
-        self.assertNotIn("bad=0", m.stdout)
+        self.assertIn("points=2592 bad=0", r.stdout, r.stdout + r.stderr)
+        mutants = {
+            "expiry -gt": ("if ($At -ge $exp)=>if ($At -gt $exp)", "BAD holder=ours delayMs=0 minLeft=0 k=0 "),
+            "no margin": ("$need = [double]$MinLeftSec + $script:ClaimLaunchMarginSec=>$need = [double]$MinLeftSec", "BAD holder=ours delayMs=0 minLeft=0 k=-1 "),
+            "no read after": ("$why = & $timeLoss (& $clockNow)=>$why = ''", "BAD holder=ours delayMs=6000 minLeft=0 k=-40 "),
+            "grace counts": ("-or $null -ne $seen.reason =>", "BAD holder=grace delayMs=0 minLeft=0 k=-40 "),
+        }
+        for name, (mutant, needle) in mutants.items():
+            with self.subTest(mutant=name):
+                m = self.run_claim_loss_sweep(mutant, self.case / f"claims-sweep-{name.replace(' ', '-')}")
+                self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
+                self.assertIn(needle, m.stdout, f"the sweep does not catch the {name} mutant:\n" + m.stdout[-3000:])
+                self.assertNotIn(" bad=0", m.stdout)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------

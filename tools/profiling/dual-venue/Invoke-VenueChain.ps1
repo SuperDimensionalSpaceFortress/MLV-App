@@ -666,7 +666,8 @@ function Get-UnhealthyDetailKey([string]$Detail) {
     ([regex]::Replace($Detail, '[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?', '#')).Trim()
 }
 
-function Get-ChainClaimLoss([object]$Claim, [string]$OnVenue, [object]$NowUtc = $null) {
+$script:ClaimLaunchMarginSec = 5.0   # r6 pass 10 A2: the least claim life a launch may start on (the check and the start are two steps: a process census, a descheduled parent)
+function Get-ChainClaimLoss([object]$Claim, [string]$OnVenue, [scriptblock]$Clock = $null, [double]$MinLeftSec = 0) {
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r6 (r5 pass 9 A1): the bounded kind reads and name pins this card added run UNDER a claim, and the chain renews no claim, so a short
     # -ClaimTtlSec (or a slow share) could let the claim expire while they ran, and a second chain could then break it and take the venue. Immediately before a child is
     # launched under a claim (the under-claim probe, the leg, the supplementary probe and the supplementary leg) the claim is checked again. '' when it is still THIS claim:
@@ -676,13 +677,32 @@ function Get-ChainClaimLoss([object]$Claim, [string]$OnVenue, [object]$NowUtc = 
     if ($e -is [DateTime]) { $exp = $e.ToUniversalTime() }
     else { $o = [DateTimeOffset]::MinValue; if ([DateTimeOffset]::TryParse([string]$e, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$o)) { $exp = $o.UtcDateTime } }
     if ($null -eq $exp) { return "reason=expiry-unreadable nonce=$($Claim.nonce)" }
-    # -NowUtc: the offline sweep's fake clock only (the expiry and the claim file's own staleness are read at that instant); production passes none
-    $now = $(if ($null -eq $NowUtc) { [DateTime]::UtcNow } else { ([DateTime]$NowUtc).ToUniversalTime() })
-    if ($now -ge $exp) { return "reason=expired expiresUtc=$($Claim.expiresUtc) nonce=$($Claim.nonce)" }
+    # -Clock: the offline sweep's fake clock only (read before AND after the claim read, as the real clock is); production passes none
+    $clockNow = { if ($null -eq $Clock) { [DateTime]::UtcNow } else { ([DateTime](& $Clock)).ToUniversalTime() } }
+    # r6 pass 10 A2: the claim must still have the launch margin left (plus -MinLeftSec, the child's own bound, for a bounded child that must finish under the claim)
+    $need = [double]$MinLeftSec + $script:ClaimLaunchMarginSec
+    $timeLoss = {
+        param([DateTime]$At)
+        if ($At -ge $exp) { return "reason=expired expiresUtc=$($Claim.expiresUtc) nonce=$($Claim.nonce)" }
+        $left = ($exp - $At).TotalSeconds
+        if ($left -lt $need) { return "reason=expiring leftSec=$([Math]::Round($left, 3)) needSec=$need expiresUtc=$($Claim.expiresUtc) nonce=$($Claim.nonce)" }
+        ''
+    }
+    $now = & $clockNow
+    $why = & $timeLoss $now
+    if ($why) { return $why }
     $seen = $null
     try { $seen = Get-VenueClaim -Venue $OnVenue -ClaimDir $ClaimDir -NowUtc $now } catch { return "reason=unreadable error=$($_.Exception.Message -replace '\s+', '_') nonce=$($Claim.nonce)" }
     $holder = $(if ($seen.claim) { [string]$seen.claim.nonce } else { '' })
-    if ($seen.state -cne 'LIVE' -or $holder -cne [string]$Claim.nonce) { return "reason=not-ours state=$($seen.state) nonce=$($Claim.nonce) holderNonce=$(if ($holder) { $holder } else { 'none' })" }
+    # r6 pass 10 A3: only a WHOLE claim proves holding: LIVE with no reason. A record in its being-written grace is LIVE with reason=being-written and may carry no schema,
+    # venue, pid or expiry, so a matching nonce in it is no proof (fail closed)
+    if ($seen.state -cne 'LIVE' -or $null -ne $seen.reason -or $holder -cne [string]$Claim.nonce) {
+        return "reason=not-ours state=$($seen.state)$(if ($seen.reason) { "/$($seen.reason)" }) nonce=$($Claim.nonce) holderNonce=$(if ($holder) { $holder } else { 'none' })"
+    }
+    # r6 pass 10 A1: the claim read may block, so the clock is read again AFTER it: a read that returned past the expiry (or inside the margin) is a loss, never a success
+    # judged on the instant before the read
+    $why = & $timeLoss (& $clockNow)
+    if ($why) { return $why }
     ''
 }
 
@@ -737,15 +757,6 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
         Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
         $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
     }
-    # r4 (adversary r4 pass 6 A8): the transcript checks and the gate pin above run synchronously, so a slow share could spend the launch room unseen and the probe started
-    # past -DeadlineUtc. The deadline is read again after them, as the leg launch reads it after its pin: past it, nothing is launched and the verdict is DEADLINE
-    # (deadline-at-probe; the supplementary caller's DEADLINE_NEAR).
-    if ([DateTime]::UtcNow -ge $deadline) {
-        if ($gatePin.pin) { $gatePin.pin.Dispose() }
-        if ($tx -and $tx.stream) { $tx.stream.Dispose() }
-        if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
-        return [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = 'deadline-at-probe' }
-    }
     # r6 (r5 pass 9 A1): the same checks and pins may have outlived the claim this probe runs under: it is read again here, and a probe is never launched under a lost claim
     $claimLoss = $(if ($null -ne $UnderClaim) { Get-ChainClaimLoss $UnderClaim $pv } else { '' })
     if ($claimLoss) {
@@ -753,6 +764,15 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
         if ($tx -and $tx.stream) { $tx.stream.Dispose() }
         if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
         return [pscustomobject]@{ verdict = 'CLAIM_LOST'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = $claimLoss }
+    }
+    # r4 (adversary r4 pass 6 A8): the transcript checks and the gate pin above run synchronously, so a slow share could spend the launch room unseen and the probe started
+    # past -DeadlineUtc. The deadline is read again after them, as the leg launch reads it after its pin: past it, nothing is launched and the verdict is DEADLINE
+    # (deadline-at-probe; the supplementary caller's DEADLINE_NEAR). r6 pass 10 A1: it is read AFTER the claim check above too, since that claim read may block.
+    if ([DateTime]::UtcNow -ge $deadline) {
+        if ($gatePin.pin) { $gatePin.pin.Dispose() }
+        if ($tx -and $tx.stream) { $tx.stream.Dispose() }
+        if ($tPin -and $tPin.pin) { $tPin.pin.Dispose() }
+        return [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; waitedSec = $null; out = $out; reason = 'deadline-at-probe' }
     }
     try {
         $probeOut = @(& $pwshExe @qArgs 2>&1 | ForEach-Object { [string]$_ })
@@ -952,14 +972,15 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $sArgs += @('-ExpectSpecSha256', [string]$Leg.specSha256)   # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1: the supplementary child runs the planned bytes or nothing
         if ($SheetCopyDir) { $sArgs += @('-SheetCopyDir', $SheetCopyDir) }
         L "LEG $($Leg.name) SUPPLEMENTARY_RUN venue=$suppVenue role=supplementary trigger=$Trigger quietVerdict=$($sq.verdict) quietMean=$(Format-Mean $sq.mean) capSec=$capSec umManifestSha256=$($built.sha256) spec=$($Leg.spec) backend=$(if ($Leg.backend) { $Leg.backend } else { 'spec' })"
+        # r6 (r5 pass 9 A1): the supplementary leg runs only under this chain's live ultra-magnus claim (the kind read and pin above may have outlived it). r6 pass 10 A2: the
+        # claim must also outlive the whole bounded child it is about to start (its cap, plus the launch margin), and (pass 10 A1) it is read BEFORE the cap's final read below
+        $sClaimLoss = Get-ChainClaimLoss $req.claim $suppVenue -MinLeftSec $capSec
+        if ($sClaimLoss) { Write-SuppSkip $Leg $Trigger 'CLAIM_LOST' "phase=leg-launch $sClaimLoss" $false; return }
         # r2 pass 5 A4: the cap is read again IMMEDIATELY before the launch (the RUN line above may have used the room): the child never gets more than what is left
         if ($TestSupplementaryCapSec -eq 0) {
             $capSec = [Math]::Min($capSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
             if ($capSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec at the launch" $false; return }
         }
-        # r6 (r5 pass 9 A1): the supplementary leg runs only under this chain's live ultra-magnus claim (the kind read and pin above may have outlived it)
-        $sClaimLoss = Get-ChainClaimLoss $req.claim $suppVenue
-        if ($sClaimLoss) { Write-SuppSkip $Leg $Trigger 'CLAIM_LOST' "phase=leg-launch $sClaimLoss" $false; return }
         $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec
         # R2-RESIDUE-2 r1 (adversary A2 on 36c22ed2): started=$false means the process listing before the launch used the whole allowance and NOTHING was launched: no client was killed and no job exists, so
         # no unresolved-job guard is armed; the offer is skipped like a deadline too near
@@ -1181,11 +1202,11 @@ foreach ($leg in $plan) {
             try {
             # r2 pass 4 A5 / pass 5 A4: the bounded kind read, the pin and the RUN line may have used the room: the deadline is read IMMEDIATELY before the launch, and a leg
             # never launches at or after -DeadlineUtc (the pin by the finally below, the claim by the outer finally)
-            if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
-            # r6 (r5 pass 9 A1): and the claim is read again there too: the leg runs only under THIS chain's live claim. A lost one launches nothing and goes back to the line (the
-            # pin by the finally below, a claim still holding this nonce released by the outer finally)
+            # r6 (r5 pass 9 A1): the claim is read again first: the leg runs only under THIS chain's live claim. A lost one launches nothing and goes back to the line (the
+            # pin by the finally below, a claim still holding this nonce released by the outer finally). r6 pass 10 A1: that read may block, so the deadline is read AFTER it.
             $legClaimLoss = Get-ChainClaimLoss $claim $Venue
             if ($legClaimLoss) { L "CLAIM_LOST leg=$($leg.name) phase=leg-launch $legClaimLoss (the leg was not launched; back to waiting)"; continue }
+            if ([DateTime]::UtcNow -ge $deadline) { $stopReason = 'DEADLINE'; $exitCode = 3; Add-Result $leg 'NOT_RUN' @{ verdict = 'DEADLINE'; reason = 'deadline-at-leg-launch' }; L "LEG $($leg.name) NOT_RUN DEADLINE reason=deadline-at-leg-launch"; break }
             $legCaptured = @(& $pwshExe @lArgs 2>&1)
             $legCode = $LASTEXITCODE
             $legLines = @($legCaptured | ForEach-Object { [string]$_ })
