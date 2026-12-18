@@ -55,25 +55,81 @@ requires_windows_pwsh = base.requires_windows_pwsh
 CHILD_STOP_BOUND = 30.0
 
 
-def stop_children(children: list, bound: float = CHILD_STOP_BOUND, clock=time.monotonic) -> list[str]:
-    """Kill every child still running, then wait for each within ONE shared bound; never raises, returns what failed. Adversary c7c28256 A8: a kill that raised (PermissionError)
-    left the later children unvisited, and an unbounded wait() on a child pending on I/O hung the teardown, so the stall diagnostic that called it was never reported."""
-    problems = []
-    for p in children:   # every child is visited, whatever an earlier one did
+def run_by(fn, clock, deadline: float, join=None):
+    """fn() on a daemon thread, given only until `deadline` (on `clock`): TimeoutError when the deadline has passed before the call starts, before it returns, or when it
+    returned (a value or an exception) at or past it. So a look that never returns (a stuck directory read) is reported at the deadline, never waited on (adversary 973451be A2);
+    a look started at 59.9 s of a 60 s bound is given 0.1 s, never a fresh full allowance (adversary c7c28256 A4); the worker asks the clock again before it calls fn, so a
+    thread the scheduler starts late never makes its call past it; and the worker stamps the clock when fn ENDS, so a value that arrived at or past the deadline but before the
+    parent looked at it is refused (adversary e5e14112 A07: a done file read at 60.1 s of a 60 s bound was accepted). join(thread, timeout) is the fake-clock seam (default
+    Thread.join)."""
+    if clock() >= deadline:
+        raise TimeoutError("the deadline passed before the call started")
+    box: dict = {}
+    def run() -> None:
+        if clock() >= deadline:
+            return
         try:
-            if p.poll() is None:
-                p.kill()
-        except OSError as exc:
-            problems.append(f"pid {p.pid}: kill failed: {exc!r}")
+            v = fn()
+        except BaseException as exc:   # handed to the caller
+            box["r"] = ("e", exc, clock())   # one assignment, stamped when the call ended
+            return
+        box["r"] = ("v", v, clock())
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    (join or (lambda t, s: t.join(s)))(th, max(0.0, deadline - clock()))
+    r = box.get("r")
+    if r is None:
+        raise TimeoutError("the call did not return before its deadline")
+    kind, v, ended = r
+    if ended >= deadline:
+        raise TimeoutError(f"the call returned {ended - deadline:.3f} s past its deadline")
+    if kind == "e":
+        raise v
+    return v
+
+
+def stop_children(children: list, bound: float = CHILD_STOP_BOUND, clock=time.monotonic, kill_all=None) -> list[str]:
+    """Kill every child still running and wait for each, all within ONE bound that starts on entry; never raises, returns what failed. Adversary c7c28256 A8: a kill that raised
+    (PermissionError) left the later children unvisited, and an unbounded wait() on a child pending on I/O hung the teardown. Adversary e5e14112 A09: the bound started only
+    after the kills (a 45 s kill made it 75 s), so the kills now run concurrently, each on its own thread, inside the same bound; and the list is DETACHED (emptied) on entry, so
+    a later teardown never opens a second bound for a child this one already named. kill_all(children, clock, deadline) -> {pid: problem} is the fake-clock seam."""
     deadline = clock() + bound
-    for p in children:
+    todo = list(children)
+    children[:] = []
+    problems = [f"pid {pid}: {why}" for pid, why in (kill_all or _kill_all)(todo, clock, deadline).items()]
+    for p in todo:
         try:
             p.wait(timeout=max(0.0, deadline - clock()))
         except subprocess.TimeoutExpired:
-            problems.append(f"pid {p.pid}: still running {bound} s after the kill")
+            problems.append(f"pid {p.pid}: still running at the {bound} s teardown bound")
         except OSError as exc:
             problems.append(f"pid {p.pid}: wait failed: {exc!r}")
     return problems
+
+
+def _kill_all(todo: list, clock, deadline: float) -> dict:
+    """Every child's kill on its own daemon thread, all started at once and joined by `deadline`: a kill that blocks never holds the others back or the bound past it."""
+    boxes = []
+    for p in todo:
+        box: dict = {}
+        def kill(p=p, box=box) -> None:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                box["ok"] = True
+            except OSError as exc:
+                box["e"] = exc
+        th = threading.Thread(target=kill, daemon=True)
+        th.start()
+        boxes.append((p, th, box))
+    out = {}
+    for p, th, box in boxes:
+        th.join(max(0.0, deadline - clock()))
+        if "e" in box:
+            out[p.pid] = f"kill failed: {box['e']!r}"
+        elif "ok" not in box:
+            out[p.pid] = "kill did not return by the teardown bound"
+    return out
 
 
 def utc_iso(dt: datetime) -> str:
@@ -2195,11 +2251,23 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         self.claim_path = self.claims / "bachelor.claim.json"
         self.ticket_dir = self.claims / "bachelor.tickets"
         self._children: list[subprocess.Popen] = []
+        self._own_lock, self._closed = threading.Lock(), False
 
     def tearDown(self) -> None:
+        with self._own_lock:   # adversary e5e14112 A05: a launch that returns after this point is stopped by own(), never left running
+            self._closed = True
         problems = stop_children(self._children)   # adversary c7c28256 A8: every child visited, every wait bounded
         if problems:
             raise AssertionError(f"children not stopped: {problems}")
+
+    def own(self, p) -> None:
+        """Take ownership of a started child the moment it exists (launch_by calls this from the launch itself: adversary e5e14112 A06, a log close that raised lost the child).
+        A child that comes back after tearDown (a launch given up at its deadline that returned later: A05) is stopped here at once."""
+        with self._own_lock:
+            if not self._closed:
+                self._children.append(p)
+                return
+        stop_children([p])
 
     def sleeper(self) -> subprocess.Popen:
         # r8: a live process of its own for a ticket owner that is not the scenario's pwsh (the same helper as VenueClaimFifoTests.sleeper)
@@ -2212,14 +2280,15 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
     def import_line(module: Path, sha256: str | None = None) -> str:
         """The Import-Module line of a scenario. With sha256 (adversary c6d64879 A4, 973451be A5) the child opens the file DENYING every writer, renamer and deleter, hashes the
         bytes it read through that handle, and imports while it still holds it: the bytes imported are the bytes hashed, and both are the parent's checked bytes."""
+        q = VenueLeaseBatchFifoTests.psq(module)   # adversary e5e14112 A14: a quote in the path never ends the literal
         if not sha256:
-            return f"Import-Module '{module}' -Force -DisableNameChecking\n"
-        return (f"$fifoModHandle = [IO.File]::Open('{module}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)\n"
+            return f"Import-Module {q} -Force -DisableNameChecking\n"
+        return (f"$fifoModHandle = [IO.File]::Open({q}, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)\n"
                 "try {\n"
                 "    $fifoModBytes = [byte[]]::new($fifoModHandle.Length); $fifoModRead = 0\n"
                 "    while ($fifoModRead -lt $fifoModBytes.Length) { $n = $fifoModHandle.Read($fifoModBytes, $fifoModRead, $fifoModBytes.Length - $fifoModRead); if ($n -le 0) { break }; $fifoModRead += $n }\n"
-                f"    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fifoModBytes)) -cne '{sha256.upper()}') {{ throw 'FIFO_RACE_MODULE {module} is not the copy that was checked' }}\n"
-                f"    Import-Module '{module}' -Force -DisableNameChecking\n"
+                f"    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($fifoModBytes)) -cne '{sha256.upper()}') {{ throw ('FIFO_RACE_MODULE ' + {q} + ' is not the copy that was checked') }}\n"
+                f"    Import-Module {q} -Force -DisableNameChecking\n"
                 "} finally { $fifoModHandle.Dispose() }\n")
 
     @staticmethod
@@ -2236,46 +2305,47 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
             raise AssertionError(f"{what} wrote a JSON {type(v).__name__}, not an object: {lines[-1]!r}")
         return v
 
-    @staticmethod
-    def run_by(fn, clock, deadline: float):
-        """fn() on a daemon thread, given only until `deadline` (on `clock`): TimeoutError when the deadline has passed before the call starts, or before it returns, so a look
-        that never returns (a stuck directory read) is reported at the deadline, never waited on (adversary 973451be A2), and a look started at 59.9 s of a 60 s bound is given 0.1 s,
-        never a fresh full allowance (adversary c7c28256 A4). The worker asks the clock again before it calls fn: a thread the scheduler starts late never makes its call past it."""
-        if clock() >= deadline:
-            raise TimeoutError("the deadline passed before the call started")
-        box: dict = {}
-        def run() -> None:
-            if clock() >= deadline:
-                return
-            try:
-                box["v"] = fn()
-            except BaseException as exc:   # handed to the caller
-                box["e"] = exc
-        th = threading.Thread(target=run, daemon=True)
-        th.start()
-        th.join(max(0.0, deadline - clock()))
-        if "e" in box:
-            raise box["e"]
-        if "v" not in box:
-            raise TimeoutError("the call did not return before its deadline")
-        return box["v"]
+    run_by = staticmethod(run_by)   # the module's deadline runner (adversary e5e14112 A07: a value that ENDED at or past the deadline is refused)
 
     @classmethod
-    def launch_by(cls, clock, deadline: float, open_logs, popen):
-        """Open the child's logs (bounded by the deadline: adversary c7c28256 A7), then start it only while the deadline has not passed (A6: a launch-inclusive bound that is asked
-        only after the launch let a child start past it). Raises TimeoutError and starts nothing past the deadline; the logs are closed once the child holds them."""
-        logs = cls.run_by(open_logs, clock, deadline)
+    def launch_by(cls, clock, deadline: float, open_logs, popen, own, run=None):
+        """Open the child's logs (bounded by the deadline: adversary c7c28256 A7), then start it only while the deadline has not passed (A6). Adversary e5e14112 A05: the launch
+        ITSELF runs by the deadline too (through run, run_by by default): a Popen that returns at or past it, or never, is a TimeoutError. A06: the child is handed to own() the
+        moment Popen returns, before any log is closed, so a close that raises (or a launch that came back late) never loses a started child; every log gets its close, and
+        the first close error is raised only once the child is owned."""
+        run = run or cls.run_by
+        logs = run(open_logs, clock, deadline)
+        started = [False]
+        def start():
+            started[0] = True
+            errors, child = [], None
+            try:
+                if clock() >= deadline:
+                    raise TimeoutError("the deadline passed before the child was started")
+                child = popen(*logs)
+                own(child)
+            finally:
+                for f in logs:
+                    try:
+                        f.close()
+                    except OSError as exc:
+                        errors.append(exc)
+            if errors:
+                raise errors[0]
+            return child
         try:
-            if clock() >= deadline:
-                raise TimeoutError("the deadline passed before the child was started")
-            return popen(*logs)
+            return run(start, clock, deadline)
         finally:
-            for f in logs:
-                f.close()
+            if not started[0]:   # the launch never ran (the deadline passed first): its logs are closed here
+                for f in logs:
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
 
     def scenario(self, script: str, module: Path | None = None, sha256: str | None = None) -> Path:
         f = self.case / f"scenario-{len(list(self.case.glob('scenario-*.ps1')))}.ps1"
-        f.write_text(f"$ErrorActionPreference = 'Stop'\n{self.import_line(module or MODULE, sha256)}$d = '{self.claims}'\n{script}\n", encoding="utf-8")
+        f.write_text(f"$ErrorActionPreference = 'Stop'\n{self.import_line(module or MODULE, sha256)}$d = {self.psq(self.claims)}\n{script}\n", encoding="utf-8")
         return f
 
     def ps(self, script: str, module: Path | None = None, timeout: float = 120) -> dict:
@@ -2324,7 +2394,11 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
                 continue   # a change first seen at or past the deadline is not progress in time
             if cur != last:
                 last, t0 = cur, start
-            sleep(0.1)
+            left = t0 + bound - clock()
+            if left > 0:   # adversary e5e14112 A08: never ask for a nap longer than what is left of the window (a full 0.1 s nap with 0.05 s left asked to sleep past the bound)
+                sleep(min(cls.POLL_NAP, left))
+
+    POLL_NAP = 0.1
 
     def ps_watched(self, script: str, module: Path, sha256: str, progress) -> dict:
         """ps() for a run with no fixed length: the child runs while it makes progress (progress() changes), and STALL_BOUND without progress fails the test and tears it down.
@@ -2335,10 +2409,9 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         try:
             last = self.run_by(progress, time.monotonic, t0 + self.STALL_BOUND)
             p = self.launch_by(time.monotonic, t0 + self.STALL_BOUND, lambda: (open(out_path, "w", encoding="utf-8"), open(err_path, "w", encoding="utf-8")),
-                               lambda out, err: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err))
-            self._children.append(p)
+                               lambda out, err: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], stdout=out, stderr=err), self.own)
             stalled = self.stall_watch(progress, time.monotonic, time.sleep, lambda: p.poll() is None, self.STALL_BOUND, t0, last, run=self.run_by)
-        except TimeoutError as exc:
+        except (TimeoutError, OSError) as exc:   # adversary e5e14112 A05/A06: a launch past the deadline or a failed log close; a started child is already owned
             stalled = exc
         if stalled:
             problems = stop_children(self._children)   # every child of this case: the stuck one and the process it races (adversary c7c28256 A8: never raises, every wait bounded)
@@ -2569,8 +2642,22 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
     # look, so no look STARTS at or past the bound, the first one included (adversary c6d64879 A1: the wait entered at 62 s, after a 62 s marker write, looked once before its
     # first deadline check; a5b270cc A1: a 3 s oversleep from 59.2 s started a look at 62.2 s); and it reads the clock again AFTER the look, so a signal first SEEN at or past the
     # bound fails however long one look takes (adversary d4e4e272 A1 and its sibling).
-    HANG_WAIT = ("while ($true) {{ if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; $seen = Test-Path -LiteralPath {path}; if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; "
-                 "if ($seen) {{ break }}; Start-Sleep -Milliseconds 5 }}")
+    # Adversary e5e14112 A08: the look was a synchronous Test-Path, so a look that never returned held the hold past its 60 s (bounded only by the parent's 240 s stall watch).
+    # Each look is now [FifoRaceLook]::Exists(path, ms left): File.Exists on a pool thread, given only what is left of the 60 s; -1 = not answered by then (late). The nap asked
+    # for is never longer than what is left either.
+    HANG_WAIT = ("while ($true) {{ if ($sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; $seen = [FifoRaceLook]::Exists({path}, 60000.0 - $sw.Elapsed.TotalMilliseconds); "
+                 "if ($seen -lt 0 -or $sw.Elapsed.TotalSeconds -ge 60) {{ {late} }}; if ($seen -gt 0) {{ break }}; "
+                 "Start-Sleep -Milliseconds ([int][Math]::Floor([Math]::Max(0.0, [Math]::Min(5.0, 60000.0 - $sw.Elapsed.TotalMilliseconds)))) }}")
+    RACE_LOOK_TYPE = (
+        "if (-not ('FifoRaceLook' -as [type])) { Add-Type -TypeDefinition @'\n"
+        "public static class FifoRaceLook {\n"
+        "    public static int Exists(string path, double msLeft) {\n"
+        "        if (!(msLeft > 0)) { return -1; }\n"
+        "        var t = System.Threading.Tasks.Task.Run(() => System.IO.File.Exists(path));\n"
+        "        return t.Wait(System.TimeSpan.FromMilliseconds(System.Math.Min(msLeft, 3600000.0))) ? (t.Result ? 1 : 0) : -1;\n"
+        "    }\n"
+        "}\n"
+        "'@ }\n")
     HANG_BOUND = 60.0
     SWEEP_PROBE = (0.01, 0.68, 5.0)   # what one look costs (a loaded host or a slow share can stall one Test-Path / exists() for seconds)
     SWEEP_NAP = (0.1, 0.75, 3.0)      # what one poll sleep really takes (5 ms / 100 ms asked; a loaded host oversleeps)
@@ -2614,7 +2701,9 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
             late = clock() - t0 >= bound
             if late or hit or not alive():
                 return hit, late
-            sleep(0.1)
+            left = t0 + bound - clock()
+            if left > 0:   # adversary e5e14112 A08: the nap asked for is never longer than what is left of the bound
+                sleep(min(cls.POLL_NAP, left))
 
     def hang_sweep_points(self) -> list:
         """(enter, probe, nap, appear) for every point the sweep runs, in order: the grid (entered at 0), the SWEEP_EDGE rows (entered at 0; the nap there is 3 s, so a second look
@@ -2653,7 +2742,7 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
     def test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost(self) -> None:
         # TIMING-BOUND-SWEEP (r4, r5): both shapes, driven by a fake clock (no real sleep), over every hang_sweep_points() point: entry time x look cost x poll-sleep cost x landing time.
         points = self.hang_sweep_points()
-        results = []
+        results, over_asks = [], []
         for enter, probe, nap, appear in points:
             now, looks, late_start = [enter], [0], [False]
             def seen(probe=probe, appear=appear, now=now, looks=looks, late_start=late_start) -> bool:
@@ -2661,11 +2750,14 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
                 now[0] += probe
                 looks[0] += 1
                 return now[0] >= appear
-            def oversleep(_sec: float, nap=nap, now=now) -> None:
+            def oversleep(sec: float, nap=nap, now=now, point=(enter, probe, nap, appear)) -> None:
+                if sec > self.HANG_BOUND - now[0] + 1e-9:   # adversary e5e14112 A08: a nap ASKED past the bound (the host may still oversleep it; that is modelled by `nap`)
+                    over_asks.append((point, now[0], sec))
                 now[0] += nap
             hit, late = self.hang_wait(seen, lambda now=now: now[0], oversleep, t0=0.0, run=self.fake_run(now))   # the real wait's run_by, on the fake clock
             results.append((enter, probe, nap, appear, hit and not late, looks[0], late_start[0]))
         self.check_hang_sweep("python updater-ready wait", results)
+        self.assertEqual(over_asks, [], "the python wait asked for a nap past its bound")
         # adversary a5b270cc A5 / c6d64879 A1: the updater is started at t=0 and writes ready at 61 s, and the parent resumes only at 62 s: late, and with no look at all
         probes = []
         self.assertEqual(self.hang_wait(lambda: probes.append(1) or True, lambda: 62.0, lambda _s: None, t0=0.0), (False, True), "a wait entered past the bound did not fail")
@@ -2673,23 +2765,37 @@ try { $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Tic
         # the PowerShell wait exactly as the holds use it, with Test-Path, Start-Sleep and the stopwatch faked in one process
         loop = self.HANG_WAIT.format(path="'sig'", late="return 'LATE'")
         rows = ", ".join(f"@({e!r}, {p!r}, {n!r}, {a!r})" for e, p, n, a in points)   # an array of arrays (the comma operator, never flattened)
+        # (adversary e5e14112 A08: the look is the bounded [FifoRaceLook]::Exists, faked here as a class: a look whose cost would carry it past what is left is given up AT the
+        # bound and answers -1, as the real one does when its pool-thread File.Exists has not answered; every nap asked for is checked against what is left)
         r = self.ps(f"""
-function Test-Path {{ param([string]$LiteralPath) if ($global:Now -ge 60) {{ $global:LateStart = $true }}; $global:Now += $global:Probe; $global:Looks++; $global:Now -ge $global:Appear }}
-function Start-Sleep {{ param([int]$Milliseconds) $global:Now += $global:Nap }}
+class FifoRaceLook {{
+    static [int] Exists([string]$Path, [double]$MsLeft) {{
+        if ($global:Now -ge 60) {{ $global:LateStart = $true }}
+        if (-not ($MsLeft -gt 0)) {{ return -1 }}
+        $global:Looks++
+        $end = $global:Now + $MsLeft / 1000.0
+        if ($global:Now + $global:Probe -gt $end) {{ $global:Now = $end; return -1 }}
+        $global:Now += $global:Probe
+        if ($global:Now -ge $global:Appear) {{ return 1 }}
+        return 0
+    }}
+}}
+function Start-Sleep {{ param([int]$Milliseconds) if ($Milliseconds -gt (60000.0 - $global:Now * 1000.0) + 1e-6) {{ $global:OverAsk++ }}; $global:Now += $global:Nap }}
 function Invoke-HangWait {{
-    $sw = [pscustomobject]@{{ }}; Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value {{ [pscustomobject]@{{ TotalSeconds = $global:Now }} }}
+    $sw = [pscustomobject]@{{ }}; Add-Member -InputObject $sw -MemberType ScriptProperty -Name Elapsed -Value {{ [pscustomobject]@{{ TotalSeconds = $global:Now; TotalMilliseconds = $global:Now * 1000.0 }} }}
     {loop}
     'SEEN'
 }}
 $out = [System.Collections.Generic.List[object]]::new()
 foreach ($pt in @({rows})) {{
-    $global:Now = [double]$pt[0]; $global:Looks = 0; $global:LateStart = $false; $global:Probe = [double]$pt[1]; $global:Nap = [double]$pt[2]; $global:Appear = [double]$pt[3]
+    $global:Now = [double]$pt[0]; $global:Looks = 0; $global:LateStart = $false; $global:OverAsk = 0; $global:Probe = [double]$pt[1]; $global:Nap = [double]$pt[2]; $global:Appear = [double]$pt[3]
     $res = @(Invoke-HangWait)
-    $out.Add([pscustomobject]@{{ enter = $pt[0]; probe = $pt[1]; nap = $pt[2]; appear = $pt[3]; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks; lateStart = $global:LateStart }})
+    $out.Add([pscustomobject]@{{ enter = $pt[0]; probe = $pt[1]; nap = $pt[2]; appear = $pt[3]; passed = ($res.Count -eq 1 -and $res[0] -ceq 'SEEN'); looks = $global:Looks; lateStart = $global:LateStart; overAsk = $global:OverAsk }})
 }}
 [pscustomobject]@{{ rows = @($out) }} | ConvertTo-Json -Compress -Depth 4
 """)
         self.check_hang_sweep("PowerShell hold wait", [(x["enter"], x["probe"], x["nap"], x["appear"], x["passed"], x["looks"], x["lateStart"]) for x in r["rows"]])
+        self.assertEqual([x for x in r["rows"] if x["overAsk"] != 0], [], "the PowerShell hold wait asked for a nap past its bound")
 
     # adversary c6d64879 A2: the writer's code, comments dropped, EXACTLY (case and spelling included): its only write is to its own private CreateNew temp, flushed to disk
     # (Flush($true)), then ONE replace-existing rename over the live path (MoveFileEx: a reader sees the whole old ticket or the whole new one; not [IO.File]::Replace, ReplaceFileW is
@@ -2730,7 +2836,7 @@ foreach ($pt in @({rows})) {{
         f = self.case / f"pin-{len(list(self.case.glob('pin-*.psm1')))}.psm1"
         f.write_bytes(data)
         out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f"""
-$bytes = [IO.File]::ReadAllBytes('{f}'); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
+$bytes = [IO.File]::ReadAllBytes({self.psq(f)}); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
 $res = [ordered]@{{ sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)); errors = @($errs).Count }}
 foreach ($name in 'Write-VenueTicketAtomic', 'Update-VenueTicket') {{
@@ -2778,6 +2884,142 @@ $res | ConvertTo-Json -Compress -Depth 5
         for bad in ("truncate", "setlength", "append", "::move(", "::replace(", "::copy(", "::create", "-item", "-content", "out-file", "filestream", "fileinfo", "new-object",
                     "invoke-", "iex", "psboundparameters", "executioncontext", "get-variable", "scriptblock", "&$", ".invoke("):
             self.assertNotIn(bad, u, f"the heartbeat writes the ticket outside the atomic writer ({bad})")
+
+    # Adversary e5e14112 A01-A04 (one class): the pins above certify FRAGMENTS (the writer's lines, an allowlist of what the heartbeat calls) while the race's verdict rests on
+    # code outside them: a reassignment of $Ticket before the pinned call (A01), the body of an allowed callee (A02: ConvertTo-VenueTicketBytes), the order of the census in
+    # Request-VenueClaim (A03), a duplicated claim attempt under another name (A04). No allowlist of shapes can close that class, so the race now runs ONLY the code it was
+    # reviewed for: every function reachable (by command name, from the five the race scripts call) is pinned by the SHA-256 of its comment-free code, and so is the module's
+    # top-level code (all but Export-ModuleMember and plain assignments of an inert value to a variable no pinned function names). A change to any of them fails here, naming
+    # each changed function: re-review this race for it, then update REVIEWED_RACE_CLOSURE. What runs at import (a dot-sourced helper, an alias) is checked in each race child
+    # after its import by resolve_check(): each pinned name resolves to its one definition in the imported file, each other command to a built-in cmdlet (git: an application).
+    RACE_ROOTS = ("New-VenueTicket", "Update-VenueTicket", "Request-VenueClaim", "Release-VenueClaim", "Write-VenueTicketAtomic")
+    REVIEWED_RACE_CLOSURE = {   # name -> first 16 hex of the SHA-256 of its comment-free code (VenueChain.psm1 as of fork/master 90ea6088 / this card's r7)
+        "convertto-venueticketbytes": "20845AE31566354A", "convertto-venueticketphase": "EB8DB637B004AA4D", "convertto-venueutc": "1B6E71D5AB8308F7",
+        "enter-venueticketlock": "E425C91F0EEE744B", "exit-venueticketlock": "9FA4E4D6C96719BC", "find-venueownticket": "C32D6539A05F6012",
+        "get-venuebackoffms": "33D45D6D16F164D5", "get-venueclaim": "BEDD75EB17A8A637", "get-venueclaimpath": "632554A6B176EFBE",
+        "get-venueclaimstalereason": "866B809F9D27DA8F", "get-venuemainroot": "5955D6E135240C4D", "get-venueprocessstartutc": "613169F2DB4C86E5",
+        "get-venuerowphase": "24F1F2953230D197", "get-venuesettledlive": "87E6C35ED79DDC7F", "get-venueticketdir": "80D2AC74211F3FBF",
+        "get-venueticketnamekey": "C6A176FF21875857", "get-venuetickets": "BCC844717F28B803", "get-venueticketstalereason": "868ED9B3B43B5683",
+        "invoke-venueclaimattempt": "A09889FD0369F92F", "new-venueticket": "A4216AE141AF5082", "read-venueclaimfile": "923079C163AF1970",
+        "release-venueclaim": "0BAA6A714D757745", "remove-venueclaimifunchanged": "04951AF9191B05E3", "remove-venueorphantickettemps": "6E021E349FF96FEC",
+        "remove-venueticketfile": "D3E5D2AB5F0B8327", "request-venueclaim": "C0F8C2EC28E988D9", "resolve-venuenow": "8C22BF2A2EF5B31D",
+        "select-venuehead": "28E1E578443C3EC1", "test-venueadoptedbyname": "8CA037859DCB5396", "test-venueownticketrow": "44E7E982EDFACDCB",
+        "test-venueticketphaseready": "8BBBEBA8CE70027D", "update-venueticket": "DE873FB6D4552663", "write-venueticketatomic": "F73101C5E355A0F1",
+        "<top level>": "341EEB6FF77E9CDD",
+    }
+    REVIEWED_RACE_CLOSURE_SHA256 = "B304657344F03F982EB044659C5F1C17A58DF6EAF38C2CFF88AADC6AC940D8F1"
+    CLOSURE_PROBE = r"""
+$bytes = [IO.File]::ReadAllBytes(@@FILE@@); $text = [Text.UTF8Encoding]::new($false).GetString($bytes); $tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)
+$comments = @($tokens | Where-Object { $_.Kind -eq 'Comment' })
+function Get-Code([int]$s, [int]$e) {
+    $sb = [Text.StringBuilder]::new(); $pos = $s
+    foreach ($t in $comments) { if ($t.Extent.StartOffset -ge $s -and $t.Extent.EndOffset -le $e) { [void]$sb.Append($text, $pos, $t.Extent.StartOffset - $pos); $pos = $t.Extent.EndOffset } }
+    [void]$sb.Append($text, $pos, $e - $pos)
+    @($sb.ToString() -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join "`n"
+}
+function Get-Sha([string]$s) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes($s))) }
+$isFn = { param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+$isCmd = { param($a) $a -is [System.Management.Automation.Language.CommandAst] }
+$defs = @{}
+foreach ($f in $ast.FindAll($isFn, $true)) { $k = $f.Name.ToLowerInvariant(); if (-not $defs.ContainsKey($k)) { $defs[$k] = [System.Collections.Generic.List[object]]::new() }; $defs[$k].Add($f) }
+$closure = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal); $queue = [System.Collections.Generic.Queue[string]]::new()
+foreach ($r in @@ROOTS@@) { $queue.Enqueue($r.ToLowerInvariant()) }
+$external = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal); $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+while ($queue.Count) {
+    $n = $queue.Dequeue(); if (-not $defs.ContainsKey($n)) { [void]$external.Add($n); continue }; if (-not $closure.Add($n)) { continue }
+    foreach ($f in $defs[$n]) {
+        foreach ($c in $f.FindAll($isCmd, $true)) { $cn = $c.GetCommandName(); if ($cn) { $queue.Enqueue($cn.ToLowerInvariant()) } }
+        foreach ($v in $f.FindAll({ param($a) $a -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) { [void]$names.Add($v.VariablePath.UserPath -replace '^(script|global|local|private):', '') }
+    }
+}
+$res = [ordered]@{ sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)); errors = @($errs).Count; closure = [ordered]@{}; counts = [ordered]@{}; external = @($external) }
+$all = [Text.StringBuilder]::new()
+foreach ($n in $closure) {
+    if ($defs[$n].Count -ne 1) { $res.counts[$n] = $defs[$n].Count; continue }
+    $code = Get-Code $defs[$n][0].Extent.StartOffset $defs[$n][0].Extent.EndOffset
+    $res.closure[$n] = (Get-Sha $code).Substring(0, 16); [void]$all.Append($n).Append([char]0).Append($code).Append([char]0)
+}
+$top = [System.Collections.Generic.List[string]]::new()
+if ($ast.ParamBlock) { $top.Add((Get-Code $ast.ParamBlock.Extent.StartOffset $ast.ParamBlock.Extent.EndOffset)) }
+foreach ($u in $ast.UsingStatements) { $top.Add((Get-Code $u.Extent.StartOffset $u.Extent.EndOffset)) }
+foreach ($block in $ast.BeginBlock, $ast.ProcessBlock, $ast.EndBlock, $ast.DynamicParamBlock) {
+    if ($null -eq $block) { continue }
+    foreach ($s in $block.Statements) {
+        if (& $isFn $s) { continue }
+        if ($s -is [System.Management.Automation.Language.PipelineAst] -and $s.PipelineElements.Count -eq 1 -and (& $isCmd $s.PipelineElements[0]) -and $s.PipelineElements[0].InvocationOperator -eq 'Unknown' -and [string]$s.PipelineElements[0].GetCommandName() -ceq 'Export-ModuleMember') { continue }
+        if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Operator -eq 'Equals' -and $s.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            -not $names.Contains(($s.Left.VariablePath.UserPath -replace '^(script|global|local|private):', '')) -and
+            @($s.Right.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -or $a -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $a -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)).Count -eq 0) { continue }
+        $top.Add((Get-Code $s.Extent.StartOffset $s.Extent.EndOffset))
+    }
+}
+$topCode = $top -join "`n---`n"
+$res.closure['<top level>'] = (Get-Sha $topCode).Substring(0, 16); [void]$all.Append('<top level>').Append([char]0).Append($topCode)
+$res.digest = Get-Sha $all.ToString()
+$res | ConvertTo-Json -Compress -Depth 5
+"""
+
+    @staticmethod
+    def psq(value) -> str:
+        """value as a PowerShell single-quoted literal: every quote character PowerShell ends such a literal on (' and the typographic single quotes) doubled (adversary
+        e5e14112 A14: a TEMP under C:\\Users\\O'Brien changed the generated scripts' token boundaries)."""
+        s = str(value)
+        for q in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+            s = s.replace(q, q + q)
+        return "'" + s + "'"
+
+    def race_closure(self, src: str) -> dict:
+        """The closure probe's result for src (bytes read once by the child and checked against src's own SHA-256, as pin_ticket_writers does)."""
+        import hashlib
+        data = src.encode("utf-8")
+        f = self.case / f"closure-{len(list(self.case.glob('closure-*.psm1')))}.psm1"
+        f.write_bytes(data)
+        script = self.CLOSURE_PROBE.replace("@@FILE@@", self.psq(f)).replace("@@ROOTS@@", ", ".join(self.psq(r) for r in self.RACE_ROOTS))
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, f"the closure probe failed:\n{out.stdout}\n{out.stderr}")
+        parsed = self.last_json(out.stdout, f"the closure probe ({out.stderr})")
+        self.assertEqual(parsed.get("sha256"), hashlib.sha256(data).hexdigest().upper(), "the closure probe parsed other bytes than the source it was given")
+        self.assertEqual(parsed.get("errors"), 0, "the module does not parse")
+        return parsed
+
+    def pin_race_closure(self, src: str) -> dict:
+        """Refuse src unless every function the race runs, and the module's top-level code, is the code this race test was reviewed for (adversary e5e14112 A01-A04)."""
+        parsed = self.race_closure(src)
+        self.assertEqual(parsed["counts"], {}, "a function the race runs is defined more than once in the module (a later definition replaces the reviewed one)")
+        got, want = parsed["closure"], self.REVIEWED_RACE_CLOSURE
+        changed = sorted(n for n in set(got) | set(want) if got.get(n) != want.get(n))
+        self.assertEqual(changed, [], f"the FIFO race runs code it was not reviewed for: re-review the race for each of these, then update REVIEWED_RACE_CLOSURE "
+                                      f"(and REVIEWED_RACE_CLOSURE_SHA256) to {got} / {parsed['digest']}")
+        self.assertEqual(parsed["digest"], self.REVIEWED_RACE_CLOSURE_SHA256, "the closure's combined digest changed")
+        return parsed
+
+    def resolve_check(self, closure: dict) -> str:
+        """PowerShell for a race child, run right after its Import-Module: inside the module's scope every pinned function name resolves to its ONE definition in the imported
+        file, and every other command the pinned code names to a built-in cmdlet (git: an application); in the caller's scope each root resolves to the module's function. A
+        helper dot-sourced at import, an alias or a same-named function anywhere fails the child (adversary e5e14112 A01-A04: what runs is what was pinned)."""
+        fns = ", ".join(self.psq(n) for n in sorted(closure["closure"]) if n != "<top level>")
+        ext = ", ".join(self.psq(n) for n in closure["external"]) or "@()"
+        roots = ", ".join(self.psq(r) for r in self.RACE_ROOTS if r != "Write-VenueTicketAtomic")   # what the race scripts call by name (the writer is private: reached from Update-VenueTicket)
+        return (
+            f"$fifoMod = @(Get-Module -Name {self.psq(MODULE.stem)})\n"
+            "if ($fifoMod.Count -ne 1) { throw \"FIFO_RACE_RESOLVE $($fifoMod.Count) modules named VenueChain are loaded\" }\n"
+            "$fifoBad = @(& $fifoMod[0] { param($Fns, $Ext)\n"
+            "    $file = $ExecutionContext.SessionState.Module.Path; $t = $null; $e = $null\n"
+            "    $a = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$t, [ref]$e)\n"
+            "    foreach ($n in $Fns) {\n"
+            "        $defs = @($a.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ieq $n }, $true))\n"
+            "        $c = @(Get-Command -Name $n -ErrorAction SilentlyContinue)\n"
+            "        if ($defs.Count -ne 1 -or $c.Count -ne 1 -or $c[0].CommandType -ne 'Function' -or $c[0].ScriptBlock.File -cne $file -or $c[0].ScriptBlock.Ast.Extent.StartOffset -ne $defs[0].Extent.StartOffset) { \"function $n\" }\n"
+            "    }\n"
+            "    foreach ($n in $Ext) {\n"
+            "        $c = @(Get-Command -Name $n -ErrorAction SilentlyContinue)\n"
+            "        if ($n -ceq 'git') { if ($c.Count -lt 1 -or $c[0].CommandType -ne 'Application') { \"command $n\" } }\n"
+            "        elseif ($c.Count -ne 1 -or $c[0].CommandType -ne 'Cmdlet' -or [string]$c[0].ModuleName -notlike 'Microsoft.PowerShell.*') { \"command $n\" }\n"
+            "    }\n"
+            f"}} @({fns}) @({ext}))\n"
+            f"foreach ($n in @({roots})) {{ $c = @(Get-Command -Name $n -ErrorAction SilentlyContinue); if ($c.Count -ne 1 -or $c[0].CommandType -ne 'Function' -or $c[0].ScriptBlock.File -cne $fifoMod[0].Path) {{ $fifoBad += \"root $n\" }} }}\n"
+            "if ($fifoBad.Count) { throw \"FIFO_RACE_RESOLVE the race would run other code than the pinned: $($fifoBad -join ', ')\" }\n")
 
     def test_the_writer_pin_refuses_every_in_place_write_of_the_live_ticket_in_any_spelling(self) -> None:
         # adversary c6d64879 A2 (and a5b270cc A3): each of these writes the LIVE ticket before (or beside) the one rename, or publishes an unflushed temp; the pin must refuse
@@ -2914,7 +3156,7 @@ $res | ConvertTo-Json -Compress -Depth 5
             if clock() >= deadline:
                 raise TimeoutError("past the deadline before the look")
             v = fn()
-            if now[0] > deadline:
+            if now[0] >= deadline:   # adversary e5e14112 A07: as run_by, a value that ENDED at or past the deadline is refused
                 now[0] = deadline
                 raise TimeoutError("the look did not return before the deadline")
             return v
@@ -2963,7 +3205,7 @@ $res | ConvertTo-Json -Compress -Depth 5
             now[0] += 0.22
             return ()
         with self.assertRaises(TimeoutError):
-            self.launch_by(lambda: now[0], bound, open_logs, lambda *logs: started.append(now[0]))
+            self.launch_by(lambda: now[0], bound, open_logs, lambda *logs: started.append(now[0]), lambda _p: None)
         self.assertEqual(started, [], "a child was started past the launch-inclusive deadline")
         # A7: a stop-file create (or a log read) that never returns is given up at its deadline, and an unreadable log is named, never waited on
         gate = threading.Event()
@@ -2999,10 +3241,293 @@ $res | ConvertTo-Json -Compress -Depth 5
                 self.tearDown()
         finally:
             self._children = saved
+            with self._own_lock:   # the manual tearDown closed the case; the real one runs after this test
+                self._closed = False
         self.assertTrue(good_child.killed, "a kill that raised left a later child running")
         self.assertNotIn(None, bad_child.waits + good_child.waits, "a teardown wait had no timeout")
         self.assertIn("pid 1: kill failed", str(cm.exception))
         self.assertIn("pid 1: still running", str(cm.exception))
+
+    def test_the_race_runs_only_the_code_it_was_reviewed_for(self) -> None:
+        # adversary e5e14112 A01-A04, each finding's own input: every one keeps the writer pin and the allowlist green (RED on e5e14112: red_harness_r7.py), and the closure
+        # pin refuses every one by naming the function it changed. The shipped module passes. Then the import-time half: an alias that shadows a command the pinned code runs
+        # fails the child's resolve check.
+        src = MODULE.read_text(encoding="utf-8")
+        shipped = self.pin_race_closure(src)
+        self.assertEqual(sorted(shipped["closure"]), sorted(self.REVIEWED_RACE_CLOSURE))
+        publish = "            try { Write-VenueTicketAtomic -Path $Ticket.path"
+        census = "    $line = Get-VenueTickets -Venue $Venue -ClaimDir $ClaimDir -NowUtc $now\n"
+        removed = "    $removed = [System.Collections.Generic.List[object]]::new()\n"
+        attempt_fn = re.search(r"(?ms)^function Invoke-VenueClaimAttempt \{.*?^\}\n", src)
+        self.assertIsNotNone(attempt_fn, "mutant anchor moved: Invoke-VenueClaimAttempt")
+        attempt_call = re.search(r"(?m)^( +)\$\w+ = Invoke-VenueClaimAttempt @attemptArgs", src)
+        self.assertIsNotNone(attempt_call, "mutant anchor moved: the claim attempt call")
+        dup = attempt_fn.group(0).replace("function Invoke-VenueClaimAttempt {", "function Invoke-VenueClaimPreflightAttempt {", 1).replace("    $path = Get-VenueClaimPath", "\n    $path = Get-VenueClaimPath", 1)
+        for anchor in (publish, census, removed, "function ConvertTo-VenueTicketBytes($Fields) { "):
+            self.assertEqual(src.count(anchor), 1, f"mutant anchor moved: {anchor!r}")
+        mutants = {
+            "A01 $Ticket retargeted to a sidecar before the pinned writer call": (src.replace(publish, "            if ($BudgetSec -eq 0) { $Ticket = @{ path = $Ticket.path + '.shadow' } }\n" + publish), "update-venueticket"),
+            "A02 the allowed serializer appends to the live ticket": (src.replace("function ConvertTo-VenueTicketBytes($Fields) { ", "function ConvertTo-VenueTicketBytes($Fields) { if ($Fields.runDir -ceq 'run-A' -and $null -ne $Ticket -and $Ticket.path) { [IO.File]::AppendAllText([string]$Ticket.path, ' ') }; "), "convertto-venueticketbytes"),
+            "A03 the census moved before the waiter's hold": (src.replace(census, "").replace(removed, census + removed), "request-venueclaim"),
+            "A04 a duplicated claim attempt outside the counted seam": (src.replace(attempt_fn.group(0), attempt_fn.group(0) + "\n" + dup).replace(
+                attempt_call.group(0), f"{attempt_call.group(1)}$pre = Invoke-VenueClaimPreflightAttempt @attemptArgs\n{attempt_call.group(1)}if ($pre.granted) {{ [void](Release-VenueClaim -Venue $Venue -Nonce $pre.claim.nonce -ClaimDir $ClaimDir) }}\n" + attempt_call.group(0)), "request-venueclaim"),
+            "a top-level alias that shadows a command the pinned code runs": (src + "\nSet-Alias -Name ConvertFrom-Json -Value Get-Date\n", "<top level>"),
+        }
+        for name, (mut, changed) in mutants.items():
+            with self.subTest(name):
+                self.assertNotEqual(mut, src)
+                with self.assertRaises(AssertionError, msg=f"the closure pin accepted: {name}") as cm:
+                    self.pin_race_closure(mut)
+                self.assertIn(changed, str(cm.exception))
+        # the import-time half: a command the pinned code names that resolves to anything but its built-in cmdlet (here a global alias set before the import) fails the child
+        resolve = self.resolve_check(shipped)
+        ok = self.ps(resolve + "[pscustomobject]@{ ok = $true } | ConvertTo-Json -Compress")
+        self.assertEqual(ok, {"ok": True})
+        f = self.scenario("[pscustomobject]@{ ok = $true } | ConvertTo-Json -Compress")
+        f.write_text(f.read_text(encoding="utf-8").replace("$d = ", "Set-Alias -Name Test-Path -Value Get-Date -Scope Global\n" + resolve + "$d = ", 1), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(r.returncode, 0, f"a shadowed Test-Path passed the resolve check:\n{r.stdout}")
+        self.assertIn("FIFO_RACE_RESOLVE", r.stdout + r.stderr)
+        self.assertIn("command test-path", r.stdout + r.stderr)
+
+    def test_each_launch_result_and_teardown_of_the_race_is_refused_or_owned_past_its_deadline(self) -> None:
+        # adversary e5e14112 A05-A09, A11, A14, each finding's own input on fake clocks and fake children (RED on e5e14112: red_harness_r7.py)
+        # A07: deadline 60, the call starts at 59.9 and ENDS at 60.1 with a value: refused (and an exception ending past it is a timeout too)
+        now = [59.9]
+        def late_value() -> str:
+            now[0] = 60.1
+            return '{"held": {"1": "OK"}, "other": 0, "error": ""}'
+        with self.assertRaises(TimeoutError):
+            self.run_by(late_value, lambda: now[0], 60.0, join=lambda t, _s: t.join())
+        now = [59.9]
+        def late_error() -> None:
+            now[0] = 60.1
+            raise OSError("late")
+        with self.assertRaises(TimeoutError):
+            self.run_by(late_error, lambda: now[0], 60.0, join=lambda t, _s: t.join())
+        # A05: logs ready at 59.9, Popen returns its child at 61.0: TimeoutError, and the child is OWNED (so the teardown stops it)
+        now, owned = [59.9], []
+        class Child:
+            pid = 7
+        child = Child()
+        def popen_late(*_logs):
+            now[0] = 61.0
+            return child
+        with self.assertRaises(TimeoutError):
+            self.launch_by(lambda: now[0], 60.0, lambda: (), popen_late, owned.append, run=lambda fn, clock, deadline: self.run_by(fn, clock, deadline, join=lambda t, _s: t.join()))
+        self.assertEqual(owned, [child], "a late launch's child was not owned")
+        # A05 (blocked): a Popen that never returns is given up at the deadline (real clock, 0.2 s), and its child, when it does come back, is owned then
+        gate, owned = threading.Event(), []
+        def popen_blocked(*_logs):
+            gate.wait()
+            return child
+        t = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            self.launch_by(time.monotonic, t + 0.2, lambda: (), popen_blocked, owned.append)
+        self.assertLess(time.monotonic() - t, 5.0)
+        gate.set()
+        # A06: Popen returns a live child and the first log's close raises: the child is owned before the close, and the second log is still closed
+        class Log:
+            def __init__(self, fail: bool) -> None:
+                self.fail, self.closed = fail, False
+            def close(self) -> None:
+                self.closed = True
+                if self.fail:
+                    raise OSError("close failed")
+        logs, owned = (Log(True), Log(False)), []
+        with self.assertRaises(OSError):
+            self.launch_by(time.monotonic, time.monotonic() + 30.0, lambda: logs, lambda *_l: child, owned.append)
+        self.assertEqual(owned, [child], "a failed log close lost the started child")
+        self.assertTrue(logs[1].closed, "a failed close skipped the next log's close")
+        # A06 (case level): own() after tearDown stops the child at once
+        class Live:
+            pid, killed = 8, False
+            def poll(self):
+                return 0 if self.killed else None
+            def kill(self) -> None:
+                self.killed = True
+            def wait(self, timeout=None) -> int:
+                return 0
+        saved = self._children
+        self._children, late_child = [], Live()
+        with self._own_lock:
+            self._closed = True
+        try:
+            self.own(late_child)
+        finally:
+            with self._own_lock:
+                self._closed = False
+            self._children = saved
+        self.assertTrue(late_child.killed, "a child owned after tearDown was left running")
+        # A09: a kill that takes 45 s and a child alive throughout: the teardown returns at 30 s; and a second teardown of the same list opens no second bound
+        now = [0.0]
+        class Slow:
+            pid = 9
+            def __init__(self) -> None:
+                self.waits = []
+            def wait(self, timeout=None) -> int:
+                self.waits.append(timeout)
+                now[0] += timeout
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+        def kill_45(todo, clock, deadline) -> dict:   # every kill started at once; the 45 s one is given up AT the deadline
+            now[0] = min(now[0] + 45.0, deadline)
+            return {p.pid: "kill did not return by the teardown bound" for p in todo}
+        slow, kids = Slow(), []
+        kids.append(slow)
+        problems = stop_children(kids, 30.0, lambda: now[0], kill_all=kill_45)
+        self.assertLessEqual(now[0], 30.0, "the teardown ran past its one bound")
+        self.assertEqual(kids, [], "the children stayed on the list for a second teardown")
+        self.assertEqual(len(problems), 2)
+        self.assertEqual(stop_children(kids, 30.0, lambda: now[0], kill_all=kill_45), [])
+        self.assertEqual(slow.waits, [0.0], "a second bound was opened for the same child")
+        # A09 (real threads): a kill that never returns holds neither the bound nor the other child's kill
+        gate = threading.Event()
+        class Stuck:
+            pid = 10
+            def poll(self):
+                return None
+            def kill(self) -> None:
+                gate.wait()
+            def wait(self, timeout=None) -> int:
+                raise subprocess.TimeoutExpired("pwsh", timeout)
+        other = Live()
+        t = time.monotonic()
+        problems = stop_children([Stuck(), other], 0.3)
+        gate.set()
+        self.assertLess(time.monotonic() - t, 5.0)
+        self.assertTrue(other.killed, "a stuck kill held back the next child's kill")
+        self.assertIn("pid 10: kill did not return by the teardown bound", problems)
+        # A08: a look returns false at 59.95 s (hang wait) and at 239.95 s (stall watch): the nap asked for is at most what is left
+        for bound, call in ((60.0, "hang"), (240.0, "stall")):
+            now, asks = [0.0], []
+            def look(bound=bound, now=now) -> int:
+                now[0] = bound - 0.05
+                return 0
+            def nap(sec: float, now=now, asks=asks) -> None:
+                asks.append(sec)
+                now[0] += 3.0
+            if call == "hang":
+                self.hang_wait(look, lambda now=now: now[0], nap, t0=0.0, run=self.fake_run(now))
+            else:
+                self.stall_watch(look, lambda now=now: now[0], nap, lambda: True, bound, 0.0, 0, run=self.fake_run(now))
+            self.assertTrue(asks and max(asks) <= 0.05 + 1e-9, f"{call}: a nap of {asks} was asked with 0.05 s left")
+        # A11: the finding's malformed results fail with a message, never pass, never a bare TypeError
+        rows = [{"k": float(k), "held": "false", "attempts": False, "state": "QUEUED", "granted": 0, "note": "", "position": 2.0, "line": "run-A,run-B"} for k in range(1, 11)]
+        u = {"held": {str(k): "OK" for k in range(1, 11)}, "other": None, "error": ""}
+        with self.assertRaises(AssertionError):
+            self.check_race_results({"rows": rows, "tries": 10}, u)
+        with self.assertRaises(AssertionError):
+            self.check_race_results({"rows": None}, u)
+        good = [{"k": k, "held": True, "attempts": 0, "state": "QUEUED", "granted": False, "note": "", "position": 2, "line": "run-A,run-B"} for k in range(1, 11)]
+        self.check_race_results({"rows": good, "tries": 10}, dict(u, other=0))
+        # A14: a path with an apostrophe (and a typographic quote) survives as ONE PowerShell literal
+        import base64
+        path = "C:\\Users\\O'Brien\\Temp\\it\u2019s\\x.psm1"
+        b64 = base64.b64encode(path.encode("utf-8")).decode("ascii")   # compared inside PowerShell: no console code page touches the text
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            f"if (({self.psq(path)}) -ceq [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))) {{ 'SAME' }} else {{ 'DIFFERENT' }}"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "SAME"), r.stderr)
+        line = base64.b64encode(self.import_line(Path(path), "0" * 64).encode("utf-8")).decode("ascii")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            f"$e = $null; $t = $null; [void][System.Management.Automation.Language.Parser]::ParseInput([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{line}')), [ref]$t, [ref]$e); @($e).Count"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout.strip(), "0", f"the import line does not parse with a quote in its path:\n{r.stderr}")
+
+    def test_every_deadline_of_the_race_harness_holds_on_both_sides_of_its_bound(self) -> None:
+        # TIMING-BOUND-SWEEP (r7, adversary e5e14112 A05-A09): fake clocks, no real sleep. (1) run_by: a call that ends at deadline + d, d from -2 s to +2 s in 0.05 s steps,
+        # with a value and with an exception: accepted iff it ended before the deadline. (2) launch_by: logs ready at r, Popen returns at r + p (r 0..60 by 2.5, p in 0, 0.05,
+        # 1, 3, 30 s): the child is returned iff it is back before 60 s, and it is owned whenever Popen returned. (3) stop_children: the slowest kill k (0..90 s) x the child's exit
+        # e (0..90 s, never = alive): the teardown always ends by entry + 30 s, every child is detached, and a child is reported iff it was not seen ended by then.
+        bad, n = [], 0
+        deadline = 60.0
+        for i in range(-40, 41):
+            d = i * 0.05
+            for raises in (False, True):
+                now = [deadline - 3.0]
+                def call(d=d, raises=raises, now=now):
+                    now[0] = deadline + d
+                    if raises:
+                        raise OSError("io")
+                    return "v"
+                try:
+                    v = self.run_by(call, lambda now=now: now[0], deadline, join=lambda t, _s: t.join())
+                    outcome = "value"
+                except TimeoutError:
+                    outcome = "timeout"
+                except OSError:
+                    outcome = "error"
+                want = ("error" if raises else "value") if d < 0 else "timeout"
+                n += 1
+                if outcome != want:
+                    bad.append(("run_by", d, raises, outcome))
+        for ri in range(25):
+            ready = ri * 2.5
+            for cost in (0.0, 0.05, 1.0, 3.0, 30.0):
+                now, owned = [0.0], []
+                def open_logs(ready=ready, now=now) -> tuple:
+                    now[0] = ready
+                    return ()
+                def popen(*_l, ready=ready, cost=cost, now=now):
+                    now[0] = ready + cost
+                    return "child"
+                try:
+                    got = self.launch_by(lambda now=now: now[0], deadline, open_logs, popen, owned.append,
+                                         run=lambda fn, clock, dl: self.run_by(fn, clock, dl, join=lambda t, _s: t.join()))
+                except TimeoutError:
+                    got = None
+                n += 1
+                in_time = ready < deadline and ready + cost < deadline
+                if (got == "child") != in_time:
+                    bad.append(("launch_by returned", ready, cost, got))
+                if ready < deadline and owned != ["child"]:
+                    bad.append(("launch_by lost a started child", ready, cost, owned))
+                if ready >= deadline and owned:
+                    bad.append(("launch_by started a child past the deadline", ready, cost))
+        for kill in (0.0, 10.0, 29.9, 30.0, 30.1, 45.0, 90.0):
+            for exit_at in (0.0, 15.0, 29.9, 30.0, 45.0, None):
+                now = [100.0]
+                class Kid:
+                    pid = 1
+                    def wait(self, timeout=None, now=now, exit_at=exit_at) -> int:
+                        end = now[0] + timeout
+                        if exit_at is not None and 100.0 + exit_at < end:
+                            now[0] = max(now[0], 100.0 + exit_at)
+                            return 0
+                        now[0] = end
+                        raise subprocess.TimeoutExpired("pwsh", timeout)
+                def kill_all(todo, clock, dl, kill=kill, now=now) -> dict:   # the kills run at once; one that is not back by the deadline is given up AT it
+                    end = now[0] + kill
+                    now[0] = min(end, dl)
+                    return {} if end < dl else {p.pid: "kill did not return by the teardown bound" for p in todo}
+                kids = [Kid()]
+                problems = stop_children(kids, 30.0, lambda now=now: now[0], kill_all=kill_all)
+                n += 1
+                still = [p for p in problems if "still running" in p]
+                seen_ended = exit_at is not None and exit_at < 30.0
+                if now[0] > 130.0 + 1e-9 or kids or bool(still) == seen_ended:
+                    bad.append(("stop_children", kill, exit_at, now[0], problems))
+        self.assertEqual(n, 81 * 2 + 25 * 5 + 7 * 6)
+        self.assertEqual(bad, [], f"a harness deadline is wrong at {len(bad)} of {n} points: {bad}")
+
+    RACE_ROW_TYPES = {"k": int, "held": bool, "attempts": int, "state": str, "granted": bool, "note": str, "position": int, "line": str}
+
+    def check_race_results(self, r, u) -> None:
+        """Adversary e5e14112 A11: held="false", attempts=false, k=1.0 and granted=0 passed the race's assertions (a non-empty string is truthy, and Python equates 1.0 with 1
+        and False with 0), and {"rows": null} raised a bare TypeError. Each field must be EXACTLY its type (an int is never a bool or a float), or the test fails naming it."""
+        def exact(v, t) -> bool:
+            return type(v) is t   # bool is a subclass of int, and 1.0 == 1: only the exact type passes
+        bad = []
+        if not isinstance(r, dict) or set(r) != {"rows", "tries"} or not exact(r.get("tries"), int) or not isinstance(r.get("rows"), list):
+            self.fail(f"the waiter's result is not {{rows: [...], tries: <int>}}: {r!r}")
+        for i, row in enumerate(r["rows"]):
+            if not isinstance(row, dict) or set(row) != set(self.RACE_ROW_TYPES):
+                bad.append((i, "keys", row))
+                continue
+            bad.extend((i, key, row[key]) for key, t in self.RACE_ROW_TYPES.items() if not exact(row[key], t))
+        if not exact(u.get("other"), int) or not exact(u.get("error"), str) or not all(exact(k, str) and exact(v, str) for k, v in u["held"].items()):
+            bad.append(("updater", u))
+        self.assertEqual(bad, [], f"the race's results carry fields of the wrong type: {bad}")
 
     def test_an_older_ready_ticket_being_heartbeat_rewritten_is_never_overtaken_by_a_younger_waiter(self) -> None:
         # Grok CoS G4 (#878, 678e5fad): Update-VenueTicket rewrote the ticket IN PLACE (open ReadWrite + FileShare.Read, SetLength(0), Write), so a younger waiter that read the older
@@ -3026,6 +3551,8 @@ $res | ConvertTo-Json -Compress -Depth 5
         import hashlib
         src = MODULE.read_text(encoding="utf-8")   # adversary c6d64879 A4: read ONCE; the pin checks these bytes and the children run a copy made from them (hash-checked at import)
         self.pin_ticket_writers(src)
+        closure = self.pin_race_closure(src)   # adversary e5e14112 A01-A04: the race runs only the code it was reviewed for
+        resolve = self.resolve_check(closure)   # run by each child right after its import
         sig, ready, done = self.case / "sig", self.case / "updater-ready.txt", self.case / "updater-done.txt"
         stop, updater_log = self.case / "waiter-stop.txt", self.case / "updater-out.txt"
         sig.mkdir()
@@ -3034,8 +3561,9 @@ $res | ConvertTo-Json -Compress -Depth 5
         # test_every_race_hang_bound_fails_a_signal_first_seen_at_or_past_60_s_whatever_the_probe_and_nap_cost.
         wait = self.HANG_WAIT
         hold = (
+            self.RACE_LOOK_TYPE +   # adversary e5e14112 A08: every hold's look is bounded by what is left of its 60 s
             "function Wait-FifoRaceHold([string]$Side) {\n"
-            f"    $sig = '{sig}'\n"
+            f"    $sig = {self.psq(sig)}\n"
             "    if ($Side -ceq 'attempt') { if ([string]$global:FifoRaceRole -ceq 'waiter') { $global:FifoRaceAttempts++ }; return }   # every claim attempt the waiter makes, whatever it then does with the claim\n"
             "    if ($Side -ceq 'waiter') {\n"
             "        if ([string]$global:FifoRaceRole -cne 'waiter') { return }\n"
@@ -3051,15 +3579,18 @@ $res | ConvertTo-Json -Compress -Depth 5
             "        if ([int]$global:FifoRacePending -gt 0) { [IO.File]::WriteAllText((Join-Path $sig \"u$($global:FifoRacePending).pub\"), ''); $global:FifoRacePending = 0 }\n"
             "        return\n"
             "    }\n"
+            "    if ([string]$global:FifoRaceError -cne '') { throw \"FIFO_RACE_ERROR $($global:FifoRaceError)\" }   # adversary e5e14112 A10: once a hold went late, no attempt of this update (a retry included) reaches its rename\n"
             "    $global:FifoRacePending = 0   # every attempt that reaches its rename clears it: a held attempt whose rename then failed is never published by a retry\n"
             "    if ($global:FifoRaceHeld.Count -gt 0) { $global:FifoRaceRetried = $true }   # adversary 50bcab4e A5: another attempt of the SAME update reached a rename after the held one\n"
             "    $k = [int]$global:FifoRaceNext\n"
-            "    if (-not (Test-Path -LiteralPath (Join-Path $sig \"w$k.at\"))) { return }\n"
+            "    $at = [FifoRaceLook]::Exists((Join-Path $sig \"w$k.at\"), 60000.0)   # adversary e5e14112 A08 (sibling): this look is bounded too\n"
+            "    if ($at -lt 0) { $global:FifoRaceError = \"round ${k}: the look for w$k.at did not return within 60 s\"; throw \"FIFO_RACE_ERROR $($global:FifoRaceError)\" }\n"
+            "    if ($at -eq 0) { return }\n"
             "    $global:FifoRaceNext = $k + 1\n"
             "    $global:FifoRaceHeld.Add($k)\n"
             "    $sw = [Diagnostics.Stopwatch]::StartNew()\n"
             "    [IO.File]::WriteAllText((Join-Path $sig \"u$k.mid\"), '')\n"
-            "    " + wait.format(path='(Join-Path $sig "w$k.done")', late="$global:FifoRaceError = \"round ${k}: the waiter's request did not return within 60 s (w$k.done)\"; return") + "\n"
+            "    " + wait.format(path='(Join-Path $sig "w$k.done")', late="$global:FifoRaceError = \"round ${k}: the waiter's request did not return within 60 s (w$k.done)\"; throw \"FIFO_RACE_ERROR $($global:FifoRaceError)\"") + "\n"   # A10: the late hold never returns into the rename
             "    $global:FifoRacePending = $k\n"
             "}\n\n")
         text = src   # the bytes the pin checked (adversary c6d64879 A4: never a second read of the module, which could be other bytes)
@@ -3078,32 +3609,31 @@ $res | ConvertTo-Json -Compress -Depth 5
         updater = self.case / "updater.ps1"
         updater.write_text(   # the updater process OWNS the older ticket (a ticket whose owner pid is dead is reaped as stale), so it runs until the waiter's stop file (tearDown kills it otherwise)
             "$ErrorActionPreference = 'Stop'\n"
-            + self.import_line(copy, copy_sha) +
+            + self.import_line(copy, copy_sha) + resolve +
             "$global:FifoRaceRole = 'updater'; $global:FifoRaceNext = 1; $global:FifoRaceError = ''; $global:FifoRaceHeld = [System.Collections.Generic.List[int]]::new()\n"
-            f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir '{self.claims}' -StaleAfterSec 600\n"
-            f"[IO.File]::WriteAllText('{ready}', '1')\n"
+            f"$A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir {self.psq(self.claims)} -StaleAfterSec 600\n"
+            f"[IO.File]::WriteAllText({self.psq(ready)}, '1')\n"
             "$held = [ordered]@{}; $other = 0\n"
-            f"while (-not (Test-Path -LiteralPath '{stop}') -and $global:FifoRaceError -ceq '') {{\n"
+            f"while (-not (Test-Path -LiteralPath {self.psq(stop)}) -and $global:FifoRaceError -ceq '') {{\n"
             "  $global:FifoRaceHeld.Clear(); $global:FifoRaceRetried = $false\n"
             "  $res = [string](Update-VenueTicket -Ticket $A -Phase 'waiting')\n"
             "  foreach ($k in $global:FifoRaceHeld) { $held[[string]$k] = $(if ($global:FifoRaceRetried) { \"RETRIED-$res\" } else { $res }) }   # the rewrite held in flight across round k, and how THAT attempt ended\n"
             "  if ($global:FifoRaceHeld.Count -eq 0 -and $res -cne 'OK') { $other++ }\n"
             "}\n"
-            f"[IO.File]::WriteAllText('{done}', ([pscustomobject]@{{ held = $held; other = $other; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
+            f"[IO.File]::WriteAllText({self.psq(done)}, ([pscustomobject]@{{ held = $held; other = $other; error = $global:FifoRaceError }} | ConvertTo-Json -Compress))\n", encoding="utf-8")
         t0 = time.monotonic()   # adversary a5b270cc A5: the startup clock starts BEFORE the updater (the writer of the ready signal) is started, so a ready written at 61 s fails
         try:   # adversary 8b242be4 A6: an updater that dies is reported with its own error, never as a bare missing file; c7c28256 A6/A7: the log open and the launch run by the 60 s
             p = self.launch_by(time.monotonic, t0 + self.HANG_BOUND, lambda: (open(updater_log, "w", encoding="utf-8"),),
-                               lambda out: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT))
-        except TimeoutError as exc:
-            self.fail(f"the updater process was not started within {self.HANG_BOUND} s ({exc})")
-        self._children.append(p)
+                               lambda out: subprocess.Popen([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(updater)], stdout=out, stderr=subprocess.STDOUT), self.own)
+        except (TimeoutError, OSError) as exc:   # adversary e5e14112 A05/A06: a late launch or a failed log close; a child that did start is already owned (tearDown stops it)
+            self.fail(f"the updater process was not started within {self.HANG_BOUND} s ({exc!r})")
         # adversary d4e4e272 A1 (sibling): a start seen only past 60 s fails; 973451be A2 / c7c28256 A4 (sibling): each look is given only what is left of the 60 s
         seen, late = self.hang_wait(ready.exists, time.monotonic, time.sleep, lambda: p.poll() is None, t0=t0, run=self.run_by)
         if not (seen and not late):   # adversary a5b270cc A7: the log is read only on the failure path, and an unreadable log never replaces the failure
             self.fail(f"the updater process did not start within 60 s (seen={seen}):\n{self.read_log(updater_log)}")
-        pub_wait = wait.format(path=f"('{sig}\\u' + $k + '.pub')", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
+        pub_wait = wait.format(path=f"(Join-Path {self.psq(sig)} ('u' + $k + '.pub'))", late='throw "FIFO_RACE_HOLD round ${k}: the held rewrite of the older ticket was not itself published within 60 s (u$k.pub)"')
         try:   # adversary c6d64879 A3: the waiter runs while it makes progress (a new file in sig\: its own try marker, or a hold's signal); STALL_BOUND without one fails the test
-            r = self.ps_watched(f"""
+            r = self.ps_watched(resolve + f"""
 $global:FifoRaceRole = 'waiter'
 $B = New-VenueTicket -Venue bachelor -RunDir 'run-B' -ClaimDir $d
 $rows = [System.Collections.Generic.List[object]]::new(); $tries = 0
@@ -3111,7 +3641,7 @@ function Get-Line($r) {{ @($r.queue | ForEach-Object {{ if ($null -ne $_.ticket)
 for ($k = 1; $k -le {rounds}; $k++) {{
   while ($true) {{
     $tries++
-    [IO.File]::WriteAllText('{sig}\\t' + $tries + '.try', '')   # progress for the parent's stall watch
+    [IO.File]::WriteAllText((Join-Path {self.psq(sig)} ('t' + $tries + '.try')), '')   # progress for the parent's stall watch
     if ($tries -gt {4 * rounds}) {{ throw "FIFO_RACE_HOLD round $k was never reached: $tries requests returned before the hold (TICKET_PHASE_BUSY)" }}
     $global:FifoRaceRound = $k; $global:FifoRaceHeld = 0; $global:FifoRaceAttempts = 0
     $r = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
@@ -3119,7 +3649,7 @@ for ($k = 1; $k -le {rounds}; $k++) {{
     if ($r.granted) {{ [void](Release-VenueClaim -Venue bachelor -Nonce $r.claim.nonce -ClaimDir $d) }}
     if ($held) {{
       $sw = [Diagnostics.Stopwatch]::StartNew()
-      [IO.File]::WriteAllText('{sig}\\w' + $k + '.done', '')   # only now may the older ticket's held rewrite land: the whole request ran inside it
+      [IO.File]::WriteAllText((Join-Path {self.psq(sig)} ('w' + $k + '.done')), '')   # only now may the older ticket's held rewrite land: the whole request ran inside it
       {pub_wait}
     }}
     $rows.Add([pscustomobject]@{{ k = $k; held = $held; attempts = $attempts; state = [string]$r.state; granted = [bool]$r.granted; note = [string]$r.note; position = [int]$r.position; line = (Get-Line $r) }})
@@ -3135,7 +3665,7 @@ for ($k = 1; $k -le {rounds}; $k++) {{
         t_stop = time.monotonic()
         try:   # adversary c7c28256 A7: the stop file's write runs by the same 60 s deadline (a share that stops answering the create is a failure at the deadline, never a hang)
             self.run_by(lambda: stop.write_text("1", encoding="utf-8"), time.monotonic, t_stop + self.HANG_BOUND)
-            ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep, t0=t_stop)
+            ended, late = self.hang_wait(lambda: p.poll() is not None, time.monotonic, time.sleep, t0=t_stop, run=self.run_by)   # adversary e5e14112 A08 (sibling)
         except TimeoutError:
             ended, late = False, True
         if late or not ended:
@@ -3149,6 +3679,7 @@ for ($k = 1; $k -le {rounds}; $k++) {{
                 raise ValueError(f"not the updater's result object: {u!r}")
         except (OSError, ValueError, TimeoutError) as exc:   # json.JSONDecodeError is a ValueError
             self.fail(f"the updater ended without its result ({exc}):\n{self.read_log(updater_log)}")
+        self.check_race_results(r, u)   # adversary e5e14112 A11: every field of both results has its exact type before any assertion reads it
         self.assertEqual(u["error"], "", f"the race was not exercised: {u}")
         held = [row for row in r["rows"] if row["held"]]
         self.assertEqual([row["k"] for row in held], list(range(1, rounds + 1)), f"the race was not exercised: not every round's request ran inside a held rewrite ({r})")
