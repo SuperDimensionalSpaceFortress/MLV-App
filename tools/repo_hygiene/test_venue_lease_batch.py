@@ -2201,7 +2201,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r8 (adversary-35b95289.json A1, A4): the writer's culture and the regex built under it, the receipt's until as the agent prints it
                " 'Get-AgentReceiptCulture', 'Test-AgentRegexMatch', 'Get-AgentReceiptUntilText', 'Get-JsonRawNumberMember',"
                # r9 (adversary-80378a1c.json A1): the mode end's reason as the agent spells it
-               " 'Test-AgentModeEndReason') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Test-AgentModeEndReason',"
+               # r10 (adversary-a4e9ab76.json A2, adversary-da922c67.json A1): the writer's fields published together, the reader's own regex runtime
+               " 'Test-AgentReceiptFieldsWhole', 'Get-AgentRegexRuntime') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
