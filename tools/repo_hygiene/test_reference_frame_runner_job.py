@@ -388,6 +388,77 @@ class GeneratorTests(_GeneratorCase):
                     self.assertEqual(proc.returncode, 0, f"{label}: a gate script the job loads and calls was refused: " + proc.stdout + proc.stderr)
                     self.assertTrue(out.exists())
 
+    def test_a_gate_script_that_writes_a_name_the_capture_has_bound_is_refused(self) -> None:
+        # r18, adversary r17 pass A2 on 204ef128, its own inputs and its class: the gate load check admitted a top-level write of a name a fresh runspace
+        # does not know, but the capture dot-sources the gate into a scope where its own parameters ([int]$Seconds, [int]$SettleMs, [int]$PresentedFrames,
+        # [ValidateRange(0, ...)][int]$StartFrame) and its pre-gate variables are already bound, so `$Seconds = 'abc'` loads in a fresh runspace and throws
+        # in the capture. Every name the bundled capture has bound before its dot-source is now a known name, so the write is refused at generation, typed.
+        # Controls: a fresh name, and the committed gate, are still admitted.
+        clone = self.tmp / "parentguard-capture-names-repo"
+        self.clone_fixture_repo(clone, self.head)
+        gate_rel = "tools/profiling/gui-smoke-length-gate.ps1"
+        gate_text = (clone / gate_rel).read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in gate_text else "\n"
+        cases = (("a2-204ef128-seconds-string", "$Seconds = 'abc'", True),
+                 ("a2-204ef128-settle-ms-string", "$SettleMs = 'abc'", True),
+                 ("a2-204ef128-presented-frames-string", "$PresentedFrames = 'abc'", True),
+                 ("a2-204ef128-start-frame-out-of-range", "$StartFrame = -1", True),
+                 ("sibling-script-qualified-parameter", "$script:Seconds = 30", True),
+                 ("sibling-extra-env-table", "$ExtraEnv = 'not-a-table'", True),
+                 ("sibling-pre-gate-variable-applied", "$applied = 'x'", True),
+                 ("sibling-pre-gate-variable-hub-hosts", "$hubHostsNoLocalPlayback = 'x'", True),
+                 ("control-a-fresh-name", "$GuiSmokeFixtureNote = 'abc'", False))
+        for label, line, refused in cases:
+            with self.subTest(label=label):
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, (line + newline + gate_text).encode("utf-8"), f"parentguard-capnames-{label}",
+                                                              extra=("-GpuPlaybackRecon", "off"))
+                if refused:
+                    self.refused(proc, "REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD")
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{label}: a gate write of a name the capture never binds was refused: " + proc.stdout + proc.stderr)
+                    self.assertTrue(out.exists())
+
+    def test_a_capture_script_whose_guard_the_off_job_cannot_judge_in_place_is_refused(self) -> None:
+        # r18 (adversary r17 pass A1 on 204ef128 and the d03cff86-A1 residual): an off job judges the scrubbed names by running the bundled capture script
+        # itself, with the job's own arguments, up to the first top-level statement after the one that calls its guard (a line breakpoint the generator
+        # bakes from the capture's AST), so the guard sees the capture's own scope and environment. A capture that has no such statement, or whose guard
+        # calls are not all in one top-level statement, or whose next statement shares the guard statement's last line, cannot be stopped there, and is
+        # refused at generation, typed, with no job written. Controls: the committed capture, and the guard loop wrapped in a block, are admitted.
+        clone = self.tmp / "capture-judge-line-repo"
+        self.clone_fixture_repo(clone, self.head)
+        gate_rel, capture_rel = "tools/profiling/gui-smoke-length-gate.ps1", "tools/profiling/capture-reference-frame.ps1"
+        gate_bytes = (clone / gate_rel).read_bytes()
+        capture_text = (clone / capture_rel).read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in capture_text else "\n"
+        loop_head = "foreach ($envGate in @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $ExtraEnv))) {"
+        after = "$capturedLength = Get-GuiSmokeClipLength -Path $Clip"
+        self.assertEqual(capture_text.count(loop_head), 1, "capture guard loop anchor vanished")
+        self.assertEqual(capture_text.count(newline + after), 1, "capture post-guard anchor vanished")
+        loop_start = capture_text.index(loop_head)
+        loop_end = capture_text.index(newline + after)
+        loop_text = capture_text[loop_start:loop_end]
+        cases = (("same-line-as-the-guard-loop", capture_text.replace(newline + after, "; " + after), True),
+                 ("guard-calls-split-over-two-statements", capture_text.replace(loop_text, loop_text + newline + "$null = Test-GuiSmokeParentEnvironment"), True),
+                 ("guard-call-inside-a-capture-function", capture_text.replace(loop_text, loop_text + newline +
+                  "function Test-CaptureAgain { Test-GuiSmokeParentEnvironment }"), True),
+                 ("next-statement-a-function-definition", capture_text.replace(newline + after, newline + "function Get-CaptureNothing { }" + newline + after), True),
+                 ("control-guard-loop-in-a-block", capture_text.replace(loop_text, "if ($true) {" + newline + loop_text + newline + "}"), False),
+                 ("control-committed", capture_text, False))
+        for label, capture, refused in cases:
+            with self.subTest(label=label):
+                if label != "control-committed":
+                    self.assertNotEqual(capture, capture_text, f"{label}: mutation anchor vanished")
+                (clone / capture_rel).write_bytes(capture.encode("utf-8"))
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, gate_bytes, f"capture-judge-line-{label}", extra=("-GpuPlaybackRecon", "off"))
+                if refused:
+                    self.refused(proc, "REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE")
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{label}: a capture whose guard the job can judge in place was refused: " + proc.stdout + proc.stderr)
+                    self.assertTrue(out.exists())
+        (clone / capture_rel).write_bytes(capture_text.encode("utf-8"))
+
     @staticmethod
     def _spec_text(pristine: str, mutate, raw: dict[str, str] | None = None) -> bytes:
         """The committed spec with `mutate(spec, profile, clip)` applied, then each sentinel JSON fragment in `raw` swapped for raw text (a
@@ -4038,26 +4109,57 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                 else:
                     self.assertEqual(ran.returncode, 0, f"adversary r17 A1 on d03cff86 ({label}): the job refused a request the capture accepts: " + ran.stdout + ran.stderr + said)
 
-    def test_the_judging_preamble_is_the_capture_scripts_own_pre_guard_environment(self) -> None:
-        # r17 (adversary r17 pass A1 on d03cff86): the judging child mirrors the environment the capture script sets before its guard. A drift pin: every
-        # `$env:NAME = <value>` statement at the capture script's top level before it dot-sources the gate is mirrored in the emitted off job, value for value
-        # ($OutDir is the job's capture folder), and the mirror names nothing else. A capture that changes its pre-guard environment reds this test.
-        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(ROOT / "tools" / "profiling" / "capture-reference-frame.ps1")) +
-                   ", [ref]$null, [ref]$null); foreach ($s in @($ast.EndBlock.Statements)) { "
-                   "if ($s.Extent.Text -match 'gui-smoke-length-gate\\.ps1') { break }; "
-                   "if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and "
-                   "$s.Left.VariablePath.DriveName -ieq 'env') { Write-Output ('ENV ' + $s.Left.VariablePath.UserPath.Substring(4) + ' ' + $s.Right.Extent.Text) } }")
+    def test_the_judging_child_runs_the_bundled_capture_itself_and_stops_after_its_guard(self) -> None:
+        # r18 (adversary r17 pass A1 on 204ef128, and the d03cff86-A1 residual): the r17 judging child MIRRORED the capture's preamble (four variables, its
+        # -ExtraEnv, the dot-source, the two calls), so whatever else the capture had in scope at its guard (its bound parameters, its pre-gate variables, and
+        # any other -ToolsCommit capture's own preamble) was missing there. The child now runs the bundled capture script itself, with the job's own
+        # capture command, under line breakpoints on every line from the first top-level statement after the one holding its guard calls to the script's
+        # last line, whose action prints a marker and exits 0 before that statement runs; a Start-Process command breakpoint exits 231 if anything ever got
+        # past them. The baked lines are the committed capture's own, read here from its AST the same way, and no mirrored preamble is left.
+        capture_path = ROOT / "tools" / "profiling" / "capture-reference-frame.ps1"
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(capture_path)) + ", [ref]$null, [ref]$null); "
+                   "$s = @($ast.EndBlock.Statements); for ($i = 0; $i -lt $s.Count; $i++) { "
+                   "if ($s[$i].Extent.Text -match 'Test-GuiSmokeParentEnvironment') { Write-Output ('LINES ' + $s[$i + 1].Extent.StartLineNumber + ' ' + $ast.Extent.EndLineNumber); break } }")
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        writes = [line.split(" ", 2)[1:] for line in proc.stdout.splitlines() if line.startswith("ENV ")]
-        self.assertEqual(writes, [["MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "'1'"], ["MLVAPP_PLAYBACK_SMOKE_TELEMETRY", "'1'"], ["MLVAPP_INTERACTIVE_TRACE", "'1'"],
-                                  ["MLVAPP_CRASH_FORENSICS_LOG_DIR", "$OutDir"]], "the capture's pre-guard environment changed: mirror it in the off job's judging child")
-        block = self.emitted()
-        block = block[block.index("$guardCommand = @("):block.index(") -join '; '")]
-        for name, value in writes:
-            expected = f"('$env:{name} = ''' + $captureOut.Replace(\"'\", \"''\") + '''')" if value == "$OutDir" else f"'$env:{name} = ''{value.strip(chr(39))}'''"
-            self.assertIn(expected, block, f"the judging child does not set {name} as the capture does")
-        self.assertEqual(len(re.findall(r"\$env:MLVAPP_\w+ = ", block)), len(writes), "the judging child sets an environment variable the capture does not")
+        first, last = (int(v) for v in next(line for line in proc.stdout.splitlines() if line.startswith("LINES ")).split()[1:3])
+        self.assertTrue(capture_path.read_text(encoding="utf-8").splitlines()[first - 1].startswith("$capturedLength = "), "the first stop line is not the statement after the guard")
+        block = GeneratorTests.capture_block(self.emitted())
+        self.assertIn(f"-Line ({first}..{last})", block, "the judging child does not stop at the committed capture's first statement after its guard")
+        self.assertIn("Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + '''", block)
+        self.assertIn("Set-PSBreakpoint -Command Start-Process", block)
+        self.assertIn("+ $captureCommand +", block, "the judging child does not run the job's own capture command")
+        for mirrored in ("$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "$env:MLVAPP_CRASH_FORENSICS_LOG_DIR", "$scrubGuardPath", "'$ExtraEnv = @{ '"):
+            self.assertNotIn(mirrored, block, f"the judging child still mirrors the capture's preamble ({mirrored})")
+
+    def test_the_judgement_runs_in_the_captures_own_script_scope(self) -> None:
+        # r18, adversary r17 pass A1 on 204ef128, its own input and its class: the capture binds [int]$Seconds = 30 (and its other parameters, and its
+        # pre-gate variables such as $applied) before it dot-sources the gate, so a guard that reads one of them decides on the capture's value. The r17
+        # judging child had the capture's environment but not its script scope, so a guard refusing the no-argument call when $Seconds -ne 30 refused (44)
+        # an inherited MLVAPP_TEST_LABEL=sample the capture accepts. Both directions, siblings over other bound names, and a control whose guard reads a name
+        # neither scope binds (refused in both).
+        param_line = "    param([hashtable]$Environment = $null)"
+
+        def scope_rule(condition: str) -> str:
+            return (param_line + f"\n    if ($null -eq $Environment -and $env:MLVAPP_TEST_LABEL -ceq 'sample' -and ({condition})) {{ return [pscustomobject]@{{ "
+                    "verdict = 'PASS_THROUGH_REFUSED'; message = 'PASS_THROUGH_REFUSED (env=MLVAPP_TEST_LABEL reason=capture-scope)' } }")
+        cases = (("a1-204ef128-seconds-not-thirty", "$Seconds -ne 30", False),
+                 ("reverse-seconds-thirty", "$Seconds -eq 30", True),
+                 ("sibling-clip-unbound", "$null -eq $Clip", False),
+                 ("sibling-pre-gate-applied-empty", "@($applied).Count -eq 0", False),
+                 ("reverse-pre-gate-applied-holds-the-telemetry-name", "@($applied) -contains 'MLVAPP_PLAYBACK_SMOKE_TELEMETRY'", True),
+                 ("control-a-name-neither-scope-binds", "$null -eq $NoSuchCaptureVariableAnywhere", True))
+        for label, condition, refused in cases:
+            with self.subTest(label=label):
+                ran, said, _pub, args_file = self.run_guard_case(f"scope-{label}", param_line, scope_rule(condition), {"MLVAPP_TEST_LABEL": "sample"})
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"{label}: the job accepted a request the capture refuses: " + ran.stdout + ran.stderr + said)
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_TEST_LABEL reason=capture-scope)", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"adversary r17 A1 on 204ef128 ({label}): the job refused a request the capture accepts, judging the "
+                                     "guard outside the capture's script scope: " + ran.stdout + ran.stderr + said)
+                    self.assertTrue(args_file.exists(), f"{label}: the capture did not launch the app")
 
     def test_the_guards_table_call_is_handed_the_table_the_capture_hands_it(self) -> None:
         # r17, adversary r17 pass A2 on 6a36effd, its own input: the capture's -Environment call is handed its -ExtraEnv table (the profile's quality mode and
