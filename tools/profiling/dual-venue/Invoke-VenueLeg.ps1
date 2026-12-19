@@ -824,8 +824,9 @@ try {
 
     # --- 6. submit (the venue's settings are isolated by the app; the receipt proves it from the run log) -----
     $timeoutSec = [int]$generated.recommendedJobTimeoutSec + 120
+    # r7 (A3): from here on the receipt names this job. r8: set just BEFORE the print, so the print stays the statement right before the submit (VENUE-LEG-PRINT-DVE-JOB-ID-1's pin)
+    $script:printedJobId = $jobStem
     Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
-    $script:printedJobId = $jobStem   # r7 (A3): from here on the receipt names this job
     $run = Submit-VenueJob -ScriptPath $jobFile -JobId $jobStem -TimeoutSec $timeoutSec -QueueSec ([int]$spec.timeouts.queueWaitSec) -ClaimedExtraSec ([int]$spec.timeouts.extraClaimedWaitSec)
     Write-NotAfterVerdict $run
     $receipt.evidence.umRunOutcome = $run.umOutcome
