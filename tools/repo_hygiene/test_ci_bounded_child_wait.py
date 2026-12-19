@@ -628,8 +628,9 @@ _BLOCKING = re.compile(
     # Result is also an English word: `echo "route result: $X"` is text. A `Result:` is no member access, call or argument a
     # cmdlet could read as the property (PowerShell has no `.Result:`), so that one spelling is the only one not refused.
     r"|(?<![A-Z0-9_$-])RESULT(?![A-Z0-9_-])(?!:(?!:))"
-    # A switch that abbreviates -Wait (Start-Process, Receive-Job, Get-Job ... -Wai), other than the runner's -WaitMilliseconds.
-    r"|(?<![A-Z0-9_$-])-WAI(?!TMILLISECONDS(?![A-Z0-9_-]))[A-Z0-9_]*"
+    # A switch that abbreviates -Wait (Start-Process, Receive-Job, Get-Job ... -Wai), other than the runner's -WaitMilliseconds;
+    # r9 pass ccb45746 A3: and any word that starts with Wai, which a splatted key (@{ Wai = $true }) binds to -Wait.
+    r"|(?<![A-Z0-9_$-])-?WAI(?!TMILLISECONDS(?![A-Z0-9_-]))[A-Z0-9_]*(?![A-Z0-9_-])"
 )
 # A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result. r9 pass dd7ab741
 # A2: only when it is the expression's own reference; inside a '...' literal it is text GitHub writes into the script.
@@ -717,15 +718,25 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
             index += 1
             line = line[:-1] + lines[index].lstrip(" \t")
         index += 1
-        if (first in skipped and index - 1 in skipped) or (index - first == 1 and _comment_only(line)):
+        if first in skipped and index - 1 in skipped:
             continue
-        # The text as written and with its escapes decoded: a decoded escape can make a name, and can also break one up.
-        seen: set[str] = set()
-        for view in (line, _decoded(line)):
-            for match in _BLOCKING.finditer(_job_status(_fold(view))):
-                if match.group(0) not in seen:
-                    seen.add(match.group(0))
-                    found.append(f"{first + 1}: {match.group(0)}")
+        # r9 pass ccb45746 A1: each physical line is read on its own too (in a block scalar `# x\` is a comment and the next
+        # line is code; joined, its name was glued to the comment's last word), and the joined line as one more view.
+        views = [(number, lines[number]) for number in range(first, index) if not _comment_only(lines[number])]
+        if index - first > 1:
+            views.append((first, line))
+        seen: set[tuple[int, str]] = set()
+        for number, view in views:
+            # The text as written and decoded again until nothing changes: a decoded escape can make a name or break one
+            # up, and (r9 pass ccb45746 A2) a YAML escape can write a PowerShell escape (\x60u{61} is `u{61}, then a).
+            texts = [view]
+            while len(texts) < 6 and _decoded(texts[-1]) != texts[-1]:
+                texts.append(_decoded(texts[-1]))
+            for text_view in texts:
+                for match in _BLOCKING.finditer(_job_status(_fold(text_view))):
+                    if (number, match.group(0)) not in seen:
+                        seen.add((number, match.group(0)))
+                        found.append(f"{number + 1}: {match.group(0)}")
     return found
 
 
@@ -1175,6 +1186,18 @@ class BoundedWaitGuardTests(unittest.TestCase):
         for label, text in yaml_escapes.items():
             with self.subTest(label):
                 self.assertNotEqual(blocking_names(text), [], label)
+        # r9 fix iteration 2 (adversary ccb45746 A1-A3, verbatim, and siblings): admitted by ccb45746 (red-r9-it2-ccb45746.txt).
+        iteration_2 = {
+            "A1 comment line ending in a backslash": _probe_workflow("$j = Start-Job { Start-Sleep -Seconds 600 }\n# x\\\nWait-Job -Job $j"),
+            "A1 a path ending in a backslash": _probe_workflow("$d = C:\\temp\\\nWait-Job -Job $j"),
+            "A2 YAML escape writes a PowerShell escape": 'steps:\n  - shell: pwsh\n    run: "[Diagnostics.Process]::GetCurrentProcess().\\"W\\x60u{61}itForExit\\"()"\n',
+            "A2 YAML u0060": 'steps:\n  - shell: pwsh\n    run: "$p.\\"W\\u0060u{61}itForExit\\"()"\n',
+            "A3 splatted Wai key": _probe_workflow("$s = @{ Wai = $true }\nStart-Process -FilePath pwsh -ArgumentList '-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 600\"' @s"),
+            "A3 quoted splatted key": _probe_workflow("$s = @{ 'Wai' = $true }\nStart-Process pwsh @s"),
+        }
+        for label, text in iteration_2.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(text), [], label)
         self.assertEqual(blocking_names("x: ${{ needs.a.result == 'success' && needs.b-c.result }}\n"), [])
         self.assertEqual(blocking_names("    # a comment that names the result, a wait and a kill, with no quote in it\n"), [])
 
@@ -1230,6 +1253,8 @@ class BoundedWaitGuardTests(unittest.TestCase):
         host = plan.WORKFLOW_PATH.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
         names = [(name, _NAME_SHAPES) for name in BLOCKING_NAMES + ("Result",)]
         names += [(switch, ("Start-Process pwsh {}", "Receive-Job $j {}")) for switch in ("-Wai", "-Wait", "-Wait:$true")]
+        # r9 pass ccb45746 A3: a splatted key binds to -Wait by any prefix.
+        names += [(key, ("$s = @{{ {} = $true }}", "$s = @{{ '{}' = $true }}")) for key in ("Wai", "Wait")]
         checked = 0
         admitted: list[str] = []
         for name, shapes in names:
@@ -1261,7 +1286,9 @@ _NAME_SHAPES = (
     "$o.{}", "@{{ x = $o.{} }}", "#> {}", "# $($o.{})", "# x\n{}", "<# {} #>", "run: '{}'", "steps: [{{run: {}}}]",
     "- {}", "run:\n  '{}'", "env: {{P: &a '{}'}}",
     # r9 pass dd7ab741 A1, A2: a `#` line that closes an earlier string, and a quoted needs result.
-    '$s = "x\n#"; $o.{}', "$s = 'x\n#'; $o.{}", "$s = “x\n#”; $o.{}", "($r).${{{{ 'needs.t.{}' }}}}",
+    '$s = "x\n#"; $o.{}', "$s = 'x\n#'; $o.{}", "$s = \u201cx\n#\u201d; $o.{}", "($r).${{{{ 'needs.t.{}' }}}}",
+    # r9 pass ccb45746 A1: a comment line or a word that ends in a backslash, then the name on the next line.
+    "# x\\\n{}", "$d = C:\\temp\\\n{}",
 )
 _ESCAPE_LETTERS = set("0abefnrtuvx")
 
@@ -1278,7 +1305,8 @@ def _spelling(rng: random.Random, name: str) -> str:
                 char = "`" + char
             elif char.isascii() and rng.random() < 0.1:
                 # r9 pass dd7ab741 A3: a letter written as an escape (PowerShell `u{}, YAML \x and \u).
-                char = rng.choice(("`u{{{:x}}}", "\\x{:02x}", "\\u{:04x}")).format(ord(char))
+                # r9 pass ccb45746 A2: a YAML escape that writes the PowerShell escape (\x60 is a backtick).
+                char = rng.choice(("`u{{{:x}}}", "\\x{:02x}", "\\u{:04x}", "\\x60u{{{:x}}}")).format(ord(char))
         elif char == "-" and rng.random() < 0.4:
             char = rng.choice("-–—―")
         out.append(char)
