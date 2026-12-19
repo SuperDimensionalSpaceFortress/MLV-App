@@ -252,8 +252,9 @@ function Read-PlanSpec([string]$Path) {
     $capBound = ($bound -ge $specReadCapSec)
     $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
     if ($planRead.state -ceq 'TIMEOUT') {
+        # r9 (pass 14 A1 class): a read the -NotAfterUtc end cut (deadlineCut, from the native read's own clock reading) is the deadline's, whatever the wall clock reads now
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
-        return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
+        return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0 -and -not [bool]$planRead.deadlineCut) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
     }
     # r3 adversary (adversary-95105816.json A1): the identity of the handle the bytes were read through goes back with them; dropped here, every plan entry kept an empty
     # specIdentity and only the census identity was protected (a spec replaced between this read and the census left the judged file writable through -ChainLog)
@@ -367,7 +368,9 @@ $transcriptKindScript = {
     param([string[]]$Paths, [long]$NotAfterTicks = 0, [hashtable]$G = $null)
     $cut = $false
     foreach ($p in $Paths) {
-        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $cut = $true; break }   # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE)
+        # r2 pass 4 A6: no lookup starts at or after -DeadlineUtc (the caller reads DEADLINE). r9 (pass 14 A1): the deadline's cut SAYS so ('#KIND_READ_CUT_DEADLINE'), so a
+        # caller whose wall clock stepped back before it classified the answer still reads DEADLINE, never the cap's TIMEOUT (a kind=unanswered refusal, exit 2)
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $cut = $true; '#KIND_READ_CUT_DEADLINE'; break }
         if ($null -ne $G -and ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { $cut = $true; break }
         $k = ''
         try {
@@ -395,8 +398,9 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     $g.bound = $bound; $g.t0 = [Diagnostics.Stopwatch]::GetTimestamp()
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = $ps.BeginInvoke()
-    $answered = Wait-TranscriptWorker $h $sw $bound
-    $state = Get-TranscriptAnswerStateNow $bound $CapSec $answered $sw.Elapsed.TotalSeconds
+    $wc = @{ deadline = $false }   # r9 (pass 14 A1 / pass 11 A6): set when the wait itself ended on the deadline's room
+    $answered = Wait-TranscriptWorker $h $sw $bound $wc
+    $state = Get-TranscriptCutStateNow $wc.deadline $bound $CapSec $answered $sw.Elapsed.TotalSeconds
     # (r1 pass 2 A2: an abandoned worker is counted in VenueAbandonedReads, as the baseline's and the lease batch's are, so Complete-VenueProcess ends the process at once)
     if (-not $answered) { $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
     if ($state -cne 'OK') { $ps.Dispose(); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
@@ -404,7 +408,8 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     $ps.Dispose()
     # r5 (adversary pass 8 A3): the worker's grant clock and this caller's stopwatch start apart, so the caller's OK alone does not prove the worker read every name: an answer
     # without the completion marker is an unanswered read (the deadline's or the cap's, by the same rule), never an empty OK
-    if (@($r)[-1] -cne '#KIND_READ_COMPLETE') { return [pscustomobject]@{ state = (Get-TranscriptAnswerStateNow $bound $CapSec $false $sw.Elapsed.TotalSeconds); lines = [string[]]@() } }
+    # r9 (pass 14 A1): a worker the deadline cut says so, and that cause is kept: it is never judged again against a wall clock read later (one that stepped back read TIMEOUT)
+    if (@($r)[-1] -cne '#KIND_READ_COMPLETE') { return [pscustomobject]@{ state = (Get-TranscriptCutStateNow ($wc.deadline -or (@($r) -ccontains '#KIND_READ_CUT_DEADLINE')) $bound $CapSec $false $sw.Elapsed.TotalSeconds); lines = [string[]]@() } }
     [pscustomobject]@{ state = 'OK'; lines = [string[]]@($r | Where-Object { $_ -cne '#KIND_READ_COMPLETE' }) }
 }
 function Get-TranscriptKindAnswerState([double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
@@ -424,6 +429,16 @@ function Get-TranscriptAnswerStateAt([double]$BoundSec, [double]$CapSec, [bool]$
     $s = Get-TranscriptKindAnswerState $BoundSec $CapSec $Answered $ElapsedSec $NowUtc $DeadlineUtc
     if ($s -cne 'DEADLINE' -and ($DeadlineUtc - $NowUtc).TotalSeconds -le 2.0) { 'DEADLINE' } else { $s }
 }
+function Get-TranscriptCutStateAt([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
+    # r9 (pass 14 A1, pass 11 A6): the rule above with the cause already SEEN kept. A wait that ended on the deadline's room, or a worker that stopped at the deadline, is the
+    # deadline's (DEADLINE, exit 3) whatever the wall clock reads when the answer is classified: a clock that stepped back after the cut made it the cap's TIMEOUT, then a
+    # kind=unanswered refusal (TRANSCRIPT_PATH_REFUSED, exit 2). Pure, so the sweep drives it with a fake clock.
+    if ($DeadlineSeen) { return 'DEADLINE' }
+    Get-TranscriptAnswerStateAt $BoundSec $CapSec $Answered $ElapsedSec $NowUtc $DeadlineUtc
+}
+function Get-TranscriptCutStateNow([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) {
+    Get-TranscriptCutStateAt $DeadlineSeen $BoundSec $CapSec $Answered $ElapsedSec ([DateTime]::UtcNow) $deadline
+}
 function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [datetime]$NowUtc, [datetime]$DeadlineUtc) {
     # r3 (r2 pass 5 A2): the next slice of a transcript worker's wait, pure (the sweep test drives it with a fake clock): at most 50 ms, never past what is left of the grant
     # (monotonic elapsed) nor of the room before -DeadlineUtc less its 2 s reserve (the wall clock, read again for EVERY slice, so a caller descheduled before the wait or a
@@ -432,20 +447,23 @@ function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [date
     if ($left -le 0) { return 0 }
     [int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0)))
 }
-function Wait-TranscriptAnswer([scriptblock]$WaitSlice, [scriptblock]$ElapsedSec, [scriptblock]$NowUtc, [double]$BoundSec, [datetime]$DeadlineUtc) {
+function Wait-TranscriptAnswer([scriptblock]$WaitSlice, [scriptblock]$ElapsedSec, [scriptblock]$NowUtc, [double]$BoundSec, [datetime]$DeadlineUtc, [hashtable]$Cut = $null) {
     # r3 (r2 pass 5 A2): ONE WaitOne of a grant sampled before the wait slept through a delay before it and a UTC step during it. The wait is sliced (Get-TranscriptWaitSliceMs)
     # and its room recomputed before every slice; $true = the worker answered within a slice of its grant. The three seams are the clock and the wait (a fake in the sweep test).
+    # r9 (pass 11 A6, pass 14 A1): a wait that ends because the room before -DeadlineUtc (less its 2 s reserve) ran out sets $Cut.deadline, from the SAME clock reading
+    # that ended it, so the caller keeps the deadline's cause instead of reading the wall clock again (a clock stepped back made it the cap's TIMEOUT)
     while ($true) {
-        $ms = Get-TranscriptWaitSliceMs $BoundSec ([double](& $ElapsedSec)) ([datetime](& $NowUtc)) $DeadlineUtc
-        if ($ms -le 0) { return $false }
+        $el = [double](& $ElapsedSec); $now = [datetime](& $NowUtc)
+        $ms = Get-TranscriptWaitSliceMs $BoundSec $el $now $DeadlineUtc
+        if ($ms -le 0) { if ($null -ne $Cut -and ($DeadlineUtc - $now).TotalSeconds -le 2.0) { $Cut.deadline = $true }; return $false }
         if ([bool](& $WaitSlice $ms)) { return $true }
     }
 }
-function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec) {
+function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec, [hashtable]$Cut = $null) {
     $wh = $Handle.AsyncWaitHandle
     $waitSb = { param([int]$Ms) $wh.WaitOne($Ms) }.GetNewClosure()
     $elapsedSb = { $Sw.Elapsed.TotalSeconds }.GetNewClosure()
-    Wait-TranscriptAnswer $waitSb $elapsedSb { [DateTime]::UtcNow } $BoundSec $deadline
+    Wait-TranscriptAnswer $waitSb $elapsedSb { [DateTime]::UtcNow } $BoundSec $deadline $Cut
 }
 # r3 (r2 pass 5 A3): a kind read or a pin that the DEADLINE cut short is not a transcript refusal: it is this one token (no 'path=' prefix, so no refusal text can equal it), and
 # each caller routes it to the deadline's own stop: the plan's fall-through (exit 3, every leg NOT_RUN DEADLINE), a run-time DEADLINE stop, or the supplementary DEADLINE_NEAR.
@@ -464,15 +482,18 @@ function Get-TranscriptPathRefusal([string]$Path) {
 # (VenueLegSpecPreflight.psm1 PinFinal), so a junctioned -RunDir is pinned too; the caller writes that pinned path.
 $transcriptPinScript = {
     param([string]$P, [long]$NotAfterTicks, [hashtable]$G)
-    if (([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) -or $G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) {
-        return [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null }
+    # r9 (pass 14 A1): the deadline's cut says so (cause = 'deadline', read from the same clock reading that cut it), so a caller whose wall clock stepped back keeps DEADLINE
+    $late = ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks)
+    if ($late -or $G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) {
+        return [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null; cause = $(if ($late) { 'deadline' } else { 'grant' }) }
     }
     $h = $null; $pp = $null; $e = $null
     # r4 (adversary r4 pass 6 A2): the native pin carries the grant itself (the monotonic end of $G's bound, and the deadline less its 2 s reserve, where the caller gives up),
     # so a folder lookup that answers after the caller gave up creates nothing (rc 4)
     $qpcEnd = [long]$G.t0 + [long]([double]$G.bound * [Diagnostics.Stopwatch]::Frequency)
     $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $qpcEnd, ($NotAfterTicks - 2 * [TimeSpan]::TicksPerSecond), [ref]$h, [ref]$pp, [ref]$e)
-    [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h; path = $pp }
+    # (r9: the native answer names the UTC end it saw with ' (deadline)', VenueLegSpecPreflight.psm1 LateWhy)
+    [pscustomobject]@{ rc = $rc; reason = [string]$e; pin = $h; path = $pp; cause = $(if ($rc -eq 4 -and ([string]$e).EndsWith(' (deadline)', [StringComparison]::Ordinal)) { 'deadline' } elseif ($rc -eq 4) { 'grant' } else { '' }) }
 }
 function Lock-TranscriptName([string]$Path) {
     # r2 (r1 pass 3 A2): the kind check and the open are two steps, so a name replaced by a link between them (a link to an operator file) was opened THROUGH the link and its
@@ -501,8 +522,9 @@ function Lock-TranscriptName([string]$Path) {
     $g.bound = $bound; $g.t0 = [Diagnostics.Stopwatch]::GetTimestamp()
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $h = $ps.BeginInvoke()
-    $answered = Wait-TranscriptWorker $h $sw $bound
-    $state = Get-TranscriptAnswerStateNow $bound 30.0 $answered $sw.Elapsed.TotalSeconds
+    $wc = @{ deadline = $false }   # r9 (pass 11 A6 / pass 14 A1 sibling :507): the wait's own deadline cut is kept
+    $answered = Wait-TranscriptWorker $h $sw $bound $wc
+    $state = Get-TranscriptCutStateNow $wc.deadline $bound 30.0 $answered $sw.Elapsed.TotalSeconds
     if (-not $answered) {
         $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null)
         return @{ refusal = $(if ($state -ceq 'DEADLINE') { $script:TranscriptDeadline } else { "path=$Path kind=unanswered (its pin did not answer within 30 s)" }); pin = $null; path = $Path }
@@ -510,7 +532,8 @@ function Lock-TranscriptName([string]$Path) {
     $r = try { @($ps.EndInvoke($h))[0] } catch { [pscustomobject]@{ rc = 3; reason = $_.Exception.Message; pin = $null; path = $null } } finally { $ps.Dispose() }
     if ($state -cne 'OK' -or $r.rc -eq 4) {
         if ($r.pin) { $r.pin.Dispose() }
-        $cut = ($state -ceq 'DEADLINE' -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)
+        # r9 (pass 14 A1, siblings :511/:513): the worker's own deadline cut (rc 4, cause 'deadline') is kept; it is never re-judged by a wall clock that stepped back
+        $cut = ($state -ceq 'DEADLINE' -or [string]$r.cause -ceq 'deadline' -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)
         return @{ refusal = $(if ($cut) { $script:TranscriptDeadline } else { "path=$Path kind=unanswered (its pin answered after the 30 s cap)" }); pin = $null; path = $Path }
     }
     if ($r.rc -eq 0 -and $r.pin -and $r.path) { return @{ refusal = ''; pin = $r.pin; path = [string]$r.path } }
@@ -620,7 +643,8 @@ if (-not $planDeadlineHit) {
         $ogCode = $(if ($og.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' } else { '' })
         Write-ChainDiag "$($ogCode)the output census did not clear ($($og.state): $($og.reason -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
     } elseif ($og.state -ceq 'TIMEOUT') {
-        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        # the deadline's: the fall-through (exit 3), -ChainLog untouched. r9 (pass 14 A1 class): a census the -NotAfterUtc end cut says so (deadlineCut) and stays the deadline's
+        if ($gBound -lt 30.0 -or [bool]$og.deadlineCut -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
     } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
     else {
@@ -931,7 +955,8 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
         $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
-        if ($sBound -lt 30.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        # r9 (pass 14 A1 class): a re-read the -NotAfterUtc end cut (deadlineCut, the native read's own reading) is DEADLINE_NEAR under a full 30 s grant too
+        if ($sBound -lt 30.0 -or [bool]$sRead.deadlineCut) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded 30 s re-read' $false; return
     }
     if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }

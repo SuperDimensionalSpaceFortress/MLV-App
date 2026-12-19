@@ -487,6 +487,37 @@ class VenueBaselineTests(unittest.TestCase):
             capture_output=True, text=True, timeout=120)
         self.assertIn("timedOut=True under3=True over09=True control=True:fast", out.stdout, out.stdout + out.stderr)
 
+    def test_r9_p14_a1_invoke_bounded_names_the_deadline_cut_it_saw(self) -> None:
+        """r9 (the chain's adversary pass 14 A1, this script's siblings :305/:315): Invoke-Bounded's wait that ended on -NotAfterUtc returned the same answer as one its
+        $Sec cap ended, so the caller judged it by reading the wall clock AGAIN, and a clock stepped back made a deadline cut a USAGE refusal. It now says which end it saw
+        (deadlineCut, from the clock reading that ended the wait). Control: a cut by $Sec with the deadline far away is not the deadline's."""
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$d = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 30 ([DateTime]::UtcNow.AddSeconds(1)); "
+            "$c = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "\"d=$($d.timedOut):$($d.deadlineCut) c=$($c.timedOut):$($c.deadlineCut)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("d=True:True c=True:False", out.stdout, "old: d=True: (no cause)\n" + out.stdout + out.stderr)
+
+    def test_r9_p12_a5_a_kind_check_its_floored_allowance_ended_is_the_cap_stop(self) -> None:
+        """r9 (adversary pass 12 A5, and pass 14 A1's sibling :318): the transcript-kind grant is the whole seconds left before the deadline (30 s cap). A worker that did not
+        answer within a grant SHORTER than the cap was cut by the deadline's room, yet with the fraction of a second the floor left the caller read UtcNow < deadline and
+        refused it as USAGE (TRANSCRIPT_PATH_REFUSED kind=unanswered, exit 2). It is the cap's stop now: BASELINE_CAP_EXCEEDED, exit 24, and no chain runs."""
+        text = BASELINE.read_text(encoding="utf-8")
+        anchors = re.findall(r"(?m)^[ \t]*\$tp = Join-Path \$Dir \"chain-\$b\.out\.txt\"\r?\n", text)
+        self.assertEqual(len(anchors), 1, "mutation anchor changed")
+        mut = DV / f"Invoke-VenueBaseline.mut-r9p12a5-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchors[0], "        Start-Sleep -Seconds 60   # TEST FIXTURE: the -RunDir share stalls\n" + anchors[0]), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args("-MaxTotalSec", "12", "-KillGraceSec", "0")
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=180, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["BASELINE_CAP_EXCEEDED"], "old: USAGE (2), TRANSCRIPT_PATH_REFUSED kind=unanswered\n" + p.stdout + p.stderr)
+        self.assertNotIn("TRANSCRIPT_PATH_REFUSED", p.stdout)
+        self.assertEqual(self.chain_calls(), [])
+
     def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
         """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
         away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""

@@ -1244,6 +1244,120 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn(f"seen=OK/path={d / 'gate.log'} kind=directory ", last, out)
         self.assertTrue(last.endswith(" ok=OK/0"), out)
 
+    def test_r9_p14_a1_timing_sweep_a_deadline_cut_stays_the_deadline_after_the_clock_steps_back(self) -> None:
+        """r9 (adversary pass 14 A1 on 1a705406, = pass 11 A6): a wait that ended because the room before -DeadlineUtc (less its 2 s reserve) ran out was classified by
+        reading the wall clock AGAIN; a clock that stepped back in between made it the cap's TIMEOUT, then a kind=unanswered refusal (TRANSCRIPT_PATH_REFUSED, exit 2)
+        instead of DEADLINE (exit 3). TIMING-BOUND-SWEEP: the production wait (Wait-TranscriptAnswer, its clock and wait as seams) and the production classification
+        (Get-TranscriptCutStateAt) are swept with a fake clock: grants 1, 5 and 30 s (cap 30), room 2.5-70 s, no step, or a forward step of +3 s or +60 s at 0, 0.5, 2 or 5 s
+        that is undone (the clock steps BACK) before the caller classifies, and a worker that never answers. Oracle: when the stepped wall clock reaches the room's end
+        (deadline less 2 s) clearly before the grant ends, the answer is DEADLINE; when the grant ends clearly first it is the cap rule (DEADLINE for a grant under the cap
+        or 2 s or less of room left, else TIMEOUT)."""
+        sim = self.case / "r9-cut-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptWaitSliceMs', 'Wait-TranscriptAnswer', 'Get-TranscriptKindAnswerState', 'Get-TranscriptAnswerStateAt', 'Get-TranscriptCutStateAt') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if (-not $f) { \"points=0 bad=missing:$n\"; exit 0 }; . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 10, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0; $dl = 0; $to = 0\n"
+            "foreach ($B in 1.0, 5.0, 30.0) { foreach ($R in 2.5, 3.0, 4.0, 6.0, 10.0, 20.0, 31.0, 40.0, 50.0, 70.0) { foreach ($S in 0.0, 0.5, 2.0, 5.0, 1e9) { foreach ($J in 3.0, 60.0) {\n"
+            "  if ($S -ge 1e9 -and $J -gt 3.0) { continue }\n"
+            "  $n++; $st = @{ m = 0.0 }\n"
+            "  $waitSb = { param([int]$Ms) $st.m += $Ms / 1000.0; $false }.GetNewClosure()\n"
+            "  $elSb = { $st.m }.GetNewClosure()\n"
+            "  $nowSb = { $t0.AddSeconds($st.m + $(if ($st.m -ge $S) { $J } else { 0.0 })) }.GetNewClosure()\n"
+            "  $cut = @{ deadline = $false }\n"
+            "  $got = Wait-TranscriptAnswer $waitSb $elSb $nowSb $B $t0.AddSeconds($R) $cut\n"
+            "  $m = $st.m\n"
+            "  $state = Get-TranscriptCutStateAt $cut.deadline $B 30.0 ([bool]$got) $m $t0.AddSeconds($m) $t0.AddSeconds($R)\n"   # the clock stepped BACK before this read
+            "  $Ew = $(if ($S -ge $R - 2.0) { $R - 2.0 } elseif ($S + $J -ge $R - 2.0) { $S } else { $R - 2.0 - $J }); $Ew = [Math]::Max(0.0, $Ew)\n"
+            "  $exp = ''\n"
+            "  if ($Ew -lt $B - 0.06) { $exp = 'DEADLINE' } elseif ($Ew -gt $B + 0.06) { $exp = $(if ($B -lt 30.0 -or $R - $m -le 2.0) { 'DEADLINE' } else { 'TIMEOUT' }) }\n"
+            "  if ($exp -eq 'DEADLINE') { $dl++ } elseif ($exp) { $to++ }\n"
+            "  if ($exp -and $state -cne $exp) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B R=$R S=$S J=$J Ew=$Ew m=$m got=$got cut=$($cut.deadline) state=$state exp=$exp\") } }\n"
+            "} } } }\n"
+            "\"points=$n bad=$bad deadline=$dl timeout=$to\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\S+) deadline=(\d+) timeout=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", r.stdout + r.stderr)
+        self.assertGreater(int(m.group(1)), 150, r.stdout)
+        # both sides of the bound are exercised: deadline cuts the stepped-back clock would have read as TIMEOUT, and true cap timeouts
+        self.assertGreater(int(m.group(3)), 20, r.stdout)
+        self.assertGreater(int(m.group(4)), 5, r.stdout)
+
+    def test_r9_p14_a1_a_worker_cut_by_the_deadline_says_so_and_the_caller_keeps_it(self) -> None:
+        """r9 (adversary pass 14 A1, siblings :370 :511 :513 and the native pin): the kind worker cut by the deadline printed nothing and the pin worker answered rc 4 with
+        no cause, so the caller judged the cut by ITS wall clock; read after a step back, a full 30 s grant made it the cap's TIMEOUT (kind=unanswered, exit 2). The kind
+        worker now ends a deadline cut with '#KIND_READ_CUT_DEADLINE', the pin worker and the native pin name the deadline, and the callers keep DEADLINE with 10 minutes
+        of room on their own clock. Controls: a grant (monotonic) cut stays the cap's, and the native's monotonic end carries no deadline suffix."""
+        d = self.case / "r9-p14-a1"
+        d.mkdir(parents=True)
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*' -or $x.Name -eq 'Lock-TranscriptName') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$sb = @{}; foreach ($v in 'transcriptKindScript', 'transcriptPinScript') { $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $v) }, $true); "
+            "$sb[$v] = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')) }; "
+            "$TranscriptDeadline = 'DEADLINE'; $freq = [Diagnostics.Stopwatch]::Frequency; $past = [DateTime]::UtcNow.AddSeconds(-1).Ticks; $far = [DateTime]::UtcNow.AddHours(1).Ticks; "
+            "$fresh = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $false }); "
+            "$spent = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp() - 100 * $freq; bound = 1.0; stop = $false }); "
+            f"$kw = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a.txt'}')) $past $fresh) -join '|'; "
+            f"$kg = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a.txt'}')) $far $spent).Count; "
+            f"$pw = (& $sb['transcriptPinScript'] '{d / 'p.txt'}' $past $fresh).cause; "
+            f"$pg = (& $sb['transcriptPinScript'] '{d / 'p.txt'}' $far $spent).cause; "
+            "$h = $null; $pp = $null; $e1 = $null; $e2 = $null; "
+            f"$n1 = [VenueLegSpecNative]::PinFinalBy('{d / 'n.txt'}', [string[]]@(), [long]::MaxValue, $past, [ref]$h, [ref]$pp, [ref]$e1); "
+            f"$n2 = [VenueLegSpecNative]::PinFinalBy('{d / 'n.txt'}', [string[]]@(), [long]0, [long]::MaxValue, [ref]$h, [ref]$pp, [ref]$e2); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$kc = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            f"$kr = Get-TranscriptPathRefusal '{d / 'a.txt'}'; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin (deadline)'; pin = $null; path = $null; cause = 'deadline' } }; "
+            f"$pc = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null; cause = 'grant' } }; "
+            f"$pgc = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "\"kw=$kw kg=$kg pw=$pw pg=$pg n1=${n1}:$($e1.EndsWith(' (deadline)')) n2=${n2}:$($e2.EndsWith(' (deadline)')) kc=$kc kr=$kr pc=$pc pgc=$($pgc -like '*kind=unanswered*')\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "kw=#KIND_READ_CUT_DEADLINE kg=0 pw=deadline pg=grant n1=4:True n2=4:False kc=DEADLINE kr=DEADLINE pc=DEADLINE pgc=True",
+                         "old: kw= (nothing), pw= (no cause), kc=TIMEOUT, kr=...kind=unanswered, pc=...kind=unanswered\n" + out)
+        self.assertFalse((d / "n.txt").exists(), "a pin past its grant created the name")
+
+    def test_r9_p14_a1_class_the_native_spec_read_and_census_name_a_deadline_cut(self) -> None:
+        """r9 (pass 14 A1 class, sibling sweep): the planning spec read (Read-PlanSpec), the supplementary re-read and the output census all ran on the native Bound with
+        -NotAfterUtc, whose TIMEOUT did not say which end ended it, so each caller judged the cut by reading the wall clock AGAIN: after a step back a full-cap read was the
+        usage refusal SPEC_READ_TIMEOUT (exit 2, or the supplementary SPEC_READ_TIMEOUT skip) instead of the deadline's fall-through (exit 3, DEADLINE_NEAR). The native read
+        and census now answer deadlineCut from the reading that cut them, and Read-PlanSpec keeps it with 10 minutes of room on its own clock. Controls: a cut by the
+        monotonic bound alone is not the deadline's, and a cap TIMEOUT stays SPEC_READ_TIMEOUT."""
+        d = self.case / "r9-class"
+        d.mkdir(parents=True)
+        spec = d / "spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            "$past = [DateTime]::UtcNow.AddSeconds(-1); $soon = [DateTime]::UtcNow.AddMilliseconds(400); $far = [DateTime]::UtcNow.AddHours(1); "
+            f"$r1 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $past; "
+            f"$r2 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -DelayMs 3000 -NotAfterUtc $soon; "
+            f"$r3 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0.3 -DelayMs 3000 -NotAfterUtc $far; "
+            f"$r4 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $far; "
+            f"$c1 = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -NotAfterUtc $past; "
+            f"$c2 = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 0 -NotAfterUtc $far; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-PlanSpec' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); $specReadCapSec = 120.0; $planDeadlineHit = $false; $TestSpecReadDelaySec = 0.0; "
+            "function Read-VenueLegSpecBytesWithin { [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null; identity = ''; deadlineCut = $script:cutNow } }; "
+            f"$script:cutNow = $true; $p1 = (Read-PlanSpec '{spec}').state; $script:cutNow = $false; $p2 = (Read-PlanSpec '{spec}').state; "
+            "\"r1=$($r1.state):$($r1.deadlineCut) r2=$($r2.state):$($r2.deadlineCut) r3=$($r3.state):$($r3.deadlineCut) r4=$($r4.state):$($r4.deadlineCut) "
+            "c1=$($c1.state):$($c1.deadlineCut) c2=$($c2.state):$($c2.deadlineCut) p1=$p1 p2=$p2\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "r1=TIMEOUT:True r2=TIMEOUT:True r3=TIMEOUT:False r4=OK:False c1=TIMEOUT:True c2=TIMEOUT:False p1=DEADLINE p2=TIMEOUT",
+                         "old: no deadlineCut on any answer (r1=TIMEOUT: ...), and p1=TIMEOUT (the usage refusal SPEC_READ_TIMEOUT)\n" + out)
+        # the supplementary re-read keeps a deadline cut as DEADLINE_NEAR under its full 30 s grant (static: its one TIMEOUT branch reads deadlineCut)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("if ($sBound -lt 30.0 -or [bool]$sRead.deadlineCut) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'", text)
+        self.assertIn("if ($gBound -lt 30.0 -or [bool]$og.deadlineCut -or", text)
+
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
         FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""
@@ -2040,9 +2154,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        # (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9, pass 14 A1 class: the re-test also hands back which end it saw, deadlineCut = Bound.WallCut)
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ deadlineCut = b\.WallCut; return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
-        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ deadlineCut = cutoff\.WallCut; return 2; \}")
 
     def test_r4_p6_a5_the_wait_re_samples_the_wall_clock_every_slice(self) -> None:
         """adversary pass 6 A5 (a5eb9774): LeftMs sampled UTC ONCE before one full Task.Wait, so a wall-clock step across -NotAfterUtc left the caller waiting for the

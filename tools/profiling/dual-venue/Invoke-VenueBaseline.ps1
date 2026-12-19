@@ -126,22 +126,29 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [da
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     $answered = $false
+    # r9 (the chain's pass 14 A1 / pass 11 A6, siblings :305/:315): deadlineCut = the wait ended on -NotAfterUtc, from the SAME clock reading that ended it, so a caller that
+    # reads the wall clock again later (stepped back) still sees the deadline's cut, never the cap's
+    $deadlineCut = $false
     while ($true) {
-        $left = [Math]::Min($Sec - $sw.Elapsed.TotalSeconds, $(if ($NotAfterUtc -eq [datetime]::MaxValue) { [double]::MaxValue } else { ($NotAfterUtc - [DateTime]::UtcNow).TotalSeconds }))
-        if ($left -le 0) { break }
+        $wallLeft = $(if ($NotAfterUtc -eq [datetime]::MaxValue) { [double]::MaxValue } else { ($NotAfterUtc - [DateTime]::UtcNow).TotalSeconds })
+        $left = [Math]::Min([double]($Sec - $sw.Elapsed.TotalSeconds), [double]$wallLeft)
+        if ($left -le 0) { $deadlineCut = ($wallLeft -le 0); break }
         if ($async.AsyncWaitHandle.WaitOne([int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0))))) { $answered = $true; break }
     }
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
     # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
-    if ($answered -and ($sw.Elapsed.TotalSeconds -gt $Sec -or ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc))) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "answered after the $Sec s cap or -NotAfterUtc" } }
+    if ($answered) {
+        $lateUtc = ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc)
+        if ($sw.Elapsed.TotalSeconds -gt $Sec -or $lateUtc) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = $lateUtc; value = $null; error = "answered after the $Sec s cap or -NotAfterUtc" } }
+    }
     if (-not $answered) {
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
-        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s" }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = $deadlineCut; value = $null; error = "no answer in $Sec s" }
     }
-    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
-    catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
+    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; deadlineCut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
+    catch { [pscustomobject]@{ ok = $false; timedOut = $false; deadlineCut = $false; value = $null; error = $_.Exception.Message } }
     finally { $ps.Dispose() }
 }
 
@@ -305,16 +312,21 @@ if ($tkSec -lt 1) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out 
 $tkRead = Invoke-Bounded {
     param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks)
     @(foreach ($b in $Backends) {
-        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { 'path=<deadline> kind=unanswered'; break }
+        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
         $tp = Join-Path $Dir "chain-$b.out.txt"
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
     }) -join "`n"
 } @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks) $tkSec $deadline
-if ([DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
+# r9 (the chain's pass 14 A1 siblings :308/:315/:318): a deadline cut SEEN by the worker ('#DEADLINE') or by the wait (deadlineCut) is the cap's stop, whatever the wall
+# clock reads now (one stepped back made it USAGE: a TRANSCRIPT_PATH_REFUSED path=<deadline>). pass 12 A5: a grant shorter than the 30 s cap was the room left before the
+# deadline (floored to whole seconds), so a wait that ran it out is the cap's stop too (BASELINE_CAP_EXCEEDED, exit 24), never a kind=unanswered USAGE refusal.
+$tkLines = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ })
+$tkCut = ([bool]$tkRead.deadlineCut -or ($tkLines -ccontains '#DEADLINE') -or (-not $tkRead.ok -and [bool]$tkRead.timedOut -and $tkSec -lt 30))
+if ($tkCut -or [DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
 if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
-$tkFirst = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ }) | Select-Object -First 1
+$tkFirst = $tkLines | Select-Object -First 1
 if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
 $hubStart = Get-HubLoad
 Out-Line "BASELINE_START venue=$Venue sourceCommit=$commit runDir=$RunDir deadlineUtc=$($deadline.ToString('o')) hubLoadStart=$($hubStart | ConvertTo-Json -Compress)"
