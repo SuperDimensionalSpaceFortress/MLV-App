@@ -1422,6 +1422,10 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     # statement assigned, arrays and hashtables of these (constant keys), a minus on a number, and + - * / of two constants of one kind (two strings: +
     # only; two numbers: / only by a nonzero constant). No trap and no begin / process block. Boundary: what the guard's body does once called is the
     # tooling's own code, which the capture runs from the same bytes.
+    # (r17, adversary r17 pass A2 on d03cff86, and r16 advisory A5 on cf62b0fa: a clean block runs after the end block, so it removed the guard the end block
+    # defined, or recorded an error, after this check had read only the end block; a runtime whose parser has no clean block has none to read)
+    $cleanBlock = if ($null -ne $scriptAst.PSObject.Properties['CleanBlock']) { $scriptAst.CleanBlock } else { $null }
+    if ($null -ne $cleanBlock) { return $false }
     if ($null -ne $scriptAst.BeginBlock -or $null -ne $scriptAst.ProcessBlock -or $null -eq $scriptAst.EndBlock -or @(foreach ($trap in @($scriptAst.EndBlock.Traps)) { if ($null -ne $trap) { $trap } }).Count -ne 0) { return $false }
     $fresh = [powershell]::Create()
     try { $knownNames = @($fresh.AddCommand('Get-Variable').Invoke() | ForEach-Object { [string]$_.Name }) } catch { $knownNames = @() } finally { $fresh.Dispose() }
@@ -1649,8 +1653,15 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # (227), as a guard that threw was before. The gate's load output stays out of the calls, as in the capture (r15, adversary r15 pass A1 on 600d8ea2).
         if ($scrubbedNames.Count -gt 0) {
             $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
+            # (r17, adversary r17 pass A1 on d03cff86: the capture also sets four variables of its own before its guard, so a guard reading them decided
+            # otherwise in a child that lacked them; they are mirrored value for value, $OutDir being this job's capture folder, and a drift pin test ties
+            # this list to the capture script's own pre-guard statements)
             $guardCommand = @(
                 '$ErrorActionPreference = ''Stop'''
+                '$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED = ''1'''
+                '$env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY = ''1'''
+                '$env:MLVAPP_INTERACTIVE_TRACE = ''1'''
+                ('$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = ''' + $captureOut.Replace("'", "''") + '''')
                 ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')
                 'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'
                 ('$null = . ''' + $scrubGuardPath.Replace("'", "''") + '''')
