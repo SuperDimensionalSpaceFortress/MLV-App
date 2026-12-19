@@ -4274,13 +4274,16 @@ function Test-EngineS2($Node, $Root) {
     # does not run, after the read or in a function never called leaves the read to an imported module's X: a module-bound script block
     # whose .Module reaches the module's session. The read name needs what the recipient needs (Test-DefinedBeforeIn): a definition
     # that is a direct statement of a named block enclosing the read and ends before it, and no function: drive write of the name.
-    if (-not (Test-DefinedBeforeIn $readName $Node)) { return $false }
+    $readDefinition = Get-DefinitionBefore $readName $Node
+    if ($null -eq $readDefinition) { return $false }
     $readWrites = Get-ProviderFunctionWrites $Root
     if ($readWrites.Contains('*') -or $readWrites.Contains($readName)) { return $false }
     # r18 (sol r18 pass 2 A1): a module imported from a script lands in the script's scope and replaces a function the file defined
     # (`function Probe { 7 }; Import-Module M -Force; Take ${function:Probe}` reads M's Probe, a module-bound block), and so may one a
-    # dot-sourced script imports or defines. Neither the read nor the recipient is proven in such a file.
-    if (Test-TreeMayImportModule $Root) { return $false }
+    # dot-sourced script imports or defines. An import is harmless only as a top-level statement that ends before the definition
+    # starts (it runs first, and the definition replaces what it imported); any other import or dot-source leaves S2 unproven. The
+    # recipient's definition is held to the same test (Test-EngineS2Walk).
+    if (-not (Test-ImportsPrecede $Root $readDefinition)) { return $false }
     # r17 (sol r17 pass 1 A2 sibling): the walk from a node depends only on the node and the tree (the recipient is read from the command the
     # walk reaches), so every node it passes is memoized per tree and n nested ${function:X} reads cost n links, not n(n+1)/2.
     if (-not $script:engineS2Memo.ContainsKey($Root)) { $script:engineS2Memo[$Root] = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
@@ -4292,24 +4295,49 @@ function Test-EngineS2($Node, $Root) {
 }
 $script:engineS2Memo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
-$script:treeMayImportModule = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:treeImportSites = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
-function Test-TreeMayImportModule($Root) {
-    # r18 (sol r18 pass 2 A1): $true when the tree holds a command that imports a module's functions into the caller's scope
-    # (Import-Module, ipmo, New-Module, nmo, Import-PSSession, ipsn, by name or through an alias the tree defines) or dot-sources anything
-    # but a script block literal (the sourced script runs in this scope). One walk per tree.
-    $known = $false
-    if ($script:treeMayImportModule.TryGetValue($Root, [ref]$known)) { return $known }
+function Get-TreeImportSites($Root) {
+    # r18 (sol r18 pass 2 A1): @{ nested; lastEnd } for the commands in the tree that import a module's functions into the caller's scope
+    # (Import-Module, ipmo, New-Module, nmo, Import-PSSession, ipsn, by name or through an alias the tree defines) or dot-source anything
+    # (the sourced script runs in this scope). nested: one of them is not a top-level statement of the file (`Import-Module ...` or
+    # `$x = Import-Module ...` directly in its body), so when it runs is not fixed by its place; lastEnd: the end offset of the last
+    # top-level one. One walk per tree.
+    $known = $null
+    if ($script:treeImportSites.TryGetValue($Root, [ref]$known)) { return $known }
     $importNames = @('import-module', 'ipmo', 'new-module', 'nmo', 'import-pssession', 'ipsn')
-    $answer = $false
+    $sites = @{ nested = $false; lastEnd = -1 }
     foreach ($command in @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
         $script:scanCost.treeWalkWork++
-        if ($command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot -and $command.CommandElements.Count -gt 0 -and
-            $command.CommandElements[0] -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $answer = $true; break }
-        if (@(Get-ResolvedCommandNames $command | Where-Object { $importNames -contains $_ }).Count -gt 0) { $answer = $true; break }
+        $dotSourced = $command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot
+        if (-not $dotSourced -and @(Get-ResolvedCommandNames $command | Where-Object { $importNames -contains $_ }).Count -eq 0) { continue }
+        $statement = $command.Parent
+        if ($statement -is [System.Management.Automation.Language.PipelineAst] -and $statement.Parent -is [System.Management.Automation.Language.AssignmentStatementAst]) { $statement = $statement.Parent }
+        $topLevel = $null -ne $statement -and $statement.Parent -is [System.Management.Automation.Language.NamedBlockAst] -and [object]::ReferenceEquals($statement.Parent.Parent, $Root)
+        if (-not $topLevel) { $sites.nested = $true; break }
+        if ($command.Extent.EndOffset -gt $sites.lastEnd) { $sites.lastEnd = $command.Extent.EndOffset }
     }
-    $script:treeMayImportModule[$Root] = $answer
-    return $answer
+    $script:treeImportSites[$Root] = $sites
+    return $sites
+}
+
+function Test-ImportsPrecede($Root, $Definition) {
+    # r18 (sol r18 pass 2 A1): $true when no import or dot-source in the tree can replace $Definition: each is a top-level statement that
+    # ends before the definition starts (Get-TreeImportSites).
+    $sites = Get-TreeImportSites $Root
+    return (-not $sites.nested -and $sites.lastEnd -le $Definition.Extent.StartOffset)
+}
+
+function Get-DefinitionBefore([string]$Bare, $At) {
+    # The definition Test-DefinedBeforeIn proves, or $null. r18 (sol r18 pass 2 A1): the caller also holds imports to it.
+    $definitions = $null
+    if (-not (Get-NamedBlockFunctionDefinitions (Get-TreeTop $At)).TryGetValue($Bare, [ref]$definitions)) { return $null }
+    if ($definitions.Count -gt $script:routeInfixLimit) { return $null }
+    foreach ($definition in $definitions) {
+        $script:scanCost.treeWalkWork++
+        if ($definition.Extent.EndOffset -le $At.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $At)) { return $definition }
+    }
+    return $null
 }
 
 function Test-DefinedBeforeIn([string]$Bare, $At) {
@@ -4361,8 +4389,9 @@ function Test-EngineS2Walk($Start, $Root, $defined, $Memo, $Visited) {
             # walking the call's ancestors: a definition counts when it ends before the call and its named block encloses the call (by
             # extent), so n S2 reads nested n blocks deep cost one comparison per definition of the recipient's name, not n links each.
             # Past $script:routeInfixLimit direct definitions of one name the recipient is not proven (fail closed).
-            # r18 (sol r18 pass 1 A1 sibling): shared with the read name (Test-DefinedBeforeIn).
-            if (-not (Test-DefinedBeforeIn $bare $parent)) { return $false }
+            # r18 (sol r18 pass 1 A1 sibling): shared with the read name (Get-DefinitionBefore); pass 2 A1: no import may replace it.
+            $recipientDefinition = Get-DefinitionBefore $bare $parent
+            if ($null -eq $recipientDefinition -or -not (Test-ImportsPrecede (Get-TreeTop $parent) $recipientDefinition)) { return $false }
             # r11 (sol r10 pass 12 A1): a recipient the file writes, renames, removes or clears through the function: drive (or a function:
             # write the scan cannot read, '*') may not be the file's own function when the call runs: the stock command may receive it.
             $writes = Get-ProviderFunctionWrites $Root
