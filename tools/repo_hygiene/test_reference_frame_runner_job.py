@@ -477,6 +477,8 @@ class GeneratorTests(_GeneratorCase):
                  ("guard-call-inside-a-capture-function", capture_text.replace(loop_text, loop_text + newline +
                   "function Test-CaptureAgain { Test-GuiSmokeParentEnvironment }"), True),
                  ("next-statement-a-function-definition", capture_text.replace(newline + after, newline + "function Get-CaptureNothing { }" + newline + after), True),
+                 # r19: the guard statement's own lines hold the breakpoint that hands the guard the inherited values, so no earlier statement may share them
+                 ("previous-statement-on-the-guard-line", capture_text.replace(loop_head, "$null = 1; " + loop_head), True),
                  ("control-guard-loop-in-a-block", capture_text.replace(loop_text, "if ($true) {" + newline + loop_text + newline + "}"), False),
                  ("control-committed", capture_text, False))
         for label, capture, refused in cases:
@@ -3099,15 +3101,17 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         path.write_text(json.dumps(manifest), encoding="utf-8")
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def job_for_this_agent(self, manifest_sha: str, name: str, clip_id: str = CLIP_ID, generator_args: tuple[str, ...] = ()) -> Path:
+    def job_for_this_agent(self, manifest_sha: str, name: str, clip_id: str = CLIP_ID, generator_args: tuple[str, ...] = (),
+                           tools_repo: Path | None = None) -> Path:
         """The emitted job for this test's own agent root, written to `<name>.job.ps1`.
 
         The generator is a pure function of (commit, manifest sha, clip) plus the agent root it bakes into ONE line, `$AgentRoot = '...'`. Every
         test here wants the same job on a different throwaway root, so the generator is launched once per distinct (manifest sha, clip) per class
         -- with an -AgentRoot of its own, so its substitution and allowlist are exercised for real -- and each test re-points that single line at
         its own root. The swap asserts the anchor is unique, so a generator that moved or doubled the line fails loudly here."""
+        # tools_repo: a clone whose HEAD is the tooling commit the generator bundles (r19: a capture the generator itself reads, not a bundle swapped after it)
         cache = type(self)._emission_by_inputs
-        key = (manifest_sha, clip_id, generator_args)
+        key = (manifest_sha, clip_id, generator_args, str(tools_repo or ""))
         if key not in cache:
             template_root = self.tmp / f"agent-template-{len(cache)}"
             template_root.mkdir()
@@ -3116,7 +3120,7 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
             # so an 'on' template takes the table's root by default and the swap below re-points the one line, exactly as it does for an 'off' template.
             root_args = () if ("-GpuPlaybackRecon", "on") == tuple(generator_args[:2]) else ("-AgentRoot", str(template_root))
             gen = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(GENERATOR),
-                        "-SourceCommit", self.head, "-BuildManifestSha256", manifest_sha, "-ClipId", clip_id, "-RepoRoot", str(self.repo),
+                        "-SourceCommit", self.head, "-BuildManifestSha256", manifest_sha, "-ClipId", clip_id, "-RepoRoot", str(tools_repo or self.repo),
                         "-OutFile", str(out), *root_args, *generator_args])
             self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
             cache[key] = out.read_text(encoding="utf-8")
@@ -3225,7 +3229,8 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
     def run_stand_in_capture(self, name: str, edit: tuple[str, str] | None = None,
                              more_edits: tuple[tuple[str, str], ...] = (), generator_args: tuple[str, ...] = (),
                              env_probe: Path | None = None, app_log_extra: str = "",
-                             inherited_env: dict[str, str] | None = None) -> tuple[subprocess.CompletedProcess, Path, Path, str, Path, str]:
+                             inherited_env: dict[str, str] | None = None,
+                             tools_repo: Path | None = None) -> tuple[subprocess.CompletedProcess, Path, Path, str, Path, str]:
         """The emitted job run end to end against a stand-in app; returns (ran, outbox, part, part sha256, the app's argv file, the path marker).
         inherited_env is added to the environment the JOB is launched with (the venue agent's ambient environment)."""
         marker = "OWNERREALPATHMARKERq7z3"
@@ -3235,7 +3240,7 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         part_bytes = part.read_bytes()
         part_sha = hashlib.sha256(part_bytes).hexdigest()
         sha = self.stage_build()
-        gen_out = self.job_for_this_agent(sha, name, generator_args=generator_args)
+        gen_out = self.job_for_this_agent(sha, name, generator_args=generator_args, tools_repo=tools_repo)
         app_dir = self.tmp / "stand-in-app"
         app_dir.mkdir(exist_ok=True)
         log_template = app_dir / "app.log.template"
@@ -3991,6 +3996,83 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                     result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
                     self.assertEqual(result["steps"].get("capture"), expected, f"{label}: result.json does not record the capture's own code: {result}")
                     self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+
+    def tools_repo_with_capture_line(self, label: str, line: str) -> Path:
+        """A clone whose HEAD (the tooling commit the generator bundles and reads) carries the committed capture with `line` added right before its gate
+        dot-source, so before its guard: the generator judges THAT capture, as it would for such a tooling commit on a venue."""
+        clone = self.tmp / f"tools-{label}"
+        self.clone_fixture_repo(clone, self.head)
+        rel = "tools/profiling/capture-reference-frame.ps1"
+        text = (clone / rel).read_bytes().decode("utf-8")
+        load = ". (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')"
+        self.assertEqual(text.count(load), 1, "capture gate-load anchor vanished")
+        newline = "\r\n" if "\r\n" in text else "\n"
+        (clone / rel).write_bytes(text.replace(load, line + newline + load).encode("utf-8"))
+        subprocess.run(["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-a", "-m", label], check=True)
+        return clone
+
+    def run_pre_guard_case(self, label: str, line: str, inherited: dict[str, str]) -> tuple[subprocess.CompletedProcess, str, Path, Path, Path]:
+        """One off job end to end, generated from a tooling commit whose capture runs `line` before its guard, with `inherited` in the venue's
+        environment; returns (ran, the capture's stdout, the app's env probe, the app's argv file, the published folder)."""
+        self.agent = self.tmp / f"agent-pre-guard-{label}"
+        (self.agent / "cache").mkdir(parents=True)
+        (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+        probe = self.tmp / f"pre-guard-{label}-env.txt"
+        ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"pre-guard-{label}", env_probe=probe, inherited_env=inherited,
+                                                                              tools_repo=self.tools_repo_with_capture_line(label, line))
+        captured = pub / "capture-stdout.txt"
+        return ran, (captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"), probe, args_file, pub
+
+    def test_what_the_capture_does_with_an_inherited_name_before_its_guard_decides_nothing_the_app_inherits(self) -> None:
+        # r19, adversary r19 pass A1 and A2 on d83e92e5, their own inputs and their class: the r18 scrub kept every MLVAPP_* name the generator read the
+        # capture as writing BY NAME, a static guess. A1: a mere READ of 'env:MLVAPP_PLAYBACK_SCALE_FACTOR' counted as a write, so the inherited scale factor
+        # was kept for the app. A2: a write the scan missed ([Environment]::SetEnvironmentVariable('MLVAPP_PLAYBACK_SCALE_FACTOR', '2')) was removed when the
+        # value it wrote equalled the inherited one, and kept when nothing was inherited. Sibling: a pre-guard copy of an inherited value into a name the
+        # capture writes ($env:MLVAPP_TEST_COPY) carried the ambient value to the app under another name. Control: a capture that removes an inherited
+        # name before its guard leaves it removed (its guard never sees it, so the request it accepts runs).
+        scale = "MLVAPP_PLAYBACK_SCALE_FACTOR"
+        cases = (("a1-d83e92e5-read-only", f"$null = Get-Item -LiteralPath 'env:{scale}' -ErrorAction SilentlyContinue", {scale: "2"}, 0, {scale: None}),
+                 ("a2-d83e92e5-literal-setter-inherited-equal", f"[Environment]::SetEnvironmentVariable('{scale}', '2')", {scale: "2"}, 0, {scale: "2"}),
+                 ("control-a2-literal-setter-nothing-inherited", f"[Environment]::SetEnvironmentVariable('{scale}', '2')", {"MLVAPP_TEST_LABEL": "idle"}, 0, {scale: "2"}),
+                 ("sibling-pre-guard-copy-of-an-inherited-value", "$env:MLVAPP_TEST_COPY = [string]$env:MLVAPP_SOME_FUTURE_KNOB",
+                  {"MLVAPP_SOME_FUTURE_KNOB": "ambient-sentinel"}, 0, {"MLVAPP_SOME_FUTURE_KNOB": None}),
+                 ("control-pre-guard-removal-stays-removed", "Remove-Item -LiteralPath 'env:MLVAPP_PLAY_PACE_MODE' -ErrorAction SilentlyContinue",
+                  {"MLVAPP_PLAY_PACE_MODE": "0"}, 0, {"MLVAPP_PLAY_PACE_MODE": None}))
+        for label, line, inherited, expected_rc, expected_env in cases:
+            with self.subTest(label=label):
+                ran, said, probe, args_file, _pub = self.run_pre_guard_case(label, line, inherited)
+                self.assertEqual(ran.returncode, expected_rc, f"adversary r19 on d83e92e5 ({label}): " + ran.stdout + ran.stderr + said)
+                self.assertTrue(args_file.exists(), f"{label}: the capture did not launch the app")
+                env = self.probed_env(probe)
+                for name, value in expected_env.items():
+                    self.assertEqual(env.get(name), value, f"adversary r19 on d83e92e5 ({label}): {name} reached the app as {env.get(name)!r}: {env}")
+                self.assertNotIn("ambient-sentinel", json.dumps(env), f"{label}: an inherited value reached the app under some name: {env}")
+
+    def test_a_process_the_capture_starts_before_its_guard_is_its_own_and_inherits_no_ambient_value(self) -> None:
+        # r19, adversary r19 pass A3 on d83e92e5, its own input and its class: the r18 Start-Process breakpoint refused (231, then the job's 199) ANY
+        # Start-Process before the scrub, so a capture that runs a version probe before its guard and then exits 42 itself lost its own code and output.
+        # Sibling: the same probe followed by the normal capture (the app runs, exit 0). Before its guard the capture now holds no inherited value at all,
+        # so a process it starts there needs no refusal: the probe below records the MLVAPP_* environment it was started with, and no ambient value is in it.
+        child_env = self.tmp / "pre-guard-probe-child-env.txt"
+        probe_line = "Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList '-Version' -NoNewWindow -Wait"
+        record_line = f"Start-Process -FilePath $env:ComSpec -ArgumentList '/c', 'set MLVAPP_ > \"{child_env}\"' -NoNewWindow -Wait"
+        cases = (("a3-d83e92e5-probe-then-own-exit", probe_line + "; Write-Output 'CAPTURE: REFUSED - PRE_GUARD_PROBE'; exit 42", 42),
+                 ("sibling-probe-then-capture", probe_line + "; " + record_line, 0))
+        for label, line, expected in cases:
+            with self.subTest(label=label):
+                ran, said, _probe, args_file, pub = self.run_pre_guard_case(label, line, {"MLVAPP_SOME_FUTURE_KNOB": "ambient-sentinel"})
+                self.assertEqual(ran.returncode, expected, f"adversary r19 A3 on d83e92e5 ({label}): " + ran.stdout + ran.stderr + said)
+                self.assertNotIn("REFERENCE_FRAME_SCRUB_NOT_DONE_BEFORE_LAUNCH", said, f"{label}: a pre-guard process was refused")
+                result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+                self.assertEqual(result["steps"].get("capture"), expected, f"{label}: result.json does not record the capture's own code: {result}")
+                if expected == 42:
+                    self.assertIn("CAPTURE: REFUSED - PRE_GUARD_PROBE", said, f"{label}: the capture's own output was lost")
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertTrue(args_file.exists(), f"{label}: the capture did not launch the app")
+                    recorded = child_env.read_text(encoding="utf-8", errors="replace") if child_env.exists() else "<not recorded>"
+                    self.assertTrue(child_env.exists(), f"{label}: the pre-guard child did not run")
+                    self.assertNotIn("ambient-sentinel", recorded, f"{label}: a process started before the guard inherited an ambient value: {recorded}")
 
     def guard_swap(self, anchor: str, replacement: str) -> tuple[str, str]:
         """capture_swap for the bundle's gui-smoke-length-gate.ps1 (the guard the off job dot-sources): the stand-in for a tooling commit whose guard differs."""
