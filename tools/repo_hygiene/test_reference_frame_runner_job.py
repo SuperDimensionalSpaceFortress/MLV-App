@@ -348,6 +348,44 @@ class GeneratorTests(_GeneratorCase):
                     self.assertEqual(proc.returncode, 0, f"{label}: a guard the job's call binds to was refused: " + proc.stdout + proc.stderr)
                     self.assertTrue(out.exists())
 
+    def test_a_gate_script_whose_load_or_no_argument_guard_call_fails_is_refused(self) -> None:
+        # r16, adversary r15 pass A1 and A2 on 0387711e, their own inputs: an off job dot-sources the bundle's gui-smoke-length-gate.ps1 and calls the guard
+        # with no argument and then with -Environment. A1: an -Environment default that does not convert to [hashtable] ('not-a-table') passed generation
+        # and failed the no-argument call (227 on the venue). A2: a script-level param block with a bad default, or a #Requires line, passed (only the
+        # function's own parameters were judged) and the dot-source threw (227). Both are refused at generation, typed, with no job written; the
+        # differential CaptureScriptParameterCheckTests.test_the_guard_check_never_admits_a_gate_script_the_jobs_load_and_two_calls_refuse covers the class.
+        clone = self.tmp / "parentguard-load-repo"
+        self.clone_fixture_repo(clone, self.head)
+        gate_rel = "tools/profiling/gui-smoke-length-gate.ps1"
+        gate_text = (clone / gate_rel).read_bytes().decode("utf-8")
+        declaration = "    param([hashtable]$Environment = $null)\n"
+        newline = "\r\n" if declaration.replace("\n", "\r\n") in gate_text else "\n"
+        anchor = declaration.replace("\n", newline)
+        self.assertEqual(gate_text.count(anchor), 1, "guard declaration anchor vanished")
+
+        def with_param(replacement: str) -> str:
+            return gate_text.replace(anchor, "    param(" + replacement + ")" + newline)
+        cases = (("a1-0387711e-environment-default-not-a-table", with_param("[hashtable]$Environment = 'not-a-table'"), True),
+                 ("a1-environment-default-number", with_param("[hashtable]$Environment = 5"), True),
+                 ("a1-environment-default-code", with_param("[hashtable]$Environment = (Get-Date)"), True),
+                 ("control-a1-environment-no-default", with_param("[hashtable]$Environment"), False),
+                 ("control-a1-environment-empty-table-default", with_param("[hashtable]$Environment = @{}"), False),
+                 ("a2-0387711e-script-param-bad-default", "param([int]$GateLoadBudget = 'not-an-int')" + newline + gate_text, True),
+                 ("a2-0387711e-requires-version", "#Requires -Version 99.0" + newline + gate_text, True),
+                 ("a2-using-namespace", "using namespace System.Text" + newline + gate_text, True),
+                 ("a2-class", gate_text + newline + "class GateHelper { [int]$Value }" + newline, True),
+                 ("control-a2-leading-comment", "# a leading comment, no directive" + newline + gate_text, False))
+        for label, gate, refused in cases:
+            with self.subTest(label=label):
+                self.assertNotEqual(gate, gate_text, f"{label}: mutation anchor vanished")
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, gate.encode("utf-8"), f"parentguard-load-{label}", extra=("-GpuPlaybackRecon", "off"))
+                if refused:
+                    self.refused(proc, "REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD")
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{label}: a gate script the job loads and calls was refused: " + proc.stdout + proc.stderr)
+                    self.assertTrue(out.exists())
+
     @staticmethod
     def _spec_text(pristine: str, mutate, raw: dict[str, str] | None = None) -> bytes:
         """The committed spec with `mutate(spec, profile, clip)` applied, then each sentinel JSON fragment in `raw` swapped for raw text (a
@@ -1082,6 +1120,60 @@ class GeneratorTests(_GeneratorCase):
                 else:
                     self.assertIn("OK=False REASON=ADMISSION_SOURCE_DIRTY ", proc.stdout,
                                   f"adversary r11 pass-2 A4 ({label}): a CRLF edit of a -text source was admitted: " + proc.stdout + proc.stderr)
+
+    def test_a_committed_attributes_layer_that_disappears_after_its_check_is_still_dirty(self) -> None:
+        # r16, adversary r15 pass A5 on 600d8ea2, its own input: the LF consent under `<consent> -text` as the sole root .gitattributes row, that blob
+        # loose, core.autocrlf=true, no info/attributes, and a CRLF working consent. The loose blob disappears after its `cat-file -e` passed and before
+        # check-attr runs: git reads a layer it lacks as absent (no -text), so autocrlf hashed the CRLF bytes to the LF blob and the edit was admitted. Every
+        # committed layer is now checked again after the hash, as info/attributes is. A seam in the module's own scope wraps Invoke-DvGit and deletes the
+        # blob when the info/attributes path is read (the first git after the layer loop). Controls: with no deletion the CRLF edit is dirty and the LF
+        # copy is admitted. The callers (Resolve-DvAdmissionSources, so the generator and Invoke-VenueLeg.ps1) read through this one function.
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        dv = "tools/profiling/dual-venue"
+        consent_rel = f"{dv}/venue-clip-consent.json"
+        module = ROOT / "tools" / "profiling" / "dual-venue" / "DualVenueRunner.psm1"
+        for label, crlf, delete, admitted in (("adversary-600d8ea2-A5-layer-gone-after-its-check", True, True, False),
+                                              ("control-no-deletion-crlf-edit", True, False, False),
+                                              ("control-no-deletion-lf-copy", False, False, True)):
+            with self.subTest(label=label):
+                repo = self.tmp / f"layer-gone-{label}"
+                self.clone_fixture_repo(repo, self.head)
+
+                def git(*args: str) -> bytes:
+                    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                                          check=True, capture_output=True, env=env).stdout
+                git("config", "core.autocrlf", "false")
+                git("config", "core.safecrlf", "false")
+                target = repo / dv / "venue-clip-consent.json"
+                lf = target.read_bytes().replace(b"\r\n", b"\n")
+                target.write_bytes(lf)
+                (repo / ".gitattributes").write_bytes(f"{consent_rel} -text\n".encode("ascii"))
+                git("commit", "-q", "-m", "A", "--", ".gitattributes", consent_rel)
+                git("config", "core.autocrlf", "true")
+                blob = git("rev-parse", "HEAD:.gitattributes").decode().strip()
+                loose = repo / ".git" / "objects" / blob[:2] / blob[2:]
+                self.assertTrue(loose.is_file(), "premise: the committed root .gitattributes blob is loose")
+                if crlf:
+                    target.write_bytes(lf.replace(b"\n", b"\r\n"))
+                command = (f"$repo = {_q(str(repo))}; $m = Import-Module {_q(str(module))} -Force -PassThru; "
+                           f"& $m {{ $script:origGit = ${{function:Invoke-DvGit}}; $script:deleted = $false; $script:loose = {_q(str(loose) if delete else '')}; "
+                           "function script:Invoke-DvGit { param([string]$RepoRoot, [string[]]$GitArgs, [hashtable]$Environment = @{}) "
+                           "if (($GitArgs -ccontains '--git-path') -and $script:loose.Length -gt 0 -and -not $script:deleted) { "
+                           "Remove-Item -LiteralPath $script:loose -Force; $script:deleted = $true }; "
+                           "if ($Environment.Count -gt 0) { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs -Environment $Environment } else { & $script:origGit -RepoRoot $RepoRoot -GitArgs $GitArgs } } }; "
+                           f"$r = Get-DvCommittedFile -RepoRoot $repo -RelativePath '{consent_rel}'; $deleted = & $m {{ $script:deleted }}; "
+                           "Write-Output \"OK=$($r.ok) REASON=$($r.reason) DELETED=$deleted\"")
+                proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f" DELETED={delete}", proc.stdout, "premise: the seam deleted the layer blob (or, in a control, did not): " + proc.stdout + proc.stderr)
+                if delete:
+                    gone = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", blob], capture_output=True, env=env).returncode
+                    self.assertNotEqual(gone, 0, "premise: the layer blob is no longer in the object store")
+                if admitted:
+                    self.assertIn("OK=True ", proc.stdout, f"{label}: an unchanged copy was refused: " + proc.stdout + proc.stderr)
+                else:
+                    self.assertIn("OK=False REASON=ADMISSION_SOURCE_DIRTY ", proc.stdout,
+                                  f"adversary r15 pass A5 ({label}): a CRLF edit of a -text source was admitted: " + proc.stdout + proc.stderr)
 
     def test_an_output_folder_that_cannot_be_created_is_the_typed_refusal(self) -> None:
         # adversary r10 pass A4 on d3253915, its second (deterministic) input: -OutFile '<tmp>\occupied\reference.job.ps1' where 'occupied' is an existing
@@ -4336,6 +4428,21 @@ foreach ($case in @([IO.File]::ReadAllText($InputPath) | ConvertFrom-Json)) {
             $bound = (-not $oracle.HadErrors) -and (@($out | ForEach-Object { [string]$_ }) -contains 'BOUND')
         } catch { $bound = $false } finally { $oracle.Dispose() }
         $results.Add([ordered]@{ bound = [bool]$bound })
+    } elseif ($Call -ceq 'Test-ReferenceFrameParentEnvironmentGuard') {
+        $results.Add([ordered]@{ ok = [bool](Test-ReferenceFrameParentEnvironmentGuard -Text ([Text.Encoding]::UTF8.GetString($bytes))) })
+    } elseif ($Call -ceq 'GuardLoadOracle') {
+        # the exact oracle for the gate script an off job loads (r16, adversary r15 pass A1 and A2 on 0387711e): the script is DOT-SOURCED in a runspace of its
+        # own and the guard is called as the job calls it, with no argument and then with a one-entry table; it loaded and bound iff both calls returned
+        $oracleScript = Join-Path ([IO.Path]::GetDirectoryName($OutputPath)) "guard-oracle-$($results.Count).ps1"
+        [IO.File]::WriteAllBytes($oracleScript, $bytes)
+        $bound = $false
+        $oracle = [powershell]::Create()
+        try {
+            [void]$oracle.AddScript("`$null = . '$($oracleScript.Replace("'", "''"))'; `$first = Test-GuiSmokeParentEnvironment; `$second = Test-GuiSmokeParentEnvironment -Environment @{ A = '0' }; if (`$null -ne `$first -and `$null -ne `$second) { 'BOUND' }")
+            $out = $oracle.Invoke()
+            $bound = (-not $oracle.HadErrors) -and (@($out | ForEach-Object { [string]$_ }) -contains 'BOUND')
+        } catch { $bound = $false } finally { $oracle.Dispose() }
+        $results.Add([ordered]@{ bound = [bool]$bound })
     } else {
         # a type accelerator registered in THIS process only (adversary pass-12 A3 on 5f2bb0c2): the venue's fresh pwsh never has it
         if ($null -ne $case.PSObject.Properties['accelerators']) {
@@ -4848,6 +4955,46 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         # not vacuous: the check admits the ordinary declarations, and binding refuses some of the generated ones
         self.assertGreaterEqual(sum(1 for c in checked if c["ok"]), 20, "the check admits almost nothing: the soundness half proves little")
         self.assertGreater(sum(1 for b in bound if not b["bound"]), 0, "binding refused nothing: the oracle cannot tell the check's mistakes")
+
+    def test_the_guard_check_never_admits_a_gate_script_the_jobs_load_and_two_calls_refuse(self) -> None:
+        # Differential (FIX-ROUND-CLASS-SWEEP-1 item 4) for r16, adversary r15 pass A1 and A2 on 0387711e: the exact oracle is PowerShell itself, loading
+        # the gate script as an off job does (dot-sourced) and calling the guard as the job does (no argument, then -Environment with a one-entry table).
+        # Generated: every default of -Environment (in a param() block and in the function-name form), every (type, default) of a script-level parameter,
+        # and the #Requires / using / class lines a script can carry. The check may refuse a script that loads (it is conservative); it must never admit
+        # one that does not. A1 was the -Environment default the no-argument call binds; A2 was the enclosing script, whose load the check never judged.
+        guard_body = " [pscustomobject]@{ verdict = 'OK'; option = ''; message = 'OK' } }\n"
+        defaults = ["", " = 'false'", " = 'abc'", " = ''", " = 5", " = -5", " = 1.5", " = $true", " = $false", " = $null", " = @{}", " = @{ A = 1 }",
+                    " = (Get-Date)", " = @()", " = [ordered]@{}"]
+        scripts = [(f"param-block environment{d}", "function Test-GuiSmokeParentEnvironment {\n    param([hashtable]$Environment" + d + ")\n" + guard_body) for d in defaults]
+        scripts += [(f"function-form environment{d}", "function Test-GuiSmokeParentEnvironment([hashtable]$Environment" + d + ") {" + guard_body) for d in defaults]
+        guard = "function Test-GuiSmokeParentEnvironment {\n    param([hashtable]$Environment = $null)\n" + guard_body
+        for type_ in ("", "[string]", "[int]", "[bool]", "[hashtable]"):
+            scripts += [(f"script-param {type_}$GateLoadBudget{d}", f"param({type_}$GateLoadBudget{d})\n" + guard) for d in defaults]
+        scripts += [("script-cmdletbinding-empty-param", "[CmdletBinding()]\nparam()\n" + guard),
+                    ("adversary-A2-requires-version", "#Requires -Version 99.0\n" + guard),
+                    ("requires-module", "#Requires -Modules NoSuchModuleAnywhere\n" + guard),
+                    ("requires-edition", "#Requires -PSEdition Desktop\n" + guard),
+                    ("using-namespace", "using namespace System.Text\n" + guard),
+                    ("using-module", "using module NoSuchModuleAnywhere\n" + guard),
+                    ("class-of-an-unknown-type", "class GateHelper { [NoSuchTypeAnywhere]$Value }\n" + guard),
+                    ("class", "class GateHelper { [int]$Value }\n" + guard),
+                    ("plain-comment", "# Requires -Version 99.0 (prose, not a directive)\n" + guard),
+                    ("committed", (ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1").read_bytes().decode("utf-8"))]
+        payloads = [{"b64": base64.b64encode(text.encode("utf-8")).decode("ascii")} for _, text in scripts]
+        functions = "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters,Test-ReferenceFrameParentEnvironmentGuard"
+        checked = _run_generator_functions(self.tmp, functions, "Test-ReferenceFrameParentEnvironmentGuard", payloads)
+        loaded = _run_generator_functions(self.tmp, functions, "GuardLoadOracle", payloads)
+        self.assertEqual((len(checked), len(loaded)), (len(scripts), len(scripts)))
+        admitted_but_unloadable = [label for (label, _), c, b in zip(scripts, checked, loaded) if c["ok"] and not b["bound"]]
+        self.maxDiff = None
+        self.assertEqual(admitted_but_unloadable, [], "the guard check admits gate scripts the off job cannot load or whose guard it cannot call")
+        # not vacuous: the oracle loads the ordinary forms and the check admits them, and the oracle refuses some generated scripts
+        verdicts = {label: (c["ok"], b["bound"]) for (label, _), c, b in zip(scripts, checked, loaded)}
+        for label in ("param-block environment", "param-block environment = $null", "param-block environment = @{}", "function-form environment = $null",
+                      "plain-comment", "committed"):
+            with self.subTest(control=label):
+                self.assertEqual(verdicts[label], (True, True), f"{label}: a gate script the job loads and calls was refused (or the oracle could not load it)")
+        self.assertGreater(sum(1 for b in loaded if not b["bound"]), 10, "the oracle refused almost nothing: it cannot tell the check's mistakes")
 
 
 # HUB-VM-NO-LOCAL-PLAYBACK-1: CaptureScriptGateProfileArgumentTests runs the real capture script against a stand-in exe that is never launched.
