@@ -4525,6 +4525,24 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
 
+    def test_foreign_job_admit_r14_adv28_a1_each_stop_field_is_a_value_stop_quiet_lease_writes(self) -> None:
+        # adversary-587b9786.json A1: releaseRc "" beside wrapperRc "" passed the pair rule (both strings) and typed FOREIGN_JOB_IN_LEASE ahead of the genuine closed line.
+        # Stop-QuietLease writes wrapperRc as [string] of the exited wrapper's Int32 ExitCode or "still-running", and releaseRc as "not-needed", the [string] of the
+        # release call's Int32 exit code, or "not-done (<why>)". Any other text is no writer's line, so the genuine line after it answers.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        genuine = ln("closed", f"job=lease-batch-close-20261218T070500Z-lb{tok}", slot=1, held="1:123")
+        oj = ("other-job", "job=render-fresh")
+        bad = {
+            "a1_input_empty_pair": ("", ""), "a1_release_empty": ("", "0"), "a1_wrapper_empty": ("0", ""), "a1_release_word": ("ok", "0"),
+            "a1_release_padded": ("0 ", "0"), "a1_release_000": ("000", "0"), "a1_release_overflow": ("2147483648", "0"), "a1_release_not_done_bare": ("not-done", "0"),
+            "a1_wrapper_word": ("0", "running"), "a1_wrapper_000": ("0", "000"), "a1_wrapper_overflow": ("0", "2147483648"), "a1_wrapper_case": ("0", "Still-Running"),
+        }
+        good = {"ok_a1_zero": ("0", "0"), "ok_a1_release_failed": ("1", "-1"), "ok_a1_not_done": ("not-done (did not return within 30 s)", "still-running"),
+                "ok_a1_release_still_running": ("0", "still-running"), "ok_a1_not_needed": ("not-needed", "3")}
+        files = {k: [ln(*oj, slot=1, held="1:123", releaseRc=v[0], wrapperRc=v[1]), genuine] for k, v in {**bad, **good}.items()}
+        self.assertEqual(self._r12_scan_classes(files), {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in files})
+
     def test_foreign_job_admit_r14_adv27_a2_the_slot_held_rule_matches_an_exact_oracle(self) -> None:
         # differential (FIX-ROUND-CLASS-SWEEP-1 item 4: A2 reads two numbers from text): generated slot / held pairs against a Python oracle of the writer
         # (ConvertFrom-QuietLeaseActiveLine: held "<d+>:<d+>", each part an Int32 in value, leading zeros kept; slot the [int] of the first part)
