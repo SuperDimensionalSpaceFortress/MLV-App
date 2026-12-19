@@ -75,10 +75,12 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     # r4 (master merge of AGENT-TIMESTAMP-PARSE-TZ-1): Invoke-AdoptStartedJob now reads the marker's startedUtc through this helper
     'ConvertTo-UtcDateTime',
     # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob calls it for the heat rule it publishes
-    'Get-AgentHeatRule',
-    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r2 (pass 3 notes): Complete-HeavySlotCli now bounds its wait on this helper, read through the function drive
-    'Get-AgentMonotonicTicks')
+    'Get-AgentHeatRule')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
+# HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r2 (pass 3 notes): Complete-HeavySlotCli bounds its wait on this helper, read through the function drive.
+# Lifted when present (r2 pass 1 A2), so a base agent, which waits on Get-Date and lacks it, still reaches every behavioural case.
+$monoTicksFn = Find-Function 'Get-AgentMonotonicTicks'
+if ($null -ne $monoTicksFn) { . ([scriptblock]::Create($monoTicksFn.Extent.Text)) }
 # The function under change: lifted when present, so a base agent runs every behavioural case and fails each on behaviour.
 $classifyFn = Find-Function 'Get-GateExemptClass'
 if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) }
