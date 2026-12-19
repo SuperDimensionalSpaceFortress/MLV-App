@@ -596,6 +596,13 @@ $nRef = [int](Pick $env:FAKE_LEG_REFUSALS $k '0')
 if ($nRef -gt 0) { $res.admission['leaseRefusals'] = @(1..$nRef | ForEach-Object { [ordered]@{ reason = 'refused'; rc = 75; why = 'quiet lease cooldown' } }) }
 $stop = Pick $env:FAKE_LEG_STOPS $k 'none'
 if ($stop -ne 'none') { $res.exitCode = 124; $res.admission['slotContinuity'] = 'lost'; $res.admission['leaseStop'] = [ordered]@{ reason = $stop; why = 'fake' } }
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-f3ceeda6.json A4): the stop as the agent's Invoke-QueuedJob writes it (Get-LeaseBatchJobStop's why for its reason,
+# stoppedUtc, guardSec 10, exit 124). FAKE_LEG_STOP_WHY / FAKE_LEG_STOP_GUARD / FAKE_LEG_STOP_EXIT each put one value the writer never pairs with a stop
+if ($stop -ne 'none') {
+    $res.admission['leaseStop'] = [ordered]@{ reason = $stop; why = $(if ($env:FAKE_LEG_STOP_WHY) { [string]$env:FAKE_LEG_STOP_WHY } elseif ($stop -ceq 'lease-end') { "8s left before until=$($now.ToUnixTimeSeconds() + $remain) (guard 10s)" } elseif ($stop -ceq 'demoted') { '130.5s between successful renews > 120s' } else { 'no active batch lease' })
+        stoppedUtc = $now.ToString('o'); guardSec = $(if ($env:FAKE_LEG_STOP_GUARD) { [int]$env:FAKE_LEG_STOP_GUARD } else { 10 }) }
+    if ($env:FAKE_LEG_STOP_EXIT) { $res.exitCode = [int]$env:FAKE_LEG_STOP_EXIT }
+}
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-da922c67.json A4): FAKE_LEG_STOP_SHAPE=array publishes the leaseStop inside a one-element array; FAKE_LEG_LB_TOKEN puts
 # another token in the leg's leaseBatch (its lease id stays this batch's)
 if ($stop -ne 'none' -and $env:FAKE_LEG_STOP_SHAPE -eq 'array') { $res.admission['leaseStop'] = @($res.admission['leaseStop']) }
@@ -3490,7 +3497,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         rows = {
             "a2_lease_ended_not_needed": ("lease-ended", exited, "1", "not-needed"),
             "a2_other_job_not_needed": ("other-job", "job=mix42", "0", "not-needed"),
-            "not_done": ("other-job", "job=mix42", "0", "not-done (timeout after 30 s)"),
+            # r15 (adversary-f3ceeda6.json A1): Stop-QuietLease's own text for a release that did not return in its 30 s bound
+            "not_done": ("other-job", "job=mix42", "0", "not-done (did not return within 30 s)"),
             "release_failed": ("other-job", "job=mix42", "0", "1"),
             "release_padded": ("other-job", "job=mix42", "0", "0 "),
             "release_000": ("other-job", "job=mix42", "0", "000"),
@@ -3828,7 +3836,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for g in got:
             rd, d1, d2, st = g["p"]
             ret = rd + st
-            ok = g["hits"] == [2, 2, 1] and g["state"] == "FOUND" and g["readMs"] <= ret and (st != 0 or ret - g["readMs"] <= rd + d1 + d2)
+            # r15 (adversary-f3ceeda6.json A2): and the stamp understates the return by at most that window at EVERY step, not only with none: a forward step
+            # (+300000) during the read left the earlier-of stamp on the pre-step clock, 300 s before the return, so a genuine release read during it moved the end 301 s early
+            ok = g["hits"] == [2, 2, 1] and g["state"] == "FOUND" and g["readMs"] <= ret and ret - g["readMs"] <= rd + d1 + d2
             if not ok:
                 bad.append(g)
         self.assertEqual(bad, [], f"{len(bad)} of {len(points)} points stamp the read after its return (or name no read)")
@@ -4523,7 +4533,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "ok_a2_agent_exit_slot": (ln("agent-exit", stop, slot=3, held="3:9"), "LEASE_AGENT_ENDED"),
             "ok_a2_not_needed_exit_code": (ln(*oj, releaseRc="not-needed", wrapperRc="-1"), "FOREIGN_JOB_IN_LEASE"),
             "ok_a2_release_still_running": (ln(*oj, releaseRc="0", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
-            "ok_a2_release_not_done": (ln(*oj, releaseRc="not-done (timeout)", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
+            # r15 (adversary-f3ceeda6.json A1): the not-done text Stop-QuietLease writes for a release that timed out (its 30 s bound), not a made-up "(timeout)"
+            "ok_a2_release_not_done": (ln(*oj, releaseRc="not-done (did not return within 30 s)", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
             "ok_a2_no_stop": (ln(*oj, releaseRc=None, wrapperRc=None), "FOREIGN_JOB_IN_LEASE"),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
@@ -4557,7 +4568,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             if not isinstance(slot, int) or isinstance(slot, bool) or not isinstance(held, str):
                 return False
             m = re.fullmatch(r"([0-9]+):([0-9]+)", held)
-            return bool(m) and int(m.group(1)) <= 2 ** 31 - 1 and int(m.group(2)) <= 2 ** 31 - 1 and int(m.group(1)) == slot
+            # r15 (adversary-f3ceeda6.json A3): and the holder is a live process (Test-QuietLeaseOwnerPid: the wrapper or a live child of it), never pid 0 (the idle process)
+            return bool(m) and int(m.group(1)) <= 2 ** 31 - 1 and 1 <= int(m.group(2)) <= 2 ** 31 - 1 and int(m.group(1)) == slot
         parts = ["0", "1", "2", "7", "01", "007", "10", "2147483647", "2147483648", "99999999999", "-1", "+1", "1 ", "", "a", "1.0"]
         cases: dict[str, tuple[object, object]] = {}
         for i in range(60):
@@ -4568,6 +4580,78 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         got = self._r6_classes(rows)
         want = {k: ("FOREIGN_JOB_IN_LEASE" if oracle(*v) else None) for k, v in cases.items()}
         self.assertEqual(got, want, cases)
+
+    # ---------------------------------------------------------------- r15: adversary-f3ceeda6.json (pass 30) A1-A4
+    @staticmethod
+    def _r15_not_done_oracle(rr: str) -> bool:
+        # the exact oracle for a releaseRc "not-done (<why>)" Stop-QuietLease writes (ultra-magnus-agent.ps1): its release call is Start-HeavySlotCli with no -Python or
+        # -Script, waited on by Complete-HeavySlotCli -TimeoutSec 30, so <why> is the wait's "did not return within 30 s" or one of the start failures that call can return:
+        # "python not found (<HeavySlotPython>)", "heavy-slot.py not found (<script>)", "heavy-slot.py lease release --label <label> failed to start: <message>"
+        m = re.fullmatch(r"not-done \(([\s\S]*)\)", rr)
+        if m is None:
+            return False
+        why = m.group(1)
+        return (why == "did not return within 30 s" or re.fullmatch(r"python not found \([\s\S]*\)", why) is not None
+                or re.fullmatch(r"heavy-slot\.py not found \([\s\S]*\)", why) is not None
+                or re.fullmatch(r"heavy-slot\.py lease release --label [\s\S]* failed to start: [\s\S]*", why) is not None)
+
+    def test_foreign_job_admit_r15_adv30_a1_a_not_done_release_is_a_why_stop_quiet_lease_writes(self) -> None:
+        # adversary-f3ceeda6.json A1: releaseRc "not-done (did not return within 31 s)" passed the generic "not-done (<any>)" rule, so an other-job line no writer can produce
+        # typed FOREIGN_JOB_IN_LEASE (release unconfirmed) and hid the genuine closed line after it (release confirmed). Stop-QuietLease's release call waits 30 s, and its
+        # start failures are the texts Start-HeavySlotCli returns without -Python/-Script. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated not-done texts (every
+        # timeout from -1 to 61 and its padded spellings, other start-failure shapes) against the exact oracle above; the first line is evidence exactly when the oracle
+        # says the writer can print it, and otherwise the genuine closed line answers.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        genuine = ln("closed", f"job=lease-batch-close-20261219T120500Z-lb{tok}", slot=1, held="1:123")
+        oj = ("other-job", "job=render-fresh")
+        texts = [f"not-done (did not return within {n} s)" for n in range(-1, 62)]
+        texts += ["not-done (did not return within 030 s)", "not-done (did not return within 30s)", "not-done (did not return within 30 s) ", "not-done (timeout)",
+                  "not-done ()", "not-done", "not-done (python not found (C:\\py\\python.exe))", "not-done (python not found at its checked path (C:\\py); no PATH search)",
+                  "not-done (heavy-slot.py not found (C:\\hs\\heavy-slot.py))", "not-done (heavy-slot.py lease release --label mlv-quiet failed to start: denied)",
+                  "not-done (heavy-slot.py lease release --label x failed to start: boom (after the process started; postStartStop=stopped))",
+                  "not-done (heavy-slot.py lease renew --label x failed to start: boom)", "not-done (heavy-slot.py  failed to start: boom)", "Not-done (did not return within 30 s)"]
+        files = {f"t{i:03d}": [ln(*oj, slot=1, held="1:123", releaseRc=t, wrapperRc="still-running"), genuine] for i, t in enumerate(texts)}
+        got = self._r12_scan_classes(files)
+        want = {f"t{i:03d}": ("FOREIGN_JOB_IN_LEASE" if self._r15_not_done_oracle(t) else "LEASE_AGENT_ENDED") for i, t in enumerate(texts)}
+        bad = {texts[int(k[1:])]: (got[k], want[k]) for k in files if got[k] != want[k]}
+        self.assertEqual(bad, {}, f"{len(bad)} of {len(texts)} not-done texts disagree with the writer's oracle")
+        # and the oracle admits the writer's timeout text and refuses the adversary's 31 s (the input), so the test checks both ways
+        self.assertTrue(self._r15_not_done_oracle("not-done (did not return within 30 s)"))
+        self.assertFalse(self._r15_not_done_oracle("not-done (did not return within 31 s)"))
+
+    def test_foreign_job_admit_r15_adv30_a3_a_holder_pid_of_zero_is_no_writers_lease(self) -> None:
+        # adversary-f3ceeda6.json A3: held "1:0" with slot 1 passed the pair rule (0 parses as an Int32 and the slot agrees), but the agent admits an active line only for a
+        # holder that is its wrapper or a live child of it (Test-QuietLeaseOwnerPid), never pid 0 (the idle process). The impossible first line typed FOREIGN_JOB_IN_LEASE
+        # with a confirmed release and hid the genuine closed line. Controls: pid 1 and 123 stay evidence.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        genuine = ln("closed", f"job=lease-batch-close-20261219T120500Z-lb{tok}", slot=1, held="1:123")
+        oj = ("other-job", "job=render-fresh")
+        rows = {"a3_input": "1:0", "a3_padded_zero": "1:00", "a3_slot0_pid0": "0:0", "ok_a3_pid1": "1:1", "ok_a3_pid123": "1:123"}
+        files = {k: [ln(*oj, slot=int(v.split(":")[0]), held=v, releaseRc="0", wrapperRc="0"), genuine] for k, v in rows.items()}
+        got = self._r12_scan_classes(files)
+        self.assertEqual(got, {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in files})
+
+    def test_foreign_job_admit_r15_adv30_a4_only_a_stop_the_agent_writes_takes_precedence_over_this_leases_receipt(self) -> None:
+        # adversary-f3ceeda6.json A4: a leg result whose leaseStop said demoted "0s between successful renews > 120s" with guardSec 0 and exit 0 took precedence over this
+        # lease's own receipt: the batch ended LEASE_DEMOTED. The agent writes a stop only with exit 124, guardSec 10 and its Get-LeaseBatchJobStop why for the reason
+        # (demoted: a gap above 120 s). A stop it cannot write is an unusable stop: this lease's receipt types the end (other-job here). Control: the writer's stop keeps
+        # LEASE_DEMOTED.
+        cases = [
+            ("a4_input_gap0", {"FAKE_LEG_STOP_WHY": "0s between successful renews > 120s", "FAKE_LEG_STOP_GUARD": "0", "FAKE_LEG_STOP_EXIT": "0"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a4_why_gap0_only", {"FAKE_LEG_STOP_WHY": "0s between successful renews > 120s"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a4_guard0_only", {"FAKE_LEG_STOP_GUARD": "0"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a4_exit0_only", {"FAKE_LEG_STOP_EXIT": "0"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a4_why_other_reason", {"FAKE_LEG_STOP_WHY": "no active batch lease"}, "FOREIGN_JOB_IN_LEASE"),
+            ("ok_a4_writer", {}, "LEASE_DEMOTED"),
+        ]
+        for name, extra, want in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", **extra)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
