@@ -678,7 +678,8 @@ def _identity(path: Path) -> str:
     """The identity of a RESOLVED path (_resolve): its spelling, with only the drive read without case (r7 pass 9 A1 sibling: a case
     fold read roadmap.md and ROADMAP.md in one case-sensitive folder as one file). realpath gives an existing file its on-disk case, so
     two spellings of it are one string; two links to one ABSENT target resolve to the same string, where os.path.samefile raises (r3
-    A3). Two absent spellings that a case-insensitive folder reads as one are caught once the first is written (_write_held)."""
+    A3). Two absent spellings that a case-insensitive folder reads as one are refused by _same_file (r7 pass 10 A3), and an alias
+    that only exists once the first output is written is caught by _write_held."""
     drive, rest = os.path.splitdrive(str(path))
     return os.path.normcase(drive) + rest
 
@@ -691,7 +692,11 @@ def _same_file(a: Path, b: Path) -> bool:
     try:
         return os.path.samefile(a, b)
     except OSError:
-        return False
+        pass
+    # (r7 pass 10 A3) neither exists: nothing read-only tells a case-sensitive folder from a case-insensitive one (the Windows default,
+    # which reads Roadmap.md and roadmap.md as one file), so two such names are one here; no roadmap pair needs names that differ only in
+    # case. When either exists, realpath's on-disk case and samefile above decide.
+    return not os.path.lexists(a) and not os.path.lexists(b) and os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
 def _name_problem(path: Path) -> str:
@@ -778,17 +783,19 @@ def _compare(target: Path, before: "bytes | None") -> str:
     return "same" if now == before else "differs"
 
 
-def _this_run_wrote(target: Path, data: bytes) -> bool:
-    """True when `target` holds exactly this run's bytes, or cannot be read; False when it is absent or holds any other bytes, which
-    another writer put there (pass 4 A5): those are left as they are. Every write is _put (a temp file, then os.replace), so a file this
-    run wrote holds all of its bytes or none; a prefix of them is another writer's complete file (r7 pass 9 A3: an editor's
-    b'# MLV-App product roadmap\\n' was restored over, or deleted when the main file was new)."""
+def _this_run_wrote(target: Path, data: bytes) -> "bool | None":
+    """True when `target` holds exactly this run's bytes; False when it is absent or holds any other bytes, which another writer put
+    there (pass 4 A5): those are left as they are; None when it cannot be read, so nothing proves the bytes are this run's (r7 pass 10
+    A1: an editor's file that denied reads was restored over or removed): the rollback leaves it too, and names it UNVERIFIED. Every
+    write is _put (a temp file, then os.replace), so a file this run wrote holds all of its bytes or none; a prefix of them is another
+    writer's complete file (r7 pass 9 A3: an editor's b'# MLV-App product roadmap\\n' was restored over, or deleted when the main file
+    was new)."""
     try:
         now = target.read_bytes()
     except FileNotFoundError:
         return False
     except OSError:
-        return True
+        return None
     return now == data
 
 
@@ -924,10 +931,14 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> boo
         for i in reversed(range(attempted)):
             try:
                 target, before = targets[i][0], old[i]
-                if _compare(target, before) != "same" and (_is_queue(target, queue) or not _this_run_wrote(target, targets[i][1])):
-                    foreign.append(str(files[i][0]))   # another writer's bytes, or now the queue (A1): never overwritten with a backup
-                    continue
                 if _compare(target, before) != "same":
+                    mine = False if _is_queue(target, queue) else _this_run_wrote(target, targets[i][1])
+                    if mine is None:   # (r7 pass 10 A1) unreadable: not proven this run's, so never restored over or removed
+                        unverified.append(str(files[i][0]))
+                        continue
+                    if not mine:   # another writer's bytes, or now the queue (A1): never overwritten with a backup
+                        foreign.append(str(files[i][0]))
+                        continue
                     if before is None:
                         try:
                             _remove(target)   # (DC-07) this run's new file: read-only when the umask drops the write bit
@@ -952,6 +963,8 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> boo
             left = (["CHANGED " + ", ".join(changed)] if changed else []) + (
                 ["UNVERIFIED (cannot be read back) " + ", ".join(unverified)] if unverified else [])
             message = "could not write %s (%s), and restoring the old bytes failed: %s" % (names, why, "; ".join(left))
+        elif foreign:   # (r7 pass 10 A2) a file another writer changed is not 'unchanged': no output holds this run's bytes, that is all
+            message = "could not write %s (%s); no output holds this run's bytes" % (names, why)
         else:
             message = "could not write %s (%s); no output file was changed" % (names, why)
         if foreign:
@@ -961,7 +974,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> boo
             raise interrupts[0]
         if deferred:   # a held Ctrl+C: the message first, then _write_all raises it
             print("render_roadmap: " + message, file=sys.stderr)
-            return bool(changed or unverified)
+            return bool(changed or unverified or foreign)   # (r7 pass 10 A2) a file left as another writer wrote it is not restored
         _die(message)
     for (target, data), (shown, _r, _t) in zip(targets, files):
         state = _compare(target, data)
@@ -971,6 +984,22 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> boo
         if state != "same":
             _die("%s changed after this run wrote it (another writer?), so the pair on disk may not be one render; re-run" % shown)
     return False
+
+
+def _companion_exists(companion: Path, check: bool) -> bool:
+    """True when the default companion <out stem>-parked<out suffix> is a regular file, False when it is absent (or not a file). A
+    metadata probe that is refused is neither (r7 pass 10 A4: Path.is_file raised it out of main() on Python 3.12 and read it as absent
+    on 3.14, so --check confirmed the main file alone): --check keeps its comparison status 1, a write refuses (exit 2)."""
+    try:
+        return stat.S_ISREG(os.stat(companion).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        if check:
+            print("render_roadmap: %s cannot be read (%s); the pair is not confirmed current" % (companion, exc), file=sys.stderr)
+            raise SystemExit(1)
+        _die("%s cannot be read to tell whether it is the parked file (%s); pass --parked-out; no output file was changed"
+             % (companion, exc))
 
 
 def _pointed_companion(main_resolved: Path, check: bool = False) -> "Path | None":
@@ -1229,8 +1258,12 @@ def main(argv: list[str] | None = None) -> int:
         """value resolved once (pass 4 A2), after its name and its target are checked (r3 A3; pass 4 A9, A10)."""
         if not value.name:   # (r2 pass 2 A7) "--out=" is Path("."): a folder, not a file
             ap.error("%s must name a file" % flag)
-        if _name_problem(value):   # (r3 A3) an NTFS stream spelling of another output passes no identity check
-            ap.error("%s must name a plain file: %r %s" % (flag, str(value), _name_problem(value)))
+        # (r3 A3) an NTFS stream spelling of another output passes no identity check. (r7 pass 10 A5) On Windows the name rules read
+        # the lexically reduced name, as Win32 does: 'docs\discard:unused\..\roadmap.md' is docs\roadmap.md. The resolved name is
+        # checked below as well, so a POSIX '..' (resolved through the folder) is covered there.
+        lexical = Path(os.path.normpath(str(value))) if os.name == "nt" else value
+        if _name_problem(lexical):
+            ap.error("%s must name a plain file: %r %s" % (flag, str(value), _name_problem(lexical)))
         try:
             resolved = _resolve(value)
         except OSError as exc:   # (r6 pass 8 A5) realpath of a namespace path ('\\?\GLOBALROOT\Device\Null') raises: a typed refusal
@@ -1260,7 +1293,7 @@ def main(argv: list[str] | None = None) -> int:
         # no pointer falls back to <out stem>-parked<out suffix> when that exists
         parked_out = _pointed_companion(out_r, args.check)
         companion = args.out.with_name(args.out.stem + "-parked" + args.out.suffix)
-        if parked_out is None and companion.is_file():
+        if parked_out is None and _companion_exists(companion, args.check):
             parked_out = companion
     if parked_out is not None:
         parked_r = checked("--parked-out", parked_out)

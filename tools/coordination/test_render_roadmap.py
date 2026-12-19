@@ -2498,8 +2498,11 @@ class ParkedSplitTests(unittest.TestCase):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertIn("could not write", err)
-        self.assertIn("(denied (test)); no output file was changed", err)
-        self.assertFalse(out.exists(), "the created main file is removed")
+        # (r7 pass 10 A1) a file the rollback cannot read is not proven this run's: it is left and named, never removed blind
+        self.assertIn("UNVERIFIED (cannot be read back) %s" % out, err)
+        self.assertNotIn("no output file was changed", err)
+        self.assertTrue(out.exists(), "a file whose bytes cannot be read is not removed")
+        out.unlink()
         parked.write_bytes(b"old-p\n")   # case 2: parked exists; every write and read of it is refused
 
         def read_bytes2(self_path):
@@ -3168,24 +3171,21 @@ class ParkedSplitTests(unittest.TestCase):
         folder reads as one are caught when the first is written (the _Collision check in _write_held)."""
         root = self.tmp_root()
         self.assertNotEqual(render_roadmap._identity(root / "roadmap.md"), render_roadmap._identity(root / "ROADMAP.md"))
-        self.assertFalse(render_roadmap._same_file(root / "roadmap.md", root / "ROADMAP.md"), "two absent names: the write decides")
         (root / "roadmap.md").write_bytes(b"x\n")
         insensitive = os.path.exists(root / "ROADMAP.md")   # a case-insensitive folder (the default on Windows and macOS)
-        (root / "roadmap.md").unlink()
-        if not insensitive:
-            code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
-            self.assertEqual(code, 0, err)   # a case-sensitive folder: two files, written as a pair
+        if not insensitive:   # a case-sensitive folder: one of the two exists, so they are two files
+            self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "roadmap.md"), render_roadmap._resolve(root / "ROADMAP.md")))
+            (root / "ROADMAP.md").write_bytes(b"y\n")
+            self.assertFalse(render_roadmap._same_file(render_roadmap._resolve(root / "roadmap.md"), render_roadmap._resolve(root / "ROADMAP.md")))
             return
-        (root / "roadmap.md").write_bytes(b"x\n")
         self.assertTrue(render_roadmap._same_file(render_roadmap._resolve(root / "ROADMAP.md"), render_roadmap._resolve(root / "roadmap.md")))
         code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
         self.assertEqual(code, 2, err)
         self.assertIn("--parked-out must name a different file than --out", err)
         self.assertEqual((root / "roadmap.md").read_bytes(), b"x\n")
-        (root / "roadmap.md").unlink()
+        (root / "roadmap.md").unlink()   # both absent: refused too (r7 pass 10 A3, test_r7_pass10_a3_...)
         code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
-        self.assertEqual(code, 2, err)   # both absent in a case-insensitive folder: the second write finds the first and rolls it back
-        self.assertIn("are one file", err)
+        self.assertEqual(code, 2, err)
         self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
 
     def editor_writes_main(self, out: Path, parked: Path, state: dict):
@@ -3225,6 +3225,137 @@ class ParkedSplitTests(unittest.TestCase):
                 self.assertIn("left as another writer wrote them (not restored): %s" % out, err)
         self.assertTrue(render_roadmap._this_run_wrote(out, out.read_bytes()), "exactly this run's bytes are this run's")
         self.assertFalse(render_roadmap._this_run_wrote(out, out.read_bytes() + b"more"), "a prefix of them is not")
+
+    def editor_then(self, out: Path, parked: Path, unreadable: bool, sigint: bool):
+        """Seams for r7 pass 10 A1/A2: the main write lands; an editor then saves EDITOR\\n into the main file; the parked write raises
+        PermissionError (with a Ctrl+C delivered there when `sigint`); from then on every read of the main file is refused when
+        `unreadable` (a replace or a removal would still succeed)."""
+        real_put, real_read, state = render_roadmap._put, Path.read_bytes, {"edited": False}
+
+        def put(target, data):
+            if Path(target) == parked and not state["edited"]:
+                out.write_bytes(b"EDITOR\n")
+                state["edited"] = True
+                if sigint:
+                    signal.raise_signal(signal.SIGINT)
+                raise PermissionError("denied (test)")
+            return real_put(target, data)
+
+        def read_bytes(self_path):
+            if unreadable and state["edited"] and self_path == out:
+                raise PermissionError("read denied (test)")
+            return real_read(self_path)
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(render_roadmap, "_put", put))
+        stack.enter_context(mock.patch.object(Path, "read_bytes", read_bytes))
+        return stack
+
+    def test_r7_pass10_a1_a_file_the_rollback_cannot_read_is_never_restored_over_or_removed(self) -> None:
+        """r7 pass 10 A1: _this_run_wrote read 'cannot be read' as 'this run's', so an editor's EDITOR\\n that denied reads was restored
+        over with OLD-M (or removed when the main file was new) and the run said no output file was changed. Bytes the rollback cannot
+        read are not proven this run's: the file is left as it is and named UNVERIFIED."""
+        for initial in (b"OLD-M\n", None):
+            with self.subTest(main_existed=initial is not None):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                if initial is not None:
+                    out.write_bytes(initial)
+                parked.write_bytes(b"OLD-P\n")
+                with self.editor_then(out, parked, unreadable=True, sigint=False):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual(out.read_bytes(), b"EDITOR\n", "neither restored over nor removed")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+                self.assertIn("UNVERIFIED (cannot be read back) %s" % out, err)
+                self.assertNotIn("no output file was changed", err)
+
+    def test_r7_pass10_a2_a_held_sigint_does_not_claim_a_restore_another_writer_s_file_prevented(self) -> None:
+        """r7 pass 10 A2: the rollback skipped a file holding another writer's bytes without counting it, so the run said 'no output file
+        was changed' and, under a held Ctrl+C, 'every output was written in full or restored' while EDITOR\\n stayed in the main file."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        err = io.StringIO()
+        with self.editor_then(out, parked, unreadable=False, sigint=True), contextlib.redirect_stderr(err), \
+                self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(out.read_bytes(), b"EDITOR\n")
+        self.assertIn("left as another writer wrote them (not restored): %s" % out, err.getvalue())
+        self.assertNotIn("no output file was changed", err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+        self.assertNotIn("every output was written in full or restored", err.getvalue())
+
+    def test_r7_pass10_a3_two_absent_names_that_differ_only_in_case_are_refused(self) -> None:
+        """r7 pass 10 A3: with the output absent in a case-insensitive folder, --out Roadmap.md --parked-out roadmap.md --check returned 1
+        (two missing files) instead of refusing one file named twice. Neither name exists, so nothing read-only tells a case-sensitive
+        folder from a case-insensitive one: such a pair is refused (no roadmap pair needs two names that differ only in case). When either
+        exists, realpath and samefile decide (test_r7_pass9_a1_sibling_identity_does_not_fold_case)."""
+        if os.name != "nt":
+            self.skipTest("the fold is the Windows default; os.path.normcase folds nothing elsewhere")
+        root = self.tmp_root()
+        for extra in (("--check",), ()):
+            with self.subTest(extra=extra):
+                code, err = self.cli_again_code(root / "Roadmap.md", root / "roadmap.md", *extra)
+                self.assertEqual(code, 2, err)
+                self.assertIn("--parked-out must name a different file than --out", err)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r7_pass10_a4_a_companion_whose_metadata_cannot_be_read_is_not_skipped(self) -> None:
+        """r7 pass 10 A4: a bare --out whose main holds no pointer probes <stem>-parked<suffix>; a metadata probe that raised
+        PermissionError escaped main() on Python 3.12 and read as 'absent' on 3.14, so --check confirmed the main file alone (exit 0).
+        Unreadable is neither absent nor present: --check keeps status 1 and says it cannot be read; a write refuses (exit 2)."""
+        root = self.tmp_root()
+        out = root / "review-main.md"
+        companion = root / "review-main-parked.md"
+        code, err = self.bare(out)
+        self.assertEqual(code, 0, err)
+        companion.write_bytes(b"OLD-P\n")
+        before = out.read_bytes()
+        real_stat, real_is_file = os.stat, Path.is_file
+
+        def stat_(path, *args, **kwargs):
+            if os.fspath(path) == str(companion):
+                raise PermissionError(13, "denied (test)", str(companion))
+            return real_stat(path, *args, **kwargs)
+
+        def is_file(python):   # Path.is_file on a metadata probe that is refused: 3.12 raises, 3.14 reads it as absent
+            def probe(self_path, *args, **kwargs):
+                if str(self_path) == str(companion):
+                    if python == "3.12":
+                        raise PermissionError(13, "denied (test)", str(companion))
+                    return False
+                return real_is_file(self_path, *args, **kwargs)
+            return probe
+        for python in ("3.12", "3.14"):
+            for extra, expected in ((("--check",), 1), ((), 2)):
+                with self.subTest(python=python, extra=extra):
+                    with mock.patch.object(render_roadmap.os, "stat", stat_), mock.patch.object(Path, "is_file", is_file(python)):
+                        try:
+                            code, err = self.bare(out, *extra)
+                        except PermissionError as exc:   # escaped main(): the 3.12 shape before the fix
+                            code, err = "escaped", str(exc)
+                    self.assertEqual(code, expected, err)
+                    self.assertIn("cannot be read", err)
+                    self.assertEqual((out.read_bytes(), companion.read_bytes()), (before, b"OLD-P\n"))
+
+    def test_r7_pass10_a5_name_rules_read_the_lexically_reduced_name(self) -> None:
+        """r7 pass 10 A5: Win32 reduces 'docs\\discard:unused\\..\\roadmap.md' to docs\\roadmap.md, but the ':' and control-character
+        rule read the cancelled segment and refused the tracked pair (exit 2). Like the reserved-name rule (r6 pass 9 A4), it reads the
+        reduced name; the resolved name is still checked as well."""
+        if os.name != "nt":
+            self.skipTest("POSIX resolves '..' through the folder, not lexically")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        root = out.parent
+        for segment in ("discard:unused", "discard\x01"):
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(segment=segment, flag=flag):
+                    spelled_out = root / segment / ".." / out.name if flag == "--out" else out
+                    spelled_parked = root / segment / ".." / parked.name if flag == "--parked-out" else parked
+                    code, err = self.cli_again_code(Path(str(spelled_out)), Path(str(spelled_parked)), "--check")
+                    self.assertEqual(code, 0, err)
+        self.assertIn("must name a plain file", self.cli_again_code(root / "ab:c.md", parked, "--check")[1], "a surviving ':' still refuses")
 
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
