@@ -49,9 +49,6 @@ std::atomic<bool> g_sessionLossStartupKey{false};
  * (LLRP_GPU_STAGE_PROBE_UNATTRIBUTED): it suppresses the session and books no key, so it never sets safe start. Stored with the
  * two above. */
 std::atomic<bool> g_sessionLossUnattributed{false};
-/* r11 (adversary pass 15 A2 on beac2610): onFault's capture saw a clip open during its GL read and blanked the clip. Stored with
- * the three above. */
-std::atomic<bool> g_sessionLossClipRaced{false};
 
 /* GUI thread only. */
 bool g_installed = false;
@@ -214,12 +211,13 @@ void handleSessionLoss()
     const bool startupKey = g_sessionLossStartupKey.load();
     const GpuFieldTelemetry::GlIdentity id = startupKey ? GpuFieldTelemetry::GlIdentity() : g_lossCapture.gl;
     const ClipProfile clip = startupKey ? ClipProfile() : unpackClip(g_lossCapture.clip);
-    // r11 (adversary pass 15 A2 on beac2610): an ordinary loss whose capture blanked a racing clip and read no GL identity would
-    // format as the startup key, and so count as a repeat of a startup-probe loss it is not. It goes the unattributed way.
-    const bool racedOntoTheStartupKey = !startupKey && g_sessionLossClipRaced.load()
+    // r11 (adversary pass 15 A2 on beac2610), r17 (sol r14 B1): an ordinary loss whose capture read no GL identity and no clip
+    // (a clip open raced the read, or the clip and GL surface were blank and steady) formats as the startup key, and would count
+    // as a repeat of a startup-probe loss it is not. It goes the unattributed way, whether or not the capture raced.
+    const bool ordinaryOnTheStartupKey = !startupKey
         && core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height, clip.bitsPerPixel,
                             clip.compressed) == core::profileKey("", "", 0, 0, 0, false);
-    if (g_sessionLossUnattributed.load() || racedOntoTheStartupKey)
+    if (g_sessionLossUnattributed.load() || ordinaryOnTheStartupKey)
     {
         GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
         showNotice(QString::fromStdString(core::noticeText(core::kNoticeSession, codeName)));
@@ -381,7 +379,6 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
     // when the queued handler runs (a clip opened or a GL surface made in between is not this fault's). Written before the
     // g_sessionLossUnqueued store below publishes it (see g_lossCapture). A startup-key loss reads no GL identity.
     LossCapture capture;
-    bool raced = false;
     if (!startupKey)
     {
         // r5 pass 1/2 (adversary c32d2535:A4, 69460492:A4): a pair the process held at one instant. The clip is read inside a
@@ -393,12 +390,10 @@ void onFault(const GpuFieldTelemetry::CudaFault & fault)
         capture.gl = currentGlIdentity();
         const unsigned long long seqAfter = g_clipOpenSeq.load();
         const bool steady = seqBefore == seqAfter && (seqBefore & 1ULL) == 0;
+        // r11 (adversary pass 15 A2 on beac2610): an open during the read blanks the clip; with no GL identity either, the key is
+        // the startup key, and handleSessionLoss books such a loss on no key (r17: as it does a steady blank capture)
         capture.clip = steady ? clip : 0ULL;
-        // r11 (adversary pass 15 A2 on beac2610): an open during the read blanks the clip; with no GL identity either, the key
-        // would be the startup key, so handleSessionLoss books such a loss on no key (it is no startup-probe loss)
-        raced = !steady;
     }
-    g_sessionLossClipRaced.store(raced);
     g_lossCapture = capture;
     // PLAYBACK-BACKEND-SETTING-UI-1 r4: the startup probe runs before main() constructs the application; its loss stays
     // pending (no notice, no RecentLosses entry yet) until deliverPendingSessionLoss.
@@ -514,7 +509,6 @@ void resetForTesting()
     g_sessionLossUtcMs.store(0);
     g_sessionLossStartupKey.store(false);
     g_sessionLossUnattributed.store(false);
-    g_sessionLossClipRaced.store(false);
 }
 
 void installForTesting(std::function<std::vector<core::GpuIdentity>()> cardReader,
