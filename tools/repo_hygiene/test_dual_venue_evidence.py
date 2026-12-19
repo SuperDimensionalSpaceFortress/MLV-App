@@ -1992,7 +1992,28 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
                 self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
                 self.assertEqual(receipt["outcome"], "VENUE_UNHEALTHY")
                 self.assertEqual((receipt["venue"]["declared"], receipt["subject"]["backend"]), ("ultra-magnus", "cpu"), "the caller's spelling reached the receipt")
-                self.assertTrue(all("-ultra-magnus-cpu-" in s for s in submitted), submitted)
+                self.assertEqual(len(submitted), 1, submitted)   # r1 adversary A8: an empty list made the next line vacuous
+                self.assertIn("-ultra-magnus-cpu-", submitted[0])
+
+    def test_enum_case_parity_r1_a1_a2_a_callers_cmdlet_defaults_never_reach_the_canonical_venue_or_backend(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary-4f4617ec.json A1, A2): the canonicalisation read and wrote -Venue/-Backend through Get-Variable / Set-Variable, which an
+        in-process caller's $PSDefaultParameterValues reaches: 'Get-Variable:Scope' = 1 read the CALLER's $Venue/$Backend (an explicit CPU request planned CUDA cells),
+        'Set-Variable:Scope' = 1 wrote the caller's variables and 'Set-Variable:WhatIf' wrote nothing. RED on 4f4617ec. The leg holds no Get-Variable / Set-Variable at all
+        (the seam forwarding read its value through Get-Variable too: the A1 sibling at the set-mode child arguments)."""
+        leg = DV / "Invoke-VenueLeg.ps1"
+        for default in ("@{'Get-Variable:Scope'='1'}", "@{'Set-Variable:Scope'='1'}", "@{'Set-Variable:WhatIf'=$true}"):
+            with self.subTest(default=default):
+                script = (f"$Venue = 'bachelor'; $Backend = 'cuda'; $PSDefaultParameterValues = {default}\n"
+                          f"$o = & '{leg}' -LegSet display-matrix -PlanOnly -Venue Ultra-Magnus -Backend CPU -SourceCommit ('e' * 40) -BuildManifestSha256 ('f' * 64)\n"
+                          "$o | ForEach-Object { [string]$_ }\n\"CALLER venue=$Venue backend=$Backend\"\n")
+                r = run_pwsh(["-Command", script])
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                plan = [l for l in r.stdout.splitlines() if l.startswith("DVE_PLAN ")]
+                self.assertEqual(len(plan), 6, r.stdout + r.stderr)
+                self.assertTrue(all(" backend=cpu " in l for l in plan), "an explicit CPU request planned other cells:\n" + r.stdout)
+                self.assertIn("CALLER venue=bachelor backend=cuda", r.stdout, "the leg wrote its caller's variables")
+        code = "\n".join(l for l in leg.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"(?i)\b(Get|Set)-Variable\b", "a Get-Variable / Set-Variable in the leg reads or writes through a caller's cmdlet defaults")
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")

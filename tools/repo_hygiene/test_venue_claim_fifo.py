@@ -192,6 +192,17 @@ $f = Get-VenueClaim -Venue bachelor -ClaimDir $d
         self.assertEqual(out["tickets"], [], "a refused spelling made a ticket folder")
         self.assertEqual((out["foreignState"], out["foreignReason"]), ("STALE", "unreadable"), out)
 
+    def test_enum_case_r1_a5_a_venue_name_with_a_final_lf_is_no_venue_name(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary-4f4617ec.json A5): the claim path's '^...$' also matched before a final LF, so 'bachelor' + LF passed and named
+        'bachelor<LF>.claim.json', not bachelor's claim. RED on fork/master 8c6e586b (path=ACCEPTED). Every claim, ticket and ledger path goes through Get-VenueClaimPath."""
+        out = self.ps("""
+$r = @(foreach ($v in "bachelor`n", "ultra-magnus`n", "bachelor`r`n") { try { [void](Get-VenueClaimPath -Venue $v -ClaimDir $d); 'ACCEPTED' } catch { $(if ($_.Exception.Message -clike 'VENUE_CLAIM_USAGE*') { 'REFUSED' } else { $_.Exception.Message }) } })
+$ok = Get-VenueClaimPath -Venue bachelor -ClaimDir $d
+[ordered]@{ r = $r; leaf = [IO.Path]::GetFileName($ok) } | ConvertTo-Json -Compress
+""")
+        self.assertEqual(out["r"], ["REFUSED", "REFUSED", "REFUSED"], out)
+        self.assertEqual(out["leaf"], "bachelor.claim.json", out)
+
     # ---------------------------------------------------------------- (a) first come, first served
     A_FIRST = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d

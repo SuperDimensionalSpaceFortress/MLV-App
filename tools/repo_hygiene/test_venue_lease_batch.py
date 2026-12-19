@@ -4243,6 +4243,22 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertTrue(any("BATCH_RUN_START venue=bachelor " in l for l in r.stdout.splitlines()), r.stdout)
                 self.assertFalse(self.claim_path.exists(), "the claim was not released")
 
+    def test_enum_case_parity_r1_a7_a_callers_select_object_default_never_drops_the_plan_order(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary-4f4617ec.json A7): -PlanOrder was canonicalised through `... | Where-Object | Select-Object -First 1`, and an
+        in-process caller's $PSDefaultParameterValues 'Select-Object:Skip' = 1 dropped the one match, so a valid -PlanOrder ThermalSpread -HeatFrom was refused as
+        '-HeatFrom is read only by -PlanOrder ThermalSpread' (or, the null assigned to the ValidateSet variable, refused as 'not a valid value for the PlanOrder variable').
+        RED on fork/master 8c6e586b. Only that site is asserted (the default reaches other pipelines too)."""
+        args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "thermalspread", "-HeatFrom", str(self.case))
+        i = args.index("-File")
+        quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in args[i + 2:])   # parameter names bare, values quoted
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                            f"$PSDefaultParameterValues = @{{'Select-Object:Skip' = 1}}; & '{args[i + 1]}' {quoted}; exit $LASTEXITCODE"],
+                           capture_output=True, text=True, timeout=600, env=e)
+        out = r.stdout + r.stderr
+        self.assertNotIn("positional parameter", out, "the test's own call did not bind")
+        self.assertNotIn("not a valid value for the PlanOrder variable", out)
+        self.assertNotIn("-HeatFrom is read only by -PlanOrder ThermalSpread", out)
+
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).
         r = self.run_plan(self.ab_block_plan(), "-PlanOrder", "Interleave")
