@@ -6246,7 +6246,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         on the locked byte before the handle was registered, and the scan's finally (Close-ScannedInputs) closes only registered handles:
         after the caller released its lock, T.ps1 stayed locked against writers. Every handle Register-ScannedInput opens is now released
         on every path that does not register it. Siblings (each caller of Get-ScannedInputText, and the module read): a locked generator,
-        a locked splice source, a locked module. Control: the same scan with nothing locked."""
+        a locked splice source, a locked module. Control: the same scan with nothing locked. r21 adversary pass A2: a splice source the
+        read cannot complete is a splice finding (a verdict), as ParseFile's read error was on the base (test_r21b_a2)."""
         with tempfile.TemporaryDirectory(prefix="attr3-r21-a1-") as tmp:
             td = _long_path(Path(tmp))
             module = td / "M.psm1"
@@ -6274,7 +6275,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                            f"$out['{label}'] = \"$end|$held\"\n")
             script += "$out | ConvertTo-Json -Compress\n"
             got = json.loads(self.run_probe(script, "attr3-r21-a1p-"))
-        self.assertEqual(got, {"verbatim": "threw|free", "generator": "threw|free", "splice": "threw|free",
+        self.assertEqual(got, {"verbatim": "threw|free", "generator": "threw|free", "splice": "verdict|free",
                                "module": "threw|free", "control": "verdict|free"})
 
     def test_r21b_a1_priming_reads_a_reassigned_variable_once(self) -> None:

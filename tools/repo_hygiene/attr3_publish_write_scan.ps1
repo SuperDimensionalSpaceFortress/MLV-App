@@ -1005,6 +1005,16 @@ function Get-AssignmentsTo($Root, [string]$Name) {
     # EXPORT-VENUE-LEG-1 r15: read from a per-tree index built by ONE walk of the tree. Test-VariableMayHoldSession follows an assignment
     # chain one variable at a time, and the walk it used to make per variable cost the whole tree each time: about 30 s per member with a
     # computed name on DualVenueRunner.psm1 (the real scan then ran past its 600 s bound on a hosted runner). The result is the same list.
+    $found = $null
+    if ((Get-AssignmentIndex $Root).TryGetValue($Name, [ref]$found)) {
+        if ($null -ne $script:scanCost -and $script:scanCost.Contains('assignmentReadWork')) { $script:scanCost.assignmentReadWork += $found.Count }
+        return @($found)
+    }
+    return @()
+}
+
+function Get-AssignmentIndex($Root) {
+    # The per-tree index Get-AssignmentsTo reads (variable name -> its assignments in document order), built by ONE walk of the tree.
     if (-not $script:assignmentIndexes.ContainsKey($Root)) {
         $index = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($n in @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] }, $true))) {
@@ -1016,12 +1026,28 @@ function Get-AssignmentsTo($Root, [string]$Name) {
         }
         $script:assignmentIndexes[$Root] = $index
     }
+    return , $script:assignmentIndexes[$Root]
+}
+
+function Get-AssignmentCount($Root, [string]$Name) {
+    # r21 (adversary pass A1 class): how many assignments bind $Name, read from the index without copying its list (one record charged).
     $found = $null
-    if ($script:assignmentIndexes[$Root].TryGetValue($Name, [ref]$found)) {
-        if ($null -ne $script:scanCost -and $script:scanCost.Contains('assignmentReadWork')) { $script:scanCost.assignmentReadWork += $found.Count }
-        return @($found)
-    }
-    return @()
+    if ($null -ne $script:scanCost -and $script:scanCost.Contains('assignmentReadWork')) { $script:scanCost.assignmentReadWork++ }
+    if ((Get-AssignmentIndex $Root).TryGetValue($Name, [ref]$found)) { return $found.Count }
+    return 0
+}
+
+function Get-SingleAssignment($Root, [string]$Name) {
+    # r21 (adversary pass A1): the one plain '=' to a variable that is the only assignment binding $Name, or $null. Invoke-ReducePriming
+    # and the reducer asked Get-AssignmentsTo, which copies every assignment to the name, once per variable they primed: n variables
+    # resting on one name assigned n times read n squared records. This reads one record, whatever the count.
+    $found = $null
+    if ($null -ne $script:scanCost -and $script:scanCost.Contains('assignmentReadWork')) { $script:scanCost.assignmentReadWork++ }
+    if (-not (Get-AssignmentIndex $Root).TryGetValue($Name, [ref]$found) -or $found.Count -ne 1) { return $null }
+    $only = $found[0]
+    if ($only.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
+        (Get-AssignmentTarget $only.Left) -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $null }
+    return $only
 }
 $script:assignmentIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
@@ -3850,9 +3876,8 @@ function Get-VariableRoute($Root, [string]$Name) {
 function Test-SingleBindingVariable($Root, [string]$Name) {
     # True when the only thing that binds $Name in the tree is one plain '=' (no parameter, loop variable, data section, multi-target
     # assignment, [ref] or route). Index lookups plus one memoized route walk per name.
-    $assignments = @(Get-AssignmentsTo $Root $Name)
-    if ($assignments.Count -ne 1 -or $assignments[0].Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
-        (Get-AssignmentTarget $assignments[0].Left) -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+    # r21 (adversary pass A1 class): one index record, never a copy of every assignment to the name.
+    if ($null -eq (Get-SingleAssignment $Root $Name)) { return $false }
     if ((Get-OtherBindingIndex $Root).ContainsKey($Name)) { return $false }
     return (-not (Get-EngineVariableRoute $Root $Name))
 }
@@ -3873,11 +3898,12 @@ function Invoke-ReducePriming($Rhs, $Root, $Visiting, $Memo) {
         $name = Get-VariableName $frame[0]
         if (@('', 'local') -notcontains $name.scope.ToLowerInvariant()) { continue }
         if ($Memo.ContainsKey($name.name) -or $Visiting.Contains($name.name) -or -not $seen.Add($name.name)) { continue }
-        $assignments = @(Get-AssignmentsTo $Root $name.name)
-        if ($assignments.Count -ne 1 -or $assignments[0].Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
-            (Get-AssignmentTarget $assignments[0].Left) -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        # r21 (adversary pass A1): one index record per name, so a name assigned n times costs one read here, not n (it is rejected,
+        # and $seen keeps this walk from asking again).
+        $single = Get-SingleAssignment $Root $name.name
+        if ($null -eq $single) { continue }
         $stack.Push(@($frame[0], $true))
-        foreach ($inner in @($assignments[0].Right.FindAll($isRead, $false))) { $stack.Push(@($inner, $false)) }
+        foreach ($inner in @($single.Right.FindAll($isRead, $false))) { $stack.Push(@($inner, $false)) }
     }
     $unused = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($read in $order) { $null = Get-ReducedTyped $read $Root $Visiting $unused }
@@ -3946,9 +3972,10 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
                 $overflowBefore = $script:reduceDepthOverflow
                 $script:reduceDepthOverflow = $false
                 try {
-                    $assignments = @(Get-AssignmentsTo $Root $v.name)
-                    if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
-                        (Get-AssignmentTarget $assignments[0].Left) -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                    # r21 (adversary pass A1 class): one index record (Get-SingleAssignment), never a copy of every assignment.
+                    $single = Get-SingleAssignment $Root $v.name
+                    $assignments = @(if ($null -ne $single) { $single })
+                    if ($assignments.Count -eq 1) {
                         # r20 (adversary pass A1): the variables this value rests on are reduced first, deepest first, by a loop
                         # (Invoke-ReducePriming), so each link below is a memo hit and a chain of any length costs one nested read per
                         # link of expression nesting, not one per assignment.
@@ -4717,7 +4744,8 @@ function Get-EngineVariableShape($Assignment, $Target, $Root) {
     # S3: a plain '=' to a variable nothing else binds, whose every read is a data member chain, the command element of an S4 call, or an
     # S1 test. '' when it holds, otherwise the escape shape.
     $name = (Get-VariableName $Target).name
-    if (@(Get-AssignmentsTo $Root $name).Count -ne 1) { return "`$$name, which is assigned more than once" }
+    # r21 (adversary pass A1 class): the count from the index, never a copy of every assignment (n stores to one name each checked).
+    if ((Get-AssignmentCount $Root $name) -ne 1) { return "`$$name, which is assigned more than once" }
     # Variable parameters are read by the route model below (Get-PsScriptRootRebinding's precedent): Get-OtherBindings would count a native
     # tool's `-o $out` against every name. Both lookups are per-tree indexes / memos (r1 adversary A5).
     $other = $null
@@ -5944,8 +5972,22 @@ function Get-SpliceCallSites([string]$Path) {
     # r19 (sol r17 pass 2 A2 sibling): its bytes are recorded as it is read, and checked again at the end of the scan. r19 pass 2 A1:
     # parsed from the bytes held at that read (Get-ScannedInputText), under the name ParseFile gave it, never by reopening the spelling.
     $sourcePath = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-ScannedInputText $Path), $sourcePath, [ref]$tokens, [ref]$errors)
     $source = Get-RepoRelativePath $Path
+    # r21 (adversary pass A2): a file the read cannot complete (a byte range another handle locked, access denied mid-read) is a splice
+    # finding, as ParseFile's read error was before the read moved to the held bytes; it no longer ends the scan with no verdict. Only an
+    # I/O or access error is a finding: a file that changes, reaches no file or crosses too many links still ends the run nonzero.
+    $sourceText = $null
+    try { $sourceText = Get-ScannedInputText $Path }
+    catch {
+        $readError = $null
+        for ($cause = $_.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+            if ($cause -is [System.IO.IOException] -or $cause -is [System.UnauthorizedAccessException]) { $readError = $cause; break }
+        }
+        if ($null -eq $readError) { throw }
+        Add-SpliceFinding $source 0 '' (Get-BoundedReason $readError.Message) 'splice source does not parse (it cannot be read); its splice call sites cannot be enumerated'
+        return
+    }
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($sourceText, $sourcePath, [ref]$tokens, [ref]$errors)
     $sourceDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).ProviderPath
     foreach ($err in @($errors)) {
         Add-SpliceFinding $source $err.Extent.StartLineNumber '' $err.Message 'splice source does not parse; its splice call sites cannot be enumerated'
