@@ -37,7 +37,8 @@
 #
 # QUIET RATE. ConvertFrom-VenueGateLog reads the PROBE lines Wait-VenueQuiet.ps1 appends to a gate log (v1 shape:
 # `PROBE venue-quiet-probe-<yyyyMMddTHHmmssfff>Z <venue> samples=<a/b/c> mean=<m> state=QUIET|BUSY|UNKNOWN ...`); the hour is the UTC hour of the job id's
-# stamp and a job id seen in two logs is counted once. Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
+# stamp and a job id seen in two logs is counted once (each log in the encoding its own mark names, else UTF-8; a log whose mark is not UTF-8 is handed back in
+# -ForeignEncodingLog and counted by the chain as foreignEncoding=<n>, because lines appended to it in UTF-8 are not read). Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
 # counted apart and is never a probe that measured anything). Select-VenueQuietWindow decides whether a chain should wait for a later hour.
 # Nothing here reads a venue share, submits a job or touches a process.
 
@@ -809,18 +810,90 @@ function Release-VenueClaim {
     }
 }
 
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r10 (adversary-5aa8b691.json A1): the base's [IO.File]::ReadAllLines, returning also the encoding its reader decoded the file in. It is
+# the same StreamReader ReadAllLines builds (the path, Encoding.UTF8, byte-order mark detection: read-only sharing, lines broken at CRLF, CR or LF), read to its end and
+# disposed inside .NET, so the handle never outlives the native call. Compiled once per process on first use (C# 5 syntax), as DualVenueRunner.psm1's PNG CRC type is.
+$script:GateLogReaderTypeName = 'VenueGateLogReaderR10'
+$script:GateLogReaderSource = @'
+public static class VenueGateLogReaderR10 {
+    public static string[] ReadAllLines(string path, out System.Text.Encoding encoding) {
+        System.Collections.Generic.List<string> lines = new System.Collections.Generic.List<string>();
+        using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) { lines.Add(line); }
+            encoding = sr.CurrentEncoding;
+        }
+        return lines.ToArray();
+    }
+}
+'@
+function Get-VenueGateLogReaderType {
+    # The one [type] VenueGateLogReaderR10, compiled on first use; throws when it cannot be had. r11 (adversary-014fc339.json A1, A2): the compile is robust to the process
+    # it runs in.
+    #   A2: it binds no ambient Add-Type default. A caller's $PSDefaultParameterValues in this module's scope (Add-Type:PassThru made this helper return the type objects
+    #   too, Add-Type:OutputAssembly wrote a DLL and loaded nothing) is shadowed by an empty one in this function's own scope, and Add-Type's output is discarded.
+    #   A1: two runspaces of one process can both miss the type and both compile it; the second Add-Type then reports TYPE_ALREADY_EXISTS although the type is loaded.
+    #   Whatever an Add-Type reports, the type is looked up again, and only a type that is still missing is a failure.
+    $ErrorActionPreference = 'Stop'
+    $t = $script:GateLogReaderTypeName -as [type]
+    if ($null -ne $t) { return $t }
+    $PSDefaultParameterValues = @{}
+    $failure = $null
+    try { $null = Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop } catch { $failure = $_ }
+    $t = $script:GateLogReaderTypeName -as [type]
+    if ($null -ne $t) { return $t }
+    if ($null -ne $failure) { throw $failure }
+    throw "the gate log reader type $($script:GateLogReaderTypeName) did not load"
+}
+
 function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
     The venue's quiet probes from one or more gate logs: one record per job id (a job id seen twice counts once), hour = the UTC hour of the job id's stamp.
+    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9: each log is read exactly as the base's [IO.File]::ReadAllLines read it (one UTF-8 StreamReader that lets the file's byte-order
+    mark name another encoding, sharing read only, every line read and the file closed BEFORE any line is matched; lines broken at CRLF, CR or LF), and that same reader
+    tells which encoding it decoded. A log whose mark names an encoding other than UTF-8 (UTF-16 or UTF-32: another tool wrote it) is added to -ForeignEncodingLog, when the
+    caller passes one, as @{ path; encoding }: a probe run with a hard cutoff appends its lines in UTF-8 whatever the file holds (Wait-VenueQuiet.ps1), so a run dir reused
+    with such a log can hold PROBE records this read cannot see, and the caller says so (the chain's quiet-rate table: foreignEncoding=<n>) instead of losing them silently (sol r7
+    B1). Nothing here guesses at them: a UTF-16 line can hold the exact bytes of a UTF-8 line, so a log of mixed encodings has no one decoding, and r8's byte scan for records
+    in every encoding fabricated or lost records and scanned without bound (adversary-42ec2264.json A1-A5). Nothing here writes to any stream either (adversary-98d446fb.json
+    A2/A3, adversary-dfb05dfa.json A3: a stderr note could throw, lose a non-ASCII path, or block on a full pipe). A log with no mark is UTF-8 and is not listed.
+    adversary-98d446fb.json A5: a log counts only once it is read to its end; a read that fails part way adds none of its lines and is reported through the error preference
+    (under SilentlyContinue the base skipped such a log and read the next one; under Stop it threw). adversary-dfb05dfa.json A1/A2/A4: every path given is read (no folding
+    of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base). r10 (adversary-d4bb2510.json
+    A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened once, inside one native call that is the base's ReadAllLines and also returns the
+    encoding its reader decoded in (VenueGateLogReaderR10). That call closes its handle inside .NET, as ReadAllLines did, so no PowerShell statement here runs while the
+    log is write-denied, and a failed read has released the file before its error is routed. The mark and the lines come from the same reader, and no byte-array bound is
+    added. This help names no consumer script by file name: a help line that does not
+    start with '#' is code to the evidence-consumer scan (test_playback_evidence_completeness.py ConsumerExitCodeScanTests).
     #>
-    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue)
+    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [System.Collections.Generic.List[object]]$ForeignEncodingLog = $null)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
     $records = [System.Collections.Generic.List[object]]::new()
+    $t = $null
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadAllLines($p)) {
+        $lines = $null; $enc = $null
+        if ($null -eq $t) {
+            # r11 (adversary-014fc339.json A1): the reader type is had once per call, at the first log there is, apart from the read: a type that cannot be had is no read
+            # failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). A reader that cannot be built reads no log, so the
+            # call ends with a terminating error whatever the error preference.
+            try { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }
+        }
+        # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
+        # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
+        # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
+        # the base). A failed read has released its handle before its error is routed. The encoding is the one that same reader decoded the lines in, so it belongs to
+        # the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
+        # r11 fix 1 (adversary-88a8d7e5.json A1): the read is a bare statement, as the base's [IO.File]::ReadAllLines was, with no catch of this reader's own, so a failed
+        # read is routed exactly as the base's: under SilentlyContinue the log is skipped and the next one read; inside a caller's try/catch it reaches that catch; under
+        # Stop it throws. (r9's catch + WriteError turned it non-terminating, so a caller's catch never saw it.) A failed read leaves $lines $null (a read file gives an
+        # array, empty for an empty file), so a log counts only once read to its end.
+        $lines = $t::ReadAllLines($p, [ref]$enc)
+        if ($null -eq $lines) { continue }
+        if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
+        foreach ($line in $lines) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value

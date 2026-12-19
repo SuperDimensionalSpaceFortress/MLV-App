@@ -273,6 +273,15 @@ function Write-Gate([string]$Line) {
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
 # that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r4: with a hard cutoff the gate log is appended in UTF-8 ([IO.File]::AppendAllText), whatever the file holds; Add-Content, without one, keeps
+# an existing file's encoding. That is a contract on the caller, not an encoding check: the only caller that passes -HardCutoffUtc/-HardCutoffTs is Invoke-VenueLeaseBatch.ps1,
+# and the -GateLog it passes is its own run output <RunDir>\gate.log (its output census, its name pin, created empty when absent), which only this script writes, Add-Content and
+# this appender alike, so it is UTF-8 from its first byte. r1-r3 read the file's mark to keep a UTF-16 log's encoding here; every form of that read (per line, once at startup,
+# waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log. A run dir
+# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing). No read of the
+# file is added here or in the caller (the r8 first pass's caller-side mark read added a stale decision, an unbounded prefix read and a refusal: adversary-4ab2eff8). r9 (sol
+# r7 B1): the quiet-rate history (VenueChain.psm1 ConvertFrom-VenueGateLog) reads each log by its own mark, as on the base, and the chain COUNTS the logs whose mark is not
+# UTF-8 (foreignEncoding=<n>), so those UTF-8 lines are a typed gap in the history, never a silent one; it does not guess at them (r8's byte scan: adversary-42ec2264 A1-A5).
 $script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
