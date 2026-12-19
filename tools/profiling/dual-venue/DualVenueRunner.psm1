@@ -667,10 +667,22 @@ function Get-DvCommittedFile {
     foreach ($segment in @($RelativePath -split '/')) { $layers.Add($prefix + '.gitattributes'); $prefix += $segment + '/' }
     $listed = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs (@('ls-tree', '-z', $headSha, '--') + $layers)
     if ($listed.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $layerIds = [Collections.Generic.List[string]]::new()
     foreach ($row in @([Text.Encoding]::UTF8.GetString($listed.bytes).Split([char]0) | Where-Object { $_.Length -gt 0 })) {
         if ($row -cnotmatch '^100(644|755) blob (?<id>[0-9a-f]{40})\t') { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
-        if ((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-e', $Matches['id'])).exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+        $layerIds.Add($Matches['id'])
     }
+    # $true when every committed layer is a blob this repository holds. Checked BEFORE the attribute verdict and again AFTER the hash (r16, adversary r15
+    # pass A5 on 600d8ea2: a loose layer blob that disappeared after its check and before check-attr was read as an absent layer, so core.autocrlf hashed a
+    # CRLF edit of a `-text` source to its LF blob and the edit was admitted), so a layer missing at either check refuses. Boundary, as for info/attributes
+    # below: a blob removed and restored between the two checks, faster than the hash runs, is the repository's own object store changing under the reader.
+    $layersHeld = {
+        foreach ($layerId in $layerIds) {
+            if ((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-e', $layerId)).exitCode -ne 0) { return $false }
+        }
+        return $true
+    }
+    if (-not (& $layersHeld)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $infoPathRead = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--git-path', 'info/attributes')
     if ($infoPathRead.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $infoPath = [Text.UTF8Encoding]::new($false).GetString($infoPathRead.bytes).TrimEnd("`r", "`n")
@@ -711,6 +723,7 @@ function Get-DvCommittedFile {
     $work = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs ($attrArgs + @('hash-object', "--path=$RelativePath", '--', $workFile)) -Environment $attrEnv
     if ($work.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     if (-not (& $infoHasNoRow)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    if (-not (& $layersHeld)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $content = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', 'blob', $blobSha)
     if ($content.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $last = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('log', '-1', '--format=%H', $headSha, '--', $RelativePath)

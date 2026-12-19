@@ -22,7 +22,8 @@
 # -PlaybackProcessing is refused (REFERENCE_FRAME_CAPTURE_SCRIPT_PREDATES_GATE_PROFILE) rather than failing at parameter binding on a venue.
 # So is a -ToolsCommit whose gui-smoke-length-gate.ps1 does not declare the guard the job calls in its own process (r15, adversary r14 pass A3 on ec0bd66e:
 # Test-GuiSmokeParentEnvironment, judging the inherited names the job scrubs, with an -Environment table): REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD,
-# rather than exit 227 at captureSetup on a venue, which lost the capture's own acceptance or exit 44.
+# rather than exit 227 at captureSetup on a venue, which lost the capture's own acceptance or exit 44. That includes a gate script whose dot-source fails
+# before the guard exists, or whose guard the no-argument call cannot bind (r16, adversary r15 pass A1 and A2 on 0387711e).
 #
 # THE BUNDLE IS AN EXPLICIT, PINNED MANIFEST -- the pattern of attr3-stage-smoke-runner-job.ps1. The capture script is not
 # launchable alone: it dot-sources gui-smoke-length-gate.ps1 through $PSScriptRoot. The closure (below, $CaptureClosure) is a
@@ -1271,6 +1272,12 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
     if (@($parseErrors).Count -ne 0) { return $false }
+    # THE WHOLE SCRIPT LOADS (r16, adversary r15 pass A2 on 0387711e): the job DOT-SOURCES the script, which binds a script-level param block with no
+    # argument (a bad default threw before the guard was defined) and checks every #Requires line against the venue's host; neither was judged, since only
+    # the guard's own parameters were. As for the capture script (Test-ReferenceFrameCaptureParameters), a #Requires line, a using statement and a class
+    # or enum are refused, and so is any script-level param or dynamicparam block (the job passes the script nothing, so it has no use for one).
+    if ($null -ne $scriptAst.ParamBlock -or $null -ne $scriptAst.DynamicParamBlock -or $null -ne $scriptAst.ScriptRequirements -or @($scriptAst.UsingStatements).Count -ne 0 -or
+        @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeDefinitionAst] }, $true)).Count -ne 0) { return $false }
     # a declaration names the command with or without a scope prefix (function script:X, local:, global:, private:), and each defines the X the job calls
     # (r15, adversary r15 pass A4 on 600d8ea2: a second, prefixed declaration replaced the checked one, and a prefixed lone one was refused)
     $guards = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -1280,10 +1287,16 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $paramText = if ($null -ne $guards[0].Body.ParamBlock) { $guards[0].Body.ParamBlock.Extent.Text } else { 'param(' + (@($guards[0].Parameters | ForEach-Object { $_.Extent.Text }) -join ', ') + ')' }
     if (-not (Test-ReferenceFrameCaptureParameters -Text $paramText -OtherCallArguments @(, @('Environment', [hashtable], $null)))) { return $false }
     # the job also makes the capture's NO-argument call (r15, adversary r15 pass A2 on 600d8ea2), so -Environment may not be mandatory: only an explicit
-    # Mandatory = $false is admitted on it
+    # Mandatory = $false is admitted on it. That call binds -Environment's DEFAULT (r16, adversary r15 pass A1 on 0387711e: 'not-a-table' passed, since a
+    # passed parameter's default is never judged by the capture's rules, and the no-argument call failed binding, 227), so it is none, or a constant that
+    # [hashtable] binding takes: $null or @{} (Get-ReferenceFrameConstantValue; anything PowerShell would have to run is refused).
     $parameters = if ($null -ne $guards[0].Body.ParamBlock) { @($guards[0].Body.ParamBlock.Parameters) } else { @($guards[0].Parameters) }
     foreach ($parameter in $parameters) {
         if (-not [string]::Equals([string]$parameter.Name.VariablePath.UserPath, 'Environment', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($null -ne $parameter.DefaultValue) {
+            $environmentDefault = Get-ReferenceFrameConstantValue $parameter.DefaultValue
+            if (-not $environmentDefault.ok -or ($null -ne $environmentDefault.value -and $environmentDefault.value -isnot [hashtable])) { return $false }
+        }
         foreach ($attribute in @($parameter.Attributes | Where-Object { $_ -is [System.Management.Automation.Language.AttributeAst] })) {
             foreach ($named in @($attribute.NamedArguments | Where-Object { [string]::Equals($_.ArgumentName, 'Mandatory', [StringComparison]::OrdinalIgnoreCase) })) {
                 $isFalse = -not $named.ExpressionOmitted -and $named.Argument -is [System.Management.Automation.Language.VariableExpressionAst] -and
