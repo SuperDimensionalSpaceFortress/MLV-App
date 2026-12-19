@@ -928,11 +928,14 @@ function Invoke-ClaimRetryRequest {
         # pass 2 A2: and the worker itself sends nothing once either end has passed by its own reads (a caller suspended between this check and the worker's first step); r2 A1: those
         # ends are the ones handed over above, never rebuilt here
         $async = $ps.BeginInvoke(); $started = $true
+        # r8 (sol r7 B3): the publication of a cutoff, handed to every joint sample taken while the worker may still reach its gate, so a cutoff one of its tries sees is published
+        # before it tries again (the slice loop's own publication below stays: it covers the stopwatch end, which the sample does not judge)
+        $publishCut = { [Threading.Monitor]::Enter($state.lock); try { if (-not $state.decided) { $state.abandoned = $true } } finally { [Threading.Monitor]::Exit($state.lock) } }
         # r1 adversary A2: an end reached is the end, no look after it (the base's one WaitOne never looked past its bound either). Which side a grant lands on is decided once, under the
         # lock below, as before: a grant the worker decided first is the claim loop's (which still refuses one at or after -DeadlineUtc, and cuts or skips its guard), any other it releases itself.
         while ($true) {
             # r3 (adversary-bfb454a9.json A1): both ends read as of ONE fresh stopwatch read, taken after the wall-clock lookup ($script:ClaimRetryClockPair)
-            $pw = & $script:ClaimRetryClockPair $waitClock $waitEndUtc
+            $pw = & $script:ClaimRetryClockPair $waitClock $waitEndUtc $publishCut
             $utcLeft = [double]$pw.endOnClock - [double]$pw.now
             $left = [Math]::Min([double]$timeoutSec, [double]$pw.endOnClock) - [double]$pw.now
             # r4 (adversary-af437ef2.json A2): a cutoff this caller saw is published to the worker AT ONCE, under the lock, before anything else (the answer sample below, the
@@ -942,8 +945,8 @@ function Invoke-ClaimRetryRequest {
         }
         # pass 2 A1: the wait GAVE UP when it ended at an end, or its wake found either end passed (the worker finished, but after the cutoff)
         # r3 (adversary-bfb454a9.json A1): judged on the joint sample too, so an answer is never taken on a stopwatch read that a stalled wall-clock lookup made stale
-        $pg = & $script:ClaimRetryClockPair $waitClock $waitEndUtc
-        $gaveUp = -not $ended -or -not (([Math]::Min([double]$timeoutSec, [double]$pg.endOnClock) - [double]$pg.now) -gt 0)
+        $pg = & $script:ClaimRetryClockPair $waitClock $waitEndUtc $publishCut
+        $gaveUp =-not $ended -or -not (([Math]::Min([double]$timeoutSec, [double]$pg.endOnClock) - [double]$pg.now) -gt 0)
     } finally {
         if ($started) {
             [Threading.Monitor]::Enter($state.lock)
@@ -1069,7 +1072,9 @@ function Invoke-ClaimRetryRelease([DateTime]$DeadlineUtc, [string]$Nonce) {
         # r3 (adversary-bfb454a9.json A1, A4): both ends are read through ONE joint sample ($script:ClaimRetryClockPair), whose stopwatch read comes after the wall-clock lookup, so a
         # stalled lookup never leaves a stale positive allowance (a slice started, or an answer taken, past the cap); and -DeadlineUtc is placed on this stopwatch by that sample,
         # so a stall in the sizing is charged once. $sec is a stopwatch end: the reserve counted from the clock's start, or the deadline less the tail, whichever is first.
-        $leftNow = { $p = & $script:ClaimRetryClockPair $waitClock $waitEndUtc; [Math]::Min([double]$sec, [double]$p.endOnClock) - [double]$p.now }
+        # r8 (sol r7 B3): a cutoff a try of the sample sees is published to the worker (flags.cancel, its gate) before the sample tries again; before the worker's flags exist
+        # (the room sample below) there is no worker to tell
+        $leftNow = { $p = & $script:ClaimRetryClockPair $waitClock $waitEndUtc { if ($null -ne $relFlags) { $relFlags.cancel = $true } }; [Math]::Min([double]$sec, [double]$p.endOnClock) - [double]$p.now }
         $p0 = & $script:ClaimRetryClockPair $waitClock $DeadlineUtc
         $sec = [Math]::Min([double]([double]$p0.endOnClock - $script:ClaimRetryRefusalTailSec), [double]$script:ClaimRetryRequestReserveSec)
         if ($sec - [double]$p0.now -le 0) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; $why = 'had no time left before -DeadlineUtc'; return "NO_ROOM (no time was left before -DeadlineUtc to release it; the claim still names this process, so it is broken as dead-pid once the process exits)" }
@@ -1162,12 +1167,18 @@ $script:ClaimRetryRefusalTailSec = 0.25
 $script:ClaimRetryClockSkewSec = 0.02
 $script:ClaimRetryClockTries = 4
 $script:ClaimRetryClockPair = {
-    param($Clock, [DateTime]$EndUtc)
+    param($Clock, [DateTime]$EndUtc, [scriptblock]$OnCut = $null)
     # r3 pass 1 (adversary-162134d2.json A1): a CUTOFF any try saw is final: a try whose wall-clock read left u at or under 0 (the end had passed, or the wall clock could not be
     # read: Get-VenueUtcLeftSec's fail-closed 0) pins the end at its c1 + u, and no later try that reads more room (a UTC rollback after it) can clear it ($cutEnd). Otherwise
     # the LAST try places the end, so a once-only stall that the re-sample got past is not charged (A4). At least one try is always made (do/while), so a missing tries value
     # samples once and never leaves the end unset.
-    $pairChain = Get-Module VenueChain; $c1 = 0.0; $u = 0.0; $c2 = 0.0; $i = 0; $cutEnd = [double]::PositiveInfinity
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B3 = OPEN 96dd23d2-A4): that cutoff was held only here ($cutEnd) until the sample returned, so while it tried again (its
+    # stopwatch reads lay over the skew apart) a worker whose import ended after a UTC rollback read its gate open and started work after a cutoff its caller had seen. -OnCut
+    # (the caller's publication: abandoned under the request's lock, the release's and the guard's flags.cancel) runs at the FIRST try whose end is certain to have passed at
+    # its own last read ($cutEnd at or before c2: u at or under 0, or an earlier try's c2 + u reached), before any later try's wall-clock read, and once. A try that only
+    # stalled (u above 0) publishes nothing, so a stall the re-sample gets past is still not charged; and when it ran, endOnClock is at or before now, so the caller's own
+    # answer is the same cutoff.
+    $pairChain = Get-Module VenueChain; $c1 = 0.0; $u = 0.0; $c2 = 0.0; $i = 0; $cutEnd = [double]::PositiveInfinity; $cutPublished = $false
     do {
         $c1 = [double]$Clock.Elapsed.TotalSeconds
         $u = [double](& $pairChain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $EndUtc)
@@ -1177,6 +1188,7 @@ $script:ClaimRetryClockPair = {
         # try saw (the release's tail, the request's start floor, the guard's content floor, all derived from this end) is then final too. A once-only stall the re-sample
         # got past stays uncharged: the stalled try's c2 + u is at or after the true end. A try with u at or under 0 still pins the end at c1 + u.
         $cutEnd = [Math]::Min($cutEnd, $(if (-not ($u -gt 0)) { $c1 + $u } else { $c2 + $u }))
+        if ($null -ne $OnCut -and -not $cutPublished -and -not ($cutEnd -gt $c2)) { $cutPublished = $true; $null = & $OnCut }
         $i++
     } while ($c2 - $c1 -gt $script:ClaimRetryClockSkewSec -and $i -lt $script:ClaimRetryClockTries)
     [pscustomobject]@{ endOnClock = [Math]::Min($cutEnd, $c1 + $u); now = $c2 }
@@ -1325,7 +1337,8 @@ function Invoke-InputGuard {
         $chain = Get-Module VenueChain
         # r3 (adversary-bfb454a9.json A1): both ends read as of ONE stopwatch read taken after the wall-clock lookup ($script:ClaimRetryClockPair), so a stalled lookup never leaves
         # a stale allowance: no slice started, and no answer acted on, past $bound or endUtc + 0.5 s
-        $leftNow = { $p = & $script:ClaimRetryClockPair $boundClock $gbEnd; [Math]::Min([double]$bound, [double]$p.endOnClock) - [double]$p.now }
+        # r8 (sol r7 B3): a cutoff a try of the sample sees is published to the worker (flags.cancel, its gate) before the sample tries again
+        $leftNow = { $p = & $script:ClaimRetryClockPair $boundClock $gbEnd { $guardFlags.cancel = $true }; [Math]::Min([double]$bound, [double]$p.endOnClock) - [double]$p.now }
         # r1 adversary A1: that end is read again right before the worker starts: one passed during the setup starts no read (fail closed: every location unknown, nothing more into -RunDir)
         if ($null -ne $gbEnd -and -not ((& $leftNow) -gt 0)) {
             return [pscustomobject]@{ kind = 'content'; item = 0; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $true; noAnswer = $true; readAbandoned = $false
@@ -1696,14 +1709,17 @@ function Get-InputContentRefusal {
                 $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound)
                 # r6 pass 14 (adversary-c70bb815.json A4): a bound spent before the read (at or under 0) starts nothing (the native reader answers TIMEOUT before any task), so it
                 # is the typed no-room refusal, never a read given up on with its location unknown
-                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if (& $specSpent) { return $lateHit }; return $noAnswerHit }
+                # r8 (sol r7 B1 = OPEN 96dd23d2-A3): and so is a POSITIVE bound whose UTC content end passed before the reader's entry: the reader says it launched nothing
+                # (NOT_LAUNCHED), which the relative bound alone could not show
+                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if ((& $specSpent) -or ($sr.Count -gt 3 -and [string]$sr[3] -ceq 'NOT_LAUNCHED')) { return $lateHit }; return $noAnswerHit }
                 if (& $specLate) { return $lateHit }   # r6 A2: an answer after the sized end is not taken, whatever it says
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
             } elseif ($g.specSha256) {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
                 # r6 pass 14 A4: a spent bound started nothing: no room (skipped at the open guard, as below), never a read given up on
-                if ($specRead.state -ceq 'TIMEOUT') { if (& $specSpent) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
+                # r8 (sol r7 B1): nor did a read the reader never launched (the UTC content end passed before its entry), whatever the relative bound read
+                if ($specRead.state -ceq 'TIMEOUT') { if ((& $specSpent) -or $specRead.launched -eq $false) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
                 # r6 A2: an answer after the sized end is not taken; at the open guard the scalar form skips it as it skips a read it had no room for (the leg's own
                 # -ExpectSpecSha256 still binds the bytes it runs)
                 if (& $specLate) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }
@@ -1888,8 +1904,11 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # r4 pass 2 (adversary-ec774de0.json A1): a guard worker (no -DeadlineUtc in its scope) whose budget was cut to the run's deadline hands that budget's UTC content end (.endUtc)
     # over as the absolute end: no read starts at or after it and no answer is taken after it, whatever the wall clock did after the bound was sized
     if ($script:deadline -isnot [datetime] -and $null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $notAfterTicks = [long]$script:guardBudget.endUtc.ToUniversalTime().Ticks }
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): and whether the read was launched at all (the native reader's own answer, taken where it decides it), so a TIMEOUT
+    # that fired before any read started (a positive bound, the UTC end passed before the reader's entry) is told from a read given up on (Get-InputContentRefusal)
+    $id = $null; $launched = $false
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id, [ref]$launched)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; launched = [bool]$launched }
 }
 
 function Get-BytesSha256([byte[]]$Bytes) {
@@ -1916,7 +1935,9 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # between its floor check and this read passes a NEGATIVE remainder, and reading that as "none" handed the read Get-SpecReadBoundSec (the 120 s cap in the guard worker, which
     # has no -DeadlineUtc in scope). A bound that was passed is used as it is: Read-SpecBytesWithin starts no read on one at or under 0 (TIMEOUT at once, SPEC_READ_TIMEOUT here).
     $specRead = Read-SpecBytesWithin $Path $(if ($PSBoundParameters.ContainsKey('BoundSec')) { $BoundSec } else { Get-SpecReadBoundSec })
-    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): a fourth element NOT_LAUNCHED when the reader started no read (the content guard types that as no room, not as a read
+    # given up on); every other caller reads the first two
+    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it", '', $(if ($specRead.launched -eq $false) { 'NOT_LAUNCHED' } else { '' }) }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the judging moved to VenueLegSpecPreflight.psm1 (Get-VenueLegSpecRefusal), the ONE predicate Invoke-VenueChain.ps1 and this script's scalar
     # route (Get-ScalarLegShapeRefusal) call too: not one JSON object; R2-NARROW-1 r2 (adversary-7c5bfe86.json A7) a legType the strict reader cannot type ('unknown': the shape check
@@ -1989,7 +2010,11 @@ function Get-ExportBudgetRefusal([string]$Path) {
     $boundFloor = [Math]::Floor([Math]::Min([double]$script:ExportBudgetPreflightCapSec, $room))
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor   # (in range: the floor is between 1 and the 120 s cap)
-    $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-PreflightBudgetOnly', '-ClipId', $clipId, '-Format', $format, '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B2): the child's bound is deadline-derived, so its wait also gets the ABSOLUTE end the room was measured to (-DeadlineUtc less
+    # the reserve and the cleanup budget): Invoke-VenueBoundedProcess slices both its exit waits against it, so a wall-clock step past it ends the wait within one slice (one
+    # relative -TimeoutSec held the batch for the rest of it); a child seen exiting after it is a timeout, and none is started past it
+    $childEndUtc = $deadline.AddSeconds(-$script:ExportBudgetPreflightReserveSec - ($script:ExportBudgetPreflightCleanupMs / 1000.0))
+    $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-PreflightBudgetOnly', '-ClipId', $clipId, '-Format', $format, '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs -EndUtc $childEndUtc
     if ($bp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($bp.started -eq $false) { "'$Path' cannot be run: the export budget preflight was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the export budget preflight did not answer in $boundSec s and was killed ($(if ($bp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $text = (@($bp.stdout, $bp.stderr) | Where-Object { $_ }) -join "`n"
     if ($text -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: $($Matches[0] -replace '\s+', ' ')" }
@@ -2002,7 +2027,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     $boundFloor = [Math]::Floor([Math]::Min([double]$script:ExportBudgetPreflightCapSec, $room))
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor
-    $fp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-DescribeTimeBudgetBytes', '0', '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
+    $fp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-DescribeTimeBudgetBytes', '0', '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs -EndUtc $childEndUtc   # r8 (sol r7 B2): the same absolute end
     if ($fp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($fp.started -eq $false) { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor did not answer in $boundSec s and was killed ($(if ($fp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $floorText = (@($fp.stdout, $fp.stderr) | Where-Object { $_ }) -join "`n"
     if ($floorText -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: the clip did not resolve here, and the clip-independent floor alone (a 0-byte clip) is refused: $($Matches[0] -replace '\s+', ' ')" }
