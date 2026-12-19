@@ -227,7 +227,7 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 return null;
             }
-            done.Wait();
+            return System.Threading.Volatile.Read(ref result);
         }
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         return result;
