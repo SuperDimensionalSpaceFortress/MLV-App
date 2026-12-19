@@ -403,7 +403,12 @@ function Get-RowFigures([string]$ReceiptPath, $Leg, [string]$Backend, [object]$P
     if (-not (Test-DvOrdinalIn $outcomeText @('PASS', 'FAIL'))) { $f.noFigure = "RECEIPT_OUTCOME_$outcomeText"; return $f }
     $m =Get-DvProp $rc 'metrics'; $pb = Get-DvProp $rc 'playback'; $pm = Get-DvProp $m 'presentMonStats'
     $entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = $Leg.legId; backend = $Backend; displayMode = [string](Get-DvProp (Get-DvProp $rc 'display') 'requestedMode'); scaleFactor = Get-DvProp (Get-DvProp $rc 'scale') 'requestedScale' }
-    $row = try { Get-DvMatrixRow -PlanEntry $entry -Receipt $rc } catch { $null }
+    # r20 (adversary pass 16 A2): a receipt the matrix refuses as a speed cell (a paired-seek look, an ambiguous look or paired-seek member, a visual twin) carries no
+    # figure here either: no fps map, no copied rates, never a measured row. The matrix's own rule (DualVenueRunner.psm1 Get-DvMatrixSpeedCellRefusal), and a
+    # refusal check that throws is no figure too (fail closed)
+    $speedCellRefusal = try { Get-DvMatrixSpeedCellRefusal -PlanEntry $entry -Receipt $rc -ReceiptText $rcText } catch { "the speed-cell check could not read the receipt ($($_.Exception.Message))" }
+    if ($speedCellRefusal) { $f.noFigure = "MATRIX_SPEED_CELL_REFUSED ($speedCellRefusal)"; return $f }
+    $row = try { Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -ReceiptText $rcText } catch { $null }   # the TEXT too (r18, adversary pass 13 A2)
     $f.outcome = [string](Get-DvProp $rc 'outcome')
     $f.fps = [ordered]@{
         presentedFps = $(if ($row) { $row.presentedFps } else { $null }); timelineFpsAfterFirstPresent = $(if ($row) { $row.timelineFpsAfterFirstPresent } else { $null })

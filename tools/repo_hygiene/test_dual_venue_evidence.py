@@ -366,6 +366,28 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1: Look Assist Cinematic stills paused at six known frames of each benchmark clip (the same-frame s2 cell with legId, card,
+# clipId and look.pairedSeekFrames changed), measured against the owner's graded JPG sequence at the matched frames. test_dual_venue_paired_seek pins their shape.
+GRADE_CORPUS_LEGS = {f"legs/{clip.lower()}-grade-corpus-look-seek.json": (clip, frames) for clip, frames in (
+    ("M16-1457", [125, 375, 625, 874, 1124, 1374]), ("M16-1456", [80, 240, 400, 560, 720, 880]), ("M16-1243", [50, 149, 248, 348, 447, 546]))}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *GRADE_CORPUS_LEGS)
+# LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r3: the only criteria a native (playbackConform 'off') M16-1456 leg may carry. The HFR-native rule keeps M16-1456 off
+# the native arm because 16.2 s of native play is under the 20 s floor of a speed claim; a paused-still leg makes no pace or frame-count claim, and plays
+# native so each still is the source frame the graded JPG matches.
+NATIVE_M16_1456_STILL_METRICS = frozenset({"lookAssistForced", "lookFlavorReported"})
+
+
+def native_arm_on_m16_1456_refusal(spec: dict) -> "str | None":
+    """Why a leg spec may not carry the native arm on M16-1456, or None when it may (any other clip or arm, or a paired-seek still leg)."""
+    if spec.get("clipId") != "M16-1456" or (spec.get("generatorArgs") or {}).get("playbackConform") != "off":
+        return None
+    if spec.get("legType") != "look" or (spec.get("look") or {}).get("pairedSeek") is not True:
+        return "native arm on M16-1456 outside a paired-seek look leg"
+    metrics = {row.get("metric") for per_backend in (spec.get("criteria") or {}).values() for rows in per_backend.values() for row in rows}
+    extra = sorted(str(m) for m in metrics - NATIVE_M16_1456_STILL_METRICS)
+    return f"native arm on M16-1456 with a pace or frame-count criterion: {extra}" if extra else None
+
+
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -9008,7 +9030,9 @@ class LegSpecSchemaTests(unittest.TestCase):
         self.schema = json.loads((DV / "leg-spec.schema.json").read_text(encoding="utf-8"))
 
     def test_the_shipped_legs_validate_and_cover_speed_and_look(self) -> None:
-        legs = sorted((DV / "legs").glob("*.json"))
+        # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r2 (adversary pass 3 A1): every spec FILE under legs/, nested folders included (the runner binds any
+        # committed blob there), so a nested `Look` / `PairedSeekFrames` spelling meets the schema's additionalProperties refusal too
+        legs = sorted(p for p in (DV / "legs").rglob("*.json") if p.is_file())
         self.assertGreaterEqual(len(legs), 2)
         types = set()
         for path in legs:
@@ -9245,11 +9269,42 @@ class LegSpecSchemaTests(unittest.TestCase):
         self.assertEqual(sorted(named), sorted(HFR_NATIVE_LEGS))
         roles = json.loads((DV / "venues.json").read_text(encoding="utf-8"))["roles"]
         self.assertEqual(roles["HFR-NATIVE-60FPS-FULLRES-1"], {"bachelor": "acceptance", "ultra-magnus": "supplementary"})
-        # M16-1456 never carries the native arm
-        for path in (DV / "legs").glob("*.json"):
+        # M16-1456 never carries the native arm on a pace or frame-count claim. LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r3: its paired-seek still leg plays
+        # native (test_every_leg_on_the_59_94_fps_clips_names_its_conform_arm requires 'off' there) and is the only native M16-1456 leg
+        native_1456 = []
+        for path in sorted(p for p in (DV / "legs").rglob("*.json") if p.is_file()):
             spec = json.loads(path.read_text(encoding="utf-8"))
-            if spec["clipId"] == "M16-1456":
-                self.assertNotEqual((spec.get("generatorArgs") or {}).get("playbackConform"), "off", path.name)
+            self.assertIsNone(native_arm_on_m16_1456_refusal(spec), path.name)
+            if spec["clipId"] == "M16-1456" and (spec.get("generatorArgs") or {}).get("playbackConform") == "off":
+                native_1456.append("legs/" + path.relative_to(DV / "legs").as_posix())
+        self.assertEqual(native_1456, ["legs/m16-1456-grade-corpus-look-seek.json"])
+
+    def test_the_native_arm_on_m16_1456_is_refused_on_every_pace_or_frame_count_shape(self) -> None:
+        """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r3: the narrowed M16-1456 rule still refuses the native arm on every shape that makes a pace or frame-count
+        claim, and admits it only on the paired-seek still leg with look-only criteria."""
+        still = json.loads((DV / "legs" / "m16-1456-grade-corpus-look-seek.json").read_text(encoding="utf-8"))
+        self.assertIsNone(native_arm_on_m16_1456_refusal(still))
+        conform = json.loads((DV / "legs" / "m16-1456-conform-fullscreen-s1.json").read_text(encoding="utf-8"))
+        self.assertIsNone(native_arm_on_m16_1456_refusal(conform), "the conform arm is not the native arm")
+        mutants = {
+            "conform leg switched to native": dict(conform, generatorArgs=dict(conform["generatorArgs"], playbackConform="off")),
+            "speed leg": dict(still, legType="speed"),
+            "export leg": dict(still, legType="export"),
+            "pairedSeek false": dict(still, look=dict(still["look"], pairedSeek=False)),
+            "pairedSeek absent": dict(still, look={k: v for k, v in still["look"].items() if k != "pairedSeek"}),
+            "pairedSeek string": dict(still, look=dict(still["look"], pairedSeek="true")),
+            "no look block": {k: v for k, v in still.items() if k != "look"},
+        }
+        for role in ("acceptance", "supplementary"):
+            for metric in ("gpuFramesTotal", "conformSourceFps", "fps"):
+                criteria = json.loads(json.dumps(still["criteria"]))
+                criteria[role]["cpu"].append({"metric": metric, "op": "ge", "value": 1})
+                mutants[f"{metric} in {role}"] = dict(still, criteria=criteria)
+        for name, spec in mutants.items():
+            with self.subTest(name):
+                self.assertIsNotNone(native_arm_on_m16_1456_refusal(spec), name)
+        for clip in ("M16-1457", "M16-1243"):
+            self.assertIsNone(native_arm_on_m16_1456_refusal(dict(still, clipId=clip, legType="speed")), clip)
 
     @requires_windows_pwsh
     def test_r28_a3_every_committed_leg_set_plans_with_unique_cells(self) -> None:
@@ -9475,7 +9530,9 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(venues["roles"][twin["card"]], venues["roles"][source["card"]], "a twin plays the role of the source it twins")
 
     def test_the_hand_listed_shipped_legs_are_exactly_the_legs_directory(self) -> None:
-        self.assertEqual(sorted(SHIPPED_LEGS), sorted("legs/" + p.name for p in (DV / "legs").glob("*.json")), "SHIPPED_LEGS drifted from the legs/ directory")
+        # r2 (adversary pass 3 A1): nested spec files count too, so a spec under legs/<sub>/ cannot ship without a hand-listed row
+        on_disk = sorted("legs/" + p.relative_to(DV / "legs").as_posix() for p in (DV / "legs").rglob("*.json") if p.is_file())
+        self.assertEqual(sorted(SHIPPED_LEGS), on_disk, "SHIPPED_LEGS drifted from the legs/ directory")
 
     def test_every_non_classic_leg_gates_on_the_flavor_the_app_reports_having_applied(self) -> None:
         """LOOK-ASSIST-FLAVORS-2 landed the flavor reader, so a cinematic leg may ship (VENUE-CINEMATIC-SPEC-1). What it may not do is PASS while the app
@@ -9652,6 +9709,10 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertEqual(spec["backends"], ["cpu"], path.name)
             elif spec["card"] == "HFR-NATIVE-60FPS-FULLRES-1":   # the Look Assist ON control of the native s1 pair (its -nola twin is classic)
                 self.assert_hfr_native_s1_flavored_leg(spec, path.name)
+            elif spec["card"] == "LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1":   # Cinematic stills paused at listed frames, matched to the owner's graded JPGs
+                self.assertIn("legs/" + path.name, GRADE_CORPUS_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
+                self.assertEqual((spec["legType"], flavor), ("look", "cinematic"), path.name)
             elif spec["card"] == "PLAYBACK-LOOK-ASSIST-ONOFF-AB-ON-PACE-TWIN-1":   # the capture-free ON arm of the t16 windowed s1 -teampart Look Assist A/B
                 self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
@@ -9913,6 +9974,8 @@ NO_PACE_TWIN_BY_DESIGN = {
        for mode in ("fullscreen", "windowed") for scale in (2, 4)},
     **{f"m16-1243-q1-cpu-look-sameframe-fullscreen-s{scale}": "same-frame copy of a paired quality-1 look cell: H vs C paused at the same listed frames, and no capture-free pace leg runs at quality mode 1"
        for scale in (2, 4)},
+    **{f"{clip}-grade-corpus-look-seek": "grade-reference stills paused at six listed frames, measured against the owner's graded JPGs; a look measurement, never a pace claim"
+       for clip in ("m16-1457", "m16-1456", "m16-1243")},
     "m16-1243-look":"Classic flavor-parity contact-sheet leg (also a supplementary row of the nightly baseline); pace claims use the Cinematic display-matrix twins",
     "m16-1243-look-scale2": "Classic flavor-parity contact-sheet leg at scale 2; pace claims use the Cinematic display-matrix twins",
     "m16-1243-look-film": "Film flavor-parity contact-sheet leg; no merged PR cites an absolute figure from it",
