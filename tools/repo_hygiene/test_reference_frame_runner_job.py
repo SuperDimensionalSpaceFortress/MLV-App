@@ -2751,10 +2751,18 @@ class GeneratorTests(_GeneratorCase):
                      "        if ($scrubbedNames.Count -gt 0) {\n"
                      "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n",
                      # r15 (r15 adversary pass A2 on eabe7234; A1, A2 on 600d8ea2): both of the capture's calls, read exactly as the capture reads them, and the
-                     # script's load output is not a guard record
-                     "            $envGates = & { $null = . $scrubGuardPath; , @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $scrubbedNames)) }\n"
-                     "            foreach ($envGate in $envGates) {\n"
-                     "                if ($envGate.verdict -ne 'OK') { $captureRefusal = \"CAPTURE: REFUSED - $($envGate.message)\"; break }\n            }\n        }\n",
+                     # script's load output is not a guard record. r17 (r16 pass A2 on cf62b0fa; r17 pass A1, A2 on 6a36effd): the capture's own preamble, in a
+                     # child pwsh (the -ExtraEnv set first, the -Environment call handed the -ExtraEnv table, nothing of the gate in the job's scopes)
+                     "                '$ErrorActionPreference = ''Stop'''\n"
+                     "                ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')\n"
+                     "                'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'\n"
+                     "                ('$null = . ''' + $scrubGuardPath.Replace(\"'\", \"''\") + '''')\n"
+                     "                'foreach ($envGate in @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $ExtraEnv))) { if ($envGate.verdict -ne "
+                     "''OK'') { Write-Output (''CAPTURE: REFUSED - '' + $envGate.message); exit 44 } }'\n"
+                     "                'exit 0'\n            ) -join '; '\n"
+                     "            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $guardCommand 2>&1 | ForEach-Object { \"$_\" })\n"
+                     "            $guardRc = $LASTEXITCODE\n"
+                     "            if ($guardRc -eq 44) { $captureRefusal = $guardOutput } elseif ($guardRc -ne 0) { throw \"SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')\" }\n        }\n",
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "    if ($null -ne $captureRefusal) {\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
@@ -3963,6 +3971,63 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                     self.assertEqual(ran.returncode, 0, f"adversary r16 A2 on cf62b0fa ({label}): the job refused a request the capture accepts, judging an "
                                      "inherited value the capture replaces before its guard: " + ran.stdout + ran.stderr + said)
                     self.assertNotEqual(self.probed_env(probe).get(name), "ambient-sentinel", f"{label}: the inherited value reached the app")
+
+    def run_guard_case(self, label: str, anchor: str, replacement: str, inherited: dict[str, str]) -> tuple[subprocess.CompletedProcess, str, Path, Path]:
+        """One off job end to end whose bundled gate has `anchor` replaced, with `inherited` in the venue's environment, on a fresh agent root; returns (ran,
+        the capture's stdout as the job published it, the published folder, the app's argv file)."""
+        self.agent = self.tmp / f"agent-guard-{label}"
+        (self.agent / "cache").mkdir(parents=True)
+        (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+        ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"guard-{label}", more_edits=(self.guard_swap(anchor, replacement),), inherited_env=inherited)
+        captured = pub / "capture-stdout.txt"
+        return ran, (captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"), pub, args_file
+
+    def test_nothing_the_gate_does_while_it_is_judged_reaches_the_jobs_own_state(self) -> None:
+        # r17, adversary r17 pass A1 on 6a36effd, its own input and its class: the off job dot-sourced the bundled gate into its own process to judge the
+        # scrubbed names, so the gate's top level and the guard's body ran in the job's scopes. `$script:StepLog = @()` (a top-level assignment the load check
+        # admits: StepLog is no variable of a fresh runspace) replaced the job's step log, and the refusal of an inherited MLVAPP_PLAY_PACE_MODE=cpu then threw
+        # InvalidCastFromStringToInteger instead of the typed exit 44. Siblings: a `function script:` declaration replaced a job function (Say), and an `exit`
+        # in the guard's body ended the job itself, before result.json. The capture runs all of this in its own process; the job now judges in a child
+        # process of its own, so each case is the capture's refusal, exit 44, with the job's own record intact.
+        function_line = "function Test-GuiSmokeParentEnvironment {"
+        param_line = "    param([hashtable]$Environment = $null)"
+        cases = (("a1-6a36effd-script-steplog", function_line, "$script:StepLog = @()\n" + function_line, {"MLVAPP_PLAY_PACE_MODE": "cpu"}),
+                 ("sibling-script-function-say", function_line, "function script:Say([string]$Message) { }\n" + function_line, {"MLVAPP_PLAY_PACE_MODE": "cpu"}),
+                 ("sibling-guard-body-exit", param_line,
+                  param_line + "\n    if ($null -ne [System.Environment]::GetEnvironmentVariable('MLVAPP_TEST_LABEL')) { exit 44 }", {"MLVAPP_TEST_LABEL": "busy"}))
+        for label, anchor, replacement, inherited in cases:
+            with self.subTest(label=label):
+                ran, said, pub, args_file = self.run_guard_case(label, anchor, replacement, inherited)
+                self.assertEqual(ran.returncode, 44, f"{label}: the capture's refusal did not reach the job's exit code: " + ran.stdout + ran.stderr + said)
+                self.assertNotIn("InvalidCast", ran.stdout + ran.stderr, f"adversary r17 A1 on 6a36effd ({label}): the gate replaced the job's state")
+                self.assertIn("RESULT=REFERENCE_FRAME_CAPTURE_FAILED EXIT=44", ran.stdout, f"{label}: the typed result was lost: " + ran.stdout + ran.stderr)
+                self.assertIn("step capture start", ran.stdout, f"{label}: a job function was replaced by the gate: " + ran.stdout)
+                result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+                self.assertEqual(result["steps"].get("capture"), 44, f"{label}: result.json does not record the capture's refusal: {result}")
+                self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                if "pace" in json.dumps(inherited).lower():
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE", said)
+
+    def test_the_guards_table_call_is_handed_the_table_the_capture_hands_it(self) -> None:
+        # r17, adversary r17 pass A2 on 6a36effd, its own input: the capture's -Environment call is handed its -ExtraEnv table (the profile's quality mode and
+        # the two recon switches), never the inherited names. The off job handed its scrub table, so a guard that refuses MLVAPP_TEST_LABEL only when its
+        # non-null table holds it refused (44) an inherited MLVAPP_TEST_LABEL=sample the capture accepts. Control: a guard that refuses a name the -ExtraEnv
+        # table does hold (MLVAPP_GPU_EXPORT) refuses in both, so the table call is still made, with the capture's table.
+        param_line = "    param([hashtable]$Environment = $null)"
+
+        def table_rule(name: str) -> str:
+            return (param_line + f"\n    if ($null -ne $Environment -and $Environment.ContainsKey('{name}')) {{ return [pscustomobject]@{{ verdict = 'PASS_THROUGH_REFUSED'; "
+                    f"message = 'PASS_THROUGH_REFUSED (env={name} reason=table-holds-it)' }} }}")
+        for label, name, refused in (("a2-6a36effd-inherited-label", "MLVAPP_TEST_LABEL", False), ("control-extra-env-name", "MLVAPP_GPU_EXPORT", True)):
+            with self.subTest(label=label):
+                ran, said, _pub, args_file = self.run_guard_case(label, param_line, table_rule(name), {"MLVAPP_TEST_LABEL": "sample"})
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"{label}: the table call was not made with the capture's table: " + ran.stdout + ran.stderr + said)
+                    self.assertIn(f"CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env={name} reason=table-holds-it)", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"adversary r17 A2 on 6a36effd ({label}): the job refused a request the capture accepts, handing the guard "
+                                     "a table the capture never hands it: " + ran.stdout + ran.stderr + said)
 
     def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
         # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
