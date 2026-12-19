@@ -28,13 +28,16 @@ function Get-VenueNativeTypeOfSource([string]$Name, [string]$Source) {
     # threw on a missing method. The source names its class __NATIVE_TYPE__ and carries __NATIVE_SHA__; the compiled class holds the source's sha256 (SourceSha256). The
     # plain name is used when it is free or holds THIS source; otherwise the class is compiled under <Name>_<first 16 hex of the sha256>, a name only this source takes.
     $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Source))).ToLowerInvariant()
+    $addErr = ''
     foreach ($n in @($Name, "${Name}_$($sha.Substring(0, 16))")) {
         $t = $n -as [type]
-        if ($null -eq $t) { Add-Type -TypeDefinition ($Source.Replace('__NATIVE_TYPE__', $n).Replace('__NATIVE_SHA__', $sha)) -ErrorAction Stop; $t = $n -as [type] }
+        # r10 (adversary pass 20 A1): another checkout in this process can compile the name between the lookup and the compile; its duplicate-type error is not the end:
+        # the name is looked up again and, holding another source, the versioned name is tried
+        if ($null -eq $t) { try { Add-Type -TypeDefinition ($Source.Replace('__NATIVE_TYPE__', $n).Replace('__NATIVE_SHA__', $sha)) -ErrorAction Stop } catch { $addErr = " (last compile: $($_.Exception.Message -replace '\s+', ' '))" }; $t = $n -as [type] }
         $f = $(if ($null -ne $t) { $t.GetField('SourceSha256') } else { $null })
         if ($null -ne $f -and [string]$f.GetValue($null) -ceq $sha) { return $t }
     }
-    throw "the native type $Name of this source (sha256 $sha) could not be loaded: another type holds both of its names"
+    throw "the native type $Name of this source (sha256 $sha) could not be loaded: another type holds both of its names$addErr"
 }
 
 function Initialize-VenueLegSpecNative {

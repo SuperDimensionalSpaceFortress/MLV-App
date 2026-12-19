@@ -11059,6 +11059,30 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                     self.assertEqual((got["vlsName"], got["fpName"]), ("VenueLegSpecNative", "VenueLeaseBatchFinalPath"), got)
                 self.assertEqual(got["vlsAgain"], got["vlsName"], "a second import of the same source reuses its type")
 
+    def test_vcsse1_r10_p20_a1_a_plain_name_taken_between_the_lookup_and_the_compile_falls_back_to_the_versioned_name(self) -> None:
+        """r10 (adversary pass 20 A1, introduced major): another checkout in the same process can compile the plain name between the loader's lookup and its Add-Type, and
+        the duplicate-type error ended the loader before it tried the versioned name. A stand-in Add-Type (a function, which outranks the cmdlet) compiles a stale type
+        under the plain name first, exactly once, then lets the real compile run: both loaders (the preflight's Get-VenueNativeTypeOfSource and the batch's
+        Get-PhysicalPath -NativeType) answer the versioned type of their own source."""
+        if os.name != "nt":
+            return
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"$pf = [System.Management.Automation.Language.Parser]::ParseFile('{psq(DV / 'VenueLegSpecPreflight.psm1')}', [ref]$null, [ref]$null)\n"
+                  f"$ba = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($p in @(@($pf, 'Get-VenueNativeTypeOfSource'), @($ba, 'Get-PhysicalPath'))) { $f = $p[0].Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $p[1] }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "$script:raced = @{}\n"
+                  "function Add-Type { param([string]$TypeDefinition, $ErrorAction)\n"
+                  "    $n = [regex]::Match($TypeDefinition, 'public static class (\\w+)').Groups[1].Value; $plain = $n -replace '_[0-9a-f]{16}\\z', ''\n"
+                  "    if (-not $script:raced.ContainsKey($plain)) { $script:raced[$plain] = $true; Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition \"public static class $plain { public static int Other() { return 1; } }\" }\n"
+                  "    Microsoft.PowerShell.Utility\\Add-Type -TypeDefinition $TypeDefinition -ErrorAction Stop }\n"
+                  "$src = \"public static class __NATIVE_TYPE__ {`n    public const string SourceSha256 = `\"__NATIVE_SHA__`\";`n    public static int Mine() { return 2; }`n}`n\"\n"
+                  "$pre = try { $t = Get-VenueNativeTypeOfSource 'R10RaceNative' $src; $t.FullName + ' ' + $t::Mine() } catch { 'ERR ' + ($_.Exception.Message -replace '\\s+', ' ') }\n"
+                  "$batch = try { $t = Get-PhysicalPath -NativeType; $t.FullName + ' ' + [bool]$t.GetMethod('OpenForIdentity') } catch { 'ERR ' + ($_.Exception.Message -replace '\\s+', ' ') }\n"
+                  "@{ pre = $pre; batch = $batch } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertRegex(got["pre"], r"^R10RaceNative_[0-9a-f]{16} 2\Z", got)
+        self.assertRegex(got["batch"], r"^VenueLeaseBatchFinalPath_[0-9a-f]{16} True\Z", got)
+
     def test_vcsse1_r10_p17_a5_sweep_no_caller_names_a_native_type_directly(self) -> None:
         """r10 (pass 17 A5 class sweep): no call site in this card's four files looks a native type up by its plain name ([Name]:: or 'Name' -as [type]); each calls
         through the type its own source resolved (Initialize-VenueLegSpecNative / Get-VenueLegSpecNativeType, Get-PhysicalPath -NativeType)."""
