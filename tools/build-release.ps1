@@ -496,7 +496,9 @@ if (-not $pkgLock.held) {
 $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
     if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
 }
-try {
+trap {
+    if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
+}
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
@@ -747,7 +749,5 @@ try {
 }
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
-} finally {
-    Exit-BuildPackageLock -LockState $pkgLock
-}
+Exit-BuildPackageLock -LockState $pkgLock
 if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }
