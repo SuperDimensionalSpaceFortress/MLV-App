@@ -10946,6 +10946,33 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         got = self._pwsh_json(script)
         self.assertEqual(got, {"late": False, "control": True}, got)
 
+    def test_vcsse1_r9_p17_a4_timing_sweep_the_wait_acceptance_charges_one_suspension_once(self) -> None:
+        """TIMING_SWEEP (r9, adversary pass 17 A4): the wait's acceptance on fake clocks that advance together (UTC = cutoff + offset + t, budget clock = 10 + t): the UTC
+        at entry -105..+95 ms from the absolute cutoff (end + 0.5 s grace; step 10 ms) x ONE suspension of 0, 5, 20 or 60 ms after any one of the four reads before the
+        last (C1, U1, C2, U2). The answer is taken EXACTLY when the real UTC at the last read is inside the cutoff (offset + suspension <= 0): never past it (safe),
+        never refused inside it (live)."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        wait_block = "$waitClock = [Diagnostics.Stopwatch]::StartNew()" + f.split("$waitClock = [Diagnostics.Stopwatch]::StartNew()", 1)[1].split("        if (-not $done) {", 1)[0]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Get-GuardWaitSliceSec') { $fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($fd.Extent.Text)) }\n"
+                  "$T = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $script:tk = 0L; $script:off = 0L; $script:r = 0; $script:place = 0; $script:p = 0L\n"
+                  "function Step-Read { $script:r++; if ($script:r -eq $script:place) { $script:tk += $script:p } }\n"
+                  "function Get-GuardUtcNow { $v = $T.AddTicks(5000000L + $script:off + $script:tk); Step-Read; $v }\n"
+                  "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $v = [TimeSpan]::FromTicks(100000000L + $script:tk); Step-Read; $v }\n"
+                  "$wblk = [scriptblock]::Create('function Test-Wait { " + wait_block.replace("'", "''") + " ; $done }'); . $wblk\n"
+                  "$async = [pscustomobject]@{ IsCompleted = $true; AsyncWaitHandle = $null }\n"
+                  "$gb = [pscustomobject]@{ sec = 60.0; clock = $clock; what = 'x'; endUtc = $T }; $endUtc = $T; $waitSec = 20.0; $waitCutSec = 1000.0\n"
+                  "$rows = foreach ($k in 0..20) { foreach ($p in @(0L, 50000L, 200000L, 600000L)) { foreach ($place in 1..4) {\n"
+                  "  $script:off = -1050000L + $k * 100000L; $script:tk = 0L; $script:r = 0; $script:place = $place; $script:p = $p\n"
+                  "  $ok = [bool](Test-Wait); [pscustomobject]@{ off = $script:off; p = $p; place = $place; ok = $ok; atLast = $script:off + $script:tk } } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        rows = self._pwsh_json(script)
+        self.assertEqual(len(rows), 21 * 4 * 4)
+        for row in rows:
+            self.assertEqual(row["ok"], row["atLast"] <= 0, row)
+        self.assertTrue(any(r["ok"] for r in rows) and not all(r["ok"] for r in rows), "both sides of the cutoff are swept")
+
     def test_vcsse1_r9_p17_a3_a_shape_read_bounded_by_the_deadline_is_the_deadlines_whatever_the_clock_says_after(self) -> None:
         """r9 (adversary pass 17 A3, introduced major): the -LegSet route told a deadline-cut shape read from a cap timeout by re-reading the wall clock AFTER the read, so a
         UTC clock stepped back during it (the room read 3 s again) made a deadline-bounded timeout a usage refusal (exit 2). The bound's own source is kept now
