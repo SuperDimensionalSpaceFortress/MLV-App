@@ -2595,7 +2595,8 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
     # could pass a cap the read then exceeded), and the encoding listed is the one that reader decoded with (no second open to go stale). r9 fix 2: that read IS the base's
     # ReadAllLines (adversary-dfb05dfa.json A2 and A4: read-only sharing, so no writer rewrites the file under the read, and every line held as the base held them;
     # adversary-98d446fb.json A1: the file is closed BEFORE any line is matched, so the reader holds it no longer than the base did), every path given is read (dfb05dfa A1),
-    # and nothing in the reader writes to a stream (98d446fb A2/A3, dfb05dfa A3). Pinned by the function's code, comments aside.
+    # and nothing in the reader writes to a stream (98d446fb A2/A3, dfb05dfa A3). Pinned by the function's code, comments aside. r10 (adversary-d4bb2510.json A1): the lines
+    # are read by [IO.File]::ReadAllLines itself while the one handle is held (r9's interpreted ReadLine/Add loop held the handle per line, longer than the base's read).
     def test_encoding_preserve_1_r9_the_history_reader_is_the_base_read_on_one_reader(self) -> None:
         mod = MODULE.read_text(encoding="utf-8").replace("\r\n", "\n")
         fn = mod[mod.index("function ConvertFrom-VenueGateLog {"):]
@@ -2604,13 +2605,19 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
         self.assertIn("$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)", code)
         self.assertIn("$sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)", code)
         self.assertIn("$enc = $sr.CurrentEncoding", code)
-        self.assertIn("while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }", code)
+        # r10 (adversary-d4bb2510.json A1): while the handle is held, only the mark is taken and the base's native ReadAllLines reads every line. There is no per-line
+        # PowerShell loop under the open handle: the held statements are exactly these, in this order.
+        held = code[code.index("try {\n$fs = [IO.FileStream]::new("):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
+        self.assertEqual(held, ["try {", "$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
+                                "$sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)", "[void]$sr.Peek()", "$enc = $sr.CurrentEncoding",
+                                "$lines = [IO.File]::ReadAllLines($p)", "$whole = $true"])
+        self.assertEqual(code.count("[IO.File]::"), 1, "r10: the one file call in the history reader is the base's ReadAllLines")
         self.assertIn("} catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }", code)
         # the file is closed (the finally above) before the first line is matched, and a log read part way counts for nothing
         self.assertLess(code.index("finally { if ($null -ne $sr) { $sr.Dispose() }"), code.index("$m = $rx.Match($line)"))
         self.assertLess(code.index("if (-not $whole) { continue }"), code.index("$m = $rx.Match($line)"))
         self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
-        for token in ("ReadAllBytes", "ReadAllLines", "ReadLines(", "ReadToEnd", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1", "[IO.File]::",
+        for token in ("ReadAllBytes", "ReadLines(", "ReadLine(", "ReadToEnd", "while (", ".Add($line)", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
                       "FileShare]::ReadWrite", "HashSet", "[Console]::", "Write-Host", "Write-Warning", "Write-Information", "ConvertTo-Json"):
             self.assertNotIn(token, code, f"r9: {token} is in the history reader")
         for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes", "GATE_LOG_FOREIGN_ENCODING"):
@@ -2627,6 +2634,55 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
             text = [l.strip() for l in script.read_text(encoding="utf-8").splitlines() if "gate log not handed to the probe" in l and not l.lstrip().startswith("#")]
             self.assertEqual(text, [line], script.name)
         self.assertIn("function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }", run)
+
+    # r10 (adversary-d4bb2510.json A1): the reader holds the gate log's write-denying handle no longer than the base's ReadAllLines did. The whole file is read natively
+    # inside the one held handle, and that handle is closed before the reader's first per-line PowerShell statement. A variable breakpoint on the reader's $line fires at
+    # that statement. Its action appends the hard-cutoff probe's PROBE line the way Wait-VenueQuiet.ps1's appender does ([IO.File]::AppendAllText, write access). Here
+    # the append lands and the next read counts the record. RED on d4bb2510: the interpreted ReadLine/Add loop ran with the handle open, so the append was refused (the
+    # appender has no retry, so the PROBE record was lost). Three logs: the adversary's 32,000 CRLF lines in UTF-8, a marked UTF-8 log broken at LF, and a UTF-16 log
+    # broken at CR. In the UTF-16 log the appended UTF-8 line is the typed gap that foreignEncoding=<n> counts, so no record.
+    HANDLE_LIFETIME_PS = r"""
+param([string]$Module, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$out = [ordered]@{}
+$global:r10Probe = 'PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET' + "`r`n"
+$gate = 'GATE quiet-probe bachelor queued=0 running=0 01:02:03Z'
+$cases = [ordered]@{
+    'utf-8-crlf' = @((($gate + "`r`n") * 32000), [Text.UTF8Encoding]::new($false))
+    'utf-8-bom-lf' = @((($gate + "`n") * 2000), [Text.UTF8Encoding]::new($true))
+    'utf-16-cr' = @((($gate + "`r") * 2000), [Text.UnicodeEncoding]::new($false, $true))
+}
+foreach ($k in $cases.Keys) {
+    $global:r10Log = Join-Path $Dir "$k.log"
+    [IO.File]::WriteAllText($global:r10Log, $cases[$k][0], $cases[$k][1])
+    $global:r10Hits = [System.Collections.Generic.List[string]]::new()
+    $bp = Set-PSBreakpoint -Variable line -Mode Write -Action {
+        if ($global:r10Hits.Count -eq 0) {
+            try { [IO.File]::AppendAllText($global:r10Log, $global:r10Probe); $global:r10Hits.Add('APPENDED') }
+            catch { $global:r10Hits.Add('REFUSED ' + $_.Exception.GetBaseException().GetType().Name) }
+        }
+    }
+    try { [void](ConvertFrom-VenueGateLog -Path @($global:r10Log) -Venue bachelor) } finally { Remove-PSBreakpoint -Breakpoint $bp }
+    $out[$k] = [ordered]@{ first = @($global:r10Hits); ids = @(ConvertFrom-VenueGateLog -Path @($global:r10Log) -Venue bachelor | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r10_the_history_reader_closes_the_log_before_its_first_per_line_statement(self) -> None:
+        d = self.case / "r10-handle"
+        d.mkdir()
+        f = self.case / "r10-handle.ps1"
+        f.write_text(self.HANDLE_LIFETIME_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        probe_id = "venue-quiet-probe-20261201T010203004Z"
+        for k, ids in (("utf-8-crlf", [probe_id]), ("utf-8-bom-lf", [probe_id]), ("utf-16-cr", [])):
+            with self.subTest(log=k):
+                self.assertEqual(got[k]["first"], ["APPENDED"], f"{k}: the log was still open (write-denied) at the reader's first per-line statement: {got[k]}")
+                self.assertEqual(got[k]["ids"], ids, got[k])
 
     # r9, by behaviour, in one pwsh process:
     # adversary-98d446fb.json A2: with [Console]::Error replaced by a disposed writer, a UTF-16 log still gives its record under Stop (RED on 98d446fb: its note threw).
