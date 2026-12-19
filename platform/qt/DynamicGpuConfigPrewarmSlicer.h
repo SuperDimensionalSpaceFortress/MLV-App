@@ -694,13 +694,22 @@ public:
     // takes); the next GUI call that gets the mutex (a submit or a drain) publishes the staged jobs in order, under the same
     // dedupe rules, before its own work. A staged job counts as outstanding. Returns true when the job was newly queued or
     // staged (a staged job is deduped against the staged list only; its publish dedupes it against the rest).
+    // r7 (adversary pass on 96220c89, A1): the job's list node is made here, BEFORE either lock, and from then on it only moves
+    // by splice (staged, queued, pruned or dropped), so no later publish or prune of it allocates (a playing drain allocates
+    // nothing). A node refused here stays in the local list, freed after the unlock (declared before the locks); its snapshot
+    // reference is a copy of the caller's, never the last one.
     bool submit( const BuildJob &job, const SourcePtr &source, bool front, LockMode mode = LockMode::Wait )
     {
+        QueuedList node;
+        node.emplace_back();
+        node.back().job = job;
+        node.back().source = source;
+        node.back().front = front;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
         if( mode == LockMode::Try )
         {
-            if( !lock.try_lock() ) return stageLocked( job, source, front );
+            if( !lock.try_lock() ) return stageLocked( node );
         }
         else
         {
@@ -708,38 +717,7 @@ public:
         }
         applyPendingCancelLocked();
         publishStagedLocked();
-        return submitLocked( job, source, front );
-    }
-
-    // Under m_mutex: submit's rules.
-    bool submitLocked( const BuildJob &job, const SourcePtr &source, bool front )
-    {
-        if( m_stopped ) return false;
-        if( m_inFlight && sameBuild( m_current, job ) )
-        {
-            if( job.walkStamp == 0 ) m_current.walkStamp = 0;
-            return false;
-        }
-        for( Done &d : m_done )
-        {
-            if( !sameBuild( d.job, job ) ) continue;
-            if( job.walkStamp == 0 ) d.job.walkStamp = 0;
-            return false;
-        }
-        for( auto it = m_queue.begin(); it != m_queue.end(); ++it )
-        {
-            if( !sameBuild( it->job, job ) ) continue;
-            if( job.walkStamp == 0 ) it->job.walkStamp = 0;
-            if( front && it != m_queue.begin() ) m_queue.splice( m_queue.begin(), m_queue, it ); // r6: a list, O(1)
-            return false;
-        }
-        Queued q;
-        q.job = job;
-        q.source = source;
-        if( front ) m_queue.push_front( std::move( q ) );
-        else m_queue.push_back( std::move( q ) );
-        m_cv.notify_one();
-        return true;
+        return queueNodeLocked( node, node.begin() );
     }
 
     // Worker side, non-blocking (the tests drive the worker with it): the next job, now in flight.
@@ -803,33 +781,34 @@ public:
     // and the next iteration after an admitted install made four allocations): the queue and the dropped lists are std::list,
     // the unit's node is SPLICED into an iteration-local std::list (O(1), no allocation; an empty list allocates nothing), and
     // that list is destroyed after the unlock: the snapshot free first, then its node.
+    // r7 (adversary pass on 96220c89, A1): nor does anything before the first admit(): the staged prune and the publish of the
+    // staged jobs (made by submit before its locks) splice nodes, so a playing drain entered at or past its deadline does no
+    // allocator work at all.
     template <typename Install, typename Admit = AdmitAll>
     size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, const Admit &admit = Admit(),
                   LockMode mode = LockMode::Wait )
     {
         {
+            // r7 (adversary pass on 96220c89, A1): the prune of the staged jobs of another identity SPLICES each node to
+            // m_droppedStaged (O(1), no allocation, no free; the old vector compaction allocated a list node per dropped one).
             std::lock_guard<std::mutex> staged( m_stagedMutex );
-            size_t kept = 0;
-            for( size_t i = 0; i < m_staged.size(); ++i )
+            for( auto it = m_staged.begin(); it != m_staged.end(); )
             {
-                Staged &s = m_staged[i];
-                if( s.q.job.baseGen != baseGen || s.q.job.epoch != epoch )
+                const auto next = std::next( it );
+                if( it->job.baseGen != baseGen || it->job.epoch != epoch )
                 {
-                    m_droppedStaged.emplace_back( std::move( s.q.source ) );
-                    continue;
+                    m_droppedStaged.splice( m_droppedStaged.end(), m_staged, it );
                 }
-                if( kept != i ) m_staged[kept] = std::move( s );
-                ++kept;
+                it = next;
             }
-            m_staged.erase( m_staged.begin() + static_cast<std::ptrdiff_t>( kept ), m_staged.end() ); // moved-from only
         }
         size_t handed = 0;
         bool prepared = false;
         for( ;; )
         {
             std::list<Done> taken; // this iteration's unit; a result of another identity is freed here, after the unlock
-            std::list<SourcePtr> freedStaged; // this iteration's unit when it is a dropped snapshot: freed here, after the unlock
-            std::list<Queued> freedQueued;
+            QueuedList freedStaged; // this iteration's unit when it is a dropped snapshot: freed here, after the unlock
+            QueuedList freedQueued;
             bool freeUnit = false;
             {
                 std::lock_guard<std::mutex> staged( m_stagedMutex );
@@ -1011,63 +990,89 @@ private:
     {
         BuildJob job;
         SourcePtr source;
+        bool front = false; // r7: while staged, a render miss (published to the queue's front); unused once queued
     };
+    using QueuedList = std::list<Queued>;
 
-    struct Staged
+    // Under m_mutex: submit's rules for the one node at `node` in `from`. Refused (after stop, or the same build is in flight,
+    // finished or queued: a render miss makes that build a render build, and a front node moves its queued copy first) leaves
+    // the node in `from`; accepted SPLICES it into the queue (r7, adversary pass on 96220c89, A1: O(1), no allocation, so a
+    // drain's publish of the staged jobs allocates nothing). Returns true when queued.
+    bool queueNodeLocked( QueuedList &from, typename QueuedList::iterator node )
     {
-        Queued q;
-        bool front = false;
-    };
+        const BuildJob &job = node->job;
+        const bool front = node->front;
+        if( m_stopped ) return false;
+        if( m_inFlight && sameBuild( m_current, job ) )
+        {
+            if( job.walkStamp == 0 ) m_current.walkStamp = 0;
+            return false;
+        }
+        for( Done &d : m_done )
+        {
+            if( !sameBuild( d.job, job ) ) continue;
+            if( job.walkStamp == 0 ) d.job.walkStamp = 0;
+            return false;
+        }
+        for( auto it = m_queue.begin(); it != m_queue.end(); ++it )
+        {
+            if( !sameBuild( it->job, job ) ) continue;
+            if( job.walkStamp == 0 ) it->job.walkStamp = 0;
+            if( front && it != m_queue.begin() ) m_queue.splice( m_queue.begin(), m_queue, it ); // r6: a list, O(1)
+            return false;
+        }
+        m_queue.splice( front ? m_queue.begin() : m_queue.end(), from, node );
+        m_cv.notify_one();
+        return true;
+    }
 
-    // Under m_stagedMutex. Stages job unless the same build is staged already (a render miss makes it a render build and moves
-    // it first, as submitLocked does). Returns true when newly staged.
-    bool stageLocked( const BuildJob &job, const SourcePtr &source, bool front )
+    // Under m_stagedMutex. Stages the one node of `node` unless the same build is staged already (a render miss makes it a
+    // render build and moves it first). Returns true when newly staged; a refused node stays in `node`.
+    // r7 (adversary pass on 96220c89, A1): the node was made by submit before its locks and is SPLICED in, so staging, the
+    // drain's prune and the publish move nodes and never allocate. A2: a renewed render miss moves its staged job first even
+    // when it is a front job already (the front flag alone left A, B, A published as B, A).
+    bool stageLocked( QueuedList &node )
     {
+        const Queued &q = node.front();
         for( auto it = m_staged.begin(); it != m_staged.end(); ++it )
         {
-            if( !sameBuild( it->q.job, job ) ) continue;
-            if( job.walkStamp == 0 ) it->q.job.walkStamp = 0;
-            if( front && !it->front )
+            if( !sameBuild( it->job, q.job ) ) continue;
+            if( q.job.walkStamp == 0 ) it->job.walkStamp = 0;
+            if( q.front )
             {
-                Staged kept = *it;
-                kept.front = true;
-                m_staged.erase( it );
-                m_staged.push_front( std::move( kept ) );
+                it->front = true;
+                if( it != m_staged.begin() ) m_staged.splice( m_staged.begin(), m_staged, it );
             }
             return false;
         }
-        Staged s;
-        s.q.job = job;
-        s.q.source = source;
-        s.front = front;
-        if( front ) m_staged.push_front( std::move( s ) );
-        else m_staged.push_back( std::move( s ) );
+        m_staged.splice( q.front ? m_staged.begin() : m_staged.end(), node, node.begin() );
         return true;
     }
     // Under m_stagedMutex and m_mutex: the staged jobs join the queue under submit's rules, the back ones in staging order, then
-    // the front ones so that the queue's front keeps their staging order.
+    // the front ones (a prefix of m_staged: a front node always goes first) from the last to the first, so that the queue's
+    // front keeps their staged order.
+    // r6 (Grok CoS G1 sibling): a refused staged job may hold its snapshot's last reference; its node goes to m_droppedQueued,
+    // never destroyed here under both mutexes. r7 (A1): every node moves by splice, no allocation and no free.
     void publishStagedLocked( void )
     {
-        if( m_staged.empty() ) return;
-        for( const Staged &s : m_staged )
+        for( auto it = m_staged.begin(); it != m_staged.end(); )
         {
-            if( !s.front ) submitLocked( s.q.job, s.q.source, false );
+            const auto next = std::next( it );
+            if( !it->front && !queueNodeLocked( m_staged, it ) ) m_droppedQueued.splice( m_droppedQueued.end(), m_staged, it );
+            it = next;
         }
-        for( auto it = m_staged.rbegin(); it != m_staged.rend(); ++it )
+        while( !m_staged.empty() )
         {
-            if( it->front ) submitLocked( it->q.job, it->q.source, true );
+            const auto last = std::prev( m_staged.end() );
+            if( !queueNodeLocked( m_staged, last ) ) m_droppedQueued.splice( m_droppedQueued.end(), m_staged, last );
         }
-        // r6 (Grok CoS G1 sibling): a staged job submit refused (a duplicate, or after stop) may hold its snapshot's last
-        // reference; every staged reference goes to m_droppedQueued, never destroyed here under both mutexes.
-        for( Staged &s : m_staged ) m_droppedQueued.emplace_back( std::move( s.q ) );
-        m_staged.clear();
     }
     size_t stagedLocked( uint64_t baseGen, uint64_t epoch ) const
     {
         size_t n = 0;
-        for( const Staged &s : m_staged )
+        for( const Queued &s : m_staged )
         {
-            if( s.q.job.baseGen == baseGen && s.q.job.epoch == epoch ) ++n;
+            if( s.job.baseGen == baseGen && s.job.epoch == epoch ) ++n;
         }
         return n;
     }
@@ -1075,8 +1080,8 @@ private:
     // unlock (r6: locals declared before the lock).
     void dropStaged( void )
     {
-        std::deque<Staged> dropped;
-        std::list<SourcePtr> droppedSources;
+        QueuedList dropped;
+        QueuedList droppedSources;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         dropped.swap( m_staged );
         droppedSources.swap( m_droppedStaged );
@@ -1127,8 +1132,8 @@ private:
     // GUI-side only (r4, adversary pass 5 on 0fe1c0da, A1): the worker never takes m_stagedMutex, so a GUI call that holds or
     // waits for it never waits on the worker. Lock order: m_stagedMutex, then m_mutex.
     mutable std::mutex m_stagedMutex;
-    std::deque<Staged> m_staged;
-    std::list<SourcePtr> m_droppedStaged; // r6: snapshots of staged jobs drain pruned; drain frees one per admitted unit
+    QueuedList m_staged; // r7: a list (nodes made by submit before its locks), so staging, prune and publish only splice
+    QueuedList m_droppedStaged; // r6: staged jobs drain pruned; drain frees one per admitted unit
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)

@@ -1861,6 +1861,162 @@ TEST(LookAssistDynamic, PrewarmWorkerDrainDoesNoAllocatorWorkAfterItsLastAdmitte
     }
 }
 
+TEST(LookAssistDynamic, PrewarmWorkerPlayingDrainAllocatesNothingBeforeItsFirstAdmit)
+{
+    // r7 (adversary pass on 96220c89, A1): drain published the staged jobs (a queue node per accepted one, and a dropped-reference
+    // node per staged one) and compacted the stale staged ones (a node each) BEFORE its first admit(), so a playing drain entered
+    // at 6.001 ms allocated and then admitted nothing. TIMING-BOUND-SWEEP: every subset of five staged kinds (a fresh render miss,
+    // a fresh walk build, a stale one, a duplicate of the build in flight, a duplicate of a queued build) x the drain's entry
+    // offset x the cost of one snapshot free, on a fake clock. The whole call does no operator new; nothing allocates or frees
+    // before the first admit(); a call entered at or past the deadline does no allocator work at all; each dropped snapshot is
+    // freed only by a unit admitted before the deadline.
+    const double deadline = dynamic_prewarm::kSliceBudgetMs;
+    const double starts[] = { 0.0, 4.0, 5.99, 6.0, 6.001, 50.0 };
+    const double freeCosts[] = { 0.05, 3.0 };
+    const int stagedTuples[] = { 5, 6, 7, 1, 2 };
+    int cases = 0;
+    for( int mask = 0; mask < 32; ++mask )
+    {
+        for( const double start : starts )
+        {
+            for( const double freeCost : freeCosts )
+            {
+                resetParking();
+                double now = 0.0;
+                int freed = 0;
+                AsyncFakeQueue queue;
+                const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+                const auto costlySource = [&now, &freed, freeCost]() {
+                    return AsyncFakeQueue::SourcePtr( new AsyncFakeSource(), [&now, &freed, freeCost]( const AsyncFakeSource *s ) {
+                        now += freeCost;
+                        ++freed;
+                        delete s;
+                    } );
+                };
+                dynamic_prewarm::BuildJob job;
+                job.baseGen = 3;
+                job.epoch = 3;
+                job.walkStamp = 5;
+                job.tuple = distinctTuple( 1 );
+                ASSERT_TRUE( queue.submit( job, source, false ) ); // the worker takes it below: in flight
+                job.tuple = distinctTuple( 2 );
+                ASSERT_TRUE( queue.submit( job, source, false ) ); // stays queued
+                std::thread holder( [&queue]() {
+                    dynamic_prewarm::BuildJob t;
+                    AsyncFakeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+                        parkHere();
+                        delete s;
+                    } );
+                    queue.take( t, held );
+                } );
+                ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+                int dropped = 0;
+                int fresh = 0;
+                for( int k = 0; k < 5; ++k )
+                {
+                    if( !( mask & ( 1 << k ) ) ) continue;
+                    dynamic_prewarm::BuildJob s = job;
+                    s.tuple = distinctTuple( stagedTuples[k] );
+                    s.epoch = k == 2 ? 2 : 3;
+                    s.walkStamp = k == 0 ? 0 : 9;
+                    queue.submit( s, costlySource(), k == 0, AsyncFakeQueue::LockMode::Try );
+                    if( k < 2 ) ++fresh;
+                    else ++dropped;
+                }
+                g_release = true;
+                holder.join();
+                resetParking();
+                now = start;
+                freed = 0;
+                int admits = 0;
+                int newsAtFirstAdmit = -1;
+                int deletesAtFirstAdmit = -1;
+                const auto admit = [&]() {
+                    if( admits++ == 0 )
+                    {
+                        newsAtFirstAdmit = g_newsCounted.load();
+                        deletesAtFirstAdmit = g_deletesCounted.load();
+                    }
+                    return now < deadline;
+                };
+                g_newsCounted = 0;
+                g_deletesCounted = 0;
+                g_countDeletes = true;
+                queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, int && ) {}, admit, AsyncFakeQueue::LockMode::Try );
+                g_countDeletes = false;
+                const int news = g_newsCounted.load();
+                const int deletes = g_deletesCounted.load();
+                ASSERT_EQ( 0, news );
+                if( admits > 0 )
+                {
+                    ASSERT_EQ( 0, newsAtFirstAdmit );
+                    ASSERT_EQ( 0, deletesAtFirstAdmit );
+                }
+                if( admits == 0 || start >= deadline ) ASSERT_EQ( 0, deletes );
+                int expectedFreed = 0;
+                for( double t = start; expectedFreed < dropped && t < deadline; t += freeCost ) ++expectedFreed;
+                ASSERT_EQ( expectedFreed, freed );
+                // The fresh staged jobs were published: in flight + the queued one + each fresh one.
+                ASSERT_EQ( static_cast<size_t>( 2 + fresh ), queue.outstanding( 3, 3 ) );
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 32 * 6 * 2, cases );
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerRenewedRenderMissPublishesItsStagedJobFirst)
+{
+    // r7 (adversary pass on 96220c89, A2): a walk build C, then render misses A, B and A again, all staged while the worker holds
+    // the queue mutex. A is the frame on screen now, so the publish puts it first: A, B, C (the front flag alone left A where it
+    // was, and the worker built B first).
+    resetParking();
+    AsyncFakeQueue queue;
+    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 3;
+    job.walkStamp = 0;
+    job.tuple = distinctTuple( 1 );
+    ASSERT_TRUE( queue.submit( job, source, false ) );
+    std::thread holder( [&queue]() {
+        dynamic_prewarm::BuildJob t;
+        AsyncFakeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+            parkHere();
+            delete s;
+        } );
+        queue.take( t, held );
+    } );
+    ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+    dynamic_prewarm::BuildJob a = job;
+    a.tuple = distinctTuple( 5 );
+    dynamic_prewarm::BuildJob b = job;
+    b.tuple = distinctTuple( 10 );
+    dynamic_prewarm::BuildJob c = job;
+    c.tuple = distinctTuple( 15 );
+    c.walkStamp = 4;
+    const bool stagedC = queue.submit( c, source, false, AsyncFakeQueue::LockMode::Try );
+    const bool stagedA = queue.submit( a, source, true, AsyncFakeQueue::LockMode::Try );
+    const bool stagedB = queue.submit( b, source, true, AsyncFakeQueue::LockMode::Try );
+    const bool renewedA = queue.submit( a, source, true, AsyncFakeQueue::LockMode::Try );
+    g_release = true;
+    holder.join();
+    resetParking();
+    ASSERT_TRUE( stagedC );
+    ASSERT_TRUE( stagedA );
+    ASSERT_TRUE( stagedB );
+    ASSERT_FALSE( renewedA );
+    queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, int && ) {} );
+    dynamic_prewarm::BuildJob taken;
+    AsyncFakeQueue::SourcePtr src;
+    ASSERT_TRUE( queue.take( taken, src ) );
+    ASSERT_TRUE( sameBuild( taken, a ) );
+    ASSERT_TRUE( queue.take( taken, src ) );
+    ASSERT_TRUE( sameBuild( taken, b ) );
+    ASSERT_TRUE( queue.take( taken, src ) );
+    ASSERT_TRUE( sameBuild( taken, c ) );
+}
+
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
 {
     // Adversary pass on a86c7e0b, A1: a build in flight reads clip memory through its snapshot's clone, so the clip free waits
