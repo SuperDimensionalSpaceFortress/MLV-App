@@ -634,8 +634,14 @@ _BLOCKING = re.compile(
 )
 # A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result. r9 pass dd7ab741
 # A2: only when it is the expression's own reference; inside a '...' literal it is text GitHub writes into the script.
-_JOB_RESULT = re.compile(r"\$\{\{.*?\}\}")
-_NEEDS_RESULT = re.compile(r"(NEEDS\.[A-Z0-9_-]+\.)RESULT(?![A-Z0-9_-])")
+# r11 pass 3294e417 A5: the index form `needs['<job>'].result` too, and an expression written over several lines.
+_JOB_RESULT = re.compile(r"\$\{\{.*?\}\}", re.S)
+# (The index without its quotes is how _unquoted's view writes it; the view as written still reads every quote.)
+_NEEDS_RESULT = re.compile(r"(NEEDS(?:\.[A-Z0-9_-]+|\['[A-Z0-9_-]+'\]|\[[A-Z0-9_-]+\])\.)RESULT(?![A-Z0-9_-])", re.I)
+# Characters that, right before `needs`, make it shell text rather than the expression's own context ($needs, .needs, a
+# backtick, a closing bracket, a quote): a span over several lines can be opened by a `${{` in a YAML comment, which GitHub
+# never reads, so there only a reference no shell can read as a member access is renamed.
+_NOT_A_CONTEXT = re.compile(r"[\w$.:@`\\})\]'\"‘’‚‛“”„-]")
 # Characters that end a line for YAML 1.1 or PowerShell, or make one YAML line two PowerShell lines.
 _HIDDEN_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85  ]")
 # r9 pass dd7ab741 A1: a quote on a `#` line can close a string opened on an earlier line, and what follows is code. Every quote
@@ -687,14 +693,43 @@ def _separated(text: str) -> str:
     return "".join(out)
 
 
+def _unquoted(text: str) -> str:
+    """The text with each quote, a `$` right before one, and each backslash removed.
+
+    r11 (adversary 3294e417 A4): bash's quote removal reads `wa\\it`, `w''ait` and `w$'a'it` as wait, and PowerShell reads
+    `Wa''it-Job` and `W'ait-Job'` as Wait-Job (GuardQuotedNameOracleTests checks PowerShell's parser). A backtick is already
+    dropped by _fold.
+    """
+    return _UNQUOTE.sub("", text)
+
+
+_UNQUOTE = re.compile(r"\$?[" + re.escape(_QUOTES.replace("`", "")) + r"]|\\")
+
+
+def _renamed(expression: str, bounded: bool) -> str:
+    """Each needs reference in one `${{ }}` expression outside its '...' literals, renamed so it is not read as Result."""
+
+    def one(found: re.Match[str]) -> str:
+        if expression.count("'", 0, found.start()) % 2:
+            return found.group(0)
+        if bounded and found.start() and _NOT_A_CONTEXT.fullmatch(expression[found.start() - 1]):
+            return found.group(0)
+        return found.group(1) + "STATUS"
+
+    return _NEEDS_RESULT.sub(one, expression)
+
+
 def _job_status(folded: str) -> str:
-    """`needs.<job>.result` outside the '...' literals of each `${{ }}` expression, renamed so it is not read as Result."""
+    """`needs.<job>.result` outside the '...' literals of each one-line `${{ }}` expression, renamed (see _renamed)."""
+    return _JOB_RESULT.sub(lambda match: _renamed(match.group(0), bounded=False), folded)
 
-    def expression(match: re.Match[str]) -> str:
-        parts = match.group(0).split("'")
-        return "'".join(_NEEDS_RESULT.sub(r"\1STATUS", part) if index % 2 == 0 else part for index, part in enumerate(parts))
 
-    return _JOB_RESULT.sub(expression, folded)
+def _job_statuses_across_lines(text: str) -> str:
+    """r11 (adversary 3294e417 A5): the same for an expression over several lines, in the raw text (same length, same lines).
+
+    Only a reference with no _NOT_A_CONTEXT character right before it is renamed (see there).
+    """
+    return _JOB_RESULT.sub(lambda match: _renamed(match.group(0), bounded=True) if "\n" in match.group(0) else match.group(0), text)
 
 
 def _comment_only(line: str, previous: str = "") -> bool:
@@ -752,6 +787,8 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
     """
     lines = text.replace("\r\n", "\n").split("\n")
     skipped = {i for first, last in (runner_spans(lines) if runner_allowed else []) for i in range(first, last + 1)}
+    # r11 (adversary 3294e417 A5): a job status in an expression over several lines (same lines, same length).
+    lines = _job_statuses_across_lines("\n".join(lines)).split("\n")
     # r11 (adversary 7f4c72f3 A1): for each line, the nearest line before it that is not blank (see _comment_only).
     before: list[str] = []
     last = ""
@@ -781,8 +818,9 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
             # The text as written and decoded again until nothing changes: a decoded escape can make a name or break one
             # up, and (r9 pass ccb45746 A2) a YAML escape can write a PowerShell escape (\x60u{61} is `u{61}, then a).
             texts = _decodings(view)
-            # r10 (adversary 6a816f2c A1): and each of those with its escapes read as separators (_separated).
-            for text_view in texts + [_separated(each) for each in texts]:
+            # r10 (adversary 6a816f2c A1): and each of those with its escapes read as separators (_separated); r11 (adversary
+            # 3294e417 A4): and with its quotes and backslashes removed, as bash and PowerShell read a word (_unquoted).
+            for text_view in texts + [_separated(each) for each in texts] + [_unquoted(each) for each in texts]:
                 for match in _BLOCKING.finditer(_job_status(_fold(text_view))):
                     if (number, match.group(0)) not in seen:
                         seen.add((number, match.group(0)))
@@ -1384,6 +1422,42 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(admitted=label):
                 self.assertEqual(blocking_names(text), [], label)
 
+    def test_r11_pass_3294e417_quoted_letters_and_job_status_expressions(self) -> None:
+        # r11 fix iteration 2 (adversary 3294e417 A4, A5, verbatim, and siblings). red-r11-it2-3294e417.txt: 13 of 17 wrong.
+        def block(body: str, shell: str = "bash") -> str:
+            return f"steps:\n  - shell: {shell}\n    run: |\n      " + body.replace("\n", "\n      ") + "\n"
+
+        refused = {
+            # A4: bash's quote removal, and PowerShell's (GuardQuotedNameOracleTests), read the name with the quotes gone.
+            "A4 verbatim": "steps:\n  - shell: bash\n    run: |\n      wa\\it\n",
+            "bash w''ait": block("w''ait"),
+            'bash w""ait': block('w""ait'),
+            "bash w$'a'it": block("w$'a'it"),
+            "bash pk\\ill": block("pk\\ill sleep"),
+            "pwsh Wa''it-Job": block("Wa''it-Job $j", "pwsh"),
+            "pwsh W'ait-Job'": block("W'ait-Job' $j", "pwsh"),
+            'pwsh Wait-J"o"b': block('Wait-J"o"b $j', "pwsh"),
+            "pwsh typographic quotes": block("Wa‘’it-Job $j", "pwsh"),
+            # A5 holes: a `${{` GitHub never reads (a YAML comment) exempts no member access, and a literal stays text.
+            "$needs under a commented ${{": "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      $needs.t.Result\n      # }}\n",
+            ".needs under a commented ${{": "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      ($root).needs.t.Result\n      # }}\n",
+            "a literal in a multi-line expression": "steps:\n  - run: |\n      ($root).${{\n        'needs.t.Result'\n      }}\n",
+        }
+        for label, text in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(text), [], label)
+        admitted = {
+            # A5: a job status is not a Task's Result, whatever the expression's layout or reference form.
+            "A5 verbatim, folded over lines": "if: >-\n  ${{\n    needs.prepare.result == 'success'\n  }}\n",
+            "A5 indexed": "if: ${{ needs['prepare'].result == 'success' }}\n",
+            "indexed, over lines": "if: >-\n  ${{\n    needs['prepare'].result == 'success'\n  }}\n",
+            "no spaces": "if: ${{needs.prepare.result == 'success'}}\n",
+            "two references over lines": "if: >-\n  ${{ needs.a.result == 'success' &&\n     needs.b.result == 'success' }}\n",
+        }
+        for label, text in admitted.items():
+            with self.subTest(admitted=label):
+                self.assertEqual(blocking_names(text), [], label)
+
     def test_every_generated_spelling_of_a_blocking_name_is_refused_where_it_is_written(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against an exact oracle. Each name in BLOCKING_NAMES (and Result,
         # and the -Wait switch) is spelled as PowerShell would still read it (random case, a backtick before a letter that is no
@@ -1686,6 +1760,50 @@ class GuardFoldedCommentOracleTests(unittest.TestCase):
         self.assertEqual(len(cases), 3200)
         self.assertGreaterEqual(positives, 600, positives)
         self.assertGreaterEqual(negatives, 2000, negatives)
+
+
+class GuardQuotedNameOracleTests(unittest.TestCase):
+    """r11 (adversary 3294e417 A4; FIX-ROUND-CLASS-SWEEP-1 item 4): differential, quotes inside a command name against what
+    PowerShell's parser reads as the command's name."""
+
+    @unittest.skipUnless(PWSH, "pwsh is needed as the oracle")
+    def test_every_command_name_powershell_reads_through_quotes_is_refused(self) -> None:
+        rng = random.Random(20261219)
+        pairs = ("''", '""', "‘’", "“”")
+        cases: list[str] = []
+        for name in BLOCKING_NAMES:
+            if len(name) < 2:
+                continue
+            for _ in range(4):
+                cut = rng.randrange(1, len(name))
+                stop = rng.randrange(cut, len(name) + 1)
+                open_, close = rng.choice(pairs)
+                # An empty pair inside the name, the tail quoted, and a middle piece quoted.
+                cases += [name[:cut] + open_ + close + name[cut:], name[:cut] + open_ + name[cut:] + close]
+                cases.append(name[:cut] + open_ + name[cut:stop] + close + name[stop:])
+        cases = [case + " $x" for case in dict.fromkeys(cases)]
+        with tempfile.TemporaryDirectory() as tmp:
+            source, script = Path(tmp) / "bodies.json", Path(tmp) / "parse.ps1"
+            source.write_text(json.dumps(cases), encoding="utf-8")
+            script.write_text(_PARSE_ORACLE, encoding="utf-8")
+            done = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
+                capture_output=True, text=True, encoding="utf-8", timeout=300, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        called = json.loads(done.stdout)
+        self.assertEqual(len(called), len(cases))
+        blocking = {name.upper() for name in BLOCKING_NAMES}
+        positives, admitted = 0, []
+        for body, names in zip(cases, called):
+            if not {str(name).rsplit("\\", 1)[-1].upper() for name in names} & blocking:
+                continue
+            positives += 1
+            if blocking_names(f"steps:\n  - shell: pwsh\n    run: |\n      {body}\n") == []:
+                admitted.append(body)
+        self.assertEqual(admitted, [])
+        # Not vacuous: PowerShell reads most of these as the name itself (463 measured; 3294e417 admitted 387 of them).
+        self.assertGreaterEqual(positives, 400, positives)
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
