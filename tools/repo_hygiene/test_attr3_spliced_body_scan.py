@@ -5737,6 +5737,28 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r18c-a1-")
 
+    def test_r20_r18p2_a1_sib_a_computed_import_name_is_an_import(self) -> None:
+        """R18P2-A1-SIB (carried OPEN from r18): `& ('Import-' + 'Module') M -Force` between `function Probe { 7 }` and `Take
+        ${function:Probe}` imports M as `Import-Module M -Force` does, so the read may hand out M's module-bound Probe. A command name
+        built at run time that reduces to an import command (through the file's aliases), or one built from literals the scan cannot
+        read, is an import site for S2. Siblings: a reduced name held in a variable, New-Module and Import-PSSession aliases, an
+        alias the file defines, a -join of literals. Controls: a reduced name that runs Get-Date, and the plain file."""
+        head = "function Probe { 7 }\nfunction Take { param($b) $b }\n"
+        read = "$leaked = Take ${function:Probe}\n"
+        module = "'C:\\fixture\\Extractor.psm1'"
+        rows = {
+            "verbatim": (head + "& ('Import-' + 'Module') " + module + " -Force\n" + read, ["unproven-binding"]),
+            "variable": (head + "$c = 'Import-' + 'Module'\n& $c " + module + "\n" + read, ["unproven-binding"]),
+            "ipmo": (head + "& ('ip' + 'mo') " + module + "\n" + read, ["unproven-binding"]),
+            "nmo": (head + "$null = & ('n' + 'mo') -ScriptBlock { function Probe { 8 } }\n" + read, ["unproven-binding"]),
+            "ipsn": (head + "& ('Import-' + 'PSSession') -Session $null\n" + read, ["unproven-binding"]),
+            "alias": ("Set-Alias Load Import-Module\n" + head + "& ('Lo' + 'ad') " + module + "\n" + read, ["unproven-binding"]),
+            "join": (head + "& (('Import', 'Module') -join '-') " + module + "\n" + read, ["unproven-binding"]),
+            "control-get-date": (head + "$null = & ('Get-' + 'Date')\n" + read, []),
+            "control": (head + read, []),
+        }
+        self.assert_rows(rows, "attr3-r20-sib-")
+
     def test_r18c_a2_a_splatted_session_root_or_provider_read_is_an_origin(self) -> None:
         """sol r18 pass 2 A2 verbatim: `$leaked = Write-Output @Host` emits the host (probed on PowerShell 7.6), but Get-EngineOrigin returned
         '' for any splatted variable. Siblings: `Write-Output @function:Probe`, `@ExecutionContext`. Control: a splatted hashtable."""
