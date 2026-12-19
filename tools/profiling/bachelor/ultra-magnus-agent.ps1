@@ -3592,9 +3592,11 @@ function Complete-HeavySlotCli {
     # tick helper, so the bound and the readings it is compared with name ONE clock: a test that substitutes the tick clock substitutes its
     # frequency too (a 1 GHz, 3.579545 MHz or 1 kHz clock is swept, not only the host's 10 MHz). The product of [long] TimeoutSec (at most
     # int.MaxValue) and a frequency up to about 4.29 GHz fits a long; the sweep pins TimeoutSec 0 and int.MaxValue at each frequency.
+    # r4 pass 2 A1: the bound is computed BEFORE the start tick is read, so a stall in the frequency lookup is not charged to the wait: nothing
+    # but the polls and heartbeats runs between the start tick and the kill (at most TimeoutSec plus one poll and one heartbeat after it).
     try {
-        $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
         $waitBoundTicks = [long]$TimeoutSec * [long](& ${function:Get-AgentMonotonicFrequency})
+        $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
         while (-not $Call.proc.WaitForExit(1000)) {
             if (((& ${function:Get-AgentMonotonicTicks}) - $waitStartTicks) -ge $waitBoundTicks) {
                 Stop-HeavySlotCli -Call $Call

@@ -6579,7 +6579,10 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         $wsRun = {
             param([int]$T, [double]$Poll, [double]$Hb, [double]$Step, [int]$StepAt, [int]$ExitAt, [int]$ThrowAtBeat, [long]$Origin = 10000000000, [long]$Freq = 10000000,
                 [bool]$AliasStatic = $false,   # r2 (pass 3 A1): the CALLING scope also defines Set-Alias Get-AgentMonotonicTicks <a static clock>
-                [long]$PollTicks = -1, [long]$HbTicks = -1)   # r4 (luna r3): tick-exact poll and heartbeat durations (>= 0 overrides $Poll / $Hb)
+                [long]$PollTicks = -1, [long]$HbTicks = -1,   # r4 (luna r3): tick-exact poll and heartbeat durations (>= 0 overrides $Poll / $Hb)
+                [long]$FreqStallTicks = 0,   # r4 pass 2 A1: the frequency lookup itself takes this long (a scheduling stall inside it)
+                [long]$ExitPollTicks = -1)   # r4 pass 2 A5: the poll in which the call exits returns after this long (>= 0), not a full poll
+            $script:WsFreqStall = $FreqStallTicks; $script:WsExitPollTicks = $ExitPollTicks; $script:WsAnchor = $null; $script:WsKillTick = $null
             $script:WsTicks = $Origin; $script:WsFreq = $Freq; $script:WsPollTicks = [long][Math]::Round($Poll * $Freq); $script:WsHbTicks = [long][Math]::Round($Hb * $Freq)
             if ($PollTicks -ge 0) { $script:WsPollTicks = $PollTicks }
             if ($HbTicks -ge 0) { $script:WsHbTicks = $HbTicks }
@@ -6589,13 +6592,16 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             & {
                 function Get-Date { return $script:WsWall }
                 function Get-AgentMonotonicSec { return $script:WsTicks / [double]$script:WsFreq }
-                function Get-AgentMonotonicTicks { return [long]$script:WsTicks }   # pass 2 A1: the same virtual clock as integer ticks
+                function Get-AgentMonotonicTicks {   # pass 2 A1: the same virtual clock as integer ticks
+                    if ($null -eq $script:WsAnchor) { $script:WsAnchor = [long]$script:WsTicks }   # r4 pass 2 A1: the waiter's start tick (its first read)
+                    return [long]$script:WsTicks
+                }
                 # r2 (pass 3 A1, introduced major): an alias outranks a function in command lookup, so a caller-scope alias of the tick helper to a
                 # clock that never moves made the waiter's elapsed time 0 forever (a never-exiting call was never stopped). The agent calls the helper
                 # through the function drive, which ignores aliases and still finds this scope's virtual clock above.
                 # r4 (luna r3 hardening): the SIMULATED clock's frequency, through the agent's seam (never the host's Stopwatch): a waiter that converts
                 # TimeoutSec with the host's 10 MHz while the clock runs at 1 GHz kills 100x early, at 1 kHz it waits 10000x too long.
-                function Get-AgentMonotonicFrequency { return [long]$script:WsFreq }
+                function Get-AgentMonotonicFrequency { $script:WsTicks += $script:WsFreqStall; return [long]$script:WsFreq }
                 if ($AliasStatic) { function Get-WsStaticClock { return [long]0 }; Set-Alias -Name Get-AgentMonotonicTicks -Value Get-WsStaticClock }
                 # r4: the same alias attack on the frequency seam (1 tick per second would kill at the first check); read through the function drive.
                 if ($AliasStatic) { function Get-WsStaticFreq { return [long]1 }; Set-Alias -Name Get-AgentMonotonicFrequency -Value Get-WsStaticFreq }
@@ -6610,16 +6616,20 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                     if ($null -eq $Ms -or $script:WsKilled) { return $true }   # Receive-HeavySlotCli's unbounded wait, or Stop-HeavySlotCli's wait after Kill
                     $script:WsPollArgs.Add([int]$Ms)
                     $script:WsPolls++
-                    $script:WsTicks += $script:WsPollTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsPoll)
+                    # r4 pass 2 A5: the poll in which the call exits may return early (ExitPollTicks), as WaitForExit does on a real exit.
+                    $wsExiting = ($script:WsPolls -ge $script:WsExitAt)
+                    $script:WsTicks += $(if ($wsExiting -and $script:WsExitPollTicks -ge 0) { $script:WsExitPollTicks } else { $script:WsPollTicks })
+                    $script:WsWall = $script:WsWall.AddSeconds($script:WsPoll)
                     if (-not $script:WsStepped -and $script:WsPolls -ge $script:WsStepAt) { $script:WsWall = $script:WsWall.AddSeconds($script:WsStep); $script:WsStepped = $true }
-                    return ($script:WsPolls -ge $script:WsExitAt)
+                    return $wsExiting
                 }
-                $proc | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) $script:WsKills++; $script:WsKilled = $true }
+                $proc | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) $script:WsKills++; $script:WsKilled = $true; if ($null -eq $script:WsKillTick) { $script:WsKillTick = [long]$script:WsTicks } }
                 $proc | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $script:WsDisposes++ }
                 $call = [pscustomobject]@{ ok = $true; proc = $proc; out = [System.Threading.Tasks.Task]::FromResult([string]'ok'); err = [System.Threading.Tasks.Task]::FromResult([string]''); why = $null }
                 $thrown = $null; $r = $null
                 try { $r = Complete-HeavySlotCli -Call $call -TimeoutSec $T -HeartbeatActivity 'ws' } catch { $thrown = $_.Exception.Message }
-                [pscustomobject]@{ r = $r; thrown = $thrown; polls = $script:WsPolls; beats = $script:WsBeats; kills = $script:WsKills; pollArgs = @($script:WsPollArgs) }
+                [pscustomobject]@{ r = $r; thrown = $thrown; polls = $script:WsPolls; beats = $script:WsBeats; kills = $script:WsKills; pollArgs = @($script:WsPollArgs)
+                    anchor = $script:WsAnchor; killTick = $script:WsKillTick }
             }
         }
         $wsPoints = 0; $wsEarly = 0; $wsLate = 0
@@ -6652,6 +6662,9 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # whenever the bound check is not the first: 'first' (the call exits during the first poll) and 'before-bound' (during poll k - 1).
         # (Named r4*, not ws*: $wsRun sets $script:WsExitAt, which a $wsExitAt here would be overwritten by.)
         $r4ExitKinds = { param([int]$K) $kinds = @('never', 'at-bound', 'after-bound'); if ($K -ge 2) { $kinds += 'first' }; if ($K -ge 3) { $kinds += 'before-bound' }; $kinds }
+        # r4 pass 2 A1: a killed call is killed no earlier than the bound and no later than the bound plus one poll and one heartbeat, both
+        # counted from the waiter's START TICK (its first tick read), on the virtual clock.
+        $r4KillWindowOk = { param($O, [long]$B, [long]$P, [long]$H) ($null -ne $O.anchor -and $null -ne $O.killTick -and ($O.killTick - $O.anchor) -ge $B -and ($O.killTick - $O.anchor) -le ($B + $P + $H)) }
         $r4ExitCheck = { param([string]$Kind, [int]$K, [int]$Guard) switch ($Kind) { 'never' { $K + $Guard } 'first' { 1 } 'before-bound' { $K - 1 } 'at-bound' { $K } default { $K + 1 } } }
         $wsClocks = @(@(10000000000, $wsF), @(327679999997, $wsF), @(2000000000000000, $wsF), @(4000000000000000000, $wsF),
             @(10000000000, 1000000000), @(327679999997, 3579545), @(2000000000000000, 1000))
@@ -6670,7 +6683,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $wantPolls = [Math]::Min($exitAt, $k); $wantBeats = $wantPolls - 1
                 $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wantPolls -and $o.beats -eq $wantBeats -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
                 if ($ok -and $collected) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
-                elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
+                elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1 -and (& $r4KillWindowOk $o $boundT $pollT $hbT)) }
                 $line = "origin=$wsOrigin freq=$wsFreq T=$T poll=$poll hb=$hb step=$step stepAt=$stepAt exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
                 if (-not $ok) {
                     $wsFail.Add($line)
@@ -6713,7 +6726,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                     $wlWant = [Math]::Min($exitAt, $k)   # r4 A6: an exit at or before k is collected at its own check
                     $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wlWant -and $o.beats -eq ($wlWant - 1) -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
                     if ($ok -and $exitAt -le $k) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
-                    elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
+                    elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1 -and (& $r4KillWindowOk $o $wlB $wlP 0)) }
                     $line = "tick-exact origin=$wlOrigin freq=$wlFreq T=$T pollTicks=$wlP B=$wlB step=$step exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
                     if (-not $ok) {
                         $wlFail.Add($line)
@@ -6722,6 +6735,33 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                     & $r4Count @($(if ($T -eq 0) { 'T0' }), $(if ($T -eq [int]::MaxValue) { 'Tmax' }), $(if ($T -eq 86400) { 'T86400' }), $(if ($wlFreq -ne $wsF) { 'simfreq' } else { 'hostfreq' })) $ok $line
                 } }
             }
+        } } }
+        # r4 pass 2 A1 (introduced blocker on 8963aa55): the frequency lookup ran AFTER the start tick, so a stall inside it (2 s) was charged to
+        # the wait: TimeoutSec 1 killed at 3 s after the start tick, past TimeoutSec plus one poll. The lookup now precedes the start tick. Pass 2
+        # A5 (introduced minor): every mocked exit used to cost a full poll (the earliest success was 0.5 s), so a waiter that delayed an early
+        # exit (a 50 ms exit held to 250 ms) passed; here the exiting poll returns after 0.05 s or 1 tick. Swept: T {1, 2, 5, 30} x poll {1.0,
+        # 1.6 s} x heartbeat {0, 0.4 s} x lookup stall {0, 1 tick, 0.5 s, 2 s} x exiting poll {full, 0.05 s, 1 tick} x exit {first, before-bound,
+        # at-bound, after-bound, never}. Oracle: k counts from the start tick (the stall excluded), the kill lies in [B, B + poll + heartbeat]
+        # after the start tick, and an exit is collected at its own poll.
+        $wpFail = [System.Collections.Generic.List[string]]::new(); $wpPoints = 0
+        foreach ($T in @(1, 2, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.4)) {
+            $pollT = [long][Math]::Round($poll * $wsF); $hbT = [long][Math]::Round($hb * $wsF); $boundT = [long]$T * $wsF
+            $k = 0; $el = [long]0
+            while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
+            foreach ($stallT in @([long]0, [long]1, [long]($wsF / 2), [long](2 * $wsF))) { foreach ($exitPollT in @([long]-1, [long]($wsF / 20), [long]1)) {
+                foreach ($exitKind in & $r4ExitKinds $k) {
+                    $exitAt = & $r4ExitCheck $exitKind $k 100
+                    $o = & $wsRun $T $poll $hb 0.0 1 $exitAt 0 10000000000 $wsF $false -1 -1 $stallT $exitPollT
+                    $wpPoints++
+                    $wpWant = [Math]::Min($exitAt, $k)
+                    $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wpWant -and $o.beats -eq ($wpWant - 1))
+                    if ($ok -and $exitAt -le $k) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
+                    elseif ($ok) { $ok = ($o.r.done -eq $false -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1 -and (& $r4KillWindowOk $o $boundT $pollT $hbT)) }
+                    $line = "stall T=$T poll=$poll hb=$hb stallTicks=$stallT exitPollTicks=$exitPollT exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) anchor=$($o.anchor) killTick=$($o.killTick) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) thrown=[$($o.thrown)]"
+                    if (-not $ok) { $wpFail.Add($line) }
+                    & $r4Count @($(if ($stallT -gt 0) { 'freqstall' }), $(if ($exitPollT -ge 0) { 'earlyexit' })) $ok $line
+                }
+            } }
         } } }
         foreach ($c in $r4Tally.Keys) { [Console]::Error.WriteLine("heavy-slot-cli-wait-monotonic r4 rows class=$c points=$($r4Tally[$c].points) failures=$($r4Tally[$c].failures)$(if ($r4Tally[$c].sample) { " sample: $($r4Tally[$c].sample)" })") }
         # r2 (pass 3 A1, introduced major on d3b41c5a): the CALLING scope defines Set-Alias Get-AgentMonotonicTicks <a clock that reads 0 forever>.
@@ -6745,11 +6785,15 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 if (-not $ok) { $waFail.Add("alias T=$T poll=$poll hb=$hb exit=$exitKind k=$k -> polls=$($o.polls) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) thrown=[$($o.thrown)]") }
             }
         } } }
-        $wsPoints += $waPoints
+        # r4 pass 2 A6 (introduced minor): the main assertion's denominator is the main sweep plus the throw row only (the alias rows have their own),
+        # and its sample also shows a failure with no step field (the throw row), never an empty sample.
+        $wsMainPoints = $wsPoints
+        $wsPoints += $waPoints + $wpPoints
         # r4 (adversary r4 A7, introduced minor): the TIMING assertions come first (main sweep, tick-exact rows, alias rows), then the real-helper
         # checks, so a run against a base agent that lacks a helper reports its timing failures instead of stopping at the missing helper.
-        $wsShown =@(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
-        Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
+        $wsShown =@(@($wsFail | Where-Object { $_ -notmatch 'step=' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
+        Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsMainPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
+        Assert-True ($wpFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r4 pass 2 A1, A5): a stall in the frequency lookup is not charged to the wait (the kill lies within the bound plus one poll and one heartbeat of the start tick) and an exit early in its poll is collected at that poll: $($wpFail.Count) of $wpPoints points wrong; sample: $(@($wpFail | Select-Object -First 4) -join ' | ')"
         Assert-True ($wlFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r4, luna r3): the tick-exact TimeoutSec 0 .. int.MaxValue rows at the host's and simulated frequencies kill AT the bound check and collect by it: $($wlFail.Count) of $wlPoints points wrong (killed early=$wlEarly, waited past the bound=$wlLate); sample: $(@($wlFail | Select-Object -First 4) -join ' | ')"
         Assert-True ($waFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r2, pass 3 A1): a caller-scope alias of Get-AgentMonotonicTicks to a static clock does not hijack the wait bound: $($waFail.Count) of $waPoints alias points wrong; sample: $(@($waFail | Select-Object -First 4) -join ' | ')"
         # r2 (pass 3 advisory A6): the sweep shadows the clock, so it cannot see the REAL helper's body. Read the agent's own Get-AgentMonotonicTicks
@@ -6772,7 +6816,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $wfLine = "helper=$wfX ($(if ($null -ne $wfX) { $wfX.GetType().Name } else { 'null' })) host=$([System.Diagnostics.Stopwatch]::Frequency)"
         }
         Assert-True $wfOk "heavy-slot-cli-wait-monotonic (r4, luna r3): the agent's real Get-AgentMonotonicFrequency returns Stopwatch.Frequency as [long]: $wfLine"
-        $results.heavySlotCliWaitMonotonic = [ordered]@{ points = $wsPoints + $wlPoints; failures = $wsFail.Count + $waFail.Count + $wlFail.Count; early = $wsEarly + $wlEarly; late = $wsLate + $wlLate; aliasPoints = $waPoints; aliasFailures = $waFail.Count; realClock = $wrOk
+        $results.heavySlotCliWaitMonotonic = [ordered]@{ points = $wsPoints + $wlPoints; failures = $wsFail.Count + $waFail.Count + $wlFail.Count + $wpFail.Count; stallPoints = $wpPoints; stallFailures = $wpFail.Count; early = $wsEarly + $wlEarly; late = $wsLate + $wlLate; aliasPoints = $waPoints; aliasFailures = $waFail.Count; realClock = $wrOk
             tickExactPoints = $wlPoints; tickExactFailures = $wlFail.Count; realFrequency = $wfOk; rowClasses = $r4Tally }
     }
     if ($Only.Count -gt 0) { $results.only = @($Only) }
