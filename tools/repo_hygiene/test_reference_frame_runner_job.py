@@ -2754,6 +2754,11 @@ class GeneratorTests(_GeneratorCase):
                      # script's load output is not a guard record. r17 (r16 pass A2 on cf62b0fa; r17 pass A1, A2 on 6a36effd): the capture's own preamble, in a
                      # child pwsh (the -ExtraEnv set first, the -Environment call handed the -ExtraEnv table, nothing of the gate in the job's scopes)
                      "                '$ErrorActionPreference = ''Stop'''\n"
+                     # (r17 pass A1 on d03cff86: the capture's own four pre-guard variables, before its -ExtraEnv)
+                     "                '$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED = ''1'''\n"
+                     "                '$env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY = ''1'''\n"
+                     "                '$env:MLVAPP_INTERACTIVE_TRACE = ''1'''\n"
+                     "                ('$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = ''' + $captureOut.Replace(\"'\", \"''\") + '''')\n"
                      "                ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')\n"
                      "                'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'\n"
                      "                ('$null = . ''' + $scrubGuardPath.Replace(\"'\", \"''\") + '''')\n"
@@ -4008,6 +4013,52 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                 if "pace" in json.dumps(inherited).lower():
                     self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAY_PACE_MODE", said)
 
+    def test_the_judgement_starts_from_the_environment_the_capture_sets_before_its_guard(self) -> None:
+        # r17, adversary r17 pass A1 on d03cff86, its own inputs: the capture sets MLVAPP_PLAYBACK_PHASE3_UNATTENDED, MLVAPP_PLAYBACK_SMOKE_TELEMETRY and
+        # MLVAPP_INTERACTIVE_TRACE to '1' and MLVAPP_CRASH_FORENSICS_LOG_DIR to its -OutDir before its guard calls (capture-reference-frame.ps1:103-112), and the
+        # judging child set only -ExtraEnv. A guard that refuses an inherited telemetry '0' refused (44) a request the capture accepts; a guard that refuses a
+        # label only while telemetry is '1' accepted a request the capture refuses. Both directions, and a control the capture accepts.
+        param_line = "    param([hashtable]$Environment = $null)"
+
+        def no_argument_rule(condition: str) -> str:
+            return (param_line + f"\n    if ($null -eq $Environment -and {condition}) {{ return [pscustomobject]@{{ verdict = 'PASS_THROUGH_REFUSED'; "
+                    "message = 'PASS_THROUGH_REFUSED (env=MLVAPP_PLAYBACK_SMOKE_TELEMETRY reason=capture-state)' } }")
+        cases = (("a1-d03cff86-inherited-telemetry-zero", "$env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY -ceq '0'", {"MLVAPP_PLAYBACK_SMOKE_TELEMETRY": "0"}, False),
+                 ("a1-d03cff86-reverse-label-while-telemetry-on", "$env:MLVAPP_TEST_LABEL -ceq 'check' -and $env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY -ceq '1'",
+                  {"MLVAPP_TEST_LABEL": "check"}, True),
+                 ("log-dir-is-the-capture-folder", "-not ([string]$env:MLVAPP_CRASH_FORENSICS_LOG_DIR).EndsWith('capture')", {"MLVAPP_TEST_LABEL": "x"}, False),
+                 ("control-label-other-value", "$env:MLVAPP_TEST_LABEL -ceq 'check' -and $env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY -ceq '1'", {"MLVAPP_TEST_LABEL": "idle"}, False))
+        for label, condition, inherited, refused in cases:
+            with self.subTest(label=label):
+                ran, said, _pub, args_file = self.run_guard_case(label, param_line, no_argument_rule(condition), inherited)
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"adversary r17 A1 on d03cff86 ({label}): the job accepted a request the capture refuses: " + ran.stdout + ran.stderr + said)
+                    self.assertIn("CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env=MLVAPP_PLAYBACK_SMOKE_TELEMETRY reason=capture-state)", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"adversary r17 A1 on d03cff86 ({label}): the job refused a request the capture accepts: " + ran.stdout + ran.stderr + said)
+
+    def test_the_judging_preamble_is_the_capture_scripts_own_pre_guard_environment(self) -> None:
+        # r17 (adversary r17 pass A1 on d03cff86): the judging child mirrors the environment the capture script sets before its guard. A drift pin: every
+        # `$env:NAME = <value>` statement at the capture script's top level before it dot-sources the gate is mirrored in the emitted off job, value for value
+        # ($OutDir is the job's capture folder), and the mirror names nothing else. A capture that changes its pre-guard environment reds this test.
+        command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(ROOT / "tools" / "profiling" / "capture-reference-frame.ps1")) +
+                   ", [ref]$null, [ref]$null); foreach ($s in @($ast.EndBlock.Statements)) { "
+                   "if ($s.Extent.Text -match 'gui-smoke-length-gate\\.ps1') { break }; "
+                   "if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and "
+                   "$s.Left.VariablePath.DriveName -ieq 'env') { Write-Output ('ENV ' + $s.Left.VariablePath.UserPath.Substring(4) + ' ' + $s.Right.Extent.Text) } }")
+        proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        writes = [line.split(" ", 2)[1:] for line in proc.stdout.splitlines() if line.startswith("ENV ")]
+        self.assertEqual(writes, [["MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "'1'"], ["MLVAPP_PLAYBACK_SMOKE_TELEMETRY", "'1'"], ["MLVAPP_INTERACTIVE_TRACE", "'1'"],
+                                  ["MLVAPP_CRASH_FORENSICS_LOG_DIR", "$OutDir"]], "the capture's pre-guard environment changed: mirror it in the off job's judging child")
+        block = self.emitted()
+        block = block[block.index("$guardCommand = @("):block.index(") -join '; '")]
+        for name, value in writes:
+            expected = f"('$env:{name} = ''' + $captureOut.Replace(\"'\", \"''\") + '''')" if value == "$OutDir" else f"'$env:{name} = ''{value.strip(chr(39))}'''"
+            self.assertIn(expected, block, f"the judging child does not set {name} as the capture does")
+        self.assertEqual(len(re.findall(r"\$env:MLVAPP_\w+ = ", block)), len(writes), "the judging child sets an environment variable the capture does not")
+
     def test_the_guards_table_call_is_handed_the_table_the_capture_hands_it(self) -> None:
         # r17, adversary r17 pass A2 on 6a36effd, its own input: the capture's -Environment call is handed its -ExtraEnv table (the profile's quality mode and
         # the two recon switches), never the inherited names. The off job handed its scrub table, so a guard that refuses MLVAPP_TEST_LABEL only when its
@@ -5174,6 +5225,9 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                     ("adversary-r16-6d097faf-A1-decimal-overflow", "$script:GateLoadBudget = 79228162514264337593543950335d + 1d\n" + guard),
                     ("decimal-multiply-overflow", "$script:GateLoadBudget = 79228162514264337593543950335d * 2d\n" + guard),
                     ("decimal-minus-overflow", "$script:GateLoadBudget = -79228162514264337593543950335d - 1d\n" + guard),
+                    # r17, adversary r17 pass A2 on d03cff86, its own input and its class (r16 advisory A5 on cf62b0fa): a clean block runs after the load
+                    ("adversary-r17-d03cff86-A2-clean-block-removes-the-guard", "end {\n" + guard + "}\nclean { Remove-Item -LiteralPath Function:Test-GuiSmokeParentEnvironment }\n"),
+                    ("clean-block-divide-by-zero", "end {\n" + guard + "}\nclean { $ignored = 1 / 0 }\n"),
                     ("int-overflow-widens", "$script:GateLoadBudget = 2147483647 + 1\n" + guard),
                     ("long-overflow-widens", "$script:GateLoadBudget = 9223372036854775807 * 2\n" + guard),
                     ("constants-as-the-committed-script-writes-them", "$script:GateFloor = 20.0\n$script:GateLowest = $script:GateFloor\n$script:GateFraction = 1.0 / 30.0\n"
