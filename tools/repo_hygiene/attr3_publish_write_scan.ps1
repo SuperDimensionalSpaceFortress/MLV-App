@@ -5578,11 +5578,19 @@ function Register-ScannedInput([string]$Path) {
         if ($held -is [IDisposable]) { $held.Dispose() }
         throw "the input '$full' crosses more than 32 links, steps through a link with '..' or reaches no file, so the scan cannot hold the file it names"
     }
-    Register-CallPathBinding $full $physical
-    if ($script:scannedInputBytes.ContainsKey($physical)) { $held.Dispose(); return $physical }
-    $bytes = Read-AllStreamBytes $held
-    Register-HeldInput $physical $held $bytes ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes)))
-    return $physical
+    # r21 (r20 adversary pass 3 A1): until Register-HeldInput takes it (holds it until Close-ScannedInputs, or disposes it), the handle is
+    # this function's: a binding that throws, or a read that throws (CopyTo on a byte range another handle locked), released it nowhere,
+    # and Close-ScannedInputs closes only registered handles, so a caller that caught the error kept the input locked against writers.
+    try {
+        Register-CallPathBinding $full $physical
+        if ($script:scannedInputBytes.ContainsKey($physical)) { return $physical }
+        $bytes = Read-AllStreamBytes $held
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes))
+        $taken = $held
+        $held = $null
+        Register-HeldInput $physical $taken $bytes $hash
+        return $physical
+    } finally { if ($held -is [IDisposable]) { $held.Dispose() } }
 }
 
 function Register-HeldInput([string]$Physical, $Held, [byte[]]$Bytes, [string]$Hash) {
@@ -5608,7 +5616,8 @@ function Get-ScannedInputText([string]$Path) {
 
 function Close-ScannedInputs {
     # r19 pass 1 A1: releases every input Register-ScannedInput holds, once the verdict is written.
-    foreach ($held in @($script:heldInputs)) { if ($held -is [IDisposable]) { $held.Dispose() } }
+    # r21 (r20 adversary pass 3 A1 class): one handle whose Dispose throws no longer strands the handles after it.
+    foreach ($held in @($script:heldInputs)) { if ($held -is [IDisposable]) { try { $held.Dispose() } catch { } } }
     $script:heldInputs.Clear()
 }
 
