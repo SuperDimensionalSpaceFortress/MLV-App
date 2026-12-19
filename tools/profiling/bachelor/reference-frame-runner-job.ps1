@@ -485,6 +485,43 @@ if (-not $referenceFrameIsChild) {
                 foreach ($childPrefix in $childAssignments.Keys) {
                     if (-not $childSeen.ContainsKey($childPrefix) -or $childSeen[$childPrefix] -ne 1) { throw 'request' }
                 }
+                # EVERY WRITE OF A BOUND NAME, AS POWERSHELL READS THE JOB (r16, adversary r16 pass A2 on 49b39df0: ' $Seconds = 60' after the column-0 line was
+                # no prefix match, so it was never counted, and the job then passed 60 under the 30-second identity). The job bytes are parsed, never run, and
+                # every assignment (any operator, letter case, scope prefix or type constraint, alone or in a multiple assignment), ++ / -- and foreach
+                # variable that targets one of the names above is counted: exactly one each, and it is the column-0 line already compared. Boundary: a write
+                # by a command (Set-Variable and the like) or a changed call is other code, the replaced-child class this record check does not close.
+                $childTokens = $null
+                $childParseErrors = $null
+                $childAst = [System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes), [ref]$childTokens, [ref]$childParseErrors)
+                if (@($childParseErrors).Count -ne 0) { throw 'request' }
+                $childWrites = [System.Collections.Generic.List[object]]::new()
+                foreach ($childNode in @($childAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -or
+                        $node -is [System.Management.Automation.Language.UnaryExpressionAst] -or $node -is [System.Management.Automation.Language.ForEachStatementAst] }, $true))) {
+                    $childTargets = if ($childNode -is [System.Management.Automation.Language.AssignmentStatementAst]) { @($childNode.Left) }
+                                    elseif ($childNode -is [System.Management.Automation.Language.ForEachStatementAst]) { @($childNode.Variable) }
+                                    elseif (@('PlusPlus', 'MinusMinus', 'PostfixPlusPlus', 'PostfixMinusMinus') -ccontains [string]$childNode.TokenKind) { @($childNode.Child) }
+                                    else { @() }
+                    $childTargets = [System.Collections.Generic.Queue[object]]::new([object[]]$childTargets)
+                    while ($childTargets.Count -gt 0) {
+                        $childTarget = $childTargets.Dequeue()
+                        $childInner = if ($childTarget -is [System.Management.Automation.Language.ArrayLiteralAst]) { @($childTarget.Elements) }
+                                      elseif ($childTarget -is [System.Management.Automation.Language.ParenExpressionAst]) { @($childTarget.Pipeline) }
+                                      elseif ($childTarget -is [System.Management.Automation.Language.PipelineAst]) { @($childTarget.PipelineElements) }
+                                      elseif ($childTarget -is [System.Management.Automation.Language.CommandExpressionAst]) { @($childTarget.Expression) }
+                                      elseif ($childTarget -is [System.Management.Automation.Language.AttributedExpressionAst]) { @($childTarget.Child) }
+                                      else { $null }
+                        if ($null -ne $childInner) { foreach ($childPart in $childInner) { $childTargets.Enqueue($childPart) }; continue }
+                        if ($childTarget -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                            $childWrites.Add([pscustomobject]@{ name = [regex]::Replace([string]$childTarget.VariablePath.UserPath, '^(?i:global|local|script|private|variable):', ''); node = $childNode })
+                        }
+                    }
+                }
+                foreach ($childPrefix in $childAssignments.Keys) {
+                    $childBoundName = $childPrefix.Substring(1, $childPrefix.Length - 4)
+                    $childHits = @(foreach ($childWrite in $childWrites) { if ([string]::Equals($childWrite.name, $childBoundName, [StringComparison]::OrdinalIgnoreCase)) { $childWrite } })
+                    if ($childHits.Count -ne 1 -or $childHits[0].node -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $childHits[0].node.Extent.StartColumnNumber -ne 1 -or
+                        -not [string]::Equals($childHits[0].node.Extent.Text, $childPrefix + $childAssignments[$childPrefix], [StringComparison]::Ordinal)) { throw 'request' }
+                }
                 # THE OBJECT'S FILES ARE THE JOB'S BUNDLE (adversary r10 pass A3 on d3253915: files [], a repeated row and a row whose sha256 was any string were
                 # accepted, so the returned object could contradict the job it names): each bundle entry line of the job bytes, in order, is one files row with
                 # the same name and sha256 (64 lower-case hex), and there is at least one.
@@ -1278,6 +1315,72 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     # or enum are refused, and so is any script-level param or dynamicparam block (the job passes the script nothing, so it has no use for one).
     if ($null -ne $scriptAst.ParamBlock -or $null -ne $scriptAst.DynamicParamBlock -or $null -ne $scriptAst.ScriptRequirements -or @($scriptAst.UsingStatements).Count -ne 0 -or
         @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.TypeDefinitionAst] }, $true)).Count -ne 0) { return $false }
+    # NO TOP-LEVEL STATEMENT CAN STOP THE LOAD (r16, adversary r16 pass A1 on 49b39df0, and r15 pass A3 on 600d8ea2, then a DISTINGUISH: a top-level
+    # `return` ended the dot-source before the guard was defined, and the job's call failed, 227). The job runs the script's top level, so each statement
+    # is read here, never run: a function definition (defining one runs no code), or `$X = <value>` / `$script:X = <value>` where X is a plain name a fresh
+    # runspace does not know and <value> is built only from constants (a number, an unexpanded string, $true / $false / $null), variables an earlier such
+    # statement assigned, arrays and hashtables of these (constant keys), a minus on a number, and + - * / of two constants of one kind (two strings: +
+    # only; two numbers: / only by a nonzero constant). No trap and no begin / process block. Boundary: what the guard's body does once called is the
+    # tooling's own code, which the capture runs from the same bytes.
+    if ($null -ne $scriptAst.BeginBlock -or $null -ne $scriptAst.ProcessBlock -or $null -eq $scriptAst.EndBlock -or @(foreach ($trap in @($scriptAst.EndBlock.Traps)) { if ($null -ne $trap) { $trap } }).Count -ne 0) { return $false }
+    $fresh = [powershell]::Create()
+    try { $knownNames = @($fresh.AddCommand('Get-Variable').Invoke() | ForEach-Object { [string]$_.Name }) } catch { $knownNames = @() } finally { $fresh.Dispose() }
+    if (@($knownNames | Where-Object { [string]::Equals($_, 'PID', [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return $false }
+    $knownNames += @('args', 'input', 'this', '_', 'PSItem', 'MyInvocation', 'PSBoundParameters', 'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Error', 'Matches',
+                     'LASTEXITCODE', 'PSCmdlet', 'foreach', 'switch', 'StackTrace', 'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'PSDebugContext', 'PSSenderInfo')
+    $assignedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $language = 'System.Management.Automation.Language.'
+    $isLoadValue = $null
+    $isLoadValue = {
+        param($node)
+        if ($node -is [type]"${language}PipelineAst") { return (@($node.PipelineElements).Count -eq 1 -and (& $isLoadValue $node.PipelineElements[0])) }
+        if ($node -is [type]"${language}CommandExpressionAst") { return (@($node.Redirections).Count -eq 0 -and (& $isLoadValue $node.Expression)) }
+        if ($node -is [type]"${language}ConstantExpressionAst") { return ($node.Value -is [string] -or $node.Value -is [int] -or $node.Value -is [long] -or $node.Value -is [double] -or $node.Value -is [decimal]) }
+        if ($node -is [type]"${language}VariableExpressionAst") {
+            if ($node.VariablePath.IsDriveQualified -or -not ($node.VariablePath.IsUnqualified -or $node.VariablePath.IsScript)) { return $false }
+            $readName = [regex]::Replace([string]$node.VariablePath.UserPath, '^(?i:script):', '')
+            return (@('true', 'false', 'null') -contains $readName.ToLowerInvariant()) -or $assignedNames.Contains($readName)
+        }
+        if ($node -is [type]"${language}UnaryExpressionAst") {
+            return ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and $node.Child -is [type]"${language}ConstantExpressionAst" -and
+                    ($node.Child.Value -is [int] -or $node.Child.Value -is [long] -or $node.Child.Value -is [double] -or $node.Child.Value -is [decimal]))
+        }
+        if ($node -is [type]"${language}ParenExpressionAst") { return (& $isLoadValue $node.Pipeline) }
+        if ($node -is [type]"${language}ArrayLiteralAst") { foreach ($element in @($node.Elements)) { if (-not (& $isLoadValue $element)) { return $false } }; return $true }
+        if ($node -is [type]"${language}ArrayExpressionAst") {
+            if (@(foreach ($trap in @($node.SubExpression.Traps)) { if ($null -ne $trap) { $trap } }).Count -ne 0) { return $false }
+            foreach ($element in @($node.SubExpression.Statements)) { if (-not (& $isLoadValue $element)) { return $false } }
+            return $true
+        }
+        if ($node -is [type]"${language}HashtableAst") {
+            foreach ($pair in @($node.KeyValuePairs)) {
+                if ($pair.Item1 -isnot [type]"${language}ConstantExpressionAst" -or -not (& $isLoadValue $pair.Item1) -or -not (& $isLoadValue $pair.Item2)) { return $false }
+            }
+            return $true
+        }
+        if ($node -is [type]"${language}BinaryExpressionAst") {
+            if ($node.Left -isnot [type]"${language}ConstantExpressionAst" -or $node.Right -isnot [type]"${language}ConstantExpressionAst" -or
+                -not (& $isLoadValue $node.Left) -or -not (& $isLoadValue $node.Right)) { return $false }
+            $leftIsString = $node.Left.Value -is [string]
+            if ($leftIsString -ne ($node.Right.Value -is [string])) { return $false }
+            $operator = [System.Management.Automation.Language.TokenKind]
+            if ($leftIsString) { return $node.Operator -eq $operator::Plus }
+            if ($node.Operator -eq $operator::Divide) { return $node.Right.Value -ne 0 }
+            return @($operator::Plus, $operator::Minus, $operator::Multiply) -contains $node.Operator
+        }
+        return $false
+    }
+    foreach ($statement in @($scriptAst.EndBlock.Statements)) {
+        if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }
+        if ($statement -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $statement.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
+            $statement.Left -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
+        $target = $statement.Left.VariablePath
+        if ($target.IsDriveQualified -or -not ($target.IsUnqualified -or $target.IsScript)) { return $false }
+        $targetName = [regex]::Replace([string]$target.UserPath, '^(?i:script):', '')
+        if ($targetName -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*\z' -or @($knownNames | Where-Object { [string]::Equals($_, $targetName, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { return $false }
+        if (-not (& $isLoadValue $statement.Right)) { return $false }
+        [void]$assignedNames.Add($targetName)
+    }
     # a declaration names the command with or without a scope prefix (function script:X, local:, global:, private:), and each defines the X the job calls
     # (r15, adversary r15 pass A4 on 600d8ea2: a second, prefixed declaration replaced the checked one, and a prefixed lone one was refused)
     $guards = @($scriptAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
