@@ -524,13 +524,25 @@ if (-not $referenceFrameIsChild) {
                             # only a write that reaches the job's own scope: one with a script: or global: prefix, or one whose nearest enclosing script block
                             # is the job's top level, a script block literal (it can be dot-sourced) or a function the job dot-sources. A function's own local
                             # (the genuine job's `$seconds = [math]::Max(...)` inside a helper) is not the job's $Seconds.
+                            # r16 (adversary r16 pass A2 on 6d097faf: `$seconds = & { $seconds = ...; $seconds }` in a helper was counted, so that genuine
+                            # tooling was refused): every enclosing script block is walked out to the job's top level, and the write is local, so not
+                            # counted, as soon as one of them runs in a scope of its own: a function body the job never dot-sources, or a `& { }` literal.
+                            # Any other literal (dot-sourced, ForEach-Object's, one stored or passed on) runs in its caller's scope or may, so it counts.
                             $childReaches = $childTarget.VariablePath.IsScript -or $childTarget.VariablePath.IsGlobal
                             if (-not $childReaches) {
+                                $childReaches = $true
                                 $childScope = $childNode.Parent
-                                while ($null -ne $childScope -and $childScope -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $childScope = $childScope.Parent }
-                                $childReaches = $null -eq $childScope -or [object]::ReferenceEquals($childScope, $childAst) -or
-                                    $childScope.Parent -isnot [System.Management.Automation.Language.FunctionDefinitionAst] -or
-                                    $childDotSourced.Contains([regex]::Replace([string]$childScope.Parent.Name, '^(?i:global|local|script|private):', ''))
+                                while ($null -ne $childScope -and -not [object]::ReferenceEquals($childScope, $childAst)) {
+                                    if ($childScope -is [System.Management.Automation.Language.ScriptBlockAst]) {
+                                        $childOwner = $childScope.Parent
+                                        if ($childOwner -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                                            -not $childDotSourced.Contains([regex]::Replace([string]$childOwner.Name, '^(?i:global|local|script|private):', ''))) { $childReaches = $false; break }
+                                        if ($childOwner -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $childOwner.Parent -is [System.Management.Automation.Language.CommandAst] -and
+                                            $childOwner.Parent.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and
+                                            [object]::ReferenceEquals($childOwner.Parent.CommandElements[0], $childOwner)) { $childReaches = $false; break }
+                                    }
+                                    $childScope = $childScope.Parent
+                                }
                             }
                             if ($childReaches) {
                                 $childWrites.Add([pscustomobject]@{ name = [regex]::Replace([string]$childTarget.VariablePath.UserPath, '^(?i:global|local|script|private|variable):', ''); node = $childNode })
@@ -1357,7 +1369,9 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
         param($node)
         if ($node -is [type]"${language}PipelineAst") { return (@($node.PipelineElements).Count -eq 1 -and (& $isLoadValue $node.PipelineElements[0])) }
         if ($node -is [type]"${language}CommandExpressionAst") { return (@($node.Redirections).Count -eq 0 -and (& $isLoadValue $node.Expression)) }
-        if ($node -is [type]"${language}ConstantExpressionAst") { return ($node.Value -is [string] -or $node.Value -is [int] -or $node.Value -is [long] -or $node.Value -is [double] -or $node.Value -is [decimal]) }
+        # no [decimal] (r16, adversary r16 pass A1 on 6d097faf: 79228162514264337593543950335d + 1d threw OverflowException at load); int and long
+        # arithmetic widens to double and double arithmetic never throws, so only those number kinds are admitted
+        if ($node -is [type]"${language}ConstantExpressionAst") { return ($node.Value -is [string] -or $node.Value -is [int] -or $node.Value -is [long] -or $node.Value -is [double]) }
         if ($node -is [type]"${language}VariableExpressionAst") {
             if ($node.VariablePath.IsDriveQualified -or -not ($node.VariablePath.IsUnqualified -or $node.VariablePath.IsScript)) { return $false }
             $readName = [regex]::Replace([string]$node.VariablePath.UserPath, '^(?i:script):', '')
@@ -1365,7 +1379,7 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
         }
         if ($node -is [type]"${language}UnaryExpressionAst") {
             return ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and $node.Child -is [type]"${language}ConstantExpressionAst" -and
-                    ($node.Child.Value -is [int] -or $node.Child.Value -is [long] -or $node.Child.Value -is [double] -or $node.Child.Value -is [decimal]))
+                    ($node.Child.Value -is [int] -or $node.Child.Value -is [long] -or $node.Child.Value -is [double]))
         }
         if ($node -is [type]"${language}ParenExpressionAst") { return (& $isLoadValue $node.Pipeline) }
         if ($node -is [type]"${language}ArrayLiteralAst") { foreach ($element in @($node.Elements)) { if (-not (& $isLoadValue $element)) { return $false } }; return $true }
