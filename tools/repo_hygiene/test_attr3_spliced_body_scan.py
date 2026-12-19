@@ -5719,6 +5719,33 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
         self.assert_linear({"r18b-a2-nested-import-switch-values": (build, ("safeValueWork",))})
 
+    def test_r18c_a1_s2_refuses_a_file_that_imports_a_module(self) -> None:
+        """sol r18 pass 2 A1 verbatim core: `function Probe { 7 }`, then `Import-Module '...Extractor.psm1' -Force`, then `Take
+        ${function:Probe}`. A module imported from a script lands in the script's scope and replaces its Probe (probed on PowerShell 7.6:
+        the read's .Module is the module), so the read hands out a module-bound block. S2 is not proven in a file that imports a module
+        (Import-Module, ipmo, New-Module, Import-PSSession) or dot-sources a script. Siblings: ipmo, a dot-sourced file. Control: the same
+        file without the import."""
+        head = "function Probe { 7 }\nfunction Take { param($b) $b }\n"
+        read = "$leaked = Take ${function:Probe}\n"
+        rows = {
+            "verbatim": (head + "Import-Module 'C:\\fixture\\Extractor.psm1' -Force\n" + read, ["unproven-binding"]),
+            "ipmo": (head + "ipmo 'C:\\fixture\\Extractor.psm1'\n" + read, ["unproven-binding"]),
+            "dot-source": (head + ". 'C:\\fixture\\Other.ps1'\n" + read, ["unproven-binding"]),
+            "control": (head + read, []),
+        }
+        self.assert_rows(rows, "attr3-r18c-a1-")
+
+    def test_r18c_a2_a_splatted_session_root_or_provider_read_is_an_origin(self) -> None:
+        """sol r18 pass 2 A2 verbatim: `$leaked = Write-Output @Host` emits the host (probed on PowerShell 7.6), but Get-EngineOrigin returned
+        '' for any splatted variable. Siblings: `Write-Output @function:Probe`, `@ExecutionContext`. Control: a splatted hashtable."""
+        rows = {
+            "verbatim": ("$leaked = Write-Output @Host\n", ["unproven-binding"]),
+            "function-read": ("$leaked = Write-Output @function:Probe\n", ["unproven-binding"]),
+            "execution-context": ("$leaked = Write-Output @ExecutionContext\n", ["unproven-binding"]),
+            "control": ("$p = @{ InputObject = 1 }\n$leaked = Write-Output @p\n", []),
+        }
+        self.assert_rows(rows, "attr3-r18c-a2-")
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
