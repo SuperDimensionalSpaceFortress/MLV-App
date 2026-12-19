@@ -2765,6 +2765,39 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 if s + 500 <= d:
                     self.assertEqual(rc, 0, "a read whose wall step ended well before the wall end was not OK")
 
+    def test_vpgvp1_r15_b64c54d3_a1_sibling_a_wall_step_after_the_rooms_second_wall_reading_starts_no_read_after_the_wall_end(self) -> None:
+        """adversary pass b64c54d3 A1, its sibling in the load's room (class sweep): the room read el0, wall, el, wall2, elLate and granted room on elLate but on
+        the wall readings taken BEFORE it, so a forward wall step between wall2 and elLate (past the caller's end) was never seen and a read was granted after the
+        wall end. The room now reads the wall clock a third time after elLate, and the deadline's end is the nearest of the three mappings. Swept on the load's fake
+        clock: the elapsed clock stands still, the caller's end is 10 s away (8 s of room after the 2 s reserve), and the wall clock steps forward by 0, 5, 7.9,
+        8.1, 12 or 60 s right after the FIRST room's SECOND wall reading. Exact oracle: a step at or past the room (8 s) starts no read and is the deadline's
+        timeout (the cap is 30 s away); a smaller one loads every file."""
+        steps = (Fraction(0), Fraction(5), Fraction(79, 10), Fraction(81, 10), Fraction(12), Fraction(60))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($step in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($step) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); step = [double]$step; walls = 0; reads = 0 }; $global:FC.w = $global:FC.w0; "
+                "$script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { $global:FC.walls += 1; $r = [datetime]$global:FC.w; "
+                "if ($global:FC.walls -eq 2) { $global:FC.w = $global:FC.w0.AddSeconds($global:FC.step) }; $r } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(10) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $step; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for step, res in zip(steps, got):
+            with self.subTest(step_s=float(step)):
+                if step >= 10 - 2:
+                    self.assertEqual(res["reads"], 0, f"a read started after the wall end the room's third reading saw: {res}")
+                    self.assertTrue(res["timeout"] and res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
         judgement, so a caller paused inside or after its entry judgement got the pause back: BoundSec 0.050 with a 200 ms pause opened the file and answered OK
