@@ -10474,7 +10474,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         f = text.split("function Read-SpecBytesWithin(", 1)[1].split("\nfunction ", 1)[0]
         self.assertIn("$rgb = $script:guardBudget", f)
-        self.assertLess(f.index("$rUtcTicks = [DateTime]::UtcNow.Ticks"), f.index("$rgb.clock.Elapsed.TotalSeconds"), "the UTC sample first, the budget's clock last")
+        # r8 (pass 12 A4, pass 13 A2): the window is no longer projected onto UTC; it goes to the native reader on the budget's own clock
+        self.assertNotIn("UtcNow", f, "no UTC sample sizes the guard window")
+        self.assertIn("$rClock = $rgb.clock -as [Diagnostics.Stopwatch]", f)
 
     def test_vcsse1_r7_p10_a3_timing_sweep_no_nested_copy_folder_is_listed_past_the_window(self) -> None:
         """TIMING_SWEEP (r7, pass 10 A3, introduced major): the copy-zone census listed a folder at a copy name with ONE eager Get-ChildItem -Recurse after one window check,
@@ -10648,13 +10650,87 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             else:
                 self.assertTrue(row["res"].startswith("THROW GUARD_END"), row)
 
+    def test_vcsse1_r8_p13_a2_timing_sweep_one_pause_beside_the_utc_read_is_charged_once(self) -> None:
+        """TIMING_SWEEP (r8, pass 13 A2 siblings :911 and :1427, introduced major): r7 charged the whole C1..C2 bracket around the UTC read to the absolute end, so a pause
+        BEFORE the UTC read (already inside the UTC sample) was charged twice: an ask with 4 s left was refused and the launch room read -2 s for 4. A bracket wider than
+        0.05 s is now sampled again (up to twice) and only the last bracket is charged. Swept on fake clocks: UTC room 0..6 s (step 0.25) x ONE pause of 0..6 s (step 0.5)
+        before or after the UTC read x AheadSec {0, 0.2} (ask) and the launch, relative end far away: an ask is admitted EXACTLY when the real UTC room at the decision
+        exceeds AheadSec, and a launch exactly when it is at least GuardReadMinSec (safe and live)."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        block = "$launchC1 = " + f.split("$launchC1 = ", 1)[1].split("$async = $ps.BeginInvoke()", 1)[0]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Test-GuardAskRoom' }, $true); . ([scriptblock]::Create($fd.Extent.Text))\n"
+                  "$script:GuardReadMinSec = 2.0; $script:el = 10.0; $script:pause = 0.0; $script:side = 'before'; $script:guardReadEndSec = $null; $T = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)\n"
+                  "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:el) }\n"
+                  "function Get-GuardUtcNow { if ($script:side -ceq 'before') { $script:el += $script:pause; $script:pause = 0.0 }; $now = $T.AddSeconds($script:el - 10.0); if ($script:side -ceq 'after') { $script:el += $script:pause; $script:pause = 0.0 }; $now }\n"
+                  "$blk = [scriptblock]::Create('function Test-Launch { " + block.replace("'", "''") + " ; return $null }'); . $blk\n"
+                  "$rows = foreach ($r in 0..24) { foreach ($s in 0..12) { foreach ($side in @('before', 'after')) { $room = $r / 4; $p = $s / 2\n"
+                  "  $gb = [pscustomobject]@{ sec = 1000.0; clock = $clock; what = 'x'; endUtc = $T.AddSeconds($room) }; $script:guardBudget = $gb; $endUtc = $gb.endUtc; $script:side = $side\n"
+                  "  foreach ($a in @(0.0, 0.2)) { $script:el = 10.0; $script:pause = $p; $ok = Test-GuardAskRoom $a\n"
+                  "    [pscustomobject]@{ kind = 'ask'; room = $room; pause = $p; side = $side; ahead = $a; ok = [bool]$ok; realLeft = $room - ($script:el - 10.0) } }\n"
+                  "  $script:el = 10.0; $script:pause = $p; $hit = Test-Launch\n"
+                  "  [pscustomobject]@{ kind = 'launch'; room = $room; pause = $p; side = $side; ahead = 0.0; ok = ($null -eq $hit); realLeft = $room - ($script:el - 10.0) } } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        rows = self._pwsh_json(script)
+        self.assertEqual(len(rows), 25 * 13 * 2 * 3)
+        for row in rows:
+            if row["kind"] == "ask":
+                self.assertEqual(row["ok"], row["realLeft"] > row["ahead"] + 1e-9, row)
+            else:
+                self.assertEqual(row["ok"], row["realLeft"] >= 2.0 - 1e-9, row)
+        self.assertTrue(any(r["ok"] and r["pause"] > 0 and r["side"] == "before" for r in rows), "a pause before the UTC read still admits with room")
+
+    def test_vcsse1_r8_p12_a4_p13_a2_the_guard_worker_read_window_is_on_the_budgets_own_clock(self) -> None:
+        """TIMING_SWEEP (r8, pass 12 A4 and pass 13 A2, introduced majors): r7's guard-worker spec read projected the budget's monotonic read window onto UTC (a UTC sample,
+        then the budget's clock), so a wall-clock step moved its end and a pause between the two samples manufactured an earlier one: a ready spec with room left was
+        TIMEOUT (SHARE_UNREACHABLE). The window now goes to the native reader as the budget's own Stopwatch and the end on it. Swept: (1) a budget clock whose read is
+        paused 0 or 1 s, the window's room after the pause -0.5..1.5 s: no room is TIMEOUT and room of 0.75 s or more reads, whatever the pause; (2) the native bound on a
+        real Stopwatch: room -0.5..2 s x a late read start of 0 or 400 ms (the delay seam): a start past the end is TIMEOUT, room reads; (3) the production budget (a
+        real Stopwatch) reads with room and not without, and endUtc stays an absolute end."""
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r8-a4-")
+        self.addCleanup(tmp.cleanup)
+        spec = Path(tmp.name) / "spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        script = (f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking\n"
+                  f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Read-SpecBytesWithin' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+                  "$script:el = 0.0; $script:pauseMs = 0; $script:guardReadEndSec = $null; $script:deadline = $null\n"
+                  "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { if ($script:pauseMs -gt 0) { [System.Threading.Thread]::Sleep($script:pauseMs) }; [TimeSpan]::FromSeconds($script:el) }\n"
+                  "$paused = foreach ($left in @(-0.5, 0.0, 0.25, 0.75, 1.5)) { foreach ($pm in @(0, 1000)) { $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $clock }; $script:el = 30.0 - $left; $script:pauseMs = $pm\n"
+                  f"  $r = Read-SpecBytesWithin -Path '{psq(spec)}' -BoundSec 5; $script:pauseMs = 0; [pscustomobject]@{{ left = $left; pause = $pm; state = $r.state }} }} }}\n"
+                  f"$full = [IO.Path]::GetFullPath('{psq(spec)}'); $sw = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                  "$native = foreach ($room in @(-0.5, 0.0, 0.15, 0.3, 1.0, 2.0)) { foreach ($d in @(0, 400)) { $b = $null; $e = $null; $id = $null\n"
+                  "  $rc = [VenueLegSpecNative]::ReadWithin($full, $d, 5000, [long]0, $sw, $sw.Elapsed.TotalSeconds + $room, [ref]$b, [ref]$e, [ref]$id); [pscustomobject]@{ room = $room; delay = $d; rc = $rc } } }\n"
+                  "$b = $null; $e = $null; $id = $null; $nanRc = [VenueLegSpecNative]::ReadWithin($full, 0, 5000, [long]0, $sw, [double]::NaN, [ref]$b, [ref]$e, [ref]$id)\n"
+                  "$b = $null; $e = $null; $id = $null; $noClockRc = [VenueLegSpecNative]::ReadWithin($full, 0, 5000, [long]0, $null, 0.0, [ref]$b, [ref]$e, [ref]$id)\n"
+                  "$prod = [ordered]@{}\n"
+                  "foreach ($k in @('room', 'none', 'endPast', 'endFar')) { $sec = $(if ($k -ceq 'none') { 0.0 } else { 30.0 }); $script:guardBudget = [pscustomobject]@{ sec = $sec; clock = [System.Diagnostics.Stopwatch]::StartNew() }\n"
+                  "  if ($k -ceq 'endPast') { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(-1)) }\n"
+                  "  if ($k -ceq 'endFar') { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddHours(1)) }\n"
+                  f"  $prod[$k] = (Read-SpecBytesWithin -Path '{psq(spec)}' -BoundSec 5).state }}\n"
+                  "@{ paused = @($paused); native = @($native); nan = $nanRc; noClock = $noClockRc; prod = $prod } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        for row in got["paused"]:
+            if row["left"] <= 0:
+                self.assertEqual(row["state"], "TIMEOUT", row)
+            if row["left"] >= 0.75:
+                self.assertEqual(row["state"], "OK", row)
+        for row in got["native"]:
+            if row["room"] <= 0 or (row["delay"] == 400 and row["room"] <= 0.3):
+                self.assertEqual(row["rc"], 2, row)
+            if row["room"] >= 1.0:
+                self.assertEqual(row["rc"], 0, row)
+        self.assertEqual((got["nan"], got["noClock"]), (2, 0), got)
+        self.assertEqual(got["prod"], {"room": "OK", "none": "TIMEOUT", "endPast": "TIMEOUT", "endFar": "OK"}, got)
+
     def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
         """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read
         through, under the path as spelled: the shape check (Get-LegSpecRefusal, Get-ScalarLegShapeRefusal), the export budget read, the leg-id read, the plan read and the
         leg-set planner (its entry carries specIdentity, which the -LegSet loop records). The planner's own read answers that identity on Windows."""
         text = RUNNER.read_text(encoding="utf-8")
         body = lambda name: text.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0]
-        self.assertIn("[VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id)", body("Read-SpecBytesWithin"))
+        self.assertIn("[VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)", body("Read-SpecBytesWithin"))   # (r8: and the budget's own clock)
         self.assertIn("identity = [string]$id", body("Read-SpecBytesWithin"))
         for name in ("Get-LegSpecRefusal", "Get-ExportBudgetRefusal", "Get-ScalarLegShapeRefusal", "Get-LegSpecId"):
             self.assertIn("Add-JudgedInputId $Path $specRead.identity", body(name), name)

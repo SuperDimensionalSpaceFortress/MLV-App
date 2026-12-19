@@ -44,15 +44,22 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, null, 0.0, out bytes, out error, out identity);
+    }
+    // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (pass 12 A4, pass 13 A2): a caller's MONOTONIC window, passed as its own Stopwatch and the window's end on it (clockEndSec, in
+    // seconds of clock.Elapsed; clock null = none). No open, identity query or buffer read starts at or past it and no answer is taken past it, on that clock alone: the
+    // window is never projected onto the wall clock, so a wall-clock step (NTP, a VM resume) neither stretches it nor cuts it short, and a pause between two samples of two
+    // clocks cannot manufacture an earlier end (as Get-VenueStagedBuildManifest's -CallBudgetClock/-CallBudgetEndSec do for the staged-build read).
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, System.Diagnostics.Stopwatch clock, double clockEndSec, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        if (timeoutMs <= 0 || Past(notAfterTicks) || ClockPast(clock, clockEndSec)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
         // suspended between the launch and the wait can never take an answer that came after the bound.
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
-        Bound b = new Bound(timeoutMs, notAfterTicks);
+        Bound b = new Bound(timeoutMs, notAfterTicks, clock, clockEndSec);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -104,23 +111,29 @@ public static class VenueLegSpecNative {
         }
     }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
-    // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
+    // r8 (pass 12 A4, pass 13 A2): the caller's monotonic window end, read on the caller's own clock (a NaN end is no room)
+    static bool ClockPast(System.Diagnostics.Stopwatch clock, double clockEndSec) { return clock != null && !(clock.Elapsed.TotalSeconds < clockEndSec); }
+    // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5), plus an optional end
+    // on the CALLER's monotonic clock (r8: the guard's read window, never turned into a UTC instant)
     sealed class Bound {
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         readonly long capMs; readonly long notAfter;
+        readonly System.Diagnostics.Stopwatch callerClock; readonly double callerEndSec;
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
-        public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
+        public Bound(int timeoutMs, long notAfterTicks) : this(timeoutMs, notAfterTicks, null, 0.0) { }
+        public Bound(int timeoutMs, long notAfterTicks, System.Diagnostics.Stopwatch clock, double clockEndSec) { capMs = timeoutMs; notAfter = notAfterTicks; callerClock = clock; callerEndSec = clockEndSec; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter) || ClockPast(callerClock, callerEndSec)) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
             long left = capMs - sw.ElapsedMilliseconds;
             if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            if (callerClock != null) { double c = (callerEndSec - callerClock.Elapsed.TotalSeconds) * 1000.0; left = Math.Min(left, double.IsNaN(c) ? 0L : (long)Math.Floor(Math.Max(-1.0, Math.Min((double)int.MaxValue, c)))); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the

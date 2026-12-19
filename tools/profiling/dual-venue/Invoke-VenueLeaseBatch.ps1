@@ -912,6 +912,10 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
     if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc) {
         $askUtc = Get-GuardUtcNow
         $askC2 = $gb.clock.Elapsed.TotalSeconds
+        # r8 (pass 13 A2): which side of the UTC read a pause fell on is unknown, so a pause BEFORE it (already inside the UTC sample) was charged twice and a read with 4 s
+        # left was refused. A bracket wider than 0.05 s is sampled again (up to twice; the last budget-clock read opens the next bracket) and only the LAST bracket's width is
+        # charged: one pause is measured once, and a thread paused on every try is still charged its whole last pause (fail closed).
+        for ($askTry = 0; $askTry -lt 2 -and ($askC2 - $askC1) -gt 0.05; $askTry++) { $askC1 = $askC2; $askUtc = Get-GuardUtcNow; $askC2 = $gb.clock.Elapsed.TotalSeconds }
         if ($askUtc.AddSeconds([Math]::Max(0.0, $askC2 - $askC1) + $AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
     } else { $askC2 = $askC1 }
     $askC2 + $AheadSec -lt $endSec
@@ -1427,6 +1431,9 @@ function Invoke-InputGuard {
         $launchC1 = $gb.clock.Elapsed.TotalSeconds
         $launchUtcLeft = $(if ($null -ne $endUtc) { ($endUtc - (Get-GuardUtcNow)).TotalSeconds } else { [double]::PositiveInfinity })
         $launchC2 = $gb.clock.Elapsed.TotalSeconds
+        # r8 (pass 13 A2 sibling): a bracket wider than 0.05 s is sampled again (up to twice) and only the last one's width is charged, as Test-GuardAskRoom does: a pause
+        # BEFORE the UTC read is already in its sample, and charging it again computed -2 s of launch room with 4 s left
+        for ($launchTry = 0; $null -ne $endUtc -and $launchTry -lt 2 -and ($launchC2 - $launchC1) -gt 0.05; $launchTry++) { $launchC1 = $launchC2; $launchUtcLeft = ($endUtc - (Get-GuardUtcNow)).TotalSeconds; $launchC2 = $gb.clock.Elapsed.TotalSeconds }
         $launchUtcLeft -= [Math]::Max(0.0, $launchC2 - $launchC1)
         $launchRelLeft = $gb.sec - $launchC2
         if ($null -ne $endUtc -and ($launchRelLeft -lt $script:GuardReadMinSec -or $launchUtcLeft -lt $script:GuardReadMinSec)) {
@@ -1942,20 +1949,26 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 10 A8): under a guard budget (a claim or open guard's worker, which has no -DeadlineUtc in scope) the read ALSO gets an absolute
     # end: the end of the guard's read window, turned into a UTC instant from a UTC sample taken FIRST and the budget's clock read LAST, and its absolute endUtc when it has one.
     # A relative bound alone restarted on the native pool thread, so a caller paused after sizing it (or a pool callback that ran late) opened the spec past the window.
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (pass 12 A4, pass 13 A2): the window's end goes over ON THE BUDGET'S OWN CLOCK (its Stopwatch and the end on it), never as a
+    # UTC instant: r7 projected it from a UTC sample and a budget-clock sample, so a wall-clock step moved it (back: a read opened past the window; forward: a healthy spec
+    # was TIMEOUT with most of the budget left) and a pause between the two samples manufactured an earlier end (a ready spec refused SHARE_UNREACHABLE). No wall-clock read
+    # sits between two monotonic clocks now. endUtc, a real wall-clock end (-DeadlineUtc less its reserve), stays an absolute end, read fresh by the native bound.
     $rgb = $script:guardBudget
+    $rClock = $null; $rEndSec = [double]0.0
     if ($null -ne $rgb) {
-        $rUtcTicks = [DateTime]::UtcNow.Ticks
         $rEndSec = $(if ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$rgb.sec })
-        $rLeftSec = [Math]::Max(0.0, $rEndSec - $rgb.clock.Elapsed.TotalSeconds)
-        $rTicks = $rUtcTicks + [long][Math]::Floor([Math]::Min(86400.0, $rLeftSec) * 10000000.0)
-        if ($rgb.PSObject.Properties['endUtc'] -and $null -ne $rgb.endUtc) { $rTicks = [Math]::Min([long]$rTicks, [long]([DateTime]$rgb.endUtc).ToUniversalTime().Ticks) }
-        $rTicks = [Math]::Max([long]1, [long]$rTicks)   # (an end at or before tick 0 is past, never "no end")
-        $notAfterTicks = $(if ($notAfterTicks -gt 0) { [Math]::Min([long]$notAfterTicks, [long]$rTicks) } else { [long]$rTicks })
+        $rClock = $rgb.clock -as [Diagnostics.Stopwatch]
+        # (a budget clock that is no Stopwatch, an offline probe's fake: its room NOW, sampled once, on a fresh Stopwatch; New-GuardBudget's clock is always a Stopwatch)
+        if ($null -eq $rClock) { $rEndSec = $rEndSec - [double]$rgb.clock.Elapsed.TotalSeconds; $rClock = [Diagnostics.Stopwatch]::StartNew() }
+        if ($rgb.PSObject.Properties['endUtc'] -and $null -ne $rgb.endUtc) {
+            $rTicks = [Math]::Max([long]1, [long]([DateTime]$rgb.endUtc).ToUniversalTime().Ticks)   # (an end at or before tick 0 is past, never "no end")
+            $notAfterTicks = $(if ($notAfterTicks -gt 0) { [Math]::Min([long]$notAfterTicks, [long]$rTicks) } else { [long]$rTicks })
+        }
     }
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the very handle the bytes were read through ('' off Windows), so a caller records the file it
     # JUDGED (Add-JudgedInputId), never one sampled by another open before or after the read
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id)
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
