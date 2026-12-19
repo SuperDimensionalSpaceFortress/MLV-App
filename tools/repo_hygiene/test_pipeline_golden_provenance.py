@@ -216,6 +216,13 @@ class PipelineGoldenProvenanceTests(unittest.TestCase):
             "wrong reviewed head": lambda item: item.__setitem__("reviewed_head", "0" * 40),
             "wrong repository": lambda item: item["source"].__setitem__("repository", "someone/else"),
             "non-owner association": lambda item: item["source"].__setitem__("author_association", "CONTRIBUTOR"),
+            "unverified member association": lambda item: item["source"].update({
+                "repository": "layibabalola/MLV-App",
+                "pull_request": 999,
+                "comment_id": 999,
+                "url": "https://github.com/layibabalola/MLV-App/pull/999#issuecomment-999",
+                "author_association": "MEMBER",
+            }),
             "zero key scope": lambda item: item["scope"].__setitem__("key_count", 0),
             "provider authority": lambda item: item["scope"].__setitem__("provider_authority", True),
             "open automatic gate": lambda item: item["scope"].__setitem__("automatic_launch_gate", "OPEN"),
