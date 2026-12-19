@@ -2924,6 +2924,115 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(parked.read_bytes(), parked_before)
         self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md"], "no temp file left")
 
+    def test_r6_pass8_a1_a_same_second_mixed_pair_is_the_later_render_byte_for_byte(self) -> None:
+        """r6 pass 8 A1 (DISTINGUISH): main from B with parked from A passes --check against B. That is not a pair from two renders: A's
+        parked bytes ARE B's (the open card is rendered only in the main file), so the mixed pair equals B's own render byte for byte."""
+        a, b = self.two_queues()
+        main_b, parked_b = render_roadmap.render_split(b)
+        self.assertEqual(render_roadmap.render_split(a)[1], parked_b)
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        (root / "q.json").write_text(json.dumps(b), encoding="utf-8")
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        self.assertEqual((out.read_text(encoding="utf-8"), parked.read_text(encoding="utf-8")), (main_b, parked_b))
+
+    def test_r6_pass8_a2_an_unreadable_read_back_is_not_reported_changed(self) -> None:
+        """r6 pass 8 A2: a reader that denied read sharing during the final read-back made the run say the file 'changed after this run
+        wrote it'. Every write landed, so the message says it cannot be read back (exit 2) and the pair is this render."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        real_put, real_read, state = render_roadmap._put, Path.read_bytes, {"written": 0, "fired": False}
+
+        def put(target, data):
+            real_put(target, data)
+            state["written"] += 1
+
+        def read_bytes(self_path):
+            if state["written"] == 2 and self_path == parked and not state["fired"]:
+                state["fired"] = True
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path)
+        with mock.patch.object(render_roadmap, "_put", put), mock.patch.object(Path, "read_bytes", read_bytes):
+            code, err = self.cli_again_code(out, parked)
+        self.assertTrue(state["fired"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("was written but cannot be read back to confirm it", err)
+        self.assertNotIn("changed after this run wrote it", err)
+        self.assertEqual(self.cli_again_code(out, parked, "--check")[0], 0, "the pair on disk is this render")
+
+    def test_r6_pass8_a3_a_temp_file_another_process_holds_is_named_not_left_silently(self) -> None:
+        """r6 pass 8 A3: a watcher holding the temp file without delete sharing makes even the DC-07 removal fail. The renderer cannot
+        delete a file another process holds, so it names the file it had to leave (a warning) instead of leaving it silently."""
+        if os.name != "nt":
+            self.skipTest("Windows: os.replace onto a read-only name fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        self.read_only(out)
+
+        def held(name, *rest, **kwargs):
+            raise PermissionError(32, "The process cannot access the file because it is being used by another process (test)", name)
+        with mock.patch.object(render_roadmap.os, "unlink", held):
+            code, err = self.cli_again_code(out, parked)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        left = [p.name for p in out.parent.iterdir() if p.name.startswith(".render_roadmap-")]
+        self.assertEqual(len(left), 1, left)
+        self.assertIn("warning: could not remove the temp file", err)
+        self.assertIn(left[0], err)
+
+    def test_r6_pass8_a4_a5_a_name_win32_reads_as_another_file_or_a_device_is_refused(self) -> None:
+        """r6 pass 8 A4, A5: 'roadmap.md.' and 'roadmap-parked.md ' (no extended prefix) and 'NUL.md' passed every check ('NUL.md' is the
+        NUL device, so --check said 'is missing'); a '\\\\?\\GLOBALROOT' path raised a traceback in realpath. Each is a typed exit 2 and
+        nothing is written, in either output slot."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        root = self.tmp_root()
+        main, side = str(root / "roadmap.md"), str(root / "roadmap-parked.md")
+        bad = [str(root / "roadmap.md."), str(root / "roadmap-parked.md "), str(root / "NUL.md")]
+        if not hasattr(os.path, "isreserved"):
+            bad = []   # Python < 3.13 has no Win32 name rules; the GLOBALROOT case below still applies
+        for name in bad:
+            for flag in ("--out", "--parked-out"):
+                with self.subTest(name=name, flag=flag):
+                    argv = ["--out", name, "--parked-out", side] if flag == "--out" else ["--out", main, "--parked-out", name]
+                    for extra in ((), ("--check",)):
+                        err = self.refused(root, *argv, *extra)
+                        self.assertIn("%s must name a plain file" % flag, err)
+                        self.assertIn("Win32 reads as another file or a device", err)
+        for flag in ("--out", "--parked-out"):
+            with self.subTest(name="GLOBALROOT", flag=flag):
+                dev = "\\\\?\\GLOBALROOT\\Device\\Null"
+                argv = ["--out", dev, "--parked-out", side] if flag == "--out" else ["--out", main, "--parked-out", dev]
+                err = self.refused(root, *argv, "--check")
+                self.assertIn("%s must name a" % flag, err)
+                self.assertNotIn("Traceback", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def test_r6_pass8_a6_an_unreadable_output_under_check_keeps_status_1_and_is_not_called_missing(self) -> None:
+        """r6 pass 8 A6: under --check a main file that cannot be read (a handle that denies read sharing) made the bare route exit 2 and
+        the explicit route say the existing file 'is missing'. Both keep the comparison status 1 and say it cannot be read."""
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        real_read = Path.read_bytes
+
+        def read_bytes(self_path):
+            if self_path == out:
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path)
+        for route in ("bare", "explicit"):
+            with self.subTest(route=route):
+                with mock.patch.object(Path, "read_bytes", read_bytes):
+                    code, err = self.bare(out, "--check") if route == "bare" else self.cli_again_code(out, parked, "--check")
+                self.assertEqual(code, 1, err)
+                self.assertIn("cannot be read", err)
+                self.assertNotIn("is missing", err)
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            code, err = self.bare(out)
+        self.assertEqual(code, 2, "a write still refuses to un-split a main file it cannot read")
+        self.assertIn("no output file was changed", err)
+
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
         (root / "q.json").write_text(json.dumps(dict(self.EMPTY, rows=[row("OPEN-A", "queued", "2026-09-01", priority=True)])),

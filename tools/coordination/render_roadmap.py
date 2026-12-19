@@ -688,6 +688,14 @@ def _name_problem(path: Path) -> str:
     return ""
 
 
+def _reserved(path: Path) -> bool:
+    """True on Windows when a name in `path` is one Win32 reads as another file or as a device (r6 pass 8 A4, A5): 'roadmap.md.' and
+    'roadmap.md ' are roadmap.md, and 'NUL.md' is the NUL device. os.path.isreserved (Python 3.13+) holds the Win32 rules; no
+    roadmap's name is any of these. Elsewhere, and on an older Python, nothing is reserved here (_target_problem still refuses a device)."""
+    isreserved = getattr(os.path, "isreserved", None)
+    return os.name == "nt" and isreserved is not None and isreserved(str(path))
+
+
 def _prefix_problem(resolved: Path) -> str:
     """'' unless the RESOLVED path still carries a Windows extended-length drive or UNC prefix (r3 pass 6 A4). _resolve drops it
     wherever the plain spelling names the same file, so one that stays means Win32 reads the name as another file (a '.' or ' ' at the
@@ -799,8 +807,8 @@ def _put(target: Path, data: bytes) -> None:
     except BaseException:
         try:
             _remove(name)   # (DC-07) the temp may carry a read-only output's mode
-        except OSError:
-            pass
+        except OSError as exc:   # (r6 pass 8 A3) another process holds it without delete sharing: say so, never leave it silently
+            print("render_roadmap: warning: could not remove the temp file %s (%s); delete it by hand" % (name, exc), file=sys.stderr)
         raise
 
 
@@ -906,18 +914,25 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
             return
         _die(message)
     for (target, data), (shown, _r, _t) in zip(targets, files):
-        if _compare(target, data) != "same":
+        state = _compare(target, data)
+        if state == "unknown":   # (r6 pass 8 A2) unreadable is not changed: every write landed, only the read-back was refused
+            _die("%s was written but cannot be read back to confirm it (another process holds it?); run --check to confirm the pair"
+                 % shown)
+        if state != "same":
             _die("%s changed after this run wrote it (another writer?), so the pair on disk may not be one render; re-run" % shown)
 
 
-def _pointed_companion(main_resolved: Path) -> "Path | None":
-    """The parked file an existing split main file points at (pass 4 A1), resolved against its folder, or None when the file is absent,
-    unreadable or holds no pointer line."""
+def _pointed_companion(main_resolved: Path, check: bool = False) -> "Path | None":
+    """The parked file an existing split main file points at (pass 4 A1), resolved against its folder, or None when the file is absent
+    or holds no pointer line. An unreadable main stops the run: exit 2 when writing, the comparison status 1 under --check."""
     try:
         text = main_resolved.read_bytes().decode("utf-8").replace("\r\n", "\n")
     except (FileNotFoundError, UnicodeDecodeError):   # absent, or bytes no render wrote (not UTF-8): no pointer (r4 advisory A3 status)
         return None
     except OSError as exc:   # (pass 5 A3) unreadable is not "no pointer": a split main must never be un-split
+        if check:   # (r6 pass 8 A6) --check keeps its comparison status, as it does for an unreadable file named by --parked-out
+            print("render_roadmap: %s cannot be read (%s); it is not confirmed current" % (main_resolved, exc), file=sys.stderr)
+            raise SystemExit(1)
         _die("cannot read %s to find the parked file it points at (%s); pass --parked-out, or remove it to render a single file; no "
              "output file was changed" % (main_resolved, exc))
     m = POINTER_DEST_RX.search(text)
@@ -933,8 +948,10 @@ def _stale(path: Path, read_from: Path, text: str) -> str:
     """'' when `read_from` (the resolved `path`) holds `text` (LF or CRLF), else the stderr line saying why it does not."""
     try:
         on_disk = read_from.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    except OSError:
+    except FileNotFoundError:
         return "render_roadmap: %s is missing" % path
+    except OSError as exc:   # (r6 pass 8 A6) a file another process holds is not missing
+        return "render_roadmap: %s cannot be read (%s); it is not confirmed current" % (path, exc)
     except UnicodeDecodeError:   # (r4 advisory A3) bytes that are not UTF-8 differ from the render: a comparison status, not a traceback
         return "render_roadmap: %s is stale (not valid UTF-8); re-run without --check" % path
     if on_disk != text:
@@ -1163,24 +1180,34 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("%s must name a file" % flag)
         if _name_problem(value):   # (r3 A3) an NTFS stream spelling of another output passes no identity check
             ap.error("%s must name a plain file: %r %s" % (flag, str(value), _name_problem(value)))
-        resolved = _resolve(value)
+        try:
+            resolved = _resolve(value)
+        except OSError as exc:   # (r6 pass 8 A5) realpath of a namespace path ('\\?\GLOBALROOT\Device\Null') raises: a typed refusal
+            ap.error("%s must name a regular file: %s cannot be resolved (%s)" % (flag, value, exc))
         if _name_problem(resolved):   # (pass 5 A6) a link with a plain name can resolve to a name with no link text
             ap.error("%s must name a plain file: %s resolves to %r, which %s" % (flag, value, str(resolved), _name_problem(resolved)))
         if _prefix_problem(resolved):   # (r3 pass 6 A4) before relpath, which read the kept prefix as another volume
             ap.error("%s must name a plain file: %r %s" % (flag, str(resolved), _prefix_problem(resolved)))
         if _target_problem(resolved):
             ap.error("%s must name a regular file: %s %s" % (flag, value, _target_problem(resolved)))
+        # (r6 pass 8 A4, A5) last, on the name as given: 'roadmap.md.' resolves to an existing roadmap.md, and 'docs\NUL.md' to a plain path
+        if _reserved(value):
+            ap.error("%s must name a plain file: %r is a name Win32 reads as another file or a device (a '.' or ' ' at a name's end, "
+                     "or a device name such as NUL)" % (flag, str(value)))
         return resolved
 
     out_r = checked("--out", args.out)
-    queue_r = _resolve(args.card_queue)
+    try:
+        queue_r = _resolve(args.card_queue)
+    except OSError as exc:   # (r6 pass 8 A5 sibling) the queue's path, resolved like the outputs'
+        ap.error("--card-queue %s cannot be resolved (%s)" % (args.card_queue, exc))
     if _same_file(out_r, queue_r):   # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from
         ap.error("--out must name a different file than --card-queue")
     parked_out = args.parked_out
     if parked_out is None:   # (r2 A2) a bare --out on a split pair (the old single-file command) re-renders the pair, never un-splits it
         # (pass 4 A1) the main file's own pointer names its companion, wherever it is and whether or not it still exists; a main file with
         # no pointer falls back to <out stem>-parked<out suffix> when that exists
-        parked_out = _pointed_companion(out_r)
+        parked_out = _pointed_companion(out_r, args.check)
         companion = args.out.with_name(args.out.stem + "-parked" + args.out.suffix)
         if parked_out is None and companion.is_file():
             parked_out = companion
