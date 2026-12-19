@@ -17,6 +17,7 @@ public:
 
 private slots:
     void checkUpdate( void );
+    void onUpdateCheckFinished( bool available, bool success );
 
 private:
 	Ui::CUpdaterDialog *ui;

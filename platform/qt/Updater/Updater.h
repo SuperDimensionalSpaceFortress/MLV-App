@@ -16,6 +16,8 @@
 #include <QJsonObject>
 #include <QUrl>
 
+class QNetworkAccessManager;
+
 class Updater : public QObject
 {
     Q_OBJECT
@@ -27,20 +29,36 @@ public:
     };
     typedef std::vector<VersionEntry> ChangeLog;
 
-    explicit Updater( QObject *parent = nullptr, QUrl url = QUrl(), QString version = "" );
+    explicit Updater( QObject *parent = nullptr,
+                      QUrl url = QUrl(),
+                      QString version = "",
+                      QNetworkAccessManager *externalManager = nullptr,
+                      const QString &releasesFilePath = QString() );
     ~Updater();
 
-    bool isUpdateAvailable( void );
+    void checkForUpdatesAsync( void );
+    void cancel( void );
+    bool isChecking( void ) const { return m_inFlight; }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
     QString getDownloadUrl( void ){ return m_downloadUrl; }
 
+signals:
+    void checkFinished( bool available, bool success );
+
+private slots:
+    void onDownloadsFinished( bool success );
+
 private:
+    QJsonArray parseReleaseList( bool *ok ) const;
     DownloadManager *m_manager;
-    QJsonArray getReleaseList( void );
     ChangeLog m_changelog;
     QUrl m_url;
     QString m_version;
     QString m_downloadUrl;
+    QString m_releasesFilePath;
+    bool m_inFlight = false;
+    bool m_cancelled = false;
+    quint64 m_requestGeneration = 0;
 };
 
 #endif // UPDATER_H
