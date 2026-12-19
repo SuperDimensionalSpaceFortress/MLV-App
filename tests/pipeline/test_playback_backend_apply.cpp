@@ -2728,10 +2728,19 @@ TEST(PlaybackBackendApply, ACardReadWhoseDetachFailsStillAnswersAndItsSeamFired)
 }
 
 // A loss with the application already there is queued by onFault itself; a later delivery adds nothing.
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r16 (sol r14 B1): the loss is captured on a known GL identity. With none and no clip it
+// formed the startup key and this row counted it there; such a loss now books no key
+// (AnOrdinaryLossWithABlankSteadyCaptureNeverCountsAsAStartupRepeat), so the one-row check needs a capture that names a key.
 TEST(PlaybackBackendApply, ALossWithTheApplicationPresentIsQueuedByOnFaultOnce)
 {
     Scope scope;
     GpuDeviceLossBreaker::resetForTesting();
+    GpuDeviceLossBreaker::installForTesting([]() { return std::vector<GpuDeviceLossBreakerCore::GpuIdentity>(); }, []() {
+        GpuFieldTelemetry::GlIdentity id;
+        id.renderer = QStringLiteral("NVIDIA GeForce RTX 3060|PCIe|SSE2");
+        id.driver = QStringLiteral("610.74");
+        return id;
+    });
     QStringList notices;
     GpuDeviceLossBreaker::setNoticeSink([&notices](const QString &text) { notices << text; });
     GpuFieldTelemetry::CudaFault loss;
@@ -2746,6 +2755,7 @@ TEST(PlaybackBackendApply, ALossWithTheApplicationPresentIsQueuedByOnFaultOnce)
     QCoreApplication::processEvents();
     ASSERT_EQ(1, (int)notices.size());
     ASSERT_EQ(1, (int)storedRecentLosses().size());
+    GpuFieldTelemetry::setFaultListener(nullptr);
     GpuDeviceLossBreaker::resetForTesting();
 }
 
@@ -4896,11 +4906,13 @@ void runAForeignLossAfterTheMarkThroughTheBreaker(int mode)
     llrpSetGpuReconCreateForTesting(createAfterAForeignNoteThenFail);
     playback_backend::profilingPresetChanged(true);
     const bool lost = GpuDeviceLossBreaker::sessionLost();
+    const int suppressed = llrpGpuCudaSuppressed();
     QCoreApplication::processEvents();
     playback_backend::profilingPresetChanged(false);
     llrpSetGpuReconCreateForTestingFakeErrors(0);
     ASSERT_EQ(std::string("[cuda]"), createdNames());
     ASSERT_TRUE(lost);
+    ASSERT_EQ(tag + "suppressed=1", tag + "suppressed=" + std::to_string(suppressed));
     const std::vector<std::string> keys = storedLossKeys();
     ASSERT_EQ(tag + "keys=1", tag + "keys=" + std::to_string(keys.size()));   // the seeded loss only
     ASSERT_EQ(1, countOf(keys, startupLossKey()));
@@ -4916,6 +4928,14 @@ TEST(PlaybackBackendApply, AForeignLossAfterTheSequenceMarkSetsNoSafeStart)
 TEST(PlaybackBackendApply, AForeignLossAfterThePendingMarkSetsNoSafeStart)
 {
     runAForeignLossAfterTheMarkThroughTheBreaker(4);
+}
+
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r16 (sol r14 H1, Dot H1): the same repro on a DLL with no count at the mark (fake mode
+// 3). Both the foreign 719 and the probe's 100 go out unattributed (AForeignNoteAfterTheProbesMarkIsNeverTheProbes); through the
+// breaker the session is suppressed, the store keeps only the seeded startup-key row, and no safe start is set.
+TEST(PlaybackBackendApply, AForeignLossAfterACountlessMarkSetsNoSafeStart)
+{
+    runAForeignLossAfterTheMarkThroughTheBreaker(3);
 }
 
 // r11 (sol r10 B2, catalogue row): a pending-only DLL (fake mode 4) whose render ring holds eight older code-2 notes at the
@@ -5165,6 +5185,63 @@ TEST(PlaybackBackendApply, AClipOpenedDuringTheCapturesGlReadLeavesTheClipUnknow
         ASSERT_EQ(tag + " rows=" + std::to_string(seededStartup ? 1 : 0), tag + " rows=" + std::to_string(keys.size()));
         ASSERT_EQ(tag + " safe start=0", tag + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
     }
+}
+
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r16 (sol r14 B1, catalogue row): the application exists, no clip was ever opened (clip
+// token 0, the open count steady) and no GL surface exists when an ordinary loss is captured: "recon:uncaptured" (an older note
+// a probe drained, or a call's orphan) or "recon:run", code 719. The store holds one startup-key loss; RTX 3060 / 610.74 is
+// published before the queued handler runs. r14 keyed that capture "unknown;unknown;unknown", the startup key, counted it as a
+// repeat of the startup-probe loss and set safe start (only a capture that raced a clip open took the no-charge exit). A loss
+// that is no startup-probe loss never counts as one: it suppresses the session, the store keeps exactly the seeded row, and no
+// safe start is set. Swept across the window: the seeded loss 1 ms, 60 s, kWindowMs - 1, kWindowMs and kWindowMs + 1 before
+// the handler's clock (r14 set safe start at the first four), on both stages.
+TEST(PlaybackBackendApply, AnOrdinaryLossWithABlankSteadyCaptureNeverCountsAsAStartupRepeat)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    int points = 0;
+    for (const char *stage : {"recon:uncaptured", "recon:run"})
+    for (const long long before : {1LL, 60000LL, core::kWindowMs - 1, core::kWindowMs, core::kWindowMs + 1})
+    {
+        const std::string tag = std::string("stage=") + stage + " before=" + std::to_string(before);
+        breaker.newProcess({}, Card{kStoredRenderer, "610.74"});   // glSurface false: no GL identity at the capture
+        pinTheHandlerClock();
+        core::Loss seeded;
+        seeded.utcMs = kPinnedClockMs - before;
+        seeded.key = startupLossKey();
+        const QString seededRow = QString::fromStdString(core::serialize(seeded));
+        {
+            const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+            for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+            s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{seededRow});
+            s->sync();
+        }
+        std::thread worker([stage]() {
+            GpuFieldTelemetry::CudaFault loss;
+            loss.dll = "recon";
+            loss.stage = stage;
+            loss.rc = 0;
+            loss.cudaCode = 719;
+            loss.cudaName = "cudaErrorLaunchFailure";
+            loss.site = "run:launch";
+            GpuDeviceLossBreaker::onFault(loss);
+        });
+        worker.join();
+        const bool lost = GpuDeviceLossBreaker::sessionLost();
+        const int suppressed = llrpGpuCudaSuppressed();
+        breaker.glSurface = true;   // RTX 3060 / 610.74 published before the queued handler runs
+        QCoreApplication::processEvents();
+        const QStringList rows = storedRecentLosses();
+        ASSERT_EQ(tag + " lost=1 suppressed=1",
+                  tag + " lost=" + std::to_string(lost ? 1 : 0) + " suppressed=" + std::to_string(suppressed));
+        ASSERT_EQ(tag + " rows=" + seededRow.toStdString(), tag + " rows=" + rows.join(QStringLiteral("|")).toStdString());
+        ASSERT_EQ(tag + " safe start=0", tag + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
+        ASSERT_EQ(tag + " notice=" + core::noticeText(core::kNoticeSession, core::cudaNameForCode(719)),
+                  tag + " notice=" + (breaker.notices.isEmpty() ? std::string("<none>") : breaker.notices.last().toStdString()));
+        ++points;
+    }
+    ASSERT_EQ(10, points);
 }
 
 // r4 (adversary 02665260:A5, siblings installForTesting and installWithCardInventoryForTesting): a reset and a reinstall start a
