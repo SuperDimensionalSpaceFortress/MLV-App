@@ -1716,7 +1716,9 @@ function Get-InputContentRefusal {
                 # r8 (sol r7 B1 = OPEN 96dd23d2-A3): and so is a POSITIVE bound whose UTC content end passed before the reader's entry: the reader says it launched nothing
                 # (NOT_LAUNCHED), which the relative bound alone could not show
                 # r8 pass 17 (adversary-bc5acaca.json A5): and so is a read whose task SETTLED before the caller looked (an answer after the end, nothing left running)
-                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if ((& $specSpent) -or ($sr.Count -gt 3 -and [string]$sr[3] -cin @('NOT_LAUNCHED', 'SETTLED'))) { return $lateHit }; return $noAnswerHit }
+                # r8 pass 18 (adversary-27b57bac.json A1): only under a guard budget (the one place $lateHit exists); an inline re-check with no budget keeps its typed
+                # timeout refusal (a $null $lateHit returned here read as a clean pass)
+                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if ((& $specSpent) -or ($null -ne $lateHit -and $sr.Count -gt 3 -and [string]$sr[3] -cin @('NOT_LAUNCHED', 'SETTLED'))) { return $lateHit }; return $noAnswerHit }
                 if (& $specLate) { return $lateHit }   # r6 A2: an answer after the sized end is not taken, whatever it says
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
@@ -1724,7 +1726,8 @@ function Get-InputContentRefusal {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
                 # r6 pass 14 A4: a spent bound started nothing: no room (skipped at the open guard, as below), never a read given up on
                 # r8 (sol r7 B1): nor did a read the reader never launched (the UTC content end passed before its entry), whatever the relative bound read
-                if ($specRead.state -ceq 'TIMEOUT') { if ((& $specSpent) -or $specRead.launched -eq $false -or $specRead.settled -eq $true) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
+                # r8 pass 18 (adversary-27b57bac.json A1): the launch / settled typing only under a guard budget; with none, a TIMEOUT stays the typed no-answer refusal
+                if ($specRead.state -ceq 'TIMEOUT') { if ((& $specSpent) -or ($null -ne $lateHit -and ($specRead.launched -eq $false -or $specRead.settled -eq $true))) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
                 # r6 A2: an answer after the sized end is not taken; at the open guard the scalar form skips it as it skips a read it had no room for (the leg's own
                 # -ExpectSpecSha256 still binds the bytes it runs)
                 if (& $specLate) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }

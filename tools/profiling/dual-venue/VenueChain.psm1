@@ -2774,7 +2774,7 @@ function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Paramete
     # slice; ONE WaitForExit sized at the start held the caller for the rest of the relative bound. Nothing left on either end grants no wait. -UtcLeftMs is the caller's own
     # reader of that remainder in ms (Invoke-VenueBoundedProcess's, which keeps a cutoff any read saw: r8 pass 17 A2), used in place of -EndUtc.
     while ($true) {
-        $sliceUtcMs = $(if ($null -ne $UtcLeftMs) { [double](& $UtcLeftMs) } else { 1000.0 * [double](Get-VenueUtcLeftSec -DeadlineUtc ([datetime]$EndUtc)) })
+        $sliceUtcMs = $(if ($null -ne $UtcLeftMs) { [double](& $UtcLeftMs) } else { 1000.0 * [double](Get-VenueUtcLeftSec -DeadlineUtc ([datetime]$EndUtc).ToUniversalTime()) })
         $leftMs = [Math]::Min([double]($BoundMs - [double](& $Clock)), $sliceUtcMs)
         if (-not ($leftMs -gt 0.0)) { return $false }
         if ([bool]$Process.WaitForExit([int][Math]::Ceiling([Math]::Min([double]$leftMs, 1000.0 * [double]$script:VenueUtcWaitSliceSec)))) { return $true }
@@ -2900,7 +2900,8 @@ function Invoke-VenueBoundedProcess {
     # end is the same reader less the 2 s lead (no AddSeconds on an extreme instant)
     $endArg = @{}; $leadEndArg = @{}; $utcLeftMs = { [double]::PositiveInfinity }
     if ($null -ne $EndUtc) {
-        $utcEndAt = [datetime]$EndUtc; $utcLeftFn = ${function:Get-VenueUtcLeftSec}; $utcCut = @{ cut = $false }
+        # r8 pass 18 (adversary-27b57bac.json A7): the instant, whatever its Kind (a Local value is converted)
+        $utcEndAt = ([datetime]$EndUtc).ToUniversalTime(); $utcLeftFn = ${function:Get-VenueUtcLeftSec}; $utcCut = @{ cut = $false }
         $utcLeftMs = { if ($utcCut.cut) { return 0.0 }; $v = 1000.0 * [double](& $utcLeftFn -DeadlineUtc $utcEndAt); if (-not ($v -gt 0.0)) { $utcCut.cut = $true; return 0.0 }; $v }.GetNewClosure()
         $endArg['UtcLeftMs'] = $utcLeftMs; $leadEndArg['UtcLeftMs'] = { [double](& $utcLeftMs) - 2000.0 }.GetNewClosure()
     }
@@ -2979,7 +2980,9 @@ function Invoke-VenueBoundedProcess {
     # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): that one read is now taken INSIDE the wait seam, at the dispatch, from the caller's clock and the absolute bound; no figure read here crosses the call.
     # r8 (sol r7 B2): sliced against -EndUtc when given, and a root seen exiting once -EndUtc has passed is a timeout too
     $exited = $exitedEarly -or (Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0) @endArg)
-    $timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) -or -not ([double](& $utcLeftMs) -gt 0.0)
+    # r8 pass 18 (adversary-27b57bac.json A3): the wall clock is looked up BEFORE the stopwatch read below, so a lookup that stalls past -TimeoutSec is on that read
+    $utcAtExitMs = [double](& $utcLeftMs)
+    $timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) -or -not ($utcAtExitMs -gt 0.0)
     $killErrored = $false
     $treeGone = $true
     $cleanup = [Diagnostics.Stopwatch]::StartNew()

@@ -83,7 +83,9 @@ public static class VenueLegSpecNative {
                 return new object[] { ms.ToArray(), key };
             }
         });
-        try { if (!b.WaitFor(t)) { return 2; } }
+        // r8 pass 18 (adversary-27b57bac.json A2): WaitFor reads its end before it looks at the task again, so a task that finished while a descheduled caller slept is
+        // settled, not running (a task that finishes after this look stays running: the fail-closed side)
+        try { if (!b.WaitFor(t)) { if (t.IsCompleted) { started = 2; } return 2; } }
         catch (AggregateException e) { started = 2; if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         started = 2;
         if (b.Over()) { return 2; }
