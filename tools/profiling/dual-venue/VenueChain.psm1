@@ -810,6 +810,29 @@ function Release-VenueClaim {
     }
 }
 
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r10 (adversary-5aa8b691.json A1): the base's [IO.File]::ReadAllLines, returning also the encoding its reader decoded the file in. It is
+# the same StreamReader ReadAllLines builds (the path, Encoding.UTF8, byte-order mark detection: read-only sharing, lines broken at CRLF, CR or LF), read to its end and
+# disposed inside .NET, so the handle never outlives the native call. Compiled once per process on first use (C# 5 syntax), as DualVenueRunner.psm1's PNG CRC type is.
+$script:GateLogReaderTypeName = 'VenueGateLogReaderR10'
+$script:GateLogReaderSource = @'
+public static class VenueGateLogReaderR10 {
+    public static string[] ReadAllLines(string path, out System.Text.Encoding encoding) {
+        System.Collections.Generic.List<string> lines = new System.Collections.Generic.List<string>();
+        using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) { lines.Add(line); }
+            encoding = sr.CurrentEncoding;
+        }
+        return lines.ToArray();
+    }
+}
+'@
+function Get-VenueGateLogReaderType {
+    $t = $script:GateLogReaderTypeName -as [type]
+    if ($null -eq $t) { Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop; $t = $script:GateLogReaderTypeName -as [type] }
+    $t
+}
+
 function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
@@ -825,10 +848,10 @@ function ConvertFrom-VenueGateLog {
     adversary-98d446fb.json A5: a log counts only once it is read to its end; a read that fails part way adds none of its lines and is reported through the error preference
     (under SilentlyContinue the base skipped such a log and read the next one; under Stop it threw). adversary-dfb05dfa.json A1/A2/A4: every path given is read (no folding
     of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base). r10 (adversary-d4bb2510.json
-    A1, adversary-cf22267c.json A1-A3): the file is opened once, by the native [IO.File]::ReadAllBytes, which closes its handle inside .NET as the base's ReadAllLines did.
-    So no PowerShell statement here runs while the log is write-denied, a failed read has released the file before its error is routed, and the mark and the lines come
-    from the same bytes. Those bytes are then decoded in memory exactly as ReadAllLines decodes a file. Bound: ReadAllBytes reads a file of less than 2 GiB; a larger
-    gate log fails the read like any unreadable log (reported through the error preference). This help names no consumer script by file name: a help line that does not
+    A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened once, inside one native call that is the base's ReadAllLines and also returns the
+    encoding its reader decoded in (VenueGateLogReaderR10). That call closes its handle inside .NET, as ReadAllLines did, so no PowerShell statement here runs while the
+    log is write-denied, and a failed read has released the file before its error is routed. The mark and the lines come from the same reader, and no byte-array bound is
+    added. This help names no consumer script by file name: a help line that does not
     start with '#' is code to the evidence-consumer scan (test_playback_evidence_completeness.py ConsumerExitCodeScanTests).
     #>
     param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [System.Collections.Generic.List[object]]$ForeignEncodingLog = $null)
@@ -837,23 +860,17 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        $lines = [System.Collections.Generic.List[string]]::new()
-        $whole = $false; $enc = $null; $bytes = $null; $sr = $null
+        $lines = $null; $whole = $false; $enc = $null
         try {
-            # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3): the file is opened ONCE, by the native ReadAllBytes. Like the base's ReadAllLines, it opens
-            # with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell statement of this reader runs while the log is
-            # write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on the base). A failed read has released its handle
-            # before the catch routes the error. The mark and the lines both come from those same bytes, so the encoding reported belongs to the file the records came from
-            # (no second open by path that could reach another file).
-            $bytes = [IO.File]::ReadAllBytes($p)
-            # decoded exactly as ReadAllLines decodes the file: one StreamReader, UTF-8 by default, the byte-order mark naming another encoding, lines broken at CRLF, CR or
-            # LF. Peek takes the mark, so CurrentEncoding is the encoding every line below is decoded in.
-            $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.UTF8Encoding]::new($false), $true)
-            [void]$sr.Peek()
-            $enc = $sr.CurrentEncoding
-            while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }
+            # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
+            # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
+            # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
+            # the base). A failed read has released its handle before the catch routes the error. The encoding is the one that same reader decoded the lines in, so it
+            # belongs to the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
+            $t = Get-VenueGateLogReaderType
+            $lines = $t::ReadAllLines($p, [ref]$enc)
             $whole = $true
-        } catch { $PSCmdlet.WriteError($_) } finally { $bytes = $null; if ($null -ne $sr) { $sr.Dispose() } }
+        } catch { $PSCmdlet.WriteError($_) }
         if (-not $whole) { continue }
         if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
         foreach ($line in $lines) {

@@ -2605,16 +2605,24 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
         code = "\n".join(l.strip() for l in fn.splitlines() if l.strip() and not l.lstrip().startswith("#"))
         # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3): the file is opened ONCE, by the native ReadAllBytes (its handle opened and closed inside .NET,
         # as the base's ReadAllLines), and the mark and the lines are decoded from those bytes in memory. The read and decode statements are exactly these, in this order.
-        body = code[code.index("try {\n$bytes = [IO.File]::ReadAllBytes($p)"):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
-        self.assertEqual(body, ["try {", "$bytes = [IO.File]::ReadAllBytes($p)",
-                                "$sr = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.UTF8Encoding]::new($false), $true)", "[void]$sr.Peek()",
-                                "$enc = $sr.CurrentEncoding", "while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }", "$whole = $true"])
-        self.assertEqual(code.count("[IO.File]::"), 1, "r10: the one file call in the history reader is the native ReadAllBytes")
-        self.assertIn("} catch { $PSCmdlet.WriteError($_) } finally { $bytes = $null; if ($null -ne $sr) { $sr.Dispose() } }", code)
+        # adversary-5aa8b691.json A1: that one native call is the base's ReadAllLines itself (no byte-array bound such as ReadAllBytes' Array.MaxLength), built in C#
+        # so it can also hand back the encoding its reader decoded in.
+        body = code[code.index("try {\n$t = Get-VenueGateLogReaderType"):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
+        self.assertEqual(body, ["try {", "$t = Get-VenueGateLogReaderType", "$lines = $t::ReadAllLines($p, [ref]$enc)", "$whole = $true"])
+        self.assertIn("} catch { $PSCmdlet.WriteError($_) }\nif (-not $whole) { continue }", code)
+        at = mod.index("$script:GateLogReaderSource = @'")
+        src = re.sub(r"\s+", " ", mod[at:mod.index("\n'@\n", at)])
+        for piece in ("public static string[] ReadAllLines(string path, out System.Text.Encoding encoding)",
+                      "using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true))",
+                      "while ((line = sr.ReadLine()) != null) { lines.Add(line); } encoding = sr.CurrentEncoding; }", "return lines.ToArray();"):
+            self.assertIn(piece, src)
+        self.assertIn("if ($null -eq $t) { Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop; "
+                      "$t = $script:GateLogReaderTypeName -as [type] }", mod)
         # a log read part way counts for nothing
         self.assertLess(code.index("if (-not $whole) { continue }"), code.index("$m = $rx.Match($line)"))
         self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
-        for token in ("ReadAllLines", "ReadLines(", "ReadToEnd", "FileStream", "]::Open(", "OpenRead", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
+        for token in ("[IO.File]::", "ReadAllBytes", "MemoryStream", "ReadLine(", "while (", "ReadLines(", "ReadToEnd", "FileStream", "]::Open(", "OpenRead", "FileInfo",
+                      ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
                       "FileShare]::ReadWrite", "HashSet", "[Console]::", "Write-Host", "Write-Warning", "Write-Information", "ConvertTo-Json"):
             self.assertNotIn(token, code, f"r9: {token} is in the history reader")
         for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes", "GATE_LOG_FOREIGN_ENCODING"):
