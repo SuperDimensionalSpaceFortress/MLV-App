@@ -201,7 +201,13 @@ public static class MLVBuildReleaseFinalPath {
                 handleReady.Set();
                 Func<bool> expired = () => System.Threading.Volatile.Read(ref cancelFlag) != 0 || DateTime.UtcNow >= deadlineUtc;
                 if (!expired()) {
-                    result = work(expired);
+                    T r = work(expired);
+                    if (System.Threading.Volatile.Read(ref cancelFlag) != 0) {
+                        var disp = r as IDisposable;
+                        if (disp != null) { try { disp.Dispose(); } catch {} }
+                    } else {
+                        result = r;
+                    }
                 }
             } catch (Exception ex) {
                 error = ex;
@@ -215,12 +221,10 @@ public static class MLVBuildReleaseFinalPath {
         if (!done.Wait(waitMs)) {
             System.Threading.Interlocked.Exchange(ref cancelFlag, 1);
             timedOut = true;
-            handleReady.Wait(100);
             IntPtr h = threadHandle;
             if (h != IntPtr.Zero) {
                 try { CancelSynchronousIo(h); } catch {}
             }
-            done.Wait(500);
             return null;
         }
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
