@@ -1101,6 +1101,10 @@ function Get-VenueGeneratorContractSet {
         # r13 (adversary 46688500 A1): the elapsed clock is read once more AFTER that second wall reading ($elLate), and expiry and what is left are judged on it: a
         # caller paused inside the second wall reading was judged on the stale $el and granted a step (a read, a parse, the digest) after its cap
         $elLate = $(if ($null -eq $dl) { $el } elseif ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
+        # r15 (adversary b64c54d3 A1, its sibling here): the wall clock is read a THIRD time, after $elLate, and the deadline's end is the nearest of the three
+        # mappings ($wall3 mapped from $elLate, the elapsed reading taken before it): the room was granted on $elLate but on wall readings taken BEFORE it, so a
+        # forward step between $wall2 and $elLate (past the caller's end) was never seen and a read was granted after the wall end
+        if ($null -ne $dl) { $wall3 = $(if ($null -ne $clk) { [datetime](& $clk.utcNow) } else { [DateTime]::UtcNow }); $dlEnd = [Math]::Min($dlEnd, $elLate + ($dl - $wall3).TotalSeconds - 2.0) }
         # r14 (adversary 0c79a53d A3): $dlEnd maps each wall reading from the elapsed reading taken BEFORE it, so it is never LATER than the deadline's true end
         # (right for granting room) but can be EARLIER by a whole pause, which is no evidence that the deadline passed first. $dlUp maps each wall reading from the
         # elapsed reading taken AFTER it ($wall from $el, $wall2 from $elLate), so it is never EARLIER than the true end: the label names the deadline over a granted

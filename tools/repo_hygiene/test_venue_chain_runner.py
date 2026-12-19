@@ -3254,7 +3254,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; "
                 # r13 (adversary 2d0dc447 A3): a room reads the wall clock twice when the caller has an end (once with none), so the post-read room's FIRST wall
                 # reading is call 3 with an end and call 2 without one
-                "if ($global:FC.walls -eq $(if ($null -ne $na) { 3 } else { 2 })) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
+                # r15 (adversary b64c54d3 A1 sibling): three times with an end (the third after $elLate), so that reading is call 4 with an end
+                "if ($global:FC.walls -eq $(if ($null -ne $na) { 4 } else { 2 })) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
                 "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
                 "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
                 "$global:FC.reads += 1; if ($global:FC.reads -eq 1) { $global:FC.m = 9.0; $global:FC.w = $global:FC.w0.AddSeconds(9.0) }; "
