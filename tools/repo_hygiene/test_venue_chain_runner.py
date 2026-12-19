@@ -2220,7 +2220,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9, pass 14 A1 class: the wall end is tested first and marks WallCut, sticky like expired; the monotonic cap still expires it)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(Past\(notAfter\)\) \{ wallCut = true; expired = true; return true; \}\s*"
+                                r"if \(sw\.ElapsedMilliseconds >= capMs\) \{ expired = true; return true; \}")
+        self.assertIn("volatile bool wallCut;", bound)
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
