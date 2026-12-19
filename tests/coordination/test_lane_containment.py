@@ -7900,11 +7900,13 @@ def test_r13_a1_the_text_ancestor_refusal_is_exact_case_against_an_oracle(tmp_pa
 def test_r13_a1_a_differently_cased_ancestor_spelling_is_refused_by_the_file_system_before_any_probe(tmp_path):
     # The physical half of A1 on case-INSENSITIVE NTFS (this host cannot make a case-sensitive directory): -PinFile PINS names the same
     # directory as pins, so creating pins\evidence turns the pin into a directory. The file system refuses it, exit 2, before any probe.
+    # r14 (r13 pass A3, its input): and before ANYTHING is created. The r13 refusal came after New-Item had made pins\evidence; the
+    # file system's case rule is now read before the directory exists, so an argument refusal leaves the disk as it found it.
     pins = tmp_path / "PINS"
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pins, evidence_arg=str(tmp_path / "pins" / "evidence"), read_evidence=False)
-    assert code == 2 and "made -PinFile" in log, log
+    assert code == 2 and "under this file system's case rules" in log, log
     assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] PROMOTED" not in log, log
-    assert pins.is_dir() and [p.name for p in pins.iterdir()] == ["evidence"], "nothing but the evidence dir may be there"
+    assert not pins.exists() and not (tmp_path / "pins").exists(), "an argument refusal creates nothing (r13 pass A3)"
 
 
 _R13_CLEANUP_SWEEP_HARNESS = r"""
@@ -8040,6 +8042,8 @@ def test_r13_a3_timing_sweep_every_mcp_post_processing_failure_past_the_deadline
     # it, the shape's own error (or the accepted list).
     shapes = [("exit-nonzero", '[{"name":"node_repl"}]', 1, "exited 1"), ("unparseable", "not json", 0, "unparseable"),
               ("not-an-array", '{"name":"node_repl"}', 0, "did not return a JSON array"), ("unsafe-name", '[{"name":"a.b"}]', 0, "without a usable name"),
+              # r14 (r13 pass A7): the duplicate-member refusal is post-processing too, so it sits under the same deadline precedence.
+              ("duplicate-name", '[{"name":"build_tools","name":"node_repl"}]', 0, "names a member twice"),
               ("valid", '[{"name":"node_repl"}]', 0, None)]
     ts = [0.0, 2500.0, 4975.0, 4999.0, 4999.5, 5000.0, 5000.5, 5025.0, 7500.0]
     points = [{"shape": s, "listing": listing, "exit": code, "want": want, "t": t, "deadlineMs": 5000.0, "laneMs": lane}
@@ -8049,7 +8053,7 @@ def test_r13_a3_timing_sweep_every_mcp_post_processing_failure_past_the_deadline
                            "-Dir", str(tmp_path), "-PointsJson", json.dumps(points)], capture_output=True, text=True, timeout=600)
     assert done.returncode == 0, (done.stdout[-1500:], done.stderr[-1500:])
     rows = json.loads(done.stdout)
-    assert len(rows) == len(points) == 90
+    assert len(rows) == len(points) == 108
     wrong = []
     for p, row in zip(points, rows):
         if p["t"] >= p["deadlineMs"]:
@@ -8085,3 +8089,151 @@ def test_r13_a4_a_pin_path_link_retargeted_into_the_evidence_dir_after_the_check
     assert code == 16 and "does not hold the published pin" in log, log
     assert "[promote-codex-pin] PROMOTED" not in log, log
     assert json.loads((tmp_path / "evidence" / "promotion.json").read_text(encoding="utf-8"))["exitCode"] == 16
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# LANE-MODEL-CURRENCY-SOL-6-2-1 r14: the introduced majors of the r13 adversary pass (adversary-2263a197.json) fixed this round: A1, A3,
+# A6, A7 (A2, A4, A5 are dispositioned in the PR body).
+
+
+def test_r14_a1_a_pin_path_link_retargeted_into_the_evidence_dir_with_a_distinct_leaf_is_never_exit_0(tmp_path):
+    # Adversary A1 (r13 pass, Promote-CodexPin.ps1:947), its input: -PinFile alias\codex-pin.json, alias a junction to pin-home that passes
+    # the marker check, retargeted to the evidence dir after it (here at the claim). The pin was published at evidence\codex-pin.json, both
+    # readbacks matched (the evidence writes touch promotion.json, another leaf) and the run exited 0 with the pin inside the evidence dir.
+    real = tmp_path / "pin-home"; real.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    needle = "$claimPath = Join-Path $EvidenceDir 'promotion.json'"
+    assert text.count(needle) == 1, "the claim moved; update this seam"
+    retarget = ("[System.IO.Directory]::Delete([System.IO.Path]::GetDirectoryName($PinFile)); "
+                "New-Item -ItemType Junction -Path ([System.IO.Path]::GetDirectoryName($PinFile)) -Target $EvidenceDir | Out-Null\n")
+    (copy_dir / PROMOTER.name).write_text(text.replace(needle, retarget + needle), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias / "codex-pin.json", promoter=copy_dir / PROMOTER.name,
+                                           read_evidence=False)
+    assert os.path.realpath(alias) == os.path.realpath(tmp_path / "evidence"), "the seam did not retarget the alias"
+    assert code == 16 and "is now inside -EvidenceDir" in log, log
+    assert "[promote-codex-pin] PROMOTED" not in log, log
+    receipt = json.loads((tmp_path / "evidence" / "promotion.json").read_text(encoding="utf-8"))
+    assert receipt["exitCode"] == 16 and receipt["result"].startswith("REFUSED:"), receipt["result"]
+
+
+def test_r14_a1_control_an_untouched_junction_pin_path_still_promotes(tmp_path):
+    # The control for the check above: the same junction, never retargeted, is outside the evidence dir and promotes (exit 0).
+    real = tmp_path / "pin-home"; real.mkdir(); alias = tmp_path / "alias"
+    mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real)], capture_output=True, text=True)
+    assert mk.returncode == 0, (mk.stdout, mk.stderr)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=alias / "codex-pin.json")
+    assert code == 0, log
+    assert (real / "codex-pin.json").is_file() and ev["exitCode"] == 0
+
+
+def test_r14_a3_install_sibling_a_differently_cased_pin_root_ancestor_is_refused_before_the_evidence_claim(tmp_path):
+    # Adversary A3 install sibling (r13 pass, Promote-CodexPin.ps1:584/:587), its input: -PinFile C:\case\PINS, -PinRoot C:\case\pins\install
+    # and a separate -EvidenceDir. r13 claimed the evidence, created the install prefix and wrote a REFUSED receipt before its exit 2.
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+           "-PinRoot", str(tmp_path / "pins" / "install"), "-PinFile", str(tmp_path / "PINS"), "-WorkDir", str(work),
+           "-EvidenceDir", str(ev), "-WindowsSandbox", "elevated"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "under this file system's case rules" in r.stdout, (r.stdout, r.stderr)
+    assert not ev.exists(), "no evidence claim before an argument refusal"
+    assert not (tmp_path / "pins").exists(), "no install prefix before an argument refusal"
+
+
+_R14_FOLDED_HARNESS = r"""
+param([string]$Promoter, [string]$Cases, [string]$Out, [string]$Sensitive)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+foreach ($name in @('Test-PinFoldedAncestor', 'Test-DirectoryCaseSensitive', 'Test-PinFoldedAncestorOnDisk')) {
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true)
+    if ($null -eq $fn) { throw "missing $name" }
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+# -Sensitive all: every directory answers case-SENSITIVE (this host cannot make one); otherwise the real flag is read (case-insensitive NTFS).
+if ($Sensitive -ceq 'all') { function Test-DirectoryCaseSensitive([string]$Dir) { return $true } }
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) { [bool](Test-PinFoldedAncestorOnDisk ([string]$case.created) ([string]$case.pin)) })
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def test_r14_a3_the_pre_creation_case_rule_matches_an_oracle_on_both_kinds_of_directory(tmp_path):
+    # FIX-ROUND-CLASS-SWEEP-1 item 4 (an exactness defect): the pre-creation check is evaluated on 400 seeded path pairs under this test's
+    # own directory against two oracles. Case-insensitive directories (this host's NTFS, the real flag read): refused exactly when the pin
+    # is the created directory or its ancestor IGNORING case. Every directory case-sensitive (the flag stubbed): refused never, because the
+    # exact-case spellings were already refused by the text check before it and a differing segment then names a distinct entry.
+    import random
+    rng = random.Random(20261219)
+    segs = ["pin", "Pin", "PIN", "pins", "cs", "Cs", "evidence", "Evidence", "install", "a", "A"]
+    base_dir = str(tmp_path)
+    cases = [(base_dir + "\\pins\\evidence", base_dir + "\\PINS"), (base_dir + "\\pins\\install", base_dir + "\\PINS"),
+             (base_dir + "\\pins\\evidence", base_dir + "\\pins"), (base_dir + "\\cs\\pin", base_dir + "\\cs\\Pins")]
+    for _ in range(400):
+        pin = base_dir + "\\" + "\\".join(rng.choice(segs) for _ in range(rng.randint(1, 3)))
+        rel = pin[len(base_dir):]
+        swapped = base_dir + ("".join(c.swapcase() if rng.random() < 0.3 else c for c in rel) if rng.random() < 0.6 else rel)
+        tail = "\\".join(rng.choice(segs) for _ in range(rng.randint(0, 2)))
+        cases.append((swapped + ("\\" + tail if tail else ""), pin))
+    folded = [_r13_exact_case_ancestor(c.lower(), p.lower()) for c, p in cases]
+    exact = [_r13_exact_case_ancestor(c, p) for c, p in cases]
+    assert sum(1 for f, e in zip(folded, exact) if f and not e) > 50, "the case-only class is well represented"
+    harness = tmp_path / "folded.ps1"; harness.write_text(_R14_FOLDED_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "cases.json"; cases_file.write_text(json.dumps([{"created": c, "pin": p} for c, p in cases]), encoding="utf-8")
+    for sensitive, want in (("none", folded), ("all", [f and e for f, e in zip(folded, exact)])):
+        out = tmp_path / f"folded-{sensitive}.json"
+        done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE),
+                               "-Cases", str(cases_file), "-Out", str(out), "-Sensitive", sensitive], capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        rows = json.loads(out.read_text(encoding="utf-8"))
+        wrong = [(c, p, got, w) for (c, p), got, w in zip(cases, rows, want) if got != w]
+        assert not wrong, (sensitive, wrong[:10])
+
+
+@pytest.mark.parametrize("probed", [[None, 7, {}, "gpt-6-sol"], ["gpt-6-sol", None], ["gpt-6-sol", ""], ["gpt-6-sol", ["gpt-6-sol"]],
+                                    ["gpt-6-sol", True]], ids=["adversary-input", "null", "empty-string", "nested-array", "boolean"])
+def test_r14_a6_a_probed_models_list_with_a_malformed_member_proves_no_model(fixture_tree, probed):
+    # Adversary A6 (r13 pass, Invoke-Lane.ps1:862), its input: probedModels [null,7,{},"gpt-6.2-sol"] passed the array check and the filter
+    # dropped the malformed members and kept the string, so the pin stayed PINNED for that model. A list with any malformed member proves nothing.
+    pin = {"schema": "mlv-app/codex-pin/v1", "version": PIN_VERSION, "windowsSandbox": "elevated", "probedModels": probed}
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, pin=pin)
+    env["MLV_FIXTURE_CODEX_VERSION"] = "1.2.3"
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert q["codexExe"]["pinState"] == "PIN_MODEL_UNPROBED" and q["codexExe"]["probedModels"] == [], q["codexExe"]
+    assert not (fixture_tree["root"] / "via.txt").exists(), "the pinned exe must not run a model a malformed list named"
+
+
+@pytest.mark.parametrize("output", ['[{"name":"build_tools","name":"node_repl"}]', '[{"name":"node_repl"},{"name":"build_tools","name":"build_tools"}]'],
+                         ids=["adversary-input", "same-value-twice"])
+def test_r14_a7_the_lane_refuses_an_mcp_listing_that_names_a_member_twice(fixture_tree, output):
+    # Adversary A7 (r13 pass, Invoke-Lane.ps1:693), its input: ConvertFrom-Json kept the LAST "name", so only node_repl was disabled and
+    # build_tools stayed live. An inventory that names a member twice is ambiguous: refused before launch.
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
+    listing = fixture_tree["root"] / "mcp-list.json"; listing.write_text(output, encoding="utf-8")
+    env["MLV_FIXTURE_MCP_LIST_OUTPUT"] = str(listing); env["MLV_FIXTURE_MCP_LIST_EXIT"] = "0"
+    r = run_lane(cmd, env)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode != 0 and q["state"] == "failed", (r.stdout, r.stderr)
+    assert "codex-mcp-list-unreadable" in (q["failure"] or "") and "names a member twice" in q["failure"], q["failure"]
+    assert not (fixture_tree["root"] / "args.json").exists(), "the codex exec lane must never start"
+
+
+def test_r14_a7_the_promoter_refuses_an_mcp_listing_that_names_a_member_twice(tmp_path):
+    # Adversary A7, the promoter sibling (Promote-CodexPin.ps1:816-826): the same listing left build_tools enabled in every exec probe.
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_JSON": '[{"name":"build_tools","name":"node_repl"}]'})
+    assert code == 17, log
+    assert "names a member twice" in step["mcp-list"]["outcome"], step["mcp-list"]
+    assert not any(n.startswith("exec-probe:") for n in step) and not pin.exists()
+
+
+def test_r14_a7_sibling_a_pin_that_names_a_member_twice_is_invalid(fixture_tree):
+    # The A7 class in the pin reader (Invoke-Lane.ps1:842): {"version":"0.0.1","version":"<pin>"} was read as its last member and pinned.
+    pin = ('{"schema":"mlv-app/codex-pin/v1","version":"0.0.1","version":"%s","windowsSandbox":"elevated","probedModels":["gpt-6-sol"]}'
+           % PIN_VERSION)
+    cmd, env, receipt, pinned = _pin_case(fixture_tree, pin=pin)
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert q["codexExe"]["pinState"] == "PIN_INVALID", q["codexExe"]
+    assert not (fixture_tree["root"] / "via.txt").exists(), "an ambiguous pin must not run the pinned exe"

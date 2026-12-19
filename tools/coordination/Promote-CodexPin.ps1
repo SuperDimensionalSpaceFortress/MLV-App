@@ -441,6 +441,65 @@ foreach ($created in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootF
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is -PinRoot/-EvidenceDir itself or an ancestor of $($created[0]) '$($created[1])' (creating it would turn the pin file into a directory)"; exit 2
     }
 }
+# r14 (r13 pass A3): the exact-case compare above leaves a differently cased spelling to the file system, but Test-PinBecameDirectory
+# only saw it AFTER New-Item had created the directory (and, for -PinRoot, after the evidence claim and a REFUSED receipt): an argument
+# refusal that wrote first. The file system's own case rule is now asked BEFORE anything is created: a -PinFile that matches a created
+# directory ignoring case is that directory or its ancestor unless a directory holding one of the differing segments is case-SENSITIVE
+# (its flag, FileCaseSensitiveInfo, read from the deepest existing directory, whose flag a new subdirectory inherits). An unreadable
+# flag counts as case-insensitive, the Windows default, so the doubt refuses. Distinct siblings of a case-sensitive directory still pass.
+function Test-PinFoldedAncestor([string]$Created, [string]$Pin) {
+    return $Created.Equals($Pin, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $Created.StartsWith($Pin.TrimEnd('\', '/') + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+function Test-DirectoryCaseSensitive([string]$Dir) {
+    $existing = $Dir
+    while (-not (Test-Path -LiteralPath $existing -PathType Container)) {
+        $parent = [System.IO.Path]::GetDirectoryName($existing)
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $existing) { return $false }
+        $existing = $parent
+    }
+    if (-not ('MlvPinCaseSensitive' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class MlvPinCaseSensitive {
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out uint flags, uint size);
+  public static bool Of(string directory) {
+    // FILE_READ_ATTRIBUTES + FILE_FLAG_BACKUP_SEMANTICS; FileCaseSensitiveInfo = 23, FILE_CS_FLAG_CASE_SENSITIVE_DIR = 1.
+    using (SafeFileHandle h = CreateFileW(directory, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+      if (h.IsInvalid) return false;
+      uint flags;
+      if (!GetFileInformationByHandleEx(h, 23, out flags, 4)) return false;
+      return (flags & 1) != 0;
+    }
+  }
+}
+'@
+    }
+    return [MlvPinCaseSensitive]::Of($existing)
+}
+function Test-PinFoldedAncestorOnDisk([string]$Created, [string]$Pin) {
+    if (-not (Test-PinFoldedAncestor $Created $Pin)) { return $false }
+    $pinSegments = $Pin.TrimEnd('\', '/').Split([char]'\')
+    $createdSegments = $Created.Split([char]'\')
+    $holder = $pinSegments[0] + '\'   # the drive; a drive letter is never case-sensitive
+    for ($i = 1; $i -lt $pinSegments.Count; $i++) {
+        if (-not [string]::Equals($pinSegments[$i], $createdSegments[$i], [System.StringComparison]::Ordinal) -and (Test-DirectoryCaseSensitive $holder)) {
+            return $false
+        }
+        $holder = [System.IO.Path]::Combine($holder, $pinSegments[$i])
+    }
+    return $true
+}
+foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull))) {
+    if (Test-PinFoldedAncestorOnDisk $foldTarget[1] $PinFile) {
+        Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, -PinRoot/-EvidenceDir itself or an ancestor of $($foldTarget[0]) '$($foldTarget[1])' (creating it would turn the pin file into a directory); nothing created"; exit 2
+    }
+}
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 if (Test-PinBecameDirectory) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
@@ -814,6 +873,10 @@ $mcpArgs = @('-c', 'features.plugins=false', '-c', 'features.apps=false')
 try {
     if ($lr.timedOut -or $lr.exit -ne 0) { throw "exit $($lr.exit)" }
     $listed = ConvertFrom-Json -InputObject $lr.out -NoEnumerate
+    # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
+    # left build_tools enabled in every exec probe. Re-read strictly (System.Text.Json, duplicates refused): an ambiguous inventory is exit 17.
+    $listStrict = [System.Text.Json.JsonDocumentOptions]::new(); $listStrict.AllowDuplicateProperties = $false
+    try { [System.Text.Json.JsonDocument]::Parse([string]$lr.out, $listStrict).Dispose() } catch { throw 'the listing names a member twice or is not strict JSON' }
     if ($listed -isnot [array]) { throw 'not a JSON array' }
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
@@ -939,11 +1002,36 @@ function Test-PinPublished {
 }
 $pinRedirected = "-PinFile '$PinFile' does not hold the published pin (its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted during the run)"
 if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the publication" }
+# r14 (r13 pass A1): a readback proves the bytes, not WHERE they are. A link on the pin's path retargeted into the evidence dir after the
+# marker check (alias -> evidence, leaf codex-pin.json) published the pin INSIDE it, both readbacks matched and the run exited 0. The
+# physical containment check (the same marker, seen from the pin's directory, its link-resolved path and the operating system's final
+# path, and every ancestor of each) is asked again after the publication and after the final evidence write. Inside, or unprovable: exit 16.
+function Test-PinInsideEvidenceNow {
+    $nowGuard = Join-Path $EvidenceDir ('.pin-guard-' + [guid]::NewGuid().ToString('N'))
+    try { [System.IO.File]::WriteAllText($nowGuard, '') } catch { return $true }
+    try {
+        $nowLeaf = [System.IO.Path]::GetFileName($nowGuard)
+        $pinDir = [System.IO.Path]::GetDirectoryName($PinFile)
+        foreach ($nowStart in @($pinDir, (Get-PhysicalPath $pinDir), (Get-FinalDirectoryPath $pinDir))) {
+            $nowProbe = $nowStart
+            while ($nowProbe) {
+                if (Test-Path -LiteralPath (Join-Path $nowProbe $nowLeaf)) { return $true }
+                $nowParent = [System.IO.Path]::GetDirectoryName($nowProbe)
+                if ($nowParent -eq $nowProbe) { break }
+                $nowProbe = $nowParent
+            }
+        }
+        return $false
+    } catch { return $true }
+    finally { Remove-Item -LiteralPath $nowGuard -Force -ErrorAction SilentlyContinue }
+}
+if (Test-PinInsideEvidenceNow) { Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' after the publication" }
 $evidence.result = $promotedText; $evidence.exitCode = 0
 if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
     exit 16
 }
 if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the final evidence write" }
+if (Test-PinInsideEvidenceNow) { Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' after the final evidence write" }
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

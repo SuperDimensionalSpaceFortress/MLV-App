@@ -694,6 +694,13 @@ function Get-CodexMcpDisableArgs {
         } catch {
             throw "codex-mcp-list-unreadable: unparseable 'codex mcp list --json' output: $listText"
         }
+        # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
+        # read as node_repl alone and build_tools stayed enabled. The listing is re-read strictly (System.Text.Json, duplicates refused):
+        # an inventory that names a member twice is ambiguous and refused, so every server it reports is disabled or the lane does not start.
+        $listStrict = [System.Text.Json.JsonDocumentOptions]::new(); $listStrict.AllowDuplicateProperties = $false
+        try { [System.Text.Json.JsonDocument]::Parse($listText, $listStrict).Dispose() } catch {
+            throw "codex-mcp-list-unreadable: 'codex mcp list --json' output names a member twice or is not strict JSON: $listText"
+        }
         if ($listed -isnot [array]) {
             throw "codex-mcp-list-unreadable: 'codex mcp list --json' did not return a JSON array: $listText"
         }
@@ -840,6 +847,10 @@ function Resolve-CodexExe {
         # r11 (adversary A8): -NoEnumerate keeps a root ARRAY an array; without it ConvertFrom-Json unwrapped [ {pin} ] into the pin object
         # and a one-element root array was read as a valid pin.
         try { $pin = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $PinFile -Raw) -NoEnumerate } catch { $pin = $null }
+        # r14 (r13 pass A7 sibling): a pin that names a member twice ({"version":"0.1.0","version":"0.168.0"}) was read as its LAST
+        # member; it is ambiguous, so it is no pin (PIN_INVALID below). Re-read strictly with System.Text.Json, duplicates refused.
+        $pinStrict = [System.Text.Json.JsonDocumentOptions]::new(); $pinStrict.AllowDuplicateProperties = $false
+        try { [System.Text.Json.JsonDocument]::Parse([string](Get-Content -LiteralPath $PinFile -Raw), $pinStrict).Dispose() } catch { $pin = $null }
         $versionProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['version'] } else { $null }
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
         # r11 (r10 verdict, sol): both fields must BE JSON strings; [string]@('0.168.0') and [string]@('elevated') cast a one-element array
@@ -858,8 +869,13 @@ function Resolve-CodexExe {
             # pinned version. Only plain strings count; an absent or malformed list is "none probed".
             $probedProp = $pin.PSObject.Properties['probedModels']
             # r11: and the list itself must be a JSON ARRAY; a scalar string 'gpt-6.2-sol' was wrapped into a one-model list.
+            # r14 (r13 pass A6): and EVERY member must be a non-empty JSON string. The old filter dropped null, 7 and {} and kept the
+            # strings beside them, so [null,7,{},"gpt-6.2-sol"] still proved gpt-6.2-sol. A list with any malformed member proves nothing.
             if ($null -ne $probedProp -and $probedProp.Value -is [System.Array]) {
-                $r.probedModels = @($probedProp.Value | Where-Object { $_ -is [string] -and $_ })
+                $probedAll = $probedProp.Value
+                $probedOk = [System.Collections.Generic.List[string]]::new()
+                foreach ($probedItem in $probedAll) { if ($probedItem -is [string] -and $probedItem.Length -gt 0) { $probedOk.Add($probedItem) } }
+                if ($probedOk.Count -eq $probedAll.Count) { $r.probedModels = @($probedOk) }
             }
             # [IO.Path]::Combine, not Join-Path: Join-Path throws for a drive PowerShell does not
             # know, and this function must never throw.
