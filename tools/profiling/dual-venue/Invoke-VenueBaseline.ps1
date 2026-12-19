@@ -78,6 +78,9 @@ param(
     [string]$RepoRoot = ''
 )
 $ErrorActionPreference = 'Stop'
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9 sibling): ValidateSet matches any case and keeps the caller's spelling; the chain call, the claim status read and the
+# ordinal receipt venue check below want the canonical word, so it is fixed here once
+$Venue = $(if ([string]::Equals($Venue, 'bachelor', [StringComparison]::OrdinalIgnoreCase)) { 'bachelor' } else { 'ultra-magnus' })
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
@@ -621,6 +624,8 @@ foreach ($b in $StandardBackends) {
 # ------------------------------------------------------------------ 4. the trend rows ---------------------------------------------------------------------------
 $hubEnd = Get-HubLoad
 $load = [ordered]@{ host = $hubStart.host; start = [ordered]@{ utc = $hubStart.utc; commitGiB = $hubStart.commitGiB; cpuPercent = $hubStart.cpuPercent }; end = [ordered]@{ utc = $hubEnd.utc; commitGiB = $hubEnd.commitGiB; cpuPercent = $hubEnd.cpuPercent } }
+# r8 (pass 12 A4): rowsAppended is the number of rows the trend file took, set only after the append returned; a failed append leaves it 0
+$trendRowsAppended = 0
 if ($rows.Count -gt 0) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TrendFile) | Out-Null
     $text = ($rows | ForEach-Object { $_['hubLoad'] = $load; ($_ | ConvertTo-Json -Compress -Depth 8) }) -join "`n"
@@ -639,7 +644,13 @@ if ($rows.Count -gt 0) {
         if (-not $held) { throw 'the trend-file mutex was not won in 60 s' }
         $fs = [IO.File]::Open($TrendFile, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
         try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
-    } catch { if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message)); $(if ($rowsCopy) { "the rows are in $RunDir\baseline-rows.jsonl" } else { 'the run-dir rows copy was not written either: no copy of the rows is on disk (see stderr)' })" } } }
+        $trendRowsAppended = $rows.Count
+    } catch {
+        $trendDetail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message -replace '\s+', ' ')); $(if ($rowsCopy) { "the rows are in $RunDir\baseline-rows.jsonl" } else { 'the run-dir rows copy was not written either: no copy of the rows is on disk (see stderr)' })"
+        # r8 (pass 12 A4): an earlier typed cause (a LEG_FAILED) keeps the exit, and the failed append is named after it instead of being dropped
+        if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = $trendDetail } }
+        else { $typed.detail = "$($typed.detail); then TREND_APPEND_FAILED $trendDetail" }
+    }
     finally { if ($held) { try { $trendMutex.ReleaseMutex() } catch { } }; $trendMutex.Dispose() }
 }
 # I3: a run in which no row carries a figure is never OK. It keeps exit 0 (the BASELINE-EXIT-NO-MEASUREMENT-1 behaviour) under its own token.
@@ -649,11 +660,11 @@ if ($rows.Count -gt 0) {
 $measuredRows = @($rows | Where-Object { $_.status -ceq 'RAN' -and $null -ne $_.fps -and (Test-DvHostLoadRowClean -Row $_) }).Count
 $reason = $(if ($typed) { $typed.reason } elseif ($measuredRows -eq 0) { 'NO_MEASUREMENT' } else { 'OK' })
 $code = [int]$ExitCodes[$reason]
-$noMeasurementDetail = "no row carries a figure ($($rows.Count) row(s) appended, 0 measured); this is NOT an OK run"
+$noMeasurementDetail = "no row carries a figure ($trendRowsAppended row(s) appended, 0 measured); this is NOT an OK run"
 $summary = [ordered]@{
     schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; sourceCommit = $commit; buildManifestSha256 = $manifest; runDir = $RunDir; trendFile = $TrendFile
     startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o'); maxTotalSec = $MaxTotalSec; exitCode = $code; reason = $reason
-    detail = $(if ($typed) { $typed.detail } elseif ($reason -ceq 'NO_MEASUREMENT') { $noMeasurementDetail } else { $null }); rowsAppended = $rows.Count; measuredRows = $measuredRows
+    detail = $(if ($typed) { $typed.detail } elseif ($reason -ceq 'NO_MEASUREMENT') { $noMeasurementDetail } else { $null }); rowsAppended = $trendRowsAppended; measuredRows = $measuredRows
     wallClockBound = $wallClockBound; hubLoad = $load
     chains = @($chains | ForEach-Object { [ordered]@{ backend = $_.backend; exit = $_.exit; timedOut = $_.timedOut; killAttempted = $_.killAttempted; terminationConfirmed = $_.terminationConfirmed
         stopReason = $_.result.stopReason; ran = $_.result.ran; failed = $_.result.failed; notRun = $_.result.notRun } })

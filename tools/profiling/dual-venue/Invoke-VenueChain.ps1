@@ -131,6 +131,10 @@ param(
     [string]$LegScript = ''
 )
 $ErrorActionPreference = 'Stop'
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9): ValidateSet matches any case and keeps the caller's spelling, while every later check is ordinal (-ceq 'Stop', the
+# claim and ticket readers' `venue -cne $Venue`). So each accepted spelling becomes the canonical word here, once, before anything reads it.
+$OnUnknown = $(if ([string]::Equals($OnUnknown, 'Continue', [StringComparison]::OrdinalIgnoreCase)) { 'Continue' } else { 'Stop' })
+$Venue = $(if ([string]::Equals($Venue, 'ultra-magnus', [StringComparison]::OrdinalIgnoreCase)) { 'ultra-magnus' } else { 'bachelor' })
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.

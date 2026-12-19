@@ -2382,6 +2382,42 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertTrue(any("LEG 01-fx-a-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=probe-failed phase=under-claim" in l for l in self.chain_log(rd)))
         self.assertFalse(self.claim_path.exists(), "the claim was not released after an under-claim UNKNOWN")
 
+    def test_r8_p12_a9_every_accepted_spelling_of_on_unknown_stop_stops_the_chain(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9): ValidateSet('Stop', 'Continue') accepts any case and keeps the caller's spelling, and both exit-6 sites compared
+        `-ceq 'Stop'`, so -OnUnknown stop set exit 6 with no stopReason and the next leg was probed and run. Every accepted spelling is the canonical word after binding."""
+        for n, (spelling, modes, phase) in enumerate((("stop", "UNKNOWN", "pre-claim"), ("STOP", "QUIET,UNKNOWN,QUIET,QUIET", "under-claim"), ("sToP", "QUIET,UNKNOWN,QUIET,QUIET", "under-claim"))):
+            with self.subTest(spelling=spelling, phase=phase):
+                self.leg_log.unlink(missing_ok=True)
+                rd = self.case / f"lane-A9-{n}-{phase}"   # (numbered: the fake probe counts per run dir, and STOP and sToP name ONE folder on a case-insensitive file system)
+                r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-OnUnknown", spelling, env=self.env(FAKE_QUIET_MODES=modes))
+                self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (6, "VENUE_QUIET_UNKNOWN", 0, 2), "old: no stopReason, the next leg ran\n" + r.stdout)
+                self.assertEqual([c for c in self.leg_calls() if c.startswith("START")], [], "a leg ran after an unmeasured venue under -OnUnknown " + spelling)
+                self.assertTrue(any(f"LEG 01-fx-a-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=probe-failed phase={phase} (the venue was not measured; onUnknown=Stop)" in l for l in self.chain_log(rd)), self.chain_log(rd))
+                self.assertTrue(any("LEG 02-fx-b-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=chain-stopped" in l for l in self.chain_log(rd)), self.chain_log(rd))
+        with self.subTest("continue-control"):
+            # control: a lowercase Continue still goes on to the next leg (the canonical word is Continue, not Stop)
+            self.leg_log.unlink(missing_ok=True)
+            rd = self.case / "lane-A9-continue"
+            r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-OnUnknown", "continue", env=self.env(FAKE_QUIET_MODES="QUIET,UNKNOWN,QUIET,QUIET"))
+            self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+            res = chain_result(r.stdout)
+            self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "VENUE_QUIET_UNKNOWN"), ("RAN", "QUIET")])
+            self.assertIsNone(res["stopReason"])
+
+    def test_r8_p12_a9_sibling_a_venue_in_another_case_is_the_canonical_venue(self) -> None:
+        """r8 (pass 12 A9 sibling): ValidateSet('bachelor', 'ultra-magnus') accepts -Venue Bachelor and keeps that spelling, which the ordinal claim and ticket readers
+        (VenueChain.psm1 `[string]$claim.venue -cne $Venue`) never match. The venue is the canonical lower-case word after binding: the leg runs and the result names 'bachelor'."""
+        rd = self.case / "lane-A9-venue"
+        args = self.chain_args(rd, self.specs[:1], "-NoSupplementary")
+        args[args.index("-Venue") + 1] = "Bachelor"
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(FAKE_QUIET_MODES="QUIET"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["venue"], res["ran"], res["stopReason"]), ("bachelor", 1, None), res)
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
     def test_unmeasured_shapes_other_than_exit6_are_not_run_either(self) -> None:
         for mode, reason in (("NOVERDICT", "exit0-without-verdict"), ("ODD", "undocumented-exit-9")):
             with self.subTest(mode=mode):

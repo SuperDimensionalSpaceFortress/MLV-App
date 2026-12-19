@@ -348,6 +348,51 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertRegex(p.stdout, r"BASELINE_EXIT code=25 reason=LEG_FAILED ")
         self.assertTrue((self.run_dir / "baseline-rows.jsonl").is_file(), "the run-dir rows copy was not kept")
 
+    def test_r8_p12_a4_rows_appended_counts_only_rows_the_trend_file_kept(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A4): with a LEG_FAILED already typed, a failed trend append was dropped silently and rowsAppended still said
+        rows.Count, so a run whose rows reached neither sink (the run-dir copy and the trend file both directories) published rowsAppended=1. rowsAppended now counts the rows
+        the trend file took, and the typed detail names the failed append and whether the run-dir copy holds the rows. The first cause still decides the exit (LEG_FAILED, 25)."""
+        cases = (
+            # (rows copy blocked, trend blocked, rowsAppended is the produced count, text the detail must carry)
+            (True, True, False, "no copy of the rows is on disk"),
+            (False, True, False, "baseline-rows.jsonl"),
+            (False, False, True, None),   # control: both sinks fine, every row counted, no append failure named
+        )
+        for rows_blocked, trend_blocked, counted, needle in cases:
+            with self.subTest(rows_blocked=rows_blocked, trend_blocked=trend_blocked):
+                self.setUp()
+                if rows_blocked:
+                    (self.run_dir / "baseline-rows.jsonl").mkdir(parents=True)
+                if trend_blocked:
+                    self.trend.mkdir(parents=True)
+                p = self.run_baseline(mode="legfailtranscript")
+                self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual(res["reason"], "LEG_FAILED", res)
+                produced = int(re.search(r"BASELINE_EXIT code=25 reason=LEG_FAILED rows=(\d+)", p.stdout).group(1))
+                self.assertGreater(produced, 0, p.stdout)
+                if counted:
+                    self.assertEqual(res["rowsAppended"], produced, res)
+                    self.assertEqual(len(self.trend_rows()), produced)
+                    self.assertNotIn("TREND_APPEND_FAILED", res["detail"], res)
+                else:
+                    self.assertEqual(res["rowsAppended"], 0, "old: rowsAppended counted rows no trend file took\n" + json.dumps(res))
+                    self.assertIn("TREND_APPEND_FAILED", res["detail"], "old: the failed append was dropped under the earlier LEG_FAILED\n" + json.dumps(res))
+                    self.assertIn(needle, res["detail"], res)
+                    self.assertTrue(res["detail"].startswith("a leg process of the cuda chain"), "the first cause must lead the detail\n" + res["detail"])
+                self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+
+    def test_r8_p12_a9_sibling_a_venue_in_another_case_is_the_canonical_venue(self) -> None:
+        """r8 (pass 12 A9 sibling, Invoke-VenueBaseline.ps1): ValidateSet('bachelor', 'ultra-magnus') accepts -Venue Ultra-Magnus and kept that spelling for the chain call, the
+        claim status read and the ordinal receipt venue check. The venue is the canonical lower-case word after binding."""
+        p = self.run_baseline("-Venue", "Ultra-Magnus")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.chain_calls()
+        self.assertTrue(calls, p.stdout)
+        for c in calls:
+            self.assertIn(" venue=ultra-magnus ", c, "old: the chain got the caller's spelling\n" + c)
+        self.assertEqual(self.result(p.stdout)["venue"], "ultra-magnus")
+
     def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
         """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout
         (the run's own contract) got no typed result, and with baseline-result.json blocked (a directory there) no result at all. The line is on stdout now, the json's content."""
