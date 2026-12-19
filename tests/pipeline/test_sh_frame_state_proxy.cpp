@@ -422,8 +422,8 @@ TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
     ASSERT_EQ(dst[0], dst[2]);
     ASSERT_EQ((8220 + 10380) / 2, dst[1]);
     ASSERT_EQ(dst[1], dst[3]);
-    ASSERT_EQ(8780, dst[4]);
-    ASSERT_EQ(8620, dst[5]);
+    ASSERT_EQ((8780 + dst[2] + 1) / 2, dst[4]);
+    ASSERT_EQ((8620 + dst[3] + 1) / 2, dst[5]);
 }
 
 TEST(ShFrameStateProxy, QuarterFrameStateRefusesOutsideTheStandardX1Lane)

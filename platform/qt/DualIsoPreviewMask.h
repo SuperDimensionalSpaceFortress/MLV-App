@@ -68,13 +68,22 @@ inline void matchMaskRows(const uint16_t *src, uint16_t *dst, int width, int hei
     // The x1 box filter already spans both exposures. Reduced playback
     // needs the same-colour pair two rows apart to suppress row striping.
     if (!averagePairs) return;
-    for (int y = 0; y + 2 < height; ++y)
+    for (int y = 0; y < height; ++y)
     {
         if (y & 2) continue;
         uint16_t *a = dst + static_cast<size_t>(y) * width;
-        uint16_t *b = a + 2 * width;
-        for (int x = 0; x < width; ++x)
-            a[x] = b[x] = static_cast<uint16_t>((a[x] + b[x] + 1u) >> 1);
+        if (y + 2 < height)
+        {
+            uint16_t *b = a + 2 * width;
+            for (int x = 0; x < width; ++x)
+                a[x] = b[x] = static_cast<uint16_t>((a[x] + b[x] + 1u) >> 1);
+        }
+        else if (y >= 2)
+        {
+            const uint16_t *prev = a - 2 * width;
+            for (int x = 0; x < width; ++x)
+                a[x] = static_cast<uint16_t>((a[x] + prev[x] + 1u) >> 1);
+        }
     }
 }
 
