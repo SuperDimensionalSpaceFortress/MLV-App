@@ -10997,6 +10997,135 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertNotIn("BATCH_USAGE", r.stderr, out)
         self.assertFalse(self.claim_path.exists(), "no claim is taken")
 
+    # r10 (adversary pass 17 A5, introduced major): the base's two native types, as an older checkout loaded earlier in the same process leaves them (the methods this card
+    # added are missing: VenueLegSpecNative.ReadWithIdentity and the nine-argument ReadWithin; VenueLeaseBatchFinalPath.OpenForIdentity, FinalPathOf, IdentityOf)
+    _R10_STALE_TYPES = ("Add-Type -TypeDefinition @'\n"
+                        "public static class VenueLegSpecNative {\n"
+                        "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) { bytes = null; error = \"stale\"; return 1; }\n"
+                        "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) { bytes = null; error = \"stale\"; identity = null; return 1; }\n"
+                        "}\n"
+                        "public static class VenueLeaseBatchFinalPath {\n"
+                        "    public static string Resolve(string path) { return path; }\n"
+                        "    public static string Identity(string path, out uint links) { links = 1; return \"stale\"; }\n"
+                        "}\n"
+                        "'@\n")
+
+    def _r10_native_probe(self, stale: bool) -> dict:
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r10-a5-")
+        self.addCleanup(tmp.cleanup)
+        spec = Path(tmp.name) / "spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        try_ = lambda expr: f"try {{ {expr} }} catch {{ 'ERR ' + ($_.Exception.Message -replace '\\s+', ' ') }}"  # noqa: E731
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  + (self._R10_STALE_TYPES if stale else "")
+                  + f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking; Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -DisableNameChecking\n"
+                  f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'Read-SpecBytesWithin', 'Add-JudgedInputId', 'Get-PhysicalPath', 'Get-FileIdentity') { $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $n }, $true); if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+                  "$script:deadline = $null; $script:guardBudget = $null; $script:guardReadEndSec = $null\n"
+                  f"$set = '{psq(DV / 'legsets' / 'display-matrix.json')}'; $spec = '{psq(spec)}'\n"
+                  "$plan = " + try_("$p = Get-DvLegSetPlan -LegSetPath $set -Repeats 1 -Backend cpu -NotAfterUtc ([DateTime]::UtcNow.AddMinutes(10)); 'PLANNED ' + @($p.plan).Count + ' ' + [string]@($p.plan)[0].specIdentity") + "\n"
+                  "$pre = " + try_("$r = Read-VenueLegSpecBytesWithin -Path $spec -BoundSec 30; $r.state + ' ' + $r.identity") + "\n"
+                  "$batchRead = " + try_("$r = Read-SpecBytesWithin $spec 30; $r.state + ' ' + $r.identity") + "\n"
+                  "$phys = " + try_("[string](Get-PhysicalPath $spec)") + "\n"
+                  "$ident = " + try_("[string](Get-FileIdentity $spec).key") + "\n"
+                  "$vlsName = " + try_("(Get-VenueLegSpecNativeType).FullName") + "\n"
+                  "$fpName = " + try_("(Get-PhysicalPath -NativeType).FullName") + "\n"
+                  f"Import-Module '{psq(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking -Force\n"
+                  "$vlsAgain = " + try_("(Get-VenueLegSpecNativeType).FullName") + "\n"
+                  "@{ plan = $plan; pre = $pre; batchRead = $batchRead; phys = $phys; ident = $ident; vlsName = $vlsName; fpName = $fpName; vlsAgain = $vlsAgain } | ConvertTo-Json -Compress\n")
+        return {"spec": str(spec), **self._pwsh_json(script)}
+
+    def test_vcsse1_r10_p17_a5_a_stale_native_type_of_the_same_name_is_never_called(self) -> None:
+        """r10 (adversary pass 17 A5, introduced major; siblings VenueLegSpecPreflight.psm1:26, Invoke-VenueLeaseBatch.ps1:487/:606/:612/:624/:627/:2010): a process that
+        loaded an older checkout's VenueLegSpecNative / VenueLeaseBatchFinalPath first kept them (Add-Type cannot replace a loaded type), and every caller looked the type up
+        by NAME, so the valid set threw on the missing ReadWithIdentity, the batch's read on the missing nine-argument ReadWithin and the guarded opens on the missing
+        OpenForIdentity. Each native type now carries its source's sha256 (SourceSha256) and is compiled under <name>_<sha16> when the plain name holds another source; every
+        caller calls through the type its own source resolved. Stale process: everything reads, through the versioned names. Fresh process (control): the plain names."""
+        if os.name != "nt":
+            return
+        ident = r"^[0-9a-f]{8}:[0-9a-f]{16}\Z"
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                got = self._r10_native_probe(stale)
+                self.assertRegex(got["plan"], r"^PLANNED [1-9]\d* [0-9a-f]{8}:[0-9a-f]{16}\Z", got)
+                self.assertRegex(got["pre"], r"^OK [0-9a-f]{8}:[0-9a-f]{16}\Z", got)
+                self.assertRegex(got["batchRead"], r"^OK [0-9a-f]{8}:[0-9a-f]{16}\Z", got)
+                self.assertEqual(os.path.normcase(got["phys"]), os.path.normcase(os.path.realpath(got["spec"])), got)
+                self.assertRegex(got["ident"], ident, got)
+                if stale:
+                    self.assertRegex(got["vlsName"], r"^VenueLegSpecNative_[0-9a-f]{16}\Z", got)
+                    self.assertRegex(got["fpName"], r"^VenueLeaseBatchFinalPath_[0-9a-f]{16}\Z", got)
+                else:
+                    self.assertEqual((got["vlsName"], got["fpName"]), ("VenueLegSpecNative", "VenueLeaseBatchFinalPath"), got)
+                self.assertEqual(got["vlsAgain"], got["vlsName"], "a second import of the same source reuses its type")
+
+    def test_vcsse1_r10_p17_a5_sweep_no_caller_names_a_native_type_directly(self) -> None:
+        """r10 (pass 17 A5 class sweep): no call site in this card's four files looks a native type up by its plain name ([Name]:: or 'Name' -as [type]); each calls
+        through the type its own source resolved (Initialize-VenueLegSpecNative / Get-VenueLegSpecNativeType, Get-PhysicalPath -NativeType)."""
+        names = ("VenueLegSpecNative", "VenueLeaseBatchFinalPath")
+        for path in (RUNNER, DV / "VenueLegSpecPreflight.psm1", DV / "DualVenueRunner.psm1", DV / "Invoke-VenueChain.ps1"):
+            text = path.read_text(encoding="utf-8")
+            for n in names:
+                self.assertNotIn(f"[{n}]::", text, f"{path.name}: [{n}]::")
+                self.assertNotIn(f"'{n}' -as [type]", text, f"{path.name}: '{n}' -as [type]")
+        for path in (RUNNER, DV / "VenueLegSpecPreflight.psm1"):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("public static class __NATIVE_TYPE__ {\n    public const string SourceSha256 = \"__NATIVE_SHA__\";", text, path.name)
+            self.assertNotRegex(text, r"public static class (VenueLegSpecNative|VenueLeaseBatchFinalPath)\b", path.name)
+
+    _R10_BUDGET_LINE = "        $budgetRefusal = Get-ExportBudgetRefusal ([string]$e.specPath)   # r8 (adversary r7 A3): before the lease, as -LegPlan does\n"
+
+    def test_vcsse1_r10_p17_a3_sibling_a_budget_read_bounded_by_the_deadline_is_the_deadlines_whatever_the_clock_says_after(self) -> None:
+        """r10 (adversary pass 17 A3 sibling, Invoke-VenueLeaseBatch.ps1:2316, introduced): the -LegSet route still turned the export budget's spec read TIMEOUT into a usage
+        refusal (exit 2) whatever set its bound. A read the deadline bounded is the deadline's (exit 3), decided by the bound it had ($script:SpecReadBoundByDeadline), never
+        by the wall clock re-read after it. Mirror: the deadline is 1.5 s away for the budget read and 600 s away after it (TEST FIXTURE lines)."""
+        if os.name != "nt":
+            return
+        line = self._R10_BUDGET_LINE
+        patches = ((line, "        $deadline = [DateTime]::UtcNow.AddSeconds(1.5)   # TEST FIXTURE: the deadline bounds the budget read\n" + line
+                    + "        $deadline = [DateTime]::UtcNow.AddSeconds(600)   # TEST FIXTURE: the wall clock stepped back during the read\n"),)
+        self._mirror_with_bad_sidecar(runner_patches=patches)
+        for sub in ("legs", "legsets"):
+            shutil.copytree(DV / sub, self.runner.parent / sub)
+        self.claim_path.unlink(missing_ok=True)
+        args, e = self.batch_cmd(None, "-Backend", "cpu")
+        args[args.index("-LegSpec"):args.index("-LegSpec") + 2] = ["-LegSet", "display-matrix"]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        out = r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual(r.returncode, 3, out)
+        self.assertIn("BATCH_DEADLINE DVE_LEGSET_DEADLINE the run's deadline cut the export budget read of a planned leg: EXPORT_BUDGET_PREFLIGHT_TIMEOUT", r.stderr, out)
+        self.assertNotIn("BATCH_USAGE", r.stderr, out)
+        self.assertFalse(self.claim_path.exists(), "no claim is taken")
+
+    def test_vcsse1_r10_p17_a3_sibling_timing_sweep_the_budget_read_route_follows_the_bound_it_had(self) -> None:
+        """TIMING_SWEEP (r10, pass 17 A3 sibling): the -LegSet budget-read route swept over the room at the read's bound (-1..200 s, both sides of the 2 s reserve and of the
+        122 s point where the 120 s cap takes over) x the room after the read (the clock stepped either way: -1..600 s, both sides of 2 s) x whether the TIMEOUT came from
+        the spec read x the refusal code. Oracle: exit 3 exactly when the spec read timed out (EXPORT_BUDGET_PREFLIGHT_TIMEOUT) and either the deadline set its bound
+        (room - 2 < 120) or no more than 2 s are left now; every other row keeps its usage refusal. The real Get-SpecReadBoundSec and the routing line, lifted."""
+        text = RUNNER.read_text(encoding="utf-8")
+        route = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("if ($budgetRefusal[0] -ceq 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT' -and $script:ExportBudgetSpecReadTimedOut")]
+        self.assertEqual(len(route), 1, "the -LegSet budget-read route")
+        if os.name != "nt":
+            return
+        at_bound = [-1.0, 0.0, 1.0, 1.9, 2.1, 3.0, 60.0, 121.9, 122.1, 200.0]
+        after = [-1.0, 0.0, 1.99, 2.01, 3.0, 600.0]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-SpecReadBoundSec' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+                  "function Stop-PlanDeadline([string]$m) { throw 'EXIT3' }\n"
+                  "$route = [scriptblock]::Create('" + route[0].replace("'", "''") + "')\n"
+                  "$e = [pscustomobject]@{ specSha256 = 'x' }\n"
+                  f"$rows = foreach ($rb in @({', '.join(map(str, at_bound))})) {{ foreach ($ra in @({', '.join(map(str, after))})) {{ foreach ($to in $true, $false) {{ foreach ($code in 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', 'SPEC_READ_FAILED') {{\n"
+                  "    $deadline = [DateTime]::UtcNow.AddSeconds($rb); $null = Get-SpecReadBoundSec\n"
+                  "    $deadline = [DateTime]::UtcNow.AddSeconds($ra); $script:ExportBudgetSpecReadTimedOut = $to; $budgetRefusal = @($code, 'why')\n"
+                  "    $x = try { . $route; 2 } catch { if ([string]$_.Exception.Message -ceq 'EXIT3') { 3 } else { throw } }\n"
+                  "    [pscustomobject]@{ rb = $rb; ra = $ra; to = $to; code = $code; exit = $x } } } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        rows = self._pwsh_json(script)
+        self.assertEqual(len(rows), len(at_bound) * len(after) * 4)
+        for row in rows:
+            want = 3 if (row["code"] == "EXPORT_BUDGET_PREFLIGHT_TIMEOUT" and row["to"] and (row["rb"] - 2.0 < 120.0 or row["ra"] <= 2.0)) else 2
+            self.assertEqual(row["exit"], want, row)
+
     def test_vcsse1_r9_p16_a4_a_leg_set_plan_answered_or_cut_at_the_deadline_exits_3(self) -> None:
         """r9 (adversary pass 16 A4, introduced major; siblings Invoke-VenueChain.ps1:263): a complete leg-set plan the batch RECEIVED past -DeadlineUtc went on to the shape
         read, which had no room and refused it as usage (BATCH_USAGE SPEC_READ_TIMEOUT, exit 2). The batch now checks the end on the answer it receives (Stop-PlanDeadline,
@@ -11034,7 +11163,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         leg-set planner (its entry carries specIdentity, which the -LegSet loop records). The planner's own read answers that identity on Windows."""
         text = RUNNER.read_text(encoding="utf-8")
         body = lambda name: text.split(f"function {name}(", 1)[1].split("\nfunction ", 1)[0]
-        self.assertIn("[VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)", body("Read-SpecBytesWithin"))   # (r8: and the budget's own clock)
+        self.assertIn("$vlsNative::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)", body("Read-SpecBytesWithin"))   # (r8: and the budget's own clock; r10 pass 17 A5: through THIS source's type)
         self.assertIn("identity = [string]$id", body("Read-SpecBytesWithin"))
         for name in ("Get-LegSpecRefusal", "Get-ExportBudgetRefusal", "Get-ScalarLegShapeRefusal", "Get-LegSpecId"):
             self.assertIn("Add-JudgedInputId $Path $specRead.identity", body(name), name)

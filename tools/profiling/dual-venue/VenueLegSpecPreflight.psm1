@@ -22,9 +22,25 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+function Get-VenueNativeTypeOfSource([string]$Name, [string]$Source) {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): THE type compiled from $Source, never one that merely has its name. A process that loaded an older
+    # checkout first (a base VenueLegSpecNative: no ReadWithIdentity, no nine-argument ReadWithin) kept that type, and Add-Type cannot replace a loaded type, so every caller
+    # threw on a missing method. The source names its class __NATIVE_TYPE__ and carries __NATIVE_SHA__; the compiled class holds the source's sha256 (SourceSha256). The
+    # plain name is used when it is free or holds THIS source; otherwise the class is compiled under <Name>_<first 16 hex of the sha256>, a name only this source takes.
+    $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Source))).ToLowerInvariant()
+    foreach ($n in @($Name, "${Name}_$($sha.Substring(0, 16))")) {
+        $t = $n -as [type]
+        if ($null -eq $t) { Add-Type -TypeDefinition ($Source.Replace('__NATIVE_TYPE__', $n).Replace('__NATIVE_SHA__', $sha)) -ErrorAction Stop; $t = $n -as [type] }
+        $f = $(if ($null -ne $t) { $t.GetField('SourceSha256') } else { $null })
+        if ($null -ne $f -and [string]$f.GetValue($null) -ceq $sha) { return $t }
+    }
+    throw "the native type $Name of this source (sha256 $sha) could not be loaded: another type holds both of its names"
+}
+
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    # r10 (pass 17 A5): returns the type compiled from THIS file's source (Get-VenueNativeTypeOfSource); every caller calls through what it returns, never the bare name
+    if ($script:VenueLegSpecNativeType -is [type]) { return $script:VenueLegSpecNativeType }
+    $script:VenueLegSpecNativeType = Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -34,7 +50,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
-public static class VenueLegSpecNative {
+public static class __NATIVE_TYPE__ {
+    public const string SourceSha256 = "__NATIVE_SHA__";
     // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
     // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
@@ -408,6 +425,12 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+    $script:VenueLegSpecNativeType
+}
+
+function Get-VenueLegSpecNativeType {
+    # r10 (pass 17 A5): the native reader of THIS module's source, for a caller outside it (DualVenueRunner.psm1's leg-set planner, the lease batch's Read-SpecBytesWithin)
+    return (Initialize-VenueLegSpecNative)
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -443,12 +466,12 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    $rc = $vlsNative::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
@@ -603,7 +626,7 @@ function Get-VenueChainOutputRefusal {
     #>
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
@@ -614,7 +637,7 @@ function Get-VenueChainOutputRefusal {
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+    $rc = $vlsNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
@@ -663,9 +686,9 @@ function Write-VenueChainOutput {
     the write would go through, so no byte of the spec changes. Returns state WRITTEN | REFUSED | FAILED and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    $rc = $vlsNative::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
@@ -676,9 +699,9 @@ function Open-VenueChainOutput {
     identity-checked against -SpecKeys and truncated now. Returns state OPEN (stream set; the caller writes with Write-VenueChainOpenOutput and disposes it) | REFUSED | FAILED, and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $s = $null; $e = $null
-    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    $rc = $vlsNative::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
 }
 
@@ -686,7 +709,8 @@ function Write-VenueChainOpenOutput {
     <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
     param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    $vlsNative = Initialize-VenueLegSpecNative
+    $rc = $vlsNative::WriteOpen($Stream, $Text, [ref]$e)
     [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
 }
 
@@ -701,9 +725,9 @@ function Lock-VenueChainOutputName {
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    $rc = $vlsNative::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
@@ -835,6 +859,7 @@ $script:VenueStripStampPattern = '[^-]+'
 # indices in test_vcsse1_r5_p9_a4_the_pre_index_is_exactly_what_the_writer_can_convert.
 $script:VenueStripPreIndexPattern = '0*(?:[0-9]{1,9}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])'
 
-# The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
-Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern
+# The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too
+# (r10 pass 17 A5: the type of THIS source, which Get-VenueLegSpecNativeType hands to a caller outside the module).
+$null = Initialize-VenueLegSpecNative
+Export-ModuleMember -Function Get-VenueLegSpecNativeType, Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern

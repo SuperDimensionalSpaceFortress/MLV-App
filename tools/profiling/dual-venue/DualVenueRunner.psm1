@@ -3082,7 +3082,13 @@ function Get-DvLegSetPlan {
         # import it); without it (this module alone) the read is the base's and the identity is '' (unknown, never a made-up one).
         # r6 (pass 10 A5): and no open, identity query or buffer read starts at or past -NotAfterUtc (the run's deadline): DVE_LEGSET_DEADLINE, typed, instead
         $specIdentity = ''
-        $nativeReader = 'VenueLegSpecNative' -as [type]
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): the reader is the type THIS checkout's preflight module compiled (its Get-VenueLegSpecNativeType,
+        # from the module file beside this one), never whatever type holds the name: a process that loaded an older checkout's preflight first kept a VenueLegSpecNative with
+        # no ReadWithIdentity, and the valid set threw on the missing method instead of planning
+        $nativeReader = $null
+        $ownPreflight = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'VenueLegSpecPreflight.psm1'))
+        $preflightMod = @(Get-Module -All -Name VenueLegSpecPreflight | Where-Object { $_.Path -and [string]::Equals([IO.Path]::GetFullPath($_.Path), $ownPreflight, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
+        if ($null -ne $preflightMod -and $preflightMod.ExportedFunctions.ContainsKey('Get-VenueLegSpecNativeType')) { $nativeReader = & $preflightMod { Get-VenueLegSpecNativeType } }
         if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read '$ref'; nothing was planned" }
         if ($null -ne $nativeReader) {
             try { $specBytes = $nativeReader::ReadWithIdentity($full, $notAfterTicks, [ref]$specIdentity) }

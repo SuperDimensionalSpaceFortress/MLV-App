@@ -294,6 +294,9 @@ Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecki
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): the native spec reader THAT module compiled from its own source (never a type that merely holds the name,
+# which an older checkout loaded earlier in this process may own); Read-SpecBytesWithin reads through it, and Invoke-InputGuard hands it to the claim-guard worker
+$script:VenueLegSpecNativeType = VenueLegSpecPreflight\Get-VenueLegSpecNativeType
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
 # r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -481,17 +484,25 @@ $script:RunDirOutputLeafPatterns = @(
 )
 $script:RunDirOutputDirs = @('batch-jobs', 'quiet')   # the agent job files; Wait-VenueQuiet -WorkDir
 
-function Get-PhysicalPath([string]$Path) {
+function Get-PhysicalPath([string]$Path, [switch]$NativeType) {
     # r10 (adversary r9 A1): the path the file system opens for $Path, every junction, symlink, subst and 8.3 spelling resolved (GetFinalPathNameByHandle), so two spellings
     # of one file compare equal. THE one resolver of every comparison below. Throws when the path cannot be opened (the caller refuses: an unknown location is not a safe one).
-    if (-not ('VenueLeaseBatchFinalPath' -as [type])) {
-        Add-Type -TypeDefinition @'
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): the native type is THE one compiled from the source below, never one that merely has its name. A
+    # process that loaded an older checkout's batch first kept a VenueLeaseBatchFinalPath with no OpenForIdentity / FinalPathOf / IdentityOf, Add-Type cannot replace a
+    # loaded type, and every guarded open threw on a missing method. The source names its class __NATIVE_TYPE__ and carries its own sha256 (SourceSha256); the plain name
+    # is used when it is free or holds THIS source, otherwise the class is compiled under VenueLeaseBatchFinalPath_<first 16 hex of the sha256>, a name only this source
+    # takes. -NativeType returns that type, and every other caller (Get-FileIdentity, the TEMP walk, Get-SpecDigestKey, the name-length read) calls through it. It lives in
+    # this body, which the claim-guard worker already receives by name ($script:GuardWorkerFunctions), so the worker needs no other function or variable to find it.
+    $fpNative = $script:FinalPathNativeType
+    if ($fpNative -isnot [type]) {
+    $src = @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
-public static class VenueLeaseBatchFinalPath {
+public static class __NATIVE_TYPE__ {
+    public const string SourceSha256 = "__NATIVE_SHA__";
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -599,17 +610,27 @@ public static class VenueLeaseBatchFinalPath {
     }
 }
 '@
+        $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($src))).ToLowerInvariant()
+        foreach ($n in @('VenueLeaseBatchFinalPath', "VenueLeaseBatchFinalPath_$($sha.Substring(0, 16))")) {
+            $t = $n -as [type]
+            if ($null -eq $t) { Add-Type -TypeDefinition ($src.Replace('__NATIVE_TYPE__', $n).Replace('__NATIVE_SHA__', $sha)) -ErrorAction Stop; $t = $n -as [type] }
+            $f = $(if ($null -ne $t) { $t.GetField('SourceSha256') } else { $null })
+            if ($null -ne $f -and [string]$f.GetValue($null) -ceq $sha) { $fpNative = $t; break }
+        }
+        if ($fpNative -isnot [type]) { throw "the native type VenueLeaseBatchFinalPath of this source (sha256 $sha) could not be loaded: another type holds both of its names" }
+        $script:FinalPathNativeType = $fpNative
     }
+    if ($NativeType) { return $fpNative }
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A3 = pass 13 A1): the open and each final-path query are separate steps, and every query (the first and a resize
     # retry) starts only inside the guard's read window (Test-GuardReadStart; a no-op with no guard budget, or where the function is not defined): an open that returned past
     # the window started GetFinalPathNameByHandleW with no check between them
-    $fh = [VenueLeaseBatchFinalPath]::OpenForIdentity([IO.Path]::GetFullPath($Path))
+    $fh = $fpNative::OpenForIdentity([IO.Path]::GetFullPath($Path))
     try {
         $fpSize = [uint32]1024
         while ($true) {
             if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the final path of $Path" }
             $fp = $null
-            $fpNeed = [VenueLeaseBatchFinalPath]::FinalPathOf($fh, $fpSize, [ref]$fp)
+            $fpNeed = $fpNative::FinalPathOf($fh, $fpSize, [ref]$fp)
             if ($fpNeed -eq 0) { return $fp }
             $fpSize = [uint32]$fpNeed
         }
@@ -621,10 +642,11 @@ function Get-FileIdentity([string]$Path) {
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A6): the open and the identity query are two steps, and the query starts only inside the guard's read window
     # (Test-GuardReadStart, a no-op with no guard budget): an open that returned past the window started the query with no check between them.
     [uint32]$links = 0
-    $h = [VenueLeaseBatchFinalPath]::OpenForIdentity([IO.Path]::GetFullPath($Path))
+    $fpNative = Get-PhysicalPath -NativeType   # r10 (pass 17 A5): this source's type, never a stale one of the same name
+    $h = $fpNative::OpenForIdentity([IO.Path]::GetFullPath($Path))
     try {
         if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the identity query of $Path" }
-        $key = [VenueLeaseBatchFinalPath]::IdentityOf($h, [ref]$links)
+        $key = $fpNative::IdentityOf($h, [ref]$links)
     } finally { $h.Dispose() }
     [pscustomobject]@{ key = $key; links = [int]$links }
 }
@@ -855,7 +877,7 @@ function Get-OutputNameRefusal([string]$LegName) {
     # it will print (b9999-a999999). A name over the volume's longest component (GetVolumeInformationW; 255 when it cannot be read), or a full path over 32000 characters, is refused.
     if ($null -eq $script:MaxNameComponent) {
         $script:MaxNameComponent = 255
-        try { $n = [VenueLeaseBatchFinalPath]::MaxComponent([IO.Path]::GetPathRoot((Get-PhysicalPath $RunDir))); if ($n -gt 0) { $script:MaxNameComponent = $n } } catch { }
+        try { $n = (Get-PhysicalPath -NativeType)::MaxComponent([IO.Path]::GetPathRoot((Get-PhysicalPath $RunDir))); if ($n -gt 0) { $script:MaxNameComponent = $n } } catch { }
     }
     $phase = 'b9999-a999999'
     foreach ($name in @("quiet-$LegName-$phase.out.txt", "leg-$LegName-$phase.out.txt")) {
@@ -1426,7 +1448,8 @@ function Invoke-InputGuard {
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
         DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
-        SheetZonesOnly = [bool]$script:SheetZonesOnly }   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: the post-plan copy-folder check runs here too, its two zones alone)
+        SheetZonesOnly = [bool]$script:SheetZonesOnly   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: the post-plan copy-folder check runs here too, its two zones alone)
+        VenueLegSpecNativeType = $script:VenueLegSpecNativeType }   # (r10 pass 17 A5: the spec reader of THIS checkout's source, never one that merely holds the name)
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
@@ -1692,20 +1715,21 @@ function Enable-WriteSuppression($Hit) {
                 $tempSeam = $script:tempSeamPlan
                 [Console]::Error.WriteLine("TEMP_READ_DELAY_SEAM resolve=$($tempSeam[0]) identity=$($tempSeam[1]) (TEMP reaches the stalled -RunDir)")
             }
+            $fpNative = Get-PhysicalPath -NativeType   # r10 (pass 17 A5): this source's type, never a stale one of the same name
             $walkClock = [Diagnostics.Stopwatch]::StartNew()
-            $walk = [VenueLeaseBatchFinalPath]::StartWalk($tempFull, $ancestors.ToArray(), $tempSeam[0], $tempSeam[1])
+            $walk = $fpNative::StartWalk($tempFull, $ancestors.ToArray(), $tempSeam[0], $tempSeam[1])
             $d = $script:guardDelaySeam
             $seamMs = $(if ($null -ne $d -and $d.read -ceq 'rundir' -and $d.guard -ceq $script:lastGuardSeam) { $d.ms } else { 0 })
             $ph = $null; $ik = $null
             # r7 (sol r6 B2 = adversary r6 A1): a re-read that does not answer (or fails) leaves where -RunDir IS NOW unknown. Never the preflight's location in its place: a
             # junction re-pointed at TEMP since then had the redirect made inside the current -RunDir while the run said it wrote nothing more there. The redirect fails closed.
-            if (-not [VenueLeaseBatchFinalPath]::LocateWithin([IO.Path]::GetFullPath($RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
+            if (-not $fpNative::LocateWithin([IO.Path]::GetFullPath($RunDir), $seamMs, 2000, [ref]$ph, [ref]$ik)) {
                 throw "-RunDir ($RunDir) did not answer within 2 s once the guard gave up on a location: where it is now is unknown, so TEMP is not known to be outside it"
             }
             $runLoc = [pscustomobject]@{ physical = $ph; idKey = $ik }
             Assert-TempOutsideRunDir $runLoc.physical $tempFull $tempDir
             $walked = $null; $walkError = $null
-            if (-not [VenueLeaseBatchFinalPath]::Finish($walk, [int](2000 - $walkClock.ElapsedMilliseconds), [ref]$walked, [ref]$walkError)) {
+            if (-not $fpNative::Finish($walk, [int](2000 - $walkClock.ElapsedMilliseconds), [ref]$walked, [ref]$walkError)) {
                 throw "TEMP ($tempDir) $(if ($walkError) { "could not be read ($walkError)" } else { 'did not answer within 2 s' }) once the guard gave up on a location: it is not known to be outside -RunDir"
             }
             Assert-TempOutsideRunDir $runLoc.physical $walked[0] $tempDir
@@ -1952,8 +1976,8 @@ function Get-SpecDigestKey([string]$Path) {
     # first one went; and an entry with no judged digest is refused before any claim in every form (Get-UnjudgedSpecRefusal), whatever the key did.
     $digestFull = try { [IO.Path]::GetFullPath($Path) } catch { return $Path }
     if ($script:SpecDigestKeyMemo.ContainsKey($digestFull)) { return [string]$script:SpecDigestKeyMemo[$digestFull] }
-    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { try { $null = Get-PhysicalPath $PSScriptRoot } catch { } }
-    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { return $digestFull }
+    $fpNative = try { Get-PhysicalPath -NativeType } catch { $null }   # r10 (pass 17 A5): this source's type, never a stale one of the same name
+    if ($null -eq $fpNative) { return $digestFull }
     # R10 pass 1 A2 (on 5a73d8e8): the wait is bounded by what is left before -DeadlineUtc too (the read bound's own room, less its 2 s reserve), under the 1 s: a lookup that started with 250 ms left held
     # the typed refusal 750 ms past the deadline. R10 pass 2 A3 (on 0cffc10b): no room is NO lookup (a zero wait still handed the pool a task that opened the file after the caller gave up), and the
     # read right after it is then the typed SPEC_READ_TIMEOUT before the deadline. R10 pass 2 A4: the deadline is read as the script's own variable, never through the variable-lookup cmdlet (a caller's
@@ -1964,7 +1988,7 @@ function Get-SpecDigestKey([string]$Path) {
     if ($waitMs -gt 0) {
         $script:SpecDigestKeyCalls++
         $keyDelayMs = $(if ($script:SpecDigestKeyDelayMs.ContainsKey([int]$script:SpecDigestKeyCalls)) { [int]$script:SpecDigestKeyDelayMs[[int]$script:SpecDigestKeyCalls] } else { 0 })   # offline seam (-SpecDigestKeyDelay); 0 in production
-        $located = try { [VenueLeaseBatchFinalPath]::LocateWithin($digestFull, $keyDelayMs, $waitMs, [ref]$ph, [ref]$ik) } catch { $false }
+        $located = try { $fpNative::LocateWithin($digestFull, $keyDelayMs, $waitMs, [ref]$ph, [ref]$ik) } catch { $false }
     }
     # R10 pass 2 A1 (on 0cffc10b): the key is the file's IDENTITY (volume serial + file index, the second answer LocateWithin gives), not its final path: two hard links of one file have two final paths and one
     # identity, so the second read overwrites the first's digest and the first entry is refused before any claim, as a case twin or a junction spelling is; two distinct files stay two. (An identity
@@ -1999,7 +2023,19 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
-    if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): the reader is the type the preflight module beside VenueChain.psm1 compiled from ITS source (its
+    # Get-VenueLegSpecNativeType), handed in as $script:VenueLegSpecNativeType (the batch sets it at import; Invoke-InputGuard passes it to the claim-guard worker), never
+    # whatever type holds the name VenueLegSpecNative: one an older checkout loaded first has no nine-argument ReadWithin, and the read threw on the missing overload
+    $vlsNative = $script:VenueLegSpecNativeType
+    if ($vlsNative -isnot [type]) {
+        # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1 when VenueChain is loaded (imported here when it is not yet), else the
+        # preflight module the caller imported itself
+        $vlsChain = @(Get-Module VenueChain) | Select-Object -First 1
+        $vlsMod = $(if ($null -ne $vlsChain) { [IO.Path]::GetFullPath((Join-Path $vlsChain.ModuleBase 'VenueLegSpecPreflight.psm1')) } else { '' })
+        $vlsLoaded = @(Get-Module -All -Name VenueLegSpecPreflight | Where-Object { $_.ExportedFunctions.ContainsKey('Get-VenueLegSpecNativeType') -and (-not $vlsMod -or ($_.Path -and [string]::Equals([IO.Path]::GetFullPath($_.Path), $vlsMod, [StringComparison]::OrdinalIgnoreCase))) }) | Select-Object -First 1
+        if ($null -eq $vlsLoaded -and $vlsMod) { $vlsLoaded = Import-Module $vlsMod -DisableNameChecking -Global -PassThru }
+        if ($null -ne $vlsLoaded) { $vlsNative = & $vlsLoaded { Get-VenueLegSpecNativeType } }
+    }
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
     $ms = [int][Math]::Floor([Math]::Max(0.0, [Math]::Min(3600.0, $BoundSec)) * 1000.0)
@@ -2030,7 +2066,7 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the very handle the bytes were read through ('' off Windows), so a caller records the file it
     # JUDGED (Add-JudgedInputId), never one sampled by another open before or after the read
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)
+    $rc = $vlsNative::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, $rClock, $rEndSec, [ref]$b, [ref]$e, [ref]$id)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
@@ -2094,12 +2130,15 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # r19 (sol r18 B2 = pass20-A2): this read used to be a synchronous ReadAllBytes BEFORE the remaining-room check below, so a share that stopped answering here held the batch past
     # -DeadlineUtc and no child bound could interrupt it. It is bounded by the same room (Read-SpecBytesWithin, Get-SpecReadBoundSec); no answer in it is the typed
     # EXPORT_BUDGET_PREFLIGHT_TIMEOUT, which every caller turns into an exit 2 before any claim or lease.
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A3 sibling): whether THIS call's EXPORT_BUDGET_PREFLIGHT_TIMEOUT came from the spec read (whose bound's source
+    # Get-SpecReadBoundSec records in $script:SpecReadBoundByDeadline), so the -LegSet caller routes a deadline-bounded read by that bound, never by the wall clock after it
+    $script:ExportBudgetSpecReadTimedOut = $false
     try {
         if ($ExportBudgetSpecReadFault) { throw [IO.IOException]::new("EXPORT_BUDGET_SPEC_READ_FAULT seam: the process cannot access the file '$Path' because it is being used by another process") }
         $readBound = Get-SpecReadBoundSec
         $specRead = Read-SpecBytesWithin $Path $readBound ($ExportBudgetSpecReadDelaySec * 1000)
         Add-JudgedInputId $Path $specRead.identity   # r6 (pass 9 A5): the file the budget judged
-        if ($specRead.state -ceq 'TIMEOUT') { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight's read of the leg spec did not answer within $([Math]::Round([Math]::Max(0.0, $readBound), 1)) s (the time left before -DeadlineUtc, less 2 s, under a 120 s cap), so its job budget is unchecked; no claim or lease is taken on it" }
+        if ($specRead.state -ceq 'TIMEOUT') { $script:ExportBudgetSpecReadTimedOut = $true; return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight's read of the leg spec did not answer within $([Math]::Round([Math]::Max(0.0, $readBound), 1)) s (the time left before -DeadlineUtc, less 2 s, under a 120 s cap), so its job budget is unchecked; no claim or lease is taken on it" }
         if ($specRead.state -cne 'OK') { throw [IO.IOException]::new([string]$specRead.error) }
         $specBytes = [byte[]]$specRead.bytes
     } catch { return 'SPEC_READ_FAILED', "'$Path' cannot be run: the export budget preflight could not read the leg spec ($($_.Exception.Message -replace '\s+', ' ')), so its job budget is unchecked; no claim or lease is taken on it" }
@@ -2317,6 +2356,10 @@ if ($legPlanMode) {
         # DV-PLANNED-SPEC-HASH-BIND-R9-RESIDUE-1 r1 (sol r9): bytes replaced AFTER the shape read and BEFORE the budget read are refused by the budget read itself, whose message knows no
         # planner. In this -LegSet loop that refusal names the planner's hash like every other spec-changed refusal here.
         # (r2, adversary pass 1 A4: every budget-read refusal here, SPEC_READ_FAILED and the preflight timeout included, names the hash the planner judged)
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A3 sibling): a budget SPEC READ the deadline cut is the deadline's, exit 3, as the shape read above:
+        # decided by the bound that read had ($script:SpecReadBoundByDeadline), not by the wall clock re-read after it, or by no room left now. The budget child's own
+        # timeouts keep their usage refusal (exit 2).
+        if ($budgetRefusal[0] -ceq 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT' -and $script:ExportBudgetSpecReadTimedOut -and $deadline -is [datetime] -and ([bool]$script:SpecReadBoundByDeadline -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)) { Stop-PlanDeadline "DVE_LEGSET_DEADLINE the run's deadline cut the export budget read of a planned leg: $($budgetRefusal[0]) $($budgetRefusal[1]) (planned_sha256=$($e.specSha256)); nothing was claimed" }
         if ($budgetRefusal[0]) { Stop-Usage "$($budgetRefusal[0]) $($budgetRefusal[1]) (planned_sha256=$($e.specSha256))" }
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): the set planner judged THESE bytes (legId, twin, the name it reached; Get-DvLegSetPlan's specSha256), and the
         # shape and budget reads above are later reads of the same path. The bytes they judged (and every later read, the leg's own -ExpectSpecSha256 included, is bound to) must
