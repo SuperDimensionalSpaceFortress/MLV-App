@@ -600,7 +600,9 @@ if ($stop -ne 'none') { $res.exitCode = 124; $res.admission['slotContinuity'] = 
 # stoppedUtc, guardSec 10, exit 124). FAKE_LEG_STOP_WHY / FAKE_LEG_STOP_GUARD / FAKE_LEG_STOP_EXIT each put one value the writer never pairs with a stop
 if ($stop -ne 'none') {
     $res.admission['leaseStop'] = [ordered]@{ reason = $stop; why = $(if ($env:FAKE_LEG_STOP_WHY) { [string]$env:FAKE_LEG_STOP_WHY } elseif ($stop -ceq 'lease-end') { "8s left before until=$($now.ToUnixTimeSeconds() + $remain) (guard 10s)" } elseif ($stop -ceq 'demoted') { '130.5s between successful renews > 120s' } else { 'no active batch lease' })
-        stoppedUtc = $now.ToString('o'); guardSec = $(if ($env:FAKE_LEG_STOP_GUARD) { [int]$env:FAKE_LEG_STOP_GUARD } else { 10 }) }
+        stoppedUtc = $(if ($env:FAKE_LEG_STOP_UTC) { [string]$env:FAKE_LEG_STOP_UTC } else { $now.ToString('o') }); guardSec = $(if ($env:FAKE_LEG_STOP_GUARD) { [int]$env:FAKE_LEG_STOP_GUARD } else { 10 }) }
+    # r15 pass 31 (adversary-15247618.json A1, A2): FAKE_LEG_STOP_UTC publishes that raw stoppedUtc text; FAKE_LEG_HOLDER_PID the admission's holderPid (the wrapper pid)
+    if ($env:FAKE_LEG_HOLDER_PID) { $res.admission['holderPid'] = [int]$env:FAKE_LEG_HOLDER_PID }
     if ($env:FAKE_LEG_STOP_EXIT) { $res.exitCode = [int]$env:FAKE_LEG_STOP_EXIT }
 }
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-da922c67.json A4): FAKE_LEG_STOP_SHAPE=array publishes the leaseStop inside a one-element array; FAKE_LEG_LB_TOKEN puts
@@ -2682,7 +2684,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         fm = re.match(r"pre-launch holder-lost: pre-launch lease renew rc=-?[0-9]+ did not return this lease's active flag \(slot (-?[0-9]+), pid (-?[0-9]+)\): out=\[", why) if isinstance(why, str) else None
         if fm and "slot" not in kw and "held" not in kw:
             kw = {**kw, "slot": int(fm.group(1)), "held": f"{fm.group(1)}:{fm.group(2)}"}
-        return json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": reason, "why": why,
+        # r15 pass 31 (adversary-15247618.json A4): a line naming its opener is an opened batch's, written from its active lease: it carries slot and held unless a row
+        # gives its own
+        if "openedBy" in kw and "slot" not in kw and "held" not in kw:
+            kw = {**kw, "slot": 1, "held": "1:4242"}
+        # r15 pass 31 (adversary-15247618.json A3): the lease's label as the agent writes it (its only lease label, $script:QuietLeaseLabel), which a start failure names
+        return json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "label": "quiet-lease mlv", "endReason": reason, "why": why,
                            "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", "untilEpoch": 1797318360, **pub, **kw})
 
     def test_foreign_job_admit_r6_adv12_a1_a_replacement_lease_stop_with_no_receipt_never_types_this_lease(self) -> None:
@@ -2892,7 +2899,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # active, the renew that did not complete, the renew that did not return this lease's flag
         pre = (r"pre-launch holder-lost: (quiet lease wrapper pid=(?P<pid>-?[0-9]+) exited: lease request exited rc=(?P<rc>-?[0-9]+) after it was active: [^\n]*"
                r"|pre-launch lease renew: (did not return within (?P<timeout>-?[0-9]+) s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)"
-               r"|heavy-slot\.py lease renew --label [\s\S]* failed to start: [\s\S]*)"
+               r"|heavy-slot\.py lease renew --label quiet\-lease\ mlv failed to start: [\s\S]*)"   # r15 pass 31 A3: the line's own label (_r6_line's)
                r"|pre-launch lease renew rc=(?P<rc2>-?[0-9]+) did not return this lease's active flag \(slot (?P<slot>-?[0-9]+), pid (?P<pid2>-?[0-9]+)\): out=\[[\s\S]*\] err=\[[\s\S]*\])")
         jnc = (r"cancel file present after admission, before launch|the close job of lease batch " + re.escape(tok) + r" is queued after admission, before launch"
                r"|not-after passed (after admission, before launch|at the last check before launch)"
@@ -3749,7 +3756,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # that is not one string). r9 dropped the unusable stop, so the leg read as on this lease and was COUNTED (the base had enumerated the array into "demoted" and kept
         # it uncounted). An unusable stop now takes the leg off this lease: its own receipt (absent here) or LEASE_LOST, never counted. Controls: the same stop as one
         # object keeps LEASE_DEMOTED; no stop at all with slotContinuity absent stays counted.
-        cases = [("array", "1", "LEASE_LOST", 0), ("reasonarray", "1", "LEASE_LOST", 0), ("object", "1", "LEASE_DEMOTED", 0)]
+        # r15 pass 31 (adversary-15247618.json A1): the agent writes every stop with slotContinuity "lost", so the usable-stop control keeps it (a stop with none is no
+        # writer's stop: unusable, LEASE_LOST, as the array shapes)
+        cases = [("array", "1", "LEASE_LOST", 0), ("reasonarray", "1", "LEASE_LOST", 0), ("object", "", "LEASE_DEMOTED", 0), ("object", "1", "LEASE_LOST", 0)]
         for shape, nocont, want, counted in cases:
             with self.subTest(shape=shape):
                 self.setUp()
@@ -3762,11 +3771,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # adversary-e4237b5d.json A3: the leg's result names this batch's lease and token, omits slotContinuity, and publishes "leaseStop": null. The agent writes that member
         # only when it stopped the job (Invoke-QueuedJob's Add-Member after Get-LeaseBatchJobStop), so a PRESENT member that is no stop object is an unusable stop, as an
         # array is (pass 21 A1). r10 read null as absent: the leg was on this lease and COUNTED. Control: the same stop as one object keeps LEASE_DEMOTED, uncounted.
-        cases = [("null", "LEASE_LOST", 0), ("object", "LEASE_DEMOTED", 0)]
-        for shape, want, counted in cases:
+        # r15 pass 31 (adversary-15247618.json A1): the usable-stop control keeps the writer's slotContinuity "lost"
+        cases = [("null", "LEASE_LOST", 0, "1"), ("object", "LEASE_DEMOTED", 0, "")]
+        for shape, want, counted, nocont in cases:
             with self.subTest(shape=shape):
                 self.setUp()
-                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_STOP_SHAPE=shape, FAKE_LEG_NO_CONTINUITY="1", FAKE_LEG_OUTCOMES="PASS")
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_STOP_SHAPE=shape, FAKE_LEG_NO_CONTINUITY=nocont, FAKE_LEG_OUTCOMES="PASS")
                 b1 = self.batches()[0]
                 self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, counted), (b1, r.stdout[-2000:], r.stderr[-2000:]))
 
@@ -4595,7 +4605,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         why = m.group(1)
         return (why == "did not return within 30 s" or re.fullmatch(r"python not found \([\s\S]*\)", why) is not None
                 or re.fullmatch(r"heavy-slot\.py not found \([\s\S]*\)", why) is not None
-                or re.fullmatch(r"heavy-slot\.py lease release --label [\s\S]* failed to start: [\s\S]*", why) is not None)
+                # r15 pass 31 (adversary-15247618.json A3): the label is the line's own ("quiet-lease mlv", _r6_line's), never any text
+                or re.fullmatch(r"heavy-slot\.py lease release --label quiet-lease mlv failed to start: [\s\S]*", why) is not None)
 
     def test_foreign_job_admit_r15_adv30_a1_a_not_done_release_is_a_why_stop_quiet_lease_writes(self) -> None:
         # adversary-f3ceeda6.json A1: releaseRc "not-done (did not return within 31 s)" passed the generic "not-done (<any>)" rule, so an other-job line no writer can produce
@@ -4612,7 +4623,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                   "not-done ()", "not-done", "not-done (python not found (C:\\py\\python.exe))", "not-done (python not found at its checked path (C:\\py); no PATH search)",
                   "not-done (heavy-slot.py not found (C:\\hs\\heavy-slot.py))", "not-done (heavy-slot.py lease release --label mlv-quiet failed to start: denied)",
                   "not-done (heavy-slot.py lease release --label x failed to start: boom (after the process started; postStartStop=stopped))",
-                  "not-done (heavy-slot.py lease renew --label x failed to start: boom)", "not-done (heavy-slot.py  failed to start: boom)", "Not-done (did not return within 30 s)"]
+                  "not-done (heavy-slot.py lease renew --label x failed to start: boom)", "not-done (heavy-slot.py  failed to start: boom)", "Not-done (did not return within 30 s)",
+                  # r15 pass 31 (adversary-15247618.json A3): the line's own label is admitted, another is not
+                  "not-done (heavy-slot.py lease release --label quiet-lease mlv failed to start: denied)",
+                  "not-done (heavy-slot.py lease release --label quiet-lease mlv failed to start: boom (after the process started; postStartStop=stopped))",
+                  "not-done (heavy-slot.py lease release --label quiet-lease mlvx failed to start: denied)"]
         files = {f"t{i:03d}": [ln(*oj, slot=1, held="1:123", releaseRc=t, wrapperRc="still-running"), genuine] for i, t in enumerate(texts)}
         got = self._r12_scan_classes(files)
         want = {f"t{i:03d}": ("FOREIGN_JOB_IN_LEASE" if self._r15_not_done_oracle(t) else "LEASE_AGENT_ENDED") for i, t in enumerate(texts)}
@@ -4654,6 +4669,58 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", **extra)
                 b1 = self.batches()[0]
                 self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r15_adv31_a1_a2_a_leg_stop_agrees_with_its_admission_and_its_stamp_is_the_agents_text(self) -> None:
+        # adversary-15247618.json A1: a stop whose lease-end until= is not the admission's untilEpoch, whose lease-lost wrapper pid is not the admission's holderPid, or that
+        # sits beside slotContinuity other than "lost", is no stop the agent writes beside that admission, yet it outranked this lease's other-job receipt. A2: a stoppedUtc
+        # of "2026-12-19T12:00:00", "+00:99" or "/Date(ms)/" was accepted as the DateTime ConvertFrom-Json made of it; it is read from the result's text. Each is unusable:
+        # this lease's receipt types the end. Controls: the writer's lease-end (until = untilEpoch) and lease-lost (pid = holderPid) keep their class.
+        cases = [
+            ("a1_until_other", "lease-end", {"FAKE_LEG_STOP_WHY": "1s left before until=1797685800 (guard 10s)"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a1_pid_other", "lease-lost", {"FAKE_LEG_STOP_WHY": "lease wrapper pid=456 exited rc=1", "FAKE_LEG_HOLDER_PID": "123"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a1_pid_no_holder", "lease-lost", {"FAKE_LEG_STOP_WHY": "lease wrapper pid=456 exited rc=1"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a1_continuity_absent", "lease-end", {"FAKE_LEG_NO_CONTINUITY": "1"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a2_zoneless", "demoted", {"FAKE_LEG_STOP_UTC": "2026-12-19T12:00:00"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a2_bad_offset", "demoted", {"FAKE_LEG_STOP_UTC": "2026-12-19T12:00:00+00:99"}, "FOREIGN_JOB_IN_LEASE"),
+            ("a2_ms_date", "demoted", {"FAKE_LEG_STOP_UTC": "/Date(1797681600000)/"}, "FOREIGN_JOB_IN_LEASE"),
+            ("ok_a1_lease_end", "lease-end", {}, "LEASE_EXPIRED"),
+            ("ok_a1_pid_holder", "lease-lost", {"FAKE_LEG_STOP_WHY": "lease wrapper pid=123 exited rc=1", "FAKE_LEG_HOLDER_PID": "123"}, "LEASE_LOST"),
+            ("ok_a2_utc", "demoted", {"FAKE_LEG_STOP_UTC": "2026-12-19T12:00:00.0000000Z"}, "LEASE_DEMOTED"),
+        ]
+        for name, stop, extra, want in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS=stop, FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", **extra)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r15_adv31_a3_a4_a_start_failure_names_the_lines_label_and_an_opened_batch_names_its_holder(self) -> None:
+        # adversary-15247618.json A3: "heavy-slot.py lease release --label x failed to start" (releaseRc) and the pre-launch renew's "--label x" sibling (job-not-completed)
+        # passed, though the agent's only label is the lease's own, which the line publishes (label). A4: a line naming its opener with slot and held both null claimed a
+        # confirmed release of an opened batch with no active object. Each first line is no evidence, so the genuine closed line after it answers. Controls: the line's own
+        # label, and an opened batch with its holder, stay evidence.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        own = f"leg-lb{tok}"
+        genuine = ln("closed", f"job=lease-batch-close-20261219T120500Z-lb{tok}", slot=1, held="1:123")
+        oj = ("other-job", "job=render-fresh")
+        renew = "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py lease renew --label {} failed to start: denied"
+        rows = {
+            "a3_release_label_x": ln(*oj, slot=1, held="1:123", releaseRc="not-done (heavy-slot.py lease release --label x failed to start: denied)", wrapperRc="still-running"),
+            "a3_renew_label_x": ln("job-not-completed", renew.format("x"), slot=1, held="1:123"),
+            "a3_release_no_label": ln(*oj, slot=1, held="1:123", releaseRc="not-done (heavy-slot.py lease release --label quiet-lease mlv failed to start: denied)", wrapperRc="still-running", label=None),
+            "a4_opened_null_holder": ln(*oj, leaseId=f"{own}.111111111111", openedBy=own, slot=None, held=None),
+            "ok_a3_release_own_label": ln(*oj, slot=1, held="1:123", releaseRc="not-done (heavy-slot.py lease release --label quiet-lease mlv failed to start: denied)", wrapperRc="still-running"),
+            "ok_a3_renew_own_label": ln("job-not-completed", renew.format("quiet-lease mlv"), slot=1, held="1:123"),
+            "ok_a4_opened_with_holder": ln(*oj, leaseId=f"{own}.111111111111", openedBy=own, slot=1, held="1:123"),
+        }
+        want = {"a3_release_label_x": "LEASE_AGENT_ENDED", "a3_renew_label_x": "LEASE_AGENT_ENDED", "a3_release_no_label": "LEASE_AGENT_ENDED", "a4_opened_null_holder": "LEASE_AGENT_ENDED",
+                "ok_a3_release_own_label": "FOREIGN_JOB_IN_LEASE", "ok_a3_renew_own_label": "LEASE_AGENT_ENDED", "ok_a4_opened_with_holder": "FOREIGN_JOB_IN_LEASE"}
+        # the renew rows are job-not-completed (LEASE_AGENT_ENDED either way): their first line must be the one that answers or not, so the closed line's why is checked too
+        files = {k: [v, genuine] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), want)
+        first = {k: v for k, v in rows.items() if k in ("a3_renew_label_x", "ok_a3_renew_own_label")}
+        self.assertEqual(self._r6_classes(first), {"a3_renew_label_x": None, "ok_a3_renew_own_label": "LEASE_AGENT_ENDED"})
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
@@ -4816,7 +4883,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "ok_prelaunch_timeout": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: did not return within 30 s"),
             "ok_prelaunch_python": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: python not found (C:\\py (x)\\python.exe)"),
             "ok_prelaunch_script": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py not found (C:\\hs\\heavy-slot.py)"),
-            "ok_prelaunch_start": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py lease renew --label mlv-agent x failed to start: Access is denied. (after the process started; postStartStop=stopped)"),
+            "ok_prelaunch_start": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py lease renew --label quiet-lease mlv failed to start: Access is denied. (after the process started; postStartStop=stopped)"),
             "ok_prelaunch_flag": ln("job-not-completed", "pre-launch holder-lost: pre-launch lease renew rc=2 did not return this lease's active flag (slot 1, pid 4242): out=[{\"state\": \"ended\"}] err=[a\r\nb]", slot=1, held="1:4242"),
             # A4: the adversary's input, and the receipt's own until
             "a4_other_epoch": ln("job-stopped-lease-end", f"{own} 0s left before until=1797318360 (guard 10s)", untilEpoch=1797319000),
