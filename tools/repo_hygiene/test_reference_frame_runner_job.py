@@ -374,7 +374,9 @@ class GeneratorTests(_GeneratorCase):
                  ("a2-0387711e-requires-version", "#Requires -Version 99.0" + newline + gate_text, True),
                  ("a2-using-namespace", "using namespace System.Text" + newline + gate_text, True),
                  ("a2-class", gate_text + newline + "class GateHelper { [int]$Value }" + newline, True),
-                 ("control-a2-leading-comment", "# a leading comment, no directive" + newline + gate_text, False))
+                 ("control-a2-leading-comment", "# a leading comment, no directive" + newline + gate_text, False),
+                 # r16, adversary r16 pass A1 on 49b39df0, its own input: a top-level return before the guard is declared
+                 ("a1-49b39df0-top-level-return", "return" + newline + gate_text, True))
         for label, gate, refused in cases:
             with self.subTest(label=label):
                 self.assertNotEqual(gate, gate_text, f"{label}: mutation anchor vanished")
@@ -1962,13 +1964,28 @@ class GeneratorTests(_GeneratorCase):
             # adversary r11 pass-2 A5 on 15fb5be1, its own input: the genuine 'off' record given to an 'on' request, object.gpuPlaybackRecon set to on
             # and GPU_PLAYBACK_RECON=on inserted before JOB= in the RESULT line; the job bytes (which assign the recon 'off') left genuine
             "      'recon-on-object-and-line' { $r['object']['gpuPlaybackRecon'] = 'on'; $r['line'] = $r['line'].Replace(' JOB=', ' GPU_PLAYBACK_RECON=on JOB=') }\n"
+            # r16, adversary r16 pass A2 on 49b39df0, its own input and its class: a second write of a bound name inserted after the job's column-0
+            # '$Seconds = 60' line, the job bytes and jobSha256 updated to match, everything else genuine. A leading space, another letter case, a scope
+            # prefix, a type constraint, a compound operator or ++ each escaped a prefix match, and the job then passed 30 under the 60-second identity.
+            "      { $_ -like 'job-second-write-*' } {\n"
+            "        $insert = @{ 'job-second-write-leading-space' = ' $Seconds = 30'; 'job-second-write-lower-case' = '$seconds = 30'; 'job-second-write-script-scope' = '$script:Seconds = 30';\n"
+            "                     'job-second-write-typed' = '[int]$Seconds = 30'; 'job-second-write-compound' = '$Seconds -= 30'; 'job-second-write-increment' = '$Seconds++';\n"
+            "                     'job-second-write-multiple' = '$unused, $Seconds = 1, 30'; 'job-second-write-foreach' = 'foreach ($Seconds in @(30)) { }' }[$mutation]\n"
+            "        $text = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$r['jobBytes']))\n"
+            "        $anchor = [regex]::Match($text, '(?m)^\\$Seconds = 60\\r?\\n')\n"
+            "        if (-not $anchor.Success) { throw 'mutation anchor vanished' }\n"
+            "        $text = $text.Insert($anchor.Index + $anchor.Length, $insert + \"`r`n\")\n"
+            "        $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text)\n"
+            "        $r['jobBytes'] = [Convert]::ToBase64String($bytes); $r['jobSha256'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()\n"
+            "      }\n"
             "    }\n"
             "    'REFERENCE_FRAME_CHILD_EMITTED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $r -Compress -Depth 6)))\n"
             "  } else { $line }\n"
             "}\n"
             "exit 0\n", encoding="utf-8")
         for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other", "start-frame-negative", "bundle-digest-text", "bundle-digest-hex",
-                         "recon-on-object-and-line"):
+                         "recon-on-object-and-line", "job-second-write-leading-space", "job-second-write-lower-case", "job-second-write-script-scope",
+                         "job-second-write-typed", "job-second-write-compound", "job-second-write-increment", "job-second-write-multiple", "job-second-write-foreach"):
             with self.subTest(label=f"adversary-r10-A3-{mutation}"):
                 original = generator.read_bytes()
                 out = self.tmp / f"mutated-record-{mutation}.job.ps1"
@@ -4979,6 +4996,21 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                     ("class-of-an-unknown-type", "class GateHelper { [NoSuchTypeAnywhere]$Value }\n" + guard),
                     ("class", "class GateHelper { [int]$Value }\n" + guard),
                     ("plain-comment", "# Requires -Version 99.0 (prose, not a directive)\n" + guard),
+                    # r16, adversary r16 pass A1 on 49b39df0 (and r15 pass A3 on 600d8ea2), its own input and its class: top-level code that stops the load
+                    ("adversary-r16-A1-top-level-return", "return\n" + guard),
+                    ("top-level-return-in-a-block", "if ($true) { return }\n" + guard),
+                    ("top-level-throw-after-the-guard", guard + "throw 'gate script stops here'\n"),
+                    ("top-level-exit", "exit 3\n" + guard),
+                    ("top-level-break", "break\n" + guard),
+                    ("top-level-divide-by-zero", "$script:GateRatio = 1 / 0\n" + guard),
+                    ("top-level-command", "Write-Output 'loaded'\n" + guard),
+                    ("top-level-remove-guard", guard + "Remove-Item function:Test-GuiSmokeParentEnvironment\n"),
+                    ("top-level-read-only-variable", "$script:PID = 1\n" + guard),
+                    ("top-level-environment-write", "$env:MLVAPP_GATE_LOADED = '1'\n" + guard),
+                    ("top-level-trap", "trap { continue }\n" + guard),
+                    ("top-level-string-minus-number", "$script:GateValue = 'a' - 1\n" + guard),
+                    ("constants-as-the-committed-script-writes-them", "$script:GateFloor = 20.0\n$script:GateLowest = $script:GateFloor\n$script:GateFraction = 1.0 / 30.0\n"
+                     "$script:GateExtension = '.' + 'MLV'\n$script:GateNames = @('A', 'B')\n$script:GatePolicy = @{\n    'h' = 'allow'; 'help' = 'allow'\n}\n" + guard),
                     ("committed", (ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1").read_bytes().decode("utf-8"))]
         payloads = [{"b64": base64.b64encode(text.encode("utf-8")).decode("ascii")} for _, text in scripts]
         functions = "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters,Test-ReferenceFrameParentEnvironmentGuard"
@@ -4991,7 +5023,7 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         # not vacuous: the oracle loads the ordinary forms and the check admits them, and the oracle refuses some generated scripts
         verdicts = {label: (c["ok"], b["bound"]) for (label, _), c, b in zip(scripts, checked, loaded)}
         for label in ("param-block environment", "param-block environment = $null", "param-block environment = @{}", "function-form environment = $null",
-                      "plain-comment", "committed"):
+                      "plain-comment", "committed", "constants-as-the-committed-script-writes-them"):
             with self.subTest(control=label):
                 self.assertEqual(verdicts[label], (True, True), f"{label}: a gate script the job loads and calls was refused (or the oracle could not load it)")
         self.assertGreater(sum(1 for b in loaded if not b["bound"]), 10, "the oracle refused almost nothing: it cannot tell the check's mistakes")
