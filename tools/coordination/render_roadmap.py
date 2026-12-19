@@ -688,12 +688,31 @@ def _name_problem(path: Path) -> str:
     return ""
 
 
+_WIN32_DEVICES = frozenset(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] + ["%s%s" % (p, d) for p in ("COM", "LPT")
+                                                                                 for d in "123456789¹²³"])
+
+
 def _reserved(path: Path) -> bool:
     """True on Windows when a name in `path` is one Win32 reads as another file or as a device (r6 pass 8 A4, A5): 'roadmap.md.' and
-    'roadmap.md ' are roadmap.md, and 'NUL.md' is the NUL device. os.path.isreserved (Python 3.13+) holds the Win32 rules; no
-    roadmap's name is any of these. Elsewhere, and on an older Python, nothing is reserved here (_target_problem still refuses a device)."""
-    isreserved = getattr(os.path, "isreserved", None)
-    return os.name == "nt" and isreserved is not None and isreserved(str(path))
+    'roadmap.md ' are roadmap.md, and 'NUL.md' is the NUL device; no roadmap's name is any of these. The rules are the ones
+    os.path.isreserved holds (Python 3.13+), written out so that Python 3.12 applies them too (r6 pass 9 A5). Only the names that survive
+    lexical reduction count (r6 pass 9 A4: 'docs\\discard.\\..\\roadmap.md' is docs\\roadmap.md). Elsewhere nothing is reserved here."""
+    if os.name != "nt":
+        return False
+    text = os.path.normpath(str(path))
+    for prefix in ("\\\\?\\UNC\\", "\\\\?\\"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+            break
+    rest = text[len(os.path.splitdrive(text)[0]):]
+    for name in rest.replace("/", "\\").split("\\"):
+        if not name or name in (".", ".."):
+            continue
+        if name[-1] in ". " or set('"*<>?|').intersection(name):
+            return True
+        if name.partition(".")[0].rstrip(" ").upper() in _WIN32_DEVICES:
+            return True
+    return False
 
 
 def _prefix_problem(resolved: Path) -> str:
@@ -832,18 +851,25 @@ def _write_all(files: list, queue: "Path | None" = None) -> None:
         held = signal.signal(signal.SIGINT, lambda _signum, _frame: deferred.append(KeyboardInterrupt()))
     except (ValueError, OSError, AttributeError):   # not the main thread: nothing to hold
         held = None
+    left = False
     try:
-        _write_held(files, deferred, queue)
+        left = _write_held(files, deferred, queue)
+    except SystemExit:   # (r6 pass 9 A2) _die printed the state; a held Ctrl+C still wins over its exit 2, as it does everywhere else
+        if not deferred:
+            raise
+        left = True
     finally:
         if held is not None:
             signal.signal(signal.SIGINT, held)
     if deferred:
-        print("render_roadmap: interrupted; every output was written in full or restored before stopping", file=sys.stderr)
+        print("render_roadmap: interrupted; " + ("not every output is confirmed written in full or restored (see the line above)" if left
+              else "every output was written in full or restored before stopping"), file=sys.stderr)
         raise deferred[0]
 
 
-def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> None:
-    """_write_all's body, run while SIGINT is held (`deferred` collects the held interrupts)."""
+def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> bool:
+    """_write_all's body, run while SIGINT is held (`deferred` collects the held interrupts). Returns True when, under a held interrupt,
+    the rollback left a file CHANGED or UNVERIFIED (so _write_all does not claim every output was restored)."""
     names = ", ".join(str(shown) for shown, _r, _t in files)
     targets = [(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
     old = []
@@ -911,7 +937,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
             raise interrupts[0]
         if deferred:   # a held Ctrl+C: the message first, then _write_all raises it
             print("render_roadmap: " + message, file=sys.stderr)
-            return
+            return bool(changed or unverified)
         _die(message)
     for (target, data), (shown, _r, _t) in zip(targets, files):
         state = _compare(target, data)
@@ -920,6 +946,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
                  % shown)
         if state != "same":
             _die("%s changed after this run wrote it (another writer?), so the pair on disk may not be one render; re-run" % shown)
+    return False
 
 
 def _pointed_companion(main_resolved: Path, check: bool = False) -> "Path | None":

@@ -3010,6 +3010,90 @@ class ParkedSplitTests(unittest.TestCase):
                 self.assertNotIn("Traceback", err)
         self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
 
+    def test_r6_pass9_a4_a_cancelled_segment_is_not_checked_and_a5_the_rules_hold_without_isreserved(self) -> None:
+        """r6 pass 9 A4: 'docs\\discard.\\..\\roadmap.md' names docs\\roadmap.md, but the reserved check scanned the cancelled segment and
+        refused it. A5: on Python 3.12 (no os.path.isreserved) 'roadmap.md.' passed. The check now reads the reduced path, and the Win32
+        rules are written out, so they hold with os.path.isreserved removed."""
+        if os.name != "nt":
+            self.skipTest("Windows path parsing")
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        for seg in ("discard.", "discard ", "discard"):
+            with self.subTest(seg=seg):
+                spelled = str(out.parent / seg / ".." / "roadmap.md")
+                code, err = self.cli_again_code(Path(spelled), parked, "--check")
+                self.assertEqual(code, 0, err)
+        with mock.patch.object(render_roadmap.os.path, "isreserved", None, create=True):
+            for name, flag in (("roadmap.md.", "--out"), ("NUL.md", "--parked-out")):
+                with self.subTest(no_isreserved=name):
+                    argv = (["--out", str(out.parent / name), "--parked-out", str(parked)] if flag == "--out"
+                            else ["--out", str(out), "--parked-out", str(out.parent / name)])
+                    self.assertIn("Win32 reads as another file or a device", self.refused(out.parent, *argv, "--check"))
+
+    def test_r6_pass9_a5_the_written_out_rules_match_os_path_isreserved(self) -> None:
+        """Differential check of _reserved against the stdlib oracle (os.path.isreserved, Python 3.13+) over generated names: every
+        device name with and without an extension, case and trailing-space variants, a trailing '.' or ' ', reserved characters, and plain
+        names that only look close."""
+        if os.name != "nt" or not hasattr(os.path, "isreserved"):
+            self.skipTest("needs Windows and os.path.isreserved")
+        stems = sorted(render_roadmap._WIN32_DEVICES) + ["COM0", "LPT0", "COM10", "NULL", "CONX", "roadmap", "aux_", "a", "com1x"]
+        names = set()
+        for stem in stems:
+            for variant in (stem, stem.lower(), stem.title(), stem + " ", " " + stem):
+                for tail in ("", ".md", ".md.", ".", " ", ". ", ".tar.gz", " .md"):
+                    names.add(variant + tail)
+        names |= {"a%sb.md" % c for c in '"*<>?|'} | {"roadmap.md", "roadmap-parked.md", "x..md", ".hidden", "..md"}
+        mismatched = []
+        for name in sorted(names):
+            path = "C:\\docs\\" + name
+            if render_roadmap._reserved(Path(path)) != os.path.isreserved(path):
+                mismatched.append((name, os.path.isreserved(path)))
+        self.assertGreater(len(names), 400)
+        self.assertEqual(mismatched, [])
+
+    def test_r6_pass9_a2_a_held_sigint_after_a_failed_restore_does_not_claim_every_output_was_restored(self) -> None:
+        """r6 pass 9 A2: a Ctrl+C held while the parked write failed and the main file's restore failed too printed CHANGED, then
+        'every output was written in full or restored'. And a Ctrl+C held during a read-back that could not read was lost to _die's exit
+        2. The interrupt line now says not every output is confirmed, and the held Ctrl+C is raised after _die's message."""
+        code, out, parked, err = self.run_main(self.board(10))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(12)), encoding="utf-8")
+        real_put, state = render_roadmap._put, {"n": 0}
+
+        def put(target, data):
+            state["n"] += 1
+            if state["n"] == 1:
+                return real_put(target, data)   # the main file is written
+            if state["n"] == 2:
+                signal.raise_signal(signal.SIGINT)   # Ctrl+C while the parked write fails
+            raise PermissionError("denied (test)")   # the parked write, then the main file's restore
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_put", put), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertIn("CHANGED %s" % out, err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+        self.assertNotIn("every output was written in full or restored", err.getvalue())
+        real_read, sent = Path.read_bytes, {"n": 0}
+
+        def read_bytes(self_path):
+            if self_path == parked and sent["n"] == 1:
+                sent["n"] = 2
+                signal.raise_signal(signal.SIGINT)
+                raise PermissionError("sharing violation (test)")
+            return real_read(self_path)
+
+        def put2(target, data):
+            real_put(target, data)
+            if target == parked:
+                sent["n"] = 1   # both written: the next read of the parked file is the read-back
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_put", put2), mock.patch.object(Path, "read_bytes", read_bytes), \
+                contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+            render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+        self.assertEqual(sent["n"], 2)
+        self.assertIn("cannot be read back to confirm it", err.getvalue())
+        self.assertIn("not every output is confirmed", err.getvalue())
+
     def test_r6_pass8_a6_an_unreadable_output_under_check_keeps_status_1_and_is_not_called_missing(self) -> None:
         """r6 pass 8 A6: under --check a main file that cannot be read (a handle that denies read sharing) made the bare route exit 2 and
         the explicit route say the existing file 'is missing'. Both keep the comparison status 1 and say it cannot be read."""
