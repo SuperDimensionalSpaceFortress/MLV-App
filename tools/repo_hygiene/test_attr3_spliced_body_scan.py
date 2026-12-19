@@ -5791,24 +5791,29 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         rows = {}
         def drive_row(label, codes, spelling, array):
             if array:
-                name, _, assembly = spelling.partition(",")
-                operand = f"([string]::new([{name.strip()}[],{assembly}]@({', '.join(str(c) for c in codes)}))+':Probe')"
+                name, comma, assembly = spelling.partition(",")
+                operand = f"([string]::new([{name.strip()}[]{comma}{assembly}]@({', '.join(str(c) for c in codes)}))+':Probe')"
             else:
                 operand = "(" + "+".join(f"([{spelling}]{c})" for c in codes) + "+':Probe')"
             spelled = "".join(chr(c) for c in codes)
-            want = ["unproven-binding"] if spelled.lower() == "function" else []
+            # r19 pass 1 A5: an assembly-qualified type may name ANOTHER assembly's type of that name, so its cast is a character the
+            # scan cannot read: it may spell anything (fail closed). The exact oracle decides the unqualified spellings.
+            qualified = "," in spelling
+            want = ["unproven-binding"] if qualified or spelled.lower() == "function" else []
             rows[label] = (f"Get-Item -LiteralPath {operand} -ErrorAction SilentlyContinue\n", want)
         word = [ord(ch) for ch in "function"]
         drive_row("verbatim", word, "System.Char, System.Private.CoreLib", False)
-        for k, spelling in enumerate(self.R19_CHAR_SPELLINGS):
+        for k, spelling in enumerate(self.R19_CHAR_SPELLINGS + ("char", "System.Char", "Char")):
             drive_row(f"spelling-{k}", word, spelling, False)
             drive_row(f"array-{k}", word, spelling, True)
             upper = [ord(ch) if rng.random() < 0.5 else ord(ch.upper()) for ch in "function"]
             drive_row(f"mixed-case-{k}", upper, spelling, False)
             other = list(word)
-            other[rng.randrange(len(other))] = ord(rng.choice("gqxz"))
+            # Not the 'o' (index 6): ':Probe' holds one, and the array census counts letters in any order (an -f may reorder them).
+            other[rng.choice([0, 1, 2, 3, 4, 5, 7])] = ord(rng.choice("gqxz"))
             drive_row(f"other-word-{k}", other, spelling, False)
-        drive_row("control-gunction", [ord(ch) for ch in "gunction"], "System.Char, System.Private.CoreLib", False)
+        drive_row("control-gunction", [ord(ch) for ch in "gunction"], "System.Char", False)
+        drive_row("qualified-gunction", [ord(ch) for ch in "gunction"], "System.Char, System.Private.CoreLib", False)
         for label, (body, want) in list(rows.items()):
             if label.startswith("array-"):
                 self.assertIn("[]", body, label)
@@ -5922,6 +5927,122 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                        "ParseFile((Register-ScannedInput $Path), [ref]$tokens, [ref]$errors)",
                        "Register-CallPathBinding ([string]$site.bind.path) $physical",
                        "Assert-ScanInputsUnchanged\nAssert-ModuleBytesUnchanged $modulePhysicalPaths\n$verdict = [ordered]@{"):
+            self.assertIn(needle, text)
+
+    def test_r19p1_a1_an_input_is_held_from_its_first_read_to_the_verdict(self) -> None:
+        """r19 adversary pass 1 A1: a check at the end cannot see an edit saved after it (while another module is checked) or an edit
+        undone before it (the text scanned was never hashed). Every input the scan reads is now opened when it is first read and HELD,
+        read sharing only, until the verdict is written, and its hash is taken from that handle: no writer can change it in between.
+        Rows: a write and a replace-by-rename of a registered input are refused while it is held; after the handles are released the
+        write succeeds (control). The module loop holds each module the same way, and the release follows the verdict."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r19p1-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            source, other = td / "src.ps1", td / "other.ps1"
+            script = self.scanner_function_script(["Get-ScannedInputHash", "Register-ScannedInput", "Close-ScannedInputs"]) + (
+                f"$src = '{source}'; $other = '{other}'\n"
+                "[IO.File]::WriteAllText($src, \"Get-Date`n\"); [IO.File]::WriteAllText($other, \"Get-Culture`n\")\n"
+                "$script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "$script:heldInputs = [System.Collections.Generic.List[object]]::new()\n"
+                "$null = Register-ScannedInput $src\n"
+                "$out = [ordered]@{ text = [IO.File]::ReadAllText($src) }\n"
+                "try { [IO.File]::WriteAllText($src, \"Get-Culture`n\"); $out.write = 'written' } catch { $out.write = 'refused' }\n"
+                "try { [IO.File]::Move($other, $src, $true); $out.rename = 'replaced' } catch { $out.rename = 'refused' }\n"
+                "Close-ScannedInputs\n"
+                "try { [IO.File]::WriteAllText($src, \"Get-Culture`n\"); $out.after = 'written' } catch { $out.after = 'refused' }\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r19p1-a1p-"))
+        self.assertEqual(got, {"text": "Get-Date\n", "write": "refused", "rename": "refused", "after": "written"})
+        text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("$verdict | ConvertTo-Json -Depth 6\nClose-ScannedInputs\n", text)
+        self.assertIn("$heldModule = Register-ScannedInput $physical\n", text)
+
+    def test_r19p1_a2_every_module_spelling_must_open_its_file_at_the_end(self) -> None:
+        """r19 adversary pass 1 A2 verbatim shape: -ModulePath C:\\fixture\\Current\\Probe.psm1 where Current is a junction to A; after the
+        module read, Current is retargeted to B (the same Probe returning 8). The end check re-read A by its physical path, which still
+        matched. Each -ModulePath spelling (a deduplicated second spelling and template-only mode too) is now bound to the file it opened
+        (Register-CallPathBinding) and re-resolved at the end. Row: the retarget is refused. Control: no retarget."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r19p1-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            for leaf, value in (("A", 7), ("B", 8)):
+                (td / leaf).mkdir()
+                (td / leaf / "Probe.psm1").write_text(f"function Probe {{\n    {value}\n}}\n", encoding="utf-8")
+            script = self.scanner_function_script(["Assert-ScanInputsUnchanged", "Get-ScannedInputHash", "Register-CallPathBinding", "Get-PhysicalPath",
+                                                   "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
+                f"$dir = '{td}'\n"
+                "$out = [ordered]@{}\n"
+                "foreach ($row in @('control', 'retarget')) {\n"
+                "  $cur = Join-Path $dir \"Current-$row\"\n"
+                "  $null = New-Item -ItemType Junction -Path $cur -Target (Join-Path $dir 'A')\n"
+                "  $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $spelled = Join-Path $cur 'Probe.psm1'\n"
+                "  Register-CallPathBinding $spelled (Get-PhysicalPath $spelled)\n"
+                "  if ($row -eq 'retarget') { [IO.Directory]::Delete($cur); $null = New-Item -ItemType Junction -Path $cur -Target (Join-Path $dir 'B') }\n"
+                "  try { Assert-ScanInputsUnchanged; $out[$row] = 'kept' } catch { $out[$row] = 'threw' }\n"
+                "}\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r19p1-a2p-"))
+        self.assertEqual(got, {"control": "kept", "retarget": "threw"})
+        text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("Register-CallPathBinding $moduleSpelling $physical\n", text)
+
+    def test_r19p1_a3_s2_reads_the_definition_in_force_after_an_import(self) -> None:
+        """r19 adversary pass 1 A3 verbatim: `function LocalProbe { 3 }; Import-Module Microsoft.PowerShell.Utility; function LocalProbe { 7 }`
+        then `Take ${function:LocalProbe}`. The read takes the LAST definition before it (the one in force), which the import precedes; the
+        first one was compared and S2 refused. Recipient variant: Take defined before and after the import. Controls: the only definition
+        before the import is still refused (r18 pass 2 A1), and a definition after the read does not count."""
+        rows = {
+            "verbatim": ("function LocalProbe { 3 }\nImport-Module Microsoft.PowerShell.Utility\nfunction LocalProbe { 7 }\n"
+                         "function Take { param($b) [void]$b }\nTake ${function:LocalProbe}\n", []),
+            "recipient": ("function Take { param($b) [void]$b }\nImport-Module Microsoft.PowerShell.Utility\nfunction LocalProbe { 7 }\n"
+                          "function Take { param($b) [void]$b }\nTake ${function:LocalProbe}\n", []),
+            "control-import-after": ("function LocalProbe { 7 }\nfunction Take { param($b) [void]$b }\nImport-Module 'C:\\fixture\\Extractor.psm1' -Force\n"
+                                     "Take ${function:LocalProbe}\n", ["unproven-binding"]),
+            "control-later-definition": ("function LocalProbe { 3 }\nImport-Module 'C:\\fixture\\Extractor.psm1' -Force\nfunction Take { param($b) [void]$b }\n"
+                                         "Take ${function:LocalProbe}\nfunction LocalProbe { 7 }\n", ["unproven-binding"]),
+        }
+        self.assert_rows(rows, "attr3-r19p1-a3-")
+
+    def test_r19p1_a4_an_oversized_imported_wildcard_list_is_not_copied_per_tree(self) -> None:
+        """r19 adversary pass 1 A4 (TB-01 scaling, counts at n, 2n, 4n): the r12c fixture (one module, n `[Alias('Review*')]` targets, n
+        sources). Get-AliasContext copied the imported wildcard list into a new array for every tree, and the module alias pass and the
+        module prefix census copied it per module, before the size refusal, uncounted. The list is now passed as the one shared object,
+        every enumeration of it is charged to aliasWork, and a tree that already has a problem does not enumerate it."""
+        def build(run_dir, size):
+            module = standard_extractor_module(["Probe"]) + "".join(f"function ReviewTarget{i:04d} {{ [Alias('Review*')] param() 7 }}\n" for i in range(size))
+            (run_dir / "Extractor.psm1").write_text(module, encoding="utf-8")
+            for i in range(max(size, 1)):
+                (run_dir / f"s{i:03d}.ps1").write_text(self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / f"s{i:03d}.ps1" for i in range(max(size, 1))]
+        text = SCANNER.read_text(encoding="utf-8")
+        for copy in ("@($script:importedAliases.wildcard)", "$wildcard = @(if ($Imported) { $script:importedAliases.wildcard })"):
+            self.assertNotIn(copy, text)
+        self.assert_linear({"r19p1-a4-imported-wildcard-copies": (build, ("aliasWork",))})
+
+    def test_r19p1_a5_an_assembly_qualified_type_is_never_an_allowlisted_one(self) -> None:
+        """r19 adversary pass 1 A5 verbatim: `$null = [System.Collections.Specialized.OrderedDictionary, System.Collections.Specialized]::new()`.
+        The base refused it (R4: the assembly-qualified name is not the allowlisted one), and r19 stripped the assembly for EVERY type
+        comparison, so it matched the allowlist. An assembly-qualified spelling may name another assembly's type of that name: it is
+        stripped only where the scan REFUSES (script block, [ref], session types, the [char] census), never where it allows or folds.
+        Siblings: the [string] look-through, the 'constructed:' origin and a [bool] discard. Control: the unqualified constructor."""
+        cases = {
+            "verbatim": "$null = [System.Collections.Specialized.OrderedDictionary, System.Collections.Specialized]::new()\n",
+            "control": "$null = [System.Collections.Specialized.OrderedDictionary]::new()\n",
+        }
+        got = {}
+        with tempfile.TemporaryDirectory(prefix="attr3-r19p1-a5-") as tmp:
+            td = _long_path(Path(tmp))
+            for label, line in cases.items():
+                template = td / f"{label}.ps1"
+                template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + line, encoding="utf-8")
+            result = run_scan(templates=[td / f"{label}.ps1" for label in cases])
+            for label in cases:
+                got[label] = sorted({v["rule"] for v in result["violations"] if re.split(r"[\\/]", v["source"])[-1] == f"{label}.ps1"})
+        self.assertIn("R4", got["verbatim"], describe(result["violations"]))
+        self.assertNotIn("R4", got["control"], describe(result["violations"]))
+        text = SCANNER.read_text(encoding="utf-8")
+        for needle in ("return 'constructed:' + $node.Expression.TypeName.FullName", "$Ast.Type.TypeName.FullName -ieq 'string'",
+                       "-icontains $parent.Type.TypeName.FullName"):
             self.assertIn(needle, text)
 
 
