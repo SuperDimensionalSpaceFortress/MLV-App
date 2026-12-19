@@ -5,12 +5,15 @@ tests/console/test_focus_pixel_map_async.cpp and
 tests/console/test_download_manager.cpp, not a replacement for them: this
 script only checks source text shape (no processEvents(), no nested event
 loop, no blocking waiter; every asynchronous entry point cancels an operation
-in progress before it starts the next). It cannot prove the ordering, timeout
+in progress before it starts the next; the timeout timer and generation
+counter replace manual polling). It cannot prove the ordering, timeout
 or cancellation semantics -- that's what the C++ tests are for.
 
 PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 0d187240 A6): PR #1140 replaced the
 SyncDownloadWaiter bounded waits (isMapAvailable, downloadMap, downloadAllMaps,
 updateAllMaps) with the *Async entry points below, so the guard pins those.
+r2: merged with the PR branch's own update (4a118121), whose timer/generation
+check is kept below.
 """
 from pathlib import Path
 import re
@@ -70,6 +73,11 @@ class FocusPixelMapManagerNoProcessEventsTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(re.search(r"\b" + re.escape(name) + r"\s*\(", header))
                 self.assertIsNone(_function_body(source, name))
+
+    def test_async_timer_and_generation_used_instead_of_manual_polling(self):
+        source = FPM_CPP.read_text(encoding="utf-8")
+        self.assertIn("m_timeoutTimer", source)
+        self.assertIn("m_generation", source)
 
 
 if __name__ == "__main__":
