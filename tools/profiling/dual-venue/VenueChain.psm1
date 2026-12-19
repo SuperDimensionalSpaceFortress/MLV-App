@@ -2905,10 +2905,18 @@ function Invoke-VenueBoundedProcess {
         $utcLeftMs = { if ($utcCut.cut) { return 0.0 }; $v = 1000.0 * [double](& $utcLeftFn -DeadlineUtc $utcEndAt); if (-not ($v -gt 0.0)) { $utcCut.cut = $true; return 0.0 }; $v }.GetNewClosure()
         $endArg['UtcLeftMs'] = $utcLeftMs; $leadEndArg['UtcLeftMs'] = { [double](& $utcLeftMs) - 2000.0 }.GetNewClosure()
     }
+    # r10 (adversary-27b57bac.json A6): the snapshot helpers' ONE clock. A helper decides at its own dispatch (and through its decode) against -Clock and -BudgetMs (the absolute
+    # bound $TimeoutSec * 1000 on that clock); $callMs alone carried the stopwatch, so a wall clock stepped past -EndUtc between this call's own check and the helper's dispatch
+    # still started its 1 s CIM scan, and the kill waited for it. This clock reads the elapsed time as the larger of the stopwatch's and the bound less what is left before
+    # -EndUtc (the wall clock looked up FIRST, as at the launch gate), so what a helper sees left is the nearer of the two ends, read at its dispatch; a cutoff it sees is kept
+    # ($utcLeftMs). Without -EndUtc it reads as $callMs (the UTC remainder is infinite). An end that has passed reads 1 s PAST the bound, never at it: the helpers' checks are
+    # strict (elapsed -gt bound), so a scan that returned after -EndUtc is no scan (the typed unknown), as one that returned after -TimeoutSec is.
+    $scanBoundMs = [double]$TimeoutSec * 1000.0
+    $scanClockMs = { $u = [double](& $utcLeftMs); $e = [double](& $callMs); if (-not ($u -gt 0.0)) { return [Math]::Max([double]$e, [double]$scanBoundMs + 1000.0) }; [Math]::Max([double]$e, [double]($scanBoundMs - $u)) }.GetNewClosure()
     # r8 pass 17 (adversary-bc5acaca.json A1): with -EndUtc the cold listing (a 1 s CIM scan) is refreshed only while 3 s are left before it too, as before -TimeoutSec
     if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and [double](& $utcLeftMs) -ge 3000.0 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
         $script:VenueBaseline = $null
-        try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
+        try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs $scanBoundMs -Clock $scanClockMs } catch { $script:VenueBaseline = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
     } elseif ($TimeoutSec -lt 5 -and $null -ne $script:VenueBaselineClock -and $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30) {
         # sol r2-b A4 on ac0d5b6d: a short grant refreshes nothing, but it never reuses a listing older than 30 s either (none: an unknown tree on a timeout)
@@ -2970,8 +2978,10 @@ function Invoke-VenueBoundedProcess {
         # R2-RESIDUE-2 r1 (sol B2): the snapshot decodes its rows under -BudgetMs (what is left of the allowance at the dispatch; past it the tree is unknown), and a snapshot that came back past the bound is
         # never used, so a record dispatched in time cannot hold the kill past the deadline and then feed late evidence to the cleanup.
         # r8 (sol r7 B2): and only when it fits what is left before -EndUtc as well. r8 pass 17 (adversary-bc5acaca.json A1): with -EndUtc and the job proof no record scan runs
-        # at all (the kill's proof is the job, which never reads $tree), so no synchronous scan stands between a wall-clock step past -EndUtc and the kill
-        if (-not $exitedEarly -and -not ($jobProof -and $null -ne $EndUtc)) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(([Math]::Min([double]($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds), [double](& $utcLeftMs)) - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
+        # at all (the kill's proof is the job, which never reads $tree), so no synchronous scan stands between a wall-clock step past -EndUtc and the kill.
+        # r10 (adversary-27b57bac.json A6): without the job proof the record's helper reads $scanClockMs, so its dispatch guard (and its decode) hold the scan to -EndUtc as well, read
+        # at the dispatch, not only at the grant here; a record that came back past either end is no record
+        if (-not $exitedEarly -and -not ($jobProof -and $null -ne $EndUtc)) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(([Math]::Min([double]($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds), [double](& $utcLeftMs)) - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs $scanBoundMs -Clock $scanClockMs; if ([double](& $scanClockMs) -gt $scanBoundMs) { $tree = $null } } } catch { $tree = $null } }
     }
     # sol r2-b A2: a root seen exiting only after the call's allowance ran out is not a success: with no time left the run counts as timed out (the kill then reaches an exited root, or its tree)
     # R2-RESIDUE-2 r1 (sol B1 = key3 B1, refiled A2): ONE clock read fixes the grant (the whole milliseconds left, rounded UP, so a child due inside the allowance is waited for: the old floor polled
