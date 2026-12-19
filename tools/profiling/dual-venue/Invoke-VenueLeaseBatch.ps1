@@ -304,6 +304,9 @@ $ThermalDispatchGraceSec = 1
 $script:summaryBeforeExit = $null   # r3: set once a refusal ends a run that already has a batch receipt; the typed refusal prints the summary just before its exit 2
 # LEASE-BATCH-CLAIM-WAIT-GUARD-READ-REFUSAL-1 r3 (fable r2): a claim wait can go on past a read given up on, so a later usage stop must not wait out that stuck read, as Stop-PlanRefused does not
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("BATCH_USAGE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 2 } catch { }; exit 2 }
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 14 A3): the deadline passed while the run was still being planned (the leg-set planner's DVE_LEGSET_DEADLINE):
+# DEADLINE before every leg ran, exit 3, nothing claimed or submitted; never the usage refusal (exit 2) a malformed set gets
+function Stop-PlanDeadline([string]$Message) { [Console]::Error.WriteLine("BATCH_DEADLINE $Message"); if ($script:summaryBeforeExit) { & $script:summaryBeforeExit }; try { Complete-VenueProcess -ExitCode 3 } catch { }; exit 3 }
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json is split on commas (an entry that is itself an existing path is kept whole;
 # PWSH-FILE-ARRAY-PASSTHRU-1, test_pwsh_string_array_file_params.py).
@@ -913,9 +916,10 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
         $askUtc = Get-GuardUtcNow
         $askC2 = $gb.clock.Elapsed.TotalSeconds
         # r8 (pass 13 A2): which side of the UTC read a pause fell on is unknown, so a pause BEFORE it (already inside the UTC sample) was charged twice and a read with 4 s
-        # left was refused. A bracket wider than 0.05 s is sampled again (up to twice; the last budget-clock read opens the next bracket) and only the LAST bracket's width is
-        # charged: one pause is measured once, and a thread paused on every try is still charged its whole last pause (fail closed).
-        for ($askTry = 0; $askTry -lt 2 -and ($askC2 - $askC1) -gt 0.05; $askTry++) { $askC1 = $askC2; $askUtc = Get-GuardUtcNow; $askC2 = $gb.clock.Elapsed.TotalSeconds }
+        # left was refused. A bracket wider than 1 ms is sampled again (up to three times; the last budget-clock read opens the next bracket) and only the LAST bracket's width
+        # is charged: one pause is measured once, and a thread paused on every try is still charged its whole last pause (fail closed).
+        # (r8 adversary pass 14 A1: the threshold is 1 ms, not 50: a 40 ms pause before the UTC read skipped the re-sample and refused 15 ms of valid room)
+        for ($askTry = 0; $askTry -lt 3 -and ($askC2 - $askC1) -gt 0.001; $askTry++) { $askC1 = $askC2; $askUtc = Get-GuardUtcNow; $askC2 = $gb.clock.Elapsed.TotalSeconds }
         if ($askUtc.AddSeconds([Math]::Max(0.0, $askC2 - $askC1) + $AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
     } else { $askC2 = $askC1 }
     $askC2 + $AheadSec -lt $endSec
@@ -1431,9 +1435,9 @@ function Invoke-InputGuard {
         $launchC1 = $gb.clock.Elapsed.TotalSeconds
         $launchUtcLeft = $(if ($null -ne $endUtc) { ($endUtc - (Get-GuardUtcNow)).TotalSeconds } else { [double]::PositiveInfinity })
         $launchC2 = $gb.clock.Elapsed.TotalSeconds
-        # r8 (pass 13 A2 sibling): a bracket wider than 0.05 s is sampled again (up to twice) and only the last one's width is charged, as Test-GuardAskRoom does: a pause
-        # BEFORE the UTC read is already in its sample, and charging it again computed -2 s of launch room with 4 s left
-        for ($launchTry = 0; $null -ne $endUtc -and $launchTry -lt 2 -and ($launchC2 - $launchC1) -gt 0.05; $launchTry++) { $launchC1 = $launchC2; $launchUtcLeft = ($endUtc - (Get-GuardUtcNow)).TotalSeconds; $launchC2 = $gb.clock.Elapsed.TotalSeconds }
+        # r8 (pass 13 A2 sibling): a bracket wider than 1 ms is sampled again (up to three times) and only the last one's width is charged, as Test-GuardAskRoom does: a pause
+        # BEFORE the UTC read is already in its sample, and charging it again computed -2 s of launch room with 4 s left (adversary pass 14 A1: 1 ms, not 50)
+        for ($launchTry = 0; $null -ne $endUtc -and $launchTry -lt 3 -and ($launchC2 - $launchC1) -gt 0.001; $launchTry++) { $launchC1 = $launchC2; $launchUtcLeft = ($endUtc - (Get-GuardUtcNow)).TotalSeconds; $launchC2 = $gb.clock.Elapsed.TotalSeconds }
         $launchUtcLeft -= [Math]::Max(0.0, $launchC2 - $launchC1)
         $launchRelLeft = $gb.sec - $launchC2
         if ($null -ne $endUtc -and ($launchRelLeft -lt $script:GuardReadMinSec -or $launchUtcLeft -lt $script:GuardReadMinSec)) {
@@ -2229,7 +2233,10 @@ if ($legPlanMode) {
     }
 } elseif ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
-    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline } catch { Stop-Usage $_.Exception.Message }   # (r6 pass 10 A5: the planner's reads stop at -DeadlineUtc)
+    # (r6 pass 10 A5: the planner's reads stop at -DeadlineUtc) r8 (adversary pass 14 A3): and the planner's DVE_LEGSET_DEADLINE is the deadline's, exit 3 (DEADLINE before
+    # every leg ran, as the chain routes it), never a usage refusal (exit 2)
+    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline }
+    catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { Stop-PlanDeadline $_.Exception.Message }; Stop-Usage $_.Exception.Message }
     foreach ($e in $sp.plan) {
         Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)   # r6 (pass 9 A5): the file the leg-set planner judged (its own read's handle)
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does

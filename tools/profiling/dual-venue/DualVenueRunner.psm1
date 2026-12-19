@@ -2989,6 +2989,38 @@ function Test-DvPathHasLinkBelow {
     $false
 }
 
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 14 A2): offline seams of Read-DvFileBytesNotAfter (0 in production): a pause after the open returns (an open that
+# answered late) and a count of the buffer reads it started
+$script:DvPlanReadOpenDelayMs = 0
+$script:DvPlanReadCount = 0
+
+function Read-DvFileBytesNotAfter {
+    <#
+    .SYNOPSIS
+    r8 (adversary pass 14 A2): a file's bytes read for the leg-set planner with the caller's absolute end (ticks; 0 = none) checked before the open, after the open answers,
+    before EVERY buffer read and on the answer: a whole-file call (File.ReadAllText, File.ReadAllBytes) checked only before it started read bytes after an open that answered
+    past the end. Throws DVE_LEGSET_DEADLINE at the first check past the end; the open is FileShare.Read, as File.ReadAllBytes's. Returns the bytes as ONE byte[].
+    #>
+    param([Parameter(Mandatory)][string]$Path, [long]$NotAfterTicks = 0, [string]$What = '')
+    $past = { $NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks }
+    if (& $past) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read $What; nothing was planned" }
+    $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($script:DvPlanReadOpenDelayMs -gt 0) { [Threading.Thread]::Sleep([int]$script:DvPlanReadOpenDelayMs) }
+        if (& $past) { throw "DVE_LEGSET_DEADLINE the open of $What answered past the run's deadline; nothing was read or planned" }
+        $ms = [IO.MemoryStream]::new(); $buf = [byte[]]::new(81920)
+        while ($true) {
+            if (& $past) { throw "DVE_LEGSET_DEADLINE the leg-set planner's read of $What reached the run's deadline; nothing was planned" }
+            $script:DvPlanReadCount++
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+        }
+        if (& $past) { throw "DVE_LEGSET_DEADLINE the leg-set planner's read of $What answered past the run's deadline; nothing was planned" }
+        return , $ms.ToArray()
+    } finally { $fs.Dispose() }
+}
+
 function Get-DvLegSetPlan {
     <#
     .SYNOPSIS
@@ -3014,7 +3046,9 @@ function Get-DvLegSetPlan {
     if (-not $setIsLeaf) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
     $setDir = Split-Path -Parent (& $planIo 'the leg set' { (Resolve-Path -LiteralPath $LegSetPath).Path })
     $dvDir = Split-Path -Parent $setDir
-    $set = (& $planIo 'the leg set' { [IO.File]::ReadAllText($LegSetPath) }) | ConvertFrom-Json
+    # r8 (adversary pass 14 A2): read through Read-DvFileBytesNotAfter (the end checked after the open and before every buffer read), decoded as File.ReadAllText does
+    # (UTF-8, BOM-detected)
+    $set = (& $planIo 'the leg set' { $setBytes = Read-DvFileBytesNotAfter -Path $LegSetPath -NotAfterTicks $notAfterTicks -What 'the leg set'; $setReader = [IO.StreamReader]::new([IO.MemoryStream]::new($setBytes), [Text.Encoding]::UTF8, $true); try { $setReader.ReadToEnd() } finally { $setReader.Dispose() } }) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
     if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
@@ -3053,7 +3087,7 @@ function Get-DvLegSetPlan {
         if ($null -ne $nativeReader) {
             try { $specBytes = $nativeReader::ReadWithIdentity($full, $notAfterTicks, [ref]$specIdentity) }
             catch { if ($_.Exception.InnerException -is [TimeoutException]) { throw "DVE_LEGSET_DEADLINE the run's deadline passed while the leg-set planner read '$ref' ($($_.Exception.InnerException.Message)); nothing was planned" }; & $planDeadline "'$ref'"; throw }   # (r7 pass 12 A2: a late failure is the deadline's)
-        } else { try { $specBytes = [IO.File]::ReadAllBytes($full) } catch { & $planDeadline "'$ref'"; throw } }
+        } else { try { $specBytes = Read-DvFileBytesNotAfter -Path $full -NotAfterTicks $notAfterTicks -What "'$ref'" } catch { & $planDeadline "'$ref'"; throw } }   # (r8 pass 14 A2: not ReadAllBytes)
         & $planDeadline "'$ref'"   # r7 (pass 12 A2): bytes that came back at or past the end are not judged
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)

@@ -10388,7 +10388,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # (r7 pass 12 A1, A2: each set read runs through $planIo, which checks the deadline before the read AND on its answer or failure)
         self.assertIn("$planIo = { param([string]$What, [scriptblock]$Io) & $planDeadline $What; $ioAnswer = try { & $Io } catch { & $planDeadline $What; throw }; & $planDeadline $What; $ioAnswer }", f)
         for io in ("& $planIo 'the leg set' { Test-Path -LiteralPath $LegSetPath -PathType Leaf }", "& $planIo 'the leg set' { (Resolve-Path -LiteralPath $LegSetPath).Path }",
-                   "& $planIo 'the leg set' { [IO.File]::ReadAllText($LegSetPath) }", "& $planIo \"'$ref'\" { Test-Path -LiteralPath $full -PathType Leaf }",
+                   "& $planIo 'the leg set' { $setBytes = Read-DvFileBytesNotAfter -Path $LegSetPath -NotAfterTicks $notAfterTicks -What 'the leg set';", "& $planIo \"'$ref'\" { Test-Path -LiteralPath $full -PathType Leaf }",
                    "& $planIo \"'$ref'\" { Test-DvPathHasLinkBelow -Path $full -Root $legsDir -NotAfterTicks $notAfterTicks }"):
             self.assertIn(io, f)
 
@@ -10665,7 +10665,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:el) }\n"
                   "function Get-GuardUtcNow { if ($script:side -ceq 'before') { $script:el += $script:pause; $script:pause = 0.0 }; $now = $T.AddSeconds($script:el - 10.0); if ($script:side -ceq 'after') { $script:el += $script:pause; $script:pause = 0.0 }; $now }\n"
                   "$blk = [scriptblock]::Create('function Test-Launch { " + block.replace("'", "''") + " ; return $null }'); . $blk\n"
-                  "$rows = foreach ($r in 0..24) { foreach ($s in 0..12) { foreach ($side in @('before', 'after')) { $room = $r / 4; $p = $s / 2\n"
+                  "$pauses = @(0.0, 0.002, 0.01, 0.04) + @(1..12 | ForEach-Object { $_ / 2 })   # (pass 14 A1: 2, 10 and 40 ms pauses are re-sampled too)\n"
+                  "$rows = foreach ($r in 0..24) { foreach ($p in $pauses) { foreach ($side in @('before', 'after')) { $room = $r / 4\n"
                   "  $gb = [pscustomobject]@{ sec = 1000.0; clock = $clock; what = 'x'; endUtc = $T.AddSeconds($room) }; $script:guardBudget = $gb; $endUtc = $gb.endUtc; $script:side = $side\n"
                   "  foreach ($a in @(0.0, 0.2)) { $script:el = 10.0; $script:pause = $p; $ok = Test-GuardAskRoom $a\n"
                   "    [pscustomobject]@{ kind = 'ask'; room = $room; pause = $p; side = $side; ahead = $a; ok = [bool]$ok; realLeft = $room - ($script:el - 10.0) } }\n"
@@ -10673,7 +10674,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "  [pscustomobject]@{ kind = 'launch'; room = $room; pause = $p; side = $side; ahead = 0.0; ok = ($null -eq $hit); realLeft = $room - ($script:el - 10.0) } } } }\n"
                   "@($rows) | ConvertTo-Json -Compress\n")
         rows = self._pwsh_json(script)
-        self.assertEqual(len(rows), 25 * 13 * 2 * 3)
+        self.assertEqual(len(rows), 25 * 16 * 2 * 3)
         for row in rows:
             if row["kind"] == "ask":
                 self.assertEqual(row["ok"], row["realLeft"] > row["ahead"] + 1e-9, row)
@@ -10723,6 +10724,52 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                 self.assertEqual(row["rc"], 0, row)
         self.assertEqual((got["nan"], got["noClock"]), (2, 0), got)
         self.assertEqual(got["prod"], {"room": "OK", "none": "TIMEOUT", "endPast": "TIMEOUT", "endFar": "OK"}, got)
+
+    def test_vcsse1_r8_p14_a2_timing_sweep_no_planner_buffer_read_starts_after_a_late_open(self) -> None:
+        """TIMING_SWEEP (r8, adversary pass 14 A2, introduced major): the planner read the set file with File.ReadAllText (and, with DualVenueRunner alone, each spec with
+        ReadAllBytes), checked only before the whole-file call: an open that answered past the deadline still read the bytes. Both now go through
+        Read-DvFileBytesNotAfter (the end checked after the open and before every buffer read). Swept with its open seam: the end 0.1..0.8 s away x an open that
+        answers 0 or 300 ms late: an open answering past the end starts no buffer read (DVE_LEGSET_DEADLINE); with room the bytes are the file's. And the planner,
+        module alone, with a set-file open answering 1.5 s late against a 0.75 s end is DVE_LEGSET_DEADLINE with no buffer read started."""
+        set_path = DV / "legsets" / "display-matrix.json"
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"$m = Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -DisableNameChecking -PassThru\n"
+                  f"$set = '{psq(set_path)}'; $want = [Convert]::ToBase64String([IO.File]::ReadAllBytes($set))\n"
+                  "$rows = foreach ($room in @(0.1, 0.2, 0.4, 0.8)) { foreach ($d in @(0, 300)) {\n"
+                  "  & $m { param($d) $script:DvPlanReadOpenDelayMs = $d; $script:DvPlanReadCount = 0 } $d\n"
+                  "  $end = [DateTime]::UtcNow.AddSeconds($room).Ticks\n"
+                  "  $res = try { $b = & $m { param($p, $t) Read-DvFileBytesNotAfter -Path $p -NotAfterTicks $t -What 'the leg set' } $set $end; 'BYTES ' + [Convert]::ToBase64String([byte[]]$b) } catch { $_.Exception.Message }\n"
+                  "  [pscustomobject]@{ room = $room; delay = $d; res = $res; reads = (& $m { $script:DvPlanReadCount }) } } }\n"
+                  "& $m { $script:DvPlanReadOpenDelayMs = 1500; $script:DvPlanReadCount = 0 }\n"
+                  "$plan = try { $null = Get-DvLegSetPlan -LegSetPath $set -Repeats 1 -NotAfterUtc ([DateTime]::UtcNow.AddSeconds(0.75)); 'PLANNED' } catch { $_.Exception.Message }\n"
+                  "$planReads = & $m { $script:DvPlanReadCount }; & $m { $script:DvPlanReadOpenDelayMs = 0 }\n"
+                  "@{ want = $want; rows = @($rows); plan = $plan; planReads = $planReads } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        for row in got["rows"]:
+            if row["delay"] == 300 and row["room"] <= 0.2:
+                self.assertTrue(row["res"].startswith("DVE_LEGSET_DEADLINE the open of the leg set answered past"), row)
+                self.assertEqual(row["reads"], 0, row)
+            if row["room"] >= 0.8:
+                self.assertEqual(row["res"], "BYTES " + got["want"], row)
+        # (the planner's $planIo re-checks the end on a failed read and answers its own DVE_LEGSET_DEADLINE text; what matters is that no buffer read started)
+        self.assertTrue(str(got["plan"]).startswith("DVE_LEGSET_DEADLINE "), got)
+        self.assertEqual(got["planReads"], 0, got)
+        f = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8").split("function Get-DvLegSetPlan {", 1)[1].split("\nfunction ", 1)[0]
+        self.assertNotIn("ReadAllText(", f)
+        self.assertNotIn("ReadAllBytes(", f)
+
+    def test_vcsse1_r8_p14_a3_an_expired_batch_leg_set_plan_exits_3(self) -> None:
+        """r8 (adversary pass 14 A3, introduced major): the batch handed the planner's DVE_LEGSET_DEADLINE to Stop-Usage, so -LegSet with an expired -DeadlineUtc exited 2
+        (BATCH_USAGE), not 3 (DEADLINE before every leg ran), unlike the chain (pass 11 A2). It is now Stop-PlanDeadline: exit 3, BATCH_DEADLINE, nothing claimed."""
+        args, e = self.batch_cmd(None, "-DeadlineUtc", "2020-01-01T00:00:00Z", "-Backend", "cpu")
+        args[args.index("-LegSpec"):args.index("-LegSpec") + 2] = ["-LegSet", "display-matrix"]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("BATCH_DEADLINE DVE_LEGSET_DEADLINE", r.stderr)
+        self.assertNotIn("BATCH_USAGE", r.stderr)
+        self.assertFalse(self.claim_path.exists(), "no claim is taken")
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { Stop-PlanDeadline $_.Exception.Message }; Stop-Usage $_.Exception.Message }", text)
 
     def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
         """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read
