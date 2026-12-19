@@ -6326,6 +6326,33 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             got = json.loads(self.run_probe(script, "attr3-r21b-a2p-"))
         self.assertEqual(got, {"verbatim": "verdict:1|free", "control": "verdict:0|free"})
 
+    def test_r21c_a1_a_splice_source_that_cannot_be_opened_is_a_splice_finding(self) -> None:
+        """r21 adversary pass 2 A1 verbatim: -ModulePath M.psm1 and -SpliceSource S.ps1, S.ps1 held by another handle with FileShare.None.
+        The open failed inside Get-PhysicalPath (no identity), Register-ScannedInput threw an untyped error, and the splice read's catch
+        rethrew it: no verdict, where ParseFile's read error on the base was a splice finding. An open that fails on an existing file is
+        now an I/O error (its cause kept), so the splice source is a finding. Sibling: a handle that shares reads only (a writer's view),
+        which the scan's own read-sharing open also cannot share. Control: the same source unheld."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r21c-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "M.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for name in ("S.ps1", "W.ps1", "C.ps1"):
+                (td / name).write_text("$null = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            rows = (("verbatim", td / "S.ps1", "'Read', 'None'"), ("writer", td / "W.ps1", "'ReadWrite', 'ReadWrite'"), ("control", td / "C.ps1", None))
+            script = "$out = [ordered]@{}\n"
+            for label, source, mode in rows:
+                script += (f"$splat = @{{ ModulePath = '{module}'; SpliceSource = '{source}' }}\n"
+                           "$lock = $null\n"
+                           + (f"$lock = [IO.FileStream]::new('{source}', 'Open', {mode})\n" if mode else "")
+                           + f"try {{ $text = . '{SCANNER}' @splat; $v = ($text -join \"`n\") | ConvertFrom-Json\n"
+                           "  $end = 'verdict:' + @($v.splicedViolations | Where-Object { $_.reason -like '*splice source does not parse*' }).Count }\n"
+                           "catch { $end = 'threw' }\n"
+                           "if ($null -ne $lock) { $lock.Dispose() }\n"
+                           f"$out['{label}'] = $end\n")
+            script += "$out | ConvertTo-Json -Compress\n"
+            got = json.loads(self.run_probe(script, "attr3-r21c-a1p-"))
+        self.assertEqual(got, {"verbatim": "verdict:1", "writer": "verdict:1", "control": "verdict:0"})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
