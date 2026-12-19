@@ -293,7 +293,7 @@ Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking   # LEASE-BATCH-RECEIPT-ROOT-1: Test-DvUnderClaudeState, the leg's own receipt-root rule
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
-$venuePreflightModule = @(Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking -PassThru)[0]
+$venuePreflightModule = @(Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking -PassThru -AsCustomObject:$false)[0]
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2): the native type the module selected for its own source, which Read-SpecBytesWithin reads through
 # r17 (adversary pass 38 A3 on 13e3dc84): read from the module object THIS import returned, never through `Get-Module VenueLegSpecPreflight` by name, which an in-process
 # caller's Get-Module wrapper could answer with nothing (the script then stopped on a BadExpression before its typed preflight) or with another copy of the module
@@ -1579,6 +1579,9 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 39 A1 on 7b5ccb49, sibling): the bound is counted from THIS call's entry (an import below can take seconds); the
+    # native read is handed only what is left of it
+    $callClock = [System.Diagnostics.Stopwatch]::StartNew()
     if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
@@ -1594,6 +1597,7 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r16 pass 37 A3: read through the session-state API, never the Get-Variable cmdlet, whose $PSDefaultParameterValues (-Exclude) a caller can set to hide it)
     $rt = $ExecutionContext.SessionState.PSVariable.GetValue('VenueSpecReadType')
     if (-not ($rt -is [type] -and $null -ne $rt.GetMethod('ReadWithin', [type[]]@([string], [int], [int], [long], [byte[]].MakeByRefType(), [string].MakeByRefType())))) { $rt = [VenueLegSpecNative] }
+    $ms = [int][Math]::Max(0L, [long]$ms - [long]$callClock.ElapsedMilliseconds)
     $rc = $rt::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }

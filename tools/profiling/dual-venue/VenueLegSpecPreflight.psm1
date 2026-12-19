@@ -116,9 +116,16 @@ public static class VenueLegSpecNative {
         // r16 (adversary pass 37 A1 on 55661dc9): the expiry is STAMPED ONCE, with the sample that decided it (Expire): an expiry seen later (sticky, by the caller after the
         // worker's Check, or after WaitFor gave up at the absolute end) answers that stamp, never a fresh wall sample, which a clock corrected back after the end read with
         // 89 s left (the deadline-cut TIMEOUT was retried and the Bachelor probe started).
+        // r17 (adversary pass 39 A2 on 7b5ccb49): stamped once was not enough across threads. The worker read a wall sample AT the end and paused before stamping it,
+        // the waiter gave up at the cap on a clock corrected back (17:58:30Z) and stamped first, and the census answered 90 s before the end. Every wall sample is now
+        // read through Wall(), which records it as the latest one under the same lock as the read, and Expire stamps the latest sample any thread has read (never
+        // lowered), so an end one thread saw cannot be lost to another thread's earlier sample.
+        readonly object gate = new object();
+        long latest;
+        long Wall() { lock (gate) { long w = DateTime.UtcNow.Ticks; if (w > latest) { latest = w; } return w; } }
         long decided;
-        void Expire(long atTicks) { System.Threading.Interlocked.CompareExchange(ref decided, atTicks, 0L); expired = true; }
-        public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : DateTime.UtcNow.Ticks; }
+        void Expire(long atTicks) { lock (gate) { long s = Math.Max(atTicks, latest); if (s > decided) { System.Threading.Interlocked.Exchange(ref decided, s); } expired = true; } }
+        public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : Wall(); }
         // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r17 (adversary pass 38 A1 on 13e3dc84): a wall sample that already reached the absolute end decides ALONE and is the stamp: the cap
         // is re-tested only when neither the first cap test nor that sample is over (stopwatch 29999 then 30000 ms, wall 18:00:00Z then a clock corrected back to 17:58:30Z
         // re-stamped the deadline-cut TIMEOUT 90 s early, and the chain retried it). A cap seen only by the re-test is stamped by the later of the two wall samples, so a
@@ -126,9 +133,9 @@ public static class VenueLegSpecNative {
         public bool OverAt(out long nowTicks) {
             if (expired) { nowTicks = DecidedTicks(); return true; }
             bool capped = sw.ElapsedMilliseconds >= capMs;
-            nowTicks = DateTime.UtcNow.Ticks;
+            nowTicks = Wall();
             bool atEnd = (notAfter > 0 && nowTicks >= notAfter);
-            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, DateTime.UtcNow.Ticks); }
+            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, Wall()); }
             if (capped || atEnd) { Expire(nowTicks); nowTicks = DecidedTicks(); return true; }
             return false;
         }
@@ -139,7 +146,7 @@ public static class VenueLegSpecNative {
             long left = capMs - sw.ElapsedMilliseconds;
             wallTicks = 0L;
             // (r15 pass 33 A3: rounded UP to whole ms, so the wait is given up only once the absolute end is reached, never in its last sub-millisecond)
-            if (notAfter > 0) { wallTicks = DateTime.UtcNow.Ticks; left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
+            if (notAfter > 0) { wallTicks = Wall(); left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -151,7 +158,7 @@ public static class VenueLegSpecNative {
                 if (expired) { return false; }
                 long wall; int left = LeftMsAt(out wall);
                 // (r16 pass 37 A1: given up at the absolute end, the stamp is the wall sample that reached it; given up at the cap, a wall sample taken after it, never earlier than the one LeftMsAt read: r17 pass 38 A1 sibling, a stamp never moves back past a sample already read, whichever bound gave the wait up)
-                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : Math.Max(wall, DateTime.UtcNow.Ticks)); return false; }
+                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : Math.Max(wall, Wall())); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -490,6 +497,8 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
+    # r18 (adversary pass 39 A1 on 7b5ccb49, sibling): the bound is counted from THIS call's entry; the native read is handed only what is left of it
+    $callClock = [System.Diagnostics.Stopwatch]::StartNew()
     & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling: this module's helpers through their function objects, never by name)
     $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
     $b = $null; $e = $null
@@ -497,6 +506,7 @@ function Read-VenueLegSpecBytesWithin {
     $id = $null
     # r16 (adversary pass 36 A2 on 96066a55): on the type selected for THIS source ($script:VenueCensusNative), as the census runs: the process-wide VenueLegSpecNative
     # may be an older revision's (one whose Bound has no cap re-test)
+    $ms = [int][Math]::Max(0L, [long]$ms - [long]$callClock.ElapsedMilliseconds)
     $rc = $script:VenueCensusNative::ReadWithin($full, $DelayMs, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
@@ -669,7 +679,10 @@ function Get-VenueChainOutputRefusal {
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null; $at = [long]0
-    $rc = $script:VenueCensusNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc),
+    # r18 (adversary pass 39 A1 on 7b5ccb49): the native pass is handed only what is LEFT of the cap counted from this call's entry, never a fresh -BoundSec (a 29 s pause
+    # before the dispatch and a stalled output listing returned at about +59 s under a 30 s cap)
+    $leftMs = [int][Math]::Max(0L, [long]$ms - [long]$callClock.ElapsedMilliseconds)
+    $rc = $script:VenueCensusNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $leftMs, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
     $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }

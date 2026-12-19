@@ -2434,7 +2434,7 @@ function Get-DvWindowToggleReconcileEvidence {
         }
     }
     $session = $(if ($null -ne $sessionRead.session) { [string]$sessionRead.session } else { '' })
-    $module = Import-Module (Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1') -PassThru -DisableNameChecking
+    $module = Import-Module (Join-Path $PSScriptRoot '..\bachelor\AttrCudaArtifacts.psm1') -PassThru -AsCustomObject:$false -DisableNameChecking
     $derived = & $module { param([string]$t, [string]$s) Get-AttrCudaWindowToggleEvidence -LogText $t -MeasuredSessionId $s } ([string]$LogText) $session
     $pairs = @(@('windowTogglesRequested', $derived.requested), @('windowTogglesDriven', $derived.driven), @('windowTogglesKeptPlaying', $derived.keptPlaying),
         @('windowTogglesAdvanced', $derived.advanced), @('windowToggleEvidenceReason', $derived.reason))
@@ -3106,7 +3106,7 @@ function Get-DvLegSetPlan {
             # (r12 pass 24 A1/A2: the cmdlet objects above and [IO.Path]::Combine; a caller's alias of Join-Path chose the file imported, and a qualified name is aliasable)
             $dvBefore = & $script:DvCmdletGetModule -All
             foreach ($dvM in @($dvBefore)) { [void]$dvLoaded.Add($dvM) }
-            $dvImported = & $script:DvCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru
+            $dvImported = & $script:DvCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru -AsCustomObject:$false
             $dvMods = @($dvImported)
             # (pass 15 A1 on 0c3164f1: a caller's -Prefix preload lists the exports under prefixed names, so the proof is the command this module's scope resolves: a
             # function OF the imported module, never a caller's function of the same name)

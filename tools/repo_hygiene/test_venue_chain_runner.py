@@ -315,6 +315,23 @@ class VenueFixtureModuleCopyTests(unittest.TestCase):
                                 bad.append((prefix, invoker, root, build, got))
         self.assertEqual(bad, [], f"{len(bad)} of {k} generated import forms disagree with the oracle")
 
+    def test_r17_p39_a4_an_import_inside_a_block_comment_is_no_sibling(self) -> None:
+        """r17 (adversary pass 39 A4 on 7b5ccb49, advisory): an import-shaped line inside a PowerShell block comment (<# ... #>) was matched, and the walk then read a
+        module that does not exist. Block comments are taken out before the import, data and neighbouring-folder matchers run. Rows: each import form inside a block
+        comment (alone, after code on the opening line, a multi-line comment) is not found and the walk does not fail; the same form outside the comment is found."""
+        with tempfile.TemporaryDirectory(prefix="p39-a4-") as tmp:
+            folder = Path(os.path.realpath(tmp))
+            (folder / "Real.psm1").write_text("# leaf\n", encoding="utf-8")
+            forms = ("$mods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'Missing.psm1')) -PassThru)",
+                     "Import-Module (Join-Path $PSScriptRoot 'Missing.psm1')", "$t = Join-Path $PSScriptRoot '..\\bachelor\\Missing.psm1'")
+            for k, form in enumerate(forms):
+                for wrap in ("<#\n{f}\n#>\n", "$x = 1 <# {f}\n#>\n", "<# a help block\n.SYNOPSIS\n  {f}\n  more text #>\n"):
+                    src = folder / f"src{k}-{len(wrap)}.psm1"
+                    src.write_text(wrap.format(f=form) + "Import-Module (Join-Path $PSScriptRoot 'Real.psm1')\n", encoding="utf-8")
+                    with self.subTest(form=form, wrap=wrap[:12]):
+                        self.assertEqual([p.name for p in sibling_modules(src)], ["Real.psm1"])
+                        self.assertEqual(cross_tree_modules(src), [])
+
     def test_ci_b1_a_scratch_copy_with_its_siblings_imports_and_resolves_them_from_the_scratch_dir(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ci-b1-") as tmp:
             # a dir of its own: copy_with_siblings also writes the neighbouring-folder modules beside it (..\bachelor)
@@ -1506,7 +1523,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         # (VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 pass 35 A2 / pass 37 A1: Over() is OverAt's rule; the expiry stays sticky, now stamped once by Expire)
         self.assertRegex(bound, r"public bool Over\(\) \{ long ignored; return OverAt\(out ignored\); \}")
         self.assertRegex(bound, r"public bool OverAt\(out long nowTicks\) \{\s*if \(expired\) \{ nowTicks = DecidedTicks\(\); return true; \}")
-        self.assertRegex(bound, r"void Expire\(long atTicks\) \{ System\.Threading\.Interlocked\.CompareExchange\(ref decided, atTicks, 0L\); expired = true; \}")
+        # (r18 pass 39 A2: the stamp is the latest wall sample any thread of the bound read, set under the lock Wall() records it under, never lowered)
+        self.assertRegex(bound, r"long Wall\(\) \{ lock \(gate\) \{ long w = DateTime\.UtcNow\.Ticks; if \(w > latest\) \{ latest = w; \} return w; \} \}")
+        self.assertRegex(bound, r"void Expire\(long atTicks\) \{ lock \(gate\) \{ long s = Math\.Max\(atTicks, latest\); if \(s > decided\) \{ System\.Threading\.Interlocked\.Exchange\(ref decided, s\); \} expired = true; \} \}")
+        self.assertEqual(bound.count("DateTime.UtcNow"), 1, "every wall sample of the bound is read through Wall()")
         self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\([^\n]*\); return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -4966,16 +4986,18 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertIn("catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; }", collect)
         over_at = text[text.index("public bool OverAt(out long nowTicks) {"):text.index("public void Check(string why)")]
         # (r16 pass 35 A2: one wall sample decides the absolute end; a second one only times a TIMEOUT the cap's re-test decided after it)
-        self.assertEqual(over_at.count("DateTime.UtcNow"), 2, "OverAt decides by one clock sample, and re-times only a cap seen after it")
+        # (r18 pass 39 A2: through Wall(), which records each sample for Expire's stamp)
+        self.assertEqual(over_at.count("Wall()"), 2, "OverAt decides by one clock sample, and re-times only a cap seen after it")
+        self.assertNotIn("DateTime.UtcNow", over_at)
         self.assertIn("(notAfter > 0 && nowTicks >= notAfter)", over_at)
         self.assertNotIn("Past(", over_at)
         # (pass 34 A2: the monotonic tests first, the one wall sample next, so a TIMEOUT is never timed before it was decided; r16 pass 35 A2: and the cap is tested
         # again after that wall sample, so no answer is taken after the cap)
         # (r16 pass 37 A1: an expiry already stamped answers its stamp first, so the cap test no longer reads the sticky flag)
         # (r17 pass 38 A1: a wall sample that reached the end decides alone; the cap is re-tested only when neither is over, and its time never moves back past w1)
-        self.assertIn("if (expired) { nowTicks = DecidedTicks(); return true; }\n            bool capped = sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n"
+        self.assertIn("if (expired) { nowTicks = DecidedTicks(); return true; }\n            bool capped = sw.ElapsedMilliseconds >= capMs;\n            nowTicks = Wall();\n"
                       "            bool atEnd = (notAfter > 0 && nowTicks >= notAfter);\n"
-                      "            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, DateTime.UtcNow.Ticks); }\n"
+                      "            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, Wall()); }\n"
                       "            if (capped || atEnd) ", over_at)
         # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
         # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
@@ -4989,7 +5011,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertIn("TIMEOUT False", got)
         bound = text[text.index("public int LeftMs() {"):text.index("public bool WaitFor(")]
         # (r16 pass 37 A1: the wall sample the remaining time is computed from is kept, so a wait given up at the end is stamped with it)
-        self.assertIn("wallTicks = DateTime.UtcNow.Ticks; left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond)", bound)
+        # (r18 pass 39 A2: the sample is read through Wall(), so Expire's stamp is never earlier than it)
+        self.assertIn("wallTicks = Wall(); left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond)", bound)
 
     def test_r15_p32_a2_a_pass_without_ultra_magnus_lists_no_supplementary_only_name(self) -> None:
         """r15 (adversary pass 32 A2 on 8033238f): the census pass WITHOUT ultra-magnus's outputs (the retry under the floor, and the one pass of a chain that can make no
@@ -5524,7 +5547,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         gs = fn.index("    $given = {")
         ge = fn.index("\n    }\n", gs) + len("\n    }\n")
         given = fn[gs:ge].replace("[DateTime]::UtcNow", "[DateTime]::new([P38Fake]::NextWall(), [DateTimeKind]::Utc)")
-        fn = (fn[:gs] + given + fn[ge:]).replace("$callClock.ElapsedMilliseconds", "[P38Fake]::NextMs()")
+        # (r18 pass 39 A1: the wrapper also reads its stopwatch before the dispatch, for what is left of the cap; only the finalizer's reads are scripted)
+        fn = fn[:gs] + given.replace("$callClock.ElapsedMilliseconds", "[P38Fake]::NextMs()") + fn[ge:]
         folder = self.case / "p38-given" / "dual-venue"
         return copy_with_siblings(pre, folder, text[:fs] + fn + text[fe:])
 
@@ -5602,6 +5626,134 @@ $out | ConvertTo-Json -Compress -Depth 3
                                    "foreach ($c in $a.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-Module' }, $true)) { $c.Extent.Text }\n")
         self.assertTrue(called, "the parse found the script's Get-Module calls")
         self.assertEqual([c for c in called if "VenueLegSpecPreflight" in c], [], "the script still names the preflight module by Get-Module")
+
+    def test_r17_p39_a1_the_native_bound_is_what_is_left_of_the_callers_cap(self) -> None:
+        """r17 (adversary pass 39 A1 on 7b5ccb49): the census wrapper started its stopwatch at entry but still handed the native pass a FRESH -BoundSec, so a 29 s pause
+        before the dispatch and an output listing that stalled let the call return at about +59 s under a 30 s cap; the spec reads (Read-VenueLegSpecBytesWithin and the
+        lease batch's Read-SpecBytesWithin) had the same shape. Each now starts a stopwatch at entry and hands the native call only what is left of the cap.
+        TIMING SWEEP (fake stopwatch, recording native type, no sleep): the elapsed time at the dispatch e in {0, 1, 1000, 29000, 29999, 30000, 30001, 45000} ms x the
+        three wrappers, -BoundSec 30. Oracle: the native call is handed max(0, 30000 - e) ms."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        text = pre.read_text(encoding="utf-8")
+        for fn in ("function Get-VenueChainOutputRefusal {", "function Read-VenueLegSpecBytesWithin {"):
+            a = text.index(fn)
+            b = text.index("\nfunction ", a + 1)
+            text = text[:a] + text[a:b].replace("[System.Diagnostics.Stopwatch]::StartNew()", "$global:p39Clock") + text[b:]
+        text = text.replace("$script:VenueCensusNative::CollectWithin(", "[P39Rec]::CollectWithin(").replace("$script:VenueCensusNative::ReadWithin(", "[P39Rec]::ReadWithin(")
+        pf = copy_with_siblings(pre, self.case / "p39-a1" / "dual-venue", text)
+        rec = self.case / "p39-rec.cs"
+        rec.write_text("using System;\npublic static class P39Rec {\n    public static int LastMs = -1;\n"
+                       "    public static int CollectWithin(string[] a, string[] b, string[] c, string[] d, string[] e, int timeoutMs, long n, out string[] k, out string[] p, out string[] o, out string err, out long at) {\n"
+                       "        LastMs = timeoutMs; k = null; p = null; o = null; err = null; at = DateTime.UtcNow.Ticks; return 2; }\n"
+                       "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long n, out byte[] bytes, out string error, out string identity) {\n"
+                       "        LastMs = timeoutMs; bytes = null; error = null; identity = null; return 2; }\n"
+                       "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long n, out byte[] bytes, out string error) { string i; return ReadWithin(path, delayMs, timeoutMs, n, out bytes, out error, out i); }\n"
+                       "}\n", encoding="utf-8")
+        spec = self.case / "p39-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        a = batch.index("function Read-SpecBytesWithin(")
+        body = batch[a:batch.index("\nfunction ", a + 1)].replace("[System.Diagnostics.Stopwatch]::StartNew()", "$global:p39Clock")
+        lifted = self.case / "p39-batch-read.ps1"
+        lifted.write_text(body + "\n", encoding="utf-8")
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{rec}'))", f"Import-Module '{pf}' -Force -DisableNameChecking", f". '{lifted}'",
+                 "$global:VenueSpecReadType = [P39Rec]",
+                 "function New-P39Clock([long]$e) { $c = [pscustomobject]@{ e = $e }; $c | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { $this.e }; $c }"]
+        rows = []
+        for e in (0, 1, 1000, 29000, 29999, 30000, 30001, 45000):
+            for w, call in (("census", f"$null = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30"),
+                            ("read", f"$null = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30"),
+                            ("batch", f"$null = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30")):
+                rows.append((w, e))
+                lines.append(f"$global:p39Clock = New-P39Clock {e}; [P39Rec]::LastMs = -1; {call}; \"{w} $([P39Rec]::LastMs)\"")
+        got = self._pwsh_script("p39-a1-sweep.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = [(w, e, g) for (w, e), g in zip(rows, got) if g != f"{w} {max(0, 30000 - e)}"]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def _p39_fake_bound(self) -> Path:
+        """The module's Bound with its stopwatch and wall clock scripted (as _p37_fake_bound), shared across threads, and a hook run INSIDE the first wall read, so a
+        second thread (a waiter giving up) runs while the first thread holds a wall sample it has not acted on yet."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
+        bound = bound.replace("sw.ElapsedMilliseconds", "P39Fake.NextMs()").replace("DateTime.UtcNow.Ticks", "P39Fake.NextWall()")
+        src = ("using System;\nusing System.Threading;\n"
+               "public static class P39Fake {\n"
+               "    static long[] Ms = new long[] { 0 }; static int Mi; static long[] Wall = new long[] { 0 }; static int Wi;\n"
+               "    public static Action<int> OnWall;\n"
+               "    public static long NextMs() { int i = Interlocked.Increment(ref Mi) - 1; return Ms[Math.Min(i, Ms.Length - 1)]; }\n"
+               "    public static long NextWall() { int i = Interlocked.Increment(ref Wi) - 1; long v = Wall[Math.Min(i, Wall.Length - 1)]; Action<int> h = OnWall; if (h != null) { h(i); } return v; }\n"
+               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; OnWall = null; }\n"
+               "}\n"
+               "public static class P39Host {\n"
+               "    static bool Past(long n) { return n > 0 && P39Fake.NextWall() >= n; }\n"
+               + bound +
+               "    public static string Race(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter); Thread waiter = null;\n"
+               "        P39Fake.OnWall = (i) => { if (i == 0) { waiter = new Thread(() => b.WaitFor(new System.Threading.Tasks.Task(() => { }))); waiter.Start(); waiter.Join(300); } };\n"
+               "        long t; bool o = b.OverAt(out t);\n"
+               "        if (waiter != null) { waiter.Join(5000); }\n"
+               "        return o + \" \" + b.DecidedTicks();\n"
+               "    }\n"
+               "}\n")
+        p = self.case / "p39-fake-bound.cs"
+        p.write_text(src, encoding="utf-8")
+        return p
+
+    def test_r17_p39_a2_an_end_one_thread_saw_is_the_stamp_whatever_another_thread_publishes_first(self) -> None:
+        """r17 (adversary pass 39 A2 on 7b5ccb49): the worker's OverAt read a wall sample AT the absolute end (18:00:00Z) and paused before stamping it; meanwhile the
+        clock was corrected back to 17:58:30Z and the waiter gave up at the cap and stamped THAT sample first (CompareExchange), so the census answered 90 s before the
+        end and the chain could retry and start a Bachelor probe in place of exiting 3. Every wall sample the bound reads is now recorded under one lock in the same
+        step as the read, and an expiry is stamped with the latest sample any thread of the bound has read, so an end one thread saw is never lost to another.
+        TIMING SWEEP (fake clocks and a hook inside the first wall read that runs the waiter on a second thread, no sleep beyond the hook's 300 ms join): the worker's
+        stopwatch m in {29998, 29999} ms x its wall sample w0 = N + {-1 tick, 0, +1 tick, +1 s} x the corrected-back sample N - {90 s, 1 s, 1 tick} x the waiter's
+        stopwatch {30000, 30001, 31000} ms. Oracle: the bound is over; the stamp is never earlier than w0 (so an end w0 reached reads as the end)."""
+        n = 638_000_000_000_000_000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p39_fake_bound()}'))"]
+        rows = []
+        for m in (29998, 29999):
+            for o0 in (-1, 0, 1, 10_000_000):
+                for back in (n - 900_000_000, n - 10_000_000, n - 1):
+                    for wm in (30000, 30001, 31000):
+                        rows.append((m, n + o0, back, wm))
+                        lines.append(f"[P39Host]::Race([long[]]@({m}, {wm}), [long[]]@({n + o0}, {back}), 30000, {n})")
+        got = self._pwsh_script("p39-a2-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (m, w0, back, wm), g in zip(rows, got):
+            o, stamp = g.split(" ")
+            if o != "True" or int(stamp) < w0:
+                bad.append((m, w0 - n, back - n, wm, g))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def test_r17_p39_a3_a_callers_import_module_default_never_empties_a_kept_module_object(self) -> None:
+        """r17 (adversary pass 39 A3 on 7b5ccb49): a caller's $PSDefaultParameterValues['Import-Module:AsCustomObject'] = $true turned the batch's
+        `Import-Module ... -PassThru` into a PSCustomObject, and `& <that>` stopped the script (BadExpression) before its typed preflight. Every import whose module
+        object is kept now passes -AsCustomObject:$false (the batch's preflight import; siblings DualVenueRunner.psm1 AttrCudaArtifacts and its VenueChain helper
+        import, VenueChain.psm1's DualVenueRunner helper import and its bounded-job runner import). Rows: the batch's import lines in process with that default: the
+        type is the module's census type; and every -PassThru Import-Module of those files says -AsCustomObject:$false."""
+        batch = DV / "Invoke-VenueLeaseBatch.ps1"
+        btext = batch.read_text(encoding="utf-8")
+        i = btext.index("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1')")
+        a = btext.rindex("\n", 0, i) + 1
+        b = btext.index("\n", btext.index("$VenueSpecReadType = "))
+        part = self.case / "p39-a3-part.ps1"
+        part.write_text(btext[a:b] + "\n", encoding="utf-8")
+        script = ("$global:PSDefaultParameterValues['Import-Module:AsCustomObject'] = $true\n"
+                  f"$here = '{DV}'\n"
+                  f"try {{ . '{part}' }} catch {{ 'THREW ' + ($_.Exception.Message -replace '\\s+', ' ') }}\n"
+                  "$global:PSDefaultParameterValues.Clear()\n"
+                  "$want = & (Microsoft.PowerShell.Core\\Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }\n"
+                  "\"TYPE $($VenueSpecReadType -is [type]) $($null -ne $want -and [object]::ReferenceEquals($VenueSpecReadType, $want))\"\n")
+        got = self._pwsh_script("p39-a3.ps1", script)
+        self.assertEqual(got[-1:], ["TYPE True True"], got)
+        for f in ("Invoke-VenueLeaseBatch.ps1", "DualVenueRunner.psm1", "VenueChain.psm1"):
+            src = (DV / f).read_text(encoding="utf-8")
+            for line in src.splitlines():
+                code = line.split("#", 1)[0] if line.lstrip().startswith("#") else line
+                if "-PassThru" in code and ("Import-Module" in code or "ImportModule" in code):
+                    with self.subTest(file=f, line=line.strip()[:120]):
+                        self.assertIn("-AsCustomObject:$false", code)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

@@ -1009,7 +1009,7 @@ function Get-VenueSupplementarySpecSkip {
             foreach ($dvM in @(& $script:VenueCmdletGetModule -All)) { [void]$dvLoaded.Add($dvM) }
             # (r10 pass 22 A1 sweep: a caller's alias of Join-Path would choose which module is imported and proved. r11 pass 24 A1: a qualified name is aliasable too, so
             # the path is [IO.Path]::Combine and Get-Module / Import-Module / Remove-Module are this module's cmdlet objects)
-            $dvMods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru)
+            $dvMods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru -AsCustomObject:$false)
             # (pass 15 A1 on 0c3164f1: a module the caller loaded with -Prefix lists its exports under the PREFIXED names while this filtered import still installs the
             # unprefixed helper here, so a name lookup in ExportedFunctions refused an intact sibling. The proof is the command itself: the helper this module's scope
             # resolves is a function OF the imported module, never a caller's function of the same name.)
@@ -2977,7 +2977,7 @@ function Initialize-VenueBoundedJobType {
         $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
         try {
             $held = @(Get-Module -Name DualVenueRunner | Where-Object { $_.Path -ieq $path }) | Select-Object -First 1
-            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -DisableNameChecking -ErrorAction Stop }
+            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -AsCustomObject:$false -DisableNameChecking -ErrorAction Stop }
             $script:VenueDvRunner = $held
         } catch { $script:VenueBoundedJobType = $false; return $false }
     }
