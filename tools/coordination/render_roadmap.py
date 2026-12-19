@@ -1016,16 +1016,57 @@ def _held_dir_fd(folder: str) -> "int | None":
     return None
 
 
-def _read_output(target: Path) -> bytes:
+def _held_entry(folder: str) -> "tuple | None":
+    """(fd or None, identity or None) of the newest open _FolderHold entry for `folder`, or None when no open hold has it."""
+    for hold in reversed(_HOLDS):
+        for held, fd, ident in hold.held:
+            if held == folder:
+                return fd, ident
+    return None
+
+
+def _sample_folder(target: Path, ident: tuple) -> None:
+    if _folder_id(target.parent) != tuple(ident):
+        raise _FolderMoved("the folder %s changed since the check (renamed away, or now a link or junction)" % target.parent)
+
+
+def _unheld_guard(target: Path) -> "tuple | None":
+    """(r10 pass 16 A1) For an output whose folder an open hold has WITHOUT a descriptor: a folder absent at the hold (no descriptor,
+    no identity) holds no output, so FileNotFoundError, never a read of a folder published for the read and withdrawn before still();
+    a folder the run could not open (identity only) returns its identity, sampled before the access and again after it (_FolderMoved
+    when either differs). Documented limit: with no descriptor, a folder rotated in after the first sample and back before the second
+    is not seen; a folder held with a descriptor has no such window. None when the folder is held with a descriptor or not held."""
+    entry = _held_entry(str(target.parent))
+    if entry is None or entry[0] is not None:
+        return None
+    if entry[1] is None:
+        raise FileNotFoundError(errno.ENOENT, "its folder was absent when the run held it", str(target))
+    _sample_folder(target, entry[1])
+    return entry[1]
+
+
+def _still_held(target: Path) -> None:
+    """(r10 pass 16 A2) still() of every open hold on `target`'s folder: _put calls it right before the install, after its compare of
+    the live entry, so a folder rotated in after the caller's still() is refused before its file is replaced."""
+    for hold in list(_HOLDS):
+        hold.still(target)
+
+
+def _read_output(target: Path, through_hold: bool = True) -> bytes:
     """`target`'s bytes, the one way this module reads an output (r9 pass 15 A2, A4). On POSIX the name is opened through the folder
     an open _FolderHold holds (openat on its descriptor), so a folder rotated in for the read and rotated back before still() is never
     read; elsewhere by its path (on Windows the hold already blocks the rotation). The open is non-blocking and the opened file must be
     a regular file (fstat): a FIFO with no writer made at the name after the probe is refused as _NotRegular, an OSError the callers
-    report as unreadable, never a read that waits for a writer. A FileNotFoundError still means absent."""
+    report as unreadable, never a read that waits for a writer. A FileNotFoundError still means absent. (r10 pass 16 A1) A folder held
+    without a descriptor: see _unheld_guard. (r10 pass 16 A2) `through_hold=False` reads the live entry by its path (non-blocking,
+    regular files only): _put compares the very entry its replace acts on."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
-    fd = _held_dir_fd(str(target.parent))
+    ident = _unheld_guard(target) if through_hold else None
+    fd = _held_dir_fd(str(target.parent)) if through_hold else None
     handle = os.open(target, flags) if fd is None else os.open(target.name, flags, dir_fd=fd)
     try:
+        if ident is not None:
+            _sample_folder(target, ident)
         if not stat.S_ISREG(os.fstat(handle).st_mode):
             raise _NotRegular(errno.EINVAL, "is not a regular file (a FIFO or a device?)", str(target))
         chunks = []
@@ -1040,10 +1081,14 @@ def _read_output(target: Path) -> bytes:
 
 def _stat_output(target: Path, follow: bool = True) -> os.stat_result:
     """os.stat (os.lstat when not `follow`) of an output, through the folder an open _FolderHold holds when POSIX allows it (r9 pass 15
-    A2 sibling), else by its path."""
+    A2 sibling), else by its path. (r10 pass 16 A1) A folder held without a descriptor: see _unheld_guard."""
+    ident = _unheld_guard(target)
     fd = _held_dir_fd(str(target.parent))
     if fd is None or (not follow and os.stat not in os.supports_follow_symlinks):
-        return os.stat(target) if follow else os.lstat(target)
+        st = os.stat(target) if follow else os.lstat(target)
+        if ident is not None:
+            _sample_folder(target, ident)
+        return st
     return os.stat(target.name, dir_fd=fd, follow_symlinks=follow)
 
 
@@ -1071,6 +1116,21 @@ def _remove(name: "str | Path") -> None:
 
 
 _ANY = object()   # _put's default `expect`: replace whatever the name holds
+
+
+def _new_mode() -> int:
+    """The mode a new output gets: 0o666 less the process umask (open(2)'s default)."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def _new_output_unreadable() -> bool:
+    """(r10 pass 16 A3) True when a new output, made with _new_mode(), could not be read back by this POSIX process (umask 0444: mode
+    0222, no owner read bit, not root). Windows always grants the owner read."""
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return False
+    return not _new_mode() & stat.S_IRUSR
 
 
 class _Changed(OSError):
@@ -1121,9 +1181,7 @@ def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" =
     try:
         mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
-        umask = os.umask(0)
-        os.umask(umask)
-        mode = 0o666 & ~umask
+        mode = _new_mode()
     try:
         fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".render_roadmap-", suffix=".tmp")
     except OSError as exc:   # (r8 pass 13 A5) the 28-byte temp name passes the path limit where the output's own name did not
@@ -1146,17 +1204,20 @@ def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" =
         except OSError:
             pass   # the permission bits are a courtesy; the bytes are the contract
         if expect is _ANY:
+            _still_held(target)   # (r10 pass 16 A2) the live folder is still the held one right before the install
             os.replace(name, target)
         elif expect is None:
+            _still_held(target)
             _install_new(name, target)
         else:
-            try:
-                now = _read_output(target)   # (r9 pass 15 A2, A4 sibling) through the held folder, never a blocking open
+            try:   # (r10 pass 16 A2) the live entry the replace acts on (not the held folder's), read without blocking (pass 15 A4)
+                now = _read_output(target, False)   # through_hold=False
             except FileNotFoundError:
                 now = None
             if now != expect:
                 raise _Changed("%s was changed by another writer while this run staged its bytes; it is kept as that writer left it"
                                % target)
+            _still_held(target)
             os.replace(name, target)
         if done is not None:   # (r9 pass 15 A1) a rename and a hard link keep the staged file's identity
             done.append((staged.st_dev, staged.st_ino))
@@ -1252,6 +1313,9 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
             old.append(None)
         except OSError as exc:
             _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
+    if any(before is None for before in old) and _new_output_unreadable():   # (r10 pass 16 A3) refused before any write
+        _die("the umask gives a new output mode %03o, which this run cannot read back to confirm the pair; set a umask that keeps the "
+             "owner read bit; no output file was changed" % _new_mode())
     attempted = 0
     installed = {}   # (r9 pass 15 A1) slot -> [the (st_dev, st_ino) _put installed], empty when the install never happened
     try:
