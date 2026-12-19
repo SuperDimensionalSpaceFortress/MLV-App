@@ -21,6 +21,7 @@ inline void matchMaskRows(const uint16_t *src, uint16_t *dst, int width, int hei
     const float black = static_cast<float>(black20);
     const float delta = static_cast<float>(delta20);
     // Build each exposure curve once per frame, not once per pixel.
+    // Preserve 0 samples as 0, matching kSrcPromoteMatch's `if (p != 0)` guard.
     uint16_t lut[2][16384];
     lut[0][0] = lut[1][0] = 0;
     auto to16 = [](float value) {
