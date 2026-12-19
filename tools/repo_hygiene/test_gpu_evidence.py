@@ -1960,6 +1960,23 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.assertRaisesRegex(ValueError, 'preview gpu_summary session mismatch'):
                     gate.check_modules(sm_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), sm_row)
 
+            # luna r72 A1: malformed non-dict log.gpuSummary must fail closed
+            bad_gs_dir = root / 'bad_gpu_summary_shape'
+            bad_gs_dir.mkdir()
+            (bad_gs_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            (bad_gs_dir / 'preview-1-warm.modules.json').write_text(json.dumps(dict(
+                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(bad_gs_dir / 'binding.json'),
+                host='ultra-magnus', attempt=1, scale=1, mode='warm', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+            (bad_gs_dir / 'preview-1-warm.receipt.json').write_text(json.dumps(dict(
+                process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                log=dict(summary=dict(session=8), gpuSummary=[]),
+                gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=3,
+                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=0),
+                validation=dict(ok=True, scale=1, presentedFrames=3))), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'invalid preview gpuSummary shape'):
+                gate.check_modules(bad_gs_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), sm_row)
+
             # sol r57 Blocker 2: build-backend-dll.ps1 refuses -SourceSha / -SourceDirty that disagree with git checkout
             self.assertIn('mismatches git HEAD', backend_text)
             self.assertIn('mismatches git dirty state', backend_text)

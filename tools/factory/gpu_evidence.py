@@ -427,12 +427,15 @@ def check_modules(folder, binding, plan, row):
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
-    summary_obj = gui.get('log', {}).get('summary')
+    log_obj = gui.get('log', {})
+    if isinstance(log_obj, dict) and 'gpuSummary' in log_obj:
+        require(isinstance(log_obj.get('gpuSummary'), dict), 'invalid preview gpuSummary shape')
+    summary_obj = log_obj.get('summary') if isinstance(log_obj, dict) else None
     s_sess = summary_obj.get('session') if isinstance(summary_obj, dict) else None
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
-        gui.get('log', {}).get('gpuSummary'),
-        gui.get('log', {}).get('summary', {}).get('gpu_summary'),
+        log_obj.get('gpuSummary') if isinstance(log_obj, dict) else None,
+        summary_obj.get('gpu_summary') if isinstance(summary_obj, dict) else None,
     ) if isinstance(s, dict)]
     summary_keys = ('cpu_frames', 'gpu_preview_frames', 'gpu_recon_readback_frames',
                     'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames')
