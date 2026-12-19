@@ -3290,7 +3290,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $receiptSha = $(if ($rs) { $rs.Substring('DVE_RECEIPT_SHA256='.Length) } else { '' })
                 $dl = $legLines | Where-Object { $_ -match '^DVE_DETAIL=' } | Select-Object -Last 1
                 $detail = $(if ($dl) { ($dl -replace '^DVE_DETAIL=', '').Trim() } else { '' })
-                $legJobId = @(Get-VenueRemoteJobIds -Text $text | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
+                # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r7 (adversary-117c2e92.json A2): the job id from the child's STDOUT alone (the stream Invoke-VenueLeg prints DVE_JOB_ID on, and the one the
+                # receipt path and sha256 above come from), never the merged text, where a stderr line printed after stdout named an earlier job and bound its receipt's reading. Every
+                # use below (the cancel, the result read, the withdraw, the row and the lj92 identity) reads this one value
+                $legJobId = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
                 if ($lp.timedOut) {
                     # Still running at the lease's end: killed with its tree. Never counted and never re-run (a leg that outlives a whole lease is not retried lease
                     # after lease). Its agent job is asked to cancel too, in case the agent's own bound has not stopped it yet. The batch ends: its lease is over.

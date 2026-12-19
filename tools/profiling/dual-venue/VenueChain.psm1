@@ -2317,6 +2317,16 @@ function Get-VenueLegHostLoad {
                     if (-not ($idWant -is [string] -and $idWant.Length -gt 0 -and $idGot -is [string] -and [string]::Equals($idGot, $idWant, $idCmp))) { $rcLj92 = $null; break }
                 }
             }
+            # r7 (adversary-117c2e92.json A4): and the receipt's OWN outcome is a measured PASS or FAIL (one plain string, ordinal), the only outcomes Invoke-VenueLeg writes a number
+            # for: an INVALID, UNRESOLVED, absent, null, array or other-case outcome binds no reading, whatever outcome the leg printed
+            if ($null -ne $rcLj92) {
+                # (the member name ordinal too, as lj92Prefetch's above: an `Outcome` member is not the writer's)
+                $rcOutP = $rc.PSObject.Properties['outcome']
+                # a plain assignment, never $( ), which unrolls a one-element array ["PASS"] into the string it holds (r5 fix 2's rule)
+                $rcOutcome = $null
+                if ($null -ne $rcOutP -and [string]::Equals($rcOutP.Name, 'outcome', [StringComparison]::Ordinal)) { $rcOutcome = $rcOutP.Value }
+                if (-not ($rcOutcome -is [string] -and ([string]::Equals($rcOutcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($rcOutcome, 'FAIL', [StringComparison]::Ordinal)))) { $rcLj92 = $null }
+            }
             $unknown | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92
         }
         if ($PSBoundParameters.ContainsKey('ExpectResultJsonSha256')) {

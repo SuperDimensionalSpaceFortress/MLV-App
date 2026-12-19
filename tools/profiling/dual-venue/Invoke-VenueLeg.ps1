@@ -98,6 +98,8 @@ $ErrorActionPreference = 'Stop'
 $script:lj92Reading = $null
 # r6 (adversary-e658ad7c.json A2): the job id this run submits (set where it is printed, DVE_JOB_ID), which Complete-Receipt binds as the receipt's jobId; $null on a terminal before it
 $jobStem = $null
+# r7 (adversary-117c2e92.json A3): the playback job id once it is PRINTED (DVE_JOB_ID, section 6), the value Complete-Receipt binds; $null on every terminal before that print
+$script:printedJobId = $null
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -410,7 +412,9 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     $receipt['lj92Prefetch'] = $lj92Text
     # r6 (adversary-e658ad7c.json A2): and the job id this invocation printed (DVE_JOB_ID, with the lease batch's token in it), so the batch takes the value only from the receipt of the
     # invocation that named that job: a genuine same-cell receipt of an EARLIER invocation (another batch run, another job) binds nothing for this one
-    $receipt['jobId'] = $jobStem
+    # r7 (adversary-117c2e92.json A3): the PRINTED playback job id ($script:printedJobId, set only where `DVE_JOB_ID=$jobStem` is written), never the stem itself, which exists from
+    # the start: a -HealthOnly run, a refusal or an unhealthy venue printed only the -health probe id (or nothing), so its receipt names no playback job
+    $receipt['jobId'] = $script:printedJobId
     try {
         $path = Write-DvReceipt -Receipt $receipt -ReceiptRoot $ReceiptRoot -RepoRoot $RepoRoot -OfflineTestMode:$OfflineTestMode -LegSpecBytes $specBytes
     } catch {
@@ -821,6 +825,7 @@ try {
     # --- 6. submit (the venue's settings are isolated by the app; the receipt proves it from the run log) -----
     $timeoutSec = [int]$generated.recommendedJobTimeoutSec + 120
     Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
+    $script:printedJobId = $jobStem   # r7 (A3): from here on the receipt names this job
     $run = Submit-VenueJob -ScriptPath $jobFile -JobId $jobStem -TimeoutSec $timeoutSec -QueueSec ([int]$spec.timeouts.queueWaitSec) -ClaimedExtraSec ([int]$spec.timeouts.extraClaimedWaitSec)
     Write-NotAfterVerdict $run
     $receipt.evidence.umRunOutcome = $run.umOutcome

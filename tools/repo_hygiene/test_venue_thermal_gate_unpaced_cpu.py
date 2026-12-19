@@ -1705,7 +1705,8 @@ R5_QUIET_RESULT = ('{"schema":"mlvapp-gui-smoke-result.v2","hostLoad":{"before":
 # r6 (adversary-e658ad7c.json A2): and the job id the invocation printed (the receipt's jobId member), so a genuine receipt of another invocation of the same cell binds nothing
 R5_JOB = "dve-hs-cell-bachelor-cpu-20261219000000-lb0123456789ab"
 R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor", "jobId": R5_JOB}
-R5_IDENT_JSON = ('"legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"},"jobId":"' + R5_JOB + '"')
+# r7 (adversary-117c2e92.json A4): and the receipt's own outcome, a measured PASS (the only receipts Invoke-VenueLeg writes a number in are PASS or FAIL ones)
+R5_IDENT_JSON = ('"outcome":"PASS","legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"},"jobId":"' + R5_JOB + '"')
 R5_SUBJECT_PS = "@{ " + "; ".join(f"{k} = '{v}'" for k, v in R5_IDENT.items()) + " }"
 
 
@@ -2121,6 +2122,144 @@ class HostSlowLj92CovariateR7LocationPremiseTests(unittest.TestCase):
         self.assertEqual(readers(" (C:/build=fast/session/platform/qt/MainWindow.cpp:12404)"), [None, None, True, None])
         self.assertEqual(readers(" (C:/build-fast/session/platform/qt/MainWindow.cpp:12404)"), ["99.000", 1, False, 27.43])
         self.assertEqual(readers(""), ["99.000", 1, False, 27.43])
+
+
+R7_START = "playback_smoke.start session=3 worker_threads=8 "
+
+
+def r7_start_reads(tails: list[str]) -> list[dict]:
+    """Get-DvSmokeSessionLineRead -Marker start over the measured marker, its summary and one start record `R7_START + tail`: (found, unreadable, worker_threads) per tail."""
+    calls = ", ".join(f"$(Get-DvSmokeSessionLineRead -LogText {ps_str(R3_MARK + R3_SUM + R7_START + t + chr(10))} -Marker 'start' | ForEach-Object {{ [pscustomobject]@{{ f = [bool]$_.found; u = [bool]$_.unreadable; w = $_.fields['worker_threads'] }} }})"
+                      for t in tails)
+    return module_json(DV_RUNNER, calls)
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR7ModuleTests(unittest.TestCase):
+    """r7 (adversary-117c2e92.json A1, A4): an app-echoed env value names no session word; a receipt binds a reading only when its own outcome is PASS or FAIL."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_r7_a1_its_input_an_env_value_session_keeps_the_start_record(self) -> None:
+        # adversary-117c2e92.json A1, its input: an inherited MLVAPP_PLAYBACK_SCOPE_INTERVAL_MS=session, which the app echoes as `env_playback_scope_interval_ms=session`. RED on 117c2e92:
+        # the record named `session` twice and read unreadable (no worker_threads), so Get-DvWorkerThreadsEvidence turned a valid leg INVALID. Controls: a second session FIELD (its own
+        # token), a key in another case, a key glued to text before it, and an env value that is a session field on its own token are still refused
+        got = r7_start_reads(["env_playback_scope_interval_ms=session", "env_playback_scope_interval_ms=session=4", "env_omp_num_threads=x(session)y",
+                              "env_playback_scope_interval_ms=150 session=4", "ENV_PLAYBACK_SCOPE_INTERVAL_MS=session", "xenv_playback=session", "env_a=1 x(session=4)", ""])
+        self.assertEqual([(g["f"], g["u"], g["w"]) for g in got],
+                         [(True, False, "8"), (True, False, "8"), (True, False, "8"),
+                          (True, True, None), (True, True, None), (True, True, None), (True, True, None), (True, False, "8")], got)
+
+    def test_r7_a1_property_a_start_record_is_readable_iff_it_names_session_once_outside_env_values(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated start records against an exact oracle written from the writer's grammar, not the reader's regex: the record is
+        # space-separated fields (LogLineField.h fieldValue maps every space in a value to `_`), a field whose key is `env_<name>` carries the variable's text as its value, and the record
+        # is the measured session's iff the word `session` (bounded by any non-[A-Za-z0-9_] character, ASCII case folded) appears exactly once in it once env values are set aside
+        rng = random.Random(20261219 + 7)
+        values = ["session", "150", "session=4", "x(session)", "a.session.b", "Session", "unset", "s_session", "session_x"]
+        extras = ["", "session=4", "SESSION=4", "ENV_A=session", "x(session=4)", "note=session", "env_b=session", "envx=session"]
+
+        def oracle(tail: str) -> bool:
+            text = R7_START + tail
+            kept = []
+            for tok in text.split(" "):
+                m = re.match(r"(env_[A-Za-z0-9_]+)=", tok)
+                kept.append(m.group(1) + "=" if m else tok)
+            joined = " ".join(kept)
+            return len(re.findall(r"(?<![A-Za-z0-9_])session(?![A-Za-z0-9_])", joined, re.IGNORECASE)) == 1
+
+        tails = []
+        for _ in range(24):
+            parts = [f"env_playback_scope_interval_ms={rng.choice(values)}"]
+            e = rng.choice(extras)
+            if e:
+                parts.insert(rng.randint(0, 1), e)
+            tails.append(" ".join(parts))
+        got = r7_start_reads(tails)
+        want = [oracle(t) for t in tails]
+        self.assertTrue(any(want) and not all(want), "the generator must cover both outcomes")
+        for t, g, w in zip(tails, got, want):
+            with self.subTest(tail=t):
+                self.assertEqual((g["u"], g["w"]), (False, "8") if w else (True, None))
+
+    def test_r7_a4_a_receipt_whose_own_outcome_is_no_measurement_binds_no_reading(self) -> None:
+        # adversary-117c2e92.json A4: a receipt that binds the line and the identity but whose own outcome is not PASS/FAIL (INVALID, UNRESOLVED, absent, null, an array, another case, a
+        # member spelled `Outcome`) reads no value, whatever the leg printed. RED on 117c2e92: every row read the line
+        base = R5_IDENT_JSON.replace('"outcome":"PASS",', "")
+        cases = [("PASS", '"outcome":"PASS",' + base, True), ("FAIL", '"outcome":"FAIL",' + base, True), ("INVALID", '"outcome":"INVALID",' + base, False),
+                 ("UNRESOLVED", '"outcome":"UNRESOLVED",' + base, False), ("absent", base, False), ("null", '"outcome":null,' + base, False),
+                 ("array", '"outcome":["PASS"],' + base, False), ("lower", '"outcome":"pass",' + base, False), ("Outcome member", '"Outcome":"PASS",' + base, False)]
+        calls = []
+        for i, (_, ident, _) in enumerate(cases):
+            p, sha = r5_receipt(self.tmp / f"o{i}", '"lj92Prefetch":"' + R5_LINE + '"', ident=ident)
+            calls.append(f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS}).receiptLj92 }}")
+        got = module_json(VENUE_CHAIN, ", ".join(calls))
+        self.assertEqual([g["v"] for g in got], [R5_LINE if ok else None for *_, ok in cases], list(zip([c[0] for c in cases], got)))
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR7RunnerTests(unittest.TestCase):
+    """r7 (adversary-117c2e92.json A2, A4) through the lease batch: the job id is the child's stdout one; a receipt whose own outcome is INVALID is no reading."""
+
+    setUp = HostSlowLj92CovariateR6RunnerTests.setUp
+    _init_case = HostSlowLj92CovariateR6RunnerTests._init_case
+    batch_cmd = HostSlowLj92CovariateR6RunnerTests.batch_cmd
+    batches = HostSlowLj92CovariateR6RunnerTests.batches
+    events_raw = HostSlowLj92CovariateR6RunnerTests.events_raw
+    _mirror_with_bad_sidecar = HostSlowLj92CovariateR6RunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+    leg_lines = HostSlowLj92CovariateRunnerTests.leg_lines
+    setUpClass = classmethod(HostSlowLj92CovariateRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(HostSlowLj92CovariateRunnerTests.tearDownClass.__func__)
+
+    def test_r7_a2_its_input_a_stderr_job_id_binds_no_earlier_receipt(self) -> None:
+        # adversary-117c2e92.json A2, its input: leg 1's genuine receipt (its own outcome PASS) supplied no reading (it printed INVALID), and leg 2 forwards that receipt's path, sha256
+        # and line with its own job id and PASS on stdout, then names leg 1's job on STDERR. RED on 117c2e92: the merged-stream job id was leg 1's, so leg 2 recorded 27.430 and leg 3
+        # took it as its reference
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="INVALID,PASS,PASS", FAKE_LEG_REPLAY="0,1,0", FAKE_LEG_STDERR_JOB="0,1,0", FAKE_LEG_RECEIPT_OUTCOME='json:"PASS",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        rows = [(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(rows, [("INVALID", None, 0), ("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+        # (the row's jobId is the stdout one: leg 2's own job, never leg 1's)
+        self.assertNotEqual(b["legs"][1]["jobId"], b["legs"][0]["jobId"], b["legs"])
+
+    def test_r7_a4_its_input_a_receipt_whose_own_outcome_is_invalid_is_no_reading(self) -> None:
+        # adversary-117c2e92.json A4, its input: FAKE_LEG_LJ92=27.430, printed PASS, the receipt's own outcome INVALID (identity and quiet result bound). RED on 117c2e92: counted with 27.430
+        r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_RECEIPT_OUTCOME='json:"INVALID",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR7LegTests(tde.RunnerHarness, unittest.TestCase):
+    """r7 (adversary-117c2e92.json A3): the receipt names a playback job only once the leg printed it."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_r7_a3_its_input_a_health_only_receipt_names_no_playback_job(self) -> None:
+        # adversary-117c2e92.json A3, its input: -HealthOnly on a healthy venue prints only the -health probe id, so its UNRESOLVED receipt's jobId is null. RED on 117c2e92: it named the
+        # never-submitted playback stem. Sibling: a generator refusal before the health probe names none either. Control: a full run names the job it printed (R6LegTests)
+        for label, kw in (("health-only", dict(extra=["-HealthOnly"])), ("generator refusal", dict(gen_refusal="PLAYBACK_ATTR3_UNIT_REFUSAL"))):
+            with self.subTest(label):
+                proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), **kw)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIsNotNone(receipt, proc.stdout)
+                self.assertNotIn(receipt.get("outcome"), ("PASS", "FAIL"), receipt)
+                jobs = [j for j in re.findall(r"(?m)^DVE_JOB_ID=(.*?)\r?$", proc.stdout) if not j.endswith("-health")]
+                self.assertEqual(jobs, [], proc.stdout)
+                self.assertIn("jobId", receipt)
+                self.assertIsNone(receipt["jobId"], receipt)
 
 
 if __name__ == "__main__":

@@ -9927,9 +9927,14 @@ function Test-DvRecordNamesSessionOnce {
     # field from such a record (the summary, conform, session-line and overlap readers refuse it whole).
     # r2 fix 1 (adversary-83bea53f.json A2): the words are counted on the record BODY: the log prefix's bracket groups ($script:DvRecordStart) are no part of the record, so a
     # `[session] ` prefix never makes a genuine record ambiguous
+    # r7 (adversary-117c2e92.json A1): the VALUE of an app-echoed environment field is the variable's own text, never a word of the record: the app writes it as ONE field
+    # (`env_<name>=<value>`, LogLineField.h envFieldValue: every space maps to `_`, so the value ends at the next space), and an inherited MLVAPP_PLAYBACK_SCOPE_INTERVAL_MS=session
+    # made a genuine start record name `session` twice. Only a lower-case `env_` key that starts a field is such a field; its value is dropped before the count, its key is kept, and
+    # any other spelling (ENV_, a key glued to text before it) is counted whole as before
     param([AllowNull()][AllowEmptyString()][string]$Record)
     if ([string]::IsNullOrEmpty($Record)) { return $false }
-    [regex]::Matches([regex]::Replace($Record, $script:DvRecordStart, ''), '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
+    $countText = [regex]::Replace([regex]::Replace($Record, $script:DvRecordStart, ''), '(?<![^ ])(?<k>env_[A-Za-z0-9_]+)=[^ ]*', '${k}=')
+    [regex]::Matches($countText, '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
 }
 
 Export-ModuleMember -Function Get-DvLj92PrefetchAvg, Test-DvOrdinalIn,Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
