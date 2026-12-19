@@ -592,25 +592,41 @@ if (-not $referenceFrameIsChild) {
             # folder, throws untyped (REFERENCE_FRAME_JOB_WRITE_FAILED), as the base threw on every failed write. The session deletes nothing.
             $childPublished = $false
             $childWriteFailed = $false
-            $childFolderCreated = $false
             $childStream = $null
             # A FOLDER COUNTS AS CREATED ONLY IF ONE NOW EXISTS THAT DID NOT (adversary r10 pass A4 on d3253915: the flag was set before CreateDirectory ran, so a
-            # creation that failed having created nothing, under a parent that is a file or denies adding a folder, threw untyped): the first missing folder of
-            # the path is noted before the attempt, and a failure leaves the refusal typed unless that folder exists afterwards.
-            $childFirstMissing = $null
+            # creation that failed having created nothing, under a parent that is a file or denies adding a folder, threw untyped).
+            # AND ONLY IF THIS RUN'S OWN CALL CREATED IT (r17, adversary r16 pass A3 on cf62b0fa: "exists afterwards" is not "created by
+            # this run": a second run that created the missing folder between this run's look and its CreateDirectory, which returns the existing folder, made
+            # this run claim the folder, and an open that then failed on that run's handle threw untyped). Each missing level, outermost first, is created by the
+            # Windows call that FAILS when the folder already exists (CreateDirectoryW, reached through the runtime's own binding Interop.Kernel32.CreateDirectory:
+            # [IO.Directory]::CreateDirectory hands back an existing folder as if it had made it, and the session may neither run a command nor rename or delete
+            # a path). A level counts as this run's only when that call succeeded; a level whose call failed while the folder exists was made by another run and
+            # is used as it is. On a runtime without that binding the base's CreateDirectory runs, and a level that exists afterwards counts as this run's (the
+            # r10 rule, which fails toward the untyped throw).
+            $childFolderCreated = $false
             try {
                 $finalDirectory = [IO.Path]::GetDirectoryName($finalOutFile)
-                if (-not [string]::IsNullOrEmpty($finalDirectory) -and -not [IO.Directory]::Exists($finalDirectory)) {
-                    $childFirstMissing = $finalDirectory
-                    $childParent = [IO.Path]::GetDirectoryName($childFirstMissing)
-                    while (-not [string]::IsNullOrEmpty($childParent) -and -not [IO.Directory]::Exists($childParent)) {
-                        $childFirstMissing = $childParent
-                        $childParent = [IO.Path]::GetDirectoryName($childFirstMissing)
+                $childLevels = [System.Collections.Generic.List[string]]::new()
+                $childProbe = $finalDirectory
+                while (-not [string]::IsNullOrEmpty($childProbe) -and -not [IO.Directory]::Exists($childProbe)) { $childLevels.Insert(0, $childProbe); $childProbe = [IO.Path]::GetDirectoryName($childProbe) }
+                $createDirectoryExclusive = $null
+                if ($childLevels.Count -gt 0) {
+                    try { $createDirectoryExclusive = [object].Assembly.GetType('Interop+Kernel32').GetMethod('CreateDirectory', [Reflection.BindingFlags]'NonPublic, Static') } catch { $createDirectoryExclusive = $null }
+                    if ($null -ne $createDirectoryExclusive -and (@($createDirectoryExclusive.GetParameters()).Count -ne 2 -or $createDirectoryExclusive.ReturnType -ne [bool])) { $createDirectoryExclusive = $null }
+                }
+                foreach ($childLevel in $childLevels) {
+                    if ($null -ne $createDirectoryExclusive) {
+                        $createArguments = [object[]]::new(2)
+                        $createArguments[0] = [string]$childLevel
+                        if ([bool]$createDirectoryExclusive.Invoke($null, $createArguments)) { $childFolderCreated = $true; continue }
+                        $createError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+                        if ([IO.Directory]::Exists($childLevel)) { continue }
+                        throw [ComponentModel.Win32Exception]::new($createError)
                     }
-                    try { [void][IO.Directory]::CreateDirectory($finalDirectory) } finally { $childFolderCreated = [IO.Directory]::Exists($childFirstMissing) }
+                    try { [void][IO.Directory]::CreateDirectory($childLevel) } finally { if ([IO.Directory]::Exists($childLevel)) { $childFolderCreated = $true } }
                 }
                 $childStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            } catch { $childWriteFailed = $childFolderCreated -or ($null -ne $childFirstMissing -and [IO.Directory]::Exists($childFirstMissing)) }
+            } catch { $childWriteFailed = $childFolderCreated }
             if ($null -ne $childStream) {
                 try {
                     $childStream.Write($childJobBytes, 0, $childJobBytes.Length)
@@ -1338,6 +1354,56 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
 # [hashtable] whose value is known only on the venue): r15, adversary r15 pass A1 on eabe7234, a [ValidateScript()] on -Environment was admitted and refused
 # the job's one-entry table at binding (227). So -Environment has exactly one type constraint, [hashtable], and besides it only [Parameter()] (Mandatory or
 # not); every other parameter is optional with a constant default and no attribute but a well-formed ValidateSet / ValidateRange.
+# A VALUE A TOP-LEVEL ASSIGNMENT OF THE GATE SCRIPT MAY HOLD (Test-ReferenceFrameParentEnvironmentGuard, below): built only from constants (a string, an int,
+# a long or a double), $true / $false / $null, variables an earlier such statement assigned ($AssignedNames), arrays and hashtables of these (constant keys),
+# a minus on a number, and + - * / of two constants of one kind (two strings: + only; two numbers: / only by a nonzero constant). Read by the parser, never
+# run. A named function, so its recursion is an ordinary command call: r17, adversary r16 pass A1 on cf62b0fa, the r16 form was an in-memory script block
+# called with `&`, which the generator's process census (every `&` is a native launch and sits inside a try with a catch) counted as ten unguarded launches.
+function Test-ReferenceFrameGateLoadValue($Node, [System.Collections.Generic.HashSet[string]]$AssignedNames) {
+    $language = 'System.Management.Automation.Language.'
+    if ($Node -is [type]"${language}PipelineAst") { return (@($Node.PipelineElements).Count -eq 1 -and (Test-ReferenceFrameGateLoadValue -Node $Node.PipelineElements[0] -AssignedNames $AssignedNames)) }
+    if ($Node -is [type]"${language}CommandExpressionAst") { return (@($Node.Redirections).Count -eq 0 -and (Test-ReferenceFrameGateLoadValue -Node $Node.Expression -AssignedNames $AssignedNames)) }
+    # no [decimal] (r16, adversary r16 pass A1 on 6d097faf: 79228162514264337593543950335d + 1d threw OverflowException at load); int and long
+    # arithmetic widens to double and double arithmetic never throws, so only those number kinds are admitted
+    if ($Node -is [type]"${language}ConstantExpressionAst") { return ($Node.Value -is [string] -or $Node.Value -is [int] -or $Node.Value -is [long] -or $Node.Value -is [double]) }
+    if ($Node -is [type]"${language}VariableExpressionAst") {
+        if ($Node.VariablePath.IsDriveQualified -or -not ($Node.VariablePath.IsUnqualified -or $Node.VariablePath.IsScript)) { return $false }
+        $readName = [regex]::Replace([string]$Node.VariablePath.UserPath, '^(?i:script):', '')
+        return (@('true', 'false', 'null') -contains $readName.ToLowerInvariant()) -or $AssignedNames.Contains($readName)
+    }
+    if ($Node -is [type]"${language}UnaryExpressionAst") {
+        return ($Node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and $Node.Child -is [type]"${language}ConstantExpressionAst" -and
+                ($Node.Child.Value -is [int] -or $Node.Child.Value -is [long] -or $Node.Child.Value -is [double]))
+    }
+    if ($Node -is [type]"${language}ParenExpressionAst") { return (Test-ReferenceFrameGateLoadValue -Node $Node.Pipeline -AssignedNames $AssignedNames) }
+    if ($Node -is [type]"${language}ArrayLiteralAst") {
+        foreach ($element in @($Node.Elements)) { if (-not (Test-ReferenceFrameGateLoadValue -Node $element -AssignedNames $AssignedNames)) { return $false } }
+        return $true
+    }
+    if ($Node -is [type]"${language}ArrayExpressionAst") {
+        if (@(foreach ($trap in @($Node.SubExpression.Traps)) { if ($null -ne $trap) { $trap } }).Count -ne 0) { return $false }
+        foreach ($element in @($Node.SubExpression.Statements)) { if (-not (Test-ReferenceFrameGateLoadValue -Node $element -AssignedNames $AssignedNames)) { return $false } }
+        return $true
+    }
+    if ($Node -is [type]"${language}HashtableAst") {
+        foreach ($pair in @($Node.KeyValuePairs)) {
+            if ($pair.Item1 -isnot [type]"${language}ConstantExpressionAst" -or -not (Test-ReferenceFrameGateLoadValue -Node $pair.Item1 -AssignedNames $AssignedNames) -or
+                -not (Test-ReferenceFrameGateLoadValue -Node $pair.Item2 -AssignedNames $AssignedNames)) { return $false }
+        }
+        return $true
+    }
+    if ($Node -is [type]"${language}BinaryExpressionAst") {
+        if ($Node.Left -isnot [type]"${language}ConstantExpressionAst" -or $Node.Right -isnot [type]"${language}ConstantExpressionAst" -or
+            -not (Test-ReferenceFrameGateLoadValue -Node $Node.Left -AssignedNames $AssignedNames) -or -not (Test-ReferenceFrameGateLoadValue -Node $Node.Right -AssignedNames $AssignedNames)) { return $false }
+        $leftIsString = $Node.Left.Value -is [string]
+        if ($leftIsString -ne ($Node.Right.Value -is [string])) { return $false }
+        $operator = [System.Management.Automation.Language.TokenKind]
+        if ($leftIsString) { return $Node.Operator -eq $operator::Plus }
+        if ($Node.Operator -eq $operator::Divide) { return $Node.Right.Value -ne 0 }
+        return @($operator::Plus, $operator::Minus, $operator::Multiply) -contains $Node.Operator
+    }
+    return $false
+}
 function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $parseTokens = $null
     $parseErrors = $null
@@ -1363,49 +1429,6 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     $knownNames += @('args', 'input', 'this', '_', 'PSItem', 'MyInvocation', 'PSBoundParameters', 'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Error', 'Matches',
                      'LASTEXITCODE', 'PSCmdlet', 'foreach', 'switch', 'StackTrace', 'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'PSDebugContext', 'PSSenderInfo')
     $assignedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $language = 'System.Management.Automation.Language.'
-    $isLoadValue = $null
-    $isLoadValue = {
-        param($node)
-        if ($node -is [type]"${language}PipelineAst") { return (@($node.PipelineElements).Count -eq 1 -and (& $isLoadValue $node.PipelineElements[0])) }
-        if ($node -is [type]"${language}CommandExpressionAst") { return (@($node.Redirections).Count -eq 0 -and (& $isLoadValue $node.Expression)) }
-        # no [decimal] (r16, adversary r16 pass A1 on 6d097faf: 79228162514264337593543950335d + 1d threw OverflowException at load); int and long
-        # arithmetic widens to double and double arithmetic never throws, so only those number kinds are admitted
-        if ($node -is [type]"${language}ConstantExpressionAst") { return ($node.Value -is [string] -or $node.Value -is [int] -or $node.Value -is [long] -or $node.Value -is [double]) }
-        if ($node -is [type]"${language}VariableExpressionAst") {
-            if ($node.VariablePath.IsDriveQualified -or -not ($node.VariablePath.IsUnqualified -or $node.VariablePath.IsScript)) { return $false }
-            $readName = [regex]::Replace([string]$node.VariablePath.UserPath, '^(?i:script):', '')
-            return (@('true', 'false', 'null') -contains $readName.ToLowerInvariant()) -or $assignedNames.Contains($readName)
-        }
-        if ($node -is [type]"${language}UnaryExpressionAst") {
-            return ($node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and $node.Child -is [type]"${language}ConstantExpressionAst" -and
-                    ($node.Child.Value -is [int] -or $node.Child.Value -is [long] -or $node.Child.Value -is [double]))
-        }
-        if ($node -is [type]"${language}ParenExpressionAst") { return (& $isLoadValue $node.Pipeline) }
-        if ($node -is [type]"${language}ArrayLiteralAst") { foreach ($element in @($node.Elements)) { if (-not (& $isLoadValue $element)) { return $false } }; return $true }
-        if ($node -is [type]"${language}ArrayExpressionAst") {
-            if (@(foreach ($trap in @($node.SubExpression.Traps)) { if ($null -ne $trap) { $trap } }).Count -ne 0) { return $false }
-            foreach ($element in @($node.SubExpression.Statements)) { if (-not (& $isLoadValue $element)) { return $false } }
-            return $true
-        }
-        if ($node -is [type]"${language}HashtableAst") {
-            foreach ($pair in @($node.KeyValuePairs)) {
-                if ($pair.Item1 -isnot [type]"${language}ConstantExpressionAst" -or -not (& $isLoadValue $pair.Item1) -or -not (& $isLoadValue $pair.Item2)) { return $false }
-            }
-            return $true
-        }
-        if ($node -is [type]"${language}BinaryExpressionAst") {
-            if ($node.Left -isnot [type]"${language}ConstantExpressionAst" -or $node.Right -isnot [type]"${language}ConstantExpressionAst" -or
-                -not (& $isLoadValue $node.Left) -or -not (& $isLoadValue $node.Right)) { return $false }
-            $leftIsString = $node.Left.Value -is [string]
-            if ($leftIsString -ne ($node.Right.Value -is [string])) { return $false }
-            $operator = [System.Management.Automation.Language.TokenKind]
-            if ($leftIsString) { return $node.Operator -eq $operator::Plus }
-            if ($node.Operator -eq $operator::Divide) { return $node.Right.Value -ne 0 }
-            return @($operator::Plus, $operator::Minus, $operator::Multiply) -contains $node.Operator
-        }
-        return $false
-    }
     foreach ($statement in @($scriptAst.EndBlock.Statements)) {
         if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }
         if ($statement -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $statement.Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
@@ -1414,7 +1437,7 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
         if ($target.IsDriveQualified -or -not ($target.IsUnqualified -or $target.IsScript)) { return $false }
         $targetName = [regex]::Replace([string]$target.UserPath, '^(?i:script):', '')
         if ($targetName -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*\z' -or @($knownNames | Where-Object { [string]::Equals($_, $targetName, [StringComparison]::OrdinalIgnoreCase) }).Count -ne 0) { return $false }
-        if (-not (& $isLoadValue $statement.Right)) { return $false }
+        if (-not (Test-ReferenceFrameGateLoadValue -Node $statement.Right -AssignedNames $assignedNames)) { return $false }
         [void]$assignedNames.Add($targetName)
     }
     # a declaration names the command with or without a scope prefix (function script:X, local:, global:, private:), and each defines the X the job calls
@@ -1608,6 +1631,7 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
                 $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)
             }
         }
+        $captureOverrides = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         # The capture REFUSES some inherited names (exit 44, its parent-environment guard: an MLVAPP_AUTOPLAY_* hook, MLVAPP_PLAY_PACE_MODE, a range-changing
         # variable; r14, adversary r13 pass-2 A1 on b3b1a1c5), and the scrub above removed them before the capture could see them, so a request the capture
         # refuses ran. The names the scrub removed are judged here, in this process, by the VERIFIED bundle's own guard (the Test-GuiSmokeParentEnvironment the
@@ -1622,6 +1646,21 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
             # called with no table refused the capture's no-argument call and passed this one): the no-argument call, then the -Environment call with the
             # names and their values. The script's own output while it loads is not a guard record, as in the capture, where the dot-source line stands outside
             # its calls (r15, adversary r15 pass A1 on 600d8ea2).
+            # THE VALUES THE CAPTURE WOULD JUDGE (r17, adversary r16 pass A2 on cf62b0fa): the capture sets every -ExtraEnv key in its own process BEFORE its
+            # two calls (capture-reference-frame.ps1: Set-Item env: for each key, then the guard), so an inherited name this job's -ExtraEnv also sets is
+            # never judged at its inherited value there: an inherited MLVAPP_PLAYBACK_QUALITY_MODE=2 the profile's 1 replaces was refused here (44) and accepted
+            # by the capture. Each such name is judged at the value the job hands the capture, in both calls: in the table, and in this process for the
+            # no-argument call. The values are read back from the very pairs the -ExtraEnv above is built from, so the two cannot differ.
+            foreach ($extraEnvPair in $extraEnvPairs) {
+                $overrideMatch = [regex]::Match([string]$extraEnvPair, "(?s)^([^ ]+) = '(.*)'\z")
+                if (-not $overrideMatch.Success) { $captureRefusal = 'CAPTURE: REFUSED - EXTRA_ENV_UNREADABLE'; break }
+                $captureOverrides[$overrideMatch.Groups[1].Value] = $overrideMatch.Groups[2].Value.Replace("''", "'")
+            }
+            foreach ($overrideName in @($captureOverrides.Keys)) {
+                if ($scrubbedNames.ContainsKey($overrideName)) { $scrubbedNames[$overrideName] = [string]$captureOverrides[$overrideName] }
+                [Environment]::SetEnvironmentVariable([string]$overrideName, [string]$captureOverrides[$overrideName])
+            }
+            # (an unreadable pair is already a refusal above; a guard refusal can only replace it with another)
             $envGates = & { $null = . $scrubGuardPath; , @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $scrubbedNames)) }
             foreach ($envGate in $envGates) {
                 if ($envGate.verdict -ne 'OK') { $captureRefusal = "CAPTURE: REFUSED - $($envGate.message)"; break }
@@ -1629,6 +1668,8 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         }
         # only now, after the judgement, are the inherited names removed
         foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }
+        # and the -ExtraEnv values set for the judgement only (r17): the job's process carries none of them past it (the two switches are set again below)
+        foreach ($overrideName in @($captureOverrides.Keys)) { [Environment]::SetEnvironmentVariable([string]$overrideName, [NullString]::Value) }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
