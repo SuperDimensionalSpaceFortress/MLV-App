@@ -7228,8 +7228,9 @@ exit 0
 
     # The lease batch, -LegSet: a COPY of the batch whose planner call is followed by the fixture's swap (the race the preflight must survive), and whose plan stage ends
     # the run by printing the hash each leg child would be bound to (the leg's -ExpectSpecSha256: SpecBudgetSha256), so no claim, lease or venue is involved.
-    BATCH_PLAN_ANCHOR = ('    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { \'\' }) -NotAfterUtc $deadline } catch { Stop-Usage $_.Exception.Message }'
-                         "   # (r6 pass 10 A5: the planner's reads stop at -DeadlineUtc)\n")
+    # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8, adversary pass 14 A3: the planner call's catch now routes DVE_LEGSET_DEADLINE to Stop-PlanDeadline on its own line)
+    BATCH_PLAN_ANCHOR = ('    $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { \'\' }) -NotAfterUtc $deadline }\n'
+                         "    catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { Stop-PlanDeadline $_.Exception.Message }; Stop-Usage $_.Exception.Message }\n")
     BATCH_SWAP = ("    if ($env:DVT_SWAP_TO) { if ($env:DVT_SWAP_MODE -eq 'touch') { [IO.File]::SetLastWriteTimeUtc($env:DVT_SWAP_TO, [DateTime]::UtcNow.AddMinutes(7)) } "
                   "else { [IO.File]::Copy($env:DVT_SWAP_FROM, $env:DVT_SWAP_TO, $true) } }   # TEST FIXTURE: the bytes change after the planner read them\n")
     BATCH_STOP_ANCHOR = "# r11 (sol r10 blocker 2): every generated output name is checked HERE"
