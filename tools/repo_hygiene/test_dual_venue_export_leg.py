@@ -5412,7 +5412,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
         # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the one read moved INTO the seam, at the dispatch, from the caller's clock and the absolute bound; no figure read in the body crosses the call
         self.assertNotIn("$leftMs = $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds", body)
-        self.assertIn("$leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs))", venue)
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin): without an absolute end the one read returns the wait's answer; with -EndUtc the wait is sliced and
+        # both ends are read again before every slice (pinned by that card's tests)
+        self.assertIn("$leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; return [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs))", venue)
         self.assertIn("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)", body)
         self.assertIn("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0)", body)
         self.assertLess(body.index("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)"), body.index("$timedOut = (-not $exited)"))

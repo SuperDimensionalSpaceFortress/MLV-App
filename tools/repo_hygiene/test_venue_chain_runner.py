@@ -1401,7 +1401,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin): the read now types how far its worker got, so `started = 2;` (the task settled) sits between the
+        # catch and the re-test; the bound is still re-tested after the wait and before the result is taken
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*started = 2;\n\s*if \(b\.Over\(\)\) \{ return 2; \}\n\s*bytes = \(byte\[\]\)t\.Result\[0\]")
         collect = text[text.index("public static int CollectWithin("):]
         self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
 
