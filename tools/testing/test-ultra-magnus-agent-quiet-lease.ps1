@@ -125,8 +125,11 @@ $liftBatchR2 = @('Register-QuietLeaseRenewOk', 'Get-QuietLeaseRenewOkGapSec', 'C
     'Test-RenewGapFromWallUnknown')   # r6 (sol r5 B1): optional, so renew-gap-exhausted-start-pair-no-false-stop runs RED on dd5c99c5
 # lease-batch r3 (sol r2 B1, B2): the same, asserted by the r3 cases after they have shown the behaviour.
 $liftBatchR3 = @('Test-LeaseBatchClosePending', 'Get-LeaseBatchJobStop')
+# HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (pass 2 A1): optional, so heavy-slot-cli-wait-monotonic runs RED on 2e5b40c6. r2 (pass 3 A6): its own list,
+# not the batch r2 inventory (which a full run asserts before this case), so a full run against a base agent reaches the case; the case asserts it.
+$liftWaitMonotonic = @('Get-AgentMonotonicTicks')
 $batchLifted = [System.Collections.Generic.List[string]]::new()
-foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3) {
+foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3 + $liftWaitMonotonic) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)); $batchLifted.Add($name) }
 }
@@ -1230,7 +1233,8 @@ try {
         'renew-collect-after-slow-slice', 'renew-stale-still-demotes', 'renew-gap-dst-fallback', 'renew-exit-stamp-transient-step', 'renew-exit-stamp-dst',
         'renew-exit-stamp-late-known-limit', 'renew-gap-reverted-step-known-limit', 'renew-gap-reverted-step-base-neighbour',
         'renew-call-start-before-process-start', 'renew-gap-prestart-stall-no-false-stop', 'renew-gap-reverted-step-record-wall-demotes',
-        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection')
+        'renew-gap-exhausted-start-pair-no-false-stop', 'renew-gap-exhausted-start-pair-stale-demotes', 'renew-gap-unknown-prev-record-ends-at-collection',
+        'heavy-slot-cli-wait-monotonic')
     foreach ($o in $Only) { Assert-True ($notAfterCases -contains $o) "-Only names a known case: '$o' (known: $($notAfterCases -join ', '))" }
     # r3: Test-Case starts a case (a selected one announces itself, Write-SuiteProgress above); Test-CaseSelected only asks (no output).
     function Test-CaseSelected([string]$Name) { return ($Only.Count -eq 0 -or $Only -contains $Name) }
@@ -6546,6 +6550,140 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         Assert-True ($upRc.ok -eq 1 -and [Math]::Abs($upRc.atMonoSec - 125) -lt 0.01 -and $upRc.okMaxGapSec -ge 125 - 0.01 -and $upRc.okMaxGapSec -le 125.1 -and $upRc.stop -ceq 'demoted') "renew-gap-unknown-prev-record-ends-at-collection (rc-slow-slice): with no previous record time the real renew tick ends the gap at the collection (125 s), as base, never at the exit stamp (43 s): $upRcTxt"
         $upResults['rc-slow-slice'] = $upRc
         $results.renewGapUnknownPrevRecordEndsAtCollection = $upResults
+    }
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (advisory A2 of BACHELOR-LEASE-RENEW-MARGIN-1 r6 pass 13): Complete-HeavySlotCli bounds its wait on the
+    # MONOTONIC clock (Get-AgentMonotonicSec), never on Get-Date. A wall step (NTP, a manual set, a DST-sensitive local Get-Date) used to stretch
+    # the wait far past TimeoutSec (step back) or kill a healthy call early (step forward). Driven on the REAL Complete-HeavySlotCli,
+    # Stop-HeavySlotCli and Receive-HeavySlotCli with a mock call: its WaitForExit(1000) advances virtual wall and monotonic clocks by one poll
+    # (it never returns early), and the heartbeat advances them too. No real sleep. Swept over every timing input of the loop:
+    #   TimeoutSec {1, 2, 5, 30} x poll duration {1.0, 1.6 s} x heartbeat duration {0, 0.4 s} x wall step {-3600 (a DST fall-back), -61, 0, +61,
+    #   +3600 s} x the check the step lands in {first, the one before the bound, the bound} x the call's exit {never, at the bound check, one after}.
+    # Oracle (the same float sums as the virtual monotonic clock): the bound check k is the first i with i*poll + (i-1)*hb >= TimeoutSec. A call
+    # that exits at or before check k is collected (done, rc 0, no Kill, k'-1 heartbeats); otherwise it is killed AT check k (done=$false, why
+    # "did not return within <T> s", one Kill, k-1 heartbeats), whatever the wall clock did, so never later than TimeoutSec + poll + hb.
+    # Every poll is WaitForExit(1000). A heartbeat that throws stops the call (one Kill) and the exception goes on. RED on 8c6e586b (wall deadline).
+    # r1 pass 1 A1: also swept over 4 monotonic clocks (origin tick x frequency), the oracle in exact integer ticks; RED on 2a2f8520 (100 points
+    # one poll late: absolute doubles exactly TimeoutSec apart subtract to just under it). Pass 1 A7: the at-bound row (the call exits during the
+    # poll that crosses the bound) pins the base behaviour, collected; whether such a completion should count is pre-existing advisory A2, kept
+    # unchanged by this card and named as its successor.
+    if (Test-Case 'heavy-slot-cli-wait-monotonic') {
+        $wsRows = [System.Collections.Generic.List[object]]::new()
+        $wsFail = [System.Collections.Generic.List[string]]::new()
+        $wsWall0 = [datetime]::new(2026, 11, 1, 1, 30, 0, [DateTimeKind]::Local)
+        # r1 pass 1 A1 (introduced blocker): the virtual monotonic clock is the real helper's shape, integer Stopwatch ticks divided by the frequency,
+        # read from a swept origin and frequency, so two absolute readings exactly TimeoutSec apart can subtract to just under it (origin 327679999997
+        # at 10 MHz: 29.999999999996 s). The oracle is exact integer tick arithmetic, never the float sums the agent sees.
+        $wsRun = {
+            param([int]$T, [double]$Poll, [double]$Hb, [double]$Step, [int]$StepAt, [int]$ExitAt, [int]$ThrowAtBeat, [long]$Origin = 10000000000, [long]$Freq = 10000000,
+                [bool]$AliasStatic = $false)   # r2 (pass 3 A1): the CALLING scope also defines Set-Alias Get-AgentMonotonicTicks <a static clock>
+            $script:WsTicks = $Origin; $script:WsFreq = $Freq; $script:WsPollTicks = [long][Math]::Round($Poll * $Freq); $script:WsHbTicks = [long][Math]::Round($Hb * $Freq)
+            $script:WsWall = $wsWall0; $script:WsMono = 1000.0; $script:WsPolls = 0; $script:WsBeats = 0; $script:WsKills = 0; $script:WsDisposes = 0
+            $script:WsKilled = $false; $script:WsStepped = $false; $script:WsPollArgs = [System.Collections.Generic.List[int]]::new()
+            $script:WsPoll = $Poll; $script:WsHb = $Hb; $script:WsStep = $Step; $script:WsStepAt = $StepAt; $script:WsExitAt = $ExitAt; $script:WsThrowAtBeat = $ThrowAtBeat
+            & {
+                function Get-Date { return $script:WsWall }
+                function Get-AgentMonotonicSec { return $script:WsTicks / [double]$script:WsFreq }
+                function Get-AgentMonotonicTicks { return [long]$script:WsTicks }   # pass 2 A1: the same virtual clock as integer ticks
+                # r2 (pass 3 A1, introduced major): an alias outranks a function in command lookup, so a caller-scope alias of the tick helper to a
+                # clock that never moves made the waiter's elapsed time 0 forever (a never-exiting call was never stopped). The agent calls the helper
+                # through the function drive, which ignores aliases and still finds this scope's virtual clock above.
+                if ($AliasStatic) { function Get-WsStaticClock { return [long]0 }; Set-Alias -Name Get-AgentMonotonicTicks -Value Get-WsStaticClock }
+                function Write-AgentHeartbeat([string]$Activity = '') {
+                    $script:WsBeats++
+                    $script:WsTicks += $script:WsHbTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsHb)
+                    if ($script:WsThrowAtBeat -gt 0 -and $script:WsBeats -ge $script:WsThrowAtBeat) { throw 'injected heartbeat failure (heavy-slot-cli-wait-monotonic)' }
+                }
+                $proc = [pscustomobject]@{ ExitCode = 0 }
+                $proc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+                    param($Ms)
+                    if ($null -eq $Ms -or $script:WsKilled) { return $true }   # Receive-HeavySlotCli's unbounded wait, or Stop-HeavySlotCli's wait after Kill
+                    $script:WsPollArgs.Add([int]$Ms)
+                    $script:WsPolls++
+                    $script:WsTicks += $script:WsPollTicks; $script:WsWall = $script:WsWall.AddSeconds($script:WsPoll)
+                    if (-not $script:WsStepped -and $script:WsPolls -ge $script:WsStepAt) { $script:WsWall = $script:WsWall.AddSeconds($script:WsStep); $script:WsStepped = $true }
+                    return ($script:WsPolls -ge $script:WsExitAt)
+                }
+                $proc | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) $script:WsKills++; $script:WsKilled = $true }
+                $proc | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $script:WsDisposes++ }
+                $call = [pscustomobject]@{ ok = $true; proc = $proc; out = [System.Threading.Tasks.Task]::FromResult([string]'ok'); err = [System.Threading.Tasks.Task]::FromResult([string]''); why = $null }
+                $thrown = $null; $r = $null
+                try { $r = Complete-HeavySlotCli -Call $call -TimeoutSec $T -HeartbeatActivity 'ws' } catch { $thrown = $_.Exception.Message }
+                [pscustomobject]@{ r = $r; thrown = $thrown; polls = $script:WsPolls; beats = $script:WsBeats; kills = $script:WsKills; pollArgs = @($script:WsPollArgs) }
+            }
+        }
+        $wsPoints = 0; $wsEarly = 0; $wsLate = 0
+        # Clocks (origin tick, frequency): the default; pass 1 A1's input (327679999997 at 10 MHz); about 3.2 years of uptime at 10 MHz; an odd
+        # frequency (3.579545 MHz, the ACPI PM timer's) at a large origin.
+        # Pass 2 A1 (introduced major on 2e5b40c6): a rounding slack killed a call one tick (so one poll) early at origin 2e15 with a 0.9999999 s
+        # heartbeat; the agent now compares integer ticks against TimeoutSec x Stopwatch.Frequency, so every clock runs at the host's real frequency
+        # (the agent reads it; the comparison is exact at any frequency) and the origins reach 4e18 ticks. Heartbeat 0.9999999 s puts a check one
+        # tick before the bound.
+        # r2 (pass 3 advisory A2): T=3 joins the sweep. With poll 1.0 and heartbeat 0.9999999 its second check lands at 3 s minus ONE tick at
+        # 10 MHz (T=5's closest check was two ticks short), so a one-tick-early comparison (elapsed + 1 >= bound) now fails the sweep.
+        $wsF = [long][System.Diagnostics.Stopwatch]::Frequency
+        $wsClocks = @(@(10000000000, $wsF), @(327679999997, $wsF), @(2000000000000000, $wsF), @(4000000000000000000, $wsF))
+        foreach ($wsClock in $wsClocks) { $wsOrigin = [long]$wsClock[0]; $wsFreq = [long]$wsClock[1]
+        foreach ($T in @(1, 2, 3, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.4, 0.9999999)) {
+            # The oracle's bound check k in EXACT integer ticks: the first i with i*poll + (i-1)*hb >= T, each duration in the clock's ticks.
+            $pollT = [long][Math]::Round($poll * $wsFreq); $hbT = [long][Math]::Round($hb * $wsFreq); $boundT = [long]$T * $wsFreq
+            $k = 0; $el = [long]0
+            while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
+            foreach ($step in @(-3600.0, -61.0, 0.0, 61.0, 3600.0)) { foreach ($stepAt in @(@(1, [Math]::Max(1, $k - 1), $k) | Select-Object -Unique)) { foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
+                $exitAt = switch ($exitKind) { 'never' { $k + 100 } 'at-bound' { $k } default { $k + 1 } }   # never: a hang guard, k+100 checks
+                $o = & $wsRun $T $poll $hb $step $stepAt $exitAt 0 $wsOrigin $wsFreq
+                $wsPoints++
+                $collected = $exitKind -ceq 'at-bound'
+                $wantPolls = $k; $wantBeats = $k - 1
+                $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wantPolls -and $o.beats -eq $wantBeats -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
+                if ($ok -and $collected) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
+                elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
+                $line = "origin=$wsOrigin freq=$wsFreq T=$T poll=$poll hb=$hb step=$step stepAt=$stepAt exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
+                if (-not $ok) {
+                    $wsFail.Add($line)
+                    if ($o.polls -lt $wantPolls) { $wsEarly++ } elseif ($o.polls -gt $wantPolls) { $wsLate++ }
+                }
+            } } }
+        } } } }
+        # A heartbeat that throws (on the 2nd beat, a call that never returns) stops the call and the exception goes on.
+        $oT = & $wsRun 30 1.0 0.0 0.0 1 1000 2
+        $wsThrowOk = ($oT.thrown -match 'injected heartbeat failure' -and $oT.kills -eq 1 -and $oT.polls -eq 2 -and $null -eq $oT.r)
+        if (-not $wsThrowOk) { $wsFail.Add("throw-row: thrown=[$($oT.thrown)] kills=$($oT.kills) polls=$($oT.polls)") }
+        $wsPoints++
+        # r2 (pass 3 A1, introduced major on d3b41c5a): the CALLING scope defines Set-Alias Get-AgentMonotonicTicks <a clock that reads 0 forever>.
+        # An alias outranks a function, so a bare call of the helper read the static clock: a never-exiting call was never stopped (it ran to
+        # the k+100 hang guard). The waiter must still kill it AT check k on the real (here: virtual) clock, and collect one that exits by then.
+        # Swept over T {1, 2, 3, 5, 30} x poll {1.0, 1.6 s} x heartbeat {0, 0.9999999 s} x exit {never, at-bound, after-bound}, default clock.
+        $waFail = [System.Collections.Generic.List[string]]::new(); $waPoints = 0
+        foreach ($T in @(1, 2, 3, 5, 30)) { foreach ($poll in @(1.0, 1.6)) { foreach ($hb in @(0.0, 0.9999999)) {
+            $pollT = [long][Math]::Round($poll * $wsF); $hbT = [long][Math]::Round($hb * $wsF); $boundT = [long]$T * $wsF
+            $k = 0; $el = [long]0
+            while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
+            foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
+                $exitAt = switch ($exitKind) { 'never' { $k + 100 } 'at-bound' { $k } default { $k + 1 } }
+                $o = & $wsRun $T $poll $hb 0.0 1 $exitAt 0 10000000000 $wsF $true
+                $waPoints++
+                $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $k -and $o.beats -eq ($k - 1))
+                if ($ok -and $exitKind -ceq 'at-bound') { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.kills -eq 0) }
+                elseif ($ok) { $ok = ($o.r.done -eq $false -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
+                if (-not $ok) { $waFail.Add("alias T=$T poll=$poll hb=$hb exit=$exitKind k=$k -> polls=$($o.polls) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) thrown=[$($o.thrown)]") }
+            }
+        } } }
+        $wsPoints += $waPoints
+        Assert-True ($waFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r2, pass 3 A1): a caller-scope alias of Get-AgentMonotonicTicks to a static clock does not hijack the wait bound: $($waFail.Count) of $waPoints alias points wrong; sample: $(@($waFail | Select-Object -First 4) -join ' | ')"
+        # r2 (pass 3 advisory A6): the sweep shadows the clock, so it cannot see the REAL helper's body. Read the agent's own Get-AgentMonotonicTicks
+        # between two Stopwatch readings: a body that returns a constant, a seconds value or any other clock falls outside them. The helper is
+        # asserted here (not in the batch r2 inventory), so a full run against a base agent reaches this case and fails on behaviour.
+        $wrOk = $false; $wrLine = 'the agent does not define Get-AgentMonotonicTicks'
+        if ($batchLifted -contains 'Get-AgentMonotonicTicks') {
+            # r2 pass 2 A1: read through the function drive too, as the agent does, so an alias in the runner's session cannot fail a correct agent.
+            $wrA = [System.Diagnostics.Stopwatch]::GetTimestamp(); $wrX = & ${function:Get-AgentMonotonicTicks}; $wrB = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            $wrOk = ($wrX -is [long] -and $wrA -le $wrX -and $wrX -le $wrB)
+            $wrLine = "before=$wrA helper=$wrX ($(if ($null -ne $wrX) { $wrX.GetType().Name } else { 'null' })) after=$wrB"
+        }
+        Assert-True $wrOk "heavy-slot-cli-wait-monotonic (r2, pass 3 A6): the agent's real Get-AgentMonotonicTicks reads Stopwatch.GetTimestamp() as [long]: $wrLine"
+        $wsShown =@(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
+        Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
+        $results.heavySlotCliWaitMonotonic = [ordered]@{ points = $wsPoints; failures = $wsFail.Count + $waFail.Count; early = $wsEarly; late = $wsLate; aliasPoints = $waPoints; aliasFailures = $waFail.Count; realClock = $wrOk }
     }
     if ($Only.Count -gt 0) { $results.only = @($Only) }
 }

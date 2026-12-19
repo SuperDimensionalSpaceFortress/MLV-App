@@ -3578,10 +3578,21 @@ function Complete-HeavySlotCli {
         Stop-HeavySlotCli -Call $Call
         return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = $Call.why }
     }
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (advisory A2 of BACHELOR-LEASE-RENEW-MARGIN-1 r6 pass 13): the bound is measured on the monotonic clock
+    # (Get-AgentMonotonicSec), never on Get-Date: a wall step (NTP, a manual set, a DST-sensitive local time) used to stretch the wait far past
+    # TimeoutSec (step back) or kill a healthy call early (step forward). The call is killed at the first poll whose monotonic elapsed time reaches
+    # TimeoutSec, so never later than TimeoutSec plus one poll and one heartbeat.
+    # r1 adversary pass 1 A1 and pass 2 A1: the elapsed time is compared in INTEGER Stopwatch ticks (Get-AgentMonotonicTicks, the same Stopwatch
+    # reading Get-AgentMonotonicSec divides), never as a difference of two absolute doubles: those subtract to just under the bound (start tick
+    # 327679999997 at 10 MHz: 29.999999999996 s, one poll late) and a rounding slack instead kills one tick early (start 2e15, one tick short).
+    # r2 (pass 3 A1): the tick helper is called through the function drive (& ${function:...}), never by its bare name: an alias outranks a
+    # function in command lookup, so a caller-scope `Set-Alias Get-AgentMonotonicTicks <a static clock>` hijacked both readings and the wait never
+    # reached its bound. The function drive ignores aliases and still resolves the function through the scope chain.
     try {
-        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
+        $waitBoundTicks = [long]$TimeoutSec * [long][System.Diagnostics.Stopwatch]::Frequency
         while (-not $Call.proc.WaitForExit(1000)) {
-            if ((Get-Date) -ge $deadline) {
+            if (((& ${function:Get-AgentMonotonicTicks}) - $waitStartTicks) -ge $waitBoundTicks) {
                 Stop-HeavySlotCli -Call $Call
                 return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = "did not return within $TimeoutSec s" }
             }
@@ -3844,6 +3855,12 @@ function Get-AgentMonotonicSec {
     # BACHELOR-LEASE-RENEW-MARGIN-1 r2: a monotonic reading in seconds (Stopwatch), never stepped by NTP, a manual set or a DST change. Renew gaps
     # are measured on it as well as on the wall clock (Get-RenewGapSec). Only differences between two readings mean anything.
     return [System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency
+}
+
+function Get-AgentMonotonicTicks {
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (adversary pass 2 A1): the SAME Stopwatch reading as Get-AgentMonotonicSec, kept as integer ticks
+    # (Stopwatch.Frequency per second), so a bound is compared exactly (Complete-HeavySlotCli) instead of as a difference of two rounded doubles.
+    return [long][System.Diagnostics.Stopwatch]::GetTimestamp()
 }
 
 function Get-RenewGapSec {
