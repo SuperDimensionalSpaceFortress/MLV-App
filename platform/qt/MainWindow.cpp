@@ -45646,6 +45646,12 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
+    if( m_lookAssistPump.pumping() )
+    {
+        m_lookAssistPump.hold( [this]() { updateCheck(); } );
+        return;
+    }
+
     if( m_pUpdateChecker )
     {
         return;
@@ -45658,11 +45664,13 @@ void MainWindow::updateCheck(void)
         m_pUpdateChecker = nullptr;
         if( checker ) checker->deleteLater();
 
-        if( available ) on_actionCheckForUpdates_triggered();
-        else checkFocusPixelUpdate();
+        m_lookAssistPump.runOrHold( [this, available]() {
+            if( available ) on_actionCheckForUpdates_triggered();
+            else checkFocusPixelUpdate();
 
-        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-        set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+            auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+            set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+        } );
     });
     m_pUpdateChecker->checkForUpdatesAsync();
 }
