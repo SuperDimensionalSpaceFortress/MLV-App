@@ -824,10 +824,12 @@ function ConvertFrom-VenueGateLog {
     A2/A3, adversary-dfb05dfa.json A3: a stderr note could throw, lose a non-ASCII path, or block on a full pipe). A log with no mark is UTF-8 and is not listed.
     adversary-98d446fb.json A5: a log counts only once it is read to its end; a read that fails part way adds none of its lines and is reported through the error preference
     (under SilentlyContinue the base skipped such a log and read the next one; under Stop it threw). adversary-dfb05dfa.json A1/A2/A4: every path given is read (no folding
-    of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base). adversary-d4bb2510.json A1
-    (r10): those lines are the base's ReadAllLines array, read natively while the one read-only handle is held, and that handle is closed before any per-line PowerShell
-    statement runs, so a writer is refused no longer than during the base's read. This help names no consumer script by file name: a help line that does not start with
-    '#' is code to the evidence-consumer scan (test_playback_evidence_completeness.py ConsumerExitCodeScanTests).
+    of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base). r10 (adversary-d4bb2510.json
+    A1, adversary-cf22267c.json A1-A3): the file is opened once, by the native [IO.File]::ReadAllBytes, which closes its handle inside .NET as the base's ReadAllLines did.
+    So no PowerShell statement here runs while the log is write-denied, a failed read has released the file before its error is routed, and the mark and the lines come
+    from the same bytes. Those bytes are then decoded in memory exactly as ReadAllLines decodes a file. Bound: ReadAllBytes reads a file of less than 2 GiB; a larger
+    gate log fails the read like any unreadable log (reported through the error preference). This help names no consumer script by file name: a help line that does not
+    start with '#' is code to the evidence-consumer scan (test_playback_evidence_completeness.py ConsumerExitCodeScanTests).
     #>
     param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [System.Collections.Generic.List[object]]$ForeignEncodingLog = $null)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
@@ -835,21 +837,23 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        $lines = $null
-        $whole = $false; $enc = $null
-        $fs = $null; $sr = $null
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $whole = $false; $enc = $null; $bytes = $null; $sr = $null
         try {
-            $fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-            $sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)
-            # Peek reads the first block, which is where the reader takes the mark. CurrentEncoding is then the encoding ReadAllLines below decodes the file in: it uses the
-            # same UTF-8 default and the same mark detection, and the held handle shares read only, so the file cannot change between the two
+            # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3): the file is opened ONCE, by the native ReadAllBytes. Like the base's ReadAllLines, it opens
+            # with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell statement of this reader runs while the log is
+            # write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on the base). A failed read has released its handle
+            # before the catch routes the error. The mark and the lines both come from those same bytes, so the encoding reported belongs to the file the records came from
+            # (no second open by path that could reach another file).
+            $bytes = [IO.File]::ReadAllBytes($p)
+            # decoded exactly as ReadAllLines decodes the file: one StreamReader, UTF-8 by default, the byte-order mark naming another encoding, lines broken at CRLF, CR or
+            # LF. Peek takes the mark, so CurrentEncoding is the encoding every line below is decoded in.
+            $sr = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.UTF8Encoding]::new($false), $true)
             [void]$sr.Peek()
             $enc = $sr.CurrentEncoding
-            # r10 (adversary-d4bb2510.json A1): the lines are read by the base's own native ReadAllLines while this handle is held, so no per-line PowerShell statement runs
-            # with the log open. The handle lives for the base's read plus a constant few statements, so a writer (Wait-VenueQuiet.ps1's appender) is refused no longer than on the base
-            $lines = [IO.File]::ReadAllLines($p)
+            while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }
             $whole = $true
-        } catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }
+        } catch { $PSCmdlet.WriteError($_) } finally { $bytes = $null; if ($null -ne $sr) { $sr.Dispose() } }
         if (-not $whole) { continue }
         if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
         foreach ($line in $lines) {

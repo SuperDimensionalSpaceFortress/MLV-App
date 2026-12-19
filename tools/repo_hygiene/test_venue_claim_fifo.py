@@ -2595,29 +2595,26 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
     # could pass a cap the read then exceeded), and the encoding listed is the one that reader decoded with (no second open to go stale). r9 fix 2: that read IS the base's
     # ReadAllLines (adversary-dfb05dfa.json A2 and A4: read-only sharing, so no writer rewrites the file under the read, and every line held as the base held them;
     # adversary-98d446fb.json A1: the file is closed BEFORE any line is matched, so the reader holds it no longer than the base did), every path given is read (dfb05dfa A1),
-    # and nothing in the reader writes to a stream (98d446fb A2/A3, dfb05dfa A3). Pinned by the function's code, comments aside. r10 (adversary-d4bb2510.json A1): the lines
-    # are read by [IO.File]::ReadAllLines itself while the one handle is held (r9's interpreted ReadLine/Add loop held the handle per line, longer than the base's read).
+    # and nothing in the reader writes to a stream (98d446fb A2/A3, dfb05dfa A3). Pinned by the function's code, comments aside. r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json
+    # A1-A3): r9's interpreted ReadLine/Add loop held the handle per line, longer than the base's read, and cf22267c's outer handle around ReadAllLines still outlived the
+    # native read, routed a failed read's error with the file held, and opened the path twice. So the file is now opened once, by the native ReadAllBytes.
     def test_encoding_preserve_1_r9_the_history_reader_is_the_base_read_on_one_reader(self) -> None:
         mod = MODULE.read_text(encoding="utf-8").replace("\r\n", "\n")
         fn = mod[mod.index("function ConvertFrom-VenueGateLog {"):]
         fn = re.sub(r"(?s)<#.*?#>", "", fn[:fn.index("\n}\n") + 3])
         code = "\n".join(l.strip() for l in fn.splitlines() if l.strip() and not l.lstrip().startswith("#"))
-        self.assertIn("$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)", code)
-        self.assertIn("$sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)", code)
-        self.assertIn("$enc = $sr.CurrentEncoding", code)
-        # r10 (adversary-d4bb2510.json A1): while the handle is held, only the mark is taken and the base's native ReadAllLines reads every line. There is no per-line
-        # PowerShell loop under the open handle: the held statements are exactly these, in this order.
-        held = code[code.index("try {\n$fs = [IO.FileStream]::new("):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
-        self.assertEqual(held, ["try {", "$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
-                                "$sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)", "[void]$sr.Peek()", "$enc = $sr.CurrentEncoding",
-                                "$lines = [IO.File]::ReadAllLines($p)", "$whole = $true"])
-        self.assertEqual(code.count("[IO.File]::"), 1, "r10: the one file call in the history reader is the base's ReadAllLines")
-        self.assertIn("} catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }", code)
-        # the file is closed (the finally above) before the first line is matched, and a log read part way counts for nothing
-        self.assertLess(code.index("finally { if ($null -ne $sr) { $sr.Dispose() }"), code.index("$m = $rx.Match($line)"))
+        # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3): the file is opened ONCE, by the native ReadAllBytes (its handle opened and closed inside .NET,
+        # as the base's ReadAllLines), and the mark and the lines are decoded from those bytes in memory. The read and decode statements are exactly these, in this order.
+        body = code[code.index("try {\n$bytes = [IO.File]::ReadAllBytes($p)"):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
+        self.assertEqual(body, ["try {", "$bytes = [IO.File]::ReadAllBytes($p)",
+                                "$sr = [IO.StreamReader]::new([IO.MemoryStream]::new($bytes, $false), [Text.UTF8Encoding]::new($false), $true)", "[void]$sr.Peek()",
+                                "$enc = $sr.CurrentEncoding", "while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }", "$whole = $true"])
+        self.assertEqual(code.count("[IO.File]::"), 1, "r10: the one file call in the history reader is the native ReadAllBytes")
+        self.assertIn("} catch { $PSCmdlet.WriteError($_) } finally { $bytes = $null; if ($null -ne $sr) { $sr.Dispose() } }", code)
+        # a log read part way counts for nothing
         self.assertLess(code.index("if (-not $whole) { continue }"), code.index("$m = $rx.Match($line)"))
         self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
-        for token in ("ReadAllBytes", "ReadLines(", "ReadLine(", "ReadToEnd", "while (", ".Add($line)", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
+        for token in ("ReadAllLines", "ReadLines(", "ReadToEnd", "FileStream", "]::Open(", "OpenRead", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
                       "FileShare]::ReadWrite", "HashSet", "[Console]::", "Write-Host", "Write-Warning", "Write-Information", "ConvertTo-Json"):
             self.assertNotIn(token, code, f"r9: {token} is in the history reader")
         for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes", "GATE_LOG_FOREIGN_ENCODING"):
@@ -2683,6 +2680,84 @@ $out | ConvertTo-Json -Compress -Depth 4
             with self.subTest(log=k):
                 self.assertEqual(got[k]["first"], ["APPENDED"], f"{k}: the log was still open (write-denied) at the reader's first per-line statement: {got[k]}")
                 self.assertEqual(got[k]["ids"], ids, got[k])
+
+    # r10 fix 1 (adversary-cf22267c.json A1-A3), by behaviour, with a line breakpoint on EVERY line of ConvertFrom-VenueGateLog. Each action runs before a statement
+    # of the reader and asks whether the log can be opened for write (the appender's access, sharing everything).
+    #   A1: no statement of the reader runs while the log is write-denied (cf22267c: the statements after ReadAllLines returned still held the outer handle).
+    #   A2: a read that fails (byte range locked by a handle that shares write) has released the file before its error is routed. On cf22267c the catch ran first.
+    #   A3: the path reaches its log through a junction that is re-pointed between statements, either when the log is seen held or before every statement. The
+    #   encoding listed and the records then come from the same file. On cf22267c the mark came from v1 (UTF-8, so not listed) and the records from v2.
+    STATEMENT_HANDLE_PS = r"""
+param([string]$Module, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$out = [ordered]@{}
+$src = [IO.File]::ReadAllLines($Module)
+$first = [Array]::IndexOf($src, 'function ConvertFrom-VenueGateLog {') + 1
+$last = $first; while ($src[$last - 1] -cne '}') { $last++ }
+$global:r10WriteOpen = { param($f) try { $w = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $w.Dispose(); $true } catch { $false } }
+$rec = 'PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET'
+$noise = ('GATE quiet-probe bachelor queued=0 running=0 01:02:03Z' + "`r`n") * 300
+$cases = [ordered]@{
+    'utf-8' = @(($noise + $rec + "`r`n"), [Text.UTF8Encoding]::new($false), $false)
+    'utf-16' = @(($noise + $rec + "`r`n"), [Text.UnicodeEncoding]::new($false, $true), $false)
+    'locked' = @(($rec + "`r`n" + (("GATE noise " + ('x' * 100) + "`n") * 2000)), [Text.UTF8Encoding]::new($false), $true)
+}
+foreach ($k in $cases.Keys) {
+    $global:r10Log = Join-Path $Dir "$k.log"
+    [IO.File]::WriteAllText($global:r10Log, $cases[$k][0], $cases[$k][1])
+    $global:r10Held = [System.Collections.Generic.List[int]]::new(); $global:r10Stmts = 0
+    $lk = $null
+    if ($cases[$k][2]) { $lk = [IO.FileStream]::new($global:r10Log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $lk.Lock(8192, 1000000) }
+    $bps = @(Set-PSBreakpoint -Script $Module -Line ($first..$last) -Action { $global:r10Stmts++; if (-not (& $global:r10WriteOpen $global:r10Log)) { $global:r10Held.Add([int]$_.Line) } })
+    try { $ids = @(ConvertFrom-VenueGateLog -Path @($global:r10Log) -Venue bachelor -ErrorAction SilentlyContinue | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+    finally { $bps | Remove-PSBreakpoint; if ($null -ne $lk) { $lk.Unlock(8192, 1000000); $lk.Dispose() } }
+    $out[$k] = [ordered]@{ held = @($global:r10Held | Sort-Object -Unique); stmts = $global:r10Stmts; ids = $ids }
+}
+$hist = Join-Path $Dir 'hist'
+$v1 = Join-Path $hist 'v1'; $v2 = Join-Path $hist 'v2'; $cur = Join-Path $hist 'current'
+[void][IO.Directory]::CreateDirectory($v1); [void][IO.Directory]::CreateDirectory($v2)
+[IO.File]::WriteAllText((Join-Path $v1 'gate.log'), $rec + "`r`n", [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText((Join-Path $v2 'gate.log'), $rec.Replace('20261201T010203004Z', '20261202T020304005Z').Replace('QUIET', 'BUSY') + "`r`n", [Text.UnicodeEncoding]::new($false, $true))
+foreach ($mode in 'onheld', 'every') {
+    if (Test-Path -LiteralPath $cur) { [IO.Directory]::Delete($cur) }
+    [void](New-Item -ItemType Junction -Path $cur -Target $v1)
+    $global:r10Rot = @{ cur = $cur; v = @($v1, $v2); at = 0; mode = $mode; n = 0; fail = 0 }
+    $bps = @(Set-PSBreakpoint -Script $Module -Line ($first..$last) -Action {
+        $r = $global:r10Rot
+        if ($r.mode -ceq 'every' -or -not (& $global:r10WriteOpen (Join-Path $r.cur 'gate.log'))) {
+            try { [IO.Directory]::Delete($r.cur); $r.at = 1 - $r.at; [void](New-Item -ItemType Junction -Path $r.cur -Target $r.v[$r.at]); $r.n++ } catch { $r.fail++ }
+        }
+    })
+    $fl = [System.Collections.Generic.List[object]]::new()
+    try { $ids = @(ConvertFrom-VenueGateLog -Path @(Join-Path $cur 'gate.log') -Venue bachelor -ForeignEncodingLog $fl | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+    finally { $bps | Remove-PSBreakpoint }
+    $out["rot-$mode"] = [ordered]@{ ids = $ids; foreign = @($fl | ForEach-Object { [string]$_.encoding }); rotations = $global:r10Rot.n; fail = $global:r10Rot.fail }
+}
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r10_no_reader_statement_runs_with_the_log_held_and_one_file_gives_mark_and_records(self) -> None:
+        d = self.case / "r10-stmt"
+        d.mkdir()
+        f = self.case / "r10-stmt.ps1"
+        f.write_text(self.STATEMENT_HANDLE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        v1, v2 = "venue-quiet-probe-20261201T010203004Z", "venue-quiet-probe-20261202T020304005Z"
+        for k, ids in (("utf-8", [v1]), ("utf-16", [v1]), ("locked", [])):
+            with self.subTest(log=k):
+                self.assertGreater(got[k]["stmts"], 0, got[k])
+                self.assertEqual(got[k]["held"], [], f"{k}: the module lines where a reader statement ran with the log write-denied: {got[k]['held']}")
+                self.assertEqual(got[k]["ids"], ids, got[k])
+        for mode in ("onheld", "every"):
+            with self.subTest(rotation=mode):
+                g = got[f"rot-{mode}"]
+                self.assertEqual(g["fail"], 0, g)
+                self.assertIn((g["ids"], g["foreign"]), [([v1], []), ([v2], ["utf-16"])], f"{mode}: the encoding listed is not the one of the file the records came from: {g}")
+        self.assertGreater(got["rot-every"]["rotations"], 0, got["rot-every"])
 
     # r9, by behaviour, in one pwsh process:
     # adversary-98d446fb.json A2: with [Console]::Error replaced by a disposed writer, a UTF-16 log still gives its record under Stop (RED on 98d446fb: its note threw).
