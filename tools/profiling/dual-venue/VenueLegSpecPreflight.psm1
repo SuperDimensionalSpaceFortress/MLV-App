@@ -38,6 +38,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public static class VenueLegSpecNative {
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 34 A1 on 199609cb): the sha256 prefix of the source this type was compiled from, set by the module that compiled
+    // it (Get-VenueCensusNativeType); a type another revision compiled carries another value or none, and its census is never reused.
+    public static string Revision;
     // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
     // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
@@ -99,10 +102,12 @@ public static class VenueLegSpecNative {
         }
         // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A3 on 7bfc885b): Over() that hands back the ONE wall-clock sample it decided by, so a census answer's time
         // is the sample that made its state (a clock read before Over() and a step between the two gave a TIMEOUT the time of a sample with 60 s left).
+        // r15 (pass 34 A2 on 199609cb): the monotonic tests come FIRST and the one wall sample LAST, so a TIMEOUT the cap (or an earlier expiry) decided is never timed
+        // before it was decided (a wall sample read first and a pause before the stopwatch test timed a cap TIMEOUT with 60.12 s left when 59.92 s were).
         public bool OverAt(out long nowTicks) {
+            bool capped = expired || sw.ElapsedMilliseconds >= capMs;
             nowTicks = DateTime.UtcNow.Ticks;
-            if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || (notAfter > 0 && nowTicks >= notAfter)) { expired = true; return true; }
+            if (capped || (notAfter > 0 && nowTicks >= notAfter)) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
@@ -388,24 +393,38 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+        [VenueLegSpecNative]::Revision = (Get-VenueLegSpecNativeSource).revision
     }
     $script:VenueCensusNative = Get-VenueCensusNativeType
 }
 
-function Get-VenueCensusNativeType {
-    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A2 on 7bfc885b): a compiled type outlives Remove-Module, so a process that imported an older revision of this
-    # module keeps ITS VenueLegSpecNative, whose CollectWithin has no answer time (Initialize returned at the type name, and the census call then had no overload: no typed
-    # answer at all). The census runs on a type whose CollectWithin takes answerTicks: the loaded one when it does, otherwise this module's own source compiled once under a
-    # name derived from that source (VenueLegSpecNativeR<sha256 prefix>), so every revision of the source gets its own type and its census its own answer time.
-    $t = 'VenueLegSpecNative' -as [type]
-    $m = $(if ($null -ne $t) { $t.GetMethod('CollectWithin') } else { $null })
-    if ($null -ne $m) { foreach ($p in $m.GetParameters()) { if ($p.Name -ceq 'answerTicks') { return $t } } }
+function Get-VenueLegSpecNativeSource {
+    # (r15 pass 33 A2 / pass 34 A1) the identity pass's C# source exactly as Initialize-VenueLegSpecNative compiles it (its single-quoted here-string, read from the function's
+    # own AST, never from the file on disk), and the first 16 hex digits of its sha256: the revision a compiled type is tagged with.
     $src = $null
     foreach ($s in ${function:Initialize-VenueLegSpecNative}.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -eq 'SingleQuotedHereString' }, $true)) { $src = [string]$s.Value; break }
     if (-not $src) { throw "VENUE_CENSUS_NATIVE_SOURCE_MISSING the identity pass's source cannot be read from Initialize-VenueLegSpecNative" }
-    $hash = -join @([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($src))[0..7] | ForEach-Object { $_.ToString('x2') })
-    $name = "VenueLegSpecNativeR$hash"
-    if (-not ($name -as [type])) { Add-Type -TypeDefinition ($src.Replace('public static class VenueLegSpecNative {', "public static class $name {")) }
+    $hex = [System.Text.StringBuilder]::new()
+    foreach ($b in [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($src))[0..7]) { [void]$hex.Append($b.ToString('x2')) }
+    [pscustomobject]@{ source = $src; revision = $hex.ToString() }
+}
+
+function Get-VenueCensusNativeType {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A2 on 7bfc885b): a compiled type outlives Remove-Module, so a process that imported an older revision of this
+    # module keeps ITS VenueLegSpecNative (Initialize returned at the type name, and the census call then had no overload: no typed answer at all). r15 (pass 34 A1 on
+    # 199609cb): nor is a type reused because its CollectWithin merely TAKES an answer time (7bfc885b's did, with the split timestamp and the truncated wait). The census
+    # runs on the loaded VenueLegSpecNative only when it is tagged with THIS source's revision (the module that compiled it set Revision); otherwise this module's own source
+    # is compiled once under a name derived from it (VenueLegSpecNativeR<revision>), so every revision of the source gets its own type.
+    $own = Get-VenueLegSpecNativeSource
+    $t = 'VenueLegSpecNative' -as [type]
+    $f = $(if ($null -ne $t) { $t.GetField('Revision') } else { $null })
+    if ($null -ne $f -and [string]$f.GetValue($null) -ceq $own.revision) { return $t }
+    $name = "VenueLegSpecNativeR$($own.revision)"
+    if (-not ($name -as [type])) {
+        Add-Type -TypeDefinition ($own.source.Replace('public static class VenueLegSpecNative {', "public static class $name {"))
+        $nt = $name -as [type]
+        $nt::Revision = $own.revision
+    }
     $name -as [type]
 }
 

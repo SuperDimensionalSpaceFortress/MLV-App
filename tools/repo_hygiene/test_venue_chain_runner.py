@@ -4830,13 +4830,10 @@ $out | ConvertTo-Json -Compress -Depth 3
                 args = self.chain_args(self.case / f"lane-P31-{i}", [self.specs[0]], "-Backend", "cpu", "-SupplementaryHeldSec", "0", runner=runner, deadline_sec=600)
                 r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
                 out = r.stdout[-3000:] + r.stderr[-3000:]
-                if room:
-                    self.assertEqual(r.returncode, 2, out)
-                    self.assertIn("SPEC_READ_TIMEOUT", r.stderr, out)
-                    self.assertEqual(self.starts(), [], out)
-                    continue
+                # (r15 pass 34 A2 on 199609cb: with the floor holding too, a TIMEOUT is retried without ultra-magnus's outputs and no offer is made: its answer time comes
+                # from two clocks no sample reads at one instant, so the floor is never judged on it)
                 self.assertEqual(r.returncode, 0, out)
-                self.assertIn("SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered TIMEOUT", r.stderr, out)
+                self.assertIn("SUPPLEMENTARY_CENSUS_TIMEOUT_RETRIED the output census answered TIMEOUT" if room else "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered TIMEOUT", r.stderr, out)
                 self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
                 sup = chain_result(r.stdout)["supplementary"]
                 self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
@@ -4889,11 +4886,12 @@ $out | ConvertTo-Json -Compress -Depth 3
         bad = []
         for (st, mode, r, d), g in zip(rows, got):
             room = mode == "time" and r.__floor__() >= 60
-            want = f"U OK {room}" if st == "OK" else (f"U {st} False" if room else "U,B OK False")
+            # (r15 pass 34 A2: a TIMEOUT is retried without ultra-magnus whatever the room: its time comes from two clocks, so the floor is never judged on it)
+            want = f"U OK {room}" if st == "OK" else (f"U {st} False" if room and st != "TIMEOUT" else "U,B OK False")
             head, note = g.split("|", 1)
             if head != want:
                 bad.append((st, mode, float(r), float(d), head, want))
-            elif not room and st != "OK" and not (st in note and "again without" in note):
+            elif (not room or st == "TIMEOUT") and st != "OK" and not (st in note and "again without" in note):
                 bad.append((st, mode, float(r), float(d), "note", note))
             elif not room and st == "OK" and not ("answered OK" in note and "floor" in note):
                 bad.append((st, mode, float(r), float(d), "note", note))
@@ -4927,6 +4925,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(over_at.count("DateTime.UtcNow"), 1, "OverAt decides by one clock sample")
         self.assertIn("(notAfter > 0 && nowTicks >= notAfter)", over_at)
         self.assertNotIn("Past(", over_at)
+        # (pass 34 A2: the monotonic tests first, the one wall sample last, so a TIMEOUT is never timed before it was decided)
+        self.assertIn("bool capped = expired || sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n            if (capped || ", over_at)
         # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
         # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
         # time is rounded UP to whole ms, so it is never given up in the end's last sub-millisecond)
@@ -4948,7 +4948,7 @@ $out | ConvertTo-Json -Compress -Depth 3
         when a plan name itself has such a shape. Rows (seam: the floor is gone at the with-ultra-magnus answer, so a refusal there is retried): the adversary's leg
         name and its quiet spelling (the Bachelor leg runs, the offer is NOT_CENSUSED, the spec is intact); controls refused in both passes (the plan leg's own
         transcript, and the pre-claim probe transcript of a legId 'q-um-suppl-z'); and -NoSupplementary with the adversary's name (no seam: one pass, the leg runs)."""
-        seam = "        if ($roomAtAnswer) { break }\n"
+        seam = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))"
         spec_text = self.specs[0].read_text(encoding="utf-8")
         q_text = json.dumps({**SUPP_SPEC_BASE, "legId": "q-um-suppl-z", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}})
         rows = (("leg-01-sp-a-cpu-ultra-magnus-supplementary.out.txt", spec_text, True, (), False),
@@ -4960,7 +4960,7 @@ $out | ConvertTo-Json -Compress -Depth 3
             with self.subTest(leaf=leaf, seam=use_seam, extra=extra):
                 for f in (self.leg_log, self.quiet_log):
                     f.unlink(missing_ok=True)
-                runner = self.mutated_runner(seam, "        if ($false) { break }\n", 1) if use_seam else RUNNER
+                runner = self.mutated_runner(seam, "$roomAtAnswer = $false", 1) if use_seam else RUNNER   # (the floor is gone at the with-ultra-magnus answer)
                 rd = self.case / f"lane-P32A2-{i}"
                 rd.mkdir(parents=True)
                 spec = rd / leaf
@@ -5028,6 +5028,35 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertIn("STALE=11", r.stdout.splitlines(), out)
                 self.assertIn("EXIT=0", r.stdout.splitlines(), out)
                 self.assertEqual(sorted(v for _, v, _ in self.starts()), want, out)   # (the held offer may run before the Bachelor leg)
+
+    def test_r15_p34_a1_a_type_another_revision_compiled_is_never_reused(self) -> None:
+        """r15 (adversary pass 34 A1 on 199609cb): the census reused a loaded VenueLegSpecNative whenever its CollectWithin took an answer time, so a process that had
+        loaded 7bfc885b's type (answer time present, but the split timestamp and the truncated wait) kept that census. A type is now reused only when it is tagged with
+        THIS source's revision (Revision, set by the module that compiled it); otherwise the module compiles its own source under VenueLegSpecNativeR<revision>. Rows, one
+        process each: fresh (the plain type, tagged), re-imported after Remove-Module (reused), 7bfc885b's shape (no tag: own copy), and a type tagged with another
+        revision (own copy). Each census answers OK with an answer time."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        text = pre.read_text(encoding="utf-8")
+        src = text[text.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n"):text.index("\n'@")]
+        decl = "    public static string Revision;\n"
+        self.assertEqual(src.count(decl), 1)
+        v7 = self.case / "p34-7bfc885b.cs"
+        v7.write_text(src.replace(decl, ""), encoding="utf-8")
+        cur = self.case / "p34-current.cs"
+        cur.write_text(src, encoding="utf-8")
+        spec = self.case / "p34-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        probe = ("$c = & (Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }; $rev = & (Get-Module VenueLegSpecPreflight) { (Get-VenueLegSpecNativeSource).revision }; "
+                 f"$o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30; "
+                 "\"$($c.Name -ceq 'VenueLegSpecNative') $($c.Name -ceq ('VenueLegSpecNativeR' + $rev)) $([string]$c::Revision -ceq $rev) $($o.state) $($o.answerUtc -is [datetime])\"")
+        rows = (("fresh", "", "True False True OK True"),
+                ("re-imported", f"Import-Module '{pre}' -Force -DisableNameChecking\nRemove-Module VenueLegSpecPreflight\n", "True False True OK True"),
+                ("7bfc885b shape", f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{v7}'))\n", "False True True OK True"),
+                ("another revision's tag", f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{cur}'))\n[VenueLegSpecNative]::Revision = 'another-revision'\n", "False True True OK True"))
+        for i, (name, prelude, want) in enumerate(rows):
+            with self.subTest(row=name):
+                got = self._pwsh_script(f"p34-a1-{i}.ps1", prelude + f"Import-Module '{pre}' -Force -DisableNameChecking\n" + probe + "\n")
+                self.assertEqual(got[-1:], [want])
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

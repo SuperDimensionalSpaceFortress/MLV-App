@@ -641,16 +641,21 @@ if (-not $planDeadlineHit) {
             if (-not $roomAtAnswer) { $suppCensusNote = "the output census listed ultra-magnus's outputs but answered OK under the admission floor (remainingSec=$answerRoomSec at its answer), so no offer is made" }
             break
         }
-        # (with room an offer can still write there: the refusal stands, and a timeout keeps its own handling below. r14 pass 31 A1 on 33d18883: a TIMEOUT under the
-        # floor is retried like a refusal, since an ultra-magnus output that never answered (its claim file's metadata stalled) is one no offer can reach)
-        if ($roomAtAnswer) { break }
-        $suppCensusNote = "the output census answered $($og.state) under the admission floor (remainingSec=$answerRoomSec at its answer) and ran again without ultra-magnus's outputs, so no offer is made"
-        Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
+        # (with room an offer can still write there: a refusal stands. r14 pass 31 A1 on 33d18883: a TIMEOUT under the floor is retried like a refusal, since an
+        # ultra-magnus output that never answered (its claim file's metadata stalled) is one no offer can reach. r15 (pass 34 A2 on 199609cb): a TIMEOUT is retried
+        # WHATEVER the room: its answer time comes from two clocks (the monotonic cap, the wall-clock end) that no sample reads at one instant, so the floor is never
+        # judged on it; the retry makes no offer ($suppPossible stays false), so no ultra-magnus output it left out is ever written.)
+        if ($roomAtAnswer -and $og.state -cne 'TIMEOUT') { break }
+        if ($roomAtAnswer) {
+            $suppCensusNote = "the output census answered TIMEOUT with ultra-magnus's outputs listed and ran again without them, so no offer is made"
+            Write-ChainDiag "SUPPLEMENTARY_CENSUS_TIMEOUT_RETRIED the output census answered TIMEOUT with ultra-magnus's outputs listed; no offer is made, so the census runs again without them"
+        } else {
+            $suppCensusNote = "the output census answered $($og.state) under the admission floor (remainingSec=$answerRoomSec at its answer) and ran again without ultra-magnus's outputs, so no offer is made"
+            Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
+        }
     }
     if ($og.state -ceq 'TIMEOUT') {
-        # (r15 pass 32 A1 sibling: the deadline's timeout is judged at the pass's answer time too; a pass with none falls back to the clock now, as before)
-        $gAnswerUtc = $(if ($og.answerUtc -is [DateTime]) { $og.answerUtc } else { [DateTime]::UtcNow })
-        if ($gBound -lt 30.0 -or ($deadline - $gAnswerUtc).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
     } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
     else {
