@@ -639,14 +639,17 @@ public static class VenueLeaseBatchHeldFolder {
             return h;
         } catch { h.Dispose(); throw; }
     }
-    // r8 (adversary 8677c365 A3): every SUBFOLDER of a held folder (a directory entry that is no reparse point) with its identity, read off the held handle by ONE directory
-    // enumeration (FileIdBothDirectoryInfo: name and file id in the same entry), so a subfolder deleted right after the listing still has the identity it was listed with: its
-    // failed descent is then told apart (deleted: gone; renamed away: lost), never an identity read of its own that fails first. Keys are Identity's "serial:index" shape.
-    public static Dictionary<string, string> SubfolderIds(SafeFileHandle h) {
+    // r10 (adversary 23acddd4 A2): one entry of a held folder's listing: its name, attributes, file identity (Identity's "serial:index" shape) and, for a reparse point, its link
+    // kind (Junction, SymbolicLink; null for any other tag), all read off the SAME enumerated entry
+    public sealed class Entry { public string Name; public int Attributes; public string Key; public string LinkType; }
+    // r8 (adversary 8677c365 A3), r10 (adversary 23acddd4 A2, A5): EVERY entry of a held folder, read off the held handle by ONE directory enumeration (FileIdBothDirectoryInfo:
+    // name, attributes, file id and reparse tag in the same entry). r9 paired these ids with names from a second enumeration (Get-ChildItem), so an entry replaced and put back
+    // around the names read as the one put back, and a churned folder was listed again (a retry that could begin after the guard's read deadline): the names come from here now.
+    public static List<Entry> Entries(SafeFileHandle h) {
         ByHandleFileInformation info;
         if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
         string serial = info.VolumeSerial.ToString("x8");
-        Dictionary<string, string> ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<Entry> ids = new List<Entry>();
         const int size = 65536;
         IntPtr buf = Marshal.AllocHGlobal(size);
         try {
@@ -664,10 +667,13 @@ public static class VenueLeaseBatchHeldFolder {
                     int next = Marshal.ReadInt32(p, 0);
                     uint attrs = (uint)Marshal.ReadInt32(p, 56);
                     int nameBytes = Marshal.ReadInt32(p, 60);
+                    uint tag = (uint)Marshal.ReadInt32(p, 64);   // EaSize: the reparse tag when the entry is a reparse point
                     long fileId = Marshal.ReadInt64(p, 96);
                     string name = Marshal.PtrToStringUni(IntPtr.Add(p, 104), nameBytes / 2);
-                    if ((attrs & 0x10) != 0 && (attrs & 0x400) == 0 && name != "." && name != "..") {
-                        ids[name] = serial + ":" + ((ulong)fileId).ToString("x16");
+                    if (name != "." && name != "..") {
+                        Entry e = new Entry(); e.Name = name; e.Attributes = (int)attrs; e.Key = serial + ":" + ((ulong)fileId).ToString("x16");
+                        if ((attrs & 0x400) != 0) { e.LinkType = tag == 0xA0000003u ? "Junction" : (tag == 0xA000000Cu ? "SymbolicLink" : null); }
+                        ids.Add(e);
                     }
                     if (next == 0) { break; }
                     at += next;
@@ -795,7 +801,11 @@ function Get-RunDirOutputRefusal([string]$Path) {
             $linked = @()
             # (r6 pass 2, adversary 1af4e60e A2: every name at the zone root, exactly as listed, so an owned name is matched to a link by case folding only when no entry has that
             # very name: in a case-sensitive folder an ordinary sheet-review-x.png is its own folder, never the junction sheet-Review-x.png)
-            $rootItems = @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)
+            # r10 (adversary 23acddd4 A3): the listing is kept whole, so each owned folder it lists keeps the identity it was listed with (rootSubIds): one renamed away before
+            # its first check is a location lost, never a name skipped
+            $rootListing = Get-HeldListing $z.root -Key ([string]$z.rootId)
+            $rootItems = @($rootListing.items)
+            $rootSubIds = $rootListing.subIds
             # r3 (adversary-95105816.json A2): in a zone whose leaf names are copy destinations (leafDirsDeep: -SheetCopyDir), a DIRECTORY at such a name (a link to one included)
             # is an owned directory: the copy writes inside it. It then takes every owned-directory check below (nested links, hard links, inputs inside it).
             # r7 (adversary ffa8b90b A5): read off the SAME held root listing as the names and links below: a folder renamed in between two listings was in neither view
@@ -828,11 +838,25 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 $top = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
                 if ($top.Count -eq 0 -and -not $rootNames.Contains([string]$d)) { $top = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
                 if ($top.Count -gt 0) { $dp = $top[0].physical }
-                if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
+                # r10 (adversary 23acddd4 A3): the identity the held root listing gave this owned folder (its exact name; case folded only when no entry has it exactly and one
+                # entry matches), so a folder listed and then renamed away is a location lost at every check below, never a name skipped
+                $listedKey = ''; $listedAs = [string]$d
+                if ($top.Count -eq 0 -and $null -ne $rootSubIds -and -not $rootSubIds.TryGetValue([string]$d, [ref]$listedKey)) {
+                    $folded = @($rootSubIds.Keys | Where-Object { [string]::Equals([string]$_, [string]$d, [StringComparison]::OrdinalIgnoreCase) })
+                    if ($folded.Count -eq 1) { $listedKey = [string]$rootSubIds[[string]$folded[0]]; $listedAs = [string]$folded[0] } else { $listedKey = '' }
+                }
+                # (r10, adversary 23acddd4 A4: a link's target gone while its entry stays is a dangling owned link; a listed folder's name holding no folder now is lost.
+                # A case-folded match whose own exact name still holds an entry is a distinct folder of a case-sensitive zone, never this name's folder: skipped as before)
+                if (-not (Test-Path -LiteralPath $dp -PathType Container)) {
+                    $foldedOther = $listedKey -and -not [string]::Equals($listedAs, [string]$d, [StringComparison]::Ordinal) -and -not (Test-NothingAtName (Join-Path $z.root $listedAs))
+                    Assert-OwnedNameSkippable $dp -Key $(if ($foldedOther) { '' } else { $listedKey }) -Entry $(if ($top.Count -gt 0) { [string]$top[0].entry } else { '' }); continue
+                }
                 # r5 pass 2 (adversary 9b86919c A1 sibling): the owned folder's identity is read BEFORE its walk, which lists it only while it is still that folder (an empty
                 # folder swapped in for the listing hid every link in the original); the identity read below must then find the same folder. Gone at this read: names nothing.
-                $pre = Get-ListedIdentity $dp $(if ($top.Count -gt 0) { New-ListedScope -Keep $zoneAt -Top $dp -Entry $top[0].entry } else { New-ListedScope -Keep $zoneAt })
+                # (r10 A3: a listed folder's own anchor, -Self: renamed away before this read is lost, and another folder at its name now is not the folder listed)
+                $pre = Get-ListedIdentity $dp $(if ($top.Count -gt 0) { New-ListedScope -Keep $zoneAt -Top $dp -Entry $top[0].entry } else { New-ListedScope -Keep $zoneAt -Self $(if ($listedKey) { New-ListedAnchor -Name $dp -Key $listedKey } else { $null }) })
                 if (-not $pre) { continue }
+                if ($listedKey -and $pre.key -cne $listedKey) { throw "the owned folder '$dp' is no longer the folder that was listed" }
                 $walkKeys[[string]$d] = [string]$pre.key
                 if ($top.Count -eq 0) { [void]$walkPlain.Add([string]$d) }   # (r7 A1: walked as the folder itself, not a link's target)
                 # (r1 pass 2, adversary A4: reached through a link's target, the folder may vanish only with its link entry: an entry still there with no target is a dangling link,
@@ -857,7 +881,12 @@ function Get-RunDirOutputRefusal([string]$Path) {
             foreach ($d in $z.dirs) { $dp = Join-Path $z.root $d
                 $wa = $(if ($walkPlain.Contains([string]$d)) { New-ListedAnchor -Name $dp -Key ([string]$walkKeys[[string]$d]) } else { $null })
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) {
-                    if ($wa -and (Test-AnchorStillOnVolume $wa)) { throw "the owned folder '$dp' was moved away after it was listed" }
+                    # r10 (adversary 23acddd4 A4): a folder WALKED as itself whose name now holds a file (or anything but a folder) is a location lost, as one renamed away (r7 A1);
+                    # one walked through a root link whose target is gone while the link entry stays is a dangling owned link. Only an empty name is skipped.
+                    $re = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::Ordinal) })
+                    if ($re.Count -eq 0 -and -not $rootNames.Contains([string]$d)) { $re = @($linked | Where-Object { $_.isDir -and -not $_.nested -and [string]::Equals([string]$_.name, [string]$d, [StringComparison]::OrdinalIgnoreCase) }) }
+                    if ($wa) { Assert-OwnedNameSkippable $dp -Key ([string]$wa.key) }
+                    elseif ($re.Count -gt 0 -and $walkKeys.ContainsKey([string]$d)) { Assert-OwnedNameSkippable ([string]$re[0].physical) -Entry ([string]$re[0].entry) }
                     continue
                 }
                 $oid = Get-ListedIdentity $dp (New-ListedScope -Keep $zoneAt -Self $wa); if ($oid) {
@@ -926,14 +955,21 @@ function Get-RunDirOutputRefusal([string]$Path) {
                             foreach ($e in $rootView.subIds.GetEnumerator()) {
                                 if ($e.Value -cne $tk) { continue }
                                 $en = [string]$e.Key
-                                if (@($z.leaf | Where-Object { [regex]::IsMatch($en, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0) { $dp = Join-Path $z.root $en; break }
+                                if (@($z.leaf | Where-Object { [regex]::IsMatch($en, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0) {
+                                    # r10 (adversary 23acddd4 A1): relocated, the folder leaves its old name EMPTY in this same root view, or the old name holds an entry no check
+                                    # inspected (another folder, a link, a file moved in): a location lost, never exempted by its spelling
+                                    if (@($rootView.items | Where-Object { [string]::Equals([string]$_.Name, [string]$d, [StringComparison]::Ordinal) }).Count -gt 0) { throw "the owned folder '$(Join-Path $z.root $d)' moved to '$en' and another entry is at its name now" }
+                                    $dp = Join-Path $z.root $en; break
+                                }
                             }
                         }
                     }
                     $walk =New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) -TopKey $tk
                     # (r3, adversary 7bec4817 A2-A4: each file's scope is the one its listing gave it, naming every folder it was listed from by identity)
+                    # (r7 A1 sibling; r10, adversary 23acddd4 A4: a linked target gone while its entry stays is a dangling owned link, an inspected folder's name holding a file is lost)
                     if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $c.listedScope }) } }
-                    elseif ($lk.Count -eq 0 -and $tk -and (Test-AnchorStillOnVolume (New-ListedAnchor -Name $dp -Key $tk))) { throw "the owned folder '$dp' was moved away after it was listed" }   # (r7 A1 sibling)
+                    elseif ($lk.Count -gt 0) { Assert-OwnedNameSkippable $dp -Entry ([string]$lk[0].entry) }
+                    else { Assert-OwnedNameSkippable $dp -Key $tk }
                 }
                 foreach ($s in $scan) {
                     # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: a file listed and gone before its identity (or its path) is read names nothing, so it is no second name of the input
@@ -1096,6 +1132,21 @@ function Test-AnchorStillOnVolume($Anchor) {
     try { [VenueLeaseBatchHeldFolder]::ExistsById($hint, [string]$Anchor.key) } catch { $true }
 }
 
+function Assert-OwnedNameSkippable([string]$Name, [string]$Key = '', [string]$Entry = '') {
+    # r10 (adversary 23acddd4 A3, A4): an owned folder's name, found holding no folder (Test-Path), is skipped only when it names nothing. Throws (a location lost, refused) when:
+    #   -Entry: the folder was reached through this link entry, and the entry is still there while its target is not a folder (a dangling owned link);
+    #   -Key:   the folder was listed (or walked) with this identity, and its name now holds something else (a file put in its place) or the identity is still on its volume
+    #           (renamed or moved away after it was listed: it still holds every name it had).
+    # A name never listed as a folder (no key: an owned name absent from the zone, or one that was never a folder) is skipped as before.
+    if ($Entry) {
+        if (-not (Test-NothingAtName $Entry)) { throw "the owned link '$Entry' is still there but its target '$Name' is no folder now (a dangling link)" }
+        return
+    }
+    if (-not $Key) { return }
+    if (-not (Test-NothingAtName $Name)) { throw "the owned folder '$Name' was replaced by something that is no folder after it was listed" }
+    if (Test-AnchorStillOnVolume (New-ListedAnchor -Name $Name -Key $Key)) { throw "the owned folder '$Name' was moved away after it was listed" }
+}
+
 function Get-ListedHome([string]$Name, $Scope) {
     # r4 pass 2 (adversary e19acf3a A1): the anchor of the folder $Name was listed from: the folder record its listing gave it, else the keep anchor whose physical path is its
     # parent (a zone root's own names). $null when neither names it (a link's target: its entry and top decide).
@@ -1185,31 +1236,30 @@ function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switc
     $h = [VenueLeaseBatchHeldFolder]::Hold([IO.Path]::GetFullPath($Path), [ref]$k, [ref]$p)
     try {
         if ($Key -and $k -cne $Key) { throw "the folder '$Path' is no longer the folder whose identity was read" }
-        # r8 (adversary 8677c365 A3): each subfolder's identity off this held handle, read BEFORE the names below, so every subfolder those names list has the identity it
-        # was listed with (one created between the two reads has none: its caller reads it)
-        $gci = @{ LiteralPath = $p; Force = $true; ErrorAction = 'Stop' }
-        if ($File) { $gci.File = $true }
-        if ($Directory) { $gci.Directory = $true }
-        # r9 (adversary f5bb12b8 A2): the names come from a second enumeration, so a subfolder replaced (or one that appeared and vanished) between the two was paired with
-        # an identity that is not its own. The ids are read again AFTER the names, and every subfolder the names list (a directory entry that is no reparse point, the
-        # entries SubfolderIds reads) must carry the SAME identity in both reads, so the identity is the very entry the names returned. A folder whose subfolders changed
-        # in between is listed again (it is held: only its entries can change), at most 3 times; one that never holds still throws (fail closed: OUTPUT_ZONE_UNRESOLVED).
-        $items = $null; $subIds = $null
-        for ($try = 1; $null -eq $items; $try++) {
-            $before = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
-            $got = @(Get-ChildItem @gci)
-            $after = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
-            $stable = $true
-            foreach ($c in $got) {
-                if (-not $c.PSIsContainer -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-                $kb = ''; $ka = ''
-                if (-not ($before.TryGetValue([string]$c.Name, [ref]$kb) -and $after.TryGetValue([string]$c.Name, [ref]$ka) -and $kb -ceq $ka)) { $stable = $false; break }
-            }
-            if ($stable) { $items = $got; $subIds = $after }
-            elseif ($try -ge 3) { throw "the folder '$Path' kept changing while it was listed ($try listings): its subfolders cannot be paired with their identities" }
-        }
+        # r10 (adversary 23acddd4 A2, A5): names, kinds and identities from ONE native enumeration of the held folder (Read-HeldEntries), so each subfolder's identity is the
+        # very entry its name came from. r9 read Get-ChildItem's names between two id reads and retried a churned folder up to 3 times: an entry replaced and put back around
+        # the names read as the one put back, and a retry could start a read after the guard's read deadline. There is no second read and no retry now.
+        $entries = @(Read-HeldEntries -Handle $h -Path $p)
     } finally { $h.Dispose() }
-    [pscustomobject]@{ key = $k; phys = $p; items = $items; subIds = $subIds }
+    # subIds: every SUBFOLDER (a directory entry that is no reparse point) by its exact name (ordinal), with the identity it was listed with (r8 A3: a subfolder deleted right
+    # after the listing still has it, so its failed descent is told apart: deleted, gone; renamed away, lost)
+    $subIds = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in $entries) {
+        $isDir = ($e.Attributes -band 0x10) -ne 0
+        if (($File -and $isDir) -or ($Directory -and -not $isDir)) { continue }
+        $attrs = [IO.FileAttributes]$e.Attributes
+        if ($isDir -and -not ($attrs -band [IO.FileAttributes]::ReparsePoint)) { $subIds[[string]$e.Name] = [string]$e.Key }
+        # Get-ChildItem's shape, as the callers read it: Name, FullName (under the held folder's final path), PSIsContainer, Attributes, LinkType (Junction, SymbolicLink or none)
+        $items.Add([pscustomobject]@{ Name = [string]$e.Name; FullName = [IO.Path]::Combine($p, [string]$e.Name); PSIsContainer = $isDir; Attributes = $attrs; LinkType = $e.LinkType })
+    }
+    [pscustomobject]@{ key = $k; phys = $p; items = @($items); subIds = $subIds }
+}
+
+function Read-HeldEntries($Handle, [string]$Path) {
+    # r10 (adversary 23acddd4 A2): every entry of the held folder $Path (open as $Handle) from one native enumeration ([VenueLeaseBatchHeldFolder]::Entries); its own function,
+    # so a fixture can act on the folder right before and after that one read
+    [VenueLeaseBatchHeldFolder]::Entries($Handle)
 }
 
 function Get-ListedPhysicalPath([string]$Path, $Scope) {
@@ -1577,6 +1627,7 @@ $script:ClaimRetryReleaseWorker = {
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
     'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', 'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld', 'Test-AnchorStillOnVolume',   # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1: Get-RunDirOutputRefusal calls these
+    'Read-HeldEntries', 'Assert-OwnedNameSkippable',   # (r10, adversary 23acddd4 A2-A4)
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)

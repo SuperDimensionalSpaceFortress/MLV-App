@@ -706,7 +706,8 @@ PS_SINGLE_QUOTES = "'‘’‚‛"   # the five characters PowerShell's tokenize
 # VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r2 pass 3 (adversary 3c2c703d A8): the functions Get-RunDirOutputRefusal calls that $script:GuardWorkerFunctions also names. A fixture that
 # builds the runner's guard worker (Invoke-InputGuard copies every listed function into the worker by name) must define them, or the worker cannot be built.
 VANISHED_NAME_WORKER_FUNCTIONS = ("'Get-ListedPhysicalPath', 'Get-ListedIdentity', 'Get-ListedChildItem', 'Test-GoneError', 'Test-ListedGone', 'Get-DirectoryAnchor', "
-                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld', 'Test-AnchorStillOnVolume'")
+                                  "'New-ListedScope', 'New-ListedAnchor', 'Get-AnchorState', 'Get-HeldListing', 'Get-ListedHome', 'Test-ListedGoneHeld', 'Test-AnchorStillOnVolume', "
+                                  "'Read-HeldEntries', 'Assert-OwnedNameSkippable'")   # (r10, adversary 23acddd4 A2-A4)
 
 
 def psq(value: object) -> str:
@@ -5403,7 +5404,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     # labelled an input alias: both writable receipts suppressed, stop LEG_*_IS_RUN_OUTPUT, though no input aliased an output. It is OUTPUT_ZONE_UNRESOLVED now, exit 2, the receipts written.
     # (VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r4, adversary af5c3aff A1: the zone root is listed while held, Get-HeldListing)
     # (VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r7, adversary 6924cc95 A1: r6 pass 2 lists the zone root once into $rootItems, so the injected throw stands before that listing)
-    _RPF06_ZONE_LIST = "            $rootItems = @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)\n"
+    # (r10, adversary 23acddd4 A3: the held root listing is kept whole as $rootListing, its subIds read too)
+    _RPF06_ZONE_LIST = "            $rootListing = Get-HeldListing $z.root -Key ([string]$z.rootId)\n"
     _RPF06_SCAN_ID = "                    if ($ci -and $ci.key -ceq $id.key)"
     _RPF06_RESOLVE = "[VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))"
 
@@ -12081,7 +12083,7 @@ class VanishedNameZoneTests(unittest.TestCase):
 
     LIFT = ("Get-RunDirOutputRefusal", "Get-OutputZones", "Get-PhysicalPath", "Get-FileIdentity", "Remove-TrailingSeparator", "Test-NothingAtName", "Get-WriteDestinationHit",
             "Get-ListedPhysicalPath", "Get-ListedIdentity", "Get-ListedChildItem", "Test-GoneError", "Test-ListedGone", "Get-DirectoryAnchor", "New-ListedScope", "New-ListedAnchor", "Get-AnchorState",
-            "Get-HeldListing", "Get-ListedHome", "Test-ListedGoneHeld", "Test-AnchorStillOnVolume")
+            "Get-HeldListing", "Get-ListedHome", "Test-ListedGoneHeld", "Test-AnchorStillOnVolume", "Read-HeldEntries", "Assert-OwnedNameSkippable")
 
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="vanish-")
@@ -12530,11 +12532,16 @@ class VanishedNameZoneTests(unittest.TestCase):
         decoy.mkdir()
         (decoy / "decoy.txt").write_text("x", encoding="utf-8")
         old, back = self.case / f"{decoy_name}-quiet-orig", self.case / f"{decoy_name}-back"
+        # (r10, adversary 23acddd4 A2: a held listing reads its names by ONE native enumeration, Read-HeldEntries, so the swap is tried right before that read when the runner
+        # has it; an older runner keeps it on Get-ChildItem)
+        swap = (f"    if ($P.TrimEnd('\\') -like '*\\run\\quiet') {{ $script:swapN++; if ($script:swapN -eq {nth}) {{ try {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(old)}'); "
+                f"[IO.Directory]::Move('{psq(decoy)}', '{psq(quiet)}'); $script:swapped = $true }} catch {{ $script:swapErr = $_.Exception.Message }} }} }}\n")
         pre = ("$script:swapN = 0; $script:swapped = $false; $script:swapErr = ''\n"
-               "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
-               f"    if ($LiteralPath.TrimEnd('\\') -like '*\\run\\quiet') {{ $script:swapN++; if ($script:swapN -eq {nth}) {{ try {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(old)}'); "
-               f"[IO.Directory]::Move('{psq(decoy)}', '{psq(quiet)}'); $script:swapped = $true }} catch {{ $script:swapErr = $_.Exception.Message }} }} }}\n"
-               "    Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters }\n"
+               "$realSwap = ${function:Read-HeldEntries}\n"
+               "if ($realSwap) { function Read-HeldEntries($Handle, [string]$Path) { $P = $Path\n" + swap + "    & $realSwap @PSBoundParameters } } else {\n"
+               "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory) $P = $LiteralPath\n"
+               + swap +
+               "    Microsoft.PowerShell.Management\\Get-ChildItem @PSBoundParameters } }\n"
                + self._on_first("identity", "*\\quiet\\decoy.txt",
                                 f"if ($script:swapped) {{ [IO.Directory]::Move('{psq(quiet)}', '{psq(back)}'); [IO.Directory]::Move('{psq(old)}', '{psq(quiet)}') }}"))
         post = "$out | Add-Member swapN $script:swapN; $out | Add-Member swapped $script:swapped; $out | Add-Member swapErr $script:swapErr\n"
@@ -13100,20 +13107,27 @@ public static class VenueLeaseBatchFinalPath {
         self.assertIn("hard link", got["why"], got)
         self.assertIn("sheet-REVIEW-bachelor-cpu-baseline.png", got["why"], got)
 
-    def _r9_swap_pre(self, swaps: int, delete_after: bool, appear_only: bool = False) -> str:
-        # Get-ChildItem of run\quiet, inside quiet's held listing (after its native subfolder enumeration, before the names): on each of the first `swaps` listings, quiet\sub (A)
-        # is moved out to retired-<n> and an empty quiet\sub (B) is made; appear_only: no sub before, an empty one appears. delete_after: B is deleted once the names are read.
+    def _r9_swap_pre(self, swaps: int, delete_after: bool, appear_only: bool = False, seam: str = "auto") -> str:
+        # The names read of run\quiet's held listing: on each of the first `swaps` listings, quiet\sub (A) is moved out to retired-<n> and an empty quiet\sub (B) is made right
+        # before it; appear_only: no sub before, an empty one appears. delete_after: B is deleted once the names are read. seam "auto": the one native enumeration
+        # (Read-HeldEntries, r10) when the runner has it, else Get-ChildItem (r9: inside the hold, after its native subfolder enumeration); "gci": Get-ChildItem always.
         sub = self.run_dir / "quiet" / "sub"
         retired = self.case / "retired"
-        return ("$script:swaps = 0; $gciR9 = ${function:Get-ChildItem}\n"
-                "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
-                f"    $hit = ($LiteralPath.TrimEnd('\\') -like '*\\run\\quiet') -and $script:swaps -lt {swaps}\n"
+        body = (f"    $hit = ($P.TrimEnd('\\') -like '*\\run\\quiet') -and $script:swaps -lt {swaps}\n"
                 "    if ($hit) { $script:swaps++\n"
                 f"        if (-not ${'true' if appear_only else 'false'}) {{ [IO.Directory]::Move('{psq(sub)}', '{psq(retired)}-' + $script:swaps) }}\n"
                 f"        $null = [IO.Directory]::CreateDirectory('{psq(sub)}') }}\n"
-                "    $r = & $gciR9 @PSBoundParameters\n"
+                "    $r = & $realR9 @PSBoundParameters\n"
                 f"    if ($hit -and ${'true' if delete_after else 'false'}) {{ [IO.Directory]::Delete('{psq(sub)}', $true) }}\n"
                 "    $r }\n")
+        native = ("$realR9 = ${function:Read-HeldEntries}\n"
+                  "function Read-HeldEntries($Handle, [string]$Path) { $P = $Path\n" + body)
+        gci = ("$realR9 = ${function:Get-ChildItem}\n"
+               "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory) $P = $LiteralPath\n" + body)
+        if seam == "gci":
+            return "$script:swaps = 0\n" + gci
+        return ("$script:swaps = 0\n"
+                "if (${function:Read-HeldEntries}) {\n" + native + "} else {\n" + gci + "}\n")
 
     def test_r9_a2_a_subfolder_replaced_before_the_names_and_deleted_after_them_is_gone(self) -> None:
         # r9 (adversary f5bb12b8 A2): quiet's native enumeration reads sub as A; A is moved to retired and an empty sub (B) made before Get-ChildItem; B is deleted after it.
@@ -13150,10 +13164,9 @@ public static class VenueLeaseBatchFinalPath {
                 self.assertFalse((self.run_dir / "quiet" / "sub").exists())
                 self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a subfolder that appeared and vanished within the listing was refused: {got}")
 
-    def test_r9_a2_listing_retry_budget_sweep(self) -> None:
-        # TIMING-BOUND sweep of the one budget this fix adds (the held listing is taken at most 3 times): the subfolder is swapped on each of the first k listings of quiet,
-        # k = 0..5 across the bound. k < 3: a later listing is stable, B (kept) is walked as itself, clear. k >= 3: every listing changed, the folder never held still:
-        # OUTPUT_ZONE_UNRESOLVED (fail closed), and quiet is listed exactly 3 times. Deterministic: the swap is a seam on the listing itself, no sleep.
+    def test_r9_a2_a_subfolder_swapped_at_each_enumeration_is_walked_as_the_folder_listed(self) -> None:
+        # (r10: superseded the r9 3-listing retry budget sweep; the held listing has no retry now, test_r10_a2_a5_one_enumeration_per_held_listing_sweep.) The subfolder is
+        # swapped at each of the first k enumerations of quiet, k = 0..5: each listing reads the folder it names (B, kept) with B's own identity, so it is walked as itself: clear.
         sub = self.run_dir / "quiet" / "sub"
         for k in range(0, 6):
             with self.subTest(swaps=k):
@@ -13163,15 +13176,164 @@ public static class VenueLeaseBatchFinalPath {
                 (sub / "deep.txt").write_text("d", encoding="utf-8")
                 for old in self.case.glob("retired-*"):
                     shutil.rmtree(old)
-                pre = self._r9_swap_pre(k, delete_after=False)
-                got = self._run("identity", None, pre=pre, post="$out | Add-Member swaps $script:swaps\n")
-                if k < 3:
-                    self.assertEqual(got["swaps"], k, got)
-                    self._assert_skipped(got)
-                else:
-                    self.assertEqual(got["swaps"], 3, f"the held listing is taken at most 3 times: {got}")
-                    self._assert_unresolved(got)
-                    self.assertIn("kept changing", got["why"], got)
+                got = self._run("identity", None, pre=self._r9_swap_pre(k, delete_after=False), post="$out | Add-Member swaps $script:swaps\n")
+                self._assert_skipped(got)
+
+    # ---- r10 (adversary 23acddd4 A1-A5)
+
+    def test_r10_a1_another_folder_put_at_the_old_name_of_a_relocated_sheet_folder_refuses(self) -> None:
+        # r10 (adversary 23acddd4 A1): the inspected empty owned folder sheet-review-...png is moved to sheet-review-...-alt.png (another owned name) and a different folder
+        # holding a hard link of the input is moved in at the old name, right before the hard-link scan's root view. The scan found the inspected identity at the new name and
+        # walked only it; the old spelling exempted the replacement from every identity check: clear. Any entry still at the old name of a relocated folder is a location
+        # lost now. RED on 23acddd4.
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        owned = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        owned.mkdir()
+        other = self.case / "other"
+        other.mkdir()
+        os.link(self.spec, other / "alias.png")
+        alt = sheets / "sheet-review-bachelor-cpu-alt.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $script:moved10 = $false; $hlR10a1 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 2) {{ [IO.Directory]::Move('{psq(owned)}', '{psq(alt)}'); [IO.Directory]::Move('{psq(other)}', '{psq(owned)}'); $script:moved10 = $true }} }}\n"
+               "    & $hlR10a1 @PSBoundParameters }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member moved10 $script:moved10\n")
+        self.assertTrue(got["moved10"], got)
+        self.assertTrue((owned / "alias.png").exists())
+        self.assertTrue(alt.is_dir())
+        self.assertTrue(got["why"], f"a folder put at the old name of a relocated owned sheet folder hid the alias in it: {got}")
+
+    def test_r10_a1_contrast_a_relocated_sheet_folder_with_its_old_name_empty_is_still_walked(self) -> None:
+        # the same move with nothing put at the old name: the folder is walked at its new owned name (r9 A1), and an alias in it is the alias answer
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        owned = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        owned.mkdir()
+        os.link(self.spec, owned / "alias.png")
+        alt = sheets / "sheet-review-bachelor-cpu-alt.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $hlR10c = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 2) {{ [IO.Directory]::Move('{psq(owned)}', '{psq(alt)}') }} }}\n"
+               "    & $hlR10c @PSBoundParameters }\n")
+        got = self._run("identity", None, pre=pre)
+        self.assertFalse(got["unresolved"], got)
+        self.assertIn("hard link", got["why"], got)
+
+    def test_r10_a3_an_owned_folder_renamed_away_after_the_root_listing_refuses(self) -> None:
+        # r10 (adversary 23acddd4 A3): run\quiet is moved to parked\quiet right after the first held listing of -RunDir and before its first container check. The root listing
+        # discarded quiet's identity, so the check found nothing at the name and skipped it: clear. The listing's identity of quiet is kept now, and a listed owned folder
+        # whose identity is still on its volume is a location lost. RED on 23acddd4.
+        parked = self.case / "parked"
+        parked.mkdir()
+        pre = ("$script:rootN = 0; $script:parked = $false; $hlR10a3 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               "    $r = & $hlR10a3 @PSBoundParameters\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\run') {{ $script:rootN++; if ($script:rootN -eq 1) {{ [IO.Directory]::Move('{psq(self.run_dir / 'quiet')}', '{psq(parked / 'quiet')}'); $script:parked = $true }} }}\n"
+               "    $r }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member parked $script:parked\n")
+        self.assertTrue(got["parked"], got)
+        self.assertTrue((parked / "quiet" / "q1.out.txt").exists())
+        self._assert_unresolved(got)
+
+    def test_r10_a3_contrast_an_owned_folder_deleted_after_the_root_listing_is_gone(self) -> None:
+        # the same moment, quiet deleted instead: its identity is off the volume, so the name names nothing (skipped)
+        pre = ("$script:rootN = 0; $hlR10a3c = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               "    $r = & $hlR10a3c @PSBoundParameters\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\run') {{ $script:rootN++; if ($script:rootN -eq 1) {{ [IO.Directory]::Delete('{psq(self.run_dir / 'quiet')}', $true) }} }}\n"
+               "    $r }\n")
+        self._assert_skipped(self._run("identity", None, pre=pre))
+
+    def test_r10_a4_a_walked_owned_folder_replaced_by_a_file_before_its_recheck_refuses(self) -> None:
+        # r10 (adversary 23acddd4 A4): quiet is walked, then deleted and replaced by a regular file named quiet before its recheck (at the zone root's identity re-read).
+        # The recheck saw no folder, found quiet's identity off the volume and skipped an occupied name: clear. A walked owned name that holds anything but a folder now is a
+        # location lost. RED on 23acddd4.
+        quiet = self.run_dir / "quiet"
+        pre = ("$script:rootIdN = 0; $script:toFile = $false; $fiR10a4 = ${function:Get-FileIdentity}\n"
+               "function Get-FileIdentity([string]$Path) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\run') {{ $script:rootIdN++; if ($script:rootIdN -eq 2) {{ [IO.Directory]::Delete('{psq(quiet)}', $true); [IO.File]::WriteAllText('{psq(quiet)}', 'replacement'); $script:toFile = $true }} }}\n"
+               "    & $fiR10a4 $Path }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member toFile $script:toFile\n")
+        self.assertTrue(got["toFile"], got)
+        self.assertTrue(quiet.is_file())
+        self._assert_unresolved(got)
+
+    def test_r10_a4_a_linked_walk_target_deleted_while_its_junction_stays_refuses(self) -> None:
+        # r10 (adversary 23acddd4 A4, the linked variant): quiet is a junction; its target is deleted right before the hard-link scan's root view, after its identity recheck,
+        # and the junction stays. The scan's container probe saw no folder and skipped the dangling junction: clear. A link whose target is gone while its entry stays is a
+        # dangling owned link (refused). RED on 23acddd4.
+        target = self._quiet_as_junction()
+        pre = ("$script:rootN = 0; $script:targetGone = $false; $hlR10a4 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               "    $r = & $hlR10a4 @PSBoundParameters\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\run') {{ $script:rootN++; if ($script:rootN -eq 2) {{ [IO.Directory]::Delete('{psq(target)}', $true); $script:targetGone = $true }} }}\n"
+               "    $r }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member targetGone $script:targetGone\n")
+        self.assertTrue(got["targetGone"], got)
+        self.assertFalse(target.exists())
+        self.assertTrue(os.path.lexists(self.run_dir / "quiet"))
+        self._assert_unresolved(got)
+
+    def test_r10_a4_contrast_a_linked_walk_target_deleted_with_its_junction_is_gone(self) -> None:
+        # the same moment, junction and target both deleted: the link names nothing (skipped)
+        target = self._quiet_as_junction()
+        pre = ("$script:rootN = 0; $hlR10a4c = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               "    $r = & $hlR10a4c @PSBoundParameters\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\run') {{ $script:rootN++; if ($script:rootN -eq 2) {{ [IO.Directory]::Delete('{psq(self.run_dir / 'quiet')}'); [IO.Directory]::Delete('{psq(target)}', $true) }} }}\n"
+               "    $r }\n")
+        self._assert_skipped(self._run("identity", None, pre=pre))
+
+    def test_r10_a2_a5_one_enumeration_per_held_listing_sweep(self) -> None:
+        # r10 (adversary 23acddd4 A2, A5): Get-HeldListing paired Get-ChildItem's names with ids from native reads before and after them, so an A->B->A change around the names
+        # read as A, and a churned listing was retried (3 listings), a retry that could start after the guard's read deadline. Names, attributes and ids now come from ONE
+        # native enumeration of the held folder (no Get-ChildItem, no retry). Swept: Get-ChildItem of run\quiet swaps quiet\sub on each of its first k calls, k = 0..5 across the
+        # old 3-listing budget: Get-ChildItem is never called for a held listing (swaps 0), every held listing of quiet enumerates exactly once, and the answer is clear for
+        # every k. RED on 23acddd4 (k >= 3: "kept changing", OUTPUT_ZONE_UNRESOLVED; and 0 one-enumeration reads).
+        sub = self.run_dir / "quiet" / "sub"
+        count = ("$script:quietHeld = 0; $script:quietReads = 0; $hlR10s = ${function:Get-HeldListing}\n"
+                 "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+                 "    if ($Path.TrimEnd('\\') -like '*\\run\\quiet') { $script:quietHeld++ }; & $hlR10s @PSBoundParameters }\n"
+                 "$rhR10s = ${function:Read-HeldEntries}\n"
+                 "if ($rhR10s) { function Read-HeldEntries($Handle, [string]$Path) { if ($Path.TrimEnd('\\') -like '*\\run\\quiet') { $script:quietReads++ }; & $rhR10s @PSBoundParameters } }\n")
+        post = "$out | Add-Member swaps $script:swaps; $out | Add-Member quietHeld $script:quietHeld; $out | Add-Member quietReads $script:quietReads\n"
+        for k in range(0, 6):
+            with self.subTest(swaps=k):
+                if sub.exists():
+                    shutil.rmtree(sub)
+                sub.mkdir()
+                (sub / "deep.txt").write_text("d", encoding="utf-8")
+                for old in self.case.glob("retired-*"):
+                    shutil.rmtree(old)
+                got = self._run("identity", None, pre=self._r9_swap_pre(k, delete_after=False, seam="gci") + count, post=post)
+                self._assert_skipped(got)
+                self.assertEqual(got["swaps"], 0, f"a held listing read its names apart from its identities (Get-ChildItem): {got}")
+                self.assertGreater(got["quietHeld"], 0, got)
+                self.assertEqual(got["quietReads"], got["quietHeld"], f"each held listing of quiet is ONE enumeration (no retry): {got}")
+
+    def test_r10_a2_held_listing_names_kinds_and_ids_are_one_entry(self) -> None:
+        # r10 (adversary 23acddd4 A2): every entry of a held listing carries the name, kind and identity of one enumerated entry: each plain subfolder's id is its identity, a
+        # junction is a container with LinkType Junction and no id (it is never descended), and a file is no container
+        self._junction(self.run_dir / "jn", self.case / "jn-target")
+        names = ", ".join(f"'{n}'" for n in self.LIFT + ("Read-HeldEntries",))
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  f"foreach ($n in {names}) {{ $d = $ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true); if ($d) {{ . ([scriptblock]::Create($d.Extent.Text)) }} }}\n"
+                  f"$l = Get-HeldListing '{psq(self.run_dir)}'\n"
+                  "$rows = @($l.items | Sort-Object Name | ForEach-Object { $k = ''; $has = $l.subIds.TryGetValue($_.Name, [ref]$k)\n"
+                  "    [pscustomobject]@{ name = $_.Name; dir = [bool]$_.PSIsContainer; link = [string]$_.LinkType; reparse = [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint); idOk = $(if ($has) { $k -ceq (Get-FileIdentity $_.FullName).key } else { $null }); full = $_.FullName } })\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject $rows))\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = {row["name"]: row for row in json.loads(r.stdout.strip().splitlines()[-1])}
+        self.assertEqual(sorted(rows), ["batch-01.json", "batch-jobs", "jn", "quiet"])
+        self.assertEqual((rows["quiet"]["dir"], rows["quiet"]["link"], rows["quiet"]["idOk"]), (True, "", True))
+        self.assertEqual((rows["batch-jobs"]["dir"], rows["batch-jobs"]["idOk"]), (True, True))
+        self.assertEqual((rows["jn"]["dir"], rows["jn"]["link"], rows["jn"]["reparse"], rows["jn"]["idOk"]), (True, "Junction", True, None))
+        self.assertEqual((rows["batch-01.json"]["dir"], rows["batch-01.json"]["idOk"]), (False, None))
+        self.assertTrue(rows["quiet"]["full"].lower().endswith("\\run\\quiet"), rows["quiet"])
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
