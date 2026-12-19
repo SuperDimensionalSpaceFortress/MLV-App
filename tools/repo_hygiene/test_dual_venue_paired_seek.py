@@ -2403,6 +2403,91 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
             self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", vby[case]["reasons"], f"{case}: the text names look.pairedSeek twice")
         self.assertNotIn("PAIRED_SEEK_", vby["v-control-once"]["reasons"])
 
+    @requires_windows_pwsh
+    def test_r19_p14_a1_a_speed_leg_whose_look_is_not_one_object_never_plans_a_cell(self) -> None:
+        """r19 (adversary pass 14 A1): pass 11 A1 let a speed leg (legType "speed", or no legType) ignore its look block, so a speed spec whose look is not
+        ONE object ([], an array wrapping a block, a string, a number, null) still planned a cell that execution preflight (Get-DvLegSpecShapeRefusal) then
+        refuses before generation, and the matrix counted that NO_RECEIPT row as ran. The planner applies preflight's look-container rule to every leg type,
+        so each such spec is refused at planning. Control: a speed leg carrying a stray look OBJECT still plans, and preflight admits it."""
+        import shutil
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        speed = json.loads((DV / "legs" / "m16-1243-speed.json").read_text(encoding="utf-8"))
+        bad_looks = {"empty-array": [], "array-block": [{"lookFlavor": "cinematic"}], "string": "cinematic", "number": 3, "null": None}
+        variants = {}
+        for typed in ("typed", "untyped"):
+            for name, look in {**bad_looks, "control-object": {"lookFlavor": "cinematic"}}.items():
+                leg_id = f"m16-1243-speed-p14-{typed}-{name}"
+                spec = dict(speed, legId=leg_id, look=look)
+                if typed == "untyped":
+                    del spec["legType"]
+                variants[f"{typed}-{name}"] = spec
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p14-") as tmp:
+            root = Path(tmp) / "dual-venue"
+            shutil.copytree(DV, root)
+            for name, spec in variants.items():
+                (root / "legs" / f"{spec['legId']}.json").write_text(json.dumps(spec, indent=2), encoding="utf-8")
+                (root / "legsets" / f"p14-{name}.json").write_text(json.dumps({"schema": "mlv-app/dual-venue-legset/v1", "legSet": f"p14-{name}", "card": spec["card"],
+                                                                             "clipId": spec["clipId"], "legs": [f"legs/{spec['legId']}.json"]}), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                f"Import-Module '{root / 'DualVenueRunner.psm1'}' -Force\n"
+                f"$plans = foreach ($f in Get-ChildItem -LiteralPath '{root / 'legsets'}' -Filter 'p14-*.json' | Sort-Object Name) {{\n"
+                f"  $spec = Get-Content -Raw -LiteralPath (Join-Path '{root / 'legs'}' (((Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json).legs[0]) -replace '^legs/', '')) | ConvertFrom-Json\n"
+                "  $shape = Get-DvLegSpecShapeRefusal -Spec $spec\n"
+                "  try { $p = Get-DvLegSetPlan -LegSetPath $f.FullName -Backend cpu; [ordered]@{ set = $f.BaseName; planned = @($p.plan).Count; why = ''; preflight = [string]$shape } }\n"
+                "  catch { [ordered]@{ set = $f.BaseName; planned = 0; why = $_.Exception.Message; preflight = [string]$shape } } }\n"
+                "[ordered]@{ plans = @($plans) } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        plans = {r["set"][len("p14-"):]: r for r in got["plans"]}
+        self.assertEqual(sorted(plans), sorted(variants))
+        for typed in ("typed", "untyped"):
+            for name in bad_looks:
+                case = plans[f"{typed}-{name}"]
+                with self.subTest(plan=f"{typed}-{name}"):
+                    self.assertTrue(case["preflight"].startswith("look must be a single JSON object"), f"preflight refuses this look: {case}")
+                    self.assertEqual(case["planned"], 0, f"a speed leg whose look is not one object is never a planned cell (preflight refuses it): {case}")
+                    self.assertIn("DVE_LEGSET_INVALID", case["why"], case)
+                    self.assertIn("has a look that is not one JSON object", case["why"], case)
+            control = plans[f"{typed}-control-object"]
+            with self.subTest(control=typed):
+                self.assertEqual(control["preflight"], "", f"preflight admits a speed leg with a stray look object: {control}")
+                self.assertGreater(control["planned"], 0, f"a speed leg with a stray look OBJECT still plans: {control}")
+
+    @requires_windows_pwsh
+    def test_r19_p14_a2_an_export_receipt_with_an_ambiguous_look_is_never_valid(self) -> None:
+        """r19 (adversary pass 14 A2): Test-DvReceiptValid returned from its export branch (Test-DvExportReceiptValid) BEFORE the paired-seek member checks,
+        so an export receipt whose look is an array, names look.pairedSeek in two letter cases, or whose TEXT names look.pairedSeek twice was judged by the export
+        evidence alone, with no PAIRED_SEEK_MEMBER_AMBIGUOUS. The checks now run before the branch, for every PASS/FAIL receipt. Control: look null reads as before."""
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        head = '{"outcome": "PASS", "admission": {"mode": "offline-test"}, "export": {"format": "prores"}'
+        cases = {"dup-text-null-last": (head + ', "look": {"pairedSeek": {}, "pairedSeek": null}}', "dict"),
+                 "dup-text-null-first": (head + ', "look": {"pairedSeek": null, "pairedSeek": {}}}', "dict"),
+                 "array": (head + ', "look": [{"pairedSeek": {}}]}', "obj"),
+                 "array-dict": (head + ', "look": [{"pairedSeek": {}}]}', "dict"),
+                 "two-casings": (head + ', "look": {"pairedSeek": {}, "PairedSeek": null}}', "dict"),
+                 "control-null": (head + ', "look": null}', "obj")}
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p14-a2-") as tmp:
+            cases_path = Path(tmp) / "p14a2.json"
+            cases_path.write_text(json.dumps({k: {"text": t, "form": f} for k, (t, f) in cases.items()}), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P14 | ConvertFrom-Json -AsHashtable\n"
+                "$rows = foreach ($k in $all.Keys) { $t = [string]$all[$k]['text']\n"
+                "  $rc = $(if ($all[$k]['form'] -eq 'dict') { , ($t | ConvertFrom-Json -AsHashtable) } else { , ($t | ConvertFrom-Json) })\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode -ReceiptText $t\n"
+                "  [ordered]@{ case = $k; status = [string]$v.status; legType = [string]$v.legType; reasons = (@($v.reasons) -join ' | ') } }\n"
+                "[ordered]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P14=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {r["case"]: r for r in got["rows"]}
+        self.assertEqual(sorted(by), sorted(cases))
+        for case in cases:
+            with self.subTest(export_branch=case):
+                self.assertEqual(by[case]["legType"], "export", f"the receipt reached the export branch: {by[case]}")
+        for case in ("dup-text-null-last", "dup-text-null-first", "array", "array-dict", "two-casings"):
+            with self.subTest(case=case):
+                self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", by[case]["reasons"], f"{case}: an export receipt with an ambiguous look fails closed")
+                self.assertEqual(by[case]["status"], "INVALID", by[case])
+        self.assertNotIn("PAIRED_SEEK_", by["control-null"]["reasons"], "a null look on an export receipt is no paired block")
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and

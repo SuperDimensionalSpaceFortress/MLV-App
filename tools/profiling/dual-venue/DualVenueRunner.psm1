@@ -3083,6 +3083,15 @@ function Get-DvLegSetPlan {
         if ($readsLook -and (Test-DvPairedSeekLook (Get-DvProp $spec 'look'))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a paired-seek still leg: it grabs in-pass partner stills during Play, so its fps is capture-perturbed and never a measured matrix speed cell"
         }
+        # r19 (adversary pass 14 A1): a speed leg ignores its look BLOCK, never a malformed look CONTAINER. Execution preflight (Get-DvLegSpecShapeRefusal) refuses
+        # a present look that is not ONE object -- null, an array, a string, a number -- for every leg type, before generation, so the planner refuses the same
+        # spec here (else the cell planned, its child refused it, and the matrix counted the NO_RECEIPT row as ran). A stray look OBJECT on a speed leg still plans.
+        foreach ($lookMember in @(Get-DvObjectMembersNamed $spec 'look')) {
+            if ($lookMember.Value -isnot [System.Management.Automation.PSCustomObject]) {
+                $lookShape = $(if ($null -eq $lookMember.Value) { 'null' } elseif ($lookMember.Value -is [array]) { 'an array' } else { "a $(Get-DvTypeName $lookMember.Value)" })
+                throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a look that is not one JSON object (it is $lookShape): execution preflight refuses it before generation, so it is never a planned cell"
+            }
+        }
         # r11 (adversary r10 pass 3 A1, A2): the name the set reached is bound to the bytes read. Every committed spec under legs/ is named <legId>.json (pinned by
         # test_every_committed_leg_spec_is_named_by_its_leg_id), so a file reached under any other name (a hard link, a renamed copy, or a link flipped in after the walk above)
         # is refused. That holds whatever its bytes say and whenever the flip lands. The comparison ignores case (Windows resolves LEGS\X.JSON to legs/x.json) and is ordinal,
@@ -7275,19 +7284,9 @@ function Test-DvReceiptValid {
     }
     else { $invalid.Add('ADMISSION_UNPROVEN: the receipt records no admission (mode, consent and venue-table blob ids)') }
 
-    # ---- EXPORT-VENUE-LEG-1: an export receipt carries no playback blocks; its export block is re-derived from its own hashed files ----------------
-    $exportCheck = Test-DvExportReceiptValid -Receipt $Receipt -Production $production -CommittedSpec $spec -AllowOffline ([bool]$AllowOfflineTestMode) -OfflineLegSpecBytes $OfflineLegSpecBytes `
-        -EvidenceDir $EvidenceDir -Invalid $invalid -Incomplete $incomplete -Unbound $unbound -Outcome $outcome -Mode $mode
-    if ($null -ne $exportCheck) { return $exportCheck }
-
-    # ---- the run: re-derived from HASHED files ---------------------------------------------------------------------------------
-    $ev = Read-DvEvidenceSet -Receipt $Receipt -EvidenceDir $EvidenceDir
-    foreach ($m in $ev.incomplete) { $incomplete.Add($m) }
-    foreach ($m in $ev.invalid) { $invalid.Add($m) }
-    # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r6 (adversary r5 A2, Dot 5c6bcd98, sol r5 key B1): the look.pairedSeek block is RE-DERIVED from its files.
-    # Every file it lists must still be in <evidence>\paired-seek\contact-sheet\raw with its listed bytes, and a look.pairedSeekFrames verdict must be what
-    # Get-DvPairedSeekVerdict -- the runner's own reader -- derives from them now, so a paired still deleted or replaced after collection cannot leave a
-    # PASS/FAIL. (Production: the requested frames are the committed spec's, and a committed paired leg whose receipt has no block is incomplete.)
+    # ---- the receipt's look and its paired-seek members: one shape for EVERY PASS/FAIL receipt, export or playback ------------------------------------
+    # r19 (adversary pass 14 A2): these checks ran after the export branch below, which returns, so an export receipt whose look was an array, or named
+    # look.pairedSeek twice in its text or in two letter cases, was judged by its export evidence alone. They run here, before any branch returns.
     # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r16 (adversary pass 12 A2 sibling): look and look.pairedSeek are found in ANY letter case, as an object receipt resolves them,
     # so a recased block in a ConvertFrom-Json -AsHashtable receipt (case-sensitive keys) is still checked; two casings of either member are ambiguous and fail closed.
     $receiptLooks = @(Get-DvObjectMembersNamed $Receipt 'look')
@@ -7299,6 +7298,21 @@ function Test-DvReceiptValid {
     # r18 (adversary pass 13 A2): ConvertFrom-Json keeps only the LAST of two same-name members, so a look, look.pairedSeek or look.pairedSeekFrames the
     # TEXT names twice ("pairedSeek": null beside a block) is visible only there; it fails closed whichever occurrence the parse kept
     if ((Get-DvReceiptTextPairedSeekFacts -ReceiptText $ReceiptText).duplicate) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt text names look, look.pairedSeek or look.pairedSeekFrames more than once; ConvertFrom-Json keeps only the last, so no one paired block is the receipt''s') }
+
+    # ---- EXPORT-VENUE-LEG-1: an export receipt carries no playback blocks; its export block is re-derived from its own hashed files ----------------
+    $exportCheck =Test-DvExportReceiptValid -Receipt $Receipt -Production $production -CommittedSpec $spec -AllowOffline ([bool]$AllowOfflineTestMode) -OfflineLegSpecBytes $OfflineLegSpecBytes `
+        -EvidenceDir $EvidenceDir -Invalid $invalid -Incomplete $incomplete -Unbound $unbound -Outcome $outcome -Mode $mode
+    if ($null -ne $exportCheck) { return $exportCheck }
+
+    # ---- the run: re-derived from HASHED files ---------------------------------------------------------------------------------
+    $ev = Read-DvEvidenceSet -Receipt $Receipt -EvidenceDir $EvidenceDir
+    foreach ($m in $ev.incomplete) { $incomplete.Add($m) }
+    foreach ($m in $ev.invalid) { $invalid.Add($m) }
+    # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r6 (adversary r5 A2, Dot 5c6bcd98, sol r5 key B1): the look.pairedSeek block is RE-DERIVED from its files.
+    # Every file it lists must still be in <evidence>\paired-seek\contact-sheet\raw with its listed bytes, and a look.pairedSeekFrames verdict must be what
+    # Get-DvPairedSeekVerdict -- the runner's own reader -- derives from them now, so a paired still deleted or replaced after collection cannot leave a
+    # PASS/FAIL. (Production: the requested frames are the committed spec's, and a committed paired leg whose receipt has no block is incomplete.)
+    # (r19, adversary pass 14 A2: the paired-seek member checks -- PAIRED_SEEK_MEMBER_AMBIGUOUS -- run above the export branch, so they bind here too)
     $pairedSeek = $null
     if ($pairedMembers.Count -ge 1) { $pairedSeek = $pairedMembers[0].Value }
     # r8 (adversary r7 A1 / A2, Dot on #721 16:25:15Z): the paired-still CONTRACT -- how many stills, and which frames when listed -- is read from the
