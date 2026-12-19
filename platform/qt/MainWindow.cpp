@@ -11531,10 +11531,11 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
             return QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ).toStdString();
         };
         auto fold = []( const std::string &path ) {
-            const QString clean = QString::fromStdString( path );
 #ifdef Q_OS_WIN
-            return clean.toLower();
+            // r20 (adversary 806ed385 A4, the A2 class): as Win32 opens it, each component's trailing dots and spaces dropped
+            return QString::fromStdString( preview_evidence::destinationWin32Fold( path ) ).toLower();
 #else
+            const QString clean = QString::fromStdString( path );
             return clean;
 #endif
         };
@@ -11552,12 +11553,17 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
                                        // r18 (57fe0914 A4 sibling): the opt-in performance field log this process appends
                                        perfFieldLogEnabled() ? perfFieldLogPath() : QString() };
         // r18 pass 1 (adversary bbb82791 A4): the env-gated diagnostic dumps write directories of their own
-        auto diagnosticDir = []( const char *name ) { return qEnvironmentVariable( name ).trimmed(); };
-        const QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir,
-                                         diagnosticDir( "MLVAPP_WINDOW_READBACK_DIR" ),
-                                         diagnosticDir( "MLVAPP_FRAME_GRAB_DIR" ),
-                                         diagnosticDir( "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR" ),
-                                         diagnosticDir( "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR" ) };
+        // r20 (adversary 806ed385 A4): each keyed as its writer reads it. The readback, frame-grab and live-vector writers
+        // take the value untrimmed and the warm-miss dump trims it, so both spellings are output directories.
+        auto diagnosticDirs = []( const char *name ) {
+            const QString raw = qEnvironmentVariable( name );
+            return raw.trimmed() == raw ? QStringList{ raw } : QStringList{ raw, raw.trimmed() };
+        };
+        const char *const diagnosticNames[] = { "MLVAPP_WINDOW_READBACK_DIR", "MLVAPP_FRAME_GRAB_DIR",
+                                                "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR",
+                                                "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR" };
+        QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir };
+        for( const char *name : diagnosticNames ) outputDirs << diagnosticDirs( name );
         // r18 (adversary 57fe0914 A4): a folder on the way to another path of the run is refused too (the writer would
         // create it as a file, and the output below it could not be made), and so is a name the loader opens as a part
         // of a clip input (video_mlv.c: the last two characters replaced by 00, 01, ...), which the reservation would
@@ -11724,13 +11730,11 @@ static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo
         gate, startedAtNs, mutexWaitNs, boundNs,
         []() { return previewEvidenceSteadyNowNs(); },
         [info, answeredAtNs]( const preview_evidence::BackendInfoCallChecks &checks ) {   // the mutex only if free
-            // r19 (adversary bbb82791 A1): mayRelease starts each deferred release (the gate's swap), released ends it
+            // r20 (adversary 806ed385 A1): the gated read makes no backend call; it copies the fields under the mutex
             struct Ctx { const preview_evidence::BackendInfoCallChecks *checks; std::int64_t *answeredAtNs; } ctx{ &checks, answeredAtNs };
             return llrpGpuPlaybackReconGetBackendInfoGated(
                 info,
                 []( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayEnter() ? 1 : 0; },
-                []( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayRelease() ? 1 : 0; },
-                []( void *c ) { static_cast<Ctx *>( c )->checks->released(); },
                 []( void *c ) { *static_cast<Ctx *>( c )->answeredAtNs = previewEvidenceSteadyNowNs(); },
                 &ctx ) != 0; },
         []() { return llrpGpuPlaybackReconWedged() != 0; },

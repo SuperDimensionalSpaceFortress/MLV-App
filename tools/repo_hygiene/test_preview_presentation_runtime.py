@@ -1211,7 +1211,7 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("std::chrono::steady_clock::now().time_since_epoch()",
                       _function_body(self.MAIN, "static std::int64_t previewEvidenceSteadyNowNs()"))
         # r17 (3f565770 A1): the backend call takes the mutex only if free and runs mayEnter under it
-        # r19 (bbb82791 A1): it is handed the checks struct (mayEnter, and mayRelease/released around each release)
+        # r19 (bbb82791 A1): it is handed the checks struct; r20 (806ed385 A1): mayEnter only (no backend call follows)
         self.assertIn("[info, answeredAtNs]( const preview_evidence::BackendInfoCallChecks &checks ) {   "
                       "// the mutex only if free", body)
         self.assertNotIn("decltype", body)   # app_play_scan refuses a type-of operator in MainWindow.cpp
@@ -1265,26 +1265,22 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_r17_a1_the_entry_check_runs_under_the_backend_mutex_before_the_deferred_releases(self):
         llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
-        sig = self._r19_gated_sig()
+        sig = self._gated_sig()
         self.assertEqual(llrawproc.count(sig), 2)   # the GPU loader build and the build without it
         body = llrawproc[llrawproc.index(sig):]
         body = body[:body.index("\n}\n")]
         lock = body.index("if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;")
-        check = body.index("read = !llrpGpuPlaybackReconWedged() && may_enter && may_release && released && may_enter(ctx)")
-        # r19 (bbb82791 A1): the gated drain, which asks may_release before each release
-        drain = body.index("&& llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)\n")
-        self.assertNotIn("llrawproc_gpu_recon_drain_deferred_releases_locked();", body)
-        fill = body.index("llrawproc_gpu_recon_fill_backend_info(info);")
-        self.assertIn("if(read)\n    {\n        llrawproc_gpu_recon_fill_backend_info(info);", body)   # refused: no fill
-        # r19 sibling (the loader build, the first body): the fill calls the backend's describe, so it starts by the same claim
-        self.assertIn("&& may_release(ctx);", body)
-        self.assertLess(drain, body.index("&& may_release(ctx);"))
-        self.assertIn("        if(answered) answered(ctx);\n        released(ctx);\n    }", body)
+        check = body.index("read = !llrpGpuPlaybackReconWedged() && may_enter && may_enter(ctx);")
+        # r20 (806ed385 A1): no deferred release and no describe in this read: the fields only
+        self.assertNotIn("drain_deferred", body)
+        self.assertNotIn("fill_backend_info(", body)
+        fill = body.index("llrawproc_gpu_recon_fill_backend_fields(info);")
+        self.assertIn("if(read)\n    {\n        llrawproc_gpu_recon_fill_backend_fields(info);", body)   # refused: no fill
+        self.assertIn("        if(answered) answered(ctx);\n    }", body)
         stamp = body.index("if(answered) answered(ctx);")
         unlock = body.rindex("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);")
         self.assertLess(lock, check)
-        self.assertLess(check, drain)
-        self.assertLess(drain, fill)
+        self.assertLess(check, fill)
         self.assertLess(fill, stamp)
         self.assertLess(stamp, unlock)
         self.assertNotIn("pthread_mutex_lock(", body)
@@ -1311,17 +1307,19 @@ class AppWiringContractTests(unittest.TestCase):
     # claimed -> releasing (after the bound is read again), the atomic the revoke swaps, so no release starts after it.
     # The pause sweep adds pause C (after mayEnter or a release, before the next start) and pause D (after a start,
     # before its call), 1 or 2 releases, and a 450 ms release.
+    # r20 (adversary 806ed385 A1, Dot B1): a granted start is not the call. The release won its swap at 399 ms, the worker
+    # paused (pause D) past the revoke at 500 ms and made the backend call at 501 ms. The read now makes no backend call
+    # at all (no deferred release, no describe), and the sweep's PHYSICAL count fails any backend entry after the end.
     @staticmethod
-    def _r19_gated_sig() -> str:
+    def _gated_sig() -> str:
         return ("int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,\n"
                 "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,\n"
-                "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,\n"
-                "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,\n"
                 "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)\n{")
 
     def test_r19_bbb82791_a1_no_release_starts_after_the_revoke_whatever_the_pause(self):
         out = self._a15_sweep(name="preview_evidence_worker_pause_sweep")
-        self.assertIn("HEADER_RELEASE_CLAIM=1", out)
+        self.assertIn("HEADER_RELEASE_CLAIM=0", out)
+        self.assertIn("HEADER_NO_BACKEND_CALL=1", out)
         self.assertIn("SOL_BBB82791_A1 started=0", out)
         self.assertIn("unaccounted=0 strict_failures=0", out)
         self.assertIn("PAUSE_SWEEP_OK", out)
@@ -1333,41 +1331,38 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("PAUSE_SWEEP_RED", out)
         self.assertIn("SOL_BBB82791_A1 started=1 at_ms=501", out)
 
-    def test_r19_bbb82791_a1_each_release_starts_by_the_gate_swap_before_it_leaves_the_ring(self):
+    def test_r20_806ed385_a1_no_backend_entry_after_the_session_end_whatever_was_claimed(self):
+        out = self._a15_sweep(name="preview_evidence_worker_pause_sweep")
+        self.assertIn("SOL_806ED385_A1 entered_after_end=0", out)
+        self.assertIn("in_flight_accounted=0 liveness_failures=0 physical_failures=0", out)
+        self.assertIn("PAUSE_SWEEP_OK", out)
+        old = self._a15_sweep("--old", name="preview_evidence_worker_pause_sweep")
+        self.assertIn("SOL_806ED385_A1 entered_after_end=1 at_ms=501", old)
+        self.assertRegex(old, r"physical_failures=[1-9]")
+
+    def test_r20_806ed385_a1_the_gated_read_makes_no_backend_call(self):
+        llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
+        self.assertNotIn("drain_deferred_releases_gated_locked", llrawproc)
+        fields = _function_body(llrawproc, "static void llrawproc_gpu_recon_fill_backend_fields(")
+        for call in ("describe", "release_token", "drain_deferred", "->create(", "->destroy("):
+            self.assertNotIn(call, fields)
+        info = _function_body(llrawproc, "static void llrawproc_gpu_recon_fill_backend_info(")
+        self.assertLess(info.index("llrawproc_gpu_recon_fill_backend_fields(info);"),
+                        info.index("description = g->describe(g->backend);"))
         gate = self.DEADLINE[self.DEADLINE.index("class BackendInfoEntryGate"):]
         gate = gate[:gate.index("\n};\n")]
-        begin = gate[gate.index("bool beginRelease() noexcept"):]
-        begin = begin[:begin.index("\n    }\n")]
-        self.assertIn("int expected = kClaimed;", begin)
-        self.assertIn("compare_exchange_strong( expected, kReleasing, std::memory_order_acq_rel )", begin)
-        revoke = gate[gate.index("BackendInfoEntry revoke() noexcept"):]
-        self.assertIn("const bool inside = seen == kClaimed || seen == kReleasing;", revoke)
-        loop = _function_body(self.DEADLINE, "int readBackendInfoInTime( BackendInfoEntryGate &gate,")
-        may_release = loop[loop.index("checks.mayRelease = [&]() {"):]
-        may_release = may_release[:may_release.index("};")]
-        self.assertLess(may_release.index("backendInfoWorkerMayRelease( now(), startedAtNs, boundNs )"),
-                        may_release.index("gate.beginRelease()"))
-        self.assertIn("checks.released = [&]() { gate.endRelease(); };", loop)
-        llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
-        entry = "static int llrawproc_gpu_recon_drain_deferred_releases_gated_locked("
-        self.assertEqual(llrawproc.count(entry), 1)
-        drain = llrawproc[llrawproc.index(entry):]
-        drain = drain[:drain.index("\n}\n")]
-        ask = drain.index("if(!may_release(ctx)) return 0;")
-        take = drain.index("token = g_llrawproc_gpu_release_ring[0];")
-        ring_unlock = drain.index("pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);", take)
-        call = drain.index("(void)llrawproc_gpu_recon_release_token_locked(token);")
-        done = drain.rindex("released(ctx);")
-        self.assertLess(ask, take)          # granted before the token leaves the ring: a refusal leaves it queued
-        self.assertLess(take, ring_unlock)
-        self.assertLess(ring_unlock, call)  # lock order: the ring mutex is let go before the backend call
-        self.assertLess(call, done)
-        self.assertEqual(drain.count("llrawproc_gpu_recon_release_token_locked("), 1)
-        self.assertIn("for(; budget > 0; --budget)", drain)   # bounded by what was queued when it began
-        self.assertNotIn("g_llrawproc_gpu_recon_backend_mutex", drain)
+        for gone in ("beginRelease", "endRelease", "kReleasing"):
+            self.assertNotIn(gone, gate)
+        self.assertIn("const bool inside = seen == kClaimed;", gate)
+        self.assertNotIn("mayRelease", self.DEADLINE)
+        self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_NO_BACKEND_CALL 1", self.DEADLINE)
+        self.assertNotIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM", self.DEADLINE)
         reader = _function_body(self.MAIN, "static int previewEvidenceReadBackendInfoInTime(")
-        self.assertIn("[]( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayRelease() ? 1 : 0; },", reader)
-        self.assertIn("[]( void *c ) { static_cast<Ctx *>( c )->checks->released(); },", reader)
+        self.assertNotIn("mayRelease", reader)
+        self.assertNotIn("released()", reader)
+        # the session end reads only what the field copy fills (the description is never part of the evidence)
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        self.assertNotIn("backendInfo.description", finish)
 
     def test_r11_a15_the_r8_loop_enters_the_backend_after_the_bound_under_a_pause(self):
         out = self._a15_sweep("--old", name="preview_evidence_worker_pause_sweep")
@@ -1644,6 +1639,17 @@ class AppWiringContractTests(unittest.TestCase):
         for got in (via_evidence, via_output, run_log, existing):
             self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
         self.assertEqual(distinct, "ADMITTED")
+
+    # r20 (806ed385 A2 class): a trailing dot or space on the evidence leaf opens the same file (Win32 drops them).
+    # pwsh 7's [IO.Path]::GetFullPath drops them, as it expands an 8.3 short name (806ed385 A3, pinned by the r7 test).
+    def test_r20_806ed385_a_trailing_dot_or_space_spelling_of_the_output_is_refused(self):
+        if os.name != "nt":
+            self.skipTest("SKIP Win32 path normalization")
+        with tempfile.TemporaryDirectory() as t:
+            out = str(Path(t) / "result.json")
+            for tail in (".", " ", "..", ". "):
+                got = self._runner_guard(out, out + tail)
+                self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), (tail, got))
 
     # r7 (adversary fc79fa4d A2): the app runs in the repo root ($root, the launch's WorkingDirectory) and makes a
     # relative --preview-evidence absolute there (main.cpp), so the guard resolves it there too, never in the caller's
@@ -1931,7 +1937,7 @@ class AppWiringContractTests(unittest.TestCase):
         rule = session.index("preview_evidence::destinationRefusal(")
         for env in ("MLVAPP_WINDOW_READBACK_DIR", "MLVAPP_FRAME_GRAB_DIR", "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR",
                     "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR"):
-            self.assertIn(f'diagnosticDir( "{env}" )', session[:rule], env)
+            self.assertIn(f'"{env}"', session[session.index("diagnosticNames[] = {"):rule], env)   # r20: by name
         self.assertIn("preview_evidence::destinationMappSidecar(", session[:rule])
         rows = [("c:/w/tests/fixtures/clips/a.mlv",), ("c:/w/tests/fixtures/clips/x.y/a.mlv",), ("c:/d.x/noext",),
                 ("c:/w/tests/fixtures/clips/a.b.mlv",)]
@@ -1940,6 +1946,48 @@ class AppWiringContractTests(unittest.TestCase):
         loader = (ROOT / "src" / "mlv" / "video_mlv.c").read_text(encoding="utf-8", errors="replace")
         self.assertIn("char * dot = strrchr(mapp_filename, '.');", loader)
         self.assertIn('memcpy(dot, ".MAPP\\0", 6);', loader)
+
+    # r20 (adversary 806ed385 A4): each diagnostic dump is keyed as its writer reads it. The readback, frame-grab and
+    # live-vector writers take the variable untrimmed (GpuDisplayWindow.cpp, GpuDisplayViewport.cpp, MainWindow.cpp,
+    # llrawproc.c, dualiso.c) and the warm-miss dump trims it, so both spellings are output directories. A2 class sibling:
+    # on Windows every key drops each component's trailing dots and spaces, as Win32 does when it opens the path.
+    def test_r20_806ed385_a4_diagnostic_dirs_are_keyed_as_their_writers_read_them(self):
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        rule = session.index("preview_evidence::destinationRefusal(")
+        ahead = session[:rule]
+        self.assertNotIn("qEnvironmentVariable( name ).trimmed(); };", ahead)
+        self.assertIn("const QString raw = qEnvironmentVariable( name );", ahead)
+        self.assertIn("return raw.trimmed() == raw ? QStringList{ raw } : QStringList{ raw, raw.trimmed() };", ahead)
+        for env in ("MLVAPP_WINDOW_READBACK_DIR", "MLVAPP_FRAME_GRAB_DIR", "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR",
+                    "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR"):
+            self.assertIn(f'"{env}"', ahead, env)
+        self.assertIn("for( const char *name : diagnosticNames ) outputDirs << diagnosticDirs( name );", ahead)
+        self.assertIn("preview_evidence::destinationWin32Fold(", ahead)
+        # the writers this rule is keyed for still read the variable as the comment says
+        window = (ROOT / "platform" / "qt" / "GpuDisplayWindow.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('static const QByteArray rbDir = qgetenv("MLVAPP_WINDOW_READBACK_DIR");', window)
+        self.assertIn('QString::fromLocal8Bit( qgetenv( "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR" ) ).trimmed();', window)
+        viewport = (ROOT / "platform" / "qt" / "GpuDisplayViewport.cpp").read_text(encoding="utf-8", errors="replace")
+        self.assertIn('static const QByteArray dir = qgetenv("MLVAPP_FRAME_GRAB_DIR");', viewport)
+
+    # r20 (806ed385 A2 class, the C++ side): the Win32 fold, against an exact oracle over generated components
+    def test_r20_806ed385_win32_fold_matches_the_win32_component_rule(self):
+        import random
+        rng = random.Random(2020)
+        atoms = ("c:", "scratch", "shots", "a.b", "x", ".", "..", " ", ". ", "shots.jsonl")
+        tails = ("", ".", " ", "..", ". ", " .", "  ")
+        rows, want = [], []
+        for _ in range(4000):
+            comps = [rng.choice(atoms) + rng.choice(tails) for _ in range(rng.randrange(1, 6))]
+            path = "/".join(comps)
+            rows.append((path,))
+            # the oracle: each component with its trailing dots and spaces dropped, unless nothing would be left
+            want.append("FOLD [" + "/".join(c.rstrip(". ") or c for c in path.split("/")) + "]")
+        got = self._dest_resolve_run(rows, "--fold")
+        bad = [(row[0], g, w) for row, g, w in zip(rows, got, want) if g != w]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} folds differ from the oracle")
+        self.assertEqual(self._dest_resolve_run([("c:/scratch/ shots.jsonl ",), ("c:/scratch/shots.",)], "--fold"),
+                         ["FOLD [c:/scratch/ shots.jsonl]", "FOLD [c:/scratch/shots]"])
 
     # r18 pass 1 (adversary bbb82791 A6): the final rename of the held temporary file can fail with the name still vacant
     # (ERROR_ACCESS_DENIED after the reservation was moved aside). Only a file now under the name is a replacement; any

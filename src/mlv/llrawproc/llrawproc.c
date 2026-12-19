@@ -1163,42 +1163,6 @@ static void llrawproc_gpu_recon_drain_deferred_releases_locked(void)
     }
 }
 
-/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r19 (adversary bbb82791 A1): the preview-evidence read's drain. Caller holds
- * g_llrawproc_gpu_recon_backend_mutex. As above, in queue order, but each release STARTS only when may_release(ctx)
- * says so right before it (the caller's bound and its entry gate's claimed -> releasing swap), and released(ctx) runs
- * after it returned. A refusal leaves that token and every later one queued, in order, for the next drain, and returns
- * 0. One token is taken off the ring at a time, under the ring mutex, after its start was granted; at most the count
- * queued when it began, so a producer that keeps queueing never holds it. 1 when every release it found was run. */
-static int llrawproc_gpu_recon_drain_deferred_releases_gated_locked(llrpGpuPlaybackReconBackendInfoEntryFn may_release,
-                                                                   llrpGpuPlaybackReconBackendInfoAnsweredFn released,
-                                                                   void * ctx)
-{
-    int budget = __atomic_load_n(&g_llrawproc_gpu_release_ring_count, __ATOMIC_RELAXED);
-    for(; budget > 0; --budget)
-    {
-        uint64_t token;
-        int count;
-        if(__atomic_load_n(&g_llrawproc_gpu_release_ring_count, __ATOMIC_RELAXED) == 0) return 1;
-        if(!may_release(ctx)) return 0;   /* not started: it and the rest stay queued */
-        pthread_mutex_lock(&g_llrawproc_gpu_release_ring_mutex);
-        count = g_llrawproc_gpu_release_ring_count;
-        if(count == 0)
-        {
-            pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);
-            released(ctx);
-            return 1;
-        }
-        token = g_llrawproc_gpu_release_ring[0];
-        memmove(g_llrawproc_gpu_release_ring, g_llrawproc_gpu_release_ring + 1, sizeof(g_llrawproc_gpu_release_ring[0]) * (size_t)(count - 1));
-        __atomic_store_n(&g_llrawproc_gpu_release_ring_count, count - 1, __ATOMIC_RELAXED);
-        pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);
-        (void)llrawproc_gpu_recon_release_token_locked(token);
-        InterlockedIncrement64(&g_llrawproc_gpu_release_drained);
-        released(ctx);
-    }
-    return 1;
-}
-
 /* 1 when queued, 0 when the ring is full (the caller then releases blocking). */
 static int llrawproc_gpu_recon_queue_release(uint64_t token)
 {
@@ -1235,11 +1199,11 @@ void llrpGpuPlaybackReconReleaseStats(llrpGpuReconReleaseStats_t * out, int rese
     pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);
 }
 
-/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. */
-static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInfo_t * info)
+/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. Copies fields only: no backend call (r20, adversary
+ * 806ed385 A1: the preview-evidence read uses this alone). */
+static void llrawproc_gpu_recon_fill_backend_fields(llrpGpuPlaybackReconBackendInfo_t * info)
 {
-    llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
-    const char * description = NULL;
+    const llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     info->available = (g->backend && !g->unavailable) ? 1 : 0;
     info->attempted = g->attempted;
     info->unavailable = g->unavailable;
@@ -1255,6 +1219,14 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
              sizeof(info->resolved_path),
              "%s",
              g->dll_resolved_path);
+}
+
+/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. The fields, then the backend's own description. */
+static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInfo_t * info)
+{
+    llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
+    const char * description = NULL;
+    llrawproc_gpu_recon_fill_backend_fields(info);
     if(g->backend && g->describe)
     {
         description = g->describe(g->backend);
@@ -1465,29 +1437,24 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
  * may_enter whether the caller may still enter (its bound and its entry claim, PreviewEvidenceDeadline.h). A refusal lets
  * the mutex go with nothing drained (as llrawproc_gpu_recon_lock_unless_wedged does on a wedge). answered runs under the
  * mutex right after the info is filled, so the caller stamps the instant the read returned, not a later one.
- * r19 (adversary bbb82791 A1): may_enter was the only look, so a caller paused after it (399 ms) started the first
- * deferred release after its session end had revoked (501 ms). The drain is now the gated one: may_release runs right
- * before EACH release and is where that release starts (the caller's gate swap), released after it; a refusal leaves
- * the rest queued and the read answers 0 with nothing filled. The info fill calls the backend (describe), so it too
- * starts only by may_release (released after the stamp): no backend call of this read starts after the revoke. */
+ * r20 (adversary 806ed385 A1, Dot B1): r19 gated each deferred release's start, and a start granted at 399 ms still let
+ * the caller pause before the backend call and make it at 501 ms, after its session end had revoked. No check before a
+ * call closes that gap, so this read makes NO backend call: no deferred release (the ring is left as it is, for the next
+ * acquirer's drain, as a refusal always left it) and no describe (the evidence uses the resolved path; description
+ * stays empty). Under the mutex it copies fields only, so a caller resumed after its revoke does nothing a GPU sees. */
 int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
-                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,
-                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,
                                            llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)
 {
     int read;
     if(!info) return 0;
     memset(info, 0, sizeof(*info));
     if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;
-    read = !llrpGpuPlaybackReconWedged() && may_enter && may_release && released && may_enter(ctx)
-        && llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)
-        && may_release(ctx);   /* r19 sibling: the fill calls the backend's describe, so it starts by the same claim */
+    read = !llrpGpuPlaybackReconWedged() && may_enter && may_enter(ctx);
     if(read)
     {
-        llrawproc_gpu_recon_fill_backend_info(info);
+        llrawproc_gpu_recon_fill_backend_fields(info);
         if(answered) answered(ctx);
-        released(ctx);
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_wake_waiters();
@@ -5580,17 +5547,14 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     return llrpGpuPlaybackReconGetBackendInfo(info);
 }
 
-/* r17: no backend mutex in this build; the same entry check and stamp, around the same answer. r19: no deferred
- * release either, so may_release and released are never called (they are still required, as in the loader build). */
+/* r17: no backend mutex in this build; the same entry check and stamp, around the same answer. */
 int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
-                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,
-                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,
                                            llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)
 {
     if(!info) return 0;
     memset(info, 0, sizeof(*info));
-    if(!may_enter || !may_release || !released || !may_enter(ctx)) return 0;
+    if(!may_enter || !may_enter(ctx)) return 0;
     (void)llrpGpuPlaybackReconGetBackendInfo(info);
     if(answered) answered(ctx);
     return 1;

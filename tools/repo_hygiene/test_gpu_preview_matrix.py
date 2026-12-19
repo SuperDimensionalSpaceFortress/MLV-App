@@ -1231,5 +1231,35 @@ class AdversaryR18Tests(unittest.TestCase):
         self.assertEqual(len([r for r in refusals if r["code"] == "BAD_EVIDENCE"]), 1, refusals)
 
 
+class AdversaryR20Tests(unittest.TestCase):
+    """GPU-PREVIEW-PRESENTATION-RUNTIME-1 r20: adversary 806ed385 A2 (producer), the input as the finding gives it."""
+
+    def refused_self_signed(self, path: Path) -> None:
+        with self.assertRaises(gpm.Refusal, msg=repr(str(path))) as ctx:
+            gpm._no_approved(path)
+        self.assertEqual(ctx.exception.code, "SELF_SIGNED")
+
+    # A2: Win32 drops a component's trailing dots and spaces, so 'preview-reference.json.' opens the reference itself
+    def test_a2_a_trailing_dot_alias_of_the_reference_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.refused_self_signed(Path(tmp) / "preview-reference.json.")
+
+    # A2 class: every Win32 spelling of the reference or of an approved directory, generated, against the one oracle
+    # (the leaf Win32 opens: trailing dots and spaces dropped, a ':stream' suffix naming a stream of the same file)
+    def test_a2_every_win32_alias_spelling_is_refused(self):
+        tails = ["", ".", " ", "..", ". ", " .", "...", " . ", "::$DATA", ":x"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for tail in tails:
+                for case in ("preview-reference.json", "PREVIEW-REFERENCE.JSON", "Preview-Reference.Json"):
+                    self.refused_self_signed(Path(tmp) / (case + tail))
+                for directory in ("approved", "APPROVED"):
+                    self.refused_self_signed(Path(tmp) / (directory + tail if ":" not in tail else directory)
+                                             / "bachelor" / "preview-matrix.json")
+            # the oracle's other side: names Win32 keeps apart from the reference are still written
+            for name in ("preview-reference.json.bak", "preview-reference.jsonx", "x.preview-reference.json",
+                         "preview-matrix.json"):
+                gpm._no_approved(Path(tmp) / name)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -750,10 +750,19 @@ def assemble(sessions: list[dict], binding: dict, host: str, clips: dict) -> tup
 
 # --------------------------------------------------------------------------------------------- CLI
 
+def _win32_leaf(name: str) -> str:
+    """The component Win32 opens for name: a ':stream' suffix names a stream of the same file, and trailing dots and
+    spaces are dropped (r20, adversary 806ed385 A2: 'preview-reference.json.' opens and replaces the reference)."""
+    return name.split(":", 1)[0].rstrip(". ").lower()
+
+
 def _no_approved(path: Path) -> None:
-    parts = {p.lower() for p in path.resolve().parts}
+    resolved = path.resolve()
+    parts = {_win32_leaf(p) for p in path.parts} | {_win32_leaf(p) for p in resolved.parts}
     refuse("approved" not in parts, "SELF_SIGNED", "the producer never writes under an approved directory")
-    refuse(path.name.lower() != "preview-reference.json", "SELF_SIGNED", "the producer never writes a reference")
+    # r20 (806ed385 A2): the leaf as given and as resolved (an existing file's 8.3 short name resolves to its long name)
+    refuse("preview-reference.json" not in {_win32_leaf(path.name), _win32_leaf(resolved.name)}, "SELF_SIGNED",
+           "the producer never writes a reference")
 
 
 def _parse_clip(spec: str) -> tuple[str, str, list[Path]]:

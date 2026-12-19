@@ -124,6 +124,12 @@ static int runFsModes( const std::string &mode )
             ++cases;
             continue;
         }
+        if( mode == "--fold" )   // r20 (806ed385 A4): the Win32 fold of each line, between brackets (spaces stay visible)
+        {
+            std::cout << "FOLD [" << preview_evidence::destinationWin32Fold( fields[0] ) << "]\n";
+            ++cases;
+            continue;
+        }
         const std::size_t need = mode == "--resolve" ? 2 : 5;
         if( fields.size() != need )
         {
@@ -168,7 +174,8 @@ static int runFsModes( const std::string &mode )
 int main( int argc, char **argv )
 {
     if( argc > 1 && ( std::strcmp( argv[1], "--resolve" ) == 0 || std::strcmp( argv[1], "--case-fs" ) == 0
-                      || std::strcmp( argv[1], "--old-keys" ) == 0 || std::strcmp( argv[1], "--mapp" ) == 0 ) )
+                      || std::strcmp( argv[1], "--old-keys" ) == 0 || std::strcmp( argv[1], "--mapp" ) == 0
+                      || std::strcmp( argv[1], "--fold" ) == 0 ) )
         return runFsModes( argv[1] );
     const bool old = argc > 1 && std::strcmp( argv[1], "--old" ) == 0;
     std::string line;

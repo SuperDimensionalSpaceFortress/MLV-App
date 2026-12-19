@@ -2042,11 +2042,15 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
             const int from = at + acquire.size();
             const int next = source.indexOf(unlock, from);
             const QString region = source.mid(from, (next < 0 ? source.size() : next) - from);
-            // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r19 (adversary bbb82791 A1): the preview-evidence read's gated drain is the
-            // drain of its acquisition (each release asked for right before it starts; a refusal leaves the rest queued)
+            // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r20 (adversary 806ed385 A1): the preview-evidence read makes no backend
+            // call. It copies fields (llrawproc_gpu_recon_fill_backend_fields) and reads no outstanding count, and its ring
+            // waits for the next acquirer's drain, as a refused read always left it. So it has no drain to run first, and
+            // the checks below then hold its WHOLE region to touching nothing of the backend.
             int drainAt = region.indexOf(drain);
-            if (drainAt < 0)
-                drainAt = region.indexOf(QStringLiteral("llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)"));
+            if (drainAt < 0 && region.contains(QStringLiteral("llrawproc_gpu_recon_fill_backend_fields(info);"))
+                && !region.contains(QStringLiteral("llrawproc_gpu_recon_fill_backend_info("))
+                && !region.contains(QStringLiteral("release_token")))
+                drainAt = region.size();
             const QString ahead = drainAt < 0 ? region : region.left(drainAt);
             if (drainAt < 0 || ahead.contains(QStringLiteral("g->")) || ahead.contains(QStringLiteral("retained_outstanding"))
                 || ahead.contains(QStringLiteral("llrawproc_gpu_export_backend_")))
@@ -2090,6 +2094,26 @@ TEST(GpuDeviceLossBreaker, R7EveryBackendMutexAcquisitionRunsTheQueuedReleasesFi
         "    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);\n"
         "    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);\n    return 0;\n}\n");
     ASSERT_EQ(1, (int)backendAcquisitionsWithoutADrain(added).size());
+    // r20 (adversary 806ed385 A1): the gated read is accepted only while it makes no backend call. Its fill calling the
+    // backend's describe again (fill_backend_info), or a backend touch beside the field copy, is reported.
+    const QString gatedFill = QStringLiteral("        llrawproc_gpu_recon_fill_backend_fields(info);\n"
+                                             "        if(answered) answered(ctx);\n");
+    ASSERT_EQ(1, (int)backendAcquisitionsWithoutADrain(
+                     replacedOnce(llrawproc, gatedFill,
+                                  QStringLiteral("        llrawproc_gpu_recon_fill_backend_info(info);\n"
+                                                 "        if(answered) answered(ctx);\n")))
+                     .size());
+    ASSERT_EQ(1, (int)backendAcquisitionsWithoutADrain(
+                     replacedOnce(llrawproc, gatedFill,
+                                  QStringLiteral("        llrawproc_gpu_recon_fill_backend_fields(info);\n"
+                                                 "        (void)g->describe(g->backend);\n"
+                                                 "        if(answered) answered(ctx);\n")))
+                     .size());
+    const QString fields = bodyOf(llrawproc, QStringLiteral("static void llrawproc_gpu_recon_fill_backend_fields("));
+    ASSERT_FALSE(fields.isEmpty());
+    ASSERT_FALSE(fields.contains(QStringLiteral("describe")));
+    ASSERT_FALSE(fields.contains(QStringLiteral("release_token")));
+    ASSERT_FALSE(fields.contains(QStringLiteral("drain_deferred")));
 
     // The recon run drains before it can create the backend, read the outstanding count or retain an output, and
     // once more as it ends, just before the device-loss scan that must stay the last statement before the unlock.
@@ -2109,7 +2133,6 @@ TEST(GpuDeviceLossBreaker, R7EveryBackendMutexAcquisitionRunsTheQueuedReleasesFi
     // Lock order: backend mutex, then the ring mutex. The ring helpers take only the ring mutex, and the drain lets
     // it go before it calls the backend.
     for (const char * entry : {"static void llrawproc_gpu_recon_drain_deferred_releases_locked(void)",
-                               "static int llrawproc_gpu_recon_drain_deferred_releases_gated_locked(",   // r19
                                "static int llrawproc_gpu_recon_queue_release(uint64_t token)",
                                "void llrpGpuPlaybackReconReleaseStats(llrpGpuReconReleaseStats_t * out, int reset_max_depth)\n{"})
     {

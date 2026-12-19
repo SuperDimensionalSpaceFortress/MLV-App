@@ -292,17 +292,14 @@ size_t llrpGpuPlaybackReconGetLastInputBayer16(uint16_t * output,
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info);
 /* As above, waiting at most wait_ms for the backend lock; 0 if it ran out. */
 int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t * info, int wait_ms);
-/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17: as ...Within(info, 0), but may_enter (required) runs while the backend mutex is
- * held and before any deferred release, and refuses the read (0, info zeroed, nothing drained); answered (optional) runs
- * under the mutex right after the info is filled. ctx is passed to all four. r19 (adversary bbb82791 A1): may_release
- * (required) runs right before EACH deferred release and is where it starts (0: it never starts, it and the rest stay
- * queued, and the read answers 0); released (required) runs after each one returned. */
+/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17: takes the backend mutex only if it is free; may_enter (required) runs while it
+ * is held and refuses the read (0, info zeroed); answered (optional) runs under the mutex right after the info is filled.
+ * ctx is passed to both. r20 (adversary 806ed385 A1): the read makes NO backend call: it runs no deferred release (they
+ * stay queued for the next acquirer) and no describe (description stays empty); it copies the backend's fields. */
 typedef int (*llrpGpuPlaybackReconBackendInfoEntryFn)(void * ctx);
 typedef void (*llrpGpuPlaybackReconBackendInfoAnsweredFn)(void * ctx);
 int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
-                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,
-                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,
                                            llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx);
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: load and create the playback recon backend now (while
  * paused) instead of on the first Play frame's render thread. Exactly the mutex-guarded loader the playback runs

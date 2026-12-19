@@ -32,6 +32,11 @@
 // its backend call is made, so pause C and pause D both move that start past the session end (STRICT red). With it each
 // release STARTS by a compare-and-swap of the entry gate (claimed -> releasing, after the bound is read again), the very
 // atomic the revoke swaps: a release whose claim lost to the revoke never runs, and the rest stay queued.
+// r20 (adversary 806ed385 A1, Dot B1): a granted start is still not the call. The release won its swap at 399 ms, the
+// worker paused (pause D) past the revoke at 500 ms, and the backend call ran at 501 ms. No check before a call closes
+// that gap, so PHYSICAL now fails ANY backend entry after the session end, claimed or not. Under
+// PREVIEW_EVIDENCE_BACKEND_INFO_NO_BACKEND_CALL the read makes no backend call at all: under the mutex it asks mayEnter and
+// copies the backend's fields (no deferred release, no describe), and its answer is stamped there.
 
 #include "../../platform/qt/PreviewEvidenceDeadline.h"
 
@@ -62,6 +67,7 @@ struct Outcome
     std::int64_t firstEntry = kNever;
     std::int64_t lastEntry = kNever;
     std::int64_t firstStartAfterEnd = kNever;
+    std::int64_t copiedAt = kNever;   // r20: when a read with no backend call copied the fields (its answer)
     int read = 0;
 };
 
@@ -80,7 +86,17 @@ public:
             advanceBy( m_c.pauseGuard );   // pause A: the check below is made on `read`, what it decides after the pause
             return origin + read * ms;
         };
-#if defined( PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM )
+#if defined( PREVIEW_EVIDENCE_BACKEND_INFO_NO_BACKEND_CALL )
+        // r20: mayEnter under the mutex, then the fields are copied and the answer stamped; no backend call (no ENTER)
+        auto tryBackend = [&]( const preview_evidence::BackendInfoCallChecks &checks ) {
+            advanceBy( m_c.pauseEntry );   // pause B: claimed, not yet in the backend
+            if( m_c.freeAt == kNever || m_now < m_c.freeAt ) return false;
+            if( !checks.mayEnter() ) return false;   // held the free mutex, refused: let go untouched
+            m_stampedAt = m_now;
+            m_out.copiedAt = m_now;
+            return true;
+        };
+#elif defined( PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM )
         // r19: mayEnter under the mutex, then each deferred release starts only by checks.mayRelease (the gate's claim)
         auto tryBackend = [&]( const preview_evidence::BackendInfoCallChecks &checks ) {
             advanceBy( m_c.pauseEntry );   // pause B: claimed, not yet in the backend
@@ -144,7 +160,13 @@ private:
             const std::int64_t nowNs = now();
             if( !preview_evidence::backendInfoWorkerMayTry( nowNs, origin, m_c.mutexWait * ms, m_c.bound * ms ) )
                 return 0;
-#if defined( PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM )
+#if defined( PREVIEW_EVIDENCE_BACKEND_INFO_NO_BACKEND_CALL )
+            // d44c2803's call (this header's tryBackend makes no backend call): pause B, the mutex if free, then every
+            // deferred release with no check, each starting at its call
+            advanceBy( m_c.pauseEntry );
+            if( m_c.freeAt != kNever && m_now >= m_c.freeAt && drainAll( []() { return true; }, []() {}, true ) )
+                return 1;
+#elif defined( PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM )
             // d44c2803's call: no check under the mutex, none before a release
             preview_evidence::BackendInfoCallChecks open;
             open.mayEnter = []() { return true; };
@@ -214,6 +236,8 @@ private:
 
     bool answerStampedBy( std::int64_t endAt ) const
     {
+        // r20: a read with no backend call is stamped when it copied the fields
+        if( m_stampedAt != kNever ) return m_stampedAt <= endAt;
         // the last release always answers: its stamp is its entry plus the drain, whether or not the clock has reached it
         return m_entered && m_finalRelease && m_out.lastEntry + m_c.drain <= endAt;
     }
@@ -236,6 +260,7 @@ private:
     const bool m_old;
     std::int64_t m_now = 0;
     std::int64_t m_lastStart = kNever;
+    std::int64_t m_stampedAt = kNever;   // r20: the instant a read with no backend call copied the fields
     bool m_wedged = false;
     bool m_entered = false;
     bool m_finalRelease = false;
@@ -264,6 +289,11 @@ int main( int argc, char **argv )
 #else
     std::printf( "HEADER_RELEASE_CLAIM=0\n" );
 #endif
+#ifdef PREVIEW_EVIDENCE_BACKEND_INFO_NO_BACKEND_CALL
+    std::printf( "HEADER_NO_BACKEND_CALL=1\n" );
+#else
+    std::printf( "HEADER_NO_BACKEND_CALL=0\n" );
+#endif
     struct Limits { std::int64_t bound, mutexWait; };
     const Limits limits[] = { { 500, 400 }, { 500, 500 }, { 500, 600 }, { 1, 1 }, { 1000, 400 } };
     std::vector<std::int64_t> starts;
@@ -282,7 +312,7 @@ int main( int argc, char **argv )
     const std::int64_t pauseReleases[] = { 0, 1, 101, 102, 600 };
     const std::int64_t pauseStarts[] = { 0, 102 };   // after a release started, before its call
     const std::int64_t releaseCounts[] = { 1, 2 };
-    long points = 0, unaccounted = 0, strictFailures = 0, livenessFailures = 0, inFlight = 0;
+    long points = 0, unaccounted = 0, strictFailures = 0, livenessFailures = 0, inFlight = 0, physicalFailures = 0;
     for( const Limits &l : limits )
     for( const std::int64_t start : starts )
     for( const std::int64_t freeAt : freeAts )
@@ -303,7 +333,7 @@ int main( int argc, char **argv )
         // START of a release (its claim); a release that started before the session end and is still running is the
         // read in flight the revoke reports (UNACCOUNTED checks that it did)
         const bool strictRed = o.startsAfterEnd > 0;
-        if( ( o.unaccounted > 0 || strictRed ) && unaccounted + strictFailures < 10 )
+        if( ( o.unaccounted > 0 || strictRed || o.entriesAfterEnd > 0 ) && unaccounted + strictFailures + physicalFailures < 10 )
             std::printf( "PAUSE_FAIL bound_ms=%lld mutex_wait_ms=%lld start_ms=%lld free_at_ms=%lld step_ms=%lld "
                          "pause_guard_ms=%lld pause_entry_ms=%lld drain_ms=%lld gui_late_ms=%lld pause_release_ms=%lld "
                          "pause_start_ms=%lld releases=%lld entered_at_ms=%lld started_after_end_at_ms=%lld "
@@ -316,10 +346,12 @@ int main( int argc, char **argv )
         if( o.unaccounted > 0 ) ++unaccounted;
         if( strictRed ) ++strictFailures;
         if( o.entriesAfterEnd > 0 && o.unaccounted == 0 ) ++inFlight;
+        // r20 (adversary 806ed385 A1): PHYSICAL, any backend entry after the session end, whatever was claimed before it
+        if( o.entriesAfterEnd > 0 ) ++physicalFailures;
         const std::int64_t limit = l.mutexWait < l.bound ? l.mutexWait : l.bound;
         if( pauseGuard == 0 && pauseEntry == 0 && pauseRelease == 0 && pauseStart == 0 && start < limit
-         && freeAt != kNever && freeAt <= start && o.firstEntry != start )
-            ++livenessFailures;
+         && freeAt != kNever && freeAt <= start && o.firstEntry != start && o.copiedAt != start )
+            ++livenessFailures;   // r20: a read with no backend call is live when it copied the fields at once
     }
     // luna r10's input: bound 500, allowance 400; the check passes at 399 ms, the worker is descheduled until 501 ms
     const Outcome luna = simulate( oldRule, Case{ 500, 400, 399, 0, 1, 102, 0, 0, 0, 0, 0, 1 } );
@@ -341,10 +373,19 @@ int main( int argc, char **argv )
                      (long long)b1.firstStartAfterEnd, b1.startsAfterEnd, b1.sawInBackend ? 1 : 0 );
     else std::printf( "SOL_BBB82791_A1 started=0 entered=%d\n", b1.firstEntry != kNever ? 1 : 0 );
     if( b1.startsAfterEnd > 0 ) ++strictFailures;
+    // r20: adversary 806ed385 A1's input: a free mutex and one pending release; mayEnter and the release's start both
+    // pass at 399 ms, the worker pauses 102 ms before the backend call (pause D), the session end revokes at 500 ms
+    const Outcome c1 = simulate( oldRule, Case{ 500, 400, 399, 0, 1, 0, 0, 0, 0, 0, 102, 1 } );
+    if( c1.entriesAfterEnd > 0 )
+        std::printf( "SOL_806ED385_A1 entered_after_end=%ld at_ms=%lld saw_in_backend=%d\n", c1.entriesAfterEnd,
+                     (long long)c1.firstEntry, c1.sawInBackend ? 1 : 0 );
+    else std::printf( "SOL_806ED385_A1 entered_after_end=0 entered=%d\n", c1.firstEntry != kNever ? 1 : 0 );
+    if( c1.entriesAfterEnd > 0 ) ++physicalFailures;
     std::printf( "%s\n", livenessFailures ? "LIVENESS_RED" : "LIVENESS_OK" );
-    const bool red = unaccounted || strictFailures || livenessFailures;
-    std::printf( "%s points=%ld unaccounted=%ld strict_failures=%ld in_flight_accounted=%ld liveness_failures=%ld\n",
+    const bool red = unaccounted || strictFailures || livenessFailures || physicalFailures;
+    std::printf( "%s points=%ld unaccounted=%ld strict_failures=%ld in_flight_accounted=%ld liveness_failures=%ld "
+                 "physical_failures=%ld\n",
                  red ? "PAUSE_SWEEP_RED" : "PAUSE_SWEEP_OK", points, unaccounted, strictFailures, inFlight,
-                 livenessFailures );
+                 livenessFailures, physicalFailures );
     return red ? 1 : 0;
 }

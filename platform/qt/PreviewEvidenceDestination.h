@@ -132,6 +132,27 @@ inline std::string destinationMappSidecar( const std::string &path )
     return path.substr( 0, dot ) + ".MAPP";
 }
 
+// r20 (adversary 806ed385 A4, the A2 class): Win32 drops each component's trailing dots and spaces when it opens a path,
+// so C:/scratch/shots. and C:/scratch/shots<space> are the directory C:/scratch/shots. MainWindow folds every key with it
+// on Windows. A component of only dots and spaces is kept as written; path is '/'-separated.
+inline std::string destinationWin32Fold( const std::string &path )
+{
+    std::string out;
+    std::size_t start = 0;
+    for( ;; )
+    {
+        const std::size_t slash = path.find( '/', start );
+        const std::size_t stop = slash == std::string::npos ? path.size() : slash;
+        std::size_t end = stop;
+        while( end > start && ( path[end - 1] == '.' || path[end - 1] == ' ' ) ) --end;
+        if( end == start ) end = stop;
+        out.append( path, start, end - start );
+        if( slash == std::string::npos ) return out;
+        out += '/';
+        start = slash + 1;
+    }
+}
+
 } // namespace preview_evidence
 
 #endif // PREVIEW_EVIDENCE_DESTINATION_H
