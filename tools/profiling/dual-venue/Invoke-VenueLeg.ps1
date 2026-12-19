@@ -102,6 +102,15 @@ foreach ($seam in 'ConsentPath', 'VenueTablePath', 'RepoRoot', 'WorkDir', 'UmRun
         throw "DVE_TEST_SEAM_IN_PRODUCTION -$seam is a test-only override and is refused without -OfflineTestMode: consent and the venue table are read only from the committed tracked files"
     }
 }
+# VENUE-CHAIN-ENUM-CASE-PARITY-1: ValidateSet binds -Venue Ultra-Magnus and -Backend CPU but keeps that spelling, which went verbatim into the receipt (venue.declared, the
+# job stem, the sheet names) where every reader compares ordinally. Each is the set member its binder matched (the same -eq), once, before any read of it. A plain foreach.
+foreach ($enum in @(@{ name = 'Venue'; set = @('bachelor', 'ultra-magnus') }, @{ name = 'Backend'; set = @('cuda', 'cpu') })) {
+    $given = [string](Get-Variable -Name $enum.name -ValueOnly)
+    if (-not $given) { continue }
+    $canon = $null; foreach ($m in $enum.set) { if ($m -eq $given) { $canon = $m; break } }
+    if ($null -eq $canon) { throw "DVE_USAGE -$($enum.name) '$given' is not one of $($enum.set -join ', ')" }
+    Set-Variable -Name $enum.name -Value $canon
+}
 if ($OfflineTestMode) {
     if (-not $PSBoundParameters.ContainsKey('UmRunScript')) { throw 'DVE_OFFLINE_TEST_REQUIRES_STUB_UMRUN offline test mode needs an explicit -UmRunScript stub; the real um-run.ps1 is never a default here' }
     $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
