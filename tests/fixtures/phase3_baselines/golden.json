@@ -10,12 +10,12 @@
         {
           "frame": 0,
           "format": "rgb16",
-          "sha256": "9ec5e5894e19283ab0407f9e0dc9b3d3f31a88d4a01e1720f7615ba8780d4489"
+          "sha256": "1106e496441db7a4d54529a5ee94403e0d67d5adf9639705e78fbd82cec73165"
         },
         {
           "frame": 1,
           "format": "rgb16",
-          "sha256": "a30cda2032d6a2933aa19b21e488f1c491b50c0eec4294f6c80da57675069297"
+          "sha256": "9eecb9561ddd13a2fe0d1909bae4120b55f306f6ab7336a7b501ae7b5c913766"
         }
       ]
     }

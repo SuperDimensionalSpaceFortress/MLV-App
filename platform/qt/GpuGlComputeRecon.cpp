@@ -289,8 +289,8 @@ void main()
     }
     for (int x = uW - 3; x < uW; ++x)
     {
-        uint natVal = raw32[(x - 2) + y * uW];
-        uint intVal = raw32[(x - 2) + (y - 2) * uW];
+        uint natVal = raw32[x + y * uW];
+        uint intVal = raw32[x + (y - 2) * uW];
         if (br != 0)
         {
             brightBuf[x + y * uW] = natVal;

@@ -643,6 +643,7 @@ static bool buildGpuPlaybackReconStateForTexturePresent(
     destination->use_alias_map = source.useAliasMap ? 1 : 0;
     destination->use_fullres = source.useFullres ? 1 : 0;
     destination->chroma_smooth_method = source.chromaSmoothMethod;
+    destination->playback_preview_scale_factor = source.playbackPreviewScaleFactor;
     for( size_t i = 0; i < source.isBright.size(); ++i )
     {
         destination->is_bright[i] = source.isBright[i];
@@ -984,6 +985,8 @@ static GpuPlaybackReconLiveVectorDumpResult dumpGpuPlaybackReconLiveVectorOnce(
     scalars += QStringLiteral("use_fullres=%1\n").arg( state.use_fullres );
     scalars += QStringLiteral("chroma_smooth_method=%1\n")
                    .arg( state.chroma_smooth_method );
+    scalars += QStringLiteral("playback_preview_scale_factor=%1\n")
+                   .arg( state.playback_preview_scale_factor );
     scalars += QStringLiteral("apply_dither=%1\n").arg( state.apply_dither );
     scalars += QStringLiteral("is_bright0=%1\n").arg( state.is_bright[0] );
     scalars += QStringLiteral("is_bright1=%1\n").arg( state.is_bright[1] );

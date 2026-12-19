@@ -11,6 +11,7 @@
 #include "../../src/mlv/llrawproc/llrawproc.h"
 extern "C" {
 #include "../../src/mlv/llrawproc/hist.h"
+#include "../../src/mlv/liblj92/lj92.h"
 }
 #include "../../src/dng/dng_reader.h"
 #include "../../src/dng/dng_tag_codes.h"
@@ -159,6 +160,102 @@ TEST(DualIsoPipeline, RestrictedRangeScalingRejectsInvalidStateBeforeMutation)
     ASSERT_TRUE(frame == expected);
     ASSERT_EQ(1024, raw.black_level);
     ASSERT_EQ(12976, raw.white_level);
+}
+
+TEST(DualIsoPipeline, RestrictedRangeScalingCountsBothEndpointsAtBitBoundaries)
+{
+    constexpr int black = 2048;
+    for (int span : {1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193})
+    for (int highIso : {200, 6400})
+    {
+        struct raw_info raw = {};
+        raw.width = 5;
+        raw.height = 1;
+        raw.pitch = 5;
+        raw.bits_per_pixel = 14;
+        raw.black_level = black;
+        raw.white_level = black + span;
+        const int bits = span < 1024 ? 10 : span < 2048 ? 11 : span < 4096 ? 12 : span < 8192 ? 13 : 14;
+        const int maxCode = (1 << (bits + (highIso == 6400))) - 1;
+        uint16_t frame[] = {0, black, uint16_t(black + span / 2), uint16_t(black + span),
+                            uint16_t(black + maxCode)};
+        ASSERT_EQ(1, llrawprocScaleRestrictedRangeForTesting(&raw, frame, 5, 100, highIso));
+        ASSERT_EQ(black, raw.black_level);
+        ASSERT_EQ(span << (14 - bits), raw.white_level);
+        ASSERT_EQ(black, frame[1]);
+        ASSERT_EQ(raw.white_level, frame[4]);
+        ASSERT_TRUE(std::is_sorted(frame, frame + 5));
+    }
+}
+
+TEST(DualIsoPipeline, PreviewHistogramCountsTheFinalPartialStride)
+{
+    uint16_t samples[] = {2, 0, 0, 0, 12, 0, 0, 0};
+    auto *hist = hist_create(16);
+    ASSERT_TRUE(hist != nullptr);
+    for (unsigned size = 0; size <= 8; ++size)
+    {
+        ASSERT_TRUE(hist_reset(hist, 16));
+        hist_add(hist, samples, size, 3);
+        ASSERT_EQ(hist_get_bin(hist, 2) + hist_get_bin(hist, 12), hist->count);
+        ASSERT_EQ(size > 4 ? 12 : (size ? 2 : 0), hist_median(hist));
+    }
+    hist_destroy(hist);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramPairsEqualQuantilesAcrossUnequalRowCounts)
+{
+    constexpr int black = 2048;
+    const int bright[4][4] = {{1,1,0,0}, {1,0,0,1}, {0,0,1,1}, {0,1,1,0}};
+    llrawprocWorkerState_t worker = {};
+    llrpInitWorkerState(&worker);
+    for (int height : {88, 92, 96, 804, 1072, 1080, 1088, 2160, 2268})
+    for (int phase = 1; phase <= 4; ++phase)
+    {
+        const int width = height == 92 ? 767 : 768;
+        std::vector<uint16_t> frame(static_cast<size_t>(width) * static_cast<size_t>(height)), expected(frame.size());
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int signal = 100 * (1 + x / 128);
+            frame[y * width + x] = black + (bright[phase-1][y%4] ? 4 : 1) * signal;
+            expected[y * width + x] = black + signal;
+        }
+        int pattern = phase;
+        ASSERT_EQ(1, diso_get_preview(frame.data(), width, height, black, 15000, &pattern, 0,
+                                      height == 88 ? nullptr : &worker.diso_preview_scratch));
+        ASSERT_TRUE(frame == expected);
+    }
+    llrpFreeWorkerState(&worker);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramRefusesAZeroSlopeWithoutChangingTheFrame)
+{
+    constexpr int width = 768, height = 1080;
+    std::vector<uint16_t> frame(width * height, 2148);
+    for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x)
+        if (y % 4 < 2) frame[y * width + x] = 2048 + 400 * (1 + x / 128);
+    const auto before = frame;
+    int pattern = 1;
+    ASSERT_EQ(0, diso_get_preview(frame.data(), width, height, 2048, 15000, &pattern, 0, nullptr));
+    ASSERT_TRUE(frame == before);
+}
+
+TEST(DualIsoPipeline, PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows)
+{
+    constexpr int width = 1024, height = 1072, black = 2048, white = 15000;
+    std::vector<uint16_t> frame(width * height), expected(frame.size());
+    for (int y = 0; y < height; ++y)
+    for (int x = 0; x < width; ++x)
+    {
+        const int signal = 16 * (x / 4);
+        frame[y * width + x] = std::min(white, black + (y % 4 < 2 ? 4 : 1) * signal);
+        expected[y * width + x] = black + signal;
+    }
+    int pattern = 1;
+    ASSERT_EQ(1, diso_get_preview(frame.data(), width, height, black, white, &pattern, 0, nullptr));
+    ASSERT_TRUE(frame == expected);
 }
 
 TEST(DualIsoPipeline, HistogramBinsRemainExactAcrossUint16Boundary)
@@ -822,6 +919,189 @@ static QByteArray export_tiny_dng_for_profiler_gate(int raw_state,
     return read_all_bytes(dng_path);
 }
 
+TEST(DualIsoPipeline, MatchedBlackOffsetPreservesFinePrecisionInGpuState)
+{
+    struct raw_info raw = {};
+    raw.width = raw.pitch = raw.active_area.x2 = 768;
+    raw.height = raw.active_area.y2 = 96;
+    raw.black_level = 2048;
+    raw.white_level = 15000;
+    raw.bits_per_pixel = 14;
+    raw.cfa_pattern = 0x02010100;
+    std::vector<uint16_t> input(static_cast<size_t>(raw.width) * static_cast<size_t>(raw.height));
+    for (int y = 0; y < raw.height; ++y)
+    for (int x = 0; x < raw.width; ++x)
+    {
+        const int signal = 25 + (377 * x) % 1000;
+        input[y * raw.width + x] = 2048 + (y % 4 < 2 ? 4 * signal + 1 : signal + 15);
+    }
+
+    // The histogram fit yields 252 in 20-bit units. The public receipt can
+    // only express 3, which maps to 192 when explicitly selected later.
+    enum Route { Playback, TrustedExport, Capture };
+    for (const bool histogram : {true, false})
+    for (const Route route : {Playback, TrustedExport, Capture})
+    {
+        auto frame = input;
+        int phase = 1, match = histogram ? -2 : 0, delta = histogram ? -1 : 3;
+        double ev = histogram ? 1.0 : -1.97;
+        dualiso_gpu_recon_state_t state = {};
+        dualiso_full20bit_scratch_t scratch = {};
+        int ok = 0;
+        if (route == Capture)
+        {
+            dualiso_debug_set_gpu_recon_state_capture_enabled(1);
+            ok = diso_get_full20bit(raw, frame.data(), 1, 100, 400, &phase, &match,
+                &ev, &delta, 1, 0, 1, 0, 1, 1, &scratch);
+            ok = ok && dualiso_debug_get_last_gpu_recon_state(&state);
+            dualiso_debug_set_gpu_recon_state_capture_enabled(0);
+        }
+        else if (route == TrustedExport)
+        {
+            ok = diso_prepare_gpu_export_recon_state(raw, frame.data(), 1, 100, 400,
+                &phase, &match, &ev, &delta, 1, 0, 1, 0, 0, 1, 1, &scratch, &state);
+        }
+        else
+        {
+            ok = diso_prepare_gpu_recon_state(raw, frame.data(), 1, 100, 400, &phase,
+                &match, &ev, &delta, 1, 0, 1, 0, 1, 1, &scratch, &state);
+        }
+        const bool checkMatched = histogram && route != Capture && scratch.raw_buffer_32;
+        const uint32_t matchedDark = checkMatched ? scratch.raw_buffer_32[2 * raw.width] : 0;
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_TRUE(ok && state.valid);
+        ASSERT_EQ(3, delta);
+        ASSERT_EQ(histogram ? 252 : 192, state.black_delta);
+        ASSERT_TRUE(std::abs(state.ev_correction - 1.97) < 1e-6);
+        const double factor = std::exp2(-state.ev_correction);
+        ASSERT_EQ(int((raw.white_level * 32 - state.black_level + state.black_delta)
+                      * factor + state.black_level), state.white_darkened);
+        if (histogram && route != Capture)
+        {
+            const int dark = input[2 * raw.width] * 64;
+            ASSERT_EQ(uint32_t(dark - state.black_delta + state.black_delta * factor), matchedDark);
+        }
+    }
+}
+
+TEST(DualIsoPipeline, BorderPlanesKeepTheOriginalSensorColumn)
+{
+    // A fourfold high exposure and exactly two stops of correction leave the
+    // same 20-bit ramp on both sets of rows. A spike makes x-2 copies obvious.
+    for (const int width : {768, 769})
+    for (const int method : {1, 0})
+    for (int pattern = 1; pattern <= 4; ++pattern)
+    {
+        const int height = width == 768 ? 96 : 97;
+        struct raw_info raw = {};
+        raw.width = raw.pitch = raw.active_area.x2 = width;
+        raw.height = raw.active_area.y2 = height;
+        if (width & 1)
+        {
+            // A crop changes the active rectangle, not the sensor row stride.
+            raw.active_area.x1 = 8;
+            raw.active_area.x2 = width - 5;
+        }
+        raw.black_level = 2048;
+        raw.white_level = 15000;
+        raw.bits_per_pixel = 14;
+        raw.cfa_pattern = 0x02010100;
+        auto high = [pattern](int y) { return ((y + pattern - 1) & 3) < 2; };
+        auto signal = [width](int x, int y) {
+            return 125 + x + 3 * y + (x == width - 2 ? 900 : 0);
+        };
+        std::vector<uint16_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height));
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            pixels[y * width + x] = 2048 + (high(y) ? 4 : 1) * signal(x, y);
+
+        dualiso_full20bit_scratch_t scratch = {};
+        int phase = pattern, match = 0, delta = 0;
+        double ev = -2.0;
+        const int ok = diso_get_full20bit(raw, pixels.data(), 1, 100, 400, &phase,
+            &match, &ev, &delta, method, 0, 1, 0, 1, 1, &scratch);
+        std::vector<uint32_t> dark, bright;
+        if (ok && scratch.dark && scratch.bright)
+        {
+            dark.assign(scratch.dark, scratch.dark + pixels.size());
+            bright.assign(scratch.bright, scratch.bright + pixels.size());
+        }
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(1, ok);
+        ASSERT_EQ(pixels.size(), dark.size());
+        ASSERT_EQ(pixels.size(), bright.size());
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const bool side = x < 2 || x >= width - 3;
+            if (!side && y >= 3 && y < height - 4) continue;
+            // Column passes run last and use y-2 even at the row-2 corners.
+            const int other = y < 2 || (y == 2 && !side) ? y + 2 : y - 2;
+            const int i = y * width + x;
+            ASSERT_EQ(uint32_t(2048 + signal(x, y)) * 64u, high(y) ? bright[i] : dark[i]);
+            ASSERT_EQ(uint32_t(2048 + signal(x, other)) * 64u, high(y) ? dark[i] : bright[i]);
+        }
+    }
+}
+
+TEST(DualIsoPipeline, GbrgFallbackReconstructsTheSkippedBorderAtOutputPrecision)
+{
+    constexpr int width = 768;
+    for (const int height : {96, 97})
+    for (const int interpolation : {1, 0})
+    {
+        struct raw_info raw = {};
+        raw.width = raw.pitch = raw.active_area.x2 = width;
+        raw.height = raw.active_area.y2 = height;
+        raw.bits_per_pixel = 14;
+        raw.black_level = 2048;
+        raw.white_level = 15000;
+        raw.cfa_pattern = 0x01000201;
+        std::vector<uint16_t> guarded(width * height + 2, 0xbeef);
+        uint16_t *pixels = guarded.data() + 1;
+        for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+        {
+            const int gain = (y % 4 == 1 || y % 4 == 2) ? 4 : 1;
+            pixels[y * width + x] = 2048 + gain * (25 + x * 377 % 1000);
+        }
+        const auto original = guarded;
+        int pattern = 1, correction = 0, delta = 0;
+        double ev = -2.0;
+        dualiso_gpu_recon_state_t state = {};
+        dualiso_full20bit_scratch_t scratch = {};
+        const int prepared = diso_prepare_gpu_recon_state(raw, pixels, 1, 100, 400,
+            &pattern, &correction, &ev, &delta, interpolation, 0, 1, 0, 1, 1, &scratch, &state);
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(0, prepared);
+        ASSERT_TRUE(guarded == original);
+
+        auto reconstruct = [interpolation](struct raw_info info, uint16_t *data) {
+            dualiso_full20bit_scratch_t workspace = {};
+            int phase = 1, automatic = 0, offset = 0;
+            double stops = -2.0;
+            const int ok = diso_get_full20bit(info, data, 1, 100, 400, &phase,
+                &automatic, &stops, &offset, interpolation, 0, 1, 0, 1, 1, &workspace);
+            free_dualiso_full20bit_scratch(&workspace);
+            return ok;
+        };
+        ASSERT_EQ(1, reconstruct(raw, pixels));
+        ASSERT_EQ(0xbeef, guarded.front());
+        ASSERT_EQ(0xbeef, guarded.back());
+
+        // The shifted RGGB core covers every row except the top GBRG row.
+        auto aligned = raw;
+        aligned.cfa_pattern = 0x02010100;
+        aligned.active_area.y1 = 1;
+        aligned.height = aligned.active_area.y2 = height - 1;
+        std::vector<uint16_t> control(original.begin() + width + 1, original.end() - 1);
+        ASSERT_EQ(1, reconstruct(aligned, control.data()));
+        ASSERT_TRUE(std::equal(control.begin(), control.end(), pixels + width));
+        ASSERT_TRUE(pixels[0] > 2 * original[1]);
+        ASSERT_TRUE(std::equal(pixels, pixels + width, control.data() + width));
+    }
+}
+
 TEST(DualIsoPipeline, DualIsoPatternMappingPreservesAutoAndCorePatternValues)
 {
     ASSERT_EQ(0, dualIsoCorePatternFromUiIndex(0));
@@ -955,10 +1235,10 @@ static QByteArray export_tiny_dng_via_async_writer_for_pipeline_prep(int raw_sta
 }
 
 struct GpuExportDualIsoConfig {
-    int interp;   // DISOI_MEAN23 (GPU-eligible) or DISOI_AMAZE (ineligible)
+    int interp;   // DISOI_MEAN23 or DISOI_AMAZE on an AMaZE-capable backend
     int alias;    // FR_OFF / FR_ON
     int fullres;  // FR_OFF / FR_ON
-    int chroma;   // CS_OFF (GPU-eligible) / CS_2x2 / CS_3x3 / CS_5x5 (ineligible)
+    int chroma;   // CS_OFF or CS_2x2 eligible, CS_3x3 and CS_5x5 ineligible
 };
 
 static const GpuExportDualIsoConfig kGpuExportSupportedDualIsoConfig = {
@@ -987,6 +1267,10 @@ static const GpuExportEligibleRow kGpuExportEligibleRows[] = {
     // does (igpu_recon_cuda.cu STAGE 7). Ultra-Magnus 4090 2026-12-01: run_attempted=1
     // replaced=1 mismatch=0, byte-equal DNGs (DUALISO-GPU-AMAZE-INTERP-EXPORT-1 r1).
     { "alias-off-fr-on", { DISOI_MEAN23, FR_OFF, FR_ON,  CS_OFF } },
+    // These settings select green balancing at x1 playback. Export must
+    // retain hint zero and remain byte-exact without that correction.
+    { "mean23-alias-off-chroma-2x2", { DISOI_MEAN23, FR_OFF, FR_ON, CS_2x2 } },
+    { "amaze-alias-off-chroma-2x2",  { DISOI_AMAZE,  FR_OFF, FR_ON, CS_2x2 } },
     // DUALISO-GPU-AMAZE-RECON-CUDA-1 r5 (sol r4 B1): AMaZE is GPU-eligible on a backend that
     // exports igpu_recon_set_amaze_frame (the export prepare diso_prepare_gpu_export_recon_state,
     // admitted unless MLVAPP_GPU_EXPORT_AMAZE is false). Ultra-Magnus 4090 2026-12-02 (r2,
@@ -1126,6 +1410,78 @@ private:
     int previous_;
 };
 
+TEST(DualIsoPipeline, GreenBalanceReadsOneStabilizedPlaneAcrossThreads)
+{
+    // Mixed edges exercise both sides of the 1.5-stop green gate. In-place
+    // neighbor reads let an earlier cell's adjustment change that decision.
+    constexpr int w = 768, h = 96, stop = 65536;
+    struct raw_info raw = {};
+    raw.width = raw.pitch = raw.active_area.x2 = w;
+    raw.height = raw.active_area.y2 = h;
+    raw.black_level = 2048;
+    raw.white_level = 15000;
+    raw.bits_per_pixel = 14;
+    raw.cfa_pattern = 0x02010100;
+    std::vector<uint16_t> input(w * h), serial;
+    for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x)
+    {
+        const int signal = 1 + (37*x + 1237*y + 737*x*y) % 3600;
+        input[y*w + x] = std::min(15000, 2048 + (y % 4 < 2 ? 4 : 1) * signal);
+    }
+
+    for (int threads : {1, 4})
+    {
+        OpenMpThreadCountScope team(threads);
+        auto frame = input;
+        dualiso_full20bit_scratch_t scratch = {};
+        int phase = 1, match = 0, delta = 0;
+        double ev = -2.0;
+        const int ok = diso_get_full20bit(raw, frame.data(), 1, 100, 400,
+            &phase, &match, &ev, &delta, 1, 0, 1, 1, 1, threads, &scratch);
+        int changed = 0, skipped = 0, errors = 0;
+        if (ok && scratch.fullres && scratch.raw_buffer_32 &&
+            scratch.ev_raw2ev && scratch.ev2raw_0)
+        {
+            const auto *before = scratch.fullres;
+            const auto *after = scratch.raw_buffer_32;
+            auto level = [&](int i) { return scratch.ev_raw2ev[before[i]]; };
+            auto edge = [&](int i) {
+                return std::max(std::abs(level(i-2) - level(i+2)),
+                                std::abs(level(i-w*2) - level(i+w*2)));
+            };
+            auto sample = [&](int e) {
+                const int index = std::max(0, std::min(24*stop-1, 10*stop + e));
+                return uint32_t(scratch.ev2raw_0[index]);
+            };
+            for (int y = 2; y < h-3; y += 2)
+            for (int x = 2; x < w-3; x += 2)
+            {
+                const int a = y*w + x + 1, b = (y+1)*w + x;
+                const int gap = level(a) - level(b);
+                if (std::max(edge(a), edge(b)) > 3*stop/2 || std::abs(gap) <= stop/64)
+                {
+                    ++skipped;
+                    errors += after[a] != before[a] || after[b] != before[b];
+                }
+                else
+                {
+                    ++changed;
+                    const int shift = std::max(-stop/2, std::min(stop/2, gap/2));
+                    errors += after[a] != sample(level(a)-shift) ||
+                              after[b] != sample(level(b)+shift);
+                }
+            }
+        }
+        free_dualiso_full20bit_scratch(&scratch);
+        ASSERT_EQ(1, ok);
+        ASSERT_TRUE(changed > 0 && skipped > 0);
+        ASSERT_EQ(0, errors);
+        if (threads == 1) serial = frame;
+        else ASSERT_TRUE(frame == serial);
+    }
+}
+
 static void apply_receipt_for_raw_processing(MlvPipelineFixture & fixture,
                                              const QString & receipt_path,
                                              QString * error_message)
@@ -1210,6 +1566,114 @@ static void assert_gpu_export_fixture_ready(MlvPipelineFixture & fixture,
     ASSERT_TRUE(fixture.openClipFile(repo_file_path(clip_relative_path), &error_message));
     ASSERT_TRUE(fixture.loadReceipt(receipt_relative_path, &error_message));
     ASSERT_TRUE(fixture.applyReceipt(&error_message));
+}
+
+extern "C" int dualiso_last_clear_team_for_testing(void);
+
+TEST(DualIsoPipeline, BatchAnalysisTeamsPreserveRawSamplesAndThreadLimits)
+{
+    OpenMpThreadCountScope team(4);
+    const int previous = llrpSetIsolatedAnalysisThreadsForCurrentThread(64);
+    ASSERT_EQ(1, previous);
+    ASSERT_EQ(16, llrpSetIsolatedAnalysisThreadsForCurrentThread(0));
+    ASSERT_EQ(1, llrpSetIsolatedAnalysisThreadsForCurrentThread(previous));
+    for (const int method : { DISOI_AMAZE, DISOI_MEAN23 }) {
+        MlvPipelineFixture fixture;
+        assert_gpu_export_fixture_ready(fixture,
+            QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"),
+            QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"));
+        setMlvCpuCores(fixture.video(), 4);
+        configure_gpu_export_dual_iso(fixture, {method, 1, 1, CS_2x2});
+        ASSERT_EQ(1, llrpGetDualIsoMode(fixture.video()));
+        std::vector<uint16_t> reference(static_cast<size_t>(getMlvWidth(fixture.video())) * static_cast<size_t>(getMlvHeight(fixture.video())));
+        std::vector<uint16_t> actual(reference.size());
+        for (int frame : {0, 1}) {
+            int shift = 0;
+            ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(fixture.video(), frame, reference.data(), &shift));
+            for (int threads : {4, 2, 1}) {
+                const int old = llrpSetIsolatedAnalysisThreadsForCurrentThread(threads);
+                int actualShift = -1;
+                const int rc = getMlvRawFrameProcessedUint16Direct(fixture.video(), frame, actual.data(), &actualShift);
+                ASSERT_EQ(threads, llrpSetIsolatedAnalysisThreadsForCurrentThread(old));
+                ASSERT_EQ(0, rc);
+                ASSERT_EQ(shift, actualShift);
+                ASSERT_TRUE(reference == actual);
+#ifdef _OPENMP
+                ASSERT_EQ(4, omp_get_max_threads());
+                if (!omp_get_dynamic() && omp_get_thread_limit() >= threads) {
+                    ASSERT_EQ(threads, dualiso_last_clear_team_for_testing());
+                }
+#else
+                ASSERT_EQ(1, dualiso_last_clear_team_for_testing());
+#endif
+            }
+        }
+    }
+}
+
+TEST(DualIsoPipeline, LosslessPackingMatchesOriginalEncoder)
+{
+    // Pre-optimization streams. Odd dimensions, three padding samples per row,
+    // zero deltas, category 16, signed gradients, byte stuffing and partial tails.
+    const char *expected[] = {
+        "6c75daafe7dab00f3826105fe04fc2ff3dabe2de32d3dc55d57aa1173078fbcb",
+        "dae316105196eee31019f32a7c324bf78863ac6af8f4ad3ed130702a05c899f3",
+        "b043b728bf788c457e141601cf103134ecf04cbb8a8aaa7c708a28c2ae497f3b",
+        "09a9fb1439b8f8b8ccb222e15435433c651a2adb10b78ee66750f24469ebe7f4",
+        "9a76638136692d706d9502da1c8233080bf8187ce4b753cae5a9d98429b09e94",
+        "0a0bd62c6a67a0065d983d480c4be2ac1bd9f42dc35b3b487de2fdca7f4a8f6b"
+    };
+    constexpr int width = 127, height = 81, stride = width + 3;
+    for (unsigned kind = 0; kind < 6; ++kind) {
+        std::vector<uint16_t> input(stride * height, 0);
+        uint32_t state = 0x917D62u + kind;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const int i = x + y * width;
+                state = 1664525u * state + 1013904223u;
+                const unsigned value[] = {0, (i & 1) ? 32768u : 0u, unsigned(i),
+                    unsigned((x ^ y) * 257), state >> 16, (state >> 20) + 2000u};
+                input[x + y * stride] = uint16_t(value[kind]);
+            }
+        }
+        uint8_t *out = nullptr;
+        int size = 0;
+        ASSERT_EQ(0, lj92_encode(input.data(), width, height, 16, width, stride - width, nullptr, 0, &out, &size));
+        ASSERT_TRUE(out && size > 2);
+        const auto hash = sha256_bytes(out, static_cast<size_t>(size));
+        std::free(out);
+        ASSERT_EQ(std::string(expected[kind]), hash);
+    }
+}
+
+TEST(DualIsoPipeline, LosslessPackingRoundTripsCameraDepths)
+{
+    constexpr int width = 127, height = 81;
+    for (int depth : {10, 12, 14, 16}) {
+        std::vector<uint16_t> input(width * height), decoded(input.size());
+        uint32_t state = 71;
+        for (auto &sample : input) {
+            state = 1664525u * state + 1013904223u;
+            sample = uint16_t(state >> (32 - depth));
+        }
+        uint8_t *out = nullptr;
+        int size = 0;
+        ASSERT_EQ(0, lj92_encode(input.data(), width, height, depth, width, 0, nullptr, 0, &out, &size));
+        lj92 decoder = nullptr;
+        int w = 0, h = 0, bpp = 0, components = 0;
+        int rc = lj92_open(&decoder, out, size, &w, &h, &bpp, &components);
+        if (rc == 0) {
+            rc = lj92_decode(decoder, decoded.data(), width * height, 0, nullptr, 0);
+            lj92_close(decoder);
+        }
+        std::free(out);
+        ASSERT_EQ(0, rc);
+        ASSERT_EQ(width, w);
+        ASSERT_EQ(height, h);
+        ASSERT_EQ(depth, bpp);
+        ASSERT_EQ(1, components);
+        ASSERT_TRUE(input == decoded);
+    }
 }
 
 static QByteArray export_dng_for_gpu_export_gate_cfg(int raw_state,
@@ -11348,15 +11812,9 @@ TEST(DualIsoPipeline, ForcedReEntryExplicitPatternIsDeterministicFromFirstRender
     ASSERT_EQ(static_cast<std::uint16_t>(0), compare.max_abs_diff);
 }
 
-TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
+static void attach_test_dark_frame(MlvPipelineFixture & fixture, int offset)
 {
-    MlvPipelineFixture fixture;
-    assert_fixture_ready(fixture);
-
     const QString dark_frame_path = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
-
-    QString error_message;
-    ASSERT_TRUE(fixture.applyReceipt(&error_message));
 
     llrpSetDarkFrameMode(fixture.video(), 1);
     QByteArray dark_frame_path_bytes = dark_frame_path.toLocal8Bit();
@@ -11373,7 +11831,8 @@ TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
     ASSERT_TRUE(llrawproc->dark_frame_data != nullptr);
     const uint32_t pixel_count = llrawproc->dark_frame_size / sizeof(uint16_t);
     for (uint32_t i = 0; i < pixel_count; ++i) {
-        llrawproc->dark_frame_data[i] = static_cast<uint16_t>(fixture.video()->RAWI.raw_info.black_level);
+        llrawproc->dark_frame_data[i] = static_cast<uint16_t>(fixture.video()->RAWI.raw_info.black_level
+            + ((i & 1) ? offset : -offset));
     }
     memset(&llrawproc->dark_frame_hdr, 0, sizeof(llrawproc->dark_frame_hdr));
     llrawproc->dark_frame_hdr.black_level = fixture.video()->RAWI.raw_info.black_level;
@@ -11384,6 +11843,40 @@ TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
     memcpy(llrawproc->dark_frame_loaded_filename, dark_frame_path_bytes.constData(), static_cast<size_t>(dark_frame_path_bytes.size()));
     llrawproc->dark_frame_version = 77;
     pthread_mutex_unlock(&fixture.video()->llrawproc_mutex);
+}
+
+TEST(DualIsoPipeline, GpuPlaybackDarkCorrectionRequiresReconstructedMaskSource)
+{
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON_VALIDATE_OUTPUT");
+    qputenv("MLVAPP_GPU_PLAYBACK_RECON", QByteArrayLiteral("1"));
+    for (const bool corrected : {false, true}) {
+        ASSERT_EQ(1, llrpResetGpuPlaybackReconRunForTesting());
+        MlvPipelineFixture fixture;
+        assert_fixture_ready(fixture);
+        configure_gpu_export_supported_dual_iso(fixture);
+        // A single sensor white cannot describe both offsets. For white 15000,
+        // 15000 - 100 looks unclipped while 14900 + 100 looks clipped.
+        if (corrected) attach_test_dark_frame(fixture, 100);
+        const GpuPlaybackReconThreadOptIn opt_in(true);
+        const GpuPlaybackReconTexturePresentOptIn texture_present(true);
+        const GpuPlaybackReconTexturePrepareOnlyOptIn prepare_only(true);
+        const auto frame = fixture.renderFrame16(0, 1);
+        ASSERT_TRUE(!frame.empty());
+        ASSERT_EQ(1, llrpGpuPlaybackReconLastStateValidForTesting());
+        if (corrected) ASSERT_TRUE(current_worker(fixture)->dark_frame_data_copy != nullptr);
+        ASSERT_EQ(corrected ? 0 : 1, llrpGpuPlaybackReconLastPrepareOnlyForTesting());
+    }
+    qunsetenv("MLVAPP_GPU_PLAYBACK_RECON");
+    ASSERT_EQ(1, llrpResetGpuPlaybackReconRunForTesting());
+}
+
+TEST(DualIsoPipeline, ExternalDarkFrameSnapshotReusesWorkerCopyAcrossFrames)
+{
+    MlvPipelineFixture fixture;
+    assert_fixture_ready(fixture);
+    QString error_message;
+    ASSERT_TRUE(fixture.applyReceipt(&error_message));
+    attach_test_dark_frame(fixture, 0);
 
     llrpResetDebugDarkFrameCopyCount();
 

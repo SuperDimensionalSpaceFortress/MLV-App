@@ -439,7 +439,7 @@ if ([string]::IsNullOrWhiteSpace($psExe)) { $psExe = 'powershell.exe' }
 function ConvertTo-PsSingleQuoted([string]$Value) { "'" + $Value.Replace("'", "''") + "'" }
 $archArrayLiteral = '@(' + ((@($CudaArchitectures) | ForEach-Object { ConvertTo-PsSingleQuoted ([string]$_) }) -join ',') + ')'
 
-$reconCommand = "& $(ConvertTo-PsSingleQuoted $ReconScript) -Dir $(ConvertTo-PsSingleQuoted $Backend) -CudaArchitectures $archArrayLiteral"
+$reconCommand = "& $(ConvertTo-PsSingleQuoted $ReconScript) -Dir $(ConvertTo-PsSingleQuoted $Backend) -CudaArchitectures $archArrayLiteral -SourceSha $(ConvertTo-PsSingleQuoted $SourceCommit) -SourceDirty 0"
 if (-not [string]::IsNullOrWhiteSpace($ParityVectors)) {
     $reconCommand += " -Vectors $(ConvertTo-PsSingleQuoted $ParityVectors)"
 }
@@ -540,6 +540,12 @@ $publishSet = @(
 $archSidecar = Join-Path $Backend 'igpu_recon_cuda.arch.json'
 if (Test-Path -LiteralPath $archSidecar) {
     $publishSet += [ordered]@{ name = 'igpu_recon_cuda.arch.json'; source = $archSidecar }
+}
+$dllTestExe = Join-Path $Backend 'dll_test.exe'
+if (Test-Path -LiteralPath $dllTestExe) {
+    $publishSet += [ordered]@{ name = 'dll_test.exe'; source = $dllTestExe }
+} elseif ($RequireParityHarness) {
+    Complete-Failed 17 'missingHarness' "dll_test.exe not found at $dllTestExe"
 }
 
 $partials = @()

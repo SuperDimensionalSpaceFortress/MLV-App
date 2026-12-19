@@ -7,6 +7,18 @@ TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
 
+win32 {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul)
+} else {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>/dev/null)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>/dev/null)
+}
+isEmpty(MLV_SHA): MLV_SHA = unknown
+isEmpty(MLV_DIRTY_OUT): MLV_DIRTY = 0
+else: MLV_DIRTY = 1
+DEFINES += "MLVAPP_BUILD_SHA=$${MLV_SHA}" "MLVAPP_BUILD_DIRTY=$${MLV_DIRTY}"
+
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
 # the "codec not enabled" stub. The ojph_* codec entry points video_mlv.c calls
@@ -28,7 +40,8 @@ SOURCES += \
     $$files($$OPENJPH/transform/*.cpp) \
     $$files($$OPENJPH/others/*.cpp) \
     $$OPENJPH/others/ojph_mem_c.c \
-    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp
+    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp \
+    $$REPO_ROOT/tests/pipeline/pipeline_stamp.cpp
 SOURCES -= \
     $$OPENJPH/codestream/ojph_codestream_wasm.cpp \
     $$OPENJPH/coding/ojph_block_decoder_wasm.cpp \

@@ -64,8 +64,7 @@ enum class Reason
 /*! PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 F-key: the recon's per-run constants (llrpGpuPlaybackReconState_t's
  *  prepared fields). The GPU recon takes them with each run (cudaMemcpyToSymbol in igpu_recon_cuda.cu), not through
  *  set_clip / set_luts, so the counters cannot see a change in them; the warm's and Play's must be equal before any
- *  compare. playback_preview_scale_factor is not part of it: the present's state never carries it
- *  (MainWindow::buildGpuPlaybackReconStateForTexturePresent leaves it 0), and the dims already key the scale. */
+ *  compare. The preview hint can select a different mesh correction at identical dimensions. */
 struct PreparedState
 {
     bool valid = false;
@@ -77,6 +76,7 @@ struct PreparedState
     int useAliasMap = 0;
     int useFullres = 0;
     int chromaSmoothMethod = 0;
+    int playbackPreviewScaleFactor = 0;
     int applyDither = 0;
     int isBright[4] = { 0, 0, 0, 0 };
     uint64_t frameId = 0;
@@ -96,6 +96,7 @@ inline PreparedState preparedStateFrom( const ReconState &s )
     p.useAliasMap = s.use_alias_map;
     p.useFullres = s.use_fullres;
     p.chromaSmoothMethod = s.chroma_smooth_method;
+    p.playbackPreviewScaleFactor = s.playback_preview_scale_factor;
     p.applyDither = s.apply_dither;
     for( int i = 0; i < 4; ++i ) p.isBright[i] = s.is_bright[i];
     p.frameId = static_cast<uint64_t>( s.frame_id );
@@ -123,6 +124,7 @@ inline QString preparedStateDiff( const PreparedState &a, const PreparedState &b
     add( a.useAliasMap != b.useAliasMap, "use_alias_map" );
     add( a.useFullres != b.useFullres, "use_fullres" );
     add( a.chromaSmoothMethod != b.chromaSmoothMethod, "chroma_smooth_method" );
+    add( a.playbackPreviewScaleFactor != b.playbackPreviewScaleFactor, "playback_preview_scale_factor" );
     add( a.applyDither != b.applyDither, "apply_dither" );
     add( a.isBright[0] != b.isBright[0] || a.isBright[1] != b.isBright[1] || a.isBright[2] != b.isBright[2]
            || a.isBright[3] != b.isBright[3],
@@ -131,7 +133,7 @@ inline QString preparedStateDiff( const PreparedState &a, const PreparedState &b
     return diff;
 }
 
-/*! "wd=..,bd=..,ev=..,dn=..,interp=..,alias=..,fullres=..,cs=..,dither=..,bright=a/b/c/d,fid=.." (doubles to 17
+/*! "wd=..,bd=..,ev=..,dn=..,interp=..,alias=..,fullres=..,cs=..,preview=..,dither=..,bright=a/b/c/d,fid=.." (doubles to 17
  *  significant digits); "none" when unknown. */
 inline QString preparedStateText( const PreparedState &s )
 {
@@ -142,6 +144,7 @@ inline QString preparedStateText( const PreparedState &s )
          + QStringLiteral( ",ev=" ) + d( s.evCorrection ) + QStringLiteral( ",dn=" ) + d( s.darkNoise )
          + QStringLiteral( ",interp=" ) + n( s.interpMethod ) + QStringLiteral( ",alias=" ) + n( s.useAliasMap )
          + QStringLiteral( ",fullres=" ) + n( s.useFullres ) + QStringLiteral( ",cs=" ) + n( s.chromaSmoothMethod )
+         + QStringLiteral( ",preview=" ) + n( s.playbackPreviewScaleFactor )
          + QStringLiteral( ",dither=" ) + n( s.applyDither ) + QStringLiteral( ",bright=" ) + n( s.isBright[0] )
          + QLatin1Char( '/' ) + n( s.isBright[1] ) + QLatin1Char( '/' ) + n( s.isBright[2] ) + QLatin1Char( '/' )
          + n( s.isBright[3] ) + QStringLiteral( ",fid=" ) + QString::number( static_cast<qulonglong>( s.frameId ) );

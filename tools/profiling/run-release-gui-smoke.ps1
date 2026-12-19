@@ -3115,6 +3115,7 @@ $result = [pscustomobject]@{
         stdoutDrained = [bool]$processBoundary.stdoutDrained
         stderrDrained = [bool]$processBoundary.stderrDrained
         startedAtUtc = $startUtc.ToString("o")
+        creationTimeUtc = $(try { $process.StartTime.ToUniversalTime().ToString("o") } catch { $null })
         endedAtUtc = $endUtc.ToString("o")
         # CORE-PARTITION-PREDECESSOR-CLOCK-STEP-1 r2 (Dot pr-780 S1): endedAtUtc is stamped after the stdout/stderr drain. exitToEndMs is how long
         # before endedAtUtc the process's termination was confirmed (Wait-GuiSmokeProcessBounded's exitObservedTimestamp), measured on the monotonic
@@ -3145,6 +3146,7 @@ $result = [pscustomobject]@{
         runMetadata = $runMetadata
         playbackStart = $playbackStart
         summary = $playbackSummary
+    gpuSummary = $gpuSummary
     cpuSummary = $cpuSummary
     stageSplitSummary = $stageSplitSummary
     processingDetailSummary = $processingDetailSummary

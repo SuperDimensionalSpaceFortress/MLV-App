@@ -34,16 +34,31 @@ $ErrorActionPreference = 'Stop'
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 Import-Module (Join-Path $SourceRoot 'tools\release-runtime-admission.psm1') -Force
 $env:Path = "$QtBin;$MingwBin;$env:Path"
-$head  = (& git -C $SourceRoot rev-parse HEAD).Trim()
-$porcelain = (& git -C $SourceRoot status --porcelain)
-$dirty = [bool]($porcelain -and ($porcelain | Where-Object { $_ }).Count -gt 0)
+# adversary A6 (r1): every native exit code in this script is read explicitly, so an inherited
+# $PSNativeCommandUseErrorActionPreference=$true must not turn a failed git status into a throw.
+$PSNativeCommandUseErrorActionPreference = $false
+$head  = (& git -C $SourceRoot rev-parse HEAD | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40,64}$') { throw "git rev-parse HEAD failed (exit $LASTEXITCODE): $head" }
+$porcelain = @(& git -C $SourceRoot status --porcelain)
+# Grok G4 sibling (PR 1098): a git status that fails is dirty-UNKNOWN, never clean; it is refused
+# (exit 5) or tagged -dirty under -AllowDirty exactly like a dirty tree.
+$statusRc = $LASTEXITCODE
+if ($statusRc -ne 0) { $porcelain = @("?? the git status call failed (exit $statusRc): dirty state unknown") }
+$dirty = [bool](@($porcelain | Where-Object { $_ }).Count -gt 0)
+# adversary 0c125ea4 A5: the dirty refusal runs BEFORE describe, so a failing describe can never
+# preempt the typed exit 5 for a dirty or dirty-unknown tree.
 if ($dirty -and -not $AllowDirty) {
     Write-Host "ABORT: working tree is dirty (use -AllowDirty to build a -dirty artifact):" -ForegroundColor Red
     $porcelain | ForEach-Object { Write-Host "  $_" }
     exit 5
 }
+$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $describe) { throw "git describe failed (exit $LASTEXITCODE)" }
+$describe += $(if ($dirty) { '-dirty' } else { '' })
 $tag = $head.Substring(0,12) + $(if ($dirty) { '-dirty' } else { '' })
-$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag)
+# adversary A8 (r1): the scratch build dir is per process, so two concurrent releases of one tag
+# (separate -OutRoot) never delete each other's finished app or oracle.
+$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag + "-" + $PID)
 if (Test-Path -LiteralPath $bd) { Remove-Item -LiteralPath $bd -Recurse -Force }   # fresh, no object reuse
 New-Item -ItemType Directory -Force -Path $bd | Out-Null
 Write-Host "Clean build: HEAD=$head dirty=$dirty -> $bd"
@@ -83,6 +98,22 @@ try {
         -RepoRoot $SourceRoot -Owner "qmake-release:$env:USERNAME" -FilePath "$QtBin\qmake.exe" `
         -WorkingDirectory $bd -ArgumentListBase64 $qmakeArgsBase64
     if ($LASTEXITCODE -ne 0) { throw "qmake failed ($LASTEXITCODE)" }
+    $oraclePro = Join-Path $SourceRoot 'tests\pipeline\pipeline_tests.pro'
+    $oracleBd = $null
+    if (Test-Path -LiteralPath $oraclePro -PathType Leaf) {
+        $oracleBd = Join-Path $bd 'oracle'
+        New-Item -ItemType Directory -Force -Path $oracleBd | Out-Null
+        foreach ($shim in $toolShims.GetEnumerator()) {
+            $shimText = "@echo off`r`n`"$($shim.Value)`" %*`r`n"
+            [System.IO.File]::WriteAllText((Join-Path $oracleBd $shim.Key), $shimText, [System.Text.Encoding]::ASCII)
+        }
+        $oracleQmakeArgsJson = ConvertTo-Json -InputObject @($oraclePro, 'CONFIG+=release') -Compress
+        $oracleQmakeArgsBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($oracleQmakeArgsJson))
+        & pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$SourceRoot\tools\coordination\invoke-mlv-exclusive.ps1" `
+            -RepoRoot $SourceRoot -Owner "qmake-oracle:$env:USERNAME" -FilePath "$QtBin\qmake.exe" `
+            -WorkingDirectory $oracleBd -ArgumentListBase64 $oracleQmakeArgsBase64
+        if ($LASTEXITCODE -ne 0) { throw "oracle qmake failed ($LASTEXITCODE)" }
+    }
     # BUILD-GUARD-1: the compile runs under the host-global build gate (memory floor, one build slot,
     # -j4 or -j2 beside another MinGW build) instead of a fixed job count; a refusal exits 3 (BUILD_MEM_REFUSED).
     . (Join-Path $SourceRoot 'tools\coordination\build-guard.ps1') -Library
@@ -94,10 +125,18 @@ try {
             -RepoRoot $SourceRoot -Owner "build-release:$env:USERNAME" -FilePath "$MingwBin\mingw32-make.exe" -WorkingDirectory $bd `
             -ArgumentListBase64 $makeArgsBase64
         if ($LASTEXITCODE -ne 0) { throw "make failed ($LASTEXITCODE)" }
+        if ($oracleBd) {
+            & pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$SourceRoot\tools\coordination\invoke-mlv-exclusive.ps1" `
+                -RepoRoot $SourceRoot -Owner "build-oracle:$env:USERNAME" -FilePath "$MingwBin\mingw32-make.exe" -WorkingDirectory $oracleBd `
+                -ArgumentListBase64 $makeArgsBase64
+            if ($LASTEXITCODE -ne 0) { throw "oracle make failed ($LASTEXITCODE)" }
+        }
     }
 } finally { Pop-Location }
 $builtExe = Join-Path $bd "release\MLVApp.exe"
 if (-not (Test-Path $builtExe)) { throw "no exe produced" }
+$builtOracleExe = if ($oracleBd) { Join-Path $oracleBd "release\pipeline_tests.exe" } else { $null }
+if ($builtOracleExe -and -not (Test-Path $builtOracleExe)) { throw "no oracle exe produced" }
 
 # fail-closed: verify the EXACT uniquely-tagged provenance stamp compiled into the binary == HEAD.
 # (Strict: not "some 40-hex string in the exe matches" -- match MLVAPP_BUILDSTAMP_v1|sha=...|dirty=...)
@@ -107,13 +146,381 @@ $embedded = [regex]::Matches($exeText, '[0-9a-f]{40}') | ForEach-Object { $_.Val
 $stampSha = if ($stamp.Success) { $stamp.Groups[1].Value } else { '' }
 $stampDirty = if ($stamp.Success) { [int]$stamp.Groups[2].Value } else { -1 }
 $shaOk = ($stamp.Success -and $stampSha -eq $head)
+# adversary A7 (r1): the stamp's dirty bit must agree with this script's dirty verdict, so a stamp
+# generator that read an unknown git status as clean can never ship dirty=0 inside a -dirty release.
+$stampDirtyOk = ($stampDirty -eq [int]$dirty)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
+elseif (-not $stampDirtyOk) { Write-Host "FAIL: provenance stamp dirty=$stampDirty != release dirty=$([int]$dirty)" -ForegroundColor Red }
+# adversary 0c125ea4 A4 & 6f597941 A6: fail closed BEFORE package lock, prior-manifest retirement or copy
+# whenever the app stamp is missing, wrong SHA, or wrong dirty bit.
+if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }
+if ($builtOracleExe) {
+    $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
+    $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
+    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
+        Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        exit 6
+    }
+}
+
+function Enter-BuildPackageLock {
+    param([Parameter(Mandatory = $true)][string]$DestPath)
+    $budgetMs = 600000
+    $deadlineTicks = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Round($budgetMs * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
+    $full = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)).TrimEnd('\', '/')
+    if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Tasks;
+public static class MLVBuildReleaseFinalPath {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle, IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle, uint dwDesiredAccess, bool bInheritHandle, uint dwOptions);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CancelSynchronousIo(IntPtr hThread);
+    public static string Resolve(string path) { return Resolve(path, null); }
+    // adversary 0c125ea4 A3: a bounded caller passes its expired() so no new handle query starts
+    // after the deadline (a null return sends PrepareLockTarget down its expiry-checked fallback).
+    public static string Resolve(string path, Func<bool> expired) {
+        IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h == IntPtr.Zero || h == new IntPtr(-1)) return null;
+        try {
+            if (expired != null && expired()) return null;
+            var sb = new StringBuilder(1024);
+            uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            if (n > sb.Capacity) {
+                if (expired != null && expired()) return null;
+                sb = new StringBuilder((int)n);
+                n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
+            }
+            if (n == 0 || n >= sb.Capacity) return null;
+            string s = sb.ToString();
+            if (s.StartsWith("\\\\?\\UNC\\")) return "\\\\" + s.Substring(8);
+            if (s.StartsWith("\\\\?\\")) return s.Substring(4);
+            return s;
+        } finally { CloseHandle(h); }
+    }
+    private static T RunBoundedIo<T>(long deadlineTicks, out bool timedOut, Func<Func<bool>, T> work) where T : class {
+        timedOut = false;
+        long remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+        if (remTicks <= 0) { timedOut = true; return null; }
+        int waitMs = (int)Math.Max(1L, Math.Min((long)int.MaxValue, (remTicks * 1000L + System.Diagnostics.Stopwatch.Frequency - 1L) / System.Diagnostics.Stopwatch.Frequency));
+        int state = 0; // 0=running, 1=worker_committed, 2=caller_timed_out
+        T result = null;
+        Exception error = null;
+        // Grok G1 (PR 1098): the worker's duplicated thread handle is published, cancelled and closed
+        // ONLY under handleGate. The worker sets handleClosed and closes the handle inside the gate on
+        // EVERY exit (commit, late result, throw, expired at start), and the caller cancels only while
+        // !handleClosed inside the same gate, so CancelSynchronousIo never sees a closed (or reused)
+        // handle whatever value `state` holds when the worker exits.
+        // Grok G3: no event objects. The caller waits with th.Join, so there is nothing to dispose and
+        // no event a still-running worker could Set after the caller returned; a caller that finds no
+        // published handle cancels nothing, and the worker then sees state != 0 in expired().
+        object handleGate = new object();
+        IntPtr threadHandle = IntPtr.Zero;
+        bool handleClosed = false;
+        var th = new System.Threading.Thread(() => {
+            IntPtr dup = IntPtr.Zero;
+            try {
+                IntPtr proc = GetCurrentProcess();
+                if (!DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2) || dup == IntPtr.Zero) {
+                    throw new InvalidOperationException("DuplicateHandle failed for bounded lock worker thread.");
+                }
+                lock (handleGate) { threadHandle = dup; }
+                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks;
+                if (!expired()) {
+                    T r = work(expired);
+                    result = r;
+                    if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
+                        result = null;
+                        var disp = r as IDisposable;
+                        if (disp != null) { try { disp.Dispose(); } catch {} }
+                    }
+                }
+            } catch (Exception ex) {
+                error = ex;
+            } finally {
+                lock (handleGate) {
+                    handleClosed = true;
+                    threadHandle = IntPtr.Zero;
+                    if (dup != IntPtr.Zero) CloseHandle(dup);
+                }
+            }
+        });
+        th.IsBackground = true;
+        th.Start();
+        // adversary A2 (r1): the wait is re-derived from the absolute deadline right before Join, so a
+        // caller descheduled after the first sample never waits a full fresh budget past the deadline.
+        // adversary 0c125ea4 A2: the wait is FLOORED (never rounded up past the deadline).
+        remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+        waitMs = remTicks <= 0 ? 0 : (int)Math.Min((long)int.MaxValue, remTicks * 1000L / System.Diagnostics.Stopwatch.Frequency);
+        if (!th.Join(waitMs)) {
+            if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
+                timedOut = true;
+                // adversary A1 (r1): never block on the gate. The worker holds it only to publish its
+                // handle (it then sees state != 0 and starts no I/O) or to close it on exit; in both
+                // cases there is nothing to cancel, so a busy gate means skip the cancel and return.
+                if (System.Threading.Monitor.TryEnter(handleGate)) {
+                    try {
+                        if (!handleClosed && threadHandle != IntPtr.Zero) {
+                            try { CancelSynchronousIo(threadHandle); } catch {}
+                        }
+                    } finally { System.Threading.Monitor.Exit(handleGate); }
+                }
+                return null;
+            }
+            return System.Threading.Volatile.Read(ref result);
+        }
+        // adversary 0c125ea4 A2: the deadline is authoritative after a completed Join too. A worker that
+        // finished (result, null or exception) past the deadline is a timeout: its result is disposed and
+        // its exception is dropped, so a late failure reaches the caller's typed timeout route.
+        if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks) {
+            timedOut = true;
+            var late = result as IDisposable;
+            if (late != null) { try { late.Dispose(); } catch {} }
+            return null;
+        }
+        if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        return result;
+    }
+    public static string[] PrepareLockTarget(string rawFull, long deadlineTicks, out bool timedOut) {
+        return RunBoundedIo(deadlineTicks, out timedOut, expired => {
+            if (expired()) return null;
+            var suffix = new List<string>();
+            string cur = rawFull;
+            while (!string.IsNullOrEmpty(cur)) {
+                if (expired()) return null;
+                if (Directory.Exists(cur)) break;
+                if (expired()) return null;
+                if (File.Exists(cur)) break;
+                if (expired()) return null;
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || parent == cur) break;
+                suffix.Insert(0, Path.GetFileName(cur));
+                cur = parent;
+            }
+            // adversary 6f597941 A2: if a previously existing target disappears or is moved aside between
+            // the existence check and resolution, re-walk up to the still-existing ancestor so alias and
+            // direct callers hash the exact same canonical path.
+            while (!string.IsNullOrEmpty(cur)) {
+                if (expired()) return null;
+                bool exists = Directory.Exists(cur);
+                if (!exists) {
+                    if (expired()) return null;
+                    exists = File.Exists(cur);
+                }
+                if (!exists) {
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || parent == cur) break;
+                    suffix.Insert(0, Path.GetFileName(cur));
+                    cur = parent;
+                    continue;
+                }
+                if (expired()) return null;
+                string fin = Resolve(cur, expired);
+                if (expired()) return null;
+                if (!string.IsNullOrEmpty(fin)) {
+                    cur = fin.TrimEnd('\\', '/');
+                    break;
+                }
+                if (!Directory.Exists(cur) && !File.Exists(cur)) continue;
+                string root = Path.GetPathRoot(cur);
+                string rel = cur.Substring(root.Length);
+                string resolved = root;
+                foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                    if (expired()) return null;
+                    string cand = Path.Combine(resolved, seg);
+                    var info = new DirectoryInfo(cand);
+                    var target = info.ResolveLinkTarget(true);
+                    resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                }
+                cur = resolved;
+                break;
+            }
+            // adversary 0c125ea4 A1: a resolved drive root trimmed to "C:" is drive-RELATIVE; restore its
+            // separator so a not-yet-existing package under C:\ keys the same lock as an existing one.
+            if (!string.IsNullOrEmpty(cur) && cur.Length == 2 && char.IsLetter(cur[0]) && cur[1] == ':') cur += "\\";
+            foreach (string part in suffix) cur = Path.Combine(cur, part);
+            string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
+            if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
+            byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
+            string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
+            string lockParent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(lockParent)) lockParent = full;
+            if (expired()) return null;
+            if (!Directory.Exists(lockParent)) {
+                if (expired()) return null;
+                Directory.CreateDirectory(lockParent);
+            }
+            string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
+            return new[] { lockPath, destHash };
+        });
+    }
+    public static FileStream TryOpenLockFile(string path, long deadlineTicks, out bool timedOut) {
+        return RunBoundedIo(deadlineTicks, out timedOut, expired => {
+            if (expired()) return null;
+            return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        });
+    }
+}
+"@
+    }
+    $mutex = $null
+    $lockStream = $null
+    $held = $false
+    $prepTimedOut = $false
+    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+        return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+    }
+    $prep = [MLVBuildReleaseFinalPath]::PrepareLockTarget($full, $deadlineTicks, [ref]$prepTimedOut)
+    if ($prepTimedOut -or $null -eq $prep -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
+        return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+    }
+    $lockPath = $prep[0]
+    $destHash = $prep[1]
+    while ($true) {
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) { break }
+        $timedOut = $false
+        $candidate = $null
+        try {
+            $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
+        } catch [System.Management.Automation.MethodInvocationException] {
+            if ($_.Exception.InnerException -is [IO.IOException]) {
+                $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+                if ($remAfter -le 0) { break }
+                Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
+                continue
+            }
+            throw $_.Exception.InnerException
+        } catch [IO.IOException] {
+            $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+            if ($remAfter -le 0) { break }
+            Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
+            continue
+        }
+        if ($timedOut -or $null -eq $candidate) { break }
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+            try { $candidate.Dispose() } catch {}
+            break
+        }
+        $lockStream = $candidate
+        $held = $true
+        break
+    }
+    if ($held) {
+        try {
+            $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
+            $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+            if ($remMs -le 0) {
+                $held = $false
+            } else {
+                try {
+                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs))) {
+                        $held = $false
+                    } elseif ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                        # adversary A5 (r1): a late acquisition is released before it is refused.
+                        try { $mutex.ReleaseMutex() } catch {}
+                        $held = $false
+                    }
+                } catch [System.Threading.AbandonedMutexException] {
+                    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                        try { $mutex.ReleaseMutex() } catch {}
+                        $held = $false
+                    }
+                }
+            }
+        } catch [System.UnauthorizedAccessException] {
+            $mutex = $null
+            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                $held = $false
+            }
+        }
+        if ($held -and ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
+            if ($null -ne $mutex) {
+                try { $mutex.ReleaseMutex() } catch {}
+            }
+            $held = $false
+        }
+        if (-not $held -and $null -ne $lockStream) {
+            try { $lockStream.Dispose() } catch {}
+            $lockStream = $null
+        }
+    }
+    return [pscustomobject]@{
+        mutex  = $mutex
+        stream = $lockStream
+        held   = $held
+    }
+}
+
+function Exit-BuildPackageLock {
+    param($LockState)
+    if ($null -eq $LockState) { return }
+    if ($null -ne $LockState.stream) {
+        try { $LockState.stream.Dispose() } catch {}
+    }
+    if ($null -eq $LockState.mutex) { return }
+    if ($LockState.held) {
+        try { $LockState.mutex.ReleaseMutex() } catch {}
+        $LockState.held = $false
+    }
+    $LockState.mutex.Dispose()
+    $LockState.mutex = $null
+}
 
 $dest = Join-Path $OutRoot $tag
+# adversary A4 (r1): the lock is taken BEFORE the package directory is created, so no unbounded
+# filesystem call on the lock target precedes the lock budget (PrepareLockTarget creates the lock's
+# parent inside its own bounded worker and keys a not-yet-existing $dest by its resolved parent).
+$pkgLock = Enter-BuildPackageLock -DestPath $dest
+if (-not $pkgLock.held) {
+    Exit-BuildPackageLock -LockState $pkgLock
+    Write-Host "FAIL: timed out waiting for build-release lock on $dest" -ForegroundColor Red
+    exit 11
+}
+$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
+    if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
+}
+try {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$dest = (Resolve-Path -LiteralPath $dest).Path
+# This tag may already have a successful release. Retire its receipt before
+# the first payload change so a failed rebuild cannot advertise the old kit.
+$priorManifest = Join-Path $dest 'build-manifest.json'
+if (Test-Path -LiteralPath $priorManifest) {
+    $outFull = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutRoot))
+    $history = Join-Path $outFull '.manifest-history'
+    [void][IO.Directory]::CreateDirectory($history)
+    [IO.File]::Move($priorManifest, (Join-Path $history "$tag-$([guid]::NewGuid()).json"))
+}
 $destExe = Join-Path $dest ("MLVApp-" + $tag + ".exe")
 Copy-Item -LiteralPath $builtExe -Destination $destExe -Force
+$destOracleExe = $null
+if ($builtOracleExe) {
+    $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
+    $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
+    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
+        Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        exit 6
+    }
+    $destOracleExe = Join-Path $dest 'pipeline_tests.exe'
+    Copy-Item -LiteralPath $builtOracleExe -Destination $destOracleExe -Force
+}
 
 # ---------------------------------------------------------------------------
 # Make the artifact SELF-CONTAINED. The exe load-time imports the Qt6 DLLs and the
@@ -144,6 +551,12 @@ if (-not (Test-Path -LiteralPath $windeployqt)) {
 & $windeployqt --release --no-translations --compiler-runtime $destExe 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: windeployqt failed ($LASTEXITCODE)" -ForegroundColor Red; exit 7 }
 $deploy.windeployqt = $true
+try {
+    $deploy['qtPlatforms'] = & (Join-Path $PSScriptRoot 'Install-QtProfilePlatform.ps1') -QtBin $QtBin -Package $dest
+} catch {
+    Write-Host "FAIL: Qt platform deployment failed: $_" -ForegroundColor Red
+    exit 7
+}
 
 # 2) MinGW runtime DLLs. libgomp-1 (OpenMP) is NOT covered by --compiler-runtime, so copy the
 #    full load-time set explicitly. Missing any one of these is a 0xC0000135 at launch.
@@ -224,7 +637,7 @@ Write-Host "OK: ffmpeg.exe installed from the pinned payload (sha256 $($deploy.f
 #    Qt6/MinGW import AND load the platforms/ plugin), prints help, and exits 0. A DLL-load
 #    NTSTATUS here (0xC0000135 etc.) proves the deploy is incomplete -> fail closed.
 $dllLoadFailures = @(-1073741515, -1073741701, -1073741511)  # 0xC0000135, 0xC000007B, 0xC0000139
-$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag)
+$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag + "-" + $PID)
 if (Test-Path -LiteralPath $probeDir) { Remove-Item -LiteralPath $probeDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 $cleanPath = @(
@@ -234,8 +647,14 @@ $cleanPath = @(
 ) -join ';'
 $probeExit = $null; $probeTimedOut = $false; $probeKillConfirmed = $null; $probeKillError = ''
 $savedPath = $env:Path
+$savedQpa = $env:QT_QPA_PLATFORM
+$savedPluginPath = $env:QT_QPA_PLATFORM_PLUGIN_PATH
+$savedQtPath = $env:QT_PLUGIN_PATH
 try {
     $env:Path = $cleanPath
+    $env:QT_QPA_PLATFORM = 'windows'
+    $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $dest 'platforms'
+    $env:QT_PLUGIN_PATH = $dest
     # PR 862 r8 (adversary 500e2892-A1): listed before the probe exists, so a timeout's kill can place other processes outside its tree.
     $probeBaseline = Get-PinnedPayloadBaseline
     $p = Start-Process -FilePath $destExe -ArgumentList '--batch','--help' `
@@ -251,6 +670,9 @@ try {
     }
 } finally {
     $env:Path = $savedPath
+    $env:QT_QPA_PLATFORM = $savedQpa
+    $env:QT_QPA_PLATFORM_PLUGIN_PATH = $savedPluginPath
+    $env:QT_PLUGIN_PATH = $savedQtPath
     Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 $probeDllFailure = ($null -ne $probeExit -and $dllLoadFailures -contains $probeExit)
@@ -290,10 +712,12 @@ if ($probeDllFailure) {
 
 $manifest = [ordered]@{
     head = $head; dirty = $dirty; tag = $tag
-    describe = (& git -C $SourceRoot describe --always --dirty --abbrev=40).Trim()
+    describe = $describe
     provenanceStampShaMatchesHead = $shaOk; provenanceStampSha = $stampSha; provenanceStampDirty = $stampDirty
     embeddedShas = @($embedded)
     exe = (Split-Path $destExe -Leaf); sha256 = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash
+    oracle = if ($destOracleExe) { (Split-Path $destOracleExe -Leaf) } else { $null }
+    oracleSha256 = if ($destOracleExe) { (Get-FileHash -LiteralPath $destOracleExe -Algorithm SHA256).Hash } else { $null }
     qt = "6.10.2"; toolchain = "mingw1310"; builtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     host = $env:COMPUTERNAME
     selfContained = $deploy.selfContained; deploy = $deploy; launchProbe = $launchProbe
@@ -309,10 +733,21 @@ if (-not $ffmpegHold.ok) {
     exit 9
 }
 try {
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest "build-manifest.json") -Encoding UTF8
+    $qtStreams = [Collections.Generic.List[IO.Stream]]::new()
+    try {
+        $holdHelper = Join-Path $PSScriptRoot 'Open-QtPlatformHolds.ps1'
+        if (-not (Test-Path -LiteralPath $holdHelper)) { $holdHelper = Join-Path $SourceRoot 'tools/Open-QtPlatformHolds.ps1' }
+        & $holdHelper -Package $dest -Hashes $deploy.qtPlatforms -Streams $qtStreams
+        $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dest "build-manifest.json") -Encoding UTF8
+    } finally {
+        foreach ($stream in $qtStreams) { $stream.Dispose() }
+    }
 } finally {
     $ffmpegHold.stream.Dispose()
 }
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
-if (-not $shaOk) { exit 6 }
+} finally {
+    Exit-BuildPackageLock -LockState $pkgLock
+}
+if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }

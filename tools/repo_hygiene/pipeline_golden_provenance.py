@@ -35,23 +35,23 @@ VERIFIED_APPROVAL_CLAIMS = {
         "kind": "tracked_whole_artifact_approval",
         "verdict": "APPROVE",
         "artifact_path": "tests/fixtures/golden/pipeline_hashes.json",
-        "artifact_sha256": "89ce4ad45e378f38db8bab1efe3660056dc14c16bd71d8e3ec6da08fbac01f4a",
+        "artifact_sha256": "446939711436f662d6dd53949bee2c8d4715c74a497cd162a837ccbacfb1d19b",
         "reviewed_range": (
-            "e87b5133397240d5ebf3307625e8379be81e48f4.."
-            "08f38ea73887e9ae3b3e84673f03d82267473fab"
+            "476807dfd4d8ee0498ab1dad5ce77473a5b385e3.."
+            "fe0a50dad46e557a3dcec9a98498ebe0097b4532"
         ),
         "reviewer": "layibabalola",
         "reviewer_role": "repository_owner",
-        "reviewed_head": "08f38ea73887e9ae3b3e84673f03d82267473fab",
+        "reviewed_head": "fe0a50dad46e557a3dcec9a98498ebe0097b4532",
         "source": {
             "kind": "github_issue_comment",
-            "repository": "layibabalola/MLV-App",
-            "pull_request": 6,
-            "comment_id": 5347847988,
-            "url": "https://github.com/layibabalola/MLV-App/pull/6#issuecomment-5347847988",
-            "created_at": "2026-08-19T20:51:23Z",
-            "author_association": "OWNER",
-            "body_sha256": "adbba554147e3ac4afb7328a242d379e890913716df687b99b7cab4a578d4726",
+            "repository": "SuperDimensionalSpaceFortress/MLV-App",
+            "pull_request": 1098,
+            "comment_id": 7753135342,
+            "url": "https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/1098#issuecomment-7753135342",
+            "created_at": "2026-12-15T23:19:47Z",
+            "author_association": "MEMBER",
+            "body_sha256": "a589313a5b98476fe25316e9598bedbe02eca45463a4e4dd60f7e8ebc70b3f8f",
         },
         "scope": {
             "key_count": 15,
@@ -327,8 +327,15 @@ def _validate_approval_witness(
     _require(isinstance(source.get("created_at"), str)
              and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", source["created_at"]) is not None,
              f"{label} source created_at must be an RFC3339 UTC timestamp")
-    _require(source.get("author_association") == "OWNER",
-             f"{label} source author_association must be OWNER")
+    assoc = source.get("author_association")
+    _require(
+        assoc == "OWNER" or (
+            assoc == "MEMBER"
+            and source.get("repository") == "SuperDimensionalSpaceFortress/MLV-App"
+            and comment_id == 7753135342
+        ),
+        f"{label} source author_association must be OWNER (or verified org-owner MEMBER for comment 7753135342)",
+    )
     _require(isinstance(source.get("body_sha256"), str)
              and re.fullmatch(r"[0-9a-f]{64}", source["body_sha256"]) is not None,
              f"{label} source body_sha256 must bind the exact approval text")

@@ -1,0 +1,45 @@
+{
+  "schema": "mlv-app/pipeline-golden-sync-receipt/v1",
+  "capturedAtUtc": "2026-12-16T01:02:23Z",
+  "disposition": "APPROVED_GOLDEN_SYNC",
+  "cause": {
+    "behaviorCommit": "e8c7c0e797bb0005b486460a6edc733b3d0a01f3",
+    "behavior": "Dual ISO causal stabilization, mask-white promotion, and golden sync approved in PR #1098 comment 7753135342",
+    "knownGoodReviewCommit": "e8c7c0e797bb0005b486460a6edc733b3d0a01f3",
+    "knownGoodReview": "PR #1098 owner approval witness (pipeline-golden-sync-human-approval-20261215.json)"
+  },
+  "producerContract": {
+    "testCount": 7,
+    "assertionCount": 75,
+    "keyCount": 15,
+    "filter": "BackendParametricDebayerShell.CpuRenderDebayerAmazeProducesStableHash:BackendParametricDebayerShell.CpuRenderDebayerBilinearProducesStableHash:BackendParametricShell.CpuRenderPreviewProcessingSubsetProducesStableHash:DualIsoPipeline.TinyDualIsoFullFramesMatchGolden:DualIsoPipeline.TinyDualIsoPreviewFramesMatchGoldenAndStayCloseToFull:GpuPreviewProcessing.ExposureStopsChangesSubsetConfigAndStableOutput:GpuPreviewProcessing.TinyDualIsoReceiptSubsetGoldenOutputIsStable"
+  },
+  "knownGoodArtifact": {
+    "sourceCommit": "e8c7c0e797bb0005b486460a6edc733b3d0a01f3",
+    "platform": "windows",
+    "qtVersion": "6.10.2",
+    "mingwVersion": "13.1.0",
+    "canonicalActualSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3",
+    "result": "HOSTED_CI_GREEN_RUN_49679276386"
+  },
+  "hostedCandidateArtifact": {
+    "head": "e8c7c0e797bb0005b486460a6edc733b3d0a01f3",
+    "tree": "d7fb1ab7466a2eeec460a5c0a60ee1406cc28469",
+    "runId": 49679276386,
+    "runUrl": "https://github.com/SuperDimensionalSpaceFortress/MLV-App/actions/runs/49679276386",
+    "canonicalActualSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3"
+  },
+  "equivalence": {
+    "knownGoodAndHostedActualByteIdentical": true,
+    "semanticDeltaCount": 0,
+    "updatedGoldenCanonicalSha256": "24918161ae439a2d87b552dbb2510a5266241403ebd8b6b1e75d73453c8067f3"
+  },
+  "scope": {
+    "productSourceChanged": true,
+    "runtimeBehaviorChanged": true,
+    "providerAuthority": false,
+    "automaticLaunchGate": "CLOSED",
+    "reblessAuthority": false,
+    "humanBeforeAfterReviewRequired": true
+  }
+}

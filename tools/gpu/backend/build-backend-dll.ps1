@@ -23,10 +23,13 @@ param(
     [string[]]$CudaArchitectures = @(),
     [switch]$RunGlTexture,
     [string]$CudaRoot = '',
-    [switch]$SkipHarness
+    [switch]$SkipHarness,
+    [string]$SourceSha = '',
+    [int]$SourceDirty = 0
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Dir) { $Dir = 'G:\Temp\mlv-gpu-profile\backend' }
+if ($SourceSha -and $SourceSha -notmatch '^[0-9a-fA-F]{40}$') { throw "Invalid -SourceSha: $SourceSha" }
 
 $src     = Join-Path $Dir 'igpu_recon_cuda.cu'
 $dll     = Join-Path $Dir 'igpu_recon_cuda.dll'
@@ -199,6 +202,45 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
 # from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
 # expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
+# adversary A6 (r1): the git exit codes below are read explicitly, so an inherited
+# $PSNativeCommandUseErrorActionPreference=$true must not turn a failed git status into a throw.
+$PSNativeCommandUseErrorActionPreference = $false
+$stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
+$gitHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
+$gitRc = $LASTEXITCODE
+$gitDirty = 0
+$gitDirtyText = '0'
+if ($gitHead -and $gitRc -eq 0) {
+    # Grok G4 (PR 1098): a git status that fails is dirty-UNKNOWN, never clean. It stamps dirty=1 and
+    # refuses a -SourceDirty 0 claim exactly as a dirty tree does.
+    $gitStatus = @(& git -C $stampRepo status --porcelain -z 2>$null)
+    $gitStatusRc = $LASTEXITCODE
+    if ($gitStatusRc -ne 0) {
+        Write-Warning "git status --porcelain -z failed (exit $gitStatusRc) in ${stampRepo}: dirty state unknown, stamping dirty=1"
+        $gitDirty = 1
+        $gitDirtyText = "unknown (git status exit $gitStatusRc)"
+    } elseif ($gitStatus | Where-Object { $_ }) {
+        $gitDirty = 1
+        $gitDirtyText = '1'
+    }
+}
+if ($gitHead -and $gitRc -eq 0) {
+    if ($SourceSha -and $SourceSha.ToLowerInvariant() -ne $gitHead.ToLowerInvariant()) {
+        throw "-SourceSha ($SourceSha) mismatches git HEAD ($gitHead) in $stampRepo"
+    }
+    if ($PSBoundParameters.ContainsKey('SourceDirty') -and (($SourceDirty -ne 0) -ne ($gitDirty -ne 0))) {
+        throw "-SourceDirty ($SourceDirty) mismatches git dirty state ($gitDirtyText) in $stampRepo"
+    }
+    $stampHead = $gitHead.ToLowerInvariant()
+    $stampDirty = $gitDirty
+} elseif ($SourceSha) {
+    $stampHead = $SourceSha.ToLowerInvariant()
+    $stampDirty = if ($SourceDirty -ne 0) { 1 } else { 0 }
+} else {
+    $stampHead = 'unknown'
+    $stampDirty = 0
+}
+
 $hitId = [guid]::NewGuid().ToString('N')
 @(
     '@echo off',
@@ -230,7 +272,7 @@ $hitId = [guid]::NewGuid().ToString('N')
     "`"$nvcc`" $archArgLine -O3 --fmad=false -shared -allow-unsupported-compiler -Xcompiler `"/MD`" -Xlinker `"/DEF:$def`" -I `"$Dir`" -I `"$gpuRoot`" `"$src`" -o `"$dll`"",
     'if errorlevel 1 exit /b 11',
     'echo === building dll_test.exe (cl, LoadLibrary harness, no CUDA link) ===',
-    "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" opengl32.lib user32.lib gdi32.lib",
+    "cl /nologo /EHsc /O2 /I `"$Dir`" /I `"$gpuRoot`" `"$testsrc`" /Fe:`"$testexe`" /Fo:`"$Dir\dll_test.obj`" /DMLVAPP_BUILD_SHA=$stampHead /DMLVAPP_BUILD_DIRTY=$stampDirty opengl32.lib user32.lib gdi32.lib",
     'if errorlevel 1 exit /b 12',
     'exit /b 0'
 ) | Set-Content -Encoding ASCII $cmdFile
