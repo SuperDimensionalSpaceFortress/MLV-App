@@ -589,8 +589,8 @@ class AppWiringContractTests(unittest.TestCase):
         # for its answer at most the bound, in fact
         # r8 (adversary fc79fa4d pass-2 A15): the worker's read runs on the session's own start and bound
         worker = finish.index("std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {")
-        call = finish.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, "
-                            "backendInfoStartedAtNs,")
+        call = finish.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, &answer->answeredAtNs, "
+                            "answer->gate,")
         # r13: a heap handle passed to detachOrKeep (a temporary's throwing detach was std::terminate)
         detach = finish.index("(void)detachOrKeep( worker );")
         # r6 (A17): the wait is on an absolute deadline; r13: through the steady poll only (test_r13_*)
@@ -1192,11 +1192,11 @@ class AppWiringContractTests(unittest.TestCase):
         finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
         thread = finish.index("std::thread(")
         lam = finish[thread:finish.index("(void)detachOrKeep( worker );", thread)]
-        call = lam.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, "
-                         "backendInfoStartedAtNs,")
+        call = lam.index("answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, &answer->answeredAtNs, "
+                         "answer->gate,")
         self.assertEqual(" ".join(lam[call:lam.index(";", call) + 1].split()),
-                         "answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, "
-                         "backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs );")
+                         "answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, &answer->answeredAtNs, "
+                         "answer->gate, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs );")
         self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin(", finish)   # only through the swept loop
         self.assertNotIn("backendInfoMutexWaitMs )", lam)   # no relative allowance that starts when the worker runs
         # r11: the worker runs the header's loop (the one both console sweeps drive), with the production clock,
@@ -1206,18 +1206,22 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertNotIn("for( ;; )", body)
         self.assertIn("return preview_evidence::readBackendInfoInTime(\n        gate, startedAtNs, mutexWaitNs, boundNs,",
                       body)
-        self.assertIn("std::chrono::steady_clock::now().time_since_epoch()", body)
-        self.assertIn("[info]() { return llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) != 0; }", body)
+        self.assertIn("[]() { return previewEvidenceSteadyNowNs(); }", body)
+        self.assertIn("std::chrono::steady_clock::now().time_since_epoch()",
+                      _function_body(self.MAIN, "static std::int64_t previewEvidenceSteadyNowNs()"))
+        # r17 (3f565770 A1): the backend call takes the mutex only if free and runs mayEnter under it
+        self.assertIn("[info, answeredAtNs]( auto mayEnter ) {   // the mutex only if free", body)
         self.assertIn("[]() { return llrpGpuPlaybackReconWedged() != 0; }", body)
         self.assertIn("std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );", body)
-        self.assertEqual(body.count("llrpGpuPlaybackReconGetBackendInfoWithin("), 1)
+        self.assertEqual(body.count("llrpGpuPlaybackReconGetBackendInfoGated("), 1)
+        self.assertEqual(body.count("llrpGpuPlaybackReconGetBackendInfoWithin("), 0)
         loop = _function_body(self.DEADLINE, "int readBackendInfoInTime( BackendInfoEntryGate &gate,")
         loop = loop[loop.index("for( ;; )"):]
         self.assertIn("if( !backendInfoWorkerMayTry( now(), startedAtNs, mutexWaitNs, boundNs ) )\n"
                       "            return 0;", loop)
-        self.assertLess(loop.index("backendInfoWorkerMayTry("), loop.index("tryBackend()"))
+        self.assertLess(loop.index("backendInfoWorkerMayTry("), loop.index("tryBackend( mayEnter )"))
         self.assertIn("if( wedged() ) return 0;", loop)
-        self.assertEqual(loop.count("tryBackend()"), 1)
+        self.assertEqual(loop.count("tryBackend("), 1)
         self.assertLess(self.MAIN.index("static int previewEvidenceReadBackendInfoInTime("),
                         self.MAIN.index("bool MainWindow::finishPreviewEvidenceSession()"))
         # the times it checks are the session's own: the start taken before the thread, the same bound the GUI waits on
@@ -1244,6 +1248,53 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("LUNA_A15 entered=0", out)
         self.assertIn("LIVENESS_OK", out)
 
+    # r17 (adversary 3f565770 A1): the claim-to-call pause was exempt from STRICT. A worker that claimed at 399 ms, paused
+    # 102 ms and found the mutex free at 501 ms entered the backend (its try-lock ran the deferred releases) after the
+    # session end revoked and wedged at 500 ms. The entry decision is now re-made under the backend mutex, before any
+    # deferred release: the bound and the claim are read again there (llrpGpuPlaybackReconGetBackendInfoGated).
+    def test_r17_a1_no_backend_entry_after_the_revoke_even_with_a_pause_after_the_claim(self):
+        out = self._a15_sweep(name="preview_evidence_worker_pause_sweep")
+        self.assertIn("SOL_A1 entered=0", out)
+        self.assertIn("unaccounted=0 strict_failures=0", out)
+        self.assertIn("PAUSE_SWEEP_OK", out)
+
+    def test_r17_a1_the_entry_check_runs_under_the_backend_mutex_before_the_deferred_releases(self):
+        llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
+        sig = ("int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,\n"
+               "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,\n"
+               "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)\n{")
+        self.assertEqual(llrawproc.count(sig), 2)   # the GPU loader build and the build without it
+        body = llrawproc[llrawproc.index(sig):]
+        body = body[:body.index("\n}\n")]
+        lock = body.index("if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;")
+        check = body.index("if(llrpGpuPlaybackReconWedged() || !may_enter || !may_enter(ctx))")
+        drain = body.index("llrawproc_gpu_recon_drain_deferred_releases_locked();")
+        fill = body.index("llrawproc_gpu_recon_fill_backend_info(info);")
+        stamp = body.index("if(answered) answered(ctx);")
+        unlock = body.rindex("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);")
+        self.assertLess(lock, check)
+        self.assertLess(check, drain)
+        self.assertLess(drain, fill)
+        self.assertLess(fill, stamp)
+        self.assertLess(stamp, unlock)
+        self.assertNotIn("pthread_mutex_lock(", body)
+        self.assertNotIn("Sleep(", body)
+        self.assertIn("#define PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_UNDER_LOCK 1", self.DEADLINE)
+        reader = _function_body(self.MAIN, "static int previewEvidenceReadBackendInfoInTime(")
+        self.assertIn("llrpGpuPlaybackReconGetBackendInfoGated(", reader)
+        self.assertNotIn("llrpGpuPlaybackReconGetBackendInfoWithin(", reader)
+
+    # r17 (adversary 57fe0914 A2): the answer was stamped after gate.release() and the wrapper's return, so a worker
+    # descheduled there turned a read that returned at 498 ms into a 501 ms stamp and a late verdict. The stamp is now
+    # taken under the backend mutex, right after the info is filled, by the backend's own answered callback.
+    def test_r17_57fe0914_a2_the_answer_is_stamped_under_the_mutex_when_the_read_returns(self):
+        reader = _function_body(self.MAIN, "static int previewEvidenceReadBackendInfoInTime(")
+        self.assertIn("*static_cast<Ctx *>( c )->answeredAtNs = previewEvidenceSteadyNowNs();", reader)
+        finish = _function_body(self.MAIN, "bool MainWindow::finishPreviewEvidenceSession(")
+        worker = finish[finish.index("std::thread *worker = new std::thread("):finish.index("backendInfoStarted = true;")]
+        self.assertIn("&answer->answeredAtNs", worker)
+        self.assertIn("if( !answer->read ) answer->answeredAtNs = previewEvidenceSteadyNowNs();", worker)
+
     def test_r11_a15_the_r8_loop_enters_the_backend_after_the_bound_under_a_pause(self):
         out = self._a15_sweep("--old", name="preview_evidence_worker_pause_sweep")
         self.assertIn("PAUSE_SWEEP_RED", out)
@@ -1253,7 +1304,7 @@ class AppWiringContractTests(unittest.TestCase):
         loop = _function_body(self.DEADLINE, "int readBackendInfoInTime( BackendInfoEntryGate &gate,")
         check = loop.index("backendInfoWorkerMayTry(")
         claim = loop.index("if( !gate.claim() )")
-        call = loop.index("const bool answered = tryBackend();")
+        call = loop.index("const bool answered = tryBackend( mayEnter );")
         release = loop.index("gate.release();")
         self.assertLess(check, claim)
         self.assertLess(claim, call)
@@ -1325,8 +1376,8 @@ class AppWiringContractTests(unittest.TestCase):
         call = main[main.index("preview_evidence::waitBackendInfoAnswer("):]
         call = call[:call.index("backendInfoDeadline )") + len("backendInfoDeadline )")]
         store = "answer->finished.store( true, std::memory_order_release );"
-        stamp_line = ("answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(\n"
-                      "                std::chrono::steady_clock::now().time_since_epoch() ).count();")
+        # r17 (57fe0914 A2): a read is stamped under the backend mutex; the worker stamps only a loop with no read
+        stamp_line = "if( !answer->read ) answer->answeredAtNs = previewEvidenceSteadyNowNs();"
         late = "return answeredAt() <= deadline ? BackendInfoWait::AnsweredInTime : BackendInfoWait::AnsweredLate;"
         self.assertIn(stamp_line, main)
         mutants = {

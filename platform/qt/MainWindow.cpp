@@ -11657,16 +11657,32 @@ static QString previewEvidenceClipHeaderRefusal( const QString &clipPath, int di
 // the session end revokes at its bound, so a worker the session end gave up on never enters the backend. The loop is
 // preview_evidence::readBackendInfoInTime (PreviewEvidenceDeadline.h), which tests/console/preview_evidence_worker_pause_sweep.cpp
 // drives with a fake clock and a pause at each step (preview_evidence_worker_start_sweep.cpp sweeps its bound check).
-static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo_t *info,
+static std::int64_t previewEvidenceSteadyNowNs()
+{
+    return static_cast<std::int64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch() ).count() );
+}
+
+// r17 (adversary 3f565770 A1): the backend call is llrpGpuPlaybackReconGetBackendInfoGated, which runs the loop's mayEnter
+// (the bound read again, the claim still standing) while it holds the mutex and before any deferred release, so a worker
+// paused between its claim and the call never enters after the session end's revoke. 57fe0914 A2: answeredAtNs is
+// stamped by the same call under the mutex right after the info is filled, the instant the read returned, never after
+// the gate release and the wrapper's return (a deschedule there made a 498 ms read look like a 501 ms one).
+static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo_t *info, std::int64_t *answeredAtNs,
                                                  preview_evidence::BackendInfoEntryGate &gate, std::int64_t startedAtNs,
                                                  std::int64_t mutexWaitNs, std::int64_t boundNs )
 {
     memset( info, 0, sizeof( *info ) );
     return preview_evidence::readBackendInfoInTime(
         gate, startedAtNs, mutexWaitNs, boundNs,
-        []() { return static_cast<std::int64_t>( std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch() ).count() ); },
-        [info]() { return llrpGpuPlaybackReconGetBackendInfoWithin( info, 0 ) != 0; },   // the mutex only if free
+        []() { return previewEvidenceSteadyNowNs(); },
+        [info, answeredAtNs]( auto mayEnter ) {   // the mutex only if free
+            struct Ctx { decltype( mayEnter ) *mayEnter; std::int64_t *answeredAtNs; } ctx{ &mayEnter, answeredAtNs };
+            return llrpGpuPlaybackReconGetBackendInfoGated(
+                info,
+                []( void *c ) -> int { return ( *static_cast<Ctx *>( c )->mayEnter )() ? 1 : 0; },
+                []( void *c ) { *static_cast<Ctx *>( c )->answeredAtNs = previewEvidenceSteadyNowNs(); },
+                &ctx ) != 0; },
         []() { return llrpGpuPlaybackReconWedged() != 0; },
         []() { std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) ); } );
 }
@@ -11776,10 +11792,11 @@ bool MainWindow::finishPreviewEvidenceSession()
     try
     {
         std::thread *worker = new std::thread( [answer, backendInfoStartedAtNs, backendInfoMutexWaitNs, backendInfoBoundNs]() {
-            answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, answer->gate, backendInfoStartedAtNs,
-                                                                 backendInfoMutexWaitNs, backendInfoBoundNs );
-            answer->answeredAtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch() ).count();
+            answer->read = previewEvidenceReadBackendInfoInTime( &answer->info, &answer->answeredAtNs, answer->gate,
+                                                                 backendInfoStartedAtNs, backendInfoMutexWaitNs,
+                                                                 backendInfoBoundNs );
+            // r17 (57fe0914 A2): a read is stamped under the backend mutex when it returned; no read, when the loop ended
+            if( !answer->read ) answer->answeredAtNs = previewEvidenceSteadyNowNs();
             answer->finished.store( true, std::memory_order_release );
         } );
         backendInfoStarted = true;

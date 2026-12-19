@@ -1566,6 +1566,9 @@ const QStringList & nonEmittingUnlockBodies()
     static const QStringList bodies = {
         QStringLiteral("llrpGpuPlaybackReconGetBackendInfo"),
         QStringLiteral("llrpGpuPlaybackReconGetBackendInfoWithin"),
+        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17: same shape as ...Within (a try-lock, the deferred drain, the info
+        // fill), plus a caller check before the drain and a caller stamp after the fill; nothing captured or emitted.
+        QStringLiteral("llrpGpuPlaybackReconGetBackendInfoGated"),
         QStringLiteral("llrpInstallFakeGpuPlaybackReconBackendForTesting"),
         QStringLiteral("llrpFakeGpuBackendFailCreateForTesting"),
         QStringLiteral("llrpHoldGpuReconBackendMutexForTesting"),

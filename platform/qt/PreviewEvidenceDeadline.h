@@ -81,6 +81,9 @@ public:
         if( !m_state.compare_exchange_strong( expected, kOpen, std::memory_order_acq_rel ) )
             m_state.store( kRevoked, std::memory_order_release );
     }
+    // r17 (adversary 3f565770 A1): the worker, under the backend mutex and before any deferred release: true only while
+    // its own claim still stands (no revoke has come since it claimed).
+    bool holdsClaim() const noexcept { return m_state.load( std::memory_order_acquire ) == kClaimed; }
     // The session end, when its bound passed with no answer. From here on the worker makes no backend call.
     BackendInfoEntry revoke() noexcept
     {
@@ -103,6 +106,14 @@ private:
 // The session-end backend-info worker's loop (finishPreviewEvidenceSession's detached thread). Each iteration: the bound
 // check, then the claim, then one backend call that takes the mutex only if it is free (tryBackend), then the release.
 // 1 when tryBackend answered, 0 otherwise. now() is steady-clock ns; tick() is the wait before the next try.
+// r17 (adversary 3f565770 A1): a pause between the claim and the call let a worker take a free mutex after the session
+// end revoked (claimed at 399 ms, resumed at 501 ms), and the backend's try-lock ran the deferred releases with no second
+// look. tryBackend now receives mayEnter, which the backend runs once it HOLDS the mutex and before any deferred release
+// (llrpGpuPlaybackReconGetBackendInfoGated): the bound is read again and the claim must still stand. A revoke after that
+// check finds the claim and reports InBackend, a read that entered within the bound; before it, the worker lets the
+// mutex go untouched. tests/console/preview_evidence_worker_pause_sweep.cpp no longer exempts that pause.
+#define PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_UNDER_LOCK 1
+
 template <class Now, class TryBackend, class Wedged, class Tick>
 int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs, std::int64_t mutexWaitNs,
                            std::int64_t boundNs, Now now, TryBackend tryBackend, Wedged wedged, Tick tick )
@@ -113,7 +124,11 @@ int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs,
             return 0;   // no backend work after the allowance or the bound
         if( !gate.claim() )
             return 0;   // the session end gave up first: never enters the backend
-        const bool answered = tryBackend();
+        // under the backend mutex: the clock first (it may be late), the claim last (a revoke during the read is seen)
+        const auto mayEnter = [&]() {
+            return backendInfoWorkerMayTry( now(), startedAtNs, mutexWaitNs, boundNs ) && gate.holdsClaim();
+        };
+        const bool answered = tryBackend( mayEnter );
         gate.release();
         if( answered ) return 1;
         if( wedged() ) return 0;

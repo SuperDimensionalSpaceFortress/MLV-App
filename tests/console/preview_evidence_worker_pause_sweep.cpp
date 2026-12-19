@@ -19,6 +19,11 @@
 // end latches as wedged). STRICT: with no pause B, the worker never enters after the session end at all (luna's repro:
 // the bound check passes, the worker is descheduled across the bound, then it would call the backend).
 // Liveness: a worker that starts inside both limits with the mutex free and no pause enters at once.
+// r17 (adversary 3f565770 A1): STRICT no longer exempts pause B. The worker claimed at 399 ms, paused 102 ms, and then
+// took a free mutex at 501 ms, after the session end revoked at 500 ms; the backend's try-lock ran the deferred releases
+// without a second look. With PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_UNDER_LOCK the backend call is handed a mayEnter check
+// it runs once it holds the mutex and before any deferred release (llrpGpuPlaybackReconGetBackendInfoGated): the bound
+// and the claim are re-read there, so after the session end's revoke no pause anywhere lets the worker enter.
 
 #include "../../platform/qt/PreviewEvidenceDeadline.h"
 
@@ -63,6 +68,17 @@ public:
             advanceBy( m_c.pauseGuard );   // pause A: the check below is made on `read`, the claim after the pause
             return origin + read * ms;
         };
+#ifdef PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_UNDER_LOCK
+        // r17: the mutex is taken first; mayEnter runs under it, before the deferred releases (ENTER)
+        auto tryBackend = [&]( auto mayEnter ) {
+            advanceBy( m_c.pauseEntry );   // pause B: claimed, not yet in the backend
+            if( m_c.freeAt == kNever || m_now < m_c.freeAt ) return false;
+            if( !mayEnter() ) return false;   // held the free mutex, refused: it is let go with no deferred release run
+            enter();
+            advanceBy( m_c.drain );
+            return true;
+        };
+#else
         auto tryBackend = [&]() {
             advanceBy( m_c.pauseEntry );   // pause B: claimed, not yet in the backend
             if( m_c.freeAt == kNever || m_now < m_c.freeAt ) return false;
@@ -70,6 +86,7 @@ public:
             advanceBy( m_c.drain );
             return true;
         };
+#endif
         auto wedged = [&]() { return m_wedged; };
         auto tick = [&]() { advanceBy( m_c.step ); };
         if( m_old ) m_out.read = r8Loop( origin, now, tryBackend, wedged, tick );
@@ -89,7 +106,11 @@ private:
             const std::int64_t nowNs = now();
             if( !preview_evidence::backendInfoWorkerMayTry( nowNs, origin, m_c.mutexWait * ms, m_c.bound * ms ) )
                 return 0;
+#ifdef PREVIEW_EVIDENCE_BACKEND_INFO_ENTRY_UNDER_LOCK
+            if( tryBackend( []() { return true; } ) ) return 1;   // d44c2803's call: no check under the mutex
+#else
             if( tryBackend() ) return 1;
+#endif
             if( wedged() ) return 0;
             tick();
         }
@@ -202,7 +223,8 @@ int main( int argc, char **argv )
         ++points;
         const Case c{ l.bound, l.mutexWait, start, freeAt, step, pauseGuard, pauseEntry, drain, guiLate };
         const Outcome o = simulate( oldRule, c );
-        const bool strictRed = pauseEntry == 0 && o.entriesAfterEnd > 0;
+        // r17 (adversary 3f565770 A1): pause B is no longer exempt (it was `pauseEntry == 0 &&` here)
+        const bool strictRed = o.entriesAfterEnd > 0;
         if( ( o.unaccounted > 0 || strictRed ) && unaccounted + strictFailures < 10 )
             std::printf( "PAUSE_FAIL bound_ms=%lld mutex_wait_ms=%lld start_ms=%lld free_at_ms=%lld step_ms=%lld "
                          "pause_guard_ms=%lld pause_entry_ms=%lld drain_ms=%lld gui_late_ms=%lld entered_at_ms=%lld "
@@ -223,6 +245,13 @@ int main( int argc, char **argv )
     if( luna.firstEntry != kNever )
         std::printf( "LUNA_A15 entered=1 at_ms=%lld after_end=%ld\n", (long long)luna.firstEntry, luna.entriesAfterEnd );
     else std::printf( "LUNA_A15 entered=0\n" );
+    // r17: adversary 3f565770 A1's input: bound 500, allowance 400; the claim at 399 ms, a 102 ms pause before the call,
+    // the session end revokes and wedges at 500 ms, the mutex is free when the worker resumes at 501 ms
+    const Outcome a1 = simulate( oldRule, Case{ 500, 400, 399, 0, 1, 0, 102, 0, 0 } );
+    if( a1.firstEntry != kNever )
+        std::printf( "SOL_A1 entered=1 at_ms=%lld after_end=%ld\n", (long long)a1.firstEntry, a1.entriesAfterEnd );
+    else std::printf( "SOL_A1 entered=0\n" );
+    if( a1.entriesAfterEnd > 0 ) ++strictFailures;
     std::printf( "%s\n", livenessFailures ? "LIVENESS_RED" : "LIVENESS_OK" );
     const bool red = unaccounted || strictFailures || livenessFailures;
     std::printf( "%s points=%ld unaccounted=%ld strict_failures=%ld in_flight_accounted=%ld liveness_failures=%ld\n",
