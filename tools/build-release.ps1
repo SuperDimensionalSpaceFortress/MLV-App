@@ -184,8 +184,8 @@ public static class MLVBuildReleaseFinalPath {
     private static T RunBoundedIo<T>(int timeoutMs, out bool timedOut, Func<Func<bool>, T> work) where T : class {
         timedOut = false;
         int waitMs = Math.Max(1, timeoutMs);
-        DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
-        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        if (sw.ElapsedMilliseconds >= waitMs) { timedOut = true; return null; }
         int state = 0; // 0=running, 1=worker_committed, 2=caller_timed_out
         T result = null;
         Exception error = null;
@@ -201,11 +201,11 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 threadHandle = dup;
                 handleReady.Set();
-                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || DateTime.UtcNow >= deadlineUtc;
+                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || sw.ElapsedMilliseconds >= waitMs;
                 if (!expired()) {
                     T r = work(expired);
                     result = r;
-                    if (DateTime.UtcNow >= deadlineUtc || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
+                    if (sw.ElapsedMilliseconds >= waitMs || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
                         result = null;
                         var disp = r as IDisposable;
                         if (disp != null) { try { disp.Dispose(); } catch {} }
