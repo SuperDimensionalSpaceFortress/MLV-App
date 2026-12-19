@@ -480,7 +480,11 @@ function Get-PhysicalPath([string]$Path) {
     # r10 (adversary r9 A1): the path the file system opens for $Path, every junction, symlink, subst and 8.3 spelling resolved (GetFinalPathNameByHandle), so two spellings
     # of one file compare equal. THE one resolver of every comparison below. Throws when the path cannot be opened (the caller refuses: an unknown location is not a safe one).
     if (-not ('VenueLeaseBatchFinalPath' -as [type])) {
-        Add-Type -TypeDefinition @'
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r11 (adversary-014fc339.json A1, A2 siblings): this body also runs in the claim-guard worker's runspace, and the script can be
+        # called in-process (& script). So the compile binds no ambient Add-Type default (an empty $PSDefaultParameterValues of this function's own; PassThru put the type
+        # objects in this function's output), and a TYPE_ALREADY_EXISTS from a concurrent compile in another runspace is no failure: only a type still missing is.
+        $PSDefaultParameterValues = @{}
+        try { $null = Add-Type -ErrorAction Stop -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -568,6 +572,7 @@ public static class VenueLeaseBatchFinalPath {
     }
 }
 '@
+        } catch { if (-not ('VenueLeaseBatchFinalPath' -as [type])) { throw } }
     }
     [VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))
 }

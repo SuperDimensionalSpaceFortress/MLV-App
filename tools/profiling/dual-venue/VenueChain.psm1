@@ -828,9 +828,22 @@ public static class VenueGateLogReaderR10 {
 }
 '@
 function Get-VenueGateLogReaderType {
+    # The one [type] VenueGateLogReaderR10, compiled on first use; throws when it cannot be had. r11 (adversary-014fc339.json A1, A2): the compile is robust to the process
+    # it runs in.
+    #   A2: it binds no ambient Add-Type default. A caller's $PSDefaultParameterValues in this module's scope (Add-Type:PassThru made this helper return the type objects
+    #   too, Add-Type:OutputAssembly wrote a DLL and loaded nothing) is shadowed by an empty one in this function's own scope, and Add-Type's output is discarded.
+    #   A1: two runspaces of one process can both miss the type and both compile it; the second Add-Type then reports TYPE_ALREADY_EXISTS although the type is loaded.
+    #   Whatever an Add-Type reports, the type is looked up again, and only a type that is still missing is a failure.
+    $ErrorActionPreference = 'Stop'
     $t = $script:GateLogReaderTypeName -as [type]
-    if ($null -eq $t) { Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop; $t = $script:GateLogReaderTypeName -as [type] }
-    $t
+    if ($null -ne $t) { return $t }
+    $PSDefaultParameterValues = @{}
+    $failure = $null
+    try { $null = Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop } catch { $failure = $_ }
+    $t = $script:GateLogReaderTypeName -as [type]
+    if ($null -ne $t) { return $t }
+    if ($null -ne $failure) { throw $failure }
+    throw "the gate log reader type $($script:GateLogReaderTypeName) did not load"
 }
 
 function ConvertFrom-VenueGateLog {
@@ -858,16 +871,23 @@ function ConvertFrom-VenueGateLog {
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
     $records = [System.Collections.Generic.List[object]]::new()
+    $t = $null
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
         $lines = $null; $whole = $false; $enc = $null
+        if ($null -eq $t) {
+            # r11 (adversary-014fc339.json A1): the reader type is had once per call, at the first log there is, OUTSIDE the read's catch: a type that cannot be had is no
+            # read failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). A reader that cannot be built reads no log, so
+            # the call ends with a terminating error whatever the error preference.
+            try { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }
+        }
         try {
             # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
             # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
             # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
             # the base). A failed read has released its handle before the catch routes the error. The encoding is the one that same reader decoded the lines in, so it
             # belongs to the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
-            $t = Get-VenueGateLogReaderType
+            # r11: $t, the reader type, was had above, outside this catch (adversary-014fc339.json A1).
             $lines = $t::ReadAllLines($p, [ref]$enc)
             $whole = $true
         } catch { $PSCmdlet.WriteError($_) }
