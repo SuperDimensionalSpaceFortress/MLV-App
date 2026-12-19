@@ -272,7 +272,47 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                spliceLookupWork = 0L
                                # r17 (sol r17 pass 1 A2): nodes an upward or receiver walk reads (the engine-flow, S2, carrier-flow and
                                # member-receiver walks), each answered from a per-node memo.
-                               flowWalkWork = 0L }
+                               flowWalkWork = 0L
+                               # r18 (sol r17 pass 3 A2): modules and names the module-replacement check reads (each name's first replacing
+                               # module is found once per run); A3: attributed wrapper links an attributed-chain walk reads (each chain end
+                               # memoized per node).
+                               moduleReplacementWork = 0L; attrChainWork = 0L }
+# r18 (sol r17 pass 3 A3): the ends of each attributed chain ([scriptblock][scriptblock]$b, [ValidateNotNull()][string]$x), per node.
+$script:attributedInnerMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+$script:attributedOuterParentMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Get-AttributedInner($Ast) {
+    # What $Ast wraps once every type conversion and attribute is stripped ($Ast itself when it is no AttributedExpressionAst). r18 (sol
+    # r17 pass 3 A3): every wrapper of a chain maps to the same end, memoized per node, so n stacked wrappers that each ask cost n links,
+    # not the n(n+1)/2 a walk down from each read.
+    $path = [System.Collections.Generic.List[object]]::new()
+    $current = $Ast
+    while ($current -is [System.Management.Automation.Language.AttributedExpressionAst]) {
+        $known = $null
+        if ($script:attributedInnerMemo.TryGetValue($current, [ref]$known)) { $current = $known; break }
+        $script:scanCost.attrChainWork++
+        $path.Add($current)
+        $current = $current.Child
+    }
+    foreach ($wrapper in $path) { $script:attributedInnerMemo[$wrapper] = $current }
+    return $current
+}
+
+function Get-AttributedOuterParent($Ast) {
+    # The first ancestor of $Ast that is no AttributedExpressionAst (the assignment or expression an attributed chain sits in). r18 (sol r17
+    # pass 3 A3): memoized per wrapper, as Get-AttributedInner is.
+    $path = [System.Collections.Generic.List[object]]::new()
+    $parent = $Ast.Parent
+    while ($parent -is [System.Management.Automation.Language.AttributedExpressionAst]) {
+        $known = $null
+        if ($script:attributedOuterParentMemo.TryGetValue($parent, [ref]$known)) { $parent = $known; break }
+        $script:scanCost.attrChainWork++
+        $path.Add($parent)
+        $parent = $parent.Parent
+    }
+    foreach ($wrapper in $path) { $script:attributedOuterParentMemo[$wrapper] = $parent }
+    return $parent
+}
 $script:childPositions = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 
 function Get-ChildPosition($List, $Node) {
@@ -867,9 +907,8 @@ function Get-AssignmentTarget($Left) {
     # What an assignment writes to, with EVERY type conversion and attribute stripped: `[object][string]$x = ...` and
     # `[ValidateNotNull()][string]$x = ...` nest one wrapper per bracket, and each one is an AttributedExpressionAst (a
     # ConvertExpressionAst is the kind that carries a type). Stripping only the outermost leaves the next wrapper in place, and the
-    # target then looks like something that is not a variable.
-    while ($Left -is [System.Management.Automation.Language.AttributedExpressionAst]) { $Left = $Left.Child }
-    return $Left
+    # target then looks like something that is not a variable. r18 (sol r17 pass 3 A3 sibling): through the per-node chain memo.
+    return (Get-AttributedInner $Left)
 }
 
 function Get-AssignmentConversionTypes($Left) {
@@ -1086,6 +1125,9 @@ $script:aliasContexts = [System.Collections.Generic.Dictionary[object, object]]:
 # r11 (sol r10 pass 11 A11, pass 12 A6): the most names one alias resolution (Resolve-CommandNames) may reach; past it they are unreadable.
 $script:aliasClosureLimit = 32
 $script:aliasClosureOverflow = $false
+# r18 (sol r17 pass 3 A1): the most distinct imported alias targets (Get-ImportedAliasesUnanswered: no -ModulePath function or session
+# command answers them) one tree re-checks against its own functions; past it that tree's aliases are unreadable (fail closed).
+$script:importedUnansweredLimit = 32
 # r11 pass 13 A5: the most infix wildcard patterns (Get-RouteBucketNodes) one name's route proof may read; past it the route is unreadable.
 # r12 pass 14 A3: the head and tail wildcard patterns count toward it too.
 $script:routeInfixLimit = 64
@@ -1787,7 +1829,19 @@ function Get-AliasContext($Root, [switch]$Imported) {
         $targetSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($list in $ownMap.Values) { foreach ($target in @($list)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
         foreach ($target in @($context.wildcard)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } }
-        if ($context.map -isnot [hashtable]) { foreach ($target in (Get-ImportedAliasesUnanswered)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
+        if ($context.map -isnot [hashtable]) {
+            # r18 (sol r17 pass 3 A1): the unanswered imported targets are a fixed list for the run, and each one is re-checked in every
+            # tree that reads the imported map (n two-level chains A<i> -> U<i> -> Resolve-LaneLocal left n+1 of them for each of n
+            # trees). A tree re-checks at most $script:importedUnansweredLimit of them; a list past it makes the tree's aliases unreadable,
+            # judged in one step, so the work per tree is bounded whatever the modules define.
+            $importedUnanswered = Get-ImportedAliasesUnanswered
+            $script:scanCost.aliasWork++
+            if ($importedUnanswered.Count -gt $script:importedUnansweredLimit) {
+                $context.problem = "more than $($script:importedUnansweredLimit) targets of -ModulePath module aliases that no module function or session command answers (the scan does not re-check them in every file)"
+            }
+            else { foreach ($target in $importedUnanswered) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
+        }
+        if ($context.problem) { $targets.Clear() }
         foreach ($target in $targets) {
             $script:scanCost.aliasWork++
             $script:aliasClosureOverflow = $false
@@ -3906,8 +3960,8 @@ function Test-EngineDriveOperand($Ast, $Root) {
 
 function Test-AssignmentTargetNode($Node) {
     # True when $Node is what an assignment writes (`${function:X} = ...`), not a read.
-    $p = $Node.Parent
-    while ($p -is [System.Management.Automation.Language.AttributedExpressionAst]) { $p = $p.Parent }
+    # r18 (sol r17 pass 3 A3 sibling): through the per-node chain memo.
+    $p = Get-AttributedOuterParent $Node
     return ($p -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals((Get-AssignmentTarget $p.Left), $Node))
 }
 
@@ -4047,10 +4101,10 @@ function Get-EngineRuntimeSite($Node, $Root) {
     $castChild = if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst]) { Get-GroupedOperand $Node.Child } else { $null }
     if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Node.Type.TypeName.FullName -match $script:engineScriptBlockTypePattern -and
         $castChild -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
-        $inner = $Node
-        while ($inner -is [System.Management.Automation.Language.AttributedExpressionAst]) { $inner = $inner.Child }
-        $parent = $Node.Parent
-        while ($parent -is [System.Management.Automation.Language.AttributedExpressionAst]) { $parent = $parent.Parent }
+        # r18 (sol r17 pass 3 A3): n stacked conversions each walked down to the variable, up to the assignment and down the left-hand
+        # chain again (n x n wrapper links before the typed-store memo); each chain end is now read from a per-node memo.
+        $inner = Get-AttributedInner $Node
+        $parent = Get-AttributedOuterParent $Node
         $isTarget = $parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals((Get-AssignmentTarget $parent.Left), $inner)
         if (-not $isTarget) { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
         # r5 (pass 7 A5): a typed target converts EVERY value later stored in it (`[scriptblock]$b = 'Write-Output 7'`, or a second plain
@@ -5430,6 +5484,26 @@ function Get-ModuleReplacementForName([string]$ModuleKey, $ModuleAst, [string]$N
     return $answer
 }
 
+$script:firstModuleReplacement = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$script:firstModuleReplacementKeys = $null
+
+function Get-FirstModuleReplacement([string]$Name) {
+    # r18 (sol r17 pass 3 A2): the first -ModulePath module, in module order, whose top level replaces $Name (Get-ModuleReplacementForName):
+    # @{ index; key; candidate }, or $null; each name walks the modules once per run (the module list is fixed once the modules are read).
+    $known = $null
+    if ($script:firstModuleReplacement.TryGetValue($Name, [ref]$known)) { return $known }
+    if ($null -eq $script:firstModuleReplacementKeys) { $script:firstModuleReplacementKeys = [string[]]@($moduleAsts.PSBase.Keys) }
+    $found = $null
+    for ($i = 0; $i -lt $script:firstModuleReplacementKeys.Count; $i++) {
+        $script:scanCost.moduleReplacementWork++
+        $moduleKey = $script:firstModuleReplacementKeys[$i]
+        $candidate = Get-ModuleReplacementForName $moduleKey $moduleAsts[$moduleKey] $Name
+        if ($null -ne $candidate) { $found = @{ index = $i; key = $moduleKey; candidate = $candidate }; break }
+    }
+    $script:firstModuleReplacement[$Name] = $found
+    return $found
+}
+
 function Test-PrefixedExtractorName($Command, $Names) {
     # r15 (sol r15 pass 2 A2): true when the tree that holds $Command has an Import-Module -Prefix the scan cannot read (Get-CommandPrefixes
     # .problem) and one of $Names (the command's name and what it resolves to) has the shape Get-<prefix>AttrCudaEmbeddedFunctionSource,
@@ -5492,21 +5566,24 @@ function Get-SpliceCallSites([string]$Path) {
         if ($script:moduleReplacementMemo.ContainsKey($replacementKey)) { $importedReplacement = $script:moduleReplacementMemo[$replacementKey]; $replacementKey = $null }
     }
     if (-not $importedReplacement -and $null -ne $replacementKey) {
-        foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) {
-            # r12 adversary pass 2 (A2): the extractor too (`Set-Item function:global:Get-AttrCudaEmbeddedFunctionSource -Value { ... }`);
-            # only its own `function` definition is the extractor module, judged by the default-module rule.
-            # r9 (sol r7 P9-A6): read per NAME and merged by walk position (Get-ModuleReplacementForName), so a source whose own prefixes
-            # make a new set of evaluated names walks the modules only for a name no earlier source evaluated.
-            $replaced = @()
-            foreach ($evaluatedName in @($evaluatedNames)) {
-                $candidate = Get-ModuleReplacementForName $moduleKey $moduleAsts[$moduleKey] $evaluatedName
-                if ($null -ne $candidate -and ($replaced.Count -eq 0 -or $candidate.Order -lt $replaced[0].Order)) { $replaced = @($candidate) }
-            }
-            if ($replaced.Count -gt 0) {
-                $replacedText = Get-AstSnippet $replaced[0].Ast 120
-                $importedReplacement = "an alias or function a -ModulePath module defines ($moduleKey) replaces a command the scan evaluates ($replacedText)"
-                break
-            }
+        # r12 adversary pass 2 (A2): the extractor too (`Set-Item function:global:Get-AttrCudaEmbeddedFunctionSource -Value { ... }`);
+        # only its own `function` definition is the extractor module, judged by the default-module rule.
+        # r9 (sol r7 P9-A6): read per NAME and merged by walk position (Get-ModuleReplacementForName).
+        # r18 (sol r17 pass 3 A2): the modules are walked once per NAME, not once per new set of names. A source's own -Prefix values make a
+        # new set of evaluated names (n subsets of a few prefixes, n sets), and each new set visited all n modules; the first module that
+        # replaces each name is now kept per name (Get-FirstModuleReplacement), and a set takes, among its names, the earliest module and in
+        # it the earliest walk position: the answer the module-by-module walk gave. The distinct names are bounded for the run: a peel
+        # (Get-PrefixRenamedNames) removes a leading part of a name, so each one is a verb and a suffix of one of the four nouns, or a
+        # suffix of one, and the module walks number at most that fixed set times the modules.
+        $best = $null
+        foreach ($evaluatedName in @($evaluatedNames)) {
+            $script:scanCost.moduleReplacementWork++
+            $first = Get-FirstModuleReplacement $evaluatedName
+            if ($null -ne $first -and ($null -eq $best -or $first.index -lt $best.index -or ($first.index -eq $best.index -and $first.candidate.Order -lt $best.candidate.Order))) { $best = $first }
+        }
+        if ($null -ne $best) {
+            $replacedText = Get-AstSnippet $best.candidate.Ast 120
+            $importedReplacement = "an alias or function a -ModulePath module defines ($($best.key)) replaces a command the scan evaluates ($replacedText)"
         }
         $script:moduleReplacementMemo[$replacementKey] = $importedReplacement
     }

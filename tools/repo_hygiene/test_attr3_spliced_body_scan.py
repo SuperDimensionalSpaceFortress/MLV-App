@@ -5608,8 +5608,13 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         Probe) and n sources; source j imports M0000 and then M0001 with -Prefix p for each set bit of j over literal prefixes of the
         extractor's noun (the finding's six, extended to eight so 4n sources stay distinct). Each subset is a new set of evaluated names,
         and each new set walked every module (n x n module visits, uncounted). The first module that replaces each NAME is now found once
-        per name (moduleReplacementWork counts each module and each name read), and a set is merged from its names."""
+        per name (moduleReplacementWork counts each module and each name read), and a set is merged from its names. Both counts are
+        size // 5 (10 / 20 / 40 modules and sources): 4n of each passes 400 long paths, past the Windows command-line limit. Source 0
+        imports all eight prefixes, so every size evaluates the same distinct names: a peel removes a leading part of one of the four
+        evaluated nouns, so the names a run can evaluate are a fixed, small set (a verb and a suffix of a noun), and the module walk per
+        name is what scales with the input."""
         def build(run_dir, size):
+            size //= 5
             modules = [run_dir / f"M{i:04d}.psm1" for i in range(max(size, 2))]
             modules[0].write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
             for module in modules[1:]:
@@ -5617,7 +5622,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             sources = []
             for j in range(max(size, 1)):
                 source = run_dir / f"S{j:04d}.ps1"
-                self.r18_prefix_subset_source(source, j, modules[0], modules[1])
+                self.r18_prefix_subset_source(source, j if j else (1 << len(self.R18_PREFIXES)) - 1, modules[0], modules[1])
                 sources.append(source)
             return modules, sources
         self.assert_linear({"r18-a2-prefix-subsets": (build, ("moduleReplacementWork",))})
