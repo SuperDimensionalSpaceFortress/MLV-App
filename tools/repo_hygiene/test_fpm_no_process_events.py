@@ -1,11 +1,9 @@
-"""Static-analysis guard for FocusPixelMapManager's bounded-wait refactor.
+"""Static-analysis guard for FocusPixelMapManager's async non-blocking design.
 
 This is a SUPPLEMENT to the C++ behavior tests in
-tests/console/test_sync_download_waiter.cpp and
 tests/console/test_download_manager.cpp, not a replacement for them: this
-script only checks source text shape (no processEvents(), guard acquired at
-each entry point). It cannot prove the waiter's ordering/timeout/reentrancy
-semantics -- that's what the C++ tests are for.
+script checks source text shape (no processEvents()/QEventLoop/SyncDownloadWaiter,
+and each async entry point cancels any prior in-flight operation before starting).
 """
 from pathlib import Path
 import re
@@ -15,11 +13,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 FPM_CPP = ROOT / "platform/qt/FocusPixelMapManager.cpp"
 
-GUARDED_ENTRY_POINTS = (
-    "isMapAvailable",
-    "downloadMap",
-    "downloadAllMaps",
-    "updateAllMaps",
+ASYNC_ENTRY_POINTS = (
+    "checkMapAvailabilityAsync",
+    "downloadMapAsync",
+    "downloadAllMapsAsync",
+    "checkUpdatesAsync",
+    "installUpdatesAsync",
 )
 
 
@@ -28,11 +27,12 @@ class FocusPixelMapManagerNoProcessEventsTests(unittest.TestCase):
         source = FPM_CPP.read_text(encoding="utf-8")
         self.assertNotIn("processEvents", source)
         self.assertNotIn("QEventLoop", source)
+        self.assertNotIn("SyncDownloadWaiter", source)
 
     def test_each_public_entry_point_acquires_the_operation_guard_before_work(self):
         source = FPM_CPP.read_text(encoding="utf-8")
 
-        for name in GUARDED_ENTRY_POINTS:
+        for name in ASYNC_ENTRY_POINTS:
             match = re.search(
                 r"FocusPixelMapManager::" + re.escape(name) + r"\s*\([^)]*\)\s*\{(.*?)\n\}",
                 source,
@@ -42,37 +42,22 @@ class FocusPixelMapManagerNoProcessEventsTests(unittest.TestCase):
             body = match.group(1)
 
             guard_match = re.search(
-                r"ScopedOperationGuard\s+(\w+)\s*\(\s*&m_operationInProgress\s*\)\s*;", body
+                r"if\s*\(\s*m_operationInProgress\s*\)\s*cancel\s*\(\s*\)\s*;", body
             )
             self.assertIsNotNone(
-                guard_match, f"{name} does not construct a ScopedOperationGuard over m_operationInProgress"
+                guard_match, f"{name} does not guard re-entry via if( m_operationInProgress ) cancel();"
             )
-
-            guard_name = guard_match.group(1)
-            acquired_check = re.search(
-                r"!\s*" + re.escape(guard_name) + r"\.acquired\s*\(\s*\)", body
-            )
-            self.assertIsNotNone(
-                acquired_check,
-                f"{name} constructs a guard named {guard_name} but never checks acquired() before doing work",
-            )
-
-            # The guard construction must be the first statement in the
-            # body (i.e. no earlier statement has run). Since the match
-            # starts at "ScopedOperationGuard" itself (after an optional
-            # "SyncDownloadWaiter::" qualifier), check for a prior completed
-            # statement instead of requiring literally blank leading text.
-            guard_pos = guard_match.start()
-            leading = body[:guard_pos]
+            leading = body[: guard_match.start()]
             self.assertEqual(
                 0,
                 leading.count(";"),
-                f"{name} does work before acquiring its operation guard",
+                f"{name} does work before cancelling an in-progress operation",
             )
 
-    def test_waiter_header_is_used_instead_of_manual_polling(self):
+    def test_async_timer_and_generation_used_instead_of_manual_polling(self):
         source = FPM_CPP.read_text(encoding="utf-8")
-        self.assertIn("SyncDownloadWaiter", source)
+        self.assertIn("m_timeoutTimer", source)
+        self.assertIn("m_generation", source)
 
 
 if __name__ == "__main__":
