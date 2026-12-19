@@ -40,8 +40,8 @@ of another kind is tooling churn and is counted on a single line there. Any othe
 Split (ROADMAP-RENDER-PARKED-SPLIT-1): the tracked roadmap is rendered with `--parked-out docs/roadmap-parked.md`. The "Parked with
 reason" section then goes to that file (own header, own generated_from line, own PARKED_BUDGET_BYTES budget, notes cut to the widest
 PARKED_NOTE_WIDTHS entry that fits) and docs/roadmap.md keeps the heading with one pointer line. The tier is the single file's
-(render()), so docs/roadmap.md above that heading is the single file's text: it changes with the parked backlog only where render()'s
-tier does (an owner list cap, the collapsed tier, the base tier, the collapsed fallback), so it can grow by a tier step (r7 pass 11 A4:
+(render()), so docs/roadmap.md above that heading is the single file's text: it changes with the parked product and playback backlog
+only where render()'s tier does (a parked owner ask is listed above the heading, in the main file's own owner section; r8 pass 12 A4) (an owner list cap, the collapsed tier, the base tier, the collapsed fallback), so it can grow by a tier step (r7 pass 11 A4:
 the base tier's file is smaller than the collapsed fallback's), is constant past the last tier, and is never written over its
 budget (main() refuses the pair). `--check`
 then compares both files. Without --parked-out, an existing <out stem>-parked<out suffix> beside --out is used as the parked file
@@ -828,13 +828,17 @@ def _is_read_file(target: Path, read_id: "tuple | None") -> bool:
 def _is_queue(target: Path, queue: "Path | None") -> bool:
     """True when the RESOLVED output `target` is now the queue file on disk (r3 pass 6 A1): checked right before each write and each
     restore, because main()'s identity checks ran before the backups and the first write. Each caller checks _is_read_file first (r7
-    pass 11 A1: the file the run read the queue from)."""
-    if queue is None:
-        return False
-    try:
-        return os.path.samefile(target, queue)
-    except OSError:   # either one absent or unreadable: no file on disk is both
-        return False
+    pass 11 A1: the file the run read the queue from). `queue` may be a tuple of paths (r8 pass 12 A2: the resolved file read and the
+    --card-queue name, whose target is followed again here); True when the output is any of them."""
+    for one in (queue if isinstance(queue, (tuple, list)) else (queue,)):
+        if one is None:
+            continue
+        try:
+            if os.path.samefile(target, one):
+                return True
+        except OSError:   # either one absent or unreadable: no file on disk is both
+            pass
+    return False
 
 
 class _FolderMoved(OSError):
@@ -855,8 +859,8 @@ def _open_folder(folder: str) -> int:
     """A file descriptor on the folder itself, never through a link or junction at its last name. On Windows it is opened with list
     access and without delete sharing, so while it is open the folder cannot be renamed or removed, and NTFS refuses to rename any folder
     above it (a folder with an open handle below it): the path that names it cannot be pointed elsewhere. POSIX has no such hold."""
-    if os.name != "nt":
-        return os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    if os.name != "nt":   # (r8 pass 12 A3) O_PATH (Linux) needs no read permission on the folder: a mode 0300 folder opens
+        return os.open(folder, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -866,9 +870,16 @@ def _open_folder(folder: str) -> int:
     create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
     # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES; FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE); OPEN_EXISTING;
     # FILE_FLAG_BACKUP_SEMANTICS (a folder) | FILE_FLAG_OPEN_REPARSE_POINT (a junction or link is opened as itself, not followed)
-    handle = create(folder, 0x1 | 0x80, 0x1 | 0x2, None, 3, 0x02000000 | 0x00200000, None)
+    # (r8 pass 12 A3) a folder without list access is tried with traverse access (FILE_TRAVERSE also takes part in sharing checks)
+    for access in (0x1 | 0x80, 0x20 | 0x80):
+        handle = create(folder, access, 0x1 | 0x2, None, 3, 0x02000000 | 0x00200000, None)
+        if handle is not None and handle != ctypes.c_void_p(-1).value:
+            break
+        error = ctypes.get_last_error()
+        if error != 5:   # only ERROR_ACCESS_DENIED is worth the second access mask
+            break
     if handle is None or handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes.WinError(error)
     try:
         return msvcrt.open_osfhandle(handle, os.O_RDONLY)
     except OSError:
@@ -881,13 +892,28 @@ class _FolderHold:
     checks made _put write the same spelling through the new folder (replacing another file there) and the read-back follow it. On
     entry each folder is opened as itself and refused unless it is still the folder the checks saw (same identity, a folder, no link or
     junction); on Windows the open handle then keeps every folder on the path from being renamed or removed until the hold ends. still()
-    re-checks one output's folder right before each write, restore and read-back (on POSIX it narrows the window the hold cannot close)."""
+    re-checks one output's folder right before each write, restore and read-back (on POSIX it narrows the window the hold cannot close).
+    (r8 pass 12 A3, A5) A folder the run may not open (no list or traverse access) is checked by identity and not held; an absent one is
+    not a failure (its outputs are missing), and still() refuses it once anything appears there."""
 
     def __init__(self, folders: dict) -> None:
-        self.held = []   # (folder, fd, identity)
+        self.held = []   # (folder, fd or None, identity or None)
         try:
             for folder, expected in folders.items():
-                fd = _open_folder(folder)
+                try:
+                    fd = _open_folder(folder)
+                except (FileNotFoundError, NotADirectoryError):   # (r8 pass 12 A5) absent: its outputs are missing, not a hold failure
+                    if expected is not None:
+                        raise _FolderMoved("the folder %s changed since the check (it is gone)" % folder)
+                    self.held.append((folder, None, None))   # still() refuses it if it appears (a junction made in its place)
+                    continue
+                except OSError:   # (r8 pass 12 A3) a folder the run may not open (POSIX mode 0300): checked by identity, not held
+                    st = os.lstat(folder)
+                    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(st.st_mode) or (
+                            expected is not None and (st.st_dev, st.st_ino) != tuple(expected)):
+                        raise _FolderMoved("the folder %s changed since the check (renamed away, or now a link or junction)" % folder)
+                    self.held.append((folder, None, (st.st_dev, st.st_ino)))
+                    continue
                 self.held.append((folder, fd, None))
                 st = os.fstat(fd)
                 ident = (st.st_dev, st.st_ino)
@@ -907,8 +933,11 @@ class _FolderHold:
 
     def close(self) -> None:
         while self.held:
+            fd = self.held.pop()[1]
+            if fd is None:
+                continue
             try:
-                os.close(self.held.pop()[1])
+                os.close(fd)
             except OSError:
                 pass
 
@@ -1019,8 +1048,10 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None, read_i
 
 
 def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "tuple | None", hold: "_FolderHold", names: str) -> bool:
-    """_write_held's body, run while every output folder is held."""
-    targets = [(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
+    """_write_held's body, run while every output folder is held. `queue` is one path or a tuple of them (r8 pass 12 A2: the resolved
+    file read and the --card-queue name, whose target _is_queue follows again before each write and restore)."""
+    queues = tuple(queue) if isinstance(queue, (tuple, list)) else (queue,)
+    targets =[(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
     old = []
     for target, _data in targets:
         try:
@@ -1041,8 +1072,8 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
                 if alias:
                     raise _Collision("%s and %s are one file" % (files[i - 1][0], files[i][0]))
             # (r3 pass 6 A1) a hard link to the queue made after main()'s checks; (r7 pass 11 A1) or the file the queue was read from
-            if _is_read_file(target, read_id) or _is_queue(target, queue):
-                raise _Collision("%s is the --card-queue file %s" % (files[i][0], queue))
+            if _is_read_file(target, read_id) or _is_queue(target, queues):
+                raise _Collision("%s is the --card-queue file %s" % (files[i][0], queues[-1]))
             hold.still(target)
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
             _put(target, data)
@@ -1058,7 +1089,8 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
             try:
                 target, before = targets[i][0], old[i]
                 if _compare(target, before) != "same":
-                    mine = False if _is_read_file(target, read_id) or _is_queue(target, queue) else _this_run_wrote(target, targets[i][1])
+                    queue_now = _is_read_file(target, read_id) or _is_queue(target, queues)
+                    mine = False if queue_now else _this_run_wrote(target, targets[i][1])
                     if mine is None:   # (r7 pass 10 A1) unreadable: not proven this run's, so never restored over or removed
                         unverified.append(str(files[i][0]))
                         continue
@@ -1429,13 +1461,27 @@ def main(argv: list[str] | None = None) -> int:
         if _reserved(value):
             ap.error("%s must name a plain file: %r is a name Win32 reads as another file or a device (a '.' or ' ' at a name's end, "
                      "or a device name such as NUL)" % (flag, str(value)))
-        folders[str(resolved.parent)] = _folder_id(resolved.parent)   # (r7 pass 11 A2) the folder the checks saw; the write holds it
+        # (r7 pass 11 A2) the folder the checks saw; the write holds it. (r8 pass 12 A1) The FIRST identity a folder shows is kept: a later
+        # check that sees another one means the folder was replaced between the two checks, and the run refuses.
+        seen = _folder_id(resolved.parent)
+        if str(resolved.parent) in folders and folders[str(resolved.parent)] != seen:
+            ap.error("%s: the folder %s changed between the checks of the two outputs (renamed away or replaced); re-run"
+                     % (flag, resolved.parent))
+        folders.setdefault(str(resolved.parent), seen)
         return resolved
 
     folders = {}
     out_r = checked("--out", args.out)
-    # (r2 A5 sibling, pre-existing) the render would overwrite the queue it was read from; (r7 pass 11 A1) or the file it was read from
-    if _same_file(out_r, queue_r) or _is_read_file(out_r, read_id):
+
+    def is_queue(resolved: Path) -> bool:
+        """(r2 A5 sibling) the queue it was read from; (r7 pass 11 A1) the file it was read from; (r8 pass 12 A2) and the file the
+        --card-queue NAME reaches now, resolved again after the load: a publisher may have pointed it at another snapshot."""
+        try:
+            queue_now = _resolve(args.card_queue)
+        except OSError:
+            queue_now = queue_r
+        return _same_file(resolved, queue_r) or _same_file(resolved, queue_now) or _is_read_file(resolved, read_id)
+    if is_queue(out_r):
         ap.error("--out must name a different file than --card-queue")
     parked_out = args.parked_out
     if parked_out is None:   # (r2 A2) a bare --out on a split pair (the old single-file command) re-renders the pair, never un-splits it
@@ -1449,7 +1495,7 @@ def main(argv: list[str] | None = None) -> int:
         parked_r = checked("--parked-out", parked_out)
         if _same_file(parked_r, out_r):
             ap.error("--parked-out must name a different file than --out")
-        if _same_file(parked_r, queue_r) or _is_read_file(parked_r, read_id):
+        if is_queue(parked_r):
             ap.error("--parked-out must name a different file than --card-queue")
         try:
             links = (_link(parked_r, out_r), _link(out_r, parked_r))
@@ -1487,7 +1533,7 @@ def main(argv: list[str] | None = None) -> int:
         for p in problems:
             print(p, file=sys.stderr)
         return 1 if problems else 0
-    _write_all(files, queue_r, read_id, folders)
+    _write_all(files, (queue_r, args.card_queue), read_id, folders)   # (r8 pass 12 A2) the resolved file AND the name, re-checked
     return 0
 
 

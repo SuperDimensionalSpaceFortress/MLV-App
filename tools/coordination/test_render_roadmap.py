@@ -3533,6 +3533,122 @@ class ParkedSplitTests(unittest.TestCase):
                           render_roadmap._budget_size(render_roadmap.render_split(board(116))[0])), (1885, 2026))
         self.assertNotIn("does not grow with the parked backlog", render_roadmap.__doc__)
 
+    def test_r8_pass12_a1_a_folder_rotated_between_the_two_output_checks_is_refused(self) -> None:
+        """r8 pass 12 A1: --out stage\\roadmap.md --parked-out stage\\roadmap-parked.md; stage is replaced by another folder between the two
+        checked() calls. The second capture overwrote the first folder identity, so the hold accepted the new folder and both writes could
+        land there. The first identity a folder shows is kept, and a later check that sees another one refuses (exit 2)."""
+        root = self.tmp_root()
+        stage = root / "stage"
+        stage.mkdir()
+        out, parked = stage / "roadmap.md", stage / "roadmap-parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        real_resolve, calls = render_roadmap._resolve, []
+
+        def resolve(path):
+            calls.append(path)
+            if Path(path) == parked:   # the --parked-out check: the publisher has replaced stage with a new folder holding both names
+                os.rename(stage, root / "stage-old")
+                stage.mkdir()
+                out.write_bytes(b"NEW-M\n")
+                parked.write_bytes(b"NEW-P\n")
+            return real_resolve(path)
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertEqual((out.read_bytes(), parked.read_bytes()), (b"NEW-M\n", b"NEW-P\n"), "the new folder's files are not written")
+        self.assertEqual(((root / "stage-old" / "roadmap.md").read_bytes(), (root / "stage-old" / "roadmap-parked.md").read_bytes()),
+                         (b"OLD-M\n", b"OLD-P\n"))
+        self.assertIn("changed", err.getvalue())
+
+    def test_r8_pass12_a2_the_file_the_queue_name_reaches_after_the_load_is_never_written(self) -> None:
+        """r8 pass 12 A2: queue.json reaches snapshot A at the load and snapshot B after it; --parked-out snapshot-b.json (or --out). r8's
+        A1 fix protected only A (resolved before the load), so B was replaced and the queue NAME then read rendered Markdown. Both are
+        protected: the file read (by identity) and whatever the --card-queue name reaches, re-checked before each write."""
+        for flag in ("--parked-out", "--out"):
+            for when in ("after the load", "after the checks"):
+                with self.subTest(flag=flag, when=when):
+                    root = self.tmp_root()
+                    snap_a, snap_b, queue = root / "snapshot-a.json", root / "snapshot-b.json", root / "queue.json"
+                    snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                    snap_b.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                    os.link(snap_a, queue)
+                    before = snap_b.read_bytes()
+                    real_resolve, first = render_roadmap._resolve, {"queue": True}
+
+                    def resolve(path):   # a symbolic link queue.json -> snapshot-a.json at the load (no symlink privilege needed)
+                        if Path(path) == queue and first["queue"]:
+                            first["queue"] = False
+                            return real_resolve(snap_a)
+                        return real_resolve(path)
+
+                    def publish():
+                        os.link(snap_b, root / "publish.tmp")
+                        os.replace(root / "publish.tmp", queue)
+                    real_load, real_write_all = render_roadmap._load, render_roadmap._write_all
+
+                    def load(path, *args, **kwargs):
+                        data = real_load(path, *args, **kwargs)
+                        if when == "after the load":
+                            publish()
+                        return data
+
+                    def write_all(*args, **kwargs):
+                        if when == "after the checks":
+                            publish()
+                        return real_write_all(*args, **kwargs)
+                    out, parked = (root / "roadmap.md", snap_b) if flag == "--parked-out" else (snap_b, root / "roadmap-parked.md")
+                    err = io.StringIO()
+                    with mock.patch.object(render_roadmap, "_load", load), mock.patch.object(render_roadmap, "_write_all", write_all), \
+                            mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+                        try:
+                            code = render_roadmap.main(["--card-queue", str(queue), "--out", str(out), "--parked-out", str(parked)])
+                        except SystemExit as exc:
+                            code = exc.code
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertEqual(snap_b.read_bytes(), before, "the file the queue name reaches keeps its bytes")
+                    self.assertEqual(queue.read_bytes(), before)
+
+    def test_r8_pass12_a3_a_folder_the_hold_cannot_open_is_still_written_and_checked(self) -> None:
+        """r8 pass 12 A3: a POSIX folder of mode 0300 (write and search, no list) holds a usable output, but the hold's read-open of the
+        folder needed list access, so the write exited 2 and a current --check exited 1. A folder the hold cannot open is checked by its
+        identity alone (not held), and the write and --check go on. (r8 pass 12 A5) An absent folder is not a hold failure either: its
+        output is reported missing."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+
+        def refused(folder):
+            raise PermissionError(13, "denied (test)", folder)
+        for extra in ((), ("--check",)):
+            with self.subTest(extra=extra):
+                with mock.patch.object(render_roadmap, "_open_folder", refused):
+                    code, err = self.cli_again_code(out, parked, *extra)
+                self.assertEqual(code, 0, err)
+        if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            listless = root / "listless"
+            listless.mkdir()
+            out2, parked2 = listless / "roadmap.md", listless / "roadmap-parked.md"
+            self.assertEqual(self.cli_again_code(out2, parked2)[0], 0)
+            os.chmod(listless, 0o300)
+            self.addCleanup(os.chmod, listless, 0o700)
+            for extra in ((), ("--check",)):
+                with self.subTest(posix_mode="0300", extra=extra):
+                    code, err = self.cli_again_code(out2, parked2, *extra)
+                    self.assertEqual(code, 0, err)
+        absent = root / "absent-folder" / "roadmap.md"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(absent), "--parked-out", str(parked), "--check"])
+        err = err.getvalue()
+        self.assertEqual(code, 1, err)
+        self.assertIn("%s is missing" % absent, err)
+        self.assertNotIn("could not hold", err)
+
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
 
