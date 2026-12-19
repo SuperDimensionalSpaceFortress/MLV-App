@@ -5850,6 +5850,39 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 got[label] = sorted(set(self.call_tokens(result, "src.ps1")))
         self.assertEqual(got, {label: want for label, (_, want) in cases.items()})
 
+    def test_r19_r17p2_a2_a_module_that_changes_while_the_scan_runs_ends_the_run(self) -> None:
+        """sol r17 pass 2 A2: the splice bodies are captured when the modules are read, at the start of the scan; a module replaced at the
+        same path while the templates are scanned (Get-Date -> Write-Verbose 'changed') was reported and spliced with its FIRST body. Every
+        module the scan read is read again (Read-ModuleFile) after the last phase, and its bytes must be the bytes it was read with
+        (bytesSha256); otherwise the run ends nonzero with no verdict, as a module that changes between resolution and read does. Rows: the
+        verbatim rewrite, a byte order mark only (decodes alike), a deleted module. Control: unchanged bytes. The call sits right before
+        the verdict (pinned from the scanner's text)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r19-r17p2a2-") as tmp:
+            module = _long_path(Path(tmp)) / "Probe.psm1"
+            script = self.scanner_function_script(["Assert-ModuleBytesUnchanged", "Read-ModuleFile", "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling",
+                                                   "ConvertFrom-LoopbackAdminShare", "Read-AllStreamBytes", "Test-ModuleReadSeen"]) + (
+                f"$p = '{module}'\n"
+                "$plain = [Text.Encoding]::UTF8.GetBytes(\"function Probe {`n    Get-Date`n}`n\")\n"
+                "$changed = [Text.Encoding]::UTF8.GetBytes(\"function Probe {`n    Write-Verbose 'changed'`n}`n\")\n"
+                "$out = [ordered]@{}\n"
+                "function Test-Row([string]$Label, [scriptblock]$Change) {\n"
+                "  [IO.File]::WriteAllBytes($p, $plain)\n"
+                "  $seen = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $read = Read-ModuleFile $p\n"
+                "  $null = Test-ModuleReadSeen $seen $read.physical $read.bytesSha256 'Probe.psm1'\n"
+                "  & $Change\n"
+                "  try { Assert-ModuleBytesUnchanged $seen; $script:out[$Label] = 'kept' } catch { $script:out[$Label] = 'threw' }\n"
+                "}\n"
+                "Test-Row 'control' { }\n"
+                "Test-Row 'verbatim' { [IO.File]::WriteAllBytes($p, $changed) }\n"
+                "Test-Row 'bom' { [IO.File]::WriteAllBytes($p, [byte[]](@(0xEF, 0xBB, 0xBF) + $plain)) }\n"
+                "Test-Row 'deleted' { [IO.File]::Delete($p) }\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r19-r17p2a2p-"))
+        self.assertEqual(got, {"control": "kept", "verbatim": "threw", "bom": "threw", "deleted": "threw"})
+        text = SCANNER.read_text(encoding="utf-8")
+        self.assertIn("Assert-ModuleBytesUnchanged $modulePhysicalPaths\n$verdict = [ordered]@{", text.replace("\r\n", "\n"))
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
