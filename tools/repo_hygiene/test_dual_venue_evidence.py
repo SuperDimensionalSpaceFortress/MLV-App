@@ -1980,6 +1980,20 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(len(submitted), 1, f"only the health probe may be submitted, got {submitted}")
         self.assertTrue(submitted[0].endswith("-health"))
 
+    def test_enum_case_parity_a_venue_or_backend_in_another_case_is_recorded_as_the_canonical_word(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 (adversary-440b2b0e.json A11 / 03df3007 A10 sibling Invoke-VenueLeg.ps1): ValidateSet('bachelor', 'ultra-magnus') and
+        ValidateSet('cuda', 'cpu') bind -Venue Ultra-Magnus and -Backend CPU but kept that spelling, which the receipt recorded verbatim (venue.declared 'Ultra-Magnus',
+        subject.backend 'CPU') for readers that compare ordinally. RED on fork/master 8c6e586b: the receipt carries the caller's spelling."""
+        sick = dict(HEALTHY_PROBE, pwshColdStartMs=9000)
+        for venue, backend in (("Ultra-Magnus", "CPU"), ("ULTRA-MAGNUS", "cPu")):
+            with self.subTest(venue=venue, backend=backend):
+                proc, receipt, submitted = self.run_leg(venue, self.write_spec(), probe=sick, extra=["-Backend", backend])
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                self.assertEqual(receipt["outcome"], "VENUE_UNHEALTHY")
+                self.assertEqual((receipt["venue"]["declared"], receipt["subject"]["backend"]), ("ultra-magnus", "cpu"), "the caller's spelling reached the receipt")
+                self.assertTrue(all("-ultra-magnus-cpu-" in s for s in submitted), submitted)
+
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")
         self.assertEqual(receipt["outcome"], "VENUE_UNHEALTHY")
