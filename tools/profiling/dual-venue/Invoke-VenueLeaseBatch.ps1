@@ -409,7 +409,9 @@ function L([string]$Message) {
     if ($script:RunOutputAliased) { [Console]::Error.WriteLine($line); return }
     # r7 (key3 opus r6, sol r6 B1/B2, Dot 16:48Z): every writer into -RunDir asks Test-RunDirWrite right before it writes; a refusal turns the suppression on and the line goes to stderr
     if (-not (Test-RunDirWrite $batchLog)) { [Console]::Error.WriteLine($line); return }
-    try { Add-Content -LiteralPath $batchLog -Value $line } catch { Register-LogFailure $_.Exception.Message; throw }   # r7 (adversary A1): every append failure is counted and said, whichever call site wrote the line
+    # r7 (adversary A1): every append failure is counted and said, whichever call site wrote the line. LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: and never rethrown: a log line
+    # (a transition, QUIET or progress line) is best effort, so a batch.log append failure never turns a healthy transition into BATCH_ERROR; receipts stay fail-closed
+    try { Add-Content -LiteralPath $batchLog -Value $line } catch { Register-LogFailure $_.Exception.Message }
     Write-Output $line
 }
 
@@ -2046,13 +2048,19 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }
     if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el -SlowestReprobeSec $ThermalState.slowProbeSec -WantSleepSec $ThermalPollSec).mayDispatchNow) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r2 (adversary-2d1b5516.json A1): a probe OUTSIDE a thermal wait is held to -DeadlineUtc at its dispatch too. A busy retry whose log line
+    # stalled to under a second before the deadline sleeps 0, the loop top passes, and these guards (share reads) carried the probe past the deadline. Under one whole second left,
+    # nothing starts (the caller ends the batch DEADLINE). Only $null is "no deadline", as above.
+    if ($null -eq $ThermalState -and $null -ne $deadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }
     $captured = @(& $pwshExe @qArgs *>&1 | ForEach-Object { [string]$_ })
     # r6 (adversary r5 A2): the child's result is observed HERE: this is the instant of its reading, taken before the evidence write and the parse below (either can stall on a share,
     # and that time is part of the thermal wait, never left out of it)
     $code = $LASTEXITCODE; $endTs = [Diagnostics.Stopwatch]::GetTimestamp(); $endUtc = [DateTime]::UtcNow
     if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }   # (r10, pass 13 A2: the probe has returned; its gate log name is free again)
     # r6 (merge with #704 r7): the write guard is asked again right before the probe's evidence write, as before every -RunDir write
-    if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { L "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" } }
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A1): this function's output IS the probe's result, so the diagnostic goes to the host (stdout), never into
+    # the returned pipeline (an extra string there turned the verdict object into an array at the caller); best effort like every log line
+    if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { LogBest "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" | Out-Host } }
     $lines = $captured
     $v = $lines | Where-Object { $_ -match '^(QUIET|COOLDOWN_UNMET) mean=' } | Select-Object -Last 1
     $u = $lines | Where-Object { $_ -like 'VENUE_QUIET_UNKNOWN *' } | Select-Object -Last 1
@@ -2083,6 +2091,15 @@ function Get-OpenDispatchRefusal([string]$NotAfterUtc) {
     #     keeper: no open follows it, whichever writer found it first.
     if (-not $script:RunOutputAliased) { $null = Test-RunDirWrite $jobDir -Directory }
     if ($script:RunOutputAliased) { $hr = Get-HitRefusal $script:suppressionHit; return [pscustomobject]@{ reason = $hr[0]; code = 2; detail = "a write into -RunDir was refused before the open was sent: $($hr[2])" } }
+    # (a2) LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r2 (adversary-2d1b5516.json A3): the open's notAfterUtc (the batch deadline) has passed, read now. A log line between the sidecar's
+    #     read-back and the dispatch (BATCH_OPEN_LIVENESS_READBACK) can stall past it, and that line no longer throws when it then fails, so the read-back's "not passed" is stale here.
+    #     um-run would refuse such an open before placement, yet a called um-run makes it maybe-sent (a cancel, a close, exit 11 and a lease charge). Refused here, nothing is sent:
+    #     DEADLINE (exit 3), as every other deadline stop. An unreadable instant is the open's own refusal too (it can only be this run's -DeadlineUtc, written with 'o').
+    if ($NotAfterUtc) {
+        $naU = [DateTimeOffset]::MinValue
+        $naOk = [DateTimeOffset]::TryParse($NotAfterUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$naU)
+        if (-not $naOk -or [DateTimeOffset]::UtcNow -ge $naU) { return [pscustomobject]@{ reason = 'DEADLINE'; code = 3; detail = "the open's notAfterUtc=$NotAfterUtc (the batch deadline) $(if ($naOk) { 'had passed' } else { 'could not be read' }) at its dispatch: um-run would refuse it" } }
+    }
     # (b) the claim bounds the admission: the agent may admit the open until its notAfterUtc. An admission that could come after the claim's last good expiry is refused unless the
     #     keeper is renewing it on schedule (live, not lost, no renewal failed: none due yet, or the last one RENEWED; -ClaimRenewSec is at most half the TTL, so one is due first).
     #     Get-VenueClaimKeeperLoss asked AT the open's notAfterUtc: $null = the claim's last good expiry is later than any admission.
@@ -2794,6 +2811,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         $b.openJobId = "lease-batch-open-$stamp-lb$token"
         $wait = [int][Math]::Max(60.0, [Math]::Min([double]$OpenAdmissionWaitSec, ($deadline - [DateTime]::UtcNow).TotalSeconds))
         L "BATCH_OPEN_SUBMIT batch=$batchNo token=$token job=$($b.openJobId) admissionWaitSec=$wait (the agent requests the lease; heavy-slot.py's cooldown is waited out there)"
+        # r2 pass 4 (adversary-a1e78283.json A7, A2): that line may have stalled (and no longer throws when it then fails). The open's predicate is asked again before the sidecar is
+        # written or its keeper started (a deadline that passed meanwhile sends nothing and leaves nothing on the share), and the admission wait is re-read so it only shrinks.
+        $script:openRefusal = Get-OpenDispatchRefusal $deadline.ToString('o'); if ($script:openRefusal) { throw "the open was refused before its sidecar: $($script:openRefusal.detail)" }
+        $wait = [int][Math]::Max(60.0, [Math]::Min([double]$wait, ($deadline - [DateTime]::UtcNow).TotalSeconds))
         $openSubmitUtc = [DateTime]::UtcNow; $openSubmitTs = [Diagnostics.Stopwatch]::GetTimestamp()
         # r4 (sol r3 B1): the open carries the batch deadline as notAfterUtc, so no lease is taken for it after the deadline, whether or not the agent answers
         # the cancel below. The close job carries none: it must still run after the deadline.
@@ -2833,6 +2854,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $script:guardBudget = $null
             L "BATCH_OPEN_STILL_WAITING batch=$batchNo job=$($b.openJobId) (held in the agent's admission gate: exit 75 is wait-and-retry; reading its result by name until $($deadline.ToString('o')))"
             while ($true) {
+                # r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read, after the log line above (which may have stalled, and no longer throws when it
+                # then fails): a read started past -DeadlineUtc held the claim for its own share budget. The open stays UNRESOLVED and the finally cancels and reconciles it.
+                if ([DateTime]::UtcNow -ge $deadline) { break }
                 $jr = Get-VenueJobResult -AgentShare $AgentShare -JobId $b.openJobId
                 if ($jr.state -ceq 'FOUND') { $openResultTs = [Diagnostics.Stopwatch]::GetTimestamp(); $op = [pscustomobject]@{ outcome = 'RECEIPT_BY_NAME'; result = $jr.result; message = $null }; break }
                 if ([DateTime]::UtcNow.AddSeconds($ClaimPollSec) -ge $deadline) { break }
@@ -2987,6 +3011,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ($expiredBeforeProbe) { $probeSec = 0 } else {
                 $tProbeTs = [Diagnostics.Stopwatch]::GetTimestamp()
                 $qNew = Invoke-QuietProbe $leg.name "b$('{0:00}' -f $batchNo)-a$attempt" $probeWait $(if ($thermalActive) { $thw } else { $null })
+                # r2 (adversary-2d1b5516.json A1): outside a thermal wait there is no earlier reading to skip on: a probe refused at its dispatch by -DeadlineUtc ends the batch DEADLINE
+                if ($qNew.expiredBeforeDispatch -and -not $thermalActive) { $b.endReason = 'DEADLINE'; Set-Stop 'DEADLINE' 3; break }
                 if ($qNew.expiredBeforeDispatch) { $expiredBeforeProbe = $true; $probeSec = 0 } else {
                 $q = $qNew
                 $probeSec = [int][Math]::Ceiling([Math]::Max(0.0, ([Diagnostics.Stopwatch]::GetTimestamp() - $tProbeTs) / [double][Diagnostics.Stopwatch]::Frequency))   # adversary r2b A2: monotonic
@@ -3052,11 +3078,23 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         break
                     }
                     L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict) mean=$(Format-Mean $q.mean) roomSec=$room"
+                    # r2 (adversary-2d1b5516.json A2): the lease room is read AGAIN after that log write (it may have stalled, and it no longer throws when it then fails), and the same
+                    # room rule is asked on it: the busy sleep below is sized from this reading, never from the one taken before the write (which licensed a sleep past the lease's end)
+                    # (r2 pass 4, adversary-a1e78283.json A6: floored, so a fractional room is never rounded up into a sleep past it)
+                    $roomNow = [int][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                    if (($roomNow - $legBudget) -lt $RecheckSec) {
+                        $b.endReason = 'LEASE_REMAINING_SHORT'; $b.endDetail = "after a busy probe ($($q.verdict)) and its retry log line, roomSec=$roomNow - legBudgetSec=$legBudget < recheckSec=${RecheckSec}: leg $($leg.name) goes to the next batch"
+                        break
+                    }
                     if ($thermalActive) { $th.reprobePending = $true }   # r4: the next iteration re-checks the deadline right before it dispatches (the log write above may have stalled)
                     if ($q.verdict -ceq 'GATE_BUSY') {
                         # r3 pass 2 (adversary A1): from the room left NOW (not the loop top's), and never past a few seconds after the agent's idle bound: a long -ClaimPollSec
                         # sleep cannot carry the batch past the idle release into a room-short end that hides it (the next probe's receipt read types it LEASE_IDLE_ENDED)
                         $busySleep = [int][Math]::Max(1, [Math]::Min([Math]::Min($ClaimPollSec, $roomNow - $legBudget), [long](Get-IdleAllowanceSec) + $ProbeIdleMarginSec + 5))
+                        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A2): outside a thermal wait the sleep is cut at -DeadlineUtc too, read here, after the
+                        # RETRY_IN_LEASE write (which no longer throws, so a stalled, failed append must not start a -ClaimPollSec sleep past the deadline). A thermal wait cuts it below,
+                        # AFTER its budget call (whose -WantSleepSec has a minimum of 1).
+                        if (-not $thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
                         # adversary r3 A1: during a thermal wait the next probe starts no later than the deadline less the slowest re-probe (the same budget function as the poll sleep).
                         # r4: read the clock AFTER the log write, so a stalled append shortens (or removes) the sleep instead of being added to it
                         if ($thermalActive) { $busySleep = (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec (Get-ThermalElapsedSec $th) -SlowestReprobeSec $th.slowProbeSec -WantSleepSec $busySleep).sleepSec }
@@ -3118,6 +3156,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # adversary-ec9076a5.json A1: nor past -DeadlineUtc (this card makes a warm unpaced CPU start WAIT where the base saw it as clear): the sleep is cut to the whole seconds left, read now
                     # (after the log writes above), and the loop top then ends the batch DEADLINE instead of the lease being held past it
                     $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
+                    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r2 (adversary-2d1b5516.json A2 sibling): nor past the room the lease has left after the leg's budget, read now (the
+                    # sleep was sized from $roomNow, read before the THERMAL_WAIT write); the loop top then ends the batch room-short instead of sleeping on a lease that is gone
+                    $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec - $legBudget))   # floored (pass 4 A6)
                     if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
                     continue
                 }
@@ -3384,6 +3425,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $cdSec = [int][Math]::Min([long]$CooldownSec, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))
                     L "COOLDOWN ${CooldownSec} s (inside the lease)$(if ($cdSec -lt $CooldownSec) { " cut to ${cdSec} s by the agent's idle allowance" })"
                     $cdSec = [int][Math]::Min([long]$cdSec, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))   # read again after the log write, which may have stalled
+                    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A2 sibling): nor past -DeadlineUtc, read now (a stalled, failed COOLDOWN append no longer throws)
+                    $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
+                    # r2 (adversary-2d1b5516.json A2 sibling): nor past the lease's room, read now. A cooldown the room cannot hold leaves no room for the next leg either (the loop top
+                    # ends the batch room-short), so the cut never shortens a cooldown that a leg follows; it only stops a sleep on a lease that has ended
+                    $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec))   # floored (pass 4 A6)
                     if ($cdSec -gt 0) { Start-Sleep -Seconds $cdSec }
                 }
             }

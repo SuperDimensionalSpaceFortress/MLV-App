@@ -4659,14 +4659,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             t.join(5)
         self._assert_handshake(state, "CLAIM_TAKEN", r)
         self.assertLess(elapsed, 60, "bounded: the lock must not stretch the run")
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: a log line is best effort, so the held batch.log no longer ends the batch in BATCH_ERROR / 12 at CLAIM_TAKEN: the
+        # batch runs to its typed end, and every line it could not log is counted (in the receipt and the summary) and said once
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
-        self.assertEqual(self.kinds(), [], "no open was submitted")
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
-        self.assertEqual(res["ran"], 0)
+        self.assertEqual((res["exitCode"], res["stopReason"]), (0, None))
+        self.assertEqual(res["ran"], 4)
         [b] = self.batches()
-        self.assertEqual(b["endReason"], "BATCH_ERROR")
+        self.assertEqual(b["endReason"], "ALL_LEGS_DONE")
         self.assertGreaterEqual(b["logWriteFailures"], 1, "the swallowed logging failures are recorded in the receipt")
         self.assertIn("BATCH_LOG_FAILED", r.stderr)
 
@@ -4946,9 +4947,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # r3 (sol r2b B2): no short give-up any more; a slow start is waited out (the run's own 90 s bound ends the wait), and a runner that never pauses fails by name
         r, state = self._run_plan_with_log_held_at("CLAIM_TAKEN")
         self._assert_handshake(state, "CLAIM_TAKEN", r)
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: the held batch.log is counted, never a BATCH_ERROR (it was exit 12 while L rethrew)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
+        self.assertEqual((res["exitCode"], res["stopReason"]), (0, None))
+        self.assertGreaterEqual(res["logWriteFailures"], 1)
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r2_adv_a1_psq_escapes_every_quote_character_powershell_treats_as_a_single_quote(self) -> None:
@@ -6225,7 +6228,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         mk = state["markers"]
         self.assertEqual(mk["ack"].read_text(encoding="utf-8").strip(), mk["paused"].read_text(encoding="utf-8").strip() + " held")
         self.assertFalse(mk["expired"].exists())
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: the held log is counted, never a BATCH_ERROR (was 12)
+        self.assertGreaterEqual(batch_result(r.stdout)["logWriteFailures"], 1)
 
     def test_r3_b2_the_lock_is_let_go_when_the_locked_marker_cannot_be_written(self) -> None:
         # sol r2b hardening: an exception writing the marker after CreateFileW skipped CloseHandle. The marker path is a directory, so the write raises; the handle is closed anyway.
@@ -6251,18 +6255,284 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def test_r7_adv_a1_a_direct_log_line_that_cannot_be_appended_is_counted_and_said(self) -> None:
         # adversary r7 A1: L's own append threw into the batch catch without Register-LogFailure, so a held batch.log at CLAIM_TAKEN turned a healthy batch into
         # BATCH_ERROR / exit 12 (unchanged, r6's typed stop) with logWriteFailures=0 and no BATCH_LOG_FAILED line. Every append failure is counted and said, and counted once.
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: and L no longer rethrows it, so the batch carries on to its typed end (this row pinned BATCH_ERROR / 12 while it did)
         anchor = "Add-Content -LiteralPath $batchLog -Value $line"
         runner = self._patched_runner(anchor, "if ($Message -like 'CLAIM_TAKEN*') { throw [IO.IOException]::new('locked') }; " + anchor)
         args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (0, None, 4, 0))
         self.assertEqual(res["logWriteFailures"], 1, "one failed append is one failure, not two")
         [b] = self.batches()
-        self.assertEqual(b["logWriteFailures"], 1)
+        self.assertEqual((b["endReason"], b["logWriteFailures"]), ("ALL_LEGS_DONE", 1))
+        self.assertIn(" CLAIM_TAKEN batch=1 ", r.stdout, "the line still reaches stdout")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
         self.assertIn("BATCH_LOG_FAILED the batch log cannot be written (locked)", r.stderr)
+
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 (card notes; source lane-LEASE-BATCH-IDLE-END-UNSEEN-1-r3 summary.md:30-31): L counted a failed batch.log append and then
+    # RETHREW it, so a transition, QUIET-gate or progress line logged with L (BATCH_OPEN, START_HEAT_GATE, LEG <name> RUN, CAPS, ...) aborted the batch mid-transition on a
+    # disk-full, AV-locked or share-hiccup append. The one rule: a log line is best effort (counted with Register-LogFailure, said once on stderr, still on stdout, never
+    # thrown); a receipt write (batches.jsonl, batch-NN.json, leg-plan.json) stays fail-closed. The failure is injected at L's own append, the line a real failure throws from.
+    _TLB_APPEND = "Add-Content -LiteralPath $batchLog -Value $line"
+
+    def _tlb_run(self, fail_like: tuple[str, ...]) -> subprocess.CompletedProcess:
+        cond = " -or ".join(f"$Message -like '{psq(p)}'" for p in fail_like)
+        runner = self._patched_runner(self._TLB_APPEND, f"if ({cond}) {{ throw [IO.IOException]::new('simulated: disk full') }}; " + self._TLB_APPEND)
+        args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
+        args[args.index("-File") + 1] = str(runner)
+        return subprocess.run(args, capture_output=True, text=True, timeout=180, env=e)
+
+    def test_transition_log_best_effort_a_lease_transition_line_that_cannot_be_appended_keeps_the_batch_and_its_typed_result(self) -> None:
+        r = self._tlb_run(("BATCH_OPEN batch=*",))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"], res["notRun"]), (0, None, 4, 4, 0))
+        self.assertEqual(res["logWriteFailures"], 1)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["logWriteFailures"]), ("ALL_LEGS_DONE", 1))
+        self.assertIn(" BATCH_OPEN batch=1 ", r.stdout, "the line still reaches stdout")
+        self.assertNotIn(" BATCH_OPEN batch=1 ", (self.run_dir / "batch.log").read_text(encoding="utf-8"), "the append was refused (the case under test)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+        self.assertEqual(r.stderr.count("BATCH_LOG_FAILED"), 1, "said once")
+
+    def test_transition_log_best_effort_quiet_gate_and_progress_lines_that_cannot_be_appended_are_each_counted_once(self) -> None:
+        r = self._tlb_run(("START_HEAT_GATE *", "LEG * RUN batch=*", "CAPS *"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (0, None, 4, 0))
+        said = [ln for ln in r.stdout.splitlines() if re.match(r"^\S+ (START_HEAT_GATE |LEG \S+ RUN batch=|CAPS )", ln)]
+        self.assertGreaterEqual(len(said), 1 + 4, "CAPS once and at least one line per leg reach stdout\n" + r.stdout)
+        # adversary-0ee590bb.json A5: each of the three kinds was tried (the count alone passed with no START_HEAT_GATE line at all)
+        for kind in (r"START_HEAT_GATE ", r"LEG \S+ RUN batch=", r"CAPS "):
+            self.assertTrue(any(re.match(r"^\S+ " + kind, ln) for ln in said), f"no {kind!r} line was tried\n" + r.stdout)
+        self.assertEqual(res["logWriteFailures"], len(said), "every refused append is counted, once")
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        self.assertEqual([ln for ln in said if ln in log], [], "none of them reached batch.log (the case under test)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_a_receipt_write_still_fails_closed_when_no_log_line_can_be_appended(self) -> None:
+        # the other half of the rule: batches.jsonl is a directory (a receipt the run cannot write) and EVERY batch.log append fails. The log is counted and goes on;
+        # the receipt failure is still the typed RECEIPT_PERSIST_FAILED / exit 13 naming the file, never hidden by the log being best effort.
+        self._occupy_with_directory("batches.jsonl")
+        r = self._tlb_run(("*",))
+        self.assertEqual(r.returncode, 13, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"]), (13, "RECEIPT_PERSIST_FAILED", 4, 4))
+        self._assert_persist_failure_said(r, res, "batches.jsonl")
+        self.assertGreaterEqual(res["logWriteFailures"], 5)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_adv_a1_a_quiet_out_diagnostic_never_joins_the_probe_result(self) -> None:
+        # adversary-0ee590bb.json A1: the probe's evidence file cannot be written (a directory at its name) and the QUIET_OUT_UNWRITABLE line cannot be appended either. L wrote
+        # the line into Invoke-QuietProbe's own output, so the caller's result became an array (string + verdict). The line goes to stdout; the probe's verdict is intact.
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "quiet-01-fx-a-cpu-A-b01-a1.out.txt").mkdir()
+        r = self._tlb_run(("QUIET_OUT_UNWRITABLE *",))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"], res["notRun"]), (0, None, 4, 4, 0))
+        self.assertEqual(res["logWriteFailures"], 1)
+        self.assertEqual(res["legs"][0]["quietVerdict"], "QUIET", res["legs"][0])
+        # adversary-5d9357dc.json A6: the path may hold spaces (a temp dir such as `Review Cache!`), so it is matched up to the file name, not as one \S+ token
+        self.assertRegex(r.stdout, r"(?m)^\S+ QUIET_OUT_UNWRITABLE path=[^\r\n]*quiet-01-fx-a-cpu-A-b01-a1\.out\.txt reason=", "the diagnostic reaches stdout")
+
+    def _tlb_stalled_past_deadline(self, line_like: str, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, float]:
+        """A one-batch run whose `line_like` append stalls until 1 s past -DeadlineUtc and then fails; returns (result, seconds from the deadline to the process end)."""
+        dl_at = datetime.now(timezone.utc) + timedelta(seconds=45)
+        dl = utc_iso(dl_at)
+        self._tlb_dl_at = datetime.fromisoformat(dl.replace("Z", "+00:00"))
+        stall = (f"if ($Message -like '{psq(line_like)}') {{ while ([DateTime]::UtcNow -lt $deadline.AddSeconds(1)) {{ [Threading.Thread]::Sleep(100) }}; "
+                 "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        # r2 (adversary-2d1b5516.json A7): every Start-Sleep the runner's own code starts is recorded (its instant and its seconds), so a row refuses ANY whole-second sleep
+        # started past -DeadlineUtc, however short; the lateness bound alone let a 1 s sleep after a cut to 0 through. (Module and runspace code is not wrapped; the stall above
+        # waits with Thread.Sleep, so it is not recorded.)
+        self._tlb_sleeps = self.tmp / f"tlb-sleeps-{len(list(self.tmp.glob('tlb-sleeps-*')))}.txt"
+        fn_l = "function L([string]$Message) {"
+        wrap = ("function Start-Sleep { param([double]$Seconds = 0, [int]$Milliseconds = 0) "
+                f"[IO.File]::AppendAllText('{psq(str(self._tlb_sleeps))}', \"$([DateTime]::UtcNow.ToString('o')) $Seconds $Milliseconds`n\"); "
+                "if ($Seconds -gt 0) { Microsoft.PowerShell.Utility\\Start-Sleep -Seconds $Seconds } else { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds } }\n")
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND, (fn_l, wrap + fn_l))
+        args, e = self.batch_cmd(self.specs[:2], "-DeadlineUtc", dl, *extra, **env)
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        return r, (datetime.now(timezone.utc) - dl_at).total_seconds()
+
+    def test_transition_log_best_effort_adv_a2_a_busy_retry_line_stalled_past_the_deadline_starts_no_poll_sleep(self) -> None:
+        # adversary-0ee590bb.json A2: outside a thermal wait the GATE_BUSY retry sleep (-ClaimPollSec) was not cut at -DeadlineUtc; with the RETRY_IN_LEASE append no longer
+        # throwing, an append that stalled past the deadline slept a whole poll after it before the typed DEADLINE stop
+        r, late = self._tlb_stalled_past_deadline("RETRY_IN_LEASE *", "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: a -ClaimPollSec sleep started past it")
+        self.assertEqual(self._tlb_sleeps_past_deadline(), [], "no whole-second sleep may start past -DeadlineUtc (adversary-2d1b5516.json A7)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_adv_a2_sibling_a_cooldown_line_stalled_past_the_deadline_starts_no_cooldown_sleep(self) -> None:
+        r, late = self._tlb_stalled_past_deadline("COOLDOWN *", "-CooldownSec", "90")
+        self.assertIn(" COOLDOWN 90 s ", r.stdout, "the in-lease cooldown was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: the cooldown sleep started past it")
+        self.assertEqual(self._tlb_sleeps_past_deadline(), [], "no whole-second sleep may start past -DeadlineUtc (adversary-2d1b5516.json A7)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def _tlb_sleeps_past_deadline(self) -> list[str]:
+        """The recorded runner sleeps of a whole second or more that started at or after the last run's -DeadlineUtc (see _tlb_stalled_past_deadline)."""
+        rows = self._tlb_sleeps.read_text(encoding="utf-8").splitlines() if self._tlb_sleeps.exists() else []
+        return [ln for ln in rows if float(ln.split()[1]) >= 1 and datetime.fromisoformat(ln.split()[0][:26] + "+00:00") >= self._tlb_dl_at]
+
+    def test_transition_log_best_effort_r2_timing_sweep_no_sleep_after_a_stalled_line_outlives_the_lease_or_the_deadline(self) -> None:
+        # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary-2d1b5516.json A1/A2 (and A2's siblings): the runner's OWN text for the three in-lease sleeps that follow a log line
+        # (the busy retry, the in-lease cooldown, the thermal poll) runs on a fake clock (`[DateTime]::UtcNow` -> `$script:now`; L advances it by the stall; Start-Sleep records),
+        # swept over the stall (0..200 s, 2.5 s steps), the lease room before the line (61..400 s) and the time left before -DeadlineUtc (0.5 s .. none). Every sleep it starts must
+        # end inside the lease (the room after the leg's budget for a retry or a poll, the room itself for a cooldown) and no later than -DeadlineUtc, to the exact instant: the
+        # room and deadline reads that size a sleep are floored (r2 pass 4, adversary-a1e78283.json A6: an [int] cast rounds 0.6 s of room up to a 1 s sleep).
+        text = RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def cut(start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, "the runner line moved: update this fixture: " + start)
+            i = text.index(start)
+            j = text.index(end, i)
+            self.assertLess(j - i, 8000, "the block grew past the sleep it should end at: " + start)
+            return text[i:j + len(end)].replace("[DateTime]::UtcNow", "$script:now")
+        blocks = {"busy": cut('L "RETRY_IN_LEASE leg=$($leg.name)', "if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }") + "\n}",
+                  "cool": cut("$cdSec = [int][Math]::Min([long]$CooldownSec,", "if ($cdSec -gt 0) { Start-Sleep -Seconds $cdSec }"),
+                  "poll": cut("$sleep = [int][Math]::Max(1, [Math]::Min($gb.sleepSec, $roomNow - $legBudget))", "if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }")}
+        ps = ["$ErrorActionPreference = 'Stop'",
+              "function L([string]$Message) { $script:now = $script:now.AddSeconds($script:stallSec) }",
+              "function Start-Sleep { param([double]$Seconds) $script:slept = $Seconds }",
+              "function Get-IdleAllowanceSec { 100000 }", "function Format-Mean($m) { 'x' }", "function Get-ThermalElapsedSec { 0 }",
+              "function Get-VenueThermalProbeBudget { param($CapSec, $DispatchGraceSec, $ElapsedSec, $SlowestReprobeSec, $WantSleepSec) [pscustomobject]@{ sleepSec = $WantSleepSec; mayStartProbe = $true; mayDispatchNow = $true } }",
+              "$legBudget = 60; $LeaseMarginSec = 0; $RecheckSec = 1; $ClaimPollSec = 90; $ProbeIdleMarginSec = 60; $CooldownSec = 90; $ThermalWaitCapSec = 600; $ThermalDispatchGraceSec = 0",
+              "$leg = [pscustomobject]@{ name = 'L1' }; $batchNo = 1; $q = [pscustomobject]@{ verdict = 'GATE_BUSY'; mean = 1.0; heatText = 'hot' }; $thermalActive = $false",
+              "$gb = [pscustomobject]@{ sleepSec = 90 }; $gs = [pscustomobject]@{ waitSec = 0 }",
+              "$t0 = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $sleeps = 0",
+              "$blocks = @{ " + "; ".join(f"{k} = {{\n{v}\n}}" for k, v in blocks.items()) + " }",
+              # r2 pass 4 (adversary-a1e78283.json A6): fractional rooms too (0.6 s, 60.6 s: the [int] cast rounded them up), and no allowance over the exact lease instant below
+              "foreach ($site in 'busy', 'cool', 'poll') { foreach ($roomSec in 0.6, 60.6, 61, 61.5, 62.4, 70, 90, 150, 400) { foreach ($dlSec in 0.5, 1.5, 30, 100000) { for ($stall = 0.0; $stall -le 200; $stall += 2.5) {",
+              "  $script:now = $t0; $script:stallSec = $stall; $script:slept = 0; $th = @{ reprobePending = $false; slowProbeSec = 0 }",
+              "  $leaseEnd = $t0.AddSeconds($roomSec + $LeaseMarginSec); $deadline = $t0.AddSeconds($dlSec)",
+              "  $roomNow = [int](($leaseEnd - $script:now).TotalSeconds) - $LeaseMarginSec; $room = $roomNow; $b = @{ endReason = $null; endDetail = $null }",
+              "  foreach ($once in 1) { . $blocks[$site] }",
+              "  $points++",
+              "  if ($script:slept -gt 0) { $sleeps++",
+              "    $endAt = $script:now.AddSeconds($script:slept); $leaseLimit = $leaseEnd.AddSeconds(-$LeaseMarginSec - $(if ($site -eq 'cool') { 0 } else { $legBudget }))",
+              "    if ($endAt -gt $leaseLimit) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $leaseLimit).TotalSeconds) s past the lease bound\") }",
+              "    if ($endAt -gt $deadline) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $deadline).TotalSeconds) s past -DeadlineUtc\") }",
+              "  } } } } }",
+              "[pscustomobject]@{ points = $points; sleeps = $sleeps; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 3"]
+        script = self.tmp / "timing-sweep.ps1"
+        script.write_text("\n".join(ps) + "\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["points"], 3 * 9 * 4 * 81, got)
+        self.assertGreater(got["sleeps"], 300, "the sweep must reach the sleeps it bounds (the case under test)")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r2_adv_a7_the_sleep_recorder_sees_a_one_second_sleep_after_a_cut_to_zero(self) -> None:
+        # adversary-2d1b5516.json A7 (the oracle checked against its own mutant): the busy retry's sleep is made to run 1 s even when the deadline cut returns 0. The lateness
+        # bound alone accepted that; the recorder must report the sleep started past -DeadlineUtc.
+        anchor = "if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }"
+        self.assertEqual(RUNNER.read_text(encoding="utf-8").count(anchor), 1, "the runner line moved: update this fixture")
+        orig = self._patched_runner
+
+        def mutant(old: str, new: str, *more: tuple[str, str]) -> Path:
+            return orig(old, new, *more, (anchor, "Start-Sleep -Seconds ([Math]::Max(1, $busySleep))"))
+        self._patched_runner = mutant   # type: ignore[method-assign]
+        try:
+            r, _late = self._tlb_stalled_past_deadline("RETRY_IN_LEASE *", "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        finally:
+            del self._patched_runner
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        past = self._tlb_sleeps_past_deadline()
+        self.assertEqual(len(past), 1, past)
+        self.assertEqual(float(past[0].split()[1]), 1.0, past)
+
+    def test_transition_log_best_effort_r2_adv_a1_no_probe_dispatches_after_the_deadline_once_a_busy_retry_line_stalls_to_under_a_second_left(self) -> None:
+        # adversary-2d1b5516.json A1 (= adversary-5d9357dc.json A2): the RETRY_IN_LEASE append stalls to under one second before -DeadlineUtc and then fails. r1's cut makes the
+        # busy sleep 0, the loop top passes before the deadline, and the next probe's guards (a share stall, simulated at its launch verdict) carry it past -DeadlineUtc. A
+        # probe outside a thermal wait had no dispatch-time deadline check, so it dispatched after the deadline. Now no probe starts with under one whole second left: the batch
+        # ends DEADLINE (exit 3) on the one busy probe it ran.
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45))
+        stall = ("if ($Message -like 'RETRY_IN_LEASE *') { while ([DateTime]::UtcNow -lt $deadline.AddMilliseconds(-900)) { [Threading.Thread]::Sleep(20) }; "
+                 "$script:tlbGuardStall = $true; throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        guard = "$lv = Get-ProbeLaunchVerdict $MaxWaitSec;"
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND,
+                                      (guard, "if ($script:tlbGuardStall) { while ([DateTime]::UtcNow -lt $deadline.AddMilliseconds(500)) { [Threading.Thread]::Sleep(20) } }; " + guard))
+        args, e = self.batch_cmd(self.specs[:2], "-DeadlineUtc", dl, "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertEqual([k for k in self.kinds() if k.startswith("QUIET:")], ["QUIET:BUSY"], "no probe may dispatch after -DeadlineUtc")
+        [b] = self.batches()
+        self.assertEqual(b["endReason"], "DEADLINE", b)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a2_a_busy_retry_sleep_is_sized_from_the_lease_room_read_after_its_stalled_line(self) -> None:
+        # adversary-2d1b5516.json A2 (= adversary-5d9357dc.json A4): an 80 s lease and -LegBudgetSec 60 leave about 18 s of room after the leg budget at the busy probe. The
+        # RETRY_IN_LEASE append stalls past the lease's end and fails. The busy sleep was sized from the room read BEFORE the append (about 18 s: a sleep that starts after the
+        # lease ended, the claim still held). The room is read again after the append: under one -RecheckSec, the batch ends LEASE_REMAINING_SHORT at once.
+        marker = self.tmp / "a2-stall-end.txt"
+        stall = ("if ($Message -like 'RETRY_IN_LEASE *') { while ([DateTime]::UtcNow -lt $leaseEnd.AddSeconds(1)) { [Threading.Thread]::Sleep(100) }; "
+                 f"[IO.File]::WriteAllText('{psq(str(marker))}', [DateTime]::UtcNow.ToString('o')); throw [IO.IOException]::new('simulated: share stalled, then failed') }}; ")
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND)
+        args, e = self.batch_cmd(self.specs[:1], "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET", FAKE_LEASE_REMAIN="80,2700")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertTrue(marker.exists(), "the stall ran (the case under test)")
+        b1 = self.batches()[0]
+        self.assertEqual(b1["endReason"], "LEASE_REMAINING_SHORT", b1)
+        stall_end = datetime.fromisoformat(marker.read_text(encoding="utf-8").strip()[:26] + "+00:00")
+        out = r.stdout.splitlines()
+        i = next(k for k, ln in enumerate(out) if " RETRY_IN_LEASE " in ln)
+        nxt = next(ln for ln in out[i + 1:] if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ", ln))
+        gap = (datetime.strptime(nxt.split()[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) - stall_end).total_seconds()
+        self.assertLess(gap, 8, f"the batch slept {gap:.1f} s after its lease ended, on room read before the stalled append: {nxt}")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a3_an_open_whose_readback_line_stalls_past_the_deadline_is_never_submitted(self) -> None:
+        # adversary-2d1b5516.json A3 (= adversary-5d9357dc.json A3): the sidecar read-back is live before -DeadlineUtc, and its BATCH_OPEN_LIVENESS_READBACK append stalls past the
+        # deadline and fails. The open was then submitted on the stale read-back with its notAfterUtc already passed (the real um-run refuses it before placement: a maybe-sent
+        # open, a cancel and close, exit 11 and a lease-cap charge). The open's dispatch predicate now refuses it at its dispatch: DEADLINE (exit 3), nothing sent.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_LIVENESS_READBACK *")
+        self.assertIn(" BATCH_OPEN_LIVENESS_READBACK ", r.stdout, "the read-back line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open may be submitted past its notAfterUtc (and none is cancelled or closed)")
+        [b] = self.batches()
+        self.assertEqual(b["endReason"], "DEADLINE", b)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_p4_a7_a_submit_line_stalled_past_the_deadline_makes_no_sidecar_and_sends_no_open(self) -> None:
+        # adversary-a1e78283.json A7 (and A2, same line): BATCH_OPEN_SUBMIT stalls past -DeadlineUtc and fails. The runner then wrote the open's liveness sidecar on the share and started
+        # its keeper after the deadline (the open itself was refused later), on an admission wait sampled before the line. The open's predicate is asked again right after the line:
+        # DEADLINE (exit 3), no sidecar, no open.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_SUBMIT *")
+        self.assertIn(" BATCH_OPEN_SUBMIT ", r.stdout, "the submit line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertNotIn(" BATCH_OPEN_LIVENESS ", r.stdout, "no sidecar may be written past the deadline")
+        self.assertEqual(sorted(p.name for p in (self.share / "notafter").glob("*")) if (self.share / "notafter").exists() else [], [], "no sidecar file on the share")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open was sent")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a5_no_by_name_open_read_starts_after_a_still_waiting_line_stalls_past_the_deadline(self) -> None:
+        # adversary-5d9357dc.json A5: um-run gave up while the agent held the open in its gate; the BATCH_OPEN_STILL_WAITING append stalls past -DeadlineUtc and fails. The by-name
+        # loop then started a result read (a share read with its own budget) before it asked the deadline. It asks first now: no read, the open stays UNRESOLVED, the batch ends DEADLINE.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_STILL_WAITING *", FAKE_OPEN_MODES="gatewait")
+        self.assertIn(" BATCH_OPEN_STILL_WAITING ", r.stdout, "the gate wait was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE", r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["openOutcome"], b["openLeaseWait"]), ("DEADLINE", "UNRESOLVED", "EXIT_75_WAIT"), b)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "the open is never resubmitted")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r7_adv_a2_a_leg_whose_process_cannot_be_created_stays_not_run(self) -> None:
         # adversary r7 A2: the in-flight marker was set before Process.Start, so a command line past Windows' 32767 characters (an unrestricted -SheetCopyDir) failed at
