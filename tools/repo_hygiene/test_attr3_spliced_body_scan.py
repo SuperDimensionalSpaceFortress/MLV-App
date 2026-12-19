@@ -5548,6 +5548,138 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in rows}
         self.assertEqual(got, {label: want for label, (_, want) in rows.items()}, describe(result["splicedViolations"]))
 
+    # r18: the scanner's cap on the distinct imported alias targets no module function or session command answers ($script:importedUnansweredLimit).
+    IMPORTED_UNANSWERED_LIMIT = 32
+    # r18 (sol r17 pass 3 A2): the stock-extractor noun's literal prefixes an Import-Module -Prefix may peel off (8, so 256 distinct subsets).
+    R18_PREFIXES = ("A", "At", "Att", "Attr", "AttrC", "AttrCu", "AttrCud", "AttrCuda")
+
+    @staticmethod
+    def r18_two_level_alias_module(module: Path, count: int, *, extractor: bool = True) -> None:
+        aliases = "".join(f"Set-Alias A{i:04d} U{i:04d}\nSet-Alias U{i:04d} Resolve-LaneLocal\n" for i in range(1, count + 1))
+        module.write_text((standard_extractor_module(["Probe"]) if extractor else "function Probe {\n    7\n}\n") + aliases, encoding="utf-8")
+
+    def test_r18_a1_two_level_imported_aliases_stay_linear(self) -> None:
+        """sol r17 pass 3 A1 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): one module with n `Set-Alias A<i> U<i>` and n
+        `Set-Alias U<i> Resolve-LaneLocal`, and n splice sources that each define Resolve-LaneLocal and call Probe by the module's literal
+        path. No module function or session command answers the n distinct U<i> nor Resolve-LaneLocal, so the n+1 unanswered imported
+        targets were re-checked in every tree (n x (n+1), aliasWork 272 / 1056 / 4160 at 16 / 32 / 64). A tree now reads at most
+        $script:importedUnansweredLimit of them; past it the tree's aliases are unreadable (fail closed), so the work per tree is bounded."""
+        def build(run_dir, size):
+            module = run_dir / "M.psm1"
+            self.r18_two_level_alias_module(module, size)
+            sources = []
+            for k in range(1, max(size, 1) + 1):
+                source = run_dir / f"S{k:04d}.ps1"
+                source.write_text("function Resolve-LaneLocal { 'ok' }\n"
+                                  f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{module}'\n", encoding="utf-8")
+                sources.append(source)
+            return [module], sources
+        self.assert_linear({"r18-a1-two-level-imported-aliases": (build, ("aliasWork",))})
+
+    def test_r18_a1_imported_unanswered_targets_past_the_cap_fail_closed(self) -> None:
+        """The cap is a fail-closed bound, pinned at its edge. A module whose imported aliases leave exactly the limit of distinct targets
+        unanswered (limit-1 two-level chains plus Resolve-LaneLocal) still binds in a source that defines Resolve-LaneLocal; one more chain
+        puts the count past the limit, and the same source is refused. Control: a source that answers none of them is refused at either
+        size (the tree's own check, unchanged)."""
+        limit = self.IMPORTED_UNANSWERED_LIMIT
+        self.assertIn(f"$script:importedUnansweredLimit = {limit}\n", SCANNER.read_text(encoding="utf-8"))
+        got = {}
+        for label, chains in (("under", limit - 1), ("over", limit)):
+            with tempfile.TemporaryDirectory(prefix=f"attr3-r18-a1-{label}-") as tmp:
+                td = _long_path(Path(tmp))
+                module = td / "M.psm1"
+                self.r18_two_level_alias_module(module, chains)
+                call = f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{module}'\n"
+                (td / "answers.ps1").write_text("function Resolve-LaneLocal { 'ok' }\n" + call, encoding="utf-8")
+                (td / "silent.ps1").write_text(call, encoding="utf-8")
+                result = run_scan(modules=[module], splice_sources=[td / "answers.ps1", td / "silent.ps1"])
+                for leaf in ("answers", "silent"):
+                    got[f"{label}-{leaf}"] = sorted(set(self.call_tokens(result, f"{leaf}.ps1")))
+        self.assertEqual(got, {"under-answers": [], "under-silent": ["unproven-binding"],
+                               "over-answers": ["unproven-binding"], "over-silent": ["unproven-binding"]})
+
+    def r18_prefix_subset_source(self, source: Path, j: int, base: Path, prefixed: Path) -> None:
+        lines = [f"Import-Module '{base}'\n"]
+        lines += [f"Import-Module '{prefixed}' -Prefix '{p}'\n" for bit, p in enumerate(self.R18_PREFIXES) if j >> bit & 1]
+        source.write_text("".join(lines) + f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{base}'\n", encoding="utf-8")
+
+    def test_r18_a2_prefix_subsets_share_the_module_walk(self) -> None:
+        """sol r17 pass 3 A2 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n modules (M0000 the stock extractor, the rest a clean
+        Probe) and n sources; source j imports M0000 and then M0001 with -Prefix p for each set bit of j over literal prefixes of the
+        extractor's noun (the finding's six, extended to eight so 4n sources stay distinct). Each subset is a new set of evaluated names,
+        and each new set walked every module (n x n module visits, uncounted). The first module that replaces each NAME is now found once
+        per name (moduleReplacementWork counts each module and each name read), and a set is merged from its names."""
+        def build(run_dir, size):
+            modules = [run_dir / f"M{i:04d}.psm1" for i in range(max(size, 2))]
+            modules[0].write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for module in modules[1:]:
+                module.write_text("function Probe {\n    7\n}\n", encoding="utf-8")
+            sources = []
+            for j in range(max(size, 1)):
+                source = run_dir / f"S{j:04d}.ps1"
+                self.r18_prefix_subset_source(source, j, modules[0], modules[1])
+                sources.append(source)
+            return modules, sources
+        self.assert_linear({"r18-a2-prefix-subsets": (build, ("moduleReplacementWork",))})
+
+    def test_r18_a2_a_name_memo_keeps_each_sources_replacement(self) -> None:
+        """The per-name memo must not change a verdict. M0001 defines, at top level, `function Get-CudaEmbeddedFunctionSource`, which an
+        Import-Module -Prefix 'Attr' renames into the extractor. A source that imports M0001 with that prefix is refused (whether a source
+        without it was read first or not), and one that imports it with another prefix, or without one, binds."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r18-a2m-") as tmp:
+            td = _long_path(Path(tmp))
+            base, renamer = td / "M0000.psm1", td / "M0001.psm1"
+            base.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            renamer.write_text("function Get-CudaEmbeddedFunctionSource { 'x' }\n", encoding="utf-8")
+            call = f"$e = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe' -ModulePath '{base}'\n"
+            bodies = {
+                "a-plain": f"Import-Module '{base}'\n",
+                "b-renamed": f"Import-Module '{base}'\nImport-Module '{renamer}' -Prefix 'Attr'\n",
+                "c-other-prefix": f"Import-Module '{base}'\nImport-Module '{renamer}' -Prefix 'Zz'\n",
+                "d-renamed-again": f"Import-Module '{renamer}' -Prefix 'Attr'\nImport-Module '{base}'\n",
+            }
+            for label, body in bodies.items():
+                (td / f"{label}.ps1").write_text(body + call, encoding="utf-8")
+            result = run_scan(modules=[base, renamer], splice_sources=[td / f"{label}.ps1" for label in bodies])
+        got = {label: sorted(set(self.call_tokens(result, f"{label}.ps1"))) for label in bodies}
+        self.assertEqual(got, {"a-plain": [], "b-renamed": ["unproven-binding"], "c-other-prefix": [], "d-renamed-again": ["unproven-binding"]},
+                         describe(result["splicedViolations"]))
+
+    def test_r18_a3_stacked_scriptblock_constraints_stay_linear(self) -> None:
+        """sol r17 pass 3 A3 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n adjacent `[scriptblock]` constraints on `$b = { 7 }`.
+        Each of the n conversions walked down to the variable, up to the assignment and down the left-hand chain again before the
+        typed-store memo (512 / 2048 / 8192 wrapper links at 16 / 32 / 64, uncounted). Each chain end is now memoized per node
+        (attrChainWork counts each wrapper link a walk reads). Sibling: the same chain in a spliced function's body."""
+        def top_level(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = ("[scriptblock]" * size + "$b = { 7 }\n") if size else ""
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        def spliced_body(run_dir, size):
+            body = ("    " + "[scriptblock]" * size + "$b = { 7 }\n") if size else ""
+            text = standard_extractor_module() + "function Probe {\n" + body + "    Get-Date\n}\n"
+            (run_dir / "Extractor.psm1").write_text(text, encoding="utf-8")
+            (run_dir / "src.ps1").write_text(self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        self.assert_linear({"r18-a3-stacked-constraints": (top_level, ("attrChainWork",)),
+                            "r18-a3-stacked-constraints-spliced": (spliced_body, ("attrChainWork",))})
+
+    def test_r18_a3_a_shared_chain_keeps_each_verdict(self) -> None:
+        """The per-node chain memo must not change a verdict. Stacked [scriptblock] constraints on a literal store bind (the finding's
+        control: PowerShell accepts it and the block returns 7); the same chain storing a string, a later string store, a stacked
+        conversion that is not an assignment target, and a [ValidateNotNull()] wrapper over a string store are runtime code."""
+        rows = {
+            "stacked-literal": ("[scriptblock][scriptblock][scriptblock]$b = { 7 }\n& $b\n", []),
+            "stacked-string": ("[scriptblock][scriptblock]$b = 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "stacked-later-store": ("[scriptblock][scriptblock]$b = { 7 }\n$b = 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "stacked-not-target": ("$s = 'Write-Output 8'\n$x = [scriptblock][scriptblock]$s\n", ["unproven-binding"]),
+            "validate-string": ("[ValidateNotNull()][scriptblock]$b = 'Write-Output 8'\n& $b\n", ["unproven-binding"]),
+            "control-validate-literal": ("[ValidateNotNull()][scriptblock]$b = { 7 }\n& $b\n", []),
+        }
+        self.assert_rows(rows, "attr3-r18-a3-")
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
