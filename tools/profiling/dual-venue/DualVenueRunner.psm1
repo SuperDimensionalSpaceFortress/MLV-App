@@ -3452,6 +3452,42 @@ function Get-DvMatrixRates {
     }
 }
 
+function Get-DvMatrixSpeedCellRefusal {
+    <#
+    .SYNOPSIS
+    LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r20 (adversary pass 16 A2): why this receipt is never a measured speed cell, or '' when nothing here refuses it. The ONE
+    rule Get-DvMatrixRow applies before it reads any rate, shared with the venue baseline (Invoke-VenueBaseline.ps1 Get-RowFigures), which stored an fps map and
+    counted the row as measured for a receipt the matrix had refused. Refused: a visual twin (by the plan entry's leg id, its spec file leaf, or the receipt's
+    leg id); a receipt naming look in more than one letter case; a look block that carries paired stills (Test-DvPairedSeekLook); and receipt text that names
+    look or a paired-seek member twice, or that the strict reader cannot read. Pure apart from parsing -ReceiptText.
+    #>
+    param($PlanEntry, [Parameter(Mandatory)]$Receipt, [AllowNull()][AllowEmptyString()][string]$ReceiptText = '')
+    # r6 (sol r5 B1): a visual twin's rates are never read, whichever path its plan entry or receipt came through (the entry's leg id and the receipt's leg id both count)
+    # (r10, adversary r10 A2 sibling: the plan entry's spec file leaf counts too, as it does in the planner)
+    $entrySpecLeaf = $(if ([string](Get-DvProp $PlanEntry 'specPath')) { [IO.Path]::GetFileName([string](Get-DvProp $PlanEntry 'specPath')) } else { '' })
+    if ((Test-DvVisualTwinName (Get-DvProp $PlanEntry 'legId')) -or (Test-DvVisualTwinName (Get-DvProp $Receipt 'legId')) -or (Test-DvVisualTwinName $entrySpecLeaf)) {
+        return 'a visual twin (capture-perturbed fps) is never a measured speed cell'
+    }
+    # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
+    # r16 (adversary pass 12 A2): every casing of `look` (an -AsHashtable receipt is case-sensitive and can hold two), so a dictionary and an object agree
+    $receiptLookMembers = @(Get-DvObjectMembersNamed $Receipt 'look')
+    # r19 (adversary pass 15 A1): two casings of look (a case-sensitive dictionary) are ambiguous whatever their values, as the validator types them
+    if ($receiptLookMembers.Count -gt 1) {
+        return 'the receipt names look in more than one letter case: an ambiguous paired-seek receipt is never a measured speed cell'
+    }
+    foreach ($lookMember in $receiptLookMembers) {
+        if (Test-DvPairedSeekLook $lookMember.Value) {
+            return 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'
+        }
+    }
+    # r18 (adversary pass 13 A2): the parse kept only the last of two same-name members, so "pairedSeek": null after a block read as no paired leg
+    $textPaired = Get-DvReceiptTextPairedSeekFacts -ReceiptText $ReceiptText
+    if ($textPaired.duplicate -or $textPaired.unreadable) {
+        return 'the receipt text names look or a paired-seek member twice, or cannot be read strictly: an ambiguous paired-seek receipt is never a measured speed cell'
+    }
+    ''
+}
+
 function Get-DvMatrixRow {
     <#
     .SYNOPSIS
@@ -3489,29 +3525,10 @@ function Get-DvMatrixRow {
     $row.hostLoadProvisional = -not ($hlProv -is [bool] -and -not $hlProv -and $hlState -is [string] -and [string]::Equals($hlState, 'quiet', [StringComparison]::Ordinal) -and $hlColl -is [bool] -and $hlColl)
     if ($null -eq $Receipt) { $row.note = 'the leg wrote no receipt'; return [pscustomobject]$row }
     $row.outcome = [string](Get-DvProp $Receipt 'outcome'); $row.receiptId = [string](Get-DvProp $Receipt 'receiptId')
-    # r6 (sol r5 B1): a visual twin's rates are never read, whichever path its plan entry or receipt came through (the entry's leg id and the receipt's leg id both count)
-    # (r10, adversary r10 A2 sibling: the plan entry's spec file leaf counts too, as it does in the planner)
-    $entrySpecLeaf = $(if ([string](Get-DvProp $PlanEntry 'specPath')) { [IO.Path]::GetFileName([string](Get-DvProp $PlanEntry 'specPath')) } else { '' })
-    if ((Test-DvVisualTwinName (Get-DvProp $PlanEntry 'legId')) -or (Test-DvVisualTwinName (Get-DvProp $Receipt 'legId')) -or (Test-DvVisualTwinName $entrySpecLeaf)) {
-        $row.note = 'a visual twin (capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
-    }
-    # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
-    # r16 (adversary pass 12 A2): every casing of `look` (an -AsHashtable receipt is case-sensitive and can hold two), so a dictionary and an object agree
-    $receiptLookMembers = @(Get-DvObjectMembersNamed $Receipt 'look')
-    # r19 (adversary pass 15 A1): two casings of look (a case-sensitive dictionary) are ambiguous whatever their values, as the validator types them
-    if ($receiptLookMembers.Count -gt 1) {
-        $row.note = 'the receipt names look in more than one letter case: an ambiguous paired-seek receipt is never a measured speed cell'; return [pscustomobject]$row
-    }
-    foreach ($lookMember in $receiptLookMembers) {
-        if (Test-DvPairedSeekLook $lookMember.Value) {
-            $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
-        }
-    }
-    # r18 (adversary pass 13 A2): the parse kept only the last of two same-name members, so "pairedSeek": null after a block read as no paired leg
-    $textPaired = Get-DvReceiptTextPairedSeekFacts -ReceiptText $ReceiptText
-    if ($textPaired.duplicate -or $textPaired.unreadable) {
-        $row.note = 'the receipt text names look or a paired-seek member twice, or cannot be read strictly: an ambiguous paired-seek receipt is never a measured speed cell'; return [pscustomobject]$row
-    }
+    # r20 (adversary pass 16 A2): the speed-cell refusals (visual twin, paired-seek look, ambiguous look or paired-seek members) are ONE helper, so the
+    # baseline (Invoke-VenueBaseline.ps1 Get-RowFigures) refuses the same receipts this reader leaves without rates
+    $speedCellRefusal = Get-DvMatrixSpeedCellRefusal -PlanEntry $PlanEntry -Receipt $Receipt -ReceiptText $ReceiptText
+    if ($speedCellRefusal) { $row.note = $speedCellRefusal; return [pscustomobject]$row }
     $display = Get-DvProp $Receipt 'display'
     if ($null -ne $display) {
         $row.observedDisplay = [string](Get-DvProp $display 'observedMode')
@@ -7300,6 +7317,10 @@ function Test-DvReceiptValid {
     $receiptLooks = @(Get-DvObjectMembersNamed $Receipt 'look')
     $pairedMembers = @(foreach ($lookMember in $receiptLooks) { Get-DvObjectMembersNamed $lookMember.Value 'pairedSeek' })
     if ($receiptLooks.Count -gt 1 -or $pairedMembers.Count -gt 1) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt names look, or look.pairedSeek, in more than one letter case, so no one paired block is the receipt''s') }
+    # r20 (adversary pass 16 A3): look.pairedSeekFrames too. The text check below sees a member named twice in ONE casing; a parsed dictionary receipt
+    # (-AsHashtable, no -ReceiptText) can hold pairedSeekFrames and PairedSeekFrames side by side, and no one frame list is then the receipt's
+    $pairedFrameMembers = @(foreach ($lookMember in $receiptLooks) { if (Test-DvIsLookObject $lookMember.Value) { Get-DvObjectMembersNamed $lookMember.Value 'pairedSeekFrames' } })
+    if ($pairedFrameMembers.Count -gt 1) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt names look.pairedSeekFrames in more than one letter case, so no one paired frame list is the receipt''s') }
     # r18 (adversary pass 13 A1 sibling): the writer writes look as null or ONE object; a look that is anything else (an array wrapping a block, a string)
     # hides any pairedSeek member from the read above, so it fails closed
     if (@($receiptLooks | Where-Object { $null -ne $_.Value -and -not (Test-DvIsLookObject $_.Value) }).Count -gt 0) { $invalid.Add('PAIRED_SEEK_MEMBER_AMBIGUOUS: the receipt look is not one object (an array or a scalar), so no one paired block is the receipt''s') }
@@ -8190,8 +8211,11 @@ function Test-DvCriteria {
             # PLAYBACK-LOOK-ASSIST-ONOFF-AB-1 (adversary A1 on 2180ebe6): a criterion whose value is a boolean is met only by a real boolean. PowerShell's coercive
             # `0 -eq $false` / `'false' -eq $false` made a summary lookAssistForced of 0 or "false" pass the Look-Assist-OFF arm (and `1`/"True" the ON arm); every
             # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
-            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } else { $actual -eq $want }) }
-            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } else { $actual -ne $want }) }
+            # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r20 (adversary pass 16 A1): a criterion whose value is a string is met only by a real string. `$true -eq 'cinematic'`
+            # converts the string to a Boolean (non-empty: true), so a summary lookFlavorReported of true passed the corpus legs' lookFlavorReported eq "cinematic"
+            # (and `$true -ne 'classic'` failed it). String to string compares as before (PowerShell -eq / -ne, case-insensitive).
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -eq $want) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -ne $want) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }
@@ -9838,7 +9862,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixSpeedCellRefusal, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

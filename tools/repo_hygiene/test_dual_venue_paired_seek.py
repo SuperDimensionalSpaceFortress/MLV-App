@@ -2580,6 +2580,143 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertTrue(by[case]["measured"], by[case])
                 self.assertEqual(by[case]["paired"], [False], by[case])
 
+    @requires_windows_pwsh
+    def test_r20_p16_a1_a_string_criterion_is_met_only_by_a_string_differential(self) -> None:
+        """r20 (adversary pass 16 A1): Test-DvCriteria compared a string criterion with PowerShell's coercive -eq, so a summary lookFlavorReported of the Boolean
+        true met the corpus legs' lookFlavorReported eq "cinematic" (`$true -eq 'cinematic'` converts the string to a Boolean) and the runner wrote a raw PASS for a
+        run that reported no flavour. Differential: every (op, criterion value, metric value) of a generated table is judged by the evaluator and by an exact
+        Python oracle (a Boolean criterion is met only by a Boolean, a string criterion only by a string, case-insensitively, as PowerShell -eq compares strings).
+        Then the three corpus specs' own criteria: a Boolean or an array flavour fails, the string "cinematic" passes (the control)."""
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        wants = ["cinematic", "classic", "", True, False]
+        actuals = [True, False, 0, 1, 2.5, "cinematic", "CINEMATIC", "classic", "", "True", "False", "0", ["cinematic"], [True]]
+
+        def oracle(op: str, want, actual) -> bool:
+            if isinstance(want, bool):
+                same = type(actual) is bool and actual == want
+                return same if op == "eq" else (type(actual) is bool and actual != want)
+            same = type(actual) is str and actual.casefold() == want.casefold()
+            return same if op == "eq" else (type(actual) is str and actual.casefold() != want.casefold())
+
+        cases = [{"op": op, "want": w, "actual": a} for op in ("eq", "ne") for w in wants for a in actuals]
+        corpus = {rel: json.loads((DV / rel).read_text(encoding="utf-8"))["criteria"] for rel in GRADE_CORPUS_LEGS}
+        flavours = {"bool-true": True, "array": ["cinematic"], "classic": "classic", "control-cinematic": "cinematic"}
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p16-a1-") as tmp:
+            cases_path = Path(tmp) / "p16a1.json"
+            cases_path.write_text(json.dumps({"cases": cases, "corpus": corpus, "flavours": flavours}), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P16 | ConvertFrom-Json\n"
+                "$res = & (Get-Module DualVenueRunner) { param($all)\n"
+                "  $d = foreach ($c in $all.cases) { $m = [pscustomobject]@{ x = $c.actual }\n"
+                "    $v = Test-DvCriteria -Criteria @([pscustomobject]@{ metric = 'x'; op = $c.op; value = $c.want }) -Metrics $m; [bool]$v.pass }\n"
+                "  $s = foreach ($leg in $all.corpus.PSObject.Properties) { foreach ($role in 'acceptance', 'supplementary') { foreach ($fl in $all.flavours.PSObject.Properties) {\n"
+                "    $m = [pscustomobject]@{ lookAssistForced = $true; lookFlavorReported = $fl.Value }\n"
+                "    [ordered]@{ leg = $leg.Name; role = $role; flavour = $fl.Name; pass = [bool](Test-DvCriteria -Criteria $leg.Value.$role.cpu -Metrics $m).pass } } } }\n"
+                "  [ordered]@{ diff = @($d); specs = @($s) } } $all\n"
+                "$res | ConvertTo-Json -Compress -Depth 5",
+                DVE_P16=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(got["diff"]), len(cases))
+        mismatches = [(c["op"], c["want"], c["actual"], got_pass) for c, got_pass in zip(cases, got["diff"]) if got_pass != oracle(c["op"], c["want"], c["actual"])]
+        self.assertEqual(mismatches, [], "Test-DvCriteria eq/ne disagree with the typed oracle")
+        self.assertEqual(len(got["specs"]), len(GRADE_CORPUS_LEGS) * 2 * len(flavours))
+        for row in got["specs"]:
+            with self.subTest(leg=row["leg"], role=row["role"], flavour=row["flavour"]):
+                self.assertEqual(row["pass"], row["flavour"] == "control-cinematic", "only the string cinematic meets lookFlavorReported eq cinematic")
+
+    @requires_windows_pwsh
+    def test_r20_p16_a2_the_baseline_takes_no_figure_from_a_receipt_the_matrix_refuses(self) -> None:
+        """r20 (adversary pass 16 A2): a quiet PASS receipt whose look carries look.pairedSeek=null and a single look.pairedSeekFrames=null is refused by the
+        matrix reader (a pairedSeekFrames member counts whatever its value), but the venue baseline's Get-RowFigures still built an fps map, copied the receipt's
+        other rates and counted the row as measured. The refusal is ONE helper, Get-DvMatrixSpeedCellRefusal: it agrees with Get-DvMatrixRow on every case, and
+        Get-RowFigures consults it and returns no figure before it builds the fps map. Control: look.pairedSeek=null alone is no refusal and keeps its rate."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        base_src = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        body = base_src[base_src.index("function Get-RowFigures"):]
+        body = body[:body.index("\n}\n")]
+        call = "Get-DvMatrixSpeedCellRefusal -PlanEntry $entry -Receipt $rc -ReceiptText $rcText"
+        self.assertIn(call, body, "the baseline consults the matrix's refusal")
+        refusal_at = body.index(call)
+        self.assertLess(refusal_at, body.index("$f.fps = [ordered]"), "the refusal is judged before any fps map is built")
+        refusal_line = body[refusal_at:].split("\n", 2)[1]
+        self.assertIn("return $f", refusal_line, "a refused receipt returns with no figure")
+        self.assertIn("$f.noFigure =", refusal_line)
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p16-a2-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            head = json.dumps({"outcome": "PASS", "receiptId": "r", "legId": "m16-1243-look", "metrics": {"cpuPaceTimelineFps": 23.9},
+                               "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}})[:-1]
+            rows = {"frames-null": head + ', "look": {"pairedSeek": null, "pairedSeekFrames": null}}',
+                    "frames-empty": head + ', "look": {"pairedSeek": null, "pairedSeekFrames": []}}',
+                    "paired-true": head + ', "look": {"pairedSeek": true}}',
+                    "text-twice": head + ', "look": {"pairedSeek": null, "pairedSeek": null}}',
+                    "control-null": head + ', "look": {"pairedSeek": null}}',
+                    "control-no-look": head + '}'}
+            cases_path = Path(tmp) / "p16a2.json"
+            cases_path.write_text(json.dumps(rows), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P16 | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'm16-1243-look'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 1 }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "$out = foreach ($k in $all.Keys) { $t = [string]$all[$k]; foreach ($form in 'dict', 'obj') {\n"
+                "  $rc = $(if ($form -eq 'dict') { $t | ConvertFrom-Json -AsHashtable } else { try { $t | ConvertFrom-Json } catch { $t | ConvertFrom-Json -AsHashtable } })\n"
+                "  $why = Get-DvMatrixSpeedCellRefusal -PlanEntry $entry -Receipt $rc -ReceiptText $t\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl -ReceiptText $t\n"
+                "  [ordered]@{ case = $k; form = $form; why = [string]$why; presentedFps = $row.presentedFps; note = [string]$row.note } } }\n"
+                "[ordered]@{ rows = @($out) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P16=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {(r["case"], r["form"]): r for r in got["rows"]}
+        self.assertEqual(len(by), len(rows) * 2)
+        for (case, form), r in by.items():
+            with self.subTest(case=case, form=form):
+                if case.startswith("control-"):
+                    self.assertEqual(r["why"], "", r)
+                    self.assertEqual(r["presentedFps"], 24.0, r)
+                else:
+                    self.assertIn("never a measured speed cell", r["why"], r)
+                    self.assertIsNone(r["presentedFps"], r)
+                    self.assertEqual(r["note"], r["why"], "the matrix row and the baseline read one refusal")
+
+    @requires_windows_pwsh
+    def test_r20_p16_a3_two_casings_of_paired_seek_frames_in_a_dictionary_receipt_fail_closed(self) -> None:
+        """r20 (adversary pass 16 A3): the validator's parsed-receipt check counted casings of look and look.pairedSeek but not look.pairedSeekFrames, so a
+        ConvertFrom-Json -AsHashtable receipt with {"pairedSeekFrames": null, "PairedSeekFrames": []} and no -ReceiptText passed the member check (the text
+        check sees only a member named twice in one casing). Two casings of pairedSeekFrames are PAIRED_SEEK_MEMBER_AMBIGUOUS, under either casing of look.
+        Control: one casing of pairedSeekFrames is not ambiguous."""
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        vhead = '{"outcome": "PASS", "admission": {"mode": "offline-test"}'
+        valid = {"null-and-empty": vhead + ', "look": {"pairedSeekFrames": null, "PairedSeekFrames": []}}',
+                 "list-and-null-recased-look": vhead + ', "Look": {"pairedSeekFrames": [80], "PAIREDSEEKFRAMES": null}}',
+                 "two-lists": vhead + ', "look": {"pairedSeek": null, "pairedSeekFrames": [1], "pairedseekframes": [2]}}',
+                 "control-one-null": vhead + ', "look": {"pairedSeekFrames": null}}',
+                 "control-one-recased": vhead + ', "look": {"PairedSeekFrames": [80]}}'}
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p16-a3-") as tmp:
+            cases_path = Path(tmp) / "p16a3.json"
+            cases_path.write_text(json.dumps(valid), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P16 | ConvertFrom-Json -AsHashtable\n"
+                "$out = foreach ($k in $all.Keys) { $rc = [string]$all[$k] | ConvertFrom-Json -AsHashtable\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode\n"
+                "  [ordered]@{ case = $k; status = [string]$v.status; reasons = (@($v.reasons) -join ' | ') } }\n"
+                "[ordered]@{ valid = @($out) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P16=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {r["case"]: r for r in got["valid"]}
+        self.assertEqual(sorted(by), sorted(valid))
+        for case in ("null-and-empty", "list-and-null-recased-look", "two-lists"):
+            with self.subTest(case=case):
+                self.assertIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", by[case]["reasons"], by[case])
+                self.assertIn("pairedSeekFrames", by[case]["reasons"], by[case])
+                self.assertEqual(by[case]["status"], "INVALID", by[case])
+        for case in ("control-one-null", "control-one-recased"):
+            with self.subTest(control=case):
+                self.assertNotIn("PAIRED_SEEK_MEMBER_AMBIGUOUS", by[case]["reasons"], by[case])
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and
