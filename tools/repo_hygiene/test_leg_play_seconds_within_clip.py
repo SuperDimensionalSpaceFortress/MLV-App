@@ -119,27 +119,37 @@ def runner_int_of_string(text: str) -> int | None:
 
 def runner_ints_of_strings(texts: list) -> None:
     """Fill the runner_int_of_string answers for every text not yet known, from ONE pwsh process: each text is put in a spec as playSeconds, read with
-    ConvertFrom-Json and converted with [int], one answer line per text. Raises RunnerConversionUnknown (and records nothing) when pwsh is absent or
-    any answer is unreadable."""
+    ConvertFrom-Json and converted with [int], one answer line per text. Raises RunnerConversionUnknown (and records nothing) when pwsh is absent, cannot
+    start, or any answer is unreadable.
+    r21 (adversary pass 18 A3, A4): the specs travel in a temporary JSON file named by an environment variable, never on the command line (a 30,000-character
+    value overflowed CreateProcess, WinError 206), and the script makes no .NET method call (ConstrainedLanguage refuses one, and a refusal inside the try
+    read as the runner's THROW). The file is read OUTSIDE the try, and the COUNT line proves it was read whole before any answer is believed."""
     todo = sorted({t for t in texts if t not in _RUNNER_INT_OF_STRING})
     if not todo:
         return
-    import base64
-    import shutil
+    import os
     import subprocess
     pwsh = shutil.which("pwsh")
     if pwsh is None:
         raise RunnerConversionUnknown("pwsh is not on PATH, so the runner's [int] of a string playSeconds cannot be judged")
-    payload = " ".join(base64.b64encode(json.dumps({"playSeconds": t}).encode("utf-8")).decode("ascii") for t in todo)
-    script = ("foreach ($b64 in ('" + payload + "' -split ' ')) {\n"
-              "  try { $spec = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json\n"
-              "    'INT ' + [string][int]$spec.playSeconds } catch { 'THROW' } }\n")
-    proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8")
+    script = ("$docs = @(Get-Content -Raw -Encoding utf8 -LiteralPath $env:LEG_PLAY_SECONDS_DOCS | ConvertFrom-Json)\n"
+              "'COUNT ' + [string]$docs.Count\n"
+              "foreach ($spec in $docs) { try { 'INT ' + [string][int]$spec.playSeconds } catch { 'THROW' } }\n")
+    with tempfile.TemporaryDirectory(prefix="leg-play-seconds-") as tmp:
+        docs = Path(tmp) / "docs.json"
+        docs.write_text(json.dumps([{"playSeconds": t} for t in todo]), encoding="utf-8")
+        try:
+            proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                  env={**os.environ, "LEG_PLAY_SECONDS_DOCS": str(docs)})
+        except OSError as exc:
+            raise RunnerConversionUnknown(f"pwsh could not be started: {exc}") from exc
     out = proc.stdout.splitlines()
-    if proc.returncode != 0 or len(out) != len(todo) or not all(line == "THROW" or re.fullmatch(r"INT -?[0-9]+", line) for line in out):
-        raise RunnerConversionUnknown(f"pwsh gave no readable [int] answers: rc={proc.returncode} lines={len(out)} of {len(todo)} "
-                                      f"tail={proc.stdout[-200:]!r} err={proc.stderr[-200:]!r}")
-    for text, line in zip(todo, out):
+    answers = out[1:]
+    if (proc.returncode != 0 or out[:1] != [f"COUNT {len(todo)}"] or len(answers) != len(todo)
+            or not all(line == "THROW" or re.fullmatch(r"INT -?[0-9]+", line) for line in answers)):
+        raise RunnerConversionUnknown(f"pwsh gave no readable [int] answers: rc={proc.returncode} lines={len(out)} for {len(todo)} "
+                                      f"head={proc.stdout[:80]!r} err={proc.stderr[-200:]!r}")
+    for text, line in zip(todo, answers):
         _RUNNER_INT_OF_STRING[text] = None if line == "THROW" else int(line[4:])
 
 
@@ -477,24 +487,41 @@ class PlaySecondsConvertsAsTheRunnerConvertsTests(unittest.TestCase):
 
     @staticmethod
     def _pwsh_oracle(docs: list) -> list:
-        """The seconds Invoke-VenueLeg.ps1:339-340 plays for each spec (None when its [int] throws), from ONE pwsh process."""
-        import base64
-        import shutil
+        """The seconds Invoke-VenueLeg.ps1:339-340 plays for each spec (None when its [int] throws), from ONE pwsh process. r21 (pass 18 A3, A4): the specs
+        travel as JSON lines in a temporary file (no command-line limit), each line parsed OUTSIDE the try, with no .NET method call; a parse failure is no
+        answer (the oracle fails), never a THROW."""
+        import os
         import subprocess
         pwsh = shutil.which("pwsh")
         if pwsh is None:
             raise unittest.SkipTest("pwsh is required")
-        payload = base64.b64encode("\n".join(json.dumps(d) for d in docs).encode("utf-8")).decode("ascii")
-        script = ("$lines = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + payload + "')) -split \"`n\"\n"
-                  "foreach ($line in $lines) {\n"
-                  "  try { $spec = $line | ConvertFrom-Json; $playSeconds = 25\n"
-                  "    if ($null -ne $spec.PSObject.Properties['playSeconds']) { $playSeconds = [int]$spec.playSeconds }\n"
+        script = ("foreach ($line in @(Get-Content -Encoding utf8 -LiteralPath $env:LEG_PLAY_SECONDS_ORACLE)) {\n"
+                  "  $spec = $line | ConvertFrom-Json -ErrorAction Stop; $playSeconds = 25\n"
+                  "  try { if ($null -ne $spec.PSObject.Properties['playSeconds']) { $playSeconds = [int]$spec.playSeconds }\n"
                   "    'INT ' + [string]$playSeconds } catch { 'THROW' } }\n")
-        proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="leg-play-seconds-oracle-") as tmp:
+            lines = Path(tmp) / "docs.jsonl"
+            lines.write_text("\n".join(json.dumps(d) for d in docs) + "\n", encoding="utf-8")
+            proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8",
+                                  env={**os.environ, "LEG_PLAY_SECONDS_ORACLE": str(lines)})
         out = proc.stdout.splitlines()
         if proc.returncode != 0 or len(out) != len(docs):
             raise AssertionError(f"pwsh oracle failed: rc={proc.returncode} lines={len(out)} docs={len(docs)} {proc.stderr[-400:]}")
         return [None if line == "THROW" else int(line[4:]) for line in out]
+
+    def test_r21_p18_a3_a4_a_long_value_is_judged_and_the_transport_makes_no_method_call(self) -> None:
+        """Pass 18 A3: "16" plus 30,000 spaces is 16 to the runner, but the guard put it on the command line and CreateProcess failed (WinError 206). Pass 18
+        A4: under ConstrainedLanguage the guard's base64 decode (a .NET method call) failed INSIDE the try and was cached as the runner's THROW. Now both
+        scripts carry the specs in a file and call no .NET method, so a refused call can never read as THROW."""
+        if shutil.which("pwsh") is None:
+            self.skipTest("pwsh is required")
+        long_value = "16" + " " * 30000
+        self.assertEqual(play_seconds_as_run({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": long_value}), 16)
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": long_value}))
+        self.assertEqual(self._pwsh_oracle([{"playSeconds": long_value}, {"playSeconds": "x" * 40000}]), [16, None])
+        import inspect
+        for source in (inspect.getsource(runner_ints_of_strings), inspect.getsource(self._pwsh_oracle)):
+            self.assertNotRegex(source, r"\]::|base64", "no .NET static method call and no command-line payload in the pwsh transport")
 
     def test_p17_a1_the_reported_inputs_play_what_the_runner_plays(self) -> None:
         """'0x10' and '0b10000' are 16 in the runner, which fits 969-frame M16-1456 (16.17 s): the guard must not call them unconvertible."""
