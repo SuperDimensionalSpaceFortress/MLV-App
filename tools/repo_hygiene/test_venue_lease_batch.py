@@ -6388,8 +6388,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary-2d1b5516.json A1/A2 (and A2's siblings): the runner's OWN text for the three in-lease sleeps that follow a log line
         # (the busy retry, the in-lease cooldown, the thermal poll) runs on a fake clock (`[DateTime]::UtcNow` -> `$script:now`; L advances it by the stall; Start-Sleep records),
         # swept over the stall (0..200 s, 2.5 s steps), the lease room before the line (61..400 s) and the time left before -DeadlineUtc (0.5 s .. none). Every sleep it starts must
-        # end inside the lease (the room after the leg's budget for a retry or a poll, the room itself for a cooldown) and no later than -DeadlineUtc. The room is a whole-second
-        # [int] reading (rounded half to even, as every room read in the runner), so 0.5 s is allowed over the exact instant; the deadline cuts are floored and get no allowance.
+        # end inside the lease (the room after the leg's budget for a retry or a poll, the room itself for a cooldown) and no later than -DeadlineUtc, to the exact instant: the
+        # room and deadline reads that size a sleep are floored (r2 pass 4, adversary-a1e78283.json A6: an [int] cast rounds 0.6 s of room up to a 1 s sleep).
         text = RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
 
         def cut(start: str, end: str) -> str:
@@ -6411,14 +6411,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
               "$gb = [pscustomobject]@{ sleepSec = 90 }; $gs = [pscustomobject]@{ waitSec = 0 }",
               "$t0 = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $sleeps = 0",
               "$blocks = @{ " + "; ".join(f"{k} = {{\n{v}\n}}" for k, v in blocks.items()) + " }",
-              "foreach ($site in 'busy', 'cool', 'poll') { foreach ($roomSec in 61, 62, 70, 90, 150, 400) { foreach ($dlSec in 0.5, 1.5, 30, 100000) { for ($stall = 0.0; $stall -le 200; $stall += 2.5) {",
+              # r2 pass 4 (adversary-a1e78283.json A6): fractional rooms too (0.6 s, 60.6 s: the [int] cast rounded them up), and no allowance over the exact lease instant below
+              "foreach ($site in 'busy', 'cool', 'poll') { foreach ($roomSec in 0.6, 60.6, 61, 61.5, 62.4, 70, 90, 150, 400) { foreach ($dlSec in 0.5, 1.5, 30, 100000) { for ($stall = 0.0; $stall -le 200; $stall += 2.5) {",
               "  $script:now = $t0; $script:stallSec = $stall; $script:slept = 0; $th = @{ reprobePending = $false; slowProbeSec = 0 }",
               "  $leaseEnd = $t0.AddSeconds($roomSec + $LeaseMarginSec); $deadline = $t0.AddSeconds($dlSec)",
               "  $roomNow = [int](($leaseEnd - $script:now).TotalSeconds) - $LeaseMarginSec; $room = $roomNow; $b = @{ endReason = $null; endDetail = $null }",
               "  foreach ($once in 1) { . $blocks[$site] }",
               "  $points++",
               "  if ($script:slept -gt 0) { $sleeps++",
-              "    $endAt = $script:now.AddSeconds($script:slept); $leaseLimit = $leaseEnd.AddSeconds(-$LeaseMarginSec - $(if ($site -eq 'cool') { 0 } else { $legBudget }) + 0.5)",
+              "    $endAt = $script:now.AddSeconds($script:slept); $leaseLimit = $leaseEnd.AddSeconds(-$LeaseMarginSec - $(if ($site -eq 'cool') { 0 } else { $legBudget }))",
               "    if ($endAt -gt $leaseLimit) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $leaseLimit).TotalSeconds) s past the lease bound\") }",
               "    if ($endAt -gt $deadline) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $deadline).TotalSeconds) s past -DeadlineUtc\") }",
               "  } } } } }",
@@ -6428,7 +6429,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(got["points"], 3 * 6 * 4 * 81, got)
+        self.assertEqual(got["points"], 3 * 9 * 4 * 81, got)
         self.assertGreater(got["sleeps"], 300, "the sweep must reach the sleeps it bounds (the case under test)")
         self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
 
@@ -6507,6 +6508,19 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open may be submitted past its notAfterUtc (and none is cancelled or closed)")
         [b] = self.batches()
         self.assertEqual(b["endReason"], "DEADLINE", b)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_p4_a7_a_submit_line_stalled_past_the_deadline_makes_no_sidecar_and_sends_no_open(self) -> None:
+        # adversary-a1e78283.json A7 (and A2, same line): BATCH_OPEN_SUBMIT stalls past -DeadlineUtc and fails. The runner then wrote the open's liveness sidecar on the share and started
+        # its keeper after the deadline (the open itself was refused later), on an admission wait sampled before the line. The open's predicate is asked again right after the line:
+        # DEADLINE (exit 3), no sidecar, no open.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_SUBMIT *")
+        self.assertIn(" BATCH_OPEN_SUBMIT ", r.stdout, "the submit line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertNotIn(" BATCH_OPEN_LIVENESS ", r.stdout, "no sidecar may be written past the deadline")
+        self.assertEqual(sorted(p.name for p in (self.share / "notafter").glob("*")) if (self.share / "notafter").exists() else [], [], "no sidecar file on the share")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open was sent")
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_transition_log_best_effort_r2_adv_a5_no_by_name_open_read_starts_after_a_still_waiting_line_stalls_past_the_deadline(self) -> None:
