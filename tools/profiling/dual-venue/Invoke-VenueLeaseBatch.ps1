@@ -2054,7 +2054,9 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     $code = $LASTEXITCODE; $endTs = [Diagnostics.Stopwatch]::GetTimestamp(); $endUtc = [DateTime]::UtcNow
     if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }   # (r10, pass 13 A2: the probe has returned; its gate log name is free again)
     # r6 (merge with #704 r7): the write guard is asked again right before the probe's evidence write, as before every -RunDir write
-    if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { L "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" } }
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A1): this function's output IS the probe's result, so the diagnostic goes to the host (stdout), never into
+    # the returned pipeline (an extra string there turned the verdict object into an array at the caller); best effort like every log line
+    if (Test-RunDirWrite $out) { try { Set-Content -LiteralPath $out -Value $captured -Encoding utf8 } catch { LogBest "QUIET_OUT_UNWRITABLE path=$out reason=$($_.Exception.Message -replace '\s+', ' ')" | Out-Host } }
     $lines = $captured
     $v = $lines | Where-Object { $_ -match '^(QUIET|COOLDOWN_UNMET) mean=' } | Select-Object -Last 1
     $u = $lines | Where-Object { $_ -like 'VENUE_QUIET_UNKNOWN *' } | Select-Object -Last 1
@@ -3065,7 +3067,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                         # adversary-ec9076a5.json A1 (sibling), adversary-b6806aae.json A1: a thermal wait's busy-retry sleep is cut to the whole seconds left before -DeadlineUtc too, AFTER the budget
                         # above: the budget's -WantSleepSec starts at 1, so a cut made before it (to 0 with under a second left) was an argument error that ended the batch BATCH_ERROR (exit 12)
                         # instead of DEADLINE (exit 3). Cut here, a 0 only skips the sleep and the loop top ends the batch DEADLINE (as the poll sleep below does)
-                        if ($thermalActive) { $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))) }
+                        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A2): and outside a thermal wait too: the RETRY_IN_LEASE append above no longer throws, so one
+                        # that stalled past -DeadlineUtc and then failed must not start a -ClaimPollSec sleep after it; the deadline is read here, after the log write
+                        $busySleep = [int][Math]::Min([double]$busySleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                         if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }
                     }
                     continue
@@ -3386,6 +3390,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $cdSec = [int][Math]::Min([long]$CooldownSec, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))
                     L "COOLDOWN ${CooldownSec} s (inside the lease)$(if ($cdSec -lt $CooldownSec) { " cut to ${cdSec} s by the agent's idle allowance" })"
                     $cdSec = [int][Math]::Min([long]$cdSec, [Math]::Max(0L, [long](Get-IdleAllowanceSec)))   # read again after the log write, which may have stalled
+                    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r1 (adversary-0ee590bb.json A2 sibling): nor past -DeadlineUtc, read now (a stalled, failed COOLDOWN append no longer throws)
+                    $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                     if ($cdSec -gt 0) { Start-Sleep -Seconds $cdSec }
                 }
             }
