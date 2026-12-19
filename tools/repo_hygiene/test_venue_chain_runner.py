@@ -2673,6 +2673,68 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 by_deadline = Fraction(301, 10) + (90 - st) - 2 <= 30
                 self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
 
+    def test_vpgvp1_r14_9984f5f0_a1_a_room_spent_at_its_own_grant_is_labelled_on_the_upper_mapping(self) -> None:
+        """adversary pass 9984f5f0 A1 (major, introduced): a room spent at the very judgement that granted it (no earlier grant) took its label from the granting
+        mapping ($dlEnd, mapped from the elapsed reading taken BEFORE the wall reading), so a caller paused between those readings had the deadline's end mapped
+        early by the whole pause and a cap stop was named the deadline's (chain exit 3, not 2). Such a stop is now the deadline's only when the cap had not passed
+        at the late reading or the upper mapping ($dlUp) puts the deadline at or before the cap. Swept on the load's fake clock, on the load's FIRST room: cap 30 s,
+        the caller's end D s after the start (2 s reserve) for D = 31.5, 32, 32.5, 34; the room's first elapsed reading is 0 s, then the pause ends at P = 30.6, 31,
+        33 s (every later reading, wall and elapsed, at P). Exact oracle: no read starts, and the stop is the deadline's exactly when D - 2 <= 30."""
+        ends = (Fraction(63, 2), Fraction(32), Fraction(65, 2), Fraction(34))
+        pauses = (Fraction(153, 5), Fraction(31), Fraction(33))
+        rows = [(d, p) for d in ends for p in pauses]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({float(d)!r}, {float(p)!r})" for d, p in rows) + ")) { "
+                "$s = & $m { param($row) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); p = [double]$row[1]; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { $global:FC.k += 1; if ($global:FC.k -le 2) { 0.0 } else { $global:FC.p } }; "
+                "utcNow = { $global:FC.w0.AddSeconds($global:FC.p) } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds([double]$row[0]) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (d, p), res in zip(rows, got):
+            with self.subTest(deadline_s=float(d), pause_end_s=float(p)):
+                self.assertTrue(res["timeout"], f"a room spent at its grant answered: {res}")
+                self.assertEqual(res["reads"], 0, res)
+                self.assertEqual(res["deadline"], d - 2 <= 30, f"the stop was labelled by the end that passed later: {res}")
+
+    def test_vpgvp1_r14_9984f5f0_a2_a_cap_stop_seen_inside_the_parse_is_not_relabelled_by_a_later_wall_step(self) -> None:
+        """adversary pass 9984f5f0 A2 (major, introduced by r14's deadline latch): the latch kept only a DEADLINE stop, so a cap stop the parse's liveness
+        callback saw (elapsed 30.1 s, wall 30.1 s, the deadline 88 s away) was relabelled the deadline's by the outer room check after the wall clock stepped
+        forward (chain exit 3, not 2). The FIRST stop the room labels now keeps its label, either way (as the reader's latch). Swept on the load's fake clock: cap
+        30 s, the caller's end 90 s after the start; the callback reads elapsed and wall at 30.1 s; the outer check reads elapsed 30.2 s and the wall stepped to s
+        seconds after the start, s = 60, 87, 89, 120. Exact oracle: the callback's stop is the cap's (30.1 + (90 - 30.1) - 2 > 30), so every row is the cap's."""
+        steps = (Fraction(60), Fraction(87), Fraction(89), Fraction(120))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; phase = 'start'; parses = 0; lv = $null }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { switch ($global:FC.phase) { 'step' { 30.1 } 'back' { 30.2 } default { 0.0 } } }; "
+                "utcNow = { switch ($global:FC.phase) { 'step' { $global:FC.w0.AddSeconds(30.1) } 'back' { $global:FC.w0.AddSeconds($global:FC.s) } default { $global:FC.w0 } } } }; "
+                "$global:FCo = @{ conv = ${function:ConvertTo-VenueGeneratorContract} }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes, [scriptblock]$Live = $null) "
+                "$global:FC.parses += 1; if ($global:FC.parses -gt 1 -or $null -eq $Live) { return (& $global:FCo.conv -Path $Path -Bytes $Bytes -Live $Live) }; $global:FC.lv = $Live; "
+                "& $global:FCo.conv -Path $Path -Bytes $Bytes -Live { if ($global:FC.phase -ceq 'start') { $global:FC.phase = 'step'; $x = & $global:FC.lv; $global:FC.phase = 'back'; $x } else { & $global:FC.lv } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.conv; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ parses = [int]$global:FC.parses; phase = [string]$global:FC.phase; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=float(st)):
+                self.assertEqual(res["parses"], 1, res)
+                self.assertEqual(res["phase"], "back", f"the liveness callback never ran: {res}")
+                self.assertTrue(res["timeout"], f"a parse whose room ran out answered: {res}")
+                self.assertFalse(Fraction(301, 10) + (90 - Fraction(301, 10)) - 2 <= 30)
+                self.assertFalse(res["deadline"], f"a cap stop already seen was relabelled the deadline's by a later wall step: {res}")
+
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
         judgement, so a caller paused inside or after its entry judgement got the pause back: BoundSec 0.050 with a 200 ms pause opened the file and answered OK
