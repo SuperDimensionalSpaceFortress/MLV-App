@@ -821,28 +821,45 @@ function ConvertFrom-VenueGateLog {
     a log can hold PROBE records this read cannot see, and the history says so instead of losing them silently (sol r7 B1). It does not guess at them: a UTF-16 line can hold
     the exact bytes of a UTF-8 line, so a log of mixed encodings has no one decoding, and r8's byte scan for records in every encoding fabricated or lost records and scanned
     without bound (adversary-42ec2264.json A1-A5). A log with no mark is read as UTF-8 and is not named.
+    r9 (adversary-98d446fb.json): the log is opened sharing READ AND WRITE (as run-um-auto-smoke.ps1 reads a live log), so a probe that appends while the table reads is never
+    refused (A1; the base's ReadAllLines shared read only, for the length of its read); the note is best-effort, a stderr that cannot be written never costs the table (A2), and
+    its path is a JSON string with every non-ASCII character escaped, so any console code page carries it exactly (A3); a path given twice is read and named once (A4). A log's
+    records count only once it is read to its end: a read that fails part way adds none of them and is reported as the base's failed ReadAllLines was, by the error preference
+    (A5: under SilentlyContinue the base skipped such a log; a stream must not leave half of it in the history).
     #>
     param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
+    $read = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        $sr = [IO.StreamReader]::new($p, [Text.UTF8Encoding]::new($false), $true)
+        if (-not $read.Add($p)) { continue }
+        $hits = [System.Collections.Generic.List[object]]::new()
+        $whole = $false
+        $fs = $null; $sr = $null
         try {
+            $fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)
             # Peek reads the first block, which is where the reader takes the mark: CurrentEncoding is then the encoding every line below is decoded in
             [void]$sr.Peek()
-            if ($sr.CurrentEncoding.CodePage -ne 65001) { [Console]::Error.WriteLine('GATE_LOG_FOREIGN_ENCODING encoding=' + $sr.CurrentEncoding.WebName + ' path=' + $p) }
+            if ($sr.CurrentEncoding.CodePage -ne 65001) {
+                try { [Console]::Error.WriteLine('GATE_LOG_FOREIGN_ENCODING encoding=' + $sr.CurrentEncoding.WebName + ' path=' + (ConvertTo-Json -InputObject $p -Compress -EscapeHandling EscapeNonAscii)) } catch { }
+            }
             while ($null -ne ($line = $sr.ReadLine())) {
                 $m = $rx.Match($line)
-                if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
-                $id = $m.Groups[1].Value
-                if ($seen.ContainsKey($id)) { continue }
-                $seen[$id] = $true
-                $utc = [DateTime]::ParseExact($m.Groups[2].Value, 'yyyyMMddTHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
-                $records.Add([pscustomobject]@{ jobId = $id; venue = $Venue; utc = $utc; hour = $utc.Hour; date = $utc.ToString('yyyy-MM-dd'); state = $m.Groups[5].Value; mean = $m.Groups[4].Value; log = $p })
+                if ($m.Success -and $m.Groups[3].Value -ceq $Venue) { $hits.Add($m) }
             }
-        } finally { $sr.Dispose() }
+            $whole = $true
+        } catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }
+        if (-not $whole) { continue }
+        foreach ($m in $hits) {
+            $id = $m.Groups[1].Value
+            if ($seen.ContainsKey($id)) { continue }
+            $seen[$id] = $true
+            $utc = [DateTime]::ParseExact($m.Groups[2].Value, 'yyyyMMddTHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+            $records.Add([pscustomobject]@{ jobId = $id; venue = $Venue; utc = $utc; hour = $utc.Hour; date = $utc.ToString('yyyy-MM-dd'); state = $m.Groups[5].Value; mean = $m.Groups[4].Value; log = $p })
+        }
     }
     , $records.ToArray()
 }

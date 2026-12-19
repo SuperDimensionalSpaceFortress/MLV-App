@@ -463,7 +463,9 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     $gateLog = Join-Path $RunDir 'gate.log'
     $gatePin = Lock-VenueChainOutputName -Path $gateLog -SpecKeys $script:chainSpecKeys
     if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
-        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (adversary-98d446fb.json A3 sibling): the reason names the path, so it is a JSON string with every non-ASCII character escaped
+        # (a console code page such as 437 printed a non-ASCII folder as '?', so the line no longer named the file)
+        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $(ConvertTo-Json -InputObject ($gatePin.reason -replace '\s+', ' ') -Compress -EscapeHandling EscapeNonAscii)"
         $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
     }
     try {
