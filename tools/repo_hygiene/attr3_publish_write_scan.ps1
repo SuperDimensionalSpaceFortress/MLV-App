@@ -228,6 +228,8 @@
 #   - The scan reads the template with placeholders neutralised, not the emitted job text.
 #   - Allowlist rows in the caller (test_attr3_spliced_body_scan.py) are trusted as reviewed; their
 #     reasons are not re-proven here.
+#   - A -ModulePath module is held to the bytes it had at the start of the scan until its end (a change
+#     in between ends the run nonzero, r19); a module changed AFTER the scan ends is not seen.
 # A hostile author can defeat any static lint of PowerShell -- including by editing this file -- so review
 # of the template diff remains required.
 #
@@ -5323,6 +5325,66 @@ function Test-ModuleReadSeen($Seen, [string]$Physical, [string]$Text, [string]$S
     return $true
 }
 
+function Assert-ModuleBytesUnchanged($Seen) {
+    # r19 (sol r17 pass 2 A2): the splice bodies, their hashes and every module verdict come from the bytes each module was read with at
+    # the START of the scan, and a module replaced at the same path while the templates or bodies are scanned was reported and spliced
+    # with its first body. After the last phase every module the scan read ($Seen: physical path -> bytesSha256, Test-ModuleReadSeen)
+    # is read again through Read-ModuleFile, held as the first read was, and must still be the same file with the same bytes; otherwise
+    # the run ends nonzero with no verdict (throw), as a module that changes between resolution and read does. A change after the scan
+    # ends is outside any static scan (EXPLICIT LIMITS).
+    foreach ($physical in @($Seen.PSBase.Keys)) {
+        $again = Read-ModuleFile $physical
+        if ($null -eq $again.physical -or $again.physical -cne $physical -or -not [string]::Equals([string]$again.bytesSha256, [string]$Seen[$physical], [StringComparison]::Ordinal)) {
+            throw "the module '$physical' changed while the scan ran (its bytes at the end of the scan are not the bytes it was read with), so the scan cannot describe the module the extractor reads"
+        }
+    }
+}
+
+function Assert-ScanInputsUnchanged {
+    # r19 (sol r17 pass 2 A2 siblings): the other inputs the verdict describes. A generator, template or splice source is hashed when the
+    # scan reads it (Register-ScannedInput, before the read, so a change between the hash and the read differs here too), and a call's
+    # spelled -ModulePath is bound to the file it opened mid-scan (Register-CallPathBinding): a link on that spelling retargeted later
+    # makes the extractor read a file the scan did not bind. Both are checked again here.
+    foreach ($inputPath in @($script:scannedInputHashes.PSBase.Keys)) {
+        $now = Get-ScannedInputHash $inputPath
+        if (-not [string]::Equals([string]$now, [string]$script:scannedInputHashes[$inputPath], [StringComparison]::Ordinal)) {
+            throw "the input '$inputPath' changed while the scan ran (its bytes at the end of the scan are not the bytes it was read with), so the verdict does not describe it"
+        }
+    }
+    foreach ($spelling in @($script:callPathBindings.PSBase.Keys)) {
+        $now = [string](Get-PhysicalPath $spelling)
+        if (-not [string]::Equals($now, [string]$script:callPathBindings[$spelling], [StringComparison]::Ordinal)) {
+            throw "the -ModulePath '$spelling' a splice call names opened '$($script:callPathBindings[$spelling])' when the scan bound it and opens '$now' at the end of the scan, so the call's module is not the one the scan read"
+        }
+    }
+}
+
+$script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+$script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+
+function Get-ScannedInputHash([string]$Path) {
+    # A SHA-256 (hex) of the file's bytes, or '' when it cannot be read (gone, locked): '' never equals a hash, so the check fails closed.
+    try { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))) } catch { return '' }
+}
+
+function Register-ScannedInput([string]$Path) {
+    # r19 (sol r17 pass 2 A2 sibling): records the bytes of a generator, template or splice source as the scan reads it (the first read
+    # of a path; a later read of the same path must find the same bytes, or the run ends nonzero). Returns the full path to read.
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $hash = Get-ScannedInputHash $full
+    $first = $null
+    if (-not $script:scannedInputHashes.TryGetValue($full, [ref]$first)) { $script:scannedInputHashes[$full] = $hash }
+    elseif (-not [string]::Equals($first, $hash, [StringComparison]::Ordinal)) { throw "the input '$full' changed between two reads of the scan, so the verdict does not describe it" }
+    return $full
+}
+
+function Register-CallPathBinding([string]$Spelling, $Physical) {
+    # r19 (sol r17 pass 2 A2 sibling): the file a call's spelled -ModulePath opened when the scan bound the call ('' for none).
+    $first = $null
+    if (-not $script:callPathBindings.TryGetValue($Spelling, [ref]$first)) { $script:callPathBindings[$Spelling] = [string]$Physical }
+    elseif (-not [string]::Equals($first, [string]$Physical, [StringComparison]::Ordinal)) { throw "the -ModulePath '$Spelling' opened '$first' and then '$Physical' during the scan, so the call's module is not one file" }
+}
+
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
     # r10 (sol r9 pass 10 A1): a module is the FILE: a second spelling of one already read (A.psm1 and a.psm1 on a case-insensitive
@@ -5386,7 +5448,7 @@ $script:importedAliasesFinal = $true
 $script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard)).list })
 
 foreach ($generator in $GeneratorPath) {
-    $text = [IO.File]::ReadAllText($generator)
+    $text = [IO.File]::ReadAllText((Register-ScannedInput $generator))
     $match = [regex]::Match($text, "(?s)\`$template = @'\r?\n(.*?)\r?\n'@")
     if (-not $match.Success) {
         $violations.Add([ordered]@{ source = $generator; line = 0; rule = 'template'; text = ''; reason = 'no $template here-string found' })
@@ -5403,7 +5465,7 @@ foreach ($generator in $GeneratorPath) {
 }
 foreach ($file in $TemplateFile) {
     $templateName = if ([IO.Path]::GetExtension($file) -ieq '.ps1') { $file } else { "$file.template.ps1" }
-    Invoke-Scan $file ([IO.File]::ReadAllText($file)) $moduleFunctions -FileName $templateName
+    Invoke-Scan $file ([IO.File]::ReadAllText((Register-ScannedInput $file))) $moduleFunctions -FileName $templateName
 }
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 pass 2 A6: with no -SpliceSource the modules are still judged (an escape or a defaults reference in one
 # is a route for every call that imports it); the finding goes to `violations` because splicedViolations is empty in this mode.
@@ -5613,7 +5675,8 @@ function Test-PrefixedExtractorName($Command, $Names) {
 function Get-SpliceCallSites([string]$Path) {
     # Every Get-AttrCudaEmbeddedFunctionSource call in the file, with the literal function names it asks for.
     $tokens = $null; $errors = $null
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $Path).ProviderPath, [ref]$tokens, [ref]$errors)
+    # r19 (sol r17 pass 2 A2 sibling): its bytes are recorded as it is read, and checked again at the end of the scan.
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Register-ScannedInput $Path), [ref]$tokens, [ref]$errors)
     $source = Get-RepoRelativePath $Path
     $sourceDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).ProviderPath
     foreach ($err in @($errors)) {
@@ -5849,6 +5912,8 @@ if ($SpliceSource.Count -gt 0) {
                     # r10 (sol r9 pass 10 A1, A8): by the file the path opens (Get-PhysicalPath), so another spelling of a supplied module
                     # binds it, and a spelling no file answers to (a.psm1 beside only A.psm1 in a case-sensitive directory) binds nothing.
                     $physical = Get-PhysicalPath ([string]$site.bind.path)
+                    # r19 (sol r17 pass 2 A2 sibling): the spelling must open this same file at the end of the scan.
+                    Register-CallPathBinding ([string]$site.bind.path) $physical
                     $candidates = @(if ($null -ne $physical) { Select-ModuleKeysByFullPath $allModuleKeys $moduleFullPaths $physical })
                     if ($candidates.Count -gt 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which matches more than one scanner -ModulePath module ($($candidates -join ', ')) when case is ignored, so the file it reads is ambiguous" }
                     elseif ($candidates.Count -ne 1) { $bindingFailure = "-ModulePath names '$($site.bind.path)', which is not a scanner -ModulePath module" }
@@ -5943,6 +6008,10 @@ if ($SpliceSource.Count -gt 0) {
     }
 }
 
+# r19 (sol r17 pass 2 A2): every input still holds the bytes the scan read, and every call's -ModulePath spelling still opens the file
+# it was bound to, or the run ends nonzero with no verdict.
+Assert-ScanInputsUnchanged
+Assert-ModuleBytesUnchanged $modulePhysicalPaths
 $verdict = [ordered]@{ templates = @($scanned); violations = @($violations); spliced = @($spliced); splicedViolations = @($splicedViolations) }
 if ($CostCounters) { $verdict.costCounters = $script:scanCost }
 $verdict | ConvertTo-Json -Depth 6
