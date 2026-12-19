@@ -729,8 +729,9 @@ _UNQUOTE = re.compile(r"\$?[" + re.escape(_QUOTES.replace("`", "")) + r"]|\\")
 # never skipped. GuardBraceExpansionOracleTests checks this against bash itself.
 _BRACE_WORDS = 4096
 BRACE_UNREAD = "BRACE EXPANSION PAST 4096 WORDS IS NOT READ"
-_INTEGER_SEQUENCE = re.compile(r"([+-]?\d+)\.\.([+-]?\d+)(?:\.\.([+-]?\d+))?")
-_CHARACTER_SEQUENCE = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.([+-]?\d+))?")
+# r12 pass 008a6e51 A4: ASCII digits only, as bash's strtoimax reads them (Python's \d also takes ١ and １).
+_INTEGER_SEQUENCE = re.compile(r"([+-]?[0-9]+)\.\.([+-]?[0-9]+)(?:\.\.([+-]?[0-9]+))?")
+_CHARACTER_SEQUENCE = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.([+-]?[0-9]+))?")
 
 
 class _BraceCap(Exception):
@@ -938,12 +939,39 @@ def _shell_words(text: str) -> list[str]:
     return pieces + [text[start:]]
 
 
+# More substitutions than this on one line are refused as unread (BRACE_UNREAD).
+_SUBSTITUTIONS = 64
+
+
+def _substitutions(text: str) -> list[str]:
+    """The inside of every $(...), <(...), >(...) and `...` in the text, at any depth and inside double quotes too.
+
+    r12 pass 008a6e51 A2: bash reads each as a command line of its own, so `echo $(printf %s wa{i,}t)` runs printf with
+    `wait wat`, while the line's own reading passes the substitution over. Single quotes are not honoured here, and every
+    backtick opens one: that only adds readings.
+    """
+    insides = []
+    for k, c in enumerate(text):
+        if text[k : k + 2] in ("$(", "<(", ">("):
+            end = _passed_over(text, k)
+            insides.append(text[k + 2 : end - 1 if text[end - 1 : end] == ")" else end])
+        elif c == "`":
+            end = text.find("`", k + 1)
+            insides.append(text[k + 1 : len(text) if end < 0 else end])
+        if len(insides) > _SUBSTITUTIONS:
+            raise _BraceCap
+    return insides
+
+
 def _braced(text: str) -> list[str]:
     """The line with each word replaced by its brace expansion's words, joined by a blank: read as written, and as
-    starting inside each quote (a quote opened on an earlier line). Raises _BraceCap past _BRACE_WORDS words in one reading."""
+    starting inside each quote (a quote opened on an earlier line); and the same for the inside of each substitution
+    (_substitutions). Only a reading that expanded something is returned (a quote put before a line is no name character).
+    Raises _BraceCap past _BRACE_WORDS words in one reading."""
     readings = []
-    for opened in ("", "'", '"', "`"):
-        pieces = _shell_words(opened + text)
+    sources = [text] + [inside for inside in _substitutions(text) if "{" in inside and ("," in inside or ".." in inside)]
+    for source, opened in ((source, opened) for source in sources for opened in ("", "'", '"', "`")):
+        pieces = _shell_words(opened + source)
         total = 0
         for index, piece in enumerate(pieces):
             if "{" in piece:
@@ -952,7 +980,8 @@ def _braced(text: str) -> list[str]:
                 if total > _BRACE_WORDS:
                     raise _BraceCap
                 pieces[index] = " ".join(words)
-        readings.append("".join(pieces))
+        if "".join(pieces) != opened + source:
+            readings.append("".join(pieces))
     return readings
 
 
@@ -982,6 +1011,38 @@ def _job_statuses_across_lines(text: str) -> str:
     (_unquoted) no longer shows where a literal holding `}}` ends.
     """
     return _JOB_RESULT.sub(lambda match: _renamed(match.group(0), bounded="\n" in match.group(0)), text)
+
+
+_IF_KEY = re.compile(r"^([ \t]*(?:-[ \t]+)?if:[ \t]*)(.*)$")
+
+
+def _implicit_if_statuses(lines: list[str]) -> list[str]:
+    """r12 pass 008a6e51 A3: GitHub reads an `if:` value as an expression without `${{ }}` (`if: needs.b.result == 'x'`).
+
+    The value is the rest of the key's line plus every following line that is blank or indented past the key (a plain,
+    quoted or block scalar over several lines); a one-line quoted scalar is read without its quotes. Its job statuses are
+    renamed as in a multi-line `${{ }}` (_renamed with bounded=True: a reference right after `$`, `.`, a quote or a word
+    character is shell text, never renamed). A value holding `${{` is left to _job_statuses_across_lines. Same lines, same
+    lengths.
+    """
+    out = list(lines)
+    for index, line in enumerate(lines):
+        match = _IF_KEY.match(line)
+        if not match or "${{" in match.group(2):
+            continue
+        column = line.index("if:")
+        end = index + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip(" \t")) > column):
+            end += 1
+        while end > index + 1 and not lines[end - 1].strip():
+            end -= 1  # blank lines after the value are not part of it
+        value = "\n".join([match.group(2), *lines[index + 1 : end]])
+        quoted = "\n" not in value and len(value) >= 2 and value[0] == value[-1] and value[0] in "'\""
+        renamed = value[0] + _renamed(value[1:-1], bounded=True) + value[-1] if quoted else _renamed(value, bounded=True)
+        parts = renamed.split("\n")
+        out[index] = match.group(1) + parts[0]
+        out[index + 1 : end] = parts[1:]
+    return out
 
 
 def _comment_only(line: str, previous: str = "") -> bool:
@@ -1041,6 +1102,8 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
     skipped = {i for first, last in (runner_spans(lines) if runner_allowed else []) for i in range(first, last + 1)}
     # r11 (adversary 3294e417 A5): a job status in an expression over several lines (same lines, same length).
     lines = _job_statuses_across_lines("\n".join(lines)).split("\n")
+    # r12 pass 008a6e51 A3: and an `if:` value, which GitHub reads as an expression without `${{ }}`.
+    lines = _implicit_if_statuses(lines)
     # r11 (adversary 7f4c72f3 A1): for each line, the nearest line before it that is not blank (see _comment_only).
     before: list[str] = []
     last = ""
@@ -1079,8 +1142,7 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
                     # A group needs a `{`, a `}` and a comma or `..` (see _brace_close); a reading that expanded nothing adds
                     # no view (a quote put before the line is no name character).
                     if "{" in each and "}" in each and ("," in each or ".." in each):
-                        changed = [read for read, opened in zip(_braced(each), ("", "'", '"', "`")) if read != opened + each]
-                        braced += [reading for read in changed for reading in (read, _unquoted(read))]
+                        braced += [reading for read in _braced(each) for reading in (read, _unquoted(read))]
             except _BraceCap:
                 if (number, BRACE_UNREAD) not in seen:
                     seen.add((number, BRACE_UNREAD))
@@ -1792,6 +1854,46 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(refused=label):
                 self.assertNotEqual(blocking_names(text), [], label)
 
+    def test_r12_pass_008a6e51_substitutions_implicit_ifs_and_non_ascii_digits(self) -> None:
+        # r12 fix iteration 2 (adversary 008a6e51 A2, A3, A4, verbatim, and siblings). red-r12-it2-008a6e51.txt: 13 of 16
+        # wrong on 008a6e51, 0 after.
+        def bash(body: str) -> str:
+            return "steps:\n  - shell: bash\n    run: |\n      " + body + "\n"
+
+        refused = {
+            # A2: a word inside a command or process substitution is brace-expanded as a command line of its own.
+            "A2 verbatim": bash("echo $(printf %s wa{i,}t)"),
+            "inside double quotes": bash('echo "$(wa{i,}t)"'),
+            "a backtick substitution": bash("echo `wa{i,}t`"),
+            "a process substitution": bash("cat <(pk{i,}ll x)"),
+            "nested": bash("echo $(echo $(w{a,}it))"),
+            # A3 hole: an `if:` value is renamed only where it can be a job status, never after `$`.
+            "an implicit if that reads a Task": "steps:\n  - run: x\n    if: $needs.t.Result\n",
+            "an implicit if, member access": "steps:\n  - run: x\n    if: ($root).needs.t.Result\n",
+        }
+        for label, text in refused.items():
+            with self.subTest(refused=label):
+                self.assertNotEqual(blocking_names(text), [], label)
+        admitted = {
+            # A3: GitHub reads an `if:` value as an expression without `${{ }}`.
+            "A3 verbatim": "jobs:\n  a:\n    needs: build\n    if: needs['build']['result'] == 'success'\n",
+            "dotted": "    if: needs.build.result == 'success'\n",
+            "a step if": "      - if: needs.build.result != 'failure'\n",
+            "single-quoted": "    if: 'needs.build.result == ''success'''\n",
+            "double-quoted": "    if: \"needs['build']['result'] == 'success'\"\n",
+            "a folded block": "    if: >-\n      needs.a.result == 'success' &&\n      needs['b']['result'] != 'failure'\n",
+            "the object filter": "    if: contains(needs.*.result, 'failure')\n",
+            # A4: bash reads only ASCII digits as a sequence number; any other digit leaves the group as text.
+            "A4 verbatim": "steps:\n  - shell: bash\n    env: {LC_ALL: C}\n    run: echo {\u0661..\u0665\u0660\u0660\u0660}\n",
+            "fullwidth digits": bash("echo {\uff11..\uff15\uff10\uff10\uff10}"),
+            "substitutions with no group": bash("echo $(date) $(printf %s x)"),
+        }
+        for label, text in admitted.items():
+            with self.subTest(admitted=label):
+                self.assertEqual(blocking_names(text), [], label)
+        # Past _SUBSTITUTIONS substitutions on one line, the line is refused as unread.
+        self.assertIn(f"4: {BRACE_UNREAD}", blocking_names(bash("echo " + "$(a)" * 70 + " {a,b}")))
+
     def test_every_generated_job_status_reference_is_admitted_and_its_shell_spellings_refused(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4 (r12, adversary fbf9f53e A3): generated inputs against an oracle built from GitHub's
         # expression grammar. A reference `needs <job> <property>` (each by member or by index, any case, blanks inside a
@@ -1812,6 +1914,10 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "if: >-\n  ${{{{\n    {}\n  }}}}\n",
             "steps:\n  - run: echo \"${{{{ {} }}}}\"\n",
             "env:\n  S: ${{{{ {} }}}}\n",
+            # r12 pass 008a6e51 A3: an `if:` value is an expression without `${{ }}` (job and step keys, a folded block).
+            "    if: {}\n",
+            "      - if: {}\n",
+            "    if: >-\n      {}\n      && true\n",
         )
         rng = random.Random(20261219)
         admitted: list[str] = []
@@ -2282,12 +2388,16 @@ class GuardBraceExpansionOracleTests(unittest.TestCase):
         expanded = _bash_words(cases)
         blocking = {name.upper() for name in BLOCKING_NAMES}
         positives, admitted = 0, []
+        # r12 pass 008a6e51 A2: bash expands a word inside a command or process substitution the same way, as a command
+        # line of its own, wherever the substitution sits (inside double quotes too, and nested).
+        placements = ("{} $x", "echo $({} $x)", "echo \"$({})\"", "echo `{}`", "cat <({})", "echo $(echo $({}))")
         for word, words in zip(cases, expanded):
             if not {each.upper() for each in words} & blocking:
                 continue
             positives += 1
-            if blocking_names("steps:\n  - shell: bash\n    run: |\n      " + word + " $x\n") == []:
-                admitted.append(f"{word!r} -> {words[:6]}")
+            for placement in placements:
+                if blocking_names("steps:\n  - shell: bash\n    run: |\n      " + placement.format(word) + "\n") == []:
+                    admitted.append(f"{placement.format(word)!r} -> {words[:6]}")
         self.assertEqual(admitted, [])
         self.assertGreater(positives, 5 * len(BLOCKING_NAMES))
 
@@ -2298,6 +2408,8 @@ class GuardBraceExpansionOracleTests(unittest.TestCase):
         numbers = [
             str(top), str(top + 1), str(bottom), str(bottom - 1), "9" * 19, "9" * 20, "9" * 4300, "9" * 4301,
             "0" * 4400 + "1", "-" + "0" * 4400 + "2", "+3", "-0", "007",
+            # r12 pass 008a6e51 A4: digits bash's strtoimax does not read (Arabic-Indic, fullwidth).
+            "١٥", "٥٠٠٠", "１０",
         ]
         words = []
         for number in numbers:
