@@ -4659,14 +4659,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             t.join(5)
         self._assert_handshake(state, "CLAIM_TAKEN", r)
         self.assertLess(elapsed, 60, "bounded: the lock must not stretch the run")
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: a log line is best effort, so the held batch.log no longer ends the batch in BATCH_ERROR / 12 at CLAIM_TAKEN: the
+        # batch runs to its typed end, and every line it could not log is counted (in the receipt and the summary) and said once
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
-        self.assertEqual(self.kinds(), [], "no open was submitted")
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
-        self.assertEqual(res["ran"], 0)
+        self.assertEqual((res["exitCode"], res["stopReason"]), (0, None))
+        self.assertEqual(res["ran"], 4)
         [b] = self.batches()
-        self.assertEqual(b["endReason"], "BATCH_ERROR")
+        self.assertEqual(b["endReason"], "ALL_LEGS_DONE")
         self.assertGreaterEqual(b["logWriteFailures"], 1, "the swallowed logging failures are recorded in the receipt")
         self.assertIn("BATCH_LOG_FAILED", r.stderr)
 
@@ -4946,9 +4947,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # r3 (sol r2b B2): no short give-up any more; a slow start is waited out (the run's own 90 s bound ends the wait), and a runner that never pauses fails by name
         r, state = self._run_plan_with_log_held_at("CLAIM_TAKEN")
         self._assert_handshake(state, "CLAIM_TAKEN", r)
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: the held batch.log is counted, never a BATCH_ERROR (it was exit 12 while L rethrew)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
+        self.assertEqual((res["exitCode"], res["stopReason"]), (0, None))
+        self.assertGreaterEqual(res["logWriteFailures"], 1)
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r2_adv_a1_psq_escapes_every_quote_character_powershell_treats_as_a_single_quote(self) -> None:
@@ -6225,7 +6228,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         mk = state["markers"]
         self.assertEqual(mk["ack"].read_text(encoding="utf-8").strip(), mk["paused"].read_text(encoding="utf-8").strip() + " held")
         self.assertFalse(mk["expired"].exists())
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)   # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: the held log is counted, never a BATCH_ERROR (was 12)
+        self.assertGreaterEqual(batch_result(r.stdout)["logWriteFailures"], 1)
 
     def test_r3_b2_the_lock_is_let_go_when_the_locked_marker_cannot_be_written(self) -> None:
         # sol r2b hardening: an exception writing the marker after CreateFileW skipped CloseHandle. The marker path is a directory, so the write raises; the handle is closed anyway.
@@ -6251,18 +6255,71 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def test_r7_adv_a1_a_direct_log_line_that_cannot_be_appended_is_counted_and_said(self) -> None:
         # adversary r7 A1: L's own append threw into the batch catch without Register-LogFailure, so a held batch.log at CLAIM_TAKEN turned a healthy batch into
         # BATCH_ERROR / exit 12 (unchanged, r6's typed stop) with logWriteFailures=0 and no BATCH_LOG_FAILED line. Every append failure is counted and said, and counted once.
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: and L no longer rethrows it, so the batch carries on to its typed end (this row pinned BATCH_ERROR / 12 while it did)
         anchor = "Add-Content -LiteralPath $batchLog -Value $line"
         runner = self._patched_runner(anchor, "if ($Message -like 'CLAIM_TAKEN*') { throw [IO.IOException]::new('locked') }; " + anchor)
         args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
-        self.assertEqual(r.returncode, 12, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         res = batch_result(r.stdout)
-        self.assertEqual((res["exitCode"], res["stopReason"]), (12, "BATCH_ERROR"))
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (0, None, 4, 0))
         self.assertEqual(res["logWriteFailures"], 1, "one failed append is one failure, not two")
         [b] = self.batches()
-        self.assertEqual(b["logWriteFailures"], 1)
+        self.assertEqual((b["endReason"], b["logWriteFailures"]), ("ALL_LEGS_DONE", 1))
+        self.assertIn(" CLAIM_TAKEN batch=1 ", r.stdout, "the line still reaches stdout")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
         self.assertIn("BATCH_LOG_FAILED the batch log cannot be written (locked)", r.stderr)
+
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 (card notes; source lane-LEASE-BATCH-IDLE-END-UNSEEN-1-r3 summary.md:30-31): L counted a failed batch.log append and then
+    # RETHREW it, so a transition, QUIET-gate or progress line logged with L (BATCH_OPEN, START_HEAT_GATE, LEG <name> RUN, CAPS, ...) aborted the batch mid-transition on a
+    # disk-full, AV-locked or share-hiccup append. The one rule: a log line is best effort (counted with Register-LogFailure, said once on stderr, still on stdout, never
+    # thrown); a receipt write (batches.jsonl, batch-NN.json, leg-plan.json) stays fail-closed. The failure is injected at L's own append, the line a real failure throws from.
+    _TLB_APPEND = "Add-Content -LiteralPath $batchLog -Value $line"
+
+    def _tlb_run(self, fail_like: tuple[str, ...]) -> subprocess.CompletedProcess:
+        cond = " -or ".join(f"$Message -like '{psq(p)}'" for p in fail_like)
+        runner = self._patched_runner(self._TLB_APPEND, f"if ({cond}) {{ throw [IO.IOException]::new('simulated: disk full') }}; " + self._TLB_APPEND)
+        args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
+        args[args.index("-File") + 1] = str(runner)
+        return subprocess.run(args, capture_output=True, text=True, timeout=180, env=e)
+
+    def test_transition_log_best_effort_a_lease_transition_line_that_cannot_be_appended_keeps_the_batch_and_its_typed_result(self) -> None:
+        r = self._tlb_run(("BATCH_OPEN batch=*",))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"], res["notRun"]), (0, None, 4, 4, 0))
+        self.assertEqual(res["logWriteFailures"], 1)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["logWriteFailures"]), ("ALL_LEGS_DONE", 1))
+        self.assertIn(" BATCH_OPEN batch=1 ", r.stdout, "the line still reaches stdout")
+        self.assertNotIn(" BATCH_OPEN batch=1 ", (self.run_dir / "batch.log").read_text(encoding="utf-8"), "the append was refused (the case under test)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+        self.assertEqual(r.stderr.count("BATCH_LOG_FAILED"), 1, "said once")
+
+    def test_transition_log_best_effort_quiet_gate_and_progress_lines_that_cannot_be_appended_are_each_counted_once(self) -> None:
+        r = self._tlb_run(("START_HEAT_GATE *", "LEG * RUN batch=*", "CAPS *"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (0, None, 4, 0))
+        said = [ln for ln in r.stdout.splitlines() if re.match(r"^\S+ (START_HEAT_GATE |LEG \S+ RUN batch=|CAPS )", ln)]
+        self.assertGreaterEqual(len(said), 1 + 4, "CAPS once and at least one line per leg reach stdout\n" + r.stdout)
+        self.assertEqual(res["logWriteFailures"], len(said), "every refused append is counted, once")
+        log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
+        self.assertEqual([ln for ln in said if ln in log], [], "none of them reached batch.log (the case under test)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_a_receipt_write_still_fails_closed_when_no_log_line_can_be_appended(self) -> None:
+        # the other half of the rule: batches.jsonl is a directory (a receipt the run cannot write) and EVERY batch.log append fails. The log is counted and goes on;
+        # the receipt failure is still the typed RECEIPT_PERSIST_FAILED / exit 13 naming the file, never hidden by the log being best effort.
+        self._occupy_with_directory("batches.jsonl")
+        r = self._tlb_run(("*",))
+        self.assertEqual(r.returncode, 13, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"]), (13, "RECEIPT_PERSIST_FAILED", 4, 4))
+        self._assert_persist_failure_said(r, res, "batches.jsonl")
+        self.assertGreaterEqual(res["logWriteFailures"], 5)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r7_adv_a2_a_leg_whose_process_cannot_be_created_stays_not_run(self) -> None:
         # adversary r7 A2: the in-flight marker was set before Process.Start, so a command line past Windows' 32767 characters (an unrestricted -SheetCopyDir) failed at
