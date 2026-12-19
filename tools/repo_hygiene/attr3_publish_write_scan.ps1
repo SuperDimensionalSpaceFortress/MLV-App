@@ -3977,7 +3977,8 @@ function Get-EngineOrigin($Node) {
     # E1: a label when $Node's value is an engine value, otherwise ''. Engine TYPE expressions ([runspace], [powershell], ...) are not
     # origins here: they keep today's handling (a declared residual, ATTR3-ENGINE-TYPE-CONTAINMENT-1).
     if ($Node -is [System.Management.Automation.Language.VariableExpressionAst]) {
-        if ($Node.Splatted) { return '' }
+        # r18 (sol r18 pass 2 A2): a splat hands its value to the command as an argument (`Write-Output @Host` emits the host), so a
+        # splatted session root or function: / alias: read is the same origin as the plain read; any other splatted variable is not one.
         if ($script:sessionRootVariables -icontains (Get-VariableName $Node).name) { return "the session root $($Node.Extent.Text)" }
         if ($Node.VariablePath.UserPath -match '^(?i:function|alias):' -and -not (Test-AssignmentTargetNode $Node)) { return "the provider read $($Node.Extent.Text)" }
         return ''
@@ -4276,6 +4277,10 @@ function Test-EngineS2($Node, $Root) {
     if (-not (Test-DefinedBeforeIn $readName $Node)) { return $false }
     $readWrites = Get-ProviderFunctionWrites $Root
     if ($readWrites.Contains('*') -or $readWrites.Contains($readName)) { return $false }
+    # r18 (sol r18 pass 2 A1): a module imported from a script lands in the script's scope and replaces a function the file defined
+    # (`function Probe { 7 }; Import-Module M -Force; Take ${function:Probe}` reads M's Probe, a module-bound block), and so may one a
+    # dot-sourced script imports or defines. Neither the read nor the recipient is proven in such a file.
+    if (Test-TreeMayImportModule $Root) { return $false }
     # r17 (sol r17 pass 1 A2 sibling): the walk from a node depends only on the node and the tree (the recipient is read from the command the
     # walk reaches), so every node it passes is memoized per tree and n nested ${function:X} reads cost n links, not n(n+1)/2.
     if (-not $script:engineS2Memo.ContainsKey($Root)) { $script:engineS2Memo[$Root] = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
@@ -4286,6 +4291,26 @@ function Test-EngineS2($Node, $Root) {
     return $verdict
 }
 $script:engineS2Memo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+$script:treeMayImportModule = [System.Collections.Generic.Dictionary[object, bool]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Test-TreeMayImportModule($Root) {
+    # r18 (sol r18 pass 2 A1): $true when the tree holds a command that imports a module's functions into the caller's scope
+    # (Import-Module, ipmo, New-Module, nmo, Import-PSSession, ipsn, by name or through an alias the tree defines) or dot-sources anything
+    # but a script block literal (the sourced script runs in this scope). One walk per tree.
+    $known = $false
+    if ($script:treeMayImportModule.TryGetValue($Root, [ref]$known)) { return $known }
+    $importNames = @('import-module', 'ipmo', 'new-module', 'nmo', 'import-pssession', 'ipsn')
+    $answer = $false
+    foreach ($command in @($Root.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true))) {
+        $script:scanCost.treeWalkWork++
+        if ($command.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot -and $command.CommandElements.Count -gt 0 -and
+            $command.CommandElements[0] -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $answer = $true; break }
+        if (@(Get-ResolvedCommandNames $command | Where-Object { $importNames -contains $_ }).Count -gt 0) { $answer = $true; break }
+    }
+    $script:treeMayImportModule[$Root] = $answer
+    return $answer
+}
 
 function Test-DefinedBeforeIn([string]$Bare, $At) {
     # True when a function named $Bare is defined as a DIRECT statement of a named block that encloses $At (the file's, or an enclosing
