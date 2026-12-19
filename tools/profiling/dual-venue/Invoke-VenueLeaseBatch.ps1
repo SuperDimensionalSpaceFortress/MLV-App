@@ -905,7 +905,7 @@ function Invoke-ClaimRetryRequest {
     $startEndSec = [Math]::Min([double]$timeoutSec, [double]($dEnd - $script:ClaimRetryRequestMinSec))
     $boundWhat = $(if ($timeoutSec -lt $dEnd - $script:ClaimRetryRequestReserveSec) { "the most a retry's request is waited for" } else { "the time left before -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s" })
     $state = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; pastEnd = $false; result = $null; error = $null; release = $null })
-    $ps = $null; $started = $false; $ended = $false; $decided = $false; $utcCut = $false; $gaveUp = $false
+    $ps = $null; $started = $false; $ended = $false; $decided = $false; $utcCut = $false; $gaveUp = $false; $endReached = $false
     try {
         $ps = [powershell]::Create()
         [void]$ps.AddScript($script:ClaimRetryRequestWorker.ToString())
@@ -942,13 +942,15 @@ function Invoke-ClaimRetryRequest {
             # finally): a worker whose import ends after the cut reads abandoned at its gate, whatever the wall clock reads there after a rollback. It was published only in the finally.
             # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4 sibling): a worker that had already ENDED when the end was reached is no live worker
             # ($ended: not counted as abandoned, disposed); its answer is still past the end (the gave-up judgement below), never used
-            if (-not ($left -gt 0)) { $utcCut = -not ($utcLeft -gt 0); [Threading.Monitor]::Enter($state.lock); try { if (-not $state.decided) { $state.abandoned = $true } } finally { [Threading.Monitor]::Exit($state.lock) }; $ended = $async.IsCompleted; break }
+            # r1 pass 21 (adversary-8b56285d.json A1, blocker): an end REACHED here is final ($endReached): the gave-up judgement below takes it as given up whatever the answer sample
+            # reads after it (a wall clock rolled back between this read and that sample read room again and the grant was taken)
+            if (-not ($left -gt 0)) { $utcCut = -not ($utcLeft -gt 0); $endReached = $true; [Threading.Monitor]::Enter($state.lock); try { if (-not $state.decided) { $state.abandoned = $true } } finally { [Threading.Monitor]::Exit($state.lock) }; $ended = $async.IsCompleted; break }
             if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $ended = $true; break }
         }
         # pass 2 A1: the wait GAVE UP when it ended at an end, or its wake found either end passed (the worker finished, but after the cutoff)
         # r3 (adversary-bfb454a9.json A1): judged on the joint sample too, so an answer is never taken on a stopwatch read that a stalled wall-clock lookup made stale
         $pg = & $script:ClaimRetryClockPair $waitClock $waitEndUtc $publishCut
-        $gaveUp =-not $ended -or -not (([Math]::Min([double]$timeoutSec, [double]$pg.endOnClock) - [double]$pg.now) -gt 0)
+        $gaveUp = $endReached -or -not $ended -or -not (([Math]::Min([double]$timeoutSec, [double]$pg.endOnClock) - [double]$pg.now) -gt 0)
     } finally {
         if ($started) {
             [Threading.Monitor]::Enter($state.lock)
@@ -1393,9 +1395,18 @@ function Invoke-InputGuard {
             $lateOut = try { @($ps.EndInvoke($async)) } catch { @() }
             $n = $(if ($lateOut.Count -gt 0 -and $null -ne $lateOut[-1].PSObject.Properties['abandoned']) { [int]$lateOut[-1].abandoned } else { 0 })
             if ($n -gt 0) { & (Get-Module VenueChain) { param($k) $script:VenueAbandonedReads += $k } $n }
-            $unknown = -not $prog.locationsDone
-            return [pscustomobject]@{ kind = 'content'; item = [int]$prog.item; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $unknown; noAnswer = (-not $prog.answeredFailure); readAbandoned = $false
-                why = "the guard's reads ended only after the end of $($gb.what) (at $($prog.at), $([Math]::Round($gb.clock.Elapsed.TotalSeconds, 1)) s in), so their answer is not used$(if ($unknown) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })$(if ($prog.answeredFailure) { "; an input had already answered with a failure: $($prog.answeredFailure)" }); no leg runs on it [$(Get-GuardTimingText $prog $gb $false)]" }
+            # r1 pass 21 (adversary-8b56285d.json A3): the late answer is not used, but what it says of the shares is kept: a read the worker itself gave up on ($n, still running),
+            # or a hit of its own whose location is unknown (an unresolved location, a nested read given up on), leaves every location unknown and the write suppression on,
+            # exactly as the abandon branch below does; and a read given up on inside it is a read given up on (readAbandoned)
+            $lateHit = $(if ($lateOut.Count -gt 0 -and $null -ne $lateOut[-1].PSObject.Properties['hit']) { $lateOut[-1].hit } else { $null })
+            $lateHitUnknown = $null -ne $lateHit -and $null -ne $lateHit.PSObject.Properties['locationUnknown'] -and [bool]$lateHit.locationUnknown
+            $lateHitAbandoned = $null -ne $lateHit -and $null -ne $lateHit.PSObject.Properties['readAbandoned'] -and [bool]$lateHit.readAbandoned
+            $unknown = (-not $prog.locationsDone) -or ($n -gt 0) -or $lateHitUnknown
+            # and a late hit that turns the write suppression on by its kind (an alias, an output not inspected, an input that no longer resolves) is returned as it is: a
+            # refusal either way, and its kind keeps every write out of -RunDir (the typed SHARE_UNREACHABLE would have dropped that)
+            if ($null -ne $lateHit -and (Test-SuppressingHit $lateHit)) { $lateHit.why = "$($lateHit.why) (this answer came only after the end of $($gb.what); it is kept for the write suppression its kind carries)"; return $lateHit }
+            return [pscustomobject]@{ kind = 'content'; item = [int]$prog.item; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $unknown; noAnswer = (-not $prog.answeredFailure); readAbandoned = ($n -gt 0) -or $lateHitAbandoned
+                why = "the guard's reads ended only after the end of $($gb.what) (at $($prog.at), $([Math]::Round($gb.clock.Elapsed.TotalSeconds, 1)) s in), so their answer is not used$(if ($unknown) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })$(if ($prog.answeredFailure) { "; an input had already answered with a failure: $($prog.answeredFailure)" }); no leg runs on it [$(Get-GuardTimingText $prog $gb (($n -gt 0) -or $lateHitAbandoned))]" }
         }
         if (-not $done) {
             $guardFlags.cancel = $true; $abandoned = $true

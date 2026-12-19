@@ -144,6 +144,15 @@ function Get-VenueClaim {
     [pscustomobject]$out
 }
 
+function Test-VenueGateOpen {
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 pass 21 (adversary-8b56285d.json A9): a caller's gate (-BeforeWrite, -BeforeDelete) is open ONLY when it answers exactly one
+    # boolean $true. Any other output (a diagnostic string beside a $false, two values, nothing, a throw) is closed: [bool] of a two-element array is $true, so a refusal
+    # with a stray success-stream line used to read as approval.
+    param([Parameter(Mandatory)][scriptblock]$Gate)
+    $answer = @(try { & $Gate } catch { })   # the @() outside: an assignment from a try statement unrolls a one-element array
+    ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
+}
+
 function Remove-VenueClaimIfUnchanged {
     # Opens the claim exclusively (only FileShare.Delete, so no one can read, write or take it meanwhile), re-reads it and deletes it only when it still
     # holds -ExpectedText (or, with -ExpectedNonce, that nonce). Returns REMOVED | CHANGED | ABSENT | BUSY.
@@ -166,7 +175,7 @@ function Remove-VenueClaimIfUnchanged {
                 $same = ($null -ne $j -and [string]$j.nonce -ceq $ExpectedNonce)
             } else { $same = ($text -ceq $ExpectedText) }
             if (-not $same) { return 'CHANGED' }
-            if ($null -ne $BeforeDelete -and -not [bool](& $BeforeDelete)) { return 'NOT_STARTED' }
+            if ($null -ne $BeforeDelete -and -not (Test-VenueGateOpen $BeforeDelete)) { return 'NOT_STARTED' }
             [IO.File]::Delete($Path)   # allowed while our handle is open because it shares Delete; the name is gone once the handle closes
             return 'REMOVED'
         } finally { $fs.Dispose() }
@@ -182,6 +191,8 @@ function Invoke-VenueClaimAttempt {
     param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$RunDir, [string]$Purpose = '', [int]$TtlSec = 10800,
         [string]$ClaimDir = '', [int]$OwnerPid = $PID, [scriptblock]$BeforeWrite = $null)
     $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir
+    # r1 pass 21 (adversary-8b56285d.json A4): the gate is asked before the claim folder is created too (the first change this attempt makes to the claim folder)
+    if ($null -ne $BeforeWrite -and -not (Test-VenueGateOpen $BeforeWrite)) { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = $path; broken = @() } }
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     $ownerStart = Get-VenueProcessStartUtc $OwnerPid
     if ($null -eq $ownerStart -or $ownerStart -eq [DateTime]::MinValue) { throw "VENUE_CLAIM_USAGE the owner pid $OwnerPid has no readable start time: a claim must be checkable for pid reuse" }
@@ -194,7 +205,7 @@ function Invoke-VenueClaimAttempt {
         }
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($claim | ConvertTo-Json -Compress) + "`n")
         $created = $false
-        if ($null -ne $BeforeWrite -and -not [bool](& $BeforeWrite)) { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = $path; broken = @($broken) } }
+        if ($null -ne $BeforeWrite -and -not (Test-VenueGateOpen $BeforeWrite)) { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = $path; broken = @($broken) } }
         try {
             $fs = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)   # the only way a claim is taken
             try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
@@ -646,6 +657,11 @@ function Request-VenueClaim {
     # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 162134d2-A3): -BeforeWrite gates the CLAIM writes of the attempt (Invoke-VenueClaimAttempt: each CreateNew and each
     # stale claim's removal), ticketless or as the oldest ticket; the ticket's own bookkeeping writes (the flip, the heartbeat, the reaper) are not claim writes and are not gated
     if ($null -ne $BeforeWrite) { $attemptArgs['BeforeWrite'] = $BeforeWrite }
+    # r1 pass 21 (adversary-8b56285d.json A4 siblings :650/:704): and once at entry, before the ticket path's own writes (its flip, heartbeat, reaper and creation): a gate
+    # already closed here changes nothing in the claim folder at all
+    if ($null -ne $BeforeWrite -and -not (Test-VenueGateOpen $BeforeWrite)) {
+        return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = (Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir); broken = @(); ticket = $Ticket; queue = @(); position = 0; staleTickets = @(); note = '' }
+    }
     if (-not $UseTicket -and $null -eq $Ticket) {
         return (Invoke-VenueClaimAttempt @attemptArgs | Add-Member -NotePropertyName ticket -NotePropertyValue $null -PassThru | Add-Member -NotePropertyName queue -NotePropertyValue @() -PassThru |
             Add-Member -NotePropertyName position -NotePropertyValue 0 -PassThru | Add-Member -NotePropertyName staleTickets -NotePropertyValue @() -PassThru | Add-Member -NotePropertyName note -NotePropertyValue '' -PassThru)

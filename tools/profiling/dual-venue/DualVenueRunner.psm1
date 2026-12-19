@@ -360,6 +360,15 @@ function Resolve-DvNativeResult {
     $Real
 }
 
+function Test-DvGateOpen {
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 pass 21 (adversary-8b56285d.json A9): Start-DvGitInJob's -BeforeResume answers "go" only as exactly one boolean $true; any other
+    # output (a stray line beside a $false, two values, nothing, a throw) is a refusal. [bool] of a two-element array is $true. No parameter type here: this file is a splice
+    # source (see Start-DvGitInJob's r3 note), so the gate is invoked as the caller already type-checked it.
+    param([Parameter(Mandatory)]$Gate)
+    $answer = @(try { & $Gate } catch { })   # the @() outside: an assignment from a try statement unrolls a one-element array (StrictMode then has no .Count on it)
+    ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
+}
+
 function Start-DvGitInJob {
     # CI-FLAKE-DV-GIT-PIPE-STRAGGLER-KILL-1: start $Psi's program SUSPENDED, put it in $Job, then resume it, so that nothing git starts can
     # ever be outside the job. Process.Start then AssignProcessToJobObject left a window (measured: 20 ms was enough on an idle host, and
@@ -430,7 +439,8 @@ function Start-DvGitInJob {
         $cmdPtr = $m::StringToHGlobalUni($cmd); $mem.Add($cmdPtr)
         $envPtr = $m::StringToHGlobalUni($envText); $mem.Add($envPtr)
         # r1 (adversary-56480148.json A1): the caller's cutoff read last, right before the creation (nothing created yet: the catch below returns the typed refusal)
-        if ($null -ne $BeforeResume) { $step = 'DV_GIT_CREATE_REFUSED'; if (-not [bool](& $BeforeResume)) { throw 'the caller refused the creation' }; $step = 'DV_GIT_START_FAILED' }
+        # r1 pass 21 (adversary-8b56285d.json A9): an answer is "go" only when it is exactly one boolean $true (Test-DvGateOpen): a refusal beside a stray output line is a refusal
+        if ($null -ne $BeforeResume) { $step = 'DV_GIT_CREATE_REFUSED'; if (-not (Test-DvGateOpen $BeforeResume)) { throw 'the caller refused the creation' }; $step = 'DV_GIT_START_FAILED' }
         # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW, the parent's current directory, handles inherited (as Process.Start does).
         if (-not (Resolve-DvNativeResult 'CreateProcessW' $(if (Test-DvNativeSkipped 'CreateProcessW') { $false } else { $Native::CreateProcessW([IntPtr]::Zero, $cmdPtr, [IntPtr]::Zero, [IntPtr]::Zero, $true, [uint32](0x4 -bor 0x400 -bor 0x08000000), $envPtr, [IntPtr]::Zero, $si, $pi) }))) { throw 'CreateProcessW failed' }
         $suspendedProcess = $m::ReadIntPtr($pi, 0); $suspendedThread = $m::ReadIntPtr($pi, 8); $childPid = $m::ReadInt32($pi, 16)
@@ -442,7 +452,7 @@ function Start-DvGitInJob {
         if ($null -ne $BeforeResume) {
             $step = 'DV_GIT_RESUME_REFUSED'
             if ($BeforeResume.GetType().FullName -cne 'System.Management.Automation.ScriptBlock') { throw 'the resume check is not a script block' }
-            if (-not [bool](& $BeforeResume)) { throw 'the caller refused the resume' }
+            if (-not (Test-DvGateOpen $BeforeResume)) { throw 'the caller refused the resume' }
         }
         $step = 'DV_GIT_RESUME_FAILED'
         # ResumeThread returns the previous suspend count: 1 for the thread CREATE_SUSPENDED made (now running), -1 (0xFFFFFFFF) on failure,

@@ -110,8 +110,11 @@ public static class VenueLegSpecNative {
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            // r1 pass 21 (adversary-8b56285d.json A7, the Over() class): the wall clock is looked up FIRST and the stopwatch read after it, so a lookup that stalls past the cap is
+            // on that read (a cap remainder read before it was a stale wait granted after the monotonic end)
+            long utcLeft = long.MaxValue;
+            if (notAfter > 0) { utcLeft = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; }
+            long left = Math.Min(capMs - sw.ElapsedMilliseconds, utcLeft);
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
