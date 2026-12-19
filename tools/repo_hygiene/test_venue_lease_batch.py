@@ -6304,6 +6304,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (0, None, 4, 0))
         said = [ln for ln in r.stdout.splitlines() if re.match(r"^\S+ (START_HEAT_GATE |LEG \S+ RUN batch=|CAPS )", ln)]
         self.assertGreaterEqual(len(said), 1 + 4, "CAPS once and at least one line per leg reach stdout\n" + r.stdout)
+        # adversary-0ee590bb.json A5: each of the three kinds was tried (the count alone passed with no START_HEAT_GATE line at all)
+        for kind in (r"START_HEAT_GATE ", r"LEG \S+ RUN batch=", r"CAPS "):
+            self.assertTrue(any(re.match(r"^\S+ " + kind, ln) for ln in said), f"no {kind!r} line was tried\n" + r.stdout)
         self.assertEqual(res["logWriteFailures"], len(said), "every refused append is counted, once")
         log = (self.run_dir / "batch.log").read_text(encoding="utf-8")
         self.assertEqual([ln for ln in said if ln in log], [], "none of them reached batch.log (the case under test)")
@@ -6319,6 +6322,49 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"]), (13, "RECEIPT_PERSIST_FAILED", 4, 4))
         self._assert_persist_failure_said(r, res, "batches.jsonl")
         self.assertGreaterEqual(res["logWriteFailures"], 5)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_adv_a1_a_quiet_out_diagnostic_never_joins_the_probe_result(self) -> None:
+        # adversary-0ee590bb.json A1: the probe's evidence file cannot be written (a directory at its name) and the QUIET_OUT_UNWRITABLE line cannot be appended either. L wrote
+        # the line into Invoke-QuietProbe's own output, so the caller's result became an array (string + verdict). The line goes to stdout; the probe's verdict is intact.
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "quiet-01-fx-a-cpu-A-b01-a1.out.txt").mkdir()
+        r = self._tlb_run(("QUIET_OUT_UNWRITABLE *",))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = batch_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"], res["notRun"]), (0, None, 4, 4, 0))
+        self.assertEqual(res["logWriteFailures"], 1)
+        self.assertEqual(res["legs"][0]["quietVerdict"], "QUIET", res["legs"][0])
+        self.assertRegex(r.stdout, r"(?m)^\S+ QUIET_OUT_UNWRITABLE path=\S*quiet-01-fx-a-cpu-A-b01-a1\.out\.txt ", "the diagnostic reaches stdout")
+
+    def _tlb_stalled_past_deadline(self, line_like: str, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, float]:
+        """A one-batch run whose `line_like` append stalls until 1 s past -DeadlineUtc and then fails; returns (result, seconds from the deadline to the process end)."""
+        dl_at = datetime.now(timezone.utc) + timedelta(seconds=45)
+        dl = utc_iso(dl_at)
+        stall = (f"if ($Message -like '{psq(line_like)}') {{ while ([DateTime]::UtcNow -lt $deadline.AddSeconds(1)) {{ Start-Sleep -Milliseconds 100 }}; "
+                 "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND)
+        args, e = self.batch_cmd(self.specs[:2], "-DeadlineUtc", dl, *extra, **env)
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        return r, (datetime.now(timezone.utc) - dl_at).total_seconds()
+
+    def test_transition_log_best_effort_adv_a2_a_busy_retry_line_stalled_past_the_deadline_starts_no_poll_sleep(self) -> None:
+        # adversary-0ee590bb.json A2: outside a thermal wait the GATE_BUSY retry sleep (-ClaimPollSec) was not cut at -DeadlineUtc; with the RETRY_IN_LEASE append no longer
+        # throwing, an append that stalled past the deadline slept a whole poll after it before the typed DEADLINE stop
+        r, late = self._tlb_stalled_past_deadline("RETRY_IN_LEASE *", "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: a -ClaimPollSec sleep started past it")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_adv_a2_sibling_a_cooldown_line_stalled_past_the_deadline_starts_no_cooldown_sleep(self) -> None:
+        r, late = self._tlb_stalled_past_deadline("COOLDOWN *", "-CooldownSec", "90")
+        self.assertIn(" COOLDOWN 90 s ", r.stdout, "the in-lease cooldown was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: the cooldown sleep started past it")
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r7_adv_a2_a_leg_whose_process_cannot_be_created_stays_not_run(self) -> None:
