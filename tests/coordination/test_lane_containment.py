@@ -8275,3 +8275,32 @@ def test_r14_iter1_a3_a_pin_inside_the_evidence_dir_under_another_case_is_refuse
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     assert r.returncode == 2 and "inside -EvidenceDir" in r.stdout and "nothing created" in r.stdout, (r.stdout, r.stderr)
     assert not ev.exists() and not (tmp_path / "install").exists(), "an argument refusal creates nothing"
+
+
+# r14 fix iteration 2: the r14 adversary pass on 9a8e9613 (adversary-9a8e9613.json A1, A6).
+
+
+@pytest.mark.parametrize("spelling", ["exact", "case"])
+def test_r14_iter2_a1_a_pin_file_naming_the_install_prefix_is_refused_before_anything_is_created(tmp_path, spelling):
+    # r14 pass 11 A1 (Promote-CodexPin.ps1:649), its input: -PinRoot <x>\install -PinFile <x>\install\<version> (absent). The preflight
+    # omitted the generated prefix; the promoter claimed the evidence, created the prefix and only then exited 2.
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    pin = tmp_path / "install" / PIN_VERSION if spelling == "exact" else tmp_path / "INSTALL" / PIN_VERSION
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+           "-PinRoot", str(tmp_path / "install"), "-PinFile", str(pin), "-WorkDir", str(work),
+           "-EvidenceDir", str(ev), "-WindowsSandbox", "elevated"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "the install prefix" in r.stdout and "nothing created" in r.stdout, (r.stdout, r.stderr)
+    assert not ev.exists() and not (tmp_path / "install").exists(), "an argument refusal creates nothing"
+
+
+def test_r14_iter2_a6_the_promoter_applies_the_launchers_mcp_stream_cap():
+    # r14 pass 11 A6 (Promote-CodexPin.ps1:876), its input: a 1048577-character listing the promoter accepted and the launcher refuses
+    # (its $CODEX_MCP_LIST_STREAM_CAP_CHARS). The promoter now refuses past the same cap; this keeps the two numbers equal and the check
+    # inside the mcp-list try (a refusal there is the typed exit 17).
+    lane = re.search(r"^\$CODEX_MCP_LIST_STREAM_CAP_CHARS = (\d+)\s*$", CANDIDATE.read_text(encoding="utf-8"), re.M)
+    text = PROMOTER_SOURCE.read_text(encoding="utf-8")
+    promoter = re.search(r"^\s*\$MCP_LIST_STREAM_CAP_CHARS = (\d+)\s*$", text, re.M)
+    assert lane and promoter and lane.group(1) == promoter.group(1), (lane and lane.group(1), promoter and promoter.group(1))
+    block = text[text.index("$lr = Invoke-Bounded -Step 'mcp-list'"):text.index("Stop-Promotion 17")]
+    assert "([string]$lr.out).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block and "([string]$lr.err).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block

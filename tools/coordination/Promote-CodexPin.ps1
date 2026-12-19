@@ -495,7 +495,10 @@ function Test-PinFoldedAncestorOnDisk([string]$Created, [string]$Pin) {
     }
     return $true
 }
-foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull))) {
+# r14 fix iteration 2 (r14 pass 11 A1): the install prefix (<-PinRoot>\<version>) is created too, so a -PinFile that names it (or an
+# ancestor of it) is refused here as well; it used to pass, claim the evidence, create the prefix and only then exit 2.
+$prefixFull = [System.IO.Path]::Combine($pinRootFull, $Version)
+foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull), @('the install prefix', $prefixFull))) {
     if (Test-PinFoldedAncestorOnDisk $foldTarget[1] $PinFile) {
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, -PinRoot/-EvidenceDir itself or an ancestor of $($foldTarget[0]) '$($foldTarget[1])' (creating it would turn the pin file into a directory); nothing created"; exit 2
     }
@@ -878,6 +881,13 @@ Test-AuthFailure $lr 'mcp-list'
 $mcpArgs = @('-c', 'features.plugins=false', '-c', 'features.apps=false')
 try {
     if ($lr.timedOut -or $lr.exit -ne 0) { throw "exit $($lr.exit)" }
+    # r14 fix iteration 2 (r14 pass 11 A6): the launcher refuses a listing whose stdout or stderr exceeds its 1048576-character cap
+    # (Invoke-Lane.ps1 $CODEX_MCP_LIST_STREAM_CAP_CHARS), so the promoter applies the same cap: an inventory the launcher cannot read
+    # proves nothing for a review lane. A test keeps the two numbers equal.
+    $MCP_LIST_STREAM_CAP_CHARS = 1048576
+    if (([string]$lr.out).Length -gt $MCP_LIST_STREAM_CAP_CHARS -or ([string]$lr.err).Length -gt $MCP_LIST_STREAM_CAP_CHARS) {
+        throw "a stream exceeds the $MCP_LIST_STREAM_CAP_CHARS character cap the launcher applies"
+    }
     $listed = ConvertFrom-Json -InputObject $lr.out -NoEnumerate
     # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
     # left build_tools enabled in every exec probe. Re-read strictly (System.Text.Json, duplicates refused): an ambiguous inventory is exit 17.
