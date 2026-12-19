@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 
 namespace preview_evidence
 {
@@ -84,7 +85,23 @@ public:
     // r17 (adversary 3f565770 A1): the worker, under the backend mutex and before any deferred release: true only while
     // its own claim still stands (no revoke has come since it claimed).
     bool holdsClaim() const noexcept { return m_state.load( std::memory_order_acquire ) == kClaimed; }
-    // The session end, when its bound passed with no answer. From here on the worker makes no backend call.
+    // r19 (adversary bbb82791 A1): holdsClaim is a load, and it decided every deferred release at once: it passed at
+    // 399 ms, the worker paused past the revoke at 500 ms, and the first release started at 501 ms. Each deferred release
+    // now STARTS here, by the compare-and-swap claimed -> releasing on the same atomic the revoke swaps: true, and the
+    // release has started (a revoke from now on reports InBackend, a release in flight); false, the revoke came first
+    // and the release never starts. endRelease puts the claim back after the release returned, unless a revoke came.
+    bool beginRelease() noexcept
+    {
+        int expected = kClaimed;
+        return m_state.compare_exchange_strong( expected, kReleasing, std::memory_order_acq_rel );
+    }
+    void endRelease() noexcept
+    {
+        int expected = kReleasing;
+        (void)m_state.compare_exchange_strong( expected, kClaimed, std::memory_order_acq_rel );
+    }
+    // The session end, when its bound passed with no answer. From here on the worker makes no backend call, and starts
+    // no deferred release.
     BackendInfoEntry revoke() noexcept
     {
         int seen = m_state.load( std::memory_order_acquire );
@@ -92,15 +109,36 @@ public:
         {
             if( seen == kRevoked ) return BackendInfoEntry::NotEntered;   // shut already, no claim inside
             if( seen == kRevokedWhileClaimed ) return BackendInfoEntry::InBackend;
-            const int next = seen == kClaimed ? kRevokedWhileClaimed : kRevoked;
+            const bool inside = seen == kClaimed || seen == kReleasing;
+            const int next = inside ? kRevokedWhileClaimed : kRevoked;
             if( m_state.compare_exchange_weak( seen, next, std::memory_order_acq_rel ) )
-                return seen == kClaimed ? BackendInfoEntry::InBackend : BackendInfoEntry::NotEntered;
+                return inside ? BackendInfoEntry::InBackend : BackendInfoEntry::NotEntered;
         }
     }
 
 private:
-    enum { kOpen = 0, kClaimed = 1, kRevoked = 2, kRevokedWhileClaimed = 3 };
+    enum { kOpen = 0, kClaimed = 1, kRevoked = 2, kRevokedWhileClaimed = 3, kReleasing = 4 };
     std::atomic<int> m_state{ kOpen };
+};
+
+// r19 (adversary bbb82791 A1): whether the worker may START one more deferred release at nowNs: the session's bound, from
+// the same startedAtNs, never the mutex allowance (that bounds the wait for the mutex, which it already holds).
+inline bool backendInfoWorkerMayRelease( std::int64_t nowNs, std::int64_t startedAtNs, std::int64_t boundNs )
+{
+    return nowNs >= startedAtNs && nowNs - startedAtNs < boundNs;
+}
+
+// r19: what the backend call runs under the mutex. mayEnter, once, before any deferred release (r17); mayRelease right
+// before EACH deferred release (the bound read again, then the gate's claimed -> releasing swap; false: that release
+// never starts and it and the rest stay queued); released after each one returned. A plain struct, so the caller names
+// its type (MainWindow passes it through llrpGpuPlaybackReconGetBackendInfoGated's void * ctx).
+#define PREVIEW_EVIDENCE_BACKEND_INFO_RELEASE_CLAIM 1
+
+struct BackendInfoCallChecks
+{
+    std::function<bool()> mayEnter;
+    std::function<bool()> mayRelease;
+    std::function<void()> released;
 };
 
 // The session-end backend-info worker's loop (finishPreviewEvidenceSession's detached thread). Each iteration: the bound
@@ -125,10 +163,16 @@ int readBackendInfoInTime( BackendInfoEntryGate &gate, std::int64_t startedAtNs,
         if( !gate.claim() )
             return 0;   // the session end gave up first: never enters the backend
         // under the backend mutex: the clock first (it may be late), the claim last (a revoke during the read is seen)
-        const auto mayEnter = [&]() {
+        BackendInfoCallChecks checks;
+        checks.mayEnter = [&]() {
             return backendInfoWorkerMayTry( now(), startedAtNs, mutexWaitNs, boundNs ) && gate.holdsClaim();
         };
-        const bool answered = tryBackend( mayEnter );
+        // r19 (adversary bbb82791 A1): before each deferred release, the clock first, then the start itself (the swap)
+        checks.mayRelease = [&]() {
+            return backendInfoWorkerMayRelease( now(), startedAtNs, boundNs ) && gate.beginRelease();
+        };
+        checks.released = [&]() { gate.endRelease(); };
+        const bool answered = tryBackend( static_cast<const BackendInfoCallChecks &>( checks ) );
         gate.release();
         if( answered ) return 1;
         if( wedged() ) return 0;

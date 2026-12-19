@@ -294,11 +294,15 @@ int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t * info, int wait_ms);
 /* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17: as ...Within(info, 0), but may_enter (required) runs while the backend mutex is
  * held and before any deferred release, and refuses the read (0, info zeroed, nothing drained); answered (optional) runs
- * under the mutex right after the info is filled. ctx is passed to both. */
+ * under the mutex right after the info is filled. ctx is passed to all four. r19 (adversary bbb82791 A1): may_release
+ * (required) runs right before EACH deferred release and is where it starts (0: it never starts, it and the rest stay
+ * queued, and the read answers 0); released (required) runs after each one returned. */
 typedef int (*llrpGpuPlaybackReconBackendInfoEntryFn)(void * ctx);
 typedef void (*llrpGpuPlaybackReconBackendInfoAnsweredFn)(void * ctx);
 int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
+                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,
+                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,
                                            llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx);
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row B: load and create the playback recon backend now (while
  * paused) instead of on the first Play frame's render thread. Exactly the mutex-guarded loader the playback runs

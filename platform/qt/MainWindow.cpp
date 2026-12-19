@@ -11723,11 +11723,14 @@ static int previewEvidenceReadBackendInfoInTime( llrpGpuPlaybackReconBackendInfo
     return preview_evidence::readBackendInfoInTime(
         gate, startedAtNs, mutexWaitNs, boundNs,
         []() { return previewEvidenceSteadyNowNs(); },
-        [info, answeredAtNs]( auto mayEnter ) {   // the mutex only if free
-            struct Ctx { decltype( mayEnter ) *mayEnter; std::int64_t *answeredAtNs; } ctx{ &mayEnter, answeredAtNs };
+        [info, answeredAtNs]( const preview_evidence::BackendInfoCallChecks &checks ) {   // the mutex only if free
+            // r19 (adversary bbb82791 A1): mayRelease starts each deferred release (the gate's swap), released ends it
+            struct Ctx { const preview_evidence::BackendInfoCallChecks *checks; std::int64_t *answeredAtNs; } ctx{ &checks, answeredAtNs };
             return llrpGpuPlaybackReconGetBackendInfoGated(
                 info,
-                []( void *c ) -> int { return ( *static_cast<Ctx *>( c )->mayEnter )() ? 1 : 0; },
+                []( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayEnter() ? 1 : 0; },
+                []( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayRelease() ? 1 : 0; },
+                []( void *c ) { static_cast<Ctx *>( c )->checks->released(); },
                 []( void *c ) { *static_cast<Ctx *>( c )->answeredAtNs = previewEvidenceSteadyNowNs(); },
                 &ctx ) != 0; },
         []() { return llrpGpuPlaybackReconWedged() != 0; },

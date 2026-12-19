@@ -1211,7 +1211,10 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("std::chrono::steady_clock::now().time_since_epoch()",
                       _function_body(self.MAIN, "static std::int64_t previewEvidenceSteadyNowNs()"))
         # r17 (3f565770 A1): the backend call takes the mutex only if free and runs mayEnter under it
-        self.assertIn("[info, answeredAtNs]( auto mayEnter ) {   // the mutex only if free", body)
+        # r19 (bbb82791 A1): it is handed the checks struct (mayEnter, and mayRelease/released around each release)
+        self.assertIn("[info, answeredAtNs]( const preview_evidence::BackendInfoCallChecks &checks ) {   "
+                      "// the mutex only if free", body)
+        self.assertNotIn("decltype", body)   # app_play_scan refuses a type-of operator in MainWindow.cpp
         self.assertIn("[]() { return llrpGpuPlaybackReconWedged() != 0; }", body)
         self.assertIn("std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );", body)
         self.assertEqual(body.count("llrpGpuPlaybackReconGetBackendInfoGated("), 1)
@@ -1220,7 +1223,8 @@ class AppWiringContractTests(unittest.TestCase):
         loop = loop[loop.index("for( ;; )"):]
         self.assertIn("if( !backendInfoWorkerMayTry( now(), startedAtNs, mutexWaitNs, boundNs ) )\n"
                       "            return 0;", loop)
-        self.assertLess(loop.index("backendInfoWorkerMayTry("), loop.index("tryBackend( mayEnter )"))
+        self.assertLess(loop.index("backendInfoWorkerMayTry("),
+                        loop.index("tryBackend( static_cast<const BackendInfoCallChecks &>( checks ) )"))
         self.assertIn("if( wedged() ) return 0;", loop)
         self.assertEqual(loop.count("tryBackend("), 1)
         self.assertLess(self.MAIN.index("static int previewEvidenceReadBackendInfoInTime("),
@@ -1261,16 +1265,17 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_r17_a1_the_entry_check_runs_under_the_backend_mutex_before_the_deferred_releases(self):
         llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
-        sig = ("int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,\n"
-               "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,\n"
-               "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)\n{")
+        sig = self._r19_gated_sig()
         self.assertEqual(llrawproc.count(sig), 2)   # the GPU loader build and the build without it
         body = llrawproc[llrawproc.index(sig):]
         body = body[:body.index("\n}\n")]
         lock = body.index("if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;")
-        check = body.index("if(llrpGpuPlaybackReconWedged() || !may_enter || !may_enter(ctx))")
-        drain = body.index("llrawproc_gpu_recon_drain_deferred_releases_locked();")
+        check = body.index("read = !llrpGpuPlaybackReconWedged() && may_enter && may_release && released && may_enter(ctx)")
+        # r19 (bbb82791 A1): the gated drain, which asks may_release before each release
+        drain = body.index("&& llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx);")
+        self.assertNotIn("llrawproc_gpu_recon_drain_deferred_releases_locked();", body)
         fill = body.index("llrawproc_gpu_recon_fill_backend_info(info);")
+        self.assertIn("if(read)\n    {\n        llrawproc_gpu_recon_fill_backend_info(info);", body)   # refused: no fill
         stamp = body.index("if(answered) answered(ctx);")
         unlock = body.rindex("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);")
         self.assertLess(lock, check)
@@ -1296,6 +1301,70 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertIn("&answer->answeredAtNs", worker)
         self.assertIn("if( !answer->read ) answer->answeredAtNs = previewEvidenceSteadyNowNs();", worker)
 
+    # r19 (adversary bbb82791 A1): mayEnter was one load that decided every deferred release. It passed at 399 ms, the
+    # worker paused past the session end's revoke at 500 ms, and the first release started at 501 ms (the revoke had
+    # reported a read in flight that had not started). Each deferred release now STARTS by the entry gate's swap
+    # claimed -> releasing (after the bound is read again), the atomic the revoke swaps, so no release starts after it.
+    # The pause sweep adds pause C (after mayEnter or a release, before the next start) and pause D (after a start,
+    # before its call), 1 or 2 releases, and a 450 ms release.
+    @staticmethod
+    def _r19_gated_sig() -> str:
+        return ("int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,\n"
+                "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,\n"
+                "                                           llrpGpuPlaybackReconBackendInfoEntryFn may_release,\n"
+                "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn released,\n"
+                "                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)\n{")
+
+    def test_r19_bbb82791_a1_no_release_starts_after_the_revoke_whatever_the_pause(self):
+        out = self._a15_sweep(name="preview_evidence_worker_pause_sweep")
+        self.assertIn("HEADER_RELEASE_CLAIM=1", out)
+        self.assertIn("SOL_BBB82791_A1 started=0", out)
+        self.assertIn("unaccounted=0 strict_failures=0", out)
+        self.assertIn("PAUSE_SWEEP_OK", out)
+        self.assertIn("LIVENESS_OK", out)
+        self.assertRegex(out, r"points=(\d{7,})")
+
+    def test_r19_bbb82791_a1_the_r8_loop_starts_a_release_after_the_revoke(self):
+        out = self._a15_sweep("--old", name="preview_evidence_worker_pause_sweep")
+        self.assertIn("PAUSE_SWEEP_RED", out)
+        self.assertIn("SOL_BBB82791_A1 started=1 at_ms=501", out)
+
+    def test_r19_bbb82791_a1_each_release_starts_by_the_gate_swap_before_it_leaves_the_ring(self):
+        gate = self.DEADLINE[self.DEADLINE.index("class BackendInfoEntryGate"):]
+        gate = gate[:gate.index("\n};\n")]
+        begin = gate[gate.index("bool beginRelease() noexcept"):]
+        begin = begin[:begin.index("\n    }\n")]
+        self.assertIn("int expected = kClaimed;", begin)
+        self.assertIn("compare_exchange_strong( expected, kReleasing, std::memory_order_acq_rel )", begin)
+        revoke = gate[gate.index("BackendInfoEntry revoke() noexcept"):]
+        self.assertIn("const bool inside = seen == kClaimed || seen == kReleasing;", revoke)
+        loop = _function_body(self.DEADLINE, "int readBackendInfoInTime( BackendInfoEntryGate &gate,")
+        may_release = loop[loop.index("checks.mayRelease = [&]() {"):]
+        may_release = may_release[:may_release.index("};")]
+        self.assertLess(may_release.index("backendInfoWorkerMayRelease( now(), startedAtNs, boundNs )"),
+                        may_release.index("gate.beginRelease()"))
+        self.assertIn("checks.released = [&]() { gate.endRelease(); };", loop)
+        llrawproc = (ROOT / "src" / "mlv" / "llrawproc" / "llrawproc.c").read_text(encoding="utf-8")
+        entry = "static int llrawproc_gpu_recon_drain_deferred_releases_gated_locked("
+        self.assertEqual(llrawproc.count(entry), 1)
+        drain = llrawproc[llrawproc.index(entry):]
+        drain = drain[:drain.index("\n}\n")]
+        ask = drain.index("if(!may_release(ctx)) return 0;")
+        take = drain.index("token = g_llrawproc_gpu_release_ring[0];")
+        ring_unlock = drain.index("pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);", take)
+        call = drain.index("(void)llrawproc_gpu_recon_release_token_locked(token);")
+        done = drain.rindex("released(ctx);")
+        self.assertLess(ask, take)          # granted before the token leaves the ring: a refusal leaves it queued
+        self.assertLess(take, ring_unlock)
+        self.assertLess(ring_unlock, call)  # lock order: the ring mutex is let go before the backend call
+        self.assertLess(call, done)
+        self.assertEqual(drain.count("llrawproc_gpu_recon_release_token_locked("), 1)
+        self.assertIn("for(; budget > 0; --budget)", drain)   # bounded by what was queued when it began
+        self.assertNotIn("g_llrawproc_gpu_recon_backend_mutex", drain)
+        reader = _function_body(self.MAIN, "static int previewEvidenceReadBackendInfoInTime(")
+        self.assertIn("[]( void *c ) -> int { return static_cast<Ctx *>( c )->checks->mayRelease() ? 1 : 0; },", reader)
+        self.assertIn("[]( void *c ) { static_cast<Ctx *>( c )->checks->released(); },", reader)
+
     def test_r11_a15_the_r8_loop_enters_the_backend_after_the_bound_under_a_pause(self):
         out = self._a15_sweep("--old", name="preview_evidence_worker_pause_sweep")
         self.assertIn("PAUSE_SWEEP_RED", out)
@@ -1305,7 +1374,7 @@ class AppWiringContractTests(unittest.TestCase):
         loop = _function_body(self.DEADLINE, "int readBackendInfoInTime( BackendInfoEntryGate &gate,")
         check = loop.index("backendInfoWorkerMayTry(")
         claim = loop.index("if( !gate.claim() )")
-        call = loop.index("const bool answered = tryBackend( mayEnter );")
+        call = loop.index("const bool answered = tryBackend( static_cast<const BackendInfoCallChecks &>( checks ) );")
         release = loop.index("gate.release();")
         self.assertLess(check, claim)
         self.assertLess(claim, call)
