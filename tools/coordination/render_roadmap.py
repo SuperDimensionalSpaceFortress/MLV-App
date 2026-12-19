@@ -792,13 +792,23 @@ def _compare(target: Path, before: "bytes | None") -> str:
     return "same" if now == before else "differs"
 
 
-def _this_run_wrote(target: Path, data: bytes) -> "bool | None":
+def _this_run_wrote(target: Path, data: bytes, ident: "tuple | None" = None) -> "bool | None":
     """True when `target` holds exactly this run's bytes; False when it is absent or holds any other bytes, which another writer put
     there (pass 4 A5): those are left as they are; None when it cannot be read, so nothing proves the bytes are this run's (r7 pass 10
     A1: an editor's file that denied reads was restored over or removed): the rollback leaves it too, and names it UNVERIFIED. Every
     write is _put (a temp file, then os.replace), so a file this run wrote holds all of its bytes or none; a prefix of them is another
     writer's complete file (r7 pass 9 A3: an editor's b'# MLV-App product roadmap\\n' was restored over, or deleted when the main file
-    was new)."""
+    was new). (r9 pass 15 A1) `ident` is the (st_dev, st_ino) _put installed: another file holding the same bytes (an editor's copy of a
+    saved render) is not this run's. An inode number of 0 (a file system without one) leaves the byte comparison alone."""
+    if ident is not None and ident[1]:
+        try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        if (st.st_dev, st.st_ino) != tuple(ident):
+            return False
     try:
         now = target.read_bytes()
     except FileNotFoundError:
@@ -1045,13 +1055,13 @@ def _install_new(name: str, target: Path) -> None:
             raise _Changed("%s was made by another writer while this run staged its bytes; it is kept as that writer left it" % target)
         os.replace(name, target)
         return
-    try:
-        _remove(name)
+    try:   # (r9 pass 15 A3) a plain unlink: _remove would set the write bit on the inode the output now names (umask 0222 gave 0444)
+        os.unlink(name)
     except OSError as exc:   # the target is installed; only the second name of its bytes is left (r6 pass 8 A3: never silently)
         print("render_roadmap: warning: could not remove the temp file %s (%s); delete it by hand" % (name, exc), file=sys.stderr)
 
 
-def _put(target: Path, data: bytes, expect: object = _ANY) -> None:
+def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" = None) -> None:
     """Make `target` hold exactly `data` by replacing the directory ENTRY, never by writing through the file the name points at (r4 pass 7
     A1): `data` goes to a new temp file created exclusively (mkstemp: O_CREAT|O_EXCL) in target's own folder, is fsynced, and os.replace
     swaps the name. A check of the name followed by an open of the name always leaves a window; a rename has none to exploit, because
@@ -1062,7 +1072,9 @@ def _put(target: Path, data: bytes, expect: object = _ANY) -> None:
     replacing, so a file another writer made there meanwhile (a queue publisher's new snapshot) is kept and the install refuses; bytes
     are compared right before the replace, so a file another writer changed during the staging is kept and the replace refuses. Limit:
     no file system offers a compare-and-swap of a directory entry, so a change made between that compare and the replace (microseconds)
-    is not seen; one writer per output (the hub) is the rule that covers it."""
+    is not seen; one writer per output (the hub) is the rule that covers it. (r9 pass 15 A1) `done`, when given, receives the installed
+    file's (st_dev, st_ino) the moment the name is this run's file: the rollback restores or removes only that file, never another
+    writer's copy of the same bytes."""
     try:
         mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -1083,6 +1095,7 @@ def _put(target: Path, data: bytes, expect: object = _ANY) -> None:
             while view:
                 view = view[os.write(fd, view):]
             os.fsync(fd)
+            staged = os.fstat(fd)
         finally:
             os.close(fd)
         try:
@@ -1102,6 +1115,8 @@ def _put(target: Path, data: bytes, expect: object = _ANY) -> None:
                 raise _Changed("%s was changed by another writer while this run staged its bytes; it is kept as that writer left it"
                                % target)
             os.replace(name, target)
+        if done is not None:   # (r9 pass 15 A1) a rename and a hard link keep the staged file's identity
+            done.append((staged.st_dev, staged.st_ino))
     except BaseException:
         try:
             _remove(name)   # (DC-07) the temp may carry a read-only output's mode
@@ -1195,6 +1210,7 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
         except OSError as exc:
             _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
     attempted = 0
+    installed = {}   # (r9 pass 15 A1) slot -> [the (st_dev, st_ino) _put installed], empty when the install never happened
     try:
         for i, (target, data) in enumerate(targets):
             for earlier, _d in targets[:i]:
@@ -1209,7 +1225,8 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
                 raise _Collision("%s is the --card-queue file %s" % (files[i][0], queues[-1]))
             hold.still(target)
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
-            _put(target, data, old[i])   # (r9 pass 14 A1) installed only over what the backup read: nothing, or those bytes
+            installed[i] = []   # (r9 pass 15 A1) _put puts the installed file's identity here once the name is this run's file
+            _put(target, data, old[i], installed[i])   # (r9 pass 14 A1) installed only over what the backup read: nothing, or those bytes
             _written_check(files, targets[:i + 1], queues, read_id, hold)
         # (r8 pass 13 A2, A4) after the last write every output is checked again INSIDE the rollback: the queue name switched to an output
         # while it was staged, or an output folder that changed, undoes the writes (it used to exit at the read-back with the files left)
@@ -1225,11 +1242,18 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
                 continue
             try:
                 target, before = targets[i][0], old[i]
-                if _compare(target, before) != "same":
+                was = _compare(target, before)
+                if was != "same":
                     # (r8 pass 13 A2) only this run's exact bytes are restored over, the queue name's target included: a queue name
                     # switched to an output while it was written reaches this run's Markdown, and the restore puts the snapshot back
                     # (a new entry, never written through). The queue's own bytes are never this run's, so they are never touched.
-                    mine = _this_run_wrote(target, targets[i][1])
+                    # (r9 pass 15 A1) a slot whose install never happened holds no file of this run's, whatever its bytes; one that
+                    # did is this run's only while the name still reaches the installed file (an editor's copy of the bytes is not)
+                    ident = (installed.get(i) or [None])[0]
+                    if ident is None:   # never installed: unreadable stays UNVERIFIED (r3 pass 4 A6), other bytes are another writer's
+                        mine = None if was == "unknown" else False
+                    else:
+                        mine = _this_run_wrote(target, targets[i][1], ident)
                     if mine is None:   # (r7 pass 10 A1) unreadable: not proven this run's, so never restored over or removed
                         unverified.append(str(files[i][0]))
                         continue

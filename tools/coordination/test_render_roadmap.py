@@ -2898,11 +2898,11 @@ class ParkedSplitTests(unittest.TestCase):
         self.read_only(parked)
         real, state = render_roadmap._this_run_wrote, {"fired": False}
 
-        def checked(target, data):
+        def checked(target, data, *ident):
             if Path(target) == out and not state["fired"]:
                 state["fired"] = True
                 self.read_only(out)
-            return real(target, data)
+            return real(target, data, *ident)
         with mock.patch.object(render_roadmap, "_this_run_wrote", checked):
             code, err = self.cli_again_code(out, parked)
         self.assertTrue(state["fired"], "the restore of the main file was reached")
@@ -3960,6 +3960,53 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         self.assertEqual((archive / "b.md").read_bytes(), b"B-STAYS\n", "the swapped-in folder's companion is never written")
         self.assertNotEqual((archive / "a.md").read_bytes(), b"A-OLD\n", "the checked main's own companion is the one rendered")
+
+    def test_r9_pass15_a1_an_editor_s_copy_of_the_exact_render_is_never_rolled_back(self) -> None:
+        """r9 pass 15 A1: --out roadmap.md; during the staged file's fsync an editor copies the exact render (a saved copy) to roadmap.md.
+        The install refused it (absent at the backup) or the compare did (OLD at the backup), but the rollback compared bytes only, took
+        the editor's file for this run's, and removed it or restored OLD over it, printing 'no output file was changed'. Only a file
+        this run installed (by identity) is restored or removed: the editor's copy is kept and named."""
+        for case in ("absent at the backup", "OLD at the backup"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                out = root / "roadmap.md"
+                if case == "OLD at the backup":
+                    out.write_bytes(b"OLD\n")
+                saved = render_roadmap.render(self.EMPTY).encode("utf-8")
+                state, real_fsync = {"copied": False}, os.fsync
+
+                def fsync(fd):
+                    real_fsync(fd)
+                    if not state["copied"]:
+                        state["copied"] = True
+                        tmp = root / "editor.tmp"
+                        tmp.write_bytes(saved)
+                        os.replace(tmp, out)   # the editor's own save: a new file holding exactly the render's bytes
+                err = io.StringIO()
+                with mock.patch.object(os, "fsync", fsync), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(state["copied"])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(out.read_bytes(), saved, "the editor's file is kept")
+                self.assertNotIn("no output file was changed", err.getvalue())
+                self.assertIn("another writer", err.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "the hard-link install is the POSIX route; Windows installs with os.rename")
+    def test_r9_pass15_a3_a_new_output_keeps_the_umask_mode(self) -> None:
+        """r9 pass 15 A3: with umask 0222 a new output must be 0444; the POSIX install linked the staged file and then cleared its temp
+        name with _remove, which first set the write bit on the shared inode (0644). The temp name is unlinked as it is."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        old = os.umask(0o222)
+        try:
+            code, err = self.cli_again_code(out, parked)
+        finally:
+            os.umask(old)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((stat.S_IMODE(out.stat().st_mode), stat.S_IMODE(parked.stat().st_mode)), (0o444, 0o444))
 
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
