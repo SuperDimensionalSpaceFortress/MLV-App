@@ -96,7 +96,7 @@ public static class VenueLegSpecNative {
             try {
             FileStream fs;
             if (!string.IsNullOrEmpty(noFollowRoot) && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
-                string bad = OpenNoFollow(path, noFollowRoot, held, out fs);
+                string bad = OpenNoFollow(path, noFollowRoot, held, out fs, b);   // r14 (0c79a53d A1): the walk judges the bound between its calls
                 if (bad.Length > 0) { throw new IOException("'" + bad + "' is a link (a reparse point), or not the kind of entry expected, on the way to '" + path + "'; the leg opens its generator contract without following links and refuses it"); }
             } else { fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); held.Add(fs); }
             {
@@ -564,7 +564,11 @@ public static class VenueLegSpecNative {
     // r11 (adversary ed221746 A3): EVERY component from the volume's root down is judged and held, `root` and the folders above it included: a checkout reached
     // through a junction (its root, or a folder above it) re-pointed after the hash sent the load by name into another checkout. A checkout reached through any link
     // is refused (fail closed); the volume's own root cannot be renamed or re-pointed and is not opened.
-    public static string OpenNoFollow(string path, string root, List<IDisposable> held, out FileStream file) {
+    public static string OpenNoFollow(string path, string root, List<IDisposable> held, out FileStream file) { return OpenNoFollow(path, root, held, out file, null); }
+    // r14 (adversary 0c79a53d A1): `cutoff` (null = none; ReadWithin passes its bound) is judged before EVERY component's open and again after it, before its
+    // attribute query, so a component open that returned after the caller gave up starts no attribute query and no next open (as ReadWithin's open and its
+    // HandleKey, and the census's Identity). A handle opened when the bound is found spent is closed before the TimeoutException.
+    static string OpenNoFollow(string path, string root, List<IDisposable> held, out FileStream file, Bound cutoff) {
         file = null;
         string full = Path.GetFullPath(path);
         string rootFull = Path.GetFullPath(root).TrimEnd('\\', '/');
@@ -577,10 +581,12 @@ public static class VenueLegSpecNative {
             cur = cur + Path.DirectorySeparatorChar + parts[i];
             bool leaf = i == parts.Length - 1;
             // GENERIC_READ; a folder shares read and write (its files stay writable), the file shares read only; OPEN_EXISTING; OPEN_REPARSE_POINT (+ BACKUP_SEMANTICS for a folder)
+            if (cutoff != null) { cutoff.Check("the bound passed before the no-follow walk opened '" + cur + "'"); }
             System.Threading.Interlocked.Increment(ref TestNoFollowCalls);
             SafeFileHandle h = CreateFileW(cur, 0x80000000u, leaf ? 1u : 3u, IntPtr.Zero, 3u, leaf ? 0x00200000u : 0x02200000u, IntPtr.Zero);
             if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot open '" + cur + "'"); }
             PauseAfterNoFollowOpen();
+            if (cutoff != null && cutoff.Over()) { h.Dispose(); throw new TimeoutException("the no-follow open of '" + cur + "' answered after the bound"); }
             System.Threading.Interlocked.Increment(ref TestNoFollowCalls);
             ByHandleFileInformation info;
             if (!GetFileInformationByHandle(h, out info)) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot read the attributes of '" + cur + "'"); }
@@ -1047,7 +1053,7 @@ function Get-VenueGeneratorContractSet {
     # stepped BACK while the caller was suspended past it (or while a read, a parse or a lift ran past it) would otherwise turn a deadline-bound room that had run out into
     # fresh room, so a failed read was GENERATOR_UNREADABLE (chain exit 2) and a late healthy one was kept, past the caller's deadline. A room that has NOT run out is
     # re-judged as before (the caller's end is a wall-clock end by contract, read against the wall clock each time: a step back lengthens it, a step forward shortens it).
-    $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false }
+    $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false; stopDl = $false }
     $room = {
         $ts = [Diagnostics.Stopwatch]::GetTimestamp()
         $el0 = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
@@ -1071,12 +1077,22 @@ function Get-VenueGeneratorContractSet {
         # r13 (adversary 46688500 A1): the elapsed clock is read once more AFTER that second wall reading ($elLate), and expiry and what is left are judged on it: a
         # caller paused inside the second wall reading was judged on the stale $el and granted a step (a read, a parse, the digest) after its cap
         $elLate = $(if ($null -eq $dl) { $el } elseif ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
+        # r14 (adversary 0c79a53d A3): $dlEnd maps each wall reading from the elapsed reading taken BEFORE it, so it is never LATER than the deadline's true end
+        # (right for granting room) but can be EARLIER by a whole pause, which is no evidence that the deadline passed first. $dlUp maps each wall reading from the
+        # elapsed reading taken AFTER it ($wall from $el, $wall2 from $elLate), so it is never EARLIER than the true end: the label names the deadline over a granted
+        # end only on that evidence.
+        $dlUp = $(if ($null -ne $dl) { [Math]::Min($el + ($dl - $wall).TotalSeconds - 2.0, $elLate + ($dl - $wall2).TotalSeconds - 2.0) } else { [double]::PositiveInfinity })
         $byDl = ($dlEnd -le $capEnd)
         # r7 (51bb0120 A3): a room that ran out stays out, labelled by the limit that ended it; a live one is re-judged and becomes the room granted
         # r13 (adversary 46688500 A4): ...unless THIS judgement's wall readings put the deadline's end at or before the granted end (a forward step seen while the cap
         # was still live): the deadline then passed first, and the stop is the deadline's (a tie is the wall's, as the reader's label)
-        if ($elLate -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl -or ($dlEnd -le $granted.elEnd) } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
+        # r14 (adversary 0c79a53d A3): that evidence is $dlUp (never earlier than the true end), not the granting mapping $dlEnd
+        if ($elLate -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl -or ($dlUp -le $granted.elEnd) } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
         $left = $end - $elLate
+        # r14 (adversary 0c79a53d A4): a stop this room labelled the deadline's STAYS the deadline's for the rest of the load (as the reader's latch): a liveness
+        # callback (ConvertTo-VenueGeneratorContract -Live) answers only true or false, so the deadline it saw would otherwise be relabelled the cap's by the next
+        # room check after a wall clock stepped back
+        if ($left -le 0) { if ($granted.stopDl) { $byDl = $true } elseif ($byDl) { $granted.stopDl = $true } }
         # the read's monotonic end, from the timestamp taken before $el0 (so never later than the room)
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $end - $el0) * [Diagnostics.Stopwatch]::Frequency) })
         if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }

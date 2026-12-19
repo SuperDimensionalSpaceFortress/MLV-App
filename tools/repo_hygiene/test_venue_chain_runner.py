@@ -2524,7 +2524,8 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         cap's (chain exit 2, not 3). The sticky room now names the deadline when this judgement's deadline end is at or before the granted end (a tie is the
         wall's). Swept on the load's fake clock: a cap-bound room is granted (cap 30 s, the caller's end 90 s away, 2 s reserve); after the first read the room
         reads elapsed 29.9 s, the wall clock stepped to s seconds after the start, then elapsed 30.1 s, for s = 10, 60, 87, 89, 92, 120. Exact oracle: the stop is
-        the deadline's exactly when 29.9 + (90 - s) - 2 <= 30. A2 (the same-snapshot rollback; a clock step inside one bracket cannot be scheduled from a test:
+        the deadline's exactly when 30.1 + (90 - s) - 2 <= 30 (r14, adversary 0c79a53d A3: the wall reading mapped from the elapsed reading taken AFTER it, never
+        from the earlier 29.9 s; no swept step lies between the two mappings' thresholds, 87.9 and 88.1). A2 (the same-snapshot rollback; a clock step inside one bracket cannot be scheduled from a test:
         pinned on the code): the label's wall estimate is never below the first wall reading."""
         steps = (10.0, 60.0, 87.0, 89.0, 92.0, 120.0)
         body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
@@ -2546,7 +2547,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
             with self.subTest(wall_step_s=st):
                 self.assertTrue(res["timeout"], f"a room past its granted end answered: {res}")
                 self.assertEqual(res["reads"], 1, res)
-                by_deadline = Fraction(299, 10) + (90 - Fraction(st).limit_denominator(1000)) - 2 <= 30
+                by_deadline = Fraction(301, 10) + (90 - Fraction(st).limit_denominator(1000)) - 2 <= 30
                 self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
