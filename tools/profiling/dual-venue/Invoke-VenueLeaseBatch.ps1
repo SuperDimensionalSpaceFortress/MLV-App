@@ -2307,6 +2307,10 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # "2147483648" (no Int32), "000" and "-0" (no [int] prints them) are no writer's wrapperRc, so the fixed lease-ended text, which has no rc group of its own, refuses them too
     $wrcText = Get-JsonRawStringMember $Line 'wrapperRc'
     $wrcRx = $(if ($null -ne $wrcText -and $wrcText -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wrcText 'int')) { [regex]::Escape($wrcText) } else { '(?!)' })
+    # r15 pass 31 (adversary-15247618.json A3 sibling): a renew start failure names the lease's own label (Start-HeavySlotCli prints its arguments, "lease renew --label
+    # <$Lease.label>"), the label this line publishes (Write-LeaseBatchReceipt's label, the same '?' rule): "--label x" is no writer's text. No label, no such why
+    $lblText = Get-JsonRawStringMember $Line 'label'
+    $lblRx = $(if (-not [string]::IsNullOrEmpty($lblText)) { [regex]::Escape($lblText) } else { '(?!)' })
     if ($why -isnot [string]) { $ok = $false }
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why '' $ex
@@ -2367,7 +2371,7 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # exited wrapper)
         $preExited = "pre-launch holder-lost: quiet lease wrapper pid=(?<int_pid>-?[0-9]+) exited: lease request exited rc=(?<int_rc>$wrcRx) after it was active: [^\n]*"
         $preTail = 'pre-launch holder-lost: (?:pre-launch lease renew: (?:did not return within (?<int_timeout>-?[0-9]+) s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)' +
-            '|heavy-slot\.py lease renew --label [\s\S]* failed to start: [\s\S]*)' +
+            "|heavy-slot\.py lease renew --label $lblRx failed to start: [\s\S]*)" +
             "|pre-launch lease renew rc=(?<int_rc>-?[0-9]+) did not return this lease's active flag \(slot (?<int_slot>-?[0-9]+), pid (?<int_pid>-?[0-9]+)\): out=\[[\s\S]*\] err=\[[\s\S]*\])"
         $ok = $Token -cmatch '\A[0-9a-f]{12}\z' -and ((Test-AgentWhyText $why ('cancel file present after admission, before launch|the close job of lease batch ' + $Token +
             ' is queued after admission, before launch|not-after passed (?:after admission, before launch|at the last check before launch)' +
@@ -2400,6 +2404,9 @@ function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
     $p = $Rec.PSObject.Properties
     $slotSet = $null -ne $p['slot'] -and $null -ne $Rec.slot
     $heldSet = $null -ne $p['held'] -and $null -ne $Rec.held
+    # r15 pass 31 (adversary-15247618.json A4): a line naming its opener (openedBy) is an OPENED batch's, and the agent opens a batch only on an active lease (Open-LeaseBatch)
+    # whose active object is never cleared, so its slot and held are both set: two nulls there are no writer's line (and never a confirmed release)
+    if (-not $slotSet -and -not $heldSet -and $null -ne $p['openedBy']) { return $false }
     if ($slotSet -or $heldSet) {
         $st = Get-JsonRawNumberMember $Line 'slot'
         $ht = Get-JsonRawStringMember $Line 'held'
@@ -2426,7 +2433,10 @@ function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
         # r15 (adversary-f3ceeda6.json A1): and "not-done (<why>)" only with a why its release call can give: Stop-QuietLease starts it with Start-HeavySlotCli (no -Python,
         # no -Script) and waits with Complete-HeavySlotCli -TimeoutSec 30, so the why is "did not return within 30 s" or one of that start's failures ("python not found
         # (...)", "heavy-slot.py not found (...)", "heavy-slot.py lease release --label <label> failed to start: <message>"). "within 31 s" or "(timeout)" is no writer's
-        $notDone = '\Anot-done \((?:did not return within 30 s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)|heavy-slot\.py lease release --label [\s\S]* failed to start: [\s\S]*)\)\z'
+        # r15 pass 31 (adversary-15247618.json A3): and a start failure names the lease's own label, the one this line publishes ("--label x" is no writer's text)
+        $lbl = Get-JsonRawStringMember $Line 'label'
+        $lblRx = $(if (-not [string]::IsNullOrEmpty($lbl)) { [regex]::Escape($lbl) } else { '(?!)' })
+        $notDone = '\Anot-done \((?:did not return within 30 s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)|heavy-slot\.py lease release --label ' + $lblRx + ' failed to start: [\s\S]*)\)\z'
         $rrOk = [string]::Equals($rr, 'not-needed', [StringComparison]::Ordinal) -or $rr -cmatch $notDone -or
             ($rr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $rr 'int'))
         if (-not $wrOk -or -not $rrOk) { return $false }
@@ -2902,7 +2912,7 @@ function Test-JsonObjectHasMember($Object, [string]$Name) {
     $null -ne $Object.PSObject.Properties[$Name]
 }
 
-function Test-LegLeaseStopWritten($Result, $Stop) {
+function Test-LegLeaseStopWritten {
     # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-f3ceeda6.json A4): is <Stop> (a leg result's admission.leaseStop, ONE object) a stop the agent writes, in a result
     # it writes beside it. Invoke-QueuedJob adds leaseStop only when Get-LeaseBatchJobStop stopped the job: the result's exitCode is then 124, and the stop is { reason; why;
     # stoppedUtc; guardSec = $script:LeaseBatchJobGuardSec (10, pinned by test_venue_lease_batch.py) } with the why Get-LeaseBatchJobStop prints for that reason:
@@ -2911,19 +2921,57 @@ function Test-LegLeaseStopWritten($Result, $Stop) {
     #   demoted     "<gap>s between successful renews > 120s" with gap > 120
     # Each number is the agent's own text with the relation it was written under (Test-AgentWhyText). "0s between successful renews > 120s", a guardSec of 0 or an exit 0
     # is no writer's stop: $false, and the caller treats it as an unusable stop (this lease's own receipt, else LEASE_LOST), never as a stop that outranks the receipt
+    # r15 pass 31 (adversary-15247618.json A1, A2): and the stop agrees with the admission it was written beside, and its stamp is the agent's own text:
+    #   slotContinuity  "lost" (Invoke-QueuedJob sets it with every stop)
+    #   lease-end       the why's until= is the [long] of admission.leaseBatch.untilEpoch (both are the lease's one active until: Get-LeaseBatchAdmission, Get-LeaseBatchJobStop)
+    #   lease-lost      the why's wrapper pid is admission.holderPid (the lease's wrapper pid, $l.pid, as Get-LeaseBatchJobStop prints $Lease.pid)
+    #   stoppedUtc      read from the result's TEXT (<Text>, Get-VenueJobResult's text) as one JSON string, ISO with a zone (ConvertFrom-AgentIsoInstant): a DateTime
+    #                   ConvertFrom-Json made of a zone-less, "+00:99" or "/Date(ms)/" stamp is no evidence. No text, no usable stop
+    param($Result, $Stop, [AllowNull()][string]$Text)
     if (-not (Test-JsonObject $Stop)) { return $false }
     $ex = Get-JsonObjectMember $Result 'exitCode'
     if (-not (($ex -is [int] -or $ex -is [long]) -and $ex -eq 124)) { return $false }
     $g = Get-JsonObjectMember $Stop 'guardSec'
     if (-not (($g -is [int] -or $g -is [long]) -and $g -eq 10)) { return $false }
-    $su = Get-JsonObjectMember $Stop 'stoppedUtc'
-    if (-not ($su -is [DateTime] -or $su -is [DateTimeOffset] -or ($su -is [string] -and $null -ne (ConvertFrom-AgentIsoInstant $su)))) { return $false }
+    $adm = Get-JsonObjectMember $Result 'admission'
+    $sc = Get-JsonObjectMember $adm 'slotContinuity'
+    if (-not ($sc -is [string] -and [string]::Equals($sc, 'lost', [StringComparison]::Ordinal))) { return $false }
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    $su = $null
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 1024; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip
+        $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
+        $e = $doc.RootElement; $okPath = $true
+        foreach ($n in 'admission', 'leaseStop', 'stoppedUtc') {
+            if ($e.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $okPath = $false; break }
+            $hit = $false
+            foreach ($p in $e.EnumerateObject()) { if ([string]::Equals($p.Name, $n, [StringComparison]::OrdinalIgnoreCase)) { $e = $p.Value; $hit = $true; break } }
+            if (-not $hit) { $okPath = $false; break }
+        }
+        if ($okPath -and $e.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $su = $e.GetString() }
+    } catch { $su = $null } finally { if ($null -ne $doc) { $doc.Dispose() } }
+    if ($null -eq $su -or $null -eq (ConvertFrom-AgentIsoInstant $su)) { return $false }
     $r = Get-JsonObjectMember $Stop 'reason'
     $why = Get-JsonObjectMember $Stop 'why'
     if ($r -isnot [string] -or $why -isnot [string]) { return $false }
     switch -CaseSensitive ($r) {
-        'lease-lost' { return (Test-AgentWhyText $why 'no active batch lease|lease wrapper pid=(?<int_pid>-?[0-9]+) exited rc=(?<int_rc>-?[0-9]+)') }
-        'lease-end' { return (Test-AgentWhyText $why '(?<int_rem>-?[0-9]+)s left before until=(?<long_until>-?[0-9]+) \(guard (?<int_guard>10)s\)') }
+        'lease-lost' {
+            if ([string]::Equals($why, 'no active batch lease', [StringComparison]::Ordinal)) { return $true }
+            $hp = Get-JsonObjectMember $adm 'holderPid'
+            if (-not (($hp -is [int] -or $hp -is [long]) -and $hp -gt 0)) { return $false }
+            return (Test-AgentWhyText $why ('lease wrapper pid=(?<int_pid>' + [regex]::Escape([string]$hp) + ') exited rc=(?<int_rc>-?[0-9]+)'))
+        }
+        'lease-end' {
+            $lb = (Get-AdmissionLeaseBatch $Result).value
+            $ue = $(if ($null -ne $lb) { Get-JsonObjectMember $lb 'untilEpoch' } else { $null })
+            if (-not ($ue -is [int] -or $ue -is [long] -or $ue -is [double] -or $ue -is [decimal])) { return $false }
+            $ud = [double]$ue
+            if ([double]::IsNaN($ud) -or [double]::IsInfinity($ud) -or $ud -le 0) { return $false }
+            $ut = $null; try { $ut = [string][long]$ud } catch { return $false }
+            return (Test-AgentWhyText $why ('(?<int_rem>-?[0-9]+)s left before until=(?<long_until>' + [regex]::Escape($ut) + ') \(guard (?<int_guard>10)s\)'))
+        }
         'demoted' { return (Test-AgentWhyText $why '(?<double_gap>[0-9]+(?:\.[0-9])?)s between successful renews > (?<int_stale>120)s') }
     }
     $false
@@ -4107,7 +4155,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r15 (adversary-f3ceeda6.json A4): and the stop is one the agent writes, whole (Test-LegLeaseStopWritten: exit 124, guardSec 10, stoppedUtc, the reason's own
                 # why): "demoted" with "0s between successful renews > 120s", guard 0 and exit 0 outranked this lease's genuine closed receipt and ended the batch LEASE_DEMOTED
                 if ((Test-JsonObject $lsv) -and $lsv.reason -is [string] -and (@('lease-lost', 'lease-end', 'demoted') | Where-Object { [string]::Equals($_, [string]$lsv.reason, [StringComparison]::Ordinal) }) -and
-                    (Test-LegLeaseStopWritten $jr.result $lsv)) { $agentStop = [string]$lsv.reason }
+                    (Test-LegLeaseStopWritten $jr.result $lsv ([string]$jr.text))) { $agentStop = [string]$lsv.reason }
                 # r10 (adversary-eadb2531.json A1): a leaseStop that is THERE but is no usable stop (an array, a reason that is not one non-empty string) still says the agent stopped
                 # the job at a lease bound, so the leg cannot be read as on this lease: it goes the off-lease way (this lease's own receipt, else LEASE_LOST), never counted.
                 # The base enumerated a one-element array into its reason and kept the leg uncounted; r9 dropped the stop and, with slotContinuity absent, counted the leg

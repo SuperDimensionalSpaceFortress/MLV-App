@@ -1502,7 +1502,9 @@ function Get-VenueJobResult {
     # receipt line that does is no record (Read-VenueLeaseBatchReceipt): ConvertFrom-Json keeps the LAST value, so "leaseStop": {"reason": "lease-end", "reason": "demoted"}
     # read "demoted" and the stop took precedence over the lease's own receipt. VenueRawJson checks only the identity names. UNKNOWN, as an unparsable result is
     if (Test-VenueJsonMemberNamedTwice $text) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'result.json names a member twice (or System.Text.Json cannot read it): no result' } }
-    try { return [pscustomobject]@{ state = 'FOUND'; result = (ConvertFrom-VenueJsonRawIdentity -Text $text); error = $null } }
+    # r15 pass 31 (adversary-15247618.json A2): and the result's own text (text), so a reader can take a stamp from the JSON string the agent wrote, never from the
+    # DateTime ConvertFrom-Json made of "2026-12-19T12:00:00", "+00:99" or "/Date(ms)/"
+    try { return [pscustomobject]@{ state = 'FOUND'; result = (ConvertFrom-VenueJsonRawIdentity -Text $text); text = $text; error = $null } }
     catch { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = "result.json does not parse: $($_.Exception.Message)" } }
 }
 

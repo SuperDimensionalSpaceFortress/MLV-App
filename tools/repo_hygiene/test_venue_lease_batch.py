@@ -3057,7 +3057,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
             "$GateExemptJobPattern = '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r15 pass 31 (adversary-15247618.json A4): an opened batch's lease is active (Open-LeaseBatch), so it carries its active object
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             + "".join(f"Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix' + [char]{c} + '42') -Stop $null\n" for c in chars)
             + f"[IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}')\n"
@@ -3303,7 +3304,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('tr-TR')\n"
             "$cls = [ordered]@{ upper = [string](Get-GateExemptClass -JobId 'MIX-render'); lower = [string](Get-GateExemptClass -JobId 'mix-render') }\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r15 pass 31 (adversary-15247618.json A4): an opened batch's lease is active (Open-LeaseBatch), so it carries its active object
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=MIX-render' -Stop $null\n"
             f"[ordered]@{{ cls = $cls; line = [IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}').Trim() }} | ConvertTo-Json -Compress\n"
