@@ -67,6 +67,9 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_look_assist_scene.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_flavors.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_dynamic_prewarm_slice.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_dynamic_prewarm_completion.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_dynamic_prewarm_wiring.cpp \
     $$REPO_ROOT/tests/console/test_rendered_video_runner.cpp \
     $$REPO_ROOT/tests/console/test_sync_download_waiter.cpp \
     $$REPO_ROOT/tests/console/test_download_manager.cpp \
