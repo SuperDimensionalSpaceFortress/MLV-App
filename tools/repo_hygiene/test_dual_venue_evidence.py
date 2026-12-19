@@ -1955,6 +1955,13 @@ class RunnerHarness:
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1", root / "tools" / "profiling" / "gui-smoke-length-gate.ps1")
         # the ONE display-identity parser the runner reads the app's window placement with (DUAL-VENUE-DISPLAY-MATRIX-1)
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", root / "tools" / "profiling" / "gui-smoke-display-identity.ps1")
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r6 (advisory 1ca5946d-A7; hosted heavy 14/23 on ee00c85c): the shared preflight reads, hashes and holds every
+        # generator contract file (Get-VenueGeneratorPathTable), so a copy without them refused every leg GENERATOR_UNREADABLE. The copy carries each one at its own place.
+        for rel in (("profiling", "bachelor", "playback-attr-3-cuda-job.ps1"), ("profiling", "bachelor", "export-stage-job.ps1"),
+                    ("profiling", "bachelor", "AttrCudaOwnerFootage.psm1"), ("profiling", "run-release-gui-smoke.ps1"),
+                    ("gates", "resolve_consented_clip.py"), ("gates", "verify_consented_footage.py"), ("hooks", "mlv-never-authorized.py")):
+            (root / "tools").joinpath(*rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile((ROOT / "tools").joinpath(*rel), (root / "tools").joinpath(*rel))
         for name, old, new in mutations:
             path = dv / name
             text = path.read_text(encoding="utf-8")
@@ -1979,6 +1986,61 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["health"]["pwshColdStartMs"], 9000)
         self.assertEqual(len(submitted), 1, f"only the health probe may be submitted, got {submitted}")
         self.assertTrue(submitted[0].endswith("-health"))
+
+    # r5 (adversary 47e72337 A3): the playback contract's hashed-only files outside bachelor\, in Get-VenueGeneratorContractPaths' order
+    R5_CONSENT_FILES = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py",
+                        DV.parent.parent / "hooks" / "mlv-never-authorized.py", DV / "venues.json"]
+
+    def test_vpgvp1_r2_p2_a4_a_generator_changed_since_the_preflight_is_refused_before_it_runs(self) -> None:
+        """VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the caller's preflight judged the generator's bytes; the leg is handed their sha256
+        (-ExpectPlaybackGeneratorSha256) and refuses DVE_GENERATOR_CHANGED before the generator runs when the one it would run has other bytes (replaced, or deleted: no
+        hash at all). Nothing is generated or submitted. Controls: the generator's own sha256 runs as before, and the export digest is not the one a playback leg checks."""
+        # r2 adversary pass 3 A6: the digest covers the generator and the two files it loads (the time-budget module, the length gate); A8: an UPPERCASE digest binds too;
+        # r4 (pass 6 A3): and AttrCudaOwnerFootage.psm1, which the playback generator embeds by name during generation
+        # r5 (adversary 47e72337 A3): and the owner-clip resolver, its verifier, the consent table and the venue table it runs or reads by name
+        shared = [DV.parent / "bachelor" / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", DV.parent / "bachelor" / "AttrCudaOwnerFootage.psm1",
+                  *self.R5_CONSENT_FILES]
+        own =hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [Path(self.gen), *shared]).encode("utf-8")).hexdigest()
+        gen_only = hashlib.sha256(Path(self.gen).read_bytes()).hexdigest()
+        for label, extra, refused in (("other-bytes", ["-ExpectPlaybackGeneratorSha256", "0" * 64], True),
+                                      ("generator-alone", ["-ExpectPlaybackGeneratorSha256", gen_only], True),
+                                      ("own-bytes", ["-ExpectPlaybackGeneratorSha256", own], False),
+                                      ("own-bytes-uppercase", ["-ExpectPlaybackGeneratorSha256", own.upper()], False),
+                                      ("export-digest-only", ["-ExpectExportGeneratorSha256", "0" * 64], False)):
+            with self.subTest(label):
+                proc, receipt, submitted = self.run_leg("bachelor", self.write_spec(), extra=extra)
+                self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                if refused:
+                    self.assertEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                    self.assertEqual(self.generator_calls(), [])
+                    self.assertEqual(submitted, [])
+                else:
+                    self.assertNotEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                    self.assertNotEqual(self.generator_calls(), [])
+
+    def test_vpgvp1_r2_p3_a1_the_hashed_files_stay_locked_until_the_generator_returns(self) -> None:
+        """r2 adversary pass 3 A1 (blocker): the hash handle closed before the generator ran, so a file replaced in between ran unjudged. The leg now holds each of the three
+        files open (read, sharing read only) from its hash until the generator returns: a generator that tries to open any of them for writing, or to delete it, is refused
+        by the file system while it runs. Probed from inside a stub generator that then stops with a typed refusal (nothing is written to any file)."""
+        probe_log = self.tmp / "lock-probe.log"
+        stub = self.tmp / "gen-lock-probe-stub.ps1"
+        shared = [DV.parent / "bachelor" / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", DV.parent / "bachelor" / "AttrCudaOwnerFootage.psm1",
+                  *self.R5_CONSENT_FILES]   # r5 (adversary 47e72337 A3)
+        stub.write_text("param()\n"
+                        "foreach ($f in @($PSCommandPath, " + ", ".join(f"'{s}'" for s in shared) + ")) {\n"
+                        "    $state = try { $h = [IO.FileStream]::new($f, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $h.Dispose(); 'WRITABLE' } catch { 'LOCKED' }\n"
+                        f"    Add-Content -LiteralPath '{probe_log}' -Value ((Split-Path -Leaf $f) + ' ' + $state)\n"
+                        "}\n"
+                        "throw 'DUAL_VENUE_LOCK_PROBE_DONE the probe stops the leg here'\n", encoding="utf-8")
+        digest = hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [stub, *shared]).encode("utf-8")).hexdigest()
+        self.gen = stub
+        proc, receipt, submitted = self.run_leg("bachelor", self.write_spec(), extra=["-ExpectPlaybackGeneratorSha256", digest])
+        self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+        self.assertEqual(receipt.get("refusal"), "GENERATOR_REFUSED_DUAL_VENUE_LOCK_PROBE_DONE", receipt)
+        self.assertEqual(probe_log.read_text(encoding="utf-8").split(), ["gen-lock-probe-stub.ps1", "LOCKED", "AttrCudaArtifacts.psm1", "LOCKED", "gui-smoke-length-gate.ps1", "LOCKED",
+                                                                         "AttrCudaOwnerFootage.psm1", "LOCKED", "resolve_consented_clip.py", "LOCKED",
+                                                                         "verify_consented_footage.py", "LOCKED", "mlv-never-authorized.py", "LOCKED", "venues.json", "LOCKED"])
+        self.assertEqual(submitted, [])
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")

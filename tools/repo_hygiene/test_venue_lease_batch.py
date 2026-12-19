@@ -1763,6 +1763,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         agent = AGENT.read_bytes()
         self.assertEqual(agent.count(b"[int]$LeaseBatchIdleSec = 300,"), 1, "the agent's idle bound moved: update this fixture")
         (tree / "bachelor" / AGENT.name).write_bytes(agent.replace(b"[int]$LeaseBatchIdleSec = 300,", b"[int]$LeaseBatchIdleSec = " + idle + b","))
@@ -2701,6 +2702,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         agent = AGENT.read_bytes()
         (tree / "bachelor" / AGENT.name).write_bytes(agent.replace(b"[int]$LeaseBatchIdleSec = 300,", b"[int]$LeaseBatchIdleSec,"))
         self.runner = tree / "dual-venue" / RUNNER.name
@@ -3262,6 +3264,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
         mod = tree / "dual-venue" / "VenueChain.psm1"
@@ -3718,6 +3721,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
@@ -4697,6 +4701,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         tree = self.case / "tree" / "tools" / "profiling"
         shutil.copytree(DV, tree / "dual-venue", ignore=shutil.ignore_patterns("look-receipts", "legs", "legsets"))
         (tree / "bachelor").mkdir()
+        copy_cross_tree_modules(DV / "VenueLegSpecPreflight.psm1", tree / "dual-venue")   # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (pass 3 A9): the generator contract files the preflight reads
         shutil.copy2(AGENT, tree / "bachelor" / AGENT.name)
         # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): and every neighbouring-folder module the dual-venue modules read (..\bachelor\AttrCudaArtifacts.psm1)
         copy_cross_tree_modules(MODULE, tree / "dual-venue")
@@ -6575,7 +6580,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames, [long]$DescribeTimeBudgetBytes = -1)\n"
                         "throw \"Import-Module: the process cannot access the file 'AttrCudaArtifacts.psm1' because it is being used by another process\"\n", encoding="utf-8")
         doc = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
-        doc["export"]["maxFrames"] = 100000
+        # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r7 (adversary 51bb0120 A2): 100000 frames is now refused by the shared predicate itself (the export generator's own budget
+        # for a one-byte clip, the typed EXPORT_TIME_BUDGET_EXCEEDED) before this floor route runs; the shipped 480 frames reach the floor, which the fake cannot evaluate
+        doc["export"]["maxFrames"] = 480
         over = self.case / "export-r18-a1-over.json"
         over.write_text(json.dumps(doc), encoding="utf-8")
         for mode in ("-LegSpec", "-LegPlan"):

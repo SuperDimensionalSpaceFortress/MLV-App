@@ -74,6 +74,10 @@ param(
     # EXPORT-VENUE-LEG-1 r19 (sol r18 B1): the sha256 of the RAW spec bytes the lease batch's export-budget preflight judged. When given, the bytes this leg reads must be those bytes,
     # or the leg refuses DVE_LEG_SPEC_CHANGED before anything is generated or submitted: a lease is never spent on a spec the budget did not judge. Empty (every other caller): no check.
     [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectSpecSha256 = '',
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4): the sha256 of the job generator bytes the caller's preflight judged (VenueLegSpecPreflight.psm1
+    # Get-VenueGeneratorContractSha256). The generator this leg would run must have those bytes, or the leg refuses DVE_GENERATOR_CHANGED before it generates anything.
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectPlaybackGeneratorSha256 = '',
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectExportGeneratorSha256 = '',
     [string]$Actor = '',
     # Where receipts go. Default: <main checkout>\.claude-state\dual-venue\receipts (gitignored). Must sit under a
     # `.claude-state` directory in production (a receipt and its evidence name an owner clip's run).
@@ -94,6 +98,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 3 A8): ValidatePattern matches ignoring case, so an UPPERCASE digest binds; each expected digest is compared
+# as lowercase hex (the hashes below are lowercase), never refused for its case (an unset one stays '': assigning '' would fail the parameter's own pattern)
+if ($ExpectSpecSha256) { $ExpectSpecSha256 = $ExpectSpecSha256.ToLowerInvariant() }
+if ($ExpectPlaybackGeneratorSha256) { $ExpectPlaybackGeneratorSha256 = $ExpectPlaybackGeneratorSha256.ToLowerInvariant() }
+if ($ExpectExportGeneratorSha256) { $ExpectExportGeneratorSha256 = $ExpectExportGeneratorSha256.ToLowerInvariant() }
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
@@ -702,17 +711,42 @@ try {
         $exportGenArgs = Get-DvProp $spec 'generatorArgs'
         if ($null -ne (Get-DvProp $exportGenArgs 'cpuQuiescenceThresholdPercent')) { $gen['CpuQuiescenceThresholdPercent'] = [double]$exportGenArgs.cpuQuiescenceThresholdPercent }
     }
+    # VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2 (adversary pass 2 A4; pass 3 A1, A6): the files the generator is about to load -- the generator, the time-budget module and
+    # the length gate it imports -- are the ones the caller's preflight judged (VenueLegSpecPreflight.psm1 Get-VenueGeneratorContractDigest over their bytes). Each is OPENED
+    # here (read, sharing read only: no writer, rename or delete can replace it while the handle is open), hashed through that handle, and held open until the generator
+    # returns, so the bytes hashed are the bytes it loads. Any other bytes, or a file gone, is the typed refusal DVE_GENERATOR_CHANGED, before anything is generated.
+    $expectGeneratorSha = $(if ($isExport) { $ExpectExportGeneratorSha256 } else { $ExpectPlaybackGeneratorSha256 })
+    $generatorLocks = [Collections.Generic.List[IDisposable]]::new()
     try {
-        $genOut = @(& $GeneratorScript @gen)
-    } catch {
-        # A typed generator refusal (owner id unknown / not consented / clip too short / bad argument) is a refusal
-        # receipt, recorded as its TOKEN only (a message may echo a value). Anything untyped is a runner error.
-        $first = ([string]$_.Exception.Message -split '\s+')[0]
-        # ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING (CPU-LEG-SMOKE-CEILING-1): an input too large for a bounded leg at the measured read rate is a typed refusal, not a runner error.
-        # BACHELOR-CORE-PARTITION-AB-1: the generator's CORE_PARTITION_* mask / combination refusals are typed too (dot B3).
-        if ($first -match '^((PLAYBACK_ATTR3|DUAL_VENUE|CORE_PARTITION)_[A-Z0-9_]+|ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING)$') { Stop-Refused "GENERATOR_REFUSED_$first" }
-        throw
-    }
+        if ($expectGeneratorSha) {
+            # r4 (adversary pass 6 A3): EVERY file of the kind's contract, from the preflight's own list (Get-VenueGeneratorContractPaths: the generator, the time-budget module,
+            # the length gate, then the dependents the generator loads by name during generation), this leg's -GeneratorScript first
+            Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Function Get-VenueGeneratorContractPaths, Lock-VenueGeneratorContract -DisableNameChecking
+            $contractPaths = @(Get-VenueGeneratorContractPaths -Kind $(if ($isExport) { 'export' } else { 'playback' }))
+            $contractPaths[0] = [IO.Path]::GetFullPath($GeneratorScript)
+            # r4 (adversary pass 4c2f7edb A5): with every file held, no component of its path below the checkout may be a link: the handle holds the link's TARGET, so a link
+            # re-pointed after this hash would hand the generator other bytes by name. r11 (adversary 48f3d56a A4): the hold and that judgement are ONE module function
+            # (Lock-VenueGeneratorContract); every handle it returns is held until the generator returns.
+            $lock = Lock-VenueGeneratorContract -Paths $contractPaths -RepoRoot ([IO.Path]::GetFullPath((Join-Path $here '..\..\..')))
+            foreach ($l in $lock.locks) { $generatorLocks.Add($l) }
+            $lockedShas = @($lock.shas)
+            $lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count) {
+                ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((@($lockedShas | ForEach-Object { $_ + "`n" }) -join '')))) -replace '-', '').ToLowerInvariant()
+            } else { '' })
+            if ($lockedDigest -cne $expectGeneratorSha.ToLowerInvariant()) { Stop-Refused 'DVE_GENERATOR_CHANGED' }
+        }
+        try {
+            $genOut = @(& $GeneratorScript @gen)
+        } catch {
+            # A typed generator refusal (owner id unknown / not consented / clip too short / bad argument) is a refusal
+            # receipt, recorded as its TOKEN only (a message may echo a value). Anything untyped is a runner error.
+            $first = ([string]$_.Exception.Message -split '\s+')[0]
+            # ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING (CPU-LEG-SMOKE-CEILING-1): an input too large for a bounded leg at the measured read rate is a typed refusal, not a runner error.
+            # BACHELOR-CORE-PARTITION-AB-1: the generator's CORE_PARTITION_* mask / combination refusals are typed too (dot B3).
+            if ($first -match '^((PLAYBACK_ATTR3|DUAL_VENUE|CORE_PARTITION)_[A-Z0-9_]+|ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING)$') { Stop-Refused "GENERATOR_REFUSED_$first" }
+            throw
+        }
+    } finally { foreach ($lock in $generatorLocks) { $lock.Dispose() } }
     $generated = $genOut[-1]
     if ($null -ne $generated.PSObject.Properties['fixtureRehearsal'] -and [bool]$generated.fixtureRehearsal) { Stop-Refused 'FIXTURE_REFUSED_GENERATED_AS_REHEARSAL' }
     $contentSha = [string]$generated.clipContentSha256

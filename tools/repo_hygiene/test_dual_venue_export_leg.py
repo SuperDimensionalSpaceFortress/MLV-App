@@ -3564,6 +3564,48 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
         want = leg(EXPORT_LEGS[0])["export"]["receiptSha256"]
         self.assertIn(f"ExpectReceiptSha256={want}", self.gen_log.read_text(encoding="utf-8"))
 
+    def test_vpgvp1_r15_b64c54d3_a4_a_lying_export_generator_digest_is_refused_before_the_export_generator_runs(self) -> None:
+        """VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r15 (adversary b64c54d3 A4, LR-01): the export leg's generator gate (-ExpectExportGeneratorSha256,
+        Invoke-VenueLeg.ps1) had no lying-input regression: the only export-digest test handed it to a PLAYBACK leg and expected it ignored. On each shipped export
+        leg (CDNG and the ProRes leg the finding names), a digest that is not the export contract's (all zeros, the generator's own bytes alone, the playback
+        contract's) is DVE_GENERATOR_CHANGED before the generator runs and nothing is submitted; the export contract's own digest (any case) runs it, and a
+        playback digest alone is not the gate an export leg checks. Oracle: the export contract's files in the leg's order (the generator this leg runs, the
+        time-budget module, the length gate, then the playback generator, AttrCudaOwnerFootage.psm1, DualVenueRunner.psm1, the resolver, its verifier, the
+        consent table, the venue table), hashed here and never read from the module under test."""
+        bachelor = DV.parent / "bachelor"
+        rest = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "playback-attr-3-cuda-job.ps1",
+                bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", DV.parent.parent / "gates" / "resolve_consented_clip.py",
+                DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py", DV / "venues.json"]
+
+        def digest(files: list[Path]) -> str:
+            return hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in files).encode("utf-8")).hexdigest()
+
+        own = digest([Path(self.gen), *rest])
+        playback = digest([bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1",
+                           bachelor / "AttrCudaOwnerFootage.psm1", DV.parent.parent / "gates" / "resolve_consented_clip.py",
+                           DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py", DV / "venues.json"])
+        gen_only = hashlib.sha256(Path(self.gen).read_bytes()).hexdigest()
+        rows = (("all-zeros", ["-ExpectExportGeneratorSha256", "0" * 64], True),
+                ("generator-alone", ["-ExpectExportGeneratorSha256", gen_only], True),
+                ("playback-contract-as-export", ["-ExpectExportGeneratorSha256", playback], True),
+                ("own-bytes", ["-ExpectExportGeneratorSha256", own], False),
+                ("own-bytes-uppercase", ["-ExpectExportGeneratorSha256", own.upper()], False),
+                ("playback-digest-only", ["-ExpectPlaybackGeneratorSha256", "0" * 64], False))
+        for name, fmt in ((EXPORT_LEGS[0], "cdng-lossless"), (EXPORT_LEGS[1], "prores")):
+            spec = self.export_spec(name, maxframes=30)
+            for label, extra, refused in rows:
+                with self.subTest(leg=name, digest=label):
+                    self.write_export_artifacts(30, fmt=fmt)
+                    proc, receipt, submitted = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu", *extra])
+                    self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                    if refused:
+                        self.assertEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                        self.assertEqual(self.generator_calls(), [], "the export generator ran under a lying digest")
+                        self.assertEqual(submitted, [])
+                    else:
+                        self.assertNotEqual(receipt.get("refusal"), "DVE_GENERATOR_CHANGED", receipt)
+                        self.assertNotEqual(self.generator_calls(), [], "the export generator never ran under its own digest")
+
     def test_a_json_null_summary_or_um_run_with_its_hash_updated_does_not_verify(self) -> None:
         """adversary r1 A2: a published document that parses to JSON null (its sha256 claim updated to match) is no evidence, never a PASS."""
         spec = self.export_spec(maxframes=30)
