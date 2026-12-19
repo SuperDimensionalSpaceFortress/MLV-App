@@ -820,43 +820,80 @@ function Read-VenueGateLogProbeLines {
     the READER finds each record in the encoding it was written in instead.
     How: the marker 'PROBE venue-quiet-probe-' is searched for in each encoding a writer can produce (UTF-8, UTF-16 LE/BE, UTF-32 LE/BE: Add-Content keeps any of the marks
     StreamReader detects), at EVERY byte offset (an odd-length UTF-8 line before a UTF-16 one shifts it), by an ordinal search over the bytes read as Latin-1 (one char per
-    byte). A hit counts only at a line start: offset 0, just after a byte-order mark at the file's start, or after a line break in any of those encodings (0x0A or 0x0D
-    followed by at most three 0x00 bytes). The line is decoded from there in the hit's encoding up to its first CR or LF (at most 2048 bytes: the record the caller parses is
-    its first hundred or so characters). A file in one encoding yields the PROBE lines ReadAllLines gave (it breaks lines at CR, LF and CRLF too); a UTF-16 LE line can also
-    be seen as UTF-16 BE one byte earlier (or UTF-32 LE as BE three bytes earlier), which decodes to the same record, and the caller counts a job id once.
+    byte). A hit counts only at a line start (adversary-d96902cb.json A1: never on a lone 0x0A or 0x0D byte that is part of a character, as U+0A41's is in UTF-16 LE):
+      (a) offset 0, or just after a byte-order mark at the file's start;
+      (b) just after a CR or LF of the hit's OWN encoding (a uniform log; also a line of the file's encoding shifted off its alignment by an odd-length line before it);
+      (c) just after a complete CRLF of ANOTHER of those encodings: the boundary a writer of the other encoding leaves (every writer ends its line with
+          [Environment]::NewLine, CRLF). A UTF-8 CRLF counts only after a non-empty UTF-8 line with no NUL in it, back to a CR or LF of UTF-8, UTF-16 LE or UTF-32 LE (a
+          UTF-16 BE / UTF-32 BE break ends in its own 0x0A), so a UTF-16 / UTF-32 character pair that happens to read 0D 0A is no boundary.
+    The line is decoded from there in the hit's encoding up to its first CR or LF of that encoding at the hit's alignment, however long the line is (adversary-d96902cb.json
+    A2: a fixed window cut a long record and could manufacture a word boundary). A file in one encoding yields the PROBE lines ReadAllLines gave (it breaks lines at CR, LF
+    and CRLF too); a UTF-16 LE line can also be seen as UTF-16 BE one byte earlier (or UTF-32 LE as BE three bytes earlier), which decodes to the same record, and the caller
+    counts a job id once. Residual, by construction: a line another tool crafted to hold a foreign CRLF's exact bytes right before the marker reads as a boundary.
     #>
     param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
-    if ($Bytes.Length -eq 0) { return }
+    $n = $Bytes.Length
+    if ($n -eq 0) { return }
     $latin = [Text.Encoding]::Latin1.GetString($Bytes)
     $encs = @([Text.UTF8Encoding]::new($false), [Text.UnicodeEncoding]::new($false, $false), [Text.UnicodeEncoding]::new($true, $false), [Text.UTF32Encoding]::new($false, $false), [Text.UTF32Encoding]::new($true, $false))
-    $boms = @([byte[]](0xEF, 0xBB, 0xBF), [byte[]](0xFF, 0xFE), [byte[]](0xFE, 0xFF), [byte[]](0xFF, 0xFE, 0x00, 0x00), [byte[]](0x00, 0x00, 0xFE, 0xFF))
+    $width = @(1, 2, 2, 4, 4)
+    $lat = { param($e, [string]$s) [Text.Encoding]::Latin1.GetString($e.GetBytes($s)) }
+    $lf = @(foreach ($e in $encs) { & $lat $e "`n" }); $cr = @(foreach ($e in $encs) { & $lat $e "`r" }); $crlf = @(foreach ($e in $encs) { & $lat $e "`r`n" })
+    $boms = @("$([char]0xEF)$([char]0xBB)$([char]0xBF)", "$([char]0xFF)$([char]0xFE)", "$([char]0xFE)$([char]0xFF)", "$([char]0xFF)$([char]0xFE)$([char]0)$([char]0)", "$([char]0)$([char]0)$([char]0xFE)$([char]0xFF)")
+    # does the byte text end at offset $end with $s
+    $endsAt = { param([string]$s, [int]$end) $end -ge $s.Length -and [string]::CompareOrdinal($latin, $end - $s.Length, $s, 0, $s.Length) -eq 0 }
+    # (c)'s UTF-8 guard: the UTF-8 line that ends just before offset $end is non-empty, holds no NUL, and starts at the file's start or after a CR or LF of UTF-8, UTF-16 LE or UTF-32 LE
+    # (the file's own mark is no part of a line: a UTF-8 line that starts right after it starts at the file's start)
+    $utf8LineBefore = {
+        param([int]$end)
+        $floor = $(if ($own -ge 0) { $boms[$own].Length } else { 0 })
+        $k = $end - 1
+        while ($k -ge $floor -and $Bytes[$k] -ne 0 -and $Bytes[$k] -ne 0x0A -and $Bytes[$k] -ne 0x0D) { $k-- }
+        if ($k -eq $end - 1) { return $false }
+        if ($k -lt $floor -or $Bytes[$k] -ne 0) { return $true }
+        (& $endsAt $lf[1] ($k + 1)) -or (& $endsAt $cr[1] ($k + 1)) -or (& $endsAt $lf[3] ($k + 1)) -or (& $endsAt $cr[3] ($k + 1))
+    }
+    # A UTF-16 BE line of ASCII text is also a UTF-16 LE line one byte later (UTF-32 BE: LE three bytes later), so a marker can match in both views of ONE line. When the
+    # file starts with the mark of one of the two, that view alone decides whether the line starts there (a BE character such as U+0D0A ends in 0x0A, which the LE view one byte
+    # on would read as its own LF); otherwise either view may.
+    $own = -1; for ($y = $boms.Count - 1; $y -ge 0; $y--) { if (& $endsAt $boms[$y] $boms[$y].Length) { $own = $y; break } }
+    $marks = @(foreach ($e in $encs) { & $lat $e 'PROBE venue-quiet-probe-' })
+    $isMark = { param([int]$y, [int]$at) $at -ge 0 -and $at + $marks[$y].Length -le $n -and [string]::CompareOrdinal($latin, $at, $marks[$y], 0, $marks[$y].Length) -eq 0 }
     $hits = [System.Collections.Generic.List[object]]::new()
-    foreach ($e in $encs) {
-        $mark = [Text.Encoding]::Latin1.GetString($e.GetBytes('PROBE venue-quiet-probe-'))
+    for ($x = 0; $x -lt $encs.Count; $x++) {
+        $e = $encs[$x]; $w = $width[$x]
+        $mark = $marks[$x]
         $i = $latin.IndexOf($mark, [StringComparison]::Ordinal)
         while ($i -ge 0) {
+            # the other view of the same line, when the file's own mark names that other view: this view is skipped (the other one decides)
+            $twin = $(switch ($x) { 1 { @(2, ($i - 1)) } 2 { @(1, ($i + 1)) } 3 { @(4, ($i - 3)) } 4 { @(3, ($i + 3)) } default { $null } })
+            if ($null -ne $twin -and $own -eq $twin[0] -and (& $isMark $twin[0] $twin[1])) { $i = $latin.IndexOf($mark, $i + 1, [StringComparison]::Ordinal); continue }
             $atStart = ($i -eq 0)
+            if (-not $atStart) { foreach ($b in $boms) { if ($b.Length -eq $i -and (& $endsAt $b $i)) { $atStart = $true; break } } }
+            if (-not $atStart) { $atStart = (& $endsAt $lf[$x] $i) -or (& $endsAt $cr[$x] $i) }
             if (-not $atStart) {
-                foreach ($b in $boms) {
-                    if ($b.Length -eq $i) { $same = $true; for ($k = 0; $k -lt $i; $k++) { if ($Bytes[$k] -ne $b[$k]) { $same = $false; break } }; if ($same) { $atStart = $true; break } }
+                for ($f = 0; $f -lt $encs.Count -and -not $atStart; $f++) {
+                    if ($f -eq $x -or -not (& $endsAt $crlf[$f] $i)) { continue }
+                    $atStart = ($f -ne 0) -or (& $utf8LineBefore ($i - 2))
                 }
             }
-            if (-not $atStart) {
-                $j = $i - 1; $z = 0
-                while ($j -ge 0 -and $Bytes[$j] -eq 0 -and $z -lt 3) { $j--; $z++ }
-                $atStart = ($j -ge 0 -and ($Bytes[$j] -eq 0x0A -or $Bytes[$j] -eq 0x0D))
-            }
             if ($atStart) {
-                $text = $e.GetString($Bytes, $i, [Math]::Min($Bytes.Length - $i, 2048))
-                $nl = $text.IndexOfAny([char[]]@([char]10, [char]13))
-                if ($nl -ge 0) { $text = $text.Substring(0, $nl) }
-                $hits.Add([pscustomobject]@{ at = $i; ord = $hits.Count; line = $text })
+                $end = $n
+                foreach ($brk in @($lf[$x], $cr[$x])) {
+                    $k = $latin.IndexOf($brk, $i, [StringComparison]::Ordinal)
+                    while ($k -ge 0 -and (($k - $i) % $w) -ne 0) { $k = $latin.IndexOf($brk, $k + 1, [StringComparison]::Ordinal) }
+                    if ($k -ge 0 -and $k -lt $end) { $end = $k }
+                }
+                $hits.Add([pscustomobject]@{ at = $i; ord = $hits.Count; line = $e.GetString($Bytes, $i, $end - $i) })
             }
             $i = $latin.IndexOf($mark, $i + 1, [StringComparison]::Ordinal)
         }
     }
     foreach ($h in @($hits | Sort-Object -Property at, ord)) { $h.line }
 }
+# adversary-d96902cb.json A3: a gate log longer than this is read line by line in its own encoding, exactly as before r8 ([IO.File]::ReadLines streams it; ReadAllBytes
+# cannot hold 2 GiB and would hold the whole file): such a log is no run's own gate.log, and the mixed-encoding scan is not applied to it
+$script:GateLogScanMaxBytes = 256MB
 
 function ConvertFrom-VenueGateLog {
     <#
@@ -869,7 +906,8 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        foreach ($line in (Read-VenueGateLogProbeLines -Bytes ([IO.File]::ReadAllBytes($p)))) {
+        $lines = $(if ([IO.FileInfo]::new($p).Length -gt $script:GateLogScanMaxBytes) { [IO.File]::ReadLines($p) } else { Read-VenueGateLogProbeLines -Bytes ([IO.File]::ReadAllBytes($p)) })
+        foreach ($line in $lines) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value

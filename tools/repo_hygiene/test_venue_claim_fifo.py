@@ -2391,11 +2391,17 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         def write(name: str, parts: list[tuple[str, str, str]], bom: bytes = b"") -> None:
             (d / f"{name}.log").write_bytes(bom + b"".join(text.encode(codec) + eol.encode(codec) for text, codec, eol in parts))
 
+        # the writers' shapes: a file in one encoding E (its mark, or none: a tool that wrote UTF-16 / UTF-32 with no mark, which Add-Content then reads as UTF-8), whose lines
+        # are E (Add-Content keeps E) or UTF-8 (the hard-cutoff appender); a line in a third encoding is no writer's
         for n in range(40):
             parts, want = [], []
-            first = rnd.choice(codecs + [None])
+            own = rnd.choice(codecs)
+            first = own if rnd.random() < 0.75 else None
             for _ in range(rnd.randint(1, 9)):
-                codec = first if (first and rnd.random() < 0.4) else rnd.choice(codecs)
+                codec = own if rnd.random() < 0.6 else "utf-8"
+                # every writer ends its line with CRLF; a lone LF or CR only ever sits between two lines of ONE writer's encoding (adversary-d96902cb.json A1's rule (c))
+                if parts and parts[-1][1] != codec:
+                    parts[-1] = (parts[-1][0], parts[-1][1], "\r\n")
                 eol = rnd.choice(["\r\n", "\n", "\r"])
                 kind = rnd.random()
                 if kind < 0.55:
@@ -2428,6 +2434,22 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         dup, rec_dup = probe_line()
         (d / "dup.log").write_bytes(b"\xff\xfe" + (dup + "\r\n").encode("utf-16-le") + (dup.replace(f"state={rec_dup[1]}", "state=QUIET") + "\r\n").encode("utf-8"))
         cases["dup"] = [rec_dup]
+        # adversary-d96902cb.json A1: a marker that is not at a decoded line start enters no history: after U+0A41 (41 0A in UTF-16 LE) inside a line, after U+0D0A (0D 0A in
+        # UTF-16 BE) inside an ASCII line, and after a UTF-8 LF plus a NUL
+        fake, _ = probe_line()
+        (d / "a1-u0a41.log").write_bytes(b"\xff\xfe" + ("GATE detail=ੁ" + fake + "\r\n").encode("utf-16-le"))
+        cases["a1-u0a41"] = []
+        (d / "a1-u0d0a-be.log").write_bytes(b"\xfe\xff" + ("GATE detail=ഊ" + fake + "\r\n").encode("utf-16-be"))
+        cases["a1-u0d0a-be"] = []
+        (d / "a1-lf-nul.log").write_bytes(("GATE x\n\0" + fake + "\r\n").encode("utf-8"))
+        cases["a1-lf-nul"] = []
+        # adversary-d96902cb.json A2: a record longer than any fixed window is read whole (600 samples, UNKNOWN), and a long line whose state word runs on is no record
+        long_id = probe_line()[1][0]
+        (d / "a2-long-unknown.log").write_bytes((f"PROBE {long_id} bachelor samples=" + "/".join(["0.0"] * 600) + " mean=UNKNOWN state=UNKNOWN 01:02:03Z\r\n").encode("utf-8"))
+        cases["a2-long-unknown"] = [[long_id, "UNKNOWN"]]
+        runon_id = probe_line()[1][0]
+        (d / "a2-runon.log").write_bytes((f"PROBE {runon_id} bachelor samples=" + "1" * 1968 + " mean=1.0% state=QUIETLY\r\n").encode("utf-8"))
+        cases["a2-runon"] = []
         q = lambda s: str(s).replace("'", "''")
         script = (f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n$out = [ordered]@{{}}\n"
                   + "".join(f"$r = ConvertFrom-VenueGateLog -Path @('{q(d / (k + '.log'))}') -Venue bachelor; $out['{k}'] = @($r | ForEach-Object {{ ,@([string]$_.jobId, [string]$_.state) }})\n"
@@ -2443,6 +2465,26 @@ $states = @($recs | ForEach-Object { [string]$_.state })
                 g = got[k]
                 g = [g] if g and isinstance(g[0], str) else list(g or [])
                 self.assertEqual([list(x) for x in g], want, f"{k}: {(d / (k + '.log')).read_bytes()[:400]!r}")
+
+    # adversary-d96902cb.json A3: a log past the scan's size bound is read line by line in its own encoding, as before r8 (ReadLines; ReadAllBytes cannot hold 2 GiB). The
+    # bound is lowered in the module's own scope so a small UTF-16 LE log takes that branch, and the records match the scan's for the same file.
+    def test_encoding_preserve_1_r8_a_log_past_the_scan_bound_is_read_by_its_own_encoding(self) -> None:
+        d = self.case / "r8-bound"
+        d.mkdir()
+        log = d / "gate.log"
+        log.write_bytes(b"\xff\xfe" + ("GATE x\r\n" + self.SEED_BUSY + "PROBE venue-quiet-probe-20261201T020304005Z bachelor samples=1/1/1 mean=1.0% state=QUIET\r\n").encode("utf-16-le"))
+        q = lambda s: str(s).replace("'", "''")
+        script = (f"$m = Import-Module '{q(MODULE)}' -Force -DisableNameChecking -PassThru\n"
+                  f"$a = @(ConvertFrom-VenueGateLog -Path @('{q(log)}') -Venue bachelor | ForEach-Object {{ $_ }} | ForEach-Object {{ $_.state }})\n"
+                  "& $m { $script:GateLogScanMaxBytes = 16 }\n"
+                  f"$b = @(ConvertFrom-VenueGateLog -Path @('{q(log)}') -Venue bachelor | ForEach-Object {{ $_ }} | ForEach-Object {{ $_.state }})\n"
+                  "[ordered]@{ scan = $a; bound = $b; max = (& $m { $script:GateLogScanMaxBytes }) } | ConvertTo-Json -Compress\n")
+        f = self.case / "r8-bound.ps1"
+        f.write_text(script, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got, {"scan": ["BUSY", "QUIET"], "bound": ["BUSY", "QUIET"], "max": 16})
 
     # r8 (opus key3 r7 H1, adversary-4ab2eff8.json A7): the caller census's pattern sees every spelling PowerShell binds to the two hard-cutoff parameters (the full names, a
     # splat key, a default-value entry, an unambiguous prefix), and still ignores the unrelated names around it
