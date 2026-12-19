@@ -12,7 +12,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <new>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -1621,8 +1623,9 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingDrainAdmitsEachFreeOfADroppedQueuedS
 
 namespace
 {
-// Frees a snapshot and asks, from another thread, whether the queue mutex is free at that moment (idle() takes it). A free run
-// under the mutex leaves that thread waiting past the bound and is counted (r6, Grok CoS G1 / adversary 312a41f8-A8).
+// Frees a snapshot and asks, from another thread, whether the queue mutexes are free at that moment (outstanding() takes
+// both). A free run under either leaves that thread waiting past the bound and is counted (r6, Grok CoS G1 / adversary
+// 312a41f8-A8; pass on c818b417, A2: drain's function-wide m_stagedMutex).
 struct QueueMutexProbe
 {
     AsyncFakeQueue *queue = nullptr;
@@ -1642,7 +1645,7 @@ AsyncFakeQueue::SourcePtr probedSource( QueueMutexProbe &probe )
         std::shared_ptr<std::atomic<bool>> got = std::make_shared<std::atomic<bool>>( false );
         AsyncFakeQueue *q = probe.queue;
         probe.askers.emplace_back( [q, got]() {
-            q->idle();
+            q->outstanding( 3, 3 ); // takes BOTH queue mutexes: m_stagedMutex, then m_mutex (pass on c818b417, A2)
             got->store( true );
         } );
         if( !waitFor( *got, 300 ) ) ++probe.freesUnderMutex;
@@ -1735,6 +1738,66 @@ TEST(LookAssistDynamic, PrewarmWorkerNeverFreesAQueuedSnapshotUnderTheQueueMutex
         ASSERT_EQ( 0, probe.freesUnderMutex );
     }
     resetParking();
+}
+
+namespace
+{
+// Every operator delete of this test binary is counted while g_countDeletes is set (r6, adversary pass on c818b417, A1: a
+// pop_front of the dropped list freed a deque block between admit() and the snapshot free).
+std::atomic<bool> g_countDeletes( false );
+std::atomic<int> g_deletesCounted( 0 );
+} // namespace
+
+void *operator new( std::size_t n )
+{
+    void *p = std::malloc( n == 0 ? 1 : n );
+    if( !p ) throw std::bad_alloc();
+    return p;
+}
+void operator delete( void *p ) noexcept
+{
+    if( p && g_countDeletes.load( std::memory_order_relaxed ) ) g_deletesCounted.fetch_add( 1, std::memory_order_relaxed );
+    std::free( p );
+}
+void operator delete( void *p, std::size_t ) noexcept
+{
+    ::operator delete( p );
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerAdmittedSnapshotFreeHasNoAllocatorWorkBeforeIt)
+{
+    // r6 (adversary pass on c818b417, A1): admit() at 5.990 ms, then a deque block free under the mutex, and the snapshot free
+    // started after the deadline. Twenty-four stale queued jobs (more than one deque block); every admitted unit's snapshot free
+    // must be the first deallocation after its admit() returned.
+    AsyncFakeQueue queue;
+    std::vector<int> seenBefore;
+    seenBefore.reserve( 64 );
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 2;
+    const int n = 24;
+    for( int i = 0; i < n; ++i )
+    {
+        job.tuple = distinctTuple( i );
+        ASSERT_TRUE( queue.submit( job,
+                                   AsyncFakeQueue::SourcePtr( new AsyncFakeSource(),
+                                                              [&seenBefore]( const AsyncFakeSource *s ) {
+                                                                  const int seen = g_deletesCounted.load();
+                                                                  g_countDeletes = false;
+                                                                  seenBefore.push_back( seen );
+                                                                  delete s;
+                                                              } ),
+                                   false ) );
+    }
+    const auto armAtAdmit = []() {
+        g_deletesCounted = 0;
+        g_countDeletes = true;
+        return true;
+    };
+    queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, int && ) {}, armAtAdmit, AsyncFakeQueue::LockMode::Try );
+    g_countDeletes = false;
+    ASSERT_EQ( static_cast<size_t>( n ), seenBefore.size() );
+    for( const int seen : seenBefore ) ASSERT_EQ( 0, seen );
 }
 
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
