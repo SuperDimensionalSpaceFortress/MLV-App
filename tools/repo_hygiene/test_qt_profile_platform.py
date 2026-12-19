@@ -31,6 +31,21 @@ public static class BoundedIoProbe {
     public static long DeadlineTicks;
     public static System.Threading.ManualResetEventSlim CallerTimedOut, WorkerClosed, ReleaseWork;
     public static int Violations, Cancels, LiveCancels, WorkCalls;
+    // PR 1098 r2 (adversary 6f597941 A1): a simulated blocking call that starts only after the caller's k-th cancel
+    // ("open-after-cancel-<k>") ends when a LATER cancel arrives (IoCancelled) or stays stuck for 2 s (IoStuck);
+    // "uncancellable" ignores every cancel until the driver releases it after the caller returned.
+    public static int IoStarted, IoCancelled, IoStuck, IterBase;
+    public static bool SpinUntil(Func<bool> cond, int ms) {
+        long end = System.Diagnostics.Stopwatch.GetTimestamp() + (long)ms * System.Diagnostics.Stopwatch.Frequency / 1000L;
+        while (!cond()) {
+            if (System.Diagnostics.Stopwatch.GetTimestamp() >= end) return false;
+            System.Threading.Thread.Yield();
+        }
+        return true;
+    }
+    public static bool HoldsNoCaller() {
+        return Mode == "preempt-before-cancel" || Mode == "uncancellable" || Mode.StartsWith("open-after-cancel-");
+    }
     [DllImport("kernel32.dll", EntryPoint="CloseHandle", SetLastError=true)]
     static extern bool RealClose(IntPtr h);
     [DllImport("kernel32.dll", EntryPoint="CancelSynchronousIo", SetLastError=true)]
@@ -67,16 +82,35 @@ public static class BoundedIoProbe {
         if (!finished) {
             CallerTimedOut.Set();
             // Hold the caller after its wait timed out until the worker has closed its handle.
-            if (Mode != "preempt-before-cancel") WorkerClosed.Wait(5000);
+            if (!HoldsNoCaller()) WorkerClosed.Wait(5000);
         }
         return finished;
     }
 }
 public static class BoundedIoDriver {
-    public static string Run(string mode, int iterations, int budgetMs) {
+    public static string Run(string mode, int iterations, int budgetMs) { return Run(mode, iterations, budgetMs, -1, -1); }
+    // retryMs/graceMs > 0 set the caller's re-cancel seam (PR 1098 r2); a build without the seam reports seam=0.
+    public static string Run(string mode, int iterations, int budgetMs, int retryMs, int graceMs) {
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static;
+        var retryField = typeof(MLVBuildReleaseFinalPath).GetField("CancelRetryMs", flags);
+        var graceField = typeof(MLVBuildReleaseFinalPath).GetField("CancelGraceMs", flags);
+        object savedRetry = retryField == null ? null : retryField.GetValue(null);
+        object savedGrace = graceField == null ? null : graceField.GetValue(null);
+        if (retryField != null && retryMs > 0) retryField.SetValue(null, retryMs);
+        if (graceField != null && graceMs > 0) graceField.SetValue(null, graceMs);
+        try { return RunCases(mode, iterations, budgetMs, retryField != null && graceField != null); }
+        finally {
+            if (retryField != null) retryField.SetValue(null, savedRetry);
+            if (graceField != null) graceField.SetValue(null, savedGrace);
+        }
+    }
+    static string RunCases(string mode, int iterations, int budgetMs, bool seam) {
         int timedOutCount = 0, nonNull = 0, errors = 0, unclosed = 0, disposed = 0, wrongResult = 0;
+        double maxOverMs = double.MinValue, minOverMs = double.MaxValue;
         BoundedIoProbe.Violations = 0; BoundedIoProbe.Cancels = 0; BoundedIoProbe.LiveCancels = 0; BoundedIoProbe.WorkCalls = 0;
+        BoundedIoProbe.IoStarted = 0; BoundedIoProbe.IoCancelled = 0; BoundedIoProbe.IoStuck = 0;
         for (int i = 0; i < iterations; i++) {
+            BoundedIoProbe.IterBase = System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels);
             BoundedIoProbe.Mode = mode;
             BoundedIoProbe.CallerTimedOut = new System.Threading.ManualResetEventSlim(false);
             BoundedIoProbe.WorkerClosed = new System.Threading.ManualResetEventSlim(false);
@@ -102,11 +136,32 @@ public static class BoundedIoDriver {
                         case "preempt-before-cancel":
                             BoundedIoProbe.ReleaseWork.Wait(5000);
                             return res;
+                        case "uncancellable":
+                            BoundedIoProbe.CallerTimedOut.Wait(5000);
+                            BoundedIoProbe.ReleaseWork.Wait(10000);
+                            return res;
                         default:
+                            if (mode.StartsWith("open-after-cancel-")) {
+                                int k = int.Parse(mode.Substring("open-after-cancel-".Length));
+                                BoundedIoProbe.CallerTimedOut.Wait(5000);
+                                // expired() was false when the work began; the blocking call itself starts only after
+                                // the caller's k-th cancel (the worker was preempted across that cancel).
+                                BoundedIoProbe.SpinUntil(() => System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels) - BoundedIoProbe.IterBase >= k, 2000);
+                                System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoStarted);
+                                int at = System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels);
+                                if (BoundedIoProbe.SpinUntil(() => System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels) > at, 2000)) {
+                                    System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoCancelled);
+                                    throw new OperationCanceledException("probe blocking call cancelled");
+                                }
+                                System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoStuck);
+                            }
                             return res;
                     }
                 });
             } catch (IOException) { errors++; }
+            double overMs = (System.Diagnostics.Stopwatch.GetTimestamp() - deadline) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            if (to) { maxOverMs = Math.Max(maxOverMs, overMs); minOverMs = Math.Min(minOverMs, overMs); }
+            if (mode == "uncancellable") BoundedIoProbe.ReleaseWork.Set();
             if (to) timedOutCount++;
             if (ret != null) { nonNull++; if (!object.ReferenceEquals(ret, res)) wrongResult++; }
             if (!BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
@@ -117,7 +172,11 @@ public static class BoundedIoDriver {
             + ",\"violations\":" + BoundedIoProbe.Violations + ",\"cancels\":" + BoundedIoProbe.Cancels
             + ",\"liveCancels\":" + BoundedIoProbe.LiveCancels + ",\"workCalls\":" + BoundedIoProbe.WorkCalls
             + ",\"timedOut\":" + timedOutCount + ",\"nonNull\":" + nonNull + ",\"wrongResult\":" + wrongResult
-            + ",\"errors\":" + errors + ",\"unclosed\":" + unclosed + ",\"disposed\":" + disposed + "}";
+            + ",\"errors\":" + errors + ",\"unclosed\":" + unclosed + ",\"disposed\":" + disposed
+            + ",\"ioStarted\":" + BoundedIoProbe.IoStarted + ",\"ioCancelled\":" + BoundedIoProbe.IoCancelled
+            + ",\"ioStuck\":" + BoundedIoProbe.IoStuck + ",\"seam\":" + (seam ? 1 : 0)
+            + ",\"maxOverMs\":" + (timedOutCount > 0 ? maxOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture)
+            + ",\"minOverMs\":" + (timedOutCount > 0 ? minOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture) + "}";
     }
 }
 """
@@ -180,7 +239,8 @@ def run_bounded_io_probe(build_text: str, cases, timeout: int = 240) -> list:
             "$ErrorActionPreference = 'Stop'\n"
             "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:PROBE_CS))\n"
             "foreach ($case in ($env:PROBE_CASES | ConvertFrom-Json)) {\n"
-            "    [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2])\n"
+            "    if ($case.Count -ge 5) { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2], [int]$case[3], [int]$case[4]) }\n"
+            "    else { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2]) }\n"
             "}\n", encoding="utf-8")
         proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
                               capture_output=True, text=True, timeout=timeout,
@@ -219,8 +279,11 @@ class ProfilePlatform(unittest.TestCase):
         # (every iteration whose worker reached work; a worker the host starts past the deadline skips it).
         pre = rows["preempt-before-cancel"]
         self.assertGreaterEqual(pre["workCalls"], n // 2, pre)
-        self.assertEqual((pre["liveCancels"], pre["cancels"], pre["disposed"]),
-                         (pre["workCalls"], pre["workCalls"], pre["workCalls"]), pre)
+        # PR 1098 r2: the caller re-cancels until the worker has closed its handle, so a slow worker can see more than one
+        # cancel; every one of them is on a LIVE handle (violations stay 0) and each reached work gets at least one.
+        self.assertEqual(pre["liveCancels"], pre["cancels"], pre)
+        self.assertGreaterEqual(pre["cancels"], pre["workCalls"], pre)
+        self.assertEqual(pre["disposed"], pre["workCalls"], pre)
         commit = rows["commit"]
         self.assertEqual((commit["nonNull"], commit["wrongResult"], commit["timedOut"], commit["cancels"],
                           commit["disposed"], commit["unclosed"]), (n, 0, 0, 0, 0, 0), commit)
@@ -241,6 +304,47 @@ class ProfilePlatform(unittest.TestCase):
                 self.assertEqual(r["unclosed"], 0, r)
                 self.assertEqual(r["wrongResult"], 0, r)
                 self.assertEqual(r["timedOut"] + r["nonNull"] + r["errors"], r["iterations"], r)
+
+    @unittest.skipUnless(os.name == "nt", "kernel32 thread handles")
+    def test_bounded_io_recancels_a_blocking_call_that_starts_after_the_first_cancel(self):
+        """adversary 6f597941 A1: a blocking call that starts after the caller's k-th cancel is still cancelled (RED on 2867d664)."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        n = 6
+        rows = run_bounded_io_probe(build, [(f"open-after-cancel-{k}", n, 5) for k in (1, 2, 3)])
+        for r in rows:
+            with self.subTest(mode=r["mode"]):
+                self.assertEqual(r["seam"], 1, r)
+                self.assertGreaterEqual(r["workCalls"], 1, r)
+                self.assertEqual(r["ioStuck"], 0, f"a blocking call that started after a cancel was never cancelled: {r}")
+                self.assertEqual(r["ioCancelled"], r["workCalls"], r)
+                self.assertEqual((r["violations"], r["unclosed"], r["timedOut"], r["nonNull"]), (0, 0, n, 0), r)
+                self.assertEqual(r["liveCancels"], r["cancels"], r)
+
+    @unittest.skipUnless(os.name == "nt", "kernel32 thread handles")
+    def test_bounded_io_recancel_sweep_and_grace_bound(self):
+        """TIMING-BOUND sweep (PR 1098 r2): deadline budget x re-cancel period x the cancel after which the blocking call
+        starts, and the grace bound against a call that ignores every cancel (the caller returns within grace + one retry,
+        after at most grace / retry + 2 cancels per iteration: a count pin across grace 20/40/80/160 ms)."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        late = [(f"open-after-cancel-{k}", 3, b, retry, 2000)
+                for k in (1, 2, 3) for b in (1, 5, 21) for retry in (1, 5, 20)]
+        # A 50 ms budget, so the host always starts the worker (and it reaches the uncancellable call) before the deadline.
+        grace = [("uncancellable", 4, 50, retry, g) for retry, g in ((1, 20), (5, 20), (5, 40), (5, 80), (5, 160), (20, 160))]
+        rows = run_bounded_io_probe(build, late + grace, timeout=480)
+        self.assertEqual(len(rows), len(late) + len(grace))
+        for (mode, it, budget, retry, g), r in zip(late + grace, rows):
+            with self.subTest(mode=mode, budget=budget, retry=retry, grace=g):
+                self.assertEqual((r["mode"], r["seam"], r["violations"], r["unclosed"], r["nonNull"]), (mode, 1, 0, 0, 0), r)
+                self.assertEqual(r["timedOut"], it, r)
+                if mode == "uncancellable":
+                    self.assertEqual(r["workCalls"], it, r)
+                    self.assertGreaterEqual(r["minOverMs"], g - 2.0, f"returned before the grace ended: {r}")
+                    self.assertLessEqual(r["maxOverMs"], g + retry + 150.0, f"returned later than grace + one retry: {r}")
+                    self.assertLessEqual(r["cancels"], it * (g // retry + 2), f"more cancels than grace / retry + 2: {r}")
+                    self.assertEqual(r["liveCancels"], r["cancels"], r)
+                else:
+                    self.assertEqual(r["ioStuck"], 0, r)
+                    self.assertEqual(r["ioCancelled"], r["workCalls"], r)
 
     def test_bounded_io_creates_no_undisposed_event(self):
         """Grok G3: RunBoundedIo allocates no wait handle it cannot dispose race-free (none at all)."""
@@ -390,6 +494,39 @@ $manifest = @{ deploy = $deploy }
                     if expected:
                         self.assertIn('qtPlatforms', manifest.read_text(encoding='utf-8-sig'))
 
+    def test_rebuild_with_another_kit_replaces_the_stale_offscreen_plugin(self):
+        """adversary 6f597941 A4: kit A's qoffscreen.dll left by an earlier release of the tag is replaced by kit B's on the
+        rebuild (RED on 2867d664: the helper refused it and build-release.ps1 exited 7 after the old manifest was retired).
+        A second rebuild is a no-op, no staged temp file is left, and a target that cannot be replaced still fails."""
+        with tempfile.TemporaryDirectory() as tmp:
+            kit_b = Path(tmp) / "kit-b"
+            package = Path(tmp) / "pkg"
+            source = kit_b / "plugins" / "platforms"
+            target = package / "platforms"
+            for d in (source, target, kit_b / "bin"):
+                d.mkdir(parents=True)
+            script = ROOT / "tools" / "Install-QtProfilePlatform.ps1"
+
+            def launch():
+                return subprocess.run(["pwsh", "-NoProfile", "-File", str(script), "-QtBin", str(kit_b / "bin"),
+                                       "-Package", str(package)], capture_output=True, text=True, timeout=30)
+
+            (source / "qwindows.dll").write_bytes(b"windows-B")
+            (source / "qoffscreen.dll").write_bytes(b"offscreen-B")
+            (target / "qwindows.dll").write_bytes(b"windows-B")      # windeployqt refreshed it from kit B
+            (target / "qoffscreen.dll").write_bytes(b"offscreen-A")  # kit A's, left by the earlier release
+            for attempt in (1, 2):
+                with self.subTest(rebuild=attempt):
+                    proc = launch()
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"offscreen-B")
+                    self.assertEqual(sorted(p.name for p in target.iterdir()), ["qoffscreen.dll", "qwindows.dll"])
+            (target / "qoffscreen.dll").unlink()
+            (target / "qoffscreen.dll").mkdir()
+            proc = launch()
+            self.assertNotEqual(proc.returncode, 0, "a target that cannot be replaced must still fail")
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ["qoffscreen.dll", "qwindows.dll"])
+
     def test_only_matched_plugins_can_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             kit = Path(tmp) / "a kit"
@@ -423,9 +560,10 @@ $manifest = @{ deploy = $deploy }
             (target / "qwindows.dll").write_bytes(b"wrong")
             self.assertNotEqual(launch(), 0)
             (target / "qwindows.dll").write_bytes(b"windows")
+            # PR 1098 r2 (adversary 6f597941 A4): a stale offscreen plugin is replaced from the active kit, never refused.
             (target / "qoffscreen.dll").write_bytes(b"wrong")
-            self.assertNotEqual(launch(), 0)
-            self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"wrong")
+            self.assertEqual(launch(), 0)
+            self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"offscreen")
             build = (ROOT / "tools/build-release.ps1").read_text()
             self.assertLess(build.index("Install-QtProfilePlatform.ps1"),
                             build.index("Start-Process -FilePath $destExe"))

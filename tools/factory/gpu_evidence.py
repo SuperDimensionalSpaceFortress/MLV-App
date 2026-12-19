@@ -691,7 +691,12 @@ def assess(plan, folder, read_only=False):
         if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
             if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
                 return 'reconcile', 'venue baseline build mismatch'
-        if bool(summary.get('startedUtc')) != bool(result.get('startedAtUtc')):
+        # PR 1098 r2 (adversary 6f597941 A5): the runbook's result.json carries no startedAtUtc, so a missing
+        # pair only blocks a MEASUREMENT claim. A confirmed busy/skipped/NO_MEASUREMENT receipt retries exactly
+        # as it does with no baseline at all, so one missing timestamp cannot widen what it authorizes; a
+        # present pair is still compared below (a stale baseline still reconciles).
+        if (bool(summary.get('startedUtc')) != bool(result.get('startedAtUtc'))
+                and status not in ('busy', 'skipped', 'NO_MEASUREMENT')):
             return 'reconcile', 'incomplete venue baseline timestamp'
         if summary.get('startedUtc') and result.get('startedAtUtc'):
             s_start = _parse_utc(summary['startedUtc'])

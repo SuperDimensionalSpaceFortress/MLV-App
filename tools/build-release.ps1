@@ -215,6 +215,11 @@ public static class MLVBuildReleaseFinalPath {
             return s;
         } finally { CloseHandle(h); }
     }
+    // PR 1098 r2: the timed-out caller's re-cancel period and its total grace past the deadline (also the
+    // test seam that test_qt_profile_platform's re-cancel sweep drives). The caller returns at most
+    // CancelGraceMs + CancelRetryMs after it timed out, after at most CancelGraceMs / CancelRetryMs + 2 cancels.
+    internal static int CancelRetryMs = 5;
+    internal static int CancelGraceMs = 2000;
     private static T RunBoundedIo<T>(long deadlineTicks, out bool timedOut, Func<Func<bool>, T> work) where T : class {
         timedOut = false;
         long remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
@@ -273,14 +278,29 @@ public static class MLVBuildReleaseFinalPath {
             if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
                 timedOut = true;
                 // adversary A1 (r1): never block on the gate. The worker holds it only to publish its
-                // handle (it then sees state != 0 and starts no I/O) or to close it on exit; in both
-                // cases there is nothing to cancel, so a busy gate means skip the cancel and return.
-                if (System.Threading.Monitor.TryEnter(handleGate)) {
-                    try {
-                        if (!handleClosed && threadHandle != IntPtr.Zero) {
-                            try { CancelSynchronousIo(threadHandle); } catch {}
-                        }
-                    } finally { System.Threading.Monitor.Exit(handleGate); }
+                // handle or to close it on exit, so a busy gate means skip this cancel and retry.
+                // PR 1098 r2 (adversary 6f597941 A1): ONE cancel is not enough. A worker preempted
+                // between its expired() check and a blocking call (File.Open, CreateFileW, a directory
+                // probe) starts that call AFTER the cancel, and nothing cancelled it again. The caller
+                // now re-cancels every CancelRetryMs until the worker has closed its handle (it has left
+                // every blocking call) or CancelGraceMs has passed, so a call that starts late is
+                // cancelled within one retry; its late result is still disposed by the worker.
+                long graceEnd = System.Diagnostics.Stopwatch.GetTimestamp() + (long)CancelGraceMs * System.Diagnostics.Stopwatch.Frequency / 1000L;
+                while (true) {
+                    bool closed = false;
+                    if (System.Threading.Monitor.TryEnter(handleGate)) {
+                        try {
+                            closed = handleClosed;
+                            if (!closed && threadHandle != IntPtr.Zero) {
+                                try { CancelSynchronousIo(threadHandle); } catch {}
+                            }
+                        } finally { System.Threading.Monitor.Exit(handleGate); }
+                    }
+                    if (closed) break;
+                    long leftTicks = graceEnd - System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (leftTicks <= 0) break;
+                    int retryMs = (int)Math.Max(1L, Math.Min((long)CancelRetryMs, leftTicks * 1000L / System.Diagnostics.Stopwatch.Frequency));
+                    if (th.Join(retryMs)) break;
                 }
                 return null;
             }
@@ -496,9 +516,13 @@ if (-not $pkgLock.held) {
 $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
     if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
 }
-trap {
-    if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
-}
+# PR 1098 r2: the lock is released by a catch-less try/finally, which runs on a throw AND on every
+# `exit N` below, so a live session's `& build-release.ps1` that exits 6/7/8/9/10 keeps no lock
+# (adversary 6f597941 A3). Never a script-scope trap (c949cb39): a trap never runs on `exit`, so every
+# typed exit in here left the lock held in a live session (PowerShell.Exiting fires only when the
+# engine itself exits). The try has no catch, so nothing in it is swallowed or made conditional
+# (test_venue_package_ffmpeg_layout treats a catch-less try body as unconditional).
+try {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
@@ -749,5 +773,7 @@ try {
 }
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
-Exit-BuildPackageLock -LockState $pkgLock
+} finally {
+    Exit-BuildPackageLock -LockState $pkgLock
+}
 if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }

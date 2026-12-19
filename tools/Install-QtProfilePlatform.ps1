@@ -12,8 +12,20 @@ if ((Get-FileHash -LiteralPath (Join-Path $platforms 'qwindows.dll')).Hash -ne $
 $plugin = Join-Path $source 'qoffscreen.dll'
 $target = Join-Path $platforms 'qoffscreen.dll'
 $sha = (Get-FileHash -LiteralPath $plugin).Hash
-if (-not (Test-Path -LiteralPath $target)) {
-    [IO.File]::Copy($plugin, $target, $false)
+# PR 1098 r2 (adversary 6f597941 A4): a rebuild of the same tag with another kit finds the previous kit's
+# qoffscreen.dll (windeployqt refreshes only qwindows). That file is REPLACED from the active kit, never
+# refused: build-release.ps1 has already retired the old manifest, so a refusal made the tag unbuildable.
+# The copy goes to a temp name beside it and is moved over the old entry (a link there is replaced, not
+# followed); the hash check below still refuses anything that is not the active kit's plugin.
+$targetSha = if (Test-Path -LiteralPath $target -PathType Leaf) { (Get-FileHash -LiteralPath $target).Hash } else { $null }
+if ($targetSha -ne $sha) {
+    $staged = Join-Path $platforms ('.qoffscreen-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::Copy($plugin, $staged, $false)
+        [IO.File]::Move($staged, $target, $true)
+    } finally {
+        if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
+    }
 }
 if ((Get-FileHash -LiteralPath $target).Hash -ne $sha) {
     throw 'QT_PLATFORM_KIT_MISMATCH qoffscreen.dll differs from the active Qt kit'

@@ -1242,7 +1242,18 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA,
                 reason='AGENT_BUSY', exitCode=20, startedUtc='2026-12-15T04:00:00Z', chains=[]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'stale venue baseline timestamp'))
+            # PR 1098 r2 (adversary 6f597941 A5, RED on 2867d664): the runbook's busy receipt has no result.startedAtUtc, and
+            # a confirmed pre-launch AGENT_BUSY baseline (exit 20, startedUtc only) retries; a measured claim still reconciles.
             gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
+            self.assertEqual(gate.assess(bplan, vdir), ('retry' if bplan['attempt'] < 3 else 'escalate', 'busy'))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', reason='AGENT_BUSY', exitCode=20,
+                detail='busy', startedUtc='2026-12-19T14:00:00.0000000Z', finishedUtc='2026-12-19T14:00:01.0000000Z'))
+            self.assertEqual(gate.assess(bplan, vdir), ('retry' if bplan['attempt'] < 3 else 'escalate', 'busy'))
+            gate.publish(vdir / 'result.json', dict(bplan, status='measured', running=False))
+            gate.publish(vdir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA, reason='OK', exitCode=0,
+                measuredRows=3, startedUtc='2026-12-19T14:00:00Z', chains=[dict(timedOut=False, killAttempted=False)]))
             self.assertEqual(gate.assess(bplan, vdir), ('reconcile', 'incomplete venue baseline timestamp'))
             gate.publish(vdir / 'result.json', dict(bplan, status='busy', running=False))
             gate.publish(vdir / 'venue-baseline.json', dict(
