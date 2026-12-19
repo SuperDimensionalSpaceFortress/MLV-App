@@ -541,6 +541,26 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertNotIn("TRANSCRIPT_PATH_REFUSED", p.stdout)
         self.assertEqual(self.chain_calls(), [])
 
+    def test_r10_p15_a3_a_stalled_transcript_copy_never_spends_the_next_chains_budget(self) -> None:
+        """r10 (adversary pass 15 A3, introduced): the cuda chain's transcript copy ran on a fresh 30 s grant BEFORE the cpu chain started, whose -DeadlineUtc is the run's
+        one deadline, so a copy whose folder lookup stalled spent the cpu chain's budget: cpu skipped, BASELINE_CAP_EXCEEDED. The copies are written after the LAST chain
+        now, each on a grant of -ProbeTimeoutSec: both chains run and a stalled copy costs only itself (one stderr line). The stall is a fixture (40 s before the pin)."""
+        text = BASELINE.read_text(encoding="utf-8")
+        anchor = "        $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)\n"
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        mut = DV / f"Invoke-VenueBaseline.mut-r10p15a3-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchor, "        Start-Sleep -Seconds 40   # TEST FIXTURE: the copy's folder lookup stalls\n" + anchor), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args("-MaxTotalSec", "25", "-KillGraceSec", "0", "-ProbeTimeoutSec", "5")
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=240, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertNotEqual(p.returncode, EXIT["BASELINE_CAP_EXCEEDED"], "old: the cuda copy spent the cpu chain's budget\n" + p.stdout + p.stderr)
+        self.assertIn("BASELINE_CHAIN backend=cpu start", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(sum("cpu" in c for c in self.chain_calls()), 1, self.chain_calls())
+        self.assertIn("chain transcript write failed for cuda", p.stderr, "the stalled copy is reported, not silent")
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+
     def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
         """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
         away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""

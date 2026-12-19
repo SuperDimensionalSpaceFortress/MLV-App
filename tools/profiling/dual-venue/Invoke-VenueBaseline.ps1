@@ -27,7 +27,8 @@
 #
 # WALL-CLOCK BOUND (BASELINE_BOUND line, `wallClockBound` in BASELINE_RESULT). The chains, the fetch and the preflight reads are bounded by -MaxTotalSec (+ -KillGraceSec for the
 # chain). What runs AFTER the chain is NOT counted in -MaxTotalSec: the end hub-load sample (CIM + counter, a bounded child: -ProbeTimeoutSec) and each -ValidatorScript call (a bounded
-# child: -ProbeTimeoutSec) are bounded each, so the worst case past the cap is KillGraceSec + (1 + legs) x ProbeTimeoutSec; the in-process receipt read and validator
+# child: -ProbeTimeoutSec) are bounded each, and so is each chain transcript copy (a bounded worker, written after the LAST chain: -ProbeTimeoutSec, 30 s cap; VENUE-CHAIN-
+# TRANSCRIPT-DIR-REFUSE-1 r10), so the worst case past the cap is KillGraceSec + (1 + legs + backends) x ProbeTimeoutSec; the in-process receipt read and validator
 # (Test-DvReceiptValid over local files) and the trend append (60 s mutex wait) have no bound of their own. The run is therefore NOT promised to end by MaxTotalSec, only by MaxTotalSec
 # + KillGraceSec + that bookkeeping. A kill past the cap is an ATTEMPT until the pid is re-queried: killAttempted and terminationConfirmed are reported apart (confirmed = the pid is gone,
 # or is a process with another start time); an unconfirmed termination is named as such in the detail.
@@ -340,7 +341,7 @@ if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain
 $hubStart = Get-HubLoad
 Out-Line "BASELINE_START venue=$Venue sourceCommit=$commit runDir=$RunDir deadlineUtc=$($deadline.ToString('o')) hubLoadStart=$($hubStart | ConvertTo-Json -Compress)"
 
-$wallClockBound = "the chains and the fetch end by MaxTotalSec $MaxTotalSec s + KillGraceSec $KillGraceSec s; the end hub-load sample and each -ValidatorScript call are bounded children of ProbeTimeoutSec $ProbeTimeoutSec s each; the in-process receipt read + validator and the trend append (60 s mutex wait) are NOT counted in MaxTotalSec"
+$wallClockBound = "the chains and the fetch end by MaxTotalSec $MaxTotalSec s + KillGraceSec $KillGraceSec s; the end hub-load sample and each -ValidatorScript call are bounded children of ProbeTimeoutSec $ProbeTimeoutSec s each, and each chain transcript copy (written after the last chain) a bounded worker of the same grant (30 s cap); the in-process receipt read + validator and the trend append (60 s mutex wait) are NOT counted in MaxTotalSec"
 Out-Line "BASELINE_BOUND maxTotalSec=$MaxTotalSec killGraceSec=$KillGraceSec probeTimeoutSec=$ProbeTimeoutSec ($wallClockBound)"
 
 $status = Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir
@@ -404,15 +405,26 @@ function Invoke-BoundedChain([string]$Backend) {
     # r2 pass 4 A1: a pin that is not taken is classified by the NAME's own kind (its attributes), never by its message text (which quotes the caller's path); a name still
     # absent or a regular file (a link on the way, another handle sharing no read) keeps the base write. r2 pass 4 A5: the pin and the write run on the bounded worker
     # (Invoke-Bounded, 30 s), so storage that stalls the copy never holds the result read below.
-    $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
+    # r10 (adversary pass 15 A3, introduced): the copy ran HERE, on a fresh 30 s grant, before the next backend's chain started, and that chain's -DeadlineUtc is the run's one
+    # deadline: a stalled copy spent the next chain's budget (CPU skipped, BASELINE_CAP_EXCEEDED). The copy is now only recorded here and written after the LAST chain
+    # (Write-ChainTranscriptCopy), on a grant of -ProbeTimeoutSec (30 s cap), so no chain budget pays for it and the time past the cap it costs is in the bound above.
     $tText = $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })
+    $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
+    $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
+    [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
+        kill = $kill; killAttempted = [bool]$kill; terminationConfirmed = $(if ($kill) { [bool]$kill.terminationConfirmed } else { $null }); transcriptText = $tText }
+}
+
+function Write-ChainTranscriptCopy([string]$Backend, [string]$tText) {
+    $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
+    $copySec = [int][Math]::Min(30.0, [double]$ProbeTimeoutSec)
     # r3 (r2 pass 5 A1 sibling): a name that was not pinned was written BY NAME (the base write), so a leaf replaced by a link between the kind check and the write was
     # written through. The pin is taken at the folder's FINAL path (VenueLegSpecPreflight.psm1 PinFinal: a junctioned -RunDir is pinned too) and only the PINNED path is
     # written; a name that cannot be pinned costs the copy (REFUSED, kind=unpinned when it is still absent or a regular file), never an unpinned write.
     # r4 (adversary r4 pass 6 A2 sibling): the worker's native pin carries the copy's grant (taken here, before the worker starts, so it ends no later than Invoke-Bounded's
     # own 30 s): a folder lookup that answers after the wait gave up creates nothing (rc 4, REFUSED, so it costs only the copy)
-    $copyQpcEnd = [Diagnostics.Stopwatch]::GetTimestamp() + 30 * [Diagnostics.Stopwatch]::Frequency
-    $copyUtcEnd = [DateTime]::UtcNow.AddSeconds(30).Ticks
+    $copyQpcEnd = [Diagnostics.Stopwatch]::GetTimestamp() + $copySec * [Diagnostics.Stopwatch]::Frequency
+    $copyUtcEnd = [DateTime]::UtcNow.AddSeconds($copySec).Ticks
     $tw = Invoke-Bounded {
         param([string]$P, [string]$Text, [long]$QpcEnd, [long]$UtcEnd)
         $h = $null; $pp = $null; $e = $null
@@ -426,15 +438,11 @@ function Invoke-BoundedChain([string]$Backend) {
             [IO.File]::WriteAllText($pp, $Text)
             'WRITTEN'
         } catch { "FAILED $($_.Exception.Message)" } finally { if ($h) { $h.Dispose() } }
-    } @($tPath, $tText, $copyQpcEnd, $copyUtcEnd) 30
+    } @($tPath, $tText, $copyQpcEnd, $copyUtcEnd) $copySec
     if (-not $tw.ok -or [string]$tw.value -cne 'WRITTEN') {
         $why = $(if ($tw.ok) { [string]$tw.value } else { [string]$tw.error })
         try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($why -replace '\s+', ' ')") } catch { }
     }
-    $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
-    $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
-    [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
-        kill = $kill; killAttempted = [bool]$kill; terminationConfirmed = $(if ($kill) { [bool]$kill.terminationConfirmed } else { $null }) }
 }
 
 function Get-RowFigures([string]$ReceiptPath, $Leg, [string]$Backend, [object]$PublishedSha = $null) {
@@ -641,6 +649,8 @@ foreach ($b in $StandardBackends) {
     if ($null -ne $typed -and $typed.reason -cne 'LEG_FAILED') { break }
     if ($null -eq $c.result -and $null -eq $typed) { $typed = @{ reason = 'CHAIN_FAILED'; detail = "the $b chain printed no CHAIN_RESULT" }; break }
 }
+# r10 (adversary pass 15 A3): the operator's transcript copies, written after the LAST chain so no chain's budget pays for one (each a bounded worker of -ProbeTimeoutSec)
+foreach ($c in $chains) { Write-ChainTranscriptCopy ([string]$c.backend) ([string]$c.transcriptText) }
 
 # ------------------------------------------------------------------ 4. the trend rows ---------------------------------------------------------------------------
 $hubEnd = Get-HubLoad
