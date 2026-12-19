@@ -1967,10 +1967,14 @@ class GeneratorTests(_GeneratorCase):
             # r16, adversary r16 pass A2 on 49b39df0, its own input and its class: a second write of a bound name inserted after the job's column-0
             # '$Seconds = 60' line, the job bytes and jobSha256 updated to match, everything else genuine. A leading space, another letter case, a scope
             # prefix, a type constraint, a compound operator or ++ each escaped a prefix match, and the job then passed 30 under the 60-second identity.
-            "      { $_ -like 'job-second-write-*' } {\n"
+            "      { $_ -like 'job-second-write-*' -or $_ -like 'job-local-*' } {\n"
             "        $insert = @{ 'job-second-write-leading-space' = ' $Seconds = 30'; 'job-second-write-lower-case' = '$seconds = 30'; 'job-second-write-script-scope' = '$script:Seconds = 30';\n"
             "                     'job-second-write-typed' = '[int]$Seconds = 30'; 'job-second-write-compound' = '$Seconds -= 30'; 'job-second-write-increment' = '$Seconds++';\n"
-            "                     'job-second-write-multiple' = '$unused, $Seconds = 1, 30'; 'job-second-write-foreach' = 'foreach ($Seconds in @(30)) { }' }[$mutation]\n"
+            "                     'job-second-write-multiple' = '$unused, $Seconds = 1, 30'; 'job-second-write-foreach' = 'foreach ($Seconds in @(30)) { }';\n"
+            # r16, adversary r16 pass A2 on 6d097faf, its own input: a helper's own local, assigned inside a `& { }` block, is not the job's $Seconds (the
+            # genuine tooling variant was refused); a block that runs in the caller's scope (dot-sourced, ForEach-Object) still writes it
+            "                     'job-local-write-in-an-ampersand-block' = 'function Test-ReferenceFrameUnusedHelper { $seconds = & { $seconds = [math]::Max(0.001, 1.0); $seconds }; $seconds }';\n"
+            "                     'job-second-write-dot-sourced-block' = '. { $Seconds = 30 }'; 'job-second-write-foreach-object' = '@(1) | ForEach-Object { $Seconds = 30 }' }[$mutation]\n"
             "        $text = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$r['jobBytes']))\n"
             "        $anchor = [regex]::Match($text, '(?m)^\\$Seconds = 60\\r?\\n')\n"
             "        if (-not $anchor.Success) { throw 'mutation anchor vanished' }\n"
@@ -1985,7 +1989,8 @@ class GeneratorTests(_GeneratorCase):
             "exit 0\n", encoding="utf-8")
         for mutation in ("none", "files-empty", "start-frame-string", "files-row-repeated", "files-sha-other", "start-frame-negative", "bundle-digest-text", "bundle-digest-hex",
                          "recon-on-object-and-line", "job-second-write-leading-space", "job-second-write-lower-case", "job-second-write-script-scope",
-                         "job-second-write-typed", "job-second-write-compound", "job-second-write-increment", "job-second-write-multiple", "job-second-write-foreach"):
+                         "job-second-write-typed", "job-second-write-compound", "job-second-write-increment", "job-second-write-multiple", "job-second-write-foreach",
+                         "job-local-write-in-an-ampersand-block", "job-second-write-dot-sourced-block", "job-second-write-foreach-object"):
             with self.subTest(label=f"adversary-r10-A3-{mutation}"):
                 original = generator.read_bytes()
                 out = self.tmp / f"mutated-record-{mutation}.job.ps1"
@@ -2001,8 +2006,8 @@ class GeneratorTests(_GeneratorCase):
                 finally:
                     generator.write_bytes(original)
                 self.assertIn("REPLACED=True", proc.stdout, "control: the generator was not replaced before its child started: " + proc.stdout + proc.stderr)
-                if mutation == "none":
-                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, "control: the unmutated record was not accepted: " + proc.stdout + proc.stderr)
+                if mutation == "none" or mutation.startswith("job-local-"):
+                    self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, f"control ({mutation}): a record whose job writes no bound name of the job's scope was not accepted: " + proc.stdout + proc.stderr)
                 else:
                     self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, f"adversary r10 A3: a record with {mutation} was accepted: " + proc.stdout)
                     self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED", proc.stdout, proc.stdout + proc.stderr)
@@ -5009,6 +5014,12 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                     ("top-level-environment-write", "$env:MLVAPP_GATE_LOADED = '1'\n" + guard),
                     ("top-level-trap", "trap { continue }\n" + guard),
                     ("top-level-string-minus-number", "$script:GateValue = 'a' - 1\n" + guard),
+                    # r16, adversary r16 pass A1 on 6d097faf, its own input and its class: decimal arithmetic that overflows at load
+                    ("adversary-r16-6d097faf-A1-decimal-overflow", "$script:GateLoadBudget = 79228162514264337593543950335d + 1d\n" + guard),
+                    ("decimal-multiply-overflow", "$script:GateLoadBudget = 79228162514264337593543950335d * 2d\n" + guard),
+                    ("decimal-minus-overflow", "$script:GateLoadBudget = -79228162514264337593543950335d - 1d\n" + guard),
+                    ("int-overflow-widens", "$script:GateLoadBudget = 2147483647 + 1\n" + guard),
+                    ("long-overflow-widens", "$script:GateLoadBudget = 9223372036854775807 * 2\n" + guard),
                     ("constants-as-the-committed-script-writes-them", "$script:GateFloor = 20.0\n$script:GateLowest = $script:GateFloor\n$script:GateFraction = 1.0 / 30.0\n"
                      "$script:GateExtension = '.' + 'MLV'\n$script:GateNames = @('A', 'B')\n$script:GatePolicy = @{\n    'h' = 'allow'; 'help' = 'allow'\n}\n" + guard),
                     ("committed", (ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1").read_bytes().decode("utf-8"))]
