@@ -94,6 +94,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A3): started first, as the chain and the batch start theirs (see the r11 note below)
+$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here.
 # r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
@@ -101,8 +103,8 @@ if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringCompar
 $here = $PSScriptRoot
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6): the leg-set planner's cap is counted from HERE, before this wrapper's module imports (the runner's below
 # and, on the set route, the planner loader's), and handed to that loader (-Clock), so a module open held past the cap is charged to it and the set answers its typed
-# DVE_LEGSET_READ_TIMEOUT instead of a plan made after the cap
-$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
+# DVE_LEGSET_READ_TIMEOUT instead of a plan made after the cap. (r12, adversary bea4fc37 A3: a synchronous import cannot be abandoned in-process; held past the cap,
+# it is charged to it, and the loader answers the typed TIMEOUT at its first look, as soon as the import returns)
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------

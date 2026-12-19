@@ -246,8 +246,11 @@ public static class VenueLegSpecNative {
         }
         double ElapsedMs(long ts) { return (ts - startTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency; }
         // r9 fix 1 (adversary a4991426 A3): set when the bound was first seen over on the wall end ALONE (the cap still ahead at that look); sticky like expired
-        volatile bool wallFirst;
-        public bool WallFirst { get { return wallFirst; } }
+        // r12 (adversary bea4fc37 A6): the first end is ONE claim, firstEnd (0 none yet, 1 the wall end first, 2 the cap first, 3 an end with no certain order), made with a
+        // compare-exchange by the first look that sees the bound over, so the worker and the waiter can never both claim one (r11's two flags could both be set, a wall claim
+        // made after a cap claim won the mapping, and the loader latched DEADLINE for a cap end seen first). A later look never overwrites it.
+        int firstEnd;
+        public bool WallFirst { get { return System.Threading.Volatile.Read(ref firstEnd) == 1; } }
         // r10 fix 1 (adversary 6c007f2d A1, then 0819556b A1, A2): ONE look at both ends, judged as of its LAST read. Any order of one wall and one cap read leaves the
         // first of them stale by the pause between them (r9 read the cap first, r10 the wall first: either answered not-over after an end had passed). The look reads
         // the monotonic clock, the wall, and the monotonic clock again: the cap is judged at that last read, and the wall end too, its sample moved on by the whole
@@ -258,8 +261,7 @@ public static class VenueLegSpecNative {
         // already past it, and certainly still ahead only when it is more than the whole bracket away. In between the look is RETAKEN (fix 1 moved the sample on by
         // the whole bracket and so named an end still ahead); each retake is a fresh bracket, and the cap's end, reached as time goes on, ends the retakes at the latest.
         // (7ca9d1da A2) CapFirst is claimed, like WallFirst, only when the order is certain: the wall end placed as EARLY as the bracket allows is not before the cap's.
-        volatile bool capFirst;
-        public bool CapFirst { get { return capFirst; } }
+        public bool CapFirst { get { return System.Threading.Volatile.Read(ref firstEnd) == 2; } }
         double Look() {
             while (true) {
                 if (expired) { return 0; }
@@ -273,8 +275,9 @@ public static class VenueLegSpecNative {
                 bool wallAhead = wallRaw > width;
                 if (capLeft > 0 && !wallPast && !wallAhead) { continue; }
                 if (capLeft <= 0 || wallPast) {
-                    if (wallPast && at + wallRaw < capMs) { wallFirst = true; }
-                    else if (capLeft <= 0 && from + wallRaw >= capMs) { capFirst = true; }
+                    int claim = (wallPast && at + wallRaw < capMs) ? 1 : ((capLeft <= 0 && from + wallRaw >= capMs) ? 2 : 3);
+                    // (claimed BEFORE expired is set: a look that finds expired set returns at once, and the first end is already claimed by then)
+                    System.Threading.Interlocked.CompareExchange(ref firstEnd, claim, 0);
                     expired = true; return 0;
                 }
                 return Math.Min(capLeft, wallRaw - width);
@@ -615,6 +618,21 @@ function Read-VenueLegSpecBytesWithin {
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE', 'BOTH')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
+function ConvertTo-VenueClockStartTimestamp {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A4): the Stopwatch TIMESTAMP at which a running -Clock started, read as a BRACKET: elapsed, timestamp,
+    # elapsed. The start is the timestamp less the bracket's LAST elapsed read, so it is never later than the clock's true start, and earlier by at most the bracket's
+    # width (the time between the two elapsed reads, the timestamp read inside it). The bracket is retaken while it is wider than 0.5 ms, at most 4 times (a count, no
+    # sleep), and the narrowest one is kept: a pause of 20 ms between two single reads no longer moves the start by 20 ms.
+    param([Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock)
+    $slackTicks = [double][Diagnostics.Stopwatch]::Frequency * 0.5 / 1000.0
+    $bestWidth = [double]::PositiveInfinity; $bestStart = [long]0
+    for ($try = 0; $try -lt 4 -and $bestWidth -gt $slackTicks; $try++) {
+        $e1 = $Clock.ElapsedTicks; $ts = [Diagnostics.Stopwatch]::GetTimestamp(); $e2 = $Clock.ElapsedTicks
+        if (($e2 - $e1) -lt $bestWidth) { $bestWidth = [double]($e2 - $e1); $bestStart = [long]($ts - $e2) }
+    }
+    $bestStart
+}
+
 function Import-VenueLegSetPlanHostWithin {
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A1 = 5034ba9b A2, blocker): loads the leg-set planner's runspace host (DvLegSetPlanHost.psm1) for a planner
     # caller (the leg, chain and lease-batch wrappers) through ONE bounded read of its bytes, Read-VenueLegSpecBytesWithin's (a pool-thread read given up on after the bound,
@@ -661,7 +679,9 @@ function Import-VenueLegSetPlanHostWithin {
     if (-not $why) {
         # r9 (adversary 851a3c12 A1): the reader counts the cap from THIS loader's clock start (a fixed monotonic instant) and is handed the gate's reserved end itself; no
         # relative allowance and no wall projection of the cap (a wall clock step moved r8's projection, and a pause after sampling the allowance carried the open past the cap)
-        $readStartTs = [Diagnostics.Stopwatch]::GetTimestamp() - $clock.ElapsedTicks   # (the clock read after the timestamp: a pause between them only moves the start EARLIER)
+        # (r12, adversary bea4fc37 A4: the start comes from a BRACKET, ConvertTo-VenueClockStartTimestamp; r11's one timestamp and one elapsed read moved it as early as
+        # any pause between them, 20 ms say, so the cap was counted that much early and named first although the wall end came first)
+        $readStartTs = ConvertTo-VenueClockStartTimestamp -Clock $clock
         $readCapMs = [long]$capMs
         $boundSec = $capMs / 1000.0
         $readEnd = $(if ([long]$gate['endTicks'] -gt 0) { [datetime]::new([long]$gate['endTicks'], [DateTimeKind]::Utc) } else { $null })

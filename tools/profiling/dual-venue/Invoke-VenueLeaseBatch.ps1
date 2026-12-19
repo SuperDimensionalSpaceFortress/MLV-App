@@ -284,6 +284,9 @@ param(
     [string]$SpecDigestKeyDelay = ''
 )
 $ErrorActionPreference = 'Stop'
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A3): the leg-set planner's 120 s cap is counted from HERE, before this runner's FIRST module import (r11
+# started it at the set route, after the startup imports, so a first import held 121 s still planned), and handed to the host loader (-Clock) on the set route
+$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
 # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5 sibling): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
 # core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here (to the planner and to every leg child).
 # r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
@@ -1835,9 +1838,8 @@ if ($legPlanMode) {
         Stop-PlanRefused 'LEG_PLAN_INVALID' 0 "the plan could not be validated: $($_.Exception.Message -replace '\s+', ' ')"
     }
 } elseif ($LegSet) {
-    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6 sibling): the planner's cap is counted from HERE, before this route's runner re-import, and handed to
-    # the host loader (-Clock), so a module open held there is charged to the cap
-    $legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6 sibling): this route's runner re-import is charged to the planner's cap, whose clock
+    # ($legSetPlanClock, r12: started before the first import above) the host loader is handed (-Clock)
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
     # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
