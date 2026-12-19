@@ -3384,7 +3384,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $hsSpecKey = Get-SpecDigestKey ([string]$leg.spec)
                 $hsSpecSha = $(if ($script:SpecBudgetSha256.ContainsKey($hsSpecKey)) { ([string]$script:SpecBudgetSha256[$hsSpecKey]).ToLowerInvariant() } else { '' })
                 $hsSubject = @{ legId = $hsLegId; legSpecSha256 = $hsSpecSha; buildManifestSha256 = [string]$leg.buildManifestSha256; backend = $hsBackend; venue = [string]$Venue }
-                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92 -ReceiptLj92Subject $hsSubject
+                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -WithReceiptLj92 -ReceiptLj92Subject $hsSubject -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
                 # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline

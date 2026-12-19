@@ -2249,6 +2249,7 @@ function Get-VenueLegHostLoad {
     # as a number and hand that over, so a caller paused between the sample and this call's own stopwatch read after its deadline. The end is judged HERE, at this call's start, on the wall clock: the
     # shared budget of the two reads is min(-ReadTimeoutSec, the seconds to that end), and under 1 s to it nothing is started (unknown, provisional, uncounted: the safe side). Absent: -ReadTimeoutSec alone.
     $unknown = [pscustomobject]@{ state = 'unknown'; provisional = $true; collected = $false; reason = 'no smoke result.json for the leg'; applies = $true }
+    $withLj92 = $false; $s = $null; $na = $null   # (r5 fix 2: read by the finally below on every exit)
     try {
         if (-not $ReceiptPath) { return $unknown }
         if (-not ($ReadTimeoutSec -ge 1.0)) { $unknown.reason = 'no time was left to read the leg''s receipt and smoke result'; return $unknown }
@@ -2305,7 +2306,9 @@ function Get-VenueLegHostLoad {
                 $rcHave = [ordered]@{ legId = (Get-VenueHlMember $rc 'legId'); legSpecSha256 = (Get-VenueHlMember $rcSub 'legSpecSha256'); buildManifestSha256 = (Get-VenueHlMember $rcSub 'buildManifestSha256')
                     backend = (Get-VenueHlMember $rcSub 'backend'); venue = (Get-VenueHlMember (Get-VenueHlMember $rc 'venue') 'declared') }
                 foreach ($idKey in @($rcHave.Keys)) {
-                    $idWant = $(if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains($idKey)) { $ReceiptLj92Subject[$idKey] } else { $null })
+                    # r5 fix 2 (adversary-e658ad7c.json advisory A6): a plain assignment, never $( ), which unrolled a one-element array @('hs-cell') into the string it holds
+                    $idWant = $null
+                    if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains($idKey)) { $idWant = $ReceiptLj92Subject[$idKey] }
                     $idGot = $rcHave[$idKey]
                     $idCmp = $(if ($idKey -ceq 'legSpecSha256' -or $idKey -ceq 'buildManifestSha256') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal })
                     if (-not ($idWant -is [string] -and $idWant.Length -gt 0 -and $idGot -is [string] -and [string]::Equals($idGot, $idWant, $idCmp))) { $rcLj92 = $null; break }
@@ -2352,6 +2355,13 @@ function Get-VenueLegHostLoad {
         $unknown.reason = "the smoke result.json could not be read ($($_.Exception.Message -replace '\s+', ' '))"
         if ($unknown.PSObject.Properties['receiptLj92']) { $unknown.receiptLj92 = $null }
         $unknown
+    } finally {
+        # r5 fix 2 (adversary-e658ad7c.json A4, its input: no result.json, then a stall past -ReadTimeoutSec): EVERY answer that carries the reading is judged once more against the
+        # shared read budget and the absolute end as it leaves, whichever return it took (a missing, mismatched or duplicate-bearing result.json returns $unknown with no late check of
+        # its own): past either, the answer object is the same one the caller receives, and its receiptLj92 is cleared ($null)
+        if ($withLj92 -and (& $pastEnd)) {
+            foreach ($lateAnswer in @($unknown, $s, $na)) { if ($null -ne $lateAnswer -and $lateAnswer.PSObject.Properties['receiptLj92']) { $lateAnswer.receiptLj92 = $null } }
+        }
     }
 }
 

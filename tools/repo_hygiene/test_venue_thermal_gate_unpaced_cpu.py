@@ -998,7 +998,8 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
         for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "Get-VenueLegHostLoad"):
             self.assertNotIn(forbidden, block)
         self.assertNotIn("$receipt", block.replace("$receiptSha", ""))
-        hl_call = "$hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92 -ReceiptLj92Subject $hsSubject"
+        # (the call line still ENDS with -CallDeadlineUtc $deadline: test_venue_leg_hostload_reference.py:925 pins the Limit guard right after it)
+        hl_call = "$hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -WithReceiptLj92 -ReceiptLj92Subject $hsSubject -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline\n"
         self.assertEqual(src.count("Get-VenueLegHostLoad -ReceiptPath"), 1)
         self.assertLess(src.index("$hsBackend = Get-LegRunBackend $leg"), src.index(hl_call))
         self.assertLess(src.index(hl_call), start)
@@ -1810,6 +1811,31 @@ class HostSlowLj92CovariateR5Fix1Tests(unittest.TestCase):
         calls.append(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92).receiptLj92")
         got = module_json(VENUE_CHAIN, ", ".join(f"[pscustomobject]@{{ v = {c} }}" for c in calls))
         self.assertEqual([g["v"] for g in got], [R5_LINE if ok else None for _, _, ok in cases] + [None], list(zip([c[0] for c in cases] + ["no subject given"], got)))
+
+    def test_r5_fix2_a6_an_identity_value_that_is_no_plain_string_names_no_identity(self) -> None:
+        # adversary-e658ad7c.json advisory A6, its input: the expected subject with legId @('hs-cell'): a one-element array unwrapped to a string and matched. RED on e658ad7c
+        p, sha = r5_receipt(self.tmp / "a6", '"lj92Prefetch":"' + R5_LINE + '"')
+        subj = R5_SUBJECT_PS.replace("legId = 'hs-cell'", "legId = @('hs-cell')")
+        got = module_json(VENUE_CHAIN, f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {subj}).receiptLj92 }}, "
+                                    f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS}).receiptLj92 }}")
+        self.assertEqual([g["v"] for g in got], [None, R5_LINE], got)
+
+    def test_r5_fix2_a4_timing_sweep_an_answer_past_the_read_budget_carries_no_reading(self) -> None:
+        # adversary-e658ad7c.json A4, its input: a verified receipt binding 27.430, NO result.json, and a stall after the missing-file answer (VenueTestPostBytesDelayMs) past the shared read
+        # budget (-ReadTimeoutSec): the unknown answer still carried the reading. TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1: the stall sweeps 0..2000 ms in 250 ms steps against a 1.0 s budget
+        # (9 points): at or under 250 ms the answer is inside the budget and carries the bound value; from 1250 ms it is past the budget and carries none. RED on e658ad7c (every point carried it)
+        p, sha = r5_receipt(self.tmp / "a4", '"lj92Prefetch":"' + R5_LINE + '"', result=False)
+        body = ("$vc = Get-Module VenueChain; foreach ($ms in 0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000) { & $vc { param($d) $script:VenueTestPostBytesDelayMs = $d } $ms; "
+                f"$h = Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS} -ReadTimeoutSec 1.0; "
+                "& $vc { $script:VenueTestPostBytesDelayMs = 0 }; [pscustomobject]@{ ms = $ms; state = [string]$h.state; lj = $h.receiptLj92 } }")
+        got = module_json(VENUE_CHAIN, body)
+        self.assertEqual(len(got), 9)
+        for g in got:
+            self.assertEqual(g["state"], "unknown", g)
+            if g["ms"] <= 250:
+                self.assertEqual(g["lj"], R5_LINE, g)
+            if g["ms"] >= 1250:
+                self.assertIsNone(g["lj"], g)
 
     def test_r5_fix1_a2_its_input_a_location_path_with_an_unclosed_parenthesis_names_no_identity_word(self) -> None:
         # adversary-a88bc688.json A2, its inputs verbatim: `(C:/build (id/platform/qt/MainWindow.cpp:7)` on the first marker, `(C:/build (session/...)` on the summary, conform and pace
