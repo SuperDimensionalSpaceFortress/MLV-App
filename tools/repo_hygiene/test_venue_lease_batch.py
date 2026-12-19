@@ -2392,6 +2392,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job",
                                 "why": self._r9_printable_oracle(v[0]) if isinstance(v[0], str) else v[0],
                                 "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **agent_published_fields(), **agent_opener_fields(tok),
+                                # r17 (forced by r16 pass 33 A2, adversary-09c35318.json: a current line carries its lease's label): the agent's one label
+                                "label": "quiet-lease mlv",
                                 "whyB64": agent_b64(v[0] if isinstance(v[0], str) else "")}) for k, v in cases.items()}
         # (from a file: the published fields make the inline literal longer than a command line)
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
@@ -2594,7 +2596,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertTrue(any(x != self._r5_other_job_oracle(w, tok, True) for w, x in zip(whys, want)), "the legacy half must differ from the published half somewhere")
         lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": self._r9_printable_oracle(w) if p else w,
                              "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0",
-                             **({**agent_published_fields(), **agent_opener_fields(tok), "whyB64": agent_b64(w)} if p else {})})
+                             # r17 (forced by r16 pass 33 A2, adversary-09c35318.json): a current line carries its lease's label
+                             **({**agent_published_fields(), **agent_opener_fields(tok), "label": "quiet-lease mlv", "whyB64": agent_b64(w)} if p else {})})
                  for w, p in zip(whys, modes)]
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
         lf.write_text(json.dumps(lines), encoding="ascii")
@@ -6450,10 +6453,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # and no reader in the runner reads a leaseBatch by member access (which enumerates a collection): every one goes through Get-AdmissionLeaseBatch
         src = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"\$\w+(?:\.\w+)*\.leaseBatch\b", src), [])
-        self.assertEqual(src.count("Get-AdmissionLeaseBatch $"), 5)
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-15247618.json A1) added a sixth caller, Test-LegLeaseStopWritten's lease-end untilEpoch read, which also
+        # hands it the leg RESULT ($Result): six callers, two of them on $Result (superseded pin, named in PR #1106's body)
+        self.assertEqual(src.count("Get-AdmissionLeaseBatch $"), 6)
         # r5 pass 3: every caller hands it the RESULT, never an admission already read (unrolled) out of it
         for call in ("Get-AdmissionLeaseBatch $Result)", "Get-AdmissionLeaseBatch $op.result", "Get-AdmissionLeaseBatch $jr.result)", "Get-AdmissionLeaseBatch $cr.result }", "Get-AdmissionLeaseBatch $null"):
-            self.assertEqual(src.count(call), 1, call)
+            self.assertEqual(src.count(call), 2 if call == "Get-AdmissionLeaseBatch $Result)" else 1, call)
 
     # ---------------------------------------------------------------- r4 (adversary r4 A1): the idle anchor is the agent job's end, not when this runner got round to it
     def test_lease_batch_idle_end_r4_adv_a1_the_idle_allowance_starts_before_the_opens_liveness_cleanup(self) -> None:
