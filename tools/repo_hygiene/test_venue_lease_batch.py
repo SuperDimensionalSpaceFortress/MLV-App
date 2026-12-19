@@ -594,7 +594,7 @@ if ($legJobSec -gt 0) { Start-Sleep -Seconds $legJobSec; $now = [DateTimeOffset]
 $legStarted = $(if ($env:FAKE_LEG_STARTED -eq 'null') { $null } else { $now.AddSeconds([int](Pick $env:FAKE_LEG_ENDED_AHEAD_SEC $k '0') - $legJobSec).ToString('o') })
 # r8 (adversary-cc9275e3.json A2): FAKE_LEG_STARTED=array publishes startedUtc inside a one-element array (no usable instant)
 if ($env:FAKE_LEG_STARTED -eq 'array') { $legStarted = @($legStarted) }
-$res = [ordered]@{ jobId = $jobId; exitCode = 0; startedUtc = $legStarted; endedUtc = $legEnded; admission = [ordered]@{ mode = 'lease'; label = $(if ($env:FAKE_LEG_LABEL) { [string]$env:FAKE_LEG_LABEL } else { 'clear' }); leaseBatch = [ordered]@{ token = $LeaseBatch; leaseId = $lid; seq = $k + 2; reused = $true; untilEpoch = $now.ToUnixTimeSeconds() + $remain } } }
+$res = [ordered]@{ jobId = $jobId; exitCode = 0; startedUtc = $legStarted; endedUtc = $legEnded; admission = [ordered]@{ mode = $(if ($env:FAKE_LEG_ADM_MODE) { [string]$env:FAKE_LEG_ADM_MODE } else { 'lease' }); label = $(if ($env:FAKE_LEG_LABEL) { [string]$env:FAKE_LEG_LABEL } else { 'clear' }); leaseBatch = [ordered]@{ token = $LeaseBatch; leaseId = $lid; seq = $k + 2; reused = $true; untilEpoch = $now.ToUnixTimeSeconds() + $remain } } }
 # the agent's renew record at the leg's end: okMaxGapSec from FAKE_LEG_GAPS (default 3 s; 'none' = no record)
 $gap = Pick $env:FAKE_LEG_GAPS $k '3'
 if ($gap -ne 'none') { $res.admission['leaseRenew'] = [ordered]@{ intervalSec = 60; ok = 5; okMaxGapSec = [double]$gap; staleSec = 120 } }
@@ -4933,6 +4933,109 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         am = re.search(r"\[ValidateRange\(([0-9]+), ([0-9]+)\)\]\s*\[int\]\$LeaseBatchIdleSec\b", agent)
         self.assertIsNotNone(am)
         self.assertIn(f"$val['bound'] -lt {am.group(1)} -or $val['bound'] -gt {am.group(2)}", RUNNER.read_text(encoding="utf-8"))
+
+    # ---------------------------------------------------------------- r16 pass 2: adversary-09c35318.json (pass 33) A1-A5
+    def test_foreign_job_admit_r16_adv33_a1_the_flag_refusal_prints_trimmed_streams(self) -> None:
+        # adversary-09c35318.json A1 (siblings 2450, 2177): Receive-HeavySlotCli hands back stdout.Trim() and stderr.Trim() (ultra-magnus-agent.ps1), so the refusal's
+        # out=[...] and err=[...] never begin or end with white space: "out=[ ] err=[]" (rc 0 or 1) is no writer's line, and the genuine line after it answers.
+        # Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated streams against the oracle: some split has trimmed streams and the writer's test refuses it
+        good = json.dumps({"state": "active", "label": "quiet-lease mlv", "pid": 4240, "slot": 1})
+        outs = {"empty": "", "sp": " ", "x": "x", "lsp_x": " x", "x_tsp": "x ", "nl_x": "\nx", "x_nl": "x\n", "good": good, "good_nl": good + "\n", "sp_good": " " + good}
+        errs = {"e0": "", "esp": " ", "ew": "w", "elsp": " w", "etnl": "w\n"}
+        rows: dict[str, str] = {}
+        want: dict[str, str | None] = {}
+        for rc in (0, 1):
+            for on, out in outs.items():
+                for en, err in errs.items():
+                    k = f"rc{rc}_{on}_{en}"
+                    tail = f"out=[{out}] err=[{err}]"
+                    why = f"pre-launch holder-lost: pre-launch lease renew rc={rc} did not return this lease's active flag (slot 1, pid 4240): {tail}"
+                    rows[k] = self._r16_ln("job-not-completed", why, slot=1, held="1:4240")
+                    ok = False
+                    for i in (j for j in range(len(tail)) if tail.startswith("] err=[", j)):
+                        so, se = tail[5:i], tail[i + 7:-1]
+                        if so == so.strip() and se == se.strip() and self._r16_flag_refused(rc, so):
+                            ok = True
+                    want[k] = "LEASE_AGENT_ENDED" if ok else None
+        self.assertEqual(self._r6_classes(rows), want)
+        self.assertIsNone(want["rc0_sp_e0"])
+        self.assertIsNone(want["rc1_sp_e0"])
+        self.assertEqual(want["rc1_empty_e0"], "LEASE_AGENT_ENDED")
+        oj = self._r16_ln("other-job", "job=foreign-a")
+        self.assertEqual(self._r12_scan_classes({"a1_input": [rows["rc0_sp_e0"], oj], "ok": [rows["rc1_x_ew"], oj]}), {"a1_input": "FOREIGN_JOB_IN_LEASE", "ok": "LEASE_AGENT_ENDED"})
+
+    def test_foreign_job_admit_r16_adv33_a2_a_current_line_carries_its_label_and_stop_fields(self) -> None:
+        # adversary-09c35318.json A2 (siblings 2492, 2177): Write-LeaseBatchReceipt writes label and the Stop-QuietLease pair (releaseRc, wrapperRc) in every line, and
+        # every Close-LeaseBatch / Close-LeaseBatchAfterRelease passes a stop, so a line of today's agent (the published fields) has a label and both stop texts. One with no
+        # label, or with both stop fields absent or null, is no writer's line: the genuine closed line after it answers. Controls: an older agent's line without them.
+        oj = ("other-job", "job=foreign-a")
+        rows = {
+            "a2_no_label": self._r16_ln(*oj, drop=("label",)),
+            "a2_no_stop": self._r16_ln(*oj, drop=("releaseRc", "wrapperRc")),
+            "a2_null_stop": self._r16_ln(*oj, releaseRc=None, wrapperRc=None),
+            "ok_a2_whole": self._r16_ln(*oj),
+            "ok_a2_legacy_no_label_no_stop": self._r16_ln(*oj, legacy=True, drop=("label", "releaseRc", "wrapperRc", "openedBy", "slot", "held")),
+        }
+        files = {k: [v, self._r16_genuine()] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in rows})
+
+    def test_foreign_job_admit_r16_adv33_a3_the_opener_is_a_gated_job_of_the_writing_agent(self) -> None:
+        # adversary-09c35318.json A3 (sibling 2177): only a GATED job reaches Open-LeaseBatch (a light or stage job takes the exempt branch, with no lease), so the opener
+        # is gated by the writing agent's own published patterns (Test-AgentGatedJobId). An exempt pattern that makes the opener light ("^lease-batch-open-") is no
+        # writer's line: the genuine closed line answers. Control: a narrowed exempt pattern that leaves the opener gated.
+        oj = ("other-job", "job=foreign-a")
+        rows = {
+            "a3_opener_light": self._r16_ln(*oj, gateExemptJobPatternB64=agent_b64("^lease-batch-open-")),
+            "ok_a3_opener_gated": self._r16_ln(*oj, gateExemptJobPatternB64=agent_b64("^venue-quiet-probe-")),
+        }
+        files = {k: [v, self._r16_genuine()] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), {"a3_opener_light": "LEASE_AGENT_ENDED", "ok_a3_opener_gated": "FOREIGN_JOB_IN_LEASE"})
+
+    def test_foreign_job_admit_r16_adv33_a4_an_idle_why_names_the_bound_this_lease_published(self) -> None:
+        # adversary-09c35318.json A4 (siblings 2177, 4260, 4281, 4334): the agent prints its own LeaseBatchIdleSec in the idle why, the same value it published in this
+        # lease's admission.leaseBatch.idleSec, which the runner reads at the open ($script:leaseIdleBoundSec). "no job for 11s > 10s" on a lease that published 300 is no
+        # writer's line: the genuine other-job line after it answers (and no idle churn is counted). With no bound read (none set), only the range is checked.
+        idle_bad = self._r16_ln("idle", "no job for 11s > 10s")
+        idle_ok = self._r16_ln("idle", "no job for 301s > 300s")
+        oj = self._r16_ln("other-job", "job=foreign-a")
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "files.json"
+        files = {"a4_input": [idle_bad, oj], "ok_a4_own_bound": [idle_ok, oj]}
+        lf.write_text(json.dumps(files), encoding="ascii")
+        out: dict[str, dict[str, str | None]] = {}
+        for bound in ("300", "$null"):
+            script = (
+                f"{ps_parse_source(RUNNER)}\n{self.R4_LOAD}{self.R6_LOAD}"
+                f"$files = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json\n"
+                f"$AgentShare = 'X:\\none'; $o = [ordered]@{{}}; $script:leaseIdleBoundSec = {bound}\n"
+                "foreach ($p in $files.PSObject.Properties) { $script:lines = @($p.Value | ForEach-Object { [string]$_ })\n"
+                "  function Read-VenueLeaseBatchReceipt { param($AgentShare, $Token, $LeaseId, [switch]$All) $rs = @(foreach ($x in $script:lines) { [pscustomobject]@{ record = ($x | ConvertFrom-Json); line = $x } });"
+                " [pscustomobject]@{ state = 'FOUND'; record = $rs[0].record; records = $rs; error = $null } }\n"
+                "  $ae = Get-LeaseAgentEnd '0123456789ab' 'L1'\n"
+                "  $o[$p.Name] = $(if ($null -eq $ae) { $null } else { Get-LeaseAgentEndClass $ae }) }\n"
+                "$o | ConvertTo-Json -Compress\n"
+            )
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out[bound] = json.loads(r.stdout)
+        self.assertEqual(out["300"], {"a4_input": "FOREIGN_JOB_IN_LEASE", "ok_a4_own_bound": "LEASE_IDLE_ENDED"})
+        self.assertEqual(out["$null"], {"a4_input": "LEASE_IDLE_ENDED", "ok_a4_own_bound": "LEASE_IDLE_ENDED"})
+        # the runner records the bound it read at the open, and forgets it at each batch's start
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("$script:leaseIdleBoundSec = $batchIdleSec", src)
+        self.assertIn("$script:leaseIdleBoundSec = $null", src)
+
+    def test_foreign_job_admit_r16_adv33_a5_a_leg_stop_sits_beside_a_batch_lease_admission(self) -> None:
+        # adversary-09c35318.json A5 (siblings 4238, 4259, 4283, 4336): the agent stops a job at its batch lease's bound only for a job admitted on that lease, and every
+        # batch admission (fresh or reused) is mode "lease", label "clear". A stop beside label "exempt-light" or mode "status" is no stop the agent writes: this lease's
+        # receipt types the end. Control: the writer's admission keeps LEASE_DEMOTED.
+        cases = [("a5_label_exempt", {"FAKE_LEG_LABEL": "exempt-light"}, "FOREIGN_JOB_IN_LEASE"), ("a5_mode_status", {"FAKE_LEG_ADM_MODE": "status"}, "FOREIGN_JOB_IN_LEASE"),
+                 ("ok_a5_writer", {}, "LEASE_DEMOTED")]
+        for name, extra, want in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", **extra)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
