@@ -44,6 +44,9 @@ public:
 signals:
     void addSelectedClipsRequested();
     void clipFilesDropped( const QStringList &paths );
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary cfa1c673 A6): Start queue asks the window, which holds it while the
+    // loaded clip's focus pixel map decision is open, then starts the queue
+    void startQueueRequested();
 
 protected:
     void dragEnterEvent( QDragEnterEvent *event ) override;

@@ -190,7 +190,7 @@ BatchPanel::BatchPanel( BatchManager *manager, QWidget *parent )
     } );
     connect( m_cancel, &QPushButton::clicked, this, [this]() { m_manager->cancelJob( currentJobId() ); } );
     connect( m_retry, &QPushButton::clicked, this, [this]() { m_manager->retryJob( currentJobId() ); } );
-    connect( m_startQueue, &QPushButton::clicked, m_manager, &BatchManager::startQueue );
+    connect( m_startQueue, &QPushButton::clicked, this, &BatchPanel::startQueueRequested );
     connect( m_pauseQueue, &QPushButton::clicked, m_manager, &BatchManager::pauseQueue );
     connect( m_cancelAll, &QPushButton::clicked, m_manager, &BatchManager::cancelAll );
     connect( m_clearFinished, &QPushButton::clicked, m_manager, &BatchManager::clearFinished );

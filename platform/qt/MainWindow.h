@@ -1227,6 +1227,13 @@ private:
     bool m_fpmUpdateFlowActive = false;
     // Bumped by retireFpmRequest() (every clip request, session clear, teardown); an older continuation is stale.
     quint64 m_fpmRequestSerial = 0;
+    // r2 (adversary cfa1c673 A3): a deferred reopen applying an installed map is scheduled for this request serial.
+    bool m_fpmReopenScheduled = false;
+    quint64 m_fpmReopenSerial = 0;
+    // r2 (adversary cfa1c673 A4): the clip path the current request decides for, and the clips whose request was retired
+    // before its decision (an export opens them again so the check runs first).
+    QString m_fpmRequestClipPath;
+    QSet<QString> m_fpmUndecidedClips;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
@@ -2823,6 +2830,7 @@ private:
     void runFpmReopen( int row, quint64 requestSerial );
     bool fpmRequestPending( void ) const;
     bool fpmRequestBlocksExport( void );
+    void settleFpmRequest( void );
     bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );

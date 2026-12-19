@@ -386,7 +386,9 @@ TEST(FpmDialogWiring, ClipManagerIsCancelledOnlyByRetireWhichClosesTheDialogFirs
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_pFpmManager->cancel()"))));
     const QStringList retire = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::retireFpmRequest()")));
     const QStringList expected = {
-        QStringLiteral("void MainWindow::retireFpmRequest()"), QStringLiteral("{"), QStringLiteral("++m_fpmRequestSerial;"),
+        QStringLiteral("void MainWindow::retireFpmRequest()"), QStringLiteral("{"),
+        QStringLiteral("if( fpmRequestPending() && !m_fpmRequestClipPath.isEmpty() ) m_fpmUndecidedClips.insert( m_fpmRequestClipPath );"),
+        QStringLiteral("m_fpmRequestClipPath.clear();"), QStringLiteral("++m_fpmRequestSerial;"),
         QStringLiteral("closeFpmStatusDialog();"), QStringLiteral("if( m_pFpmPrompt ) m_pFpmPrompt->reject();"),
         QStringLiteral("if( !m_pFpmManager ) return;"),
         QStringLiteral("m_pFpmManager->cancel();"), QStringLiteral("m_pFpmManager->disconnect( this );") };
@@ -819,9 +821,11 @@ TEST(FpmDialogWiring, ExportWaitsForAnOpenFpmDecision)
 {
     const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QStringList pending = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmRequestPending(")));
-    ASSERT_EQ(3, static_cast<int>(pending.size()));
-    ASSERT_EQ(std::string("return ( m_pFpmManager && m_pFpmManager->isOperationInProgress() ) || m_pFpmPrompt || m_pFpmStatusDialog;"),
+    ASSERT_EQ(4, static_cast<int>(pending.size()));
+    ASSERT_EQ(std::string("return ( m_pFpmManager && m_pFpmManager->isOperationInProgress() ) || m_pFpmPrompt || m_pFpmStatusDialog"),
               pending[2].toStdString());
+    // adversary cfa1c673 A3: the request's deferred reopen (the installed map not applied yet) is still pending
+    ASSERT_EQ(std::string("|| ( m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial );"), pending[3].toStdString());
     const QStringList blocks = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmRequestBlocksExport(")));
     ASSERT_TRUE(blocks.size() > 4);
     ASSERT_EQ(std::string("if( !fpmRequestPending() ) return false;"), blocks[2].toStdString());
@@ -849,6 +853,7 @@ TEST(FpmDialogWiring, ExportWaitsForAnOpenFpmDecision)
         QStringLiteral("if( fpmRequestBlocksExport() )"), QStringLiteral("{"),
         QStringLiteral("qDeleteAll( m_exportQueue );"), QStringLiteral("m_exportQueue.clear();"),
         QStringLiteral("m_exportPendingDynamicTrims.clear();"), QStringLiteral("m_pStatusDialog->close();"),
+        QStringLiteral("m_pSelectionModel->select( selectionBeforeExport, QItemSelectionModel::ClearAndSelect );"),
         QStringLiteral("return;"), QStringLiteral("}") };
     ASSERT_TRUE(endBlock.size() > endExpected.size());
     ASSERT_EQ(endExpected.join(QLatin1Char('\n')).toStdString(), endBlock.mid(0, endExpected.size()).join(QLatin1Char('\n')).toStdString());
@@ -860,6 +865,74 @@ TEST(FpmDialogWiring, ExportWaitsForAnOpenFpmDecision)
     const QString header = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("bool fpmRequestPending( void ) const;")));
     ASSERT_TRUE(header.contains(QStringLiteral("bool fpmRequestBlocksExport( void );")));
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary cfa1c673 A1, A3, A5): showFileInEditor reports the open's own code, so
+// runFpmReopen sees a busy prep task's refusal; a scheduled reopen is pending for its request until its callback runs;
+// the update flow fails exactly when the manager says so (installed != expected, expected grown at a turn, or an error).
+TEST(FpmDialogWiring, ReopenSeesTheOpenCodeAndUpdateSuccessIsTheManagersVerdict)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString show = fpmFunctionBody(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"));
+    const int reopenOld = show.indexOf(QStringLiteral("if( plan.reopenOld ) showFileInEditor( oldActive );"));
+    ASSERT_TRUE(reopenOld > 0);
+    const QStringList afterFailure = fpmCodeLines(show.mid(reopenOld));
+    ASSERT_TRUE(afterFailure.size() > 2);
+    ASSERT_EQ(std::string("return openResult;"), afterFailure[1].toStdString());
+    ASSERT_FALSE(show.mid(reopenOld).contains(QStringLiteral("return 1;")));
+
+    const QStringList reopen = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::scheduleFpmReopen(")));
+    ASSERT_TRUE(reopen.size() > 6);
+    ASSERT_EQ(std::string("m_fpmReopenScheduled = true;"), reopen[2].toStdString());
+    ASSERT_EQ(std::string("m_fpmReopenSerial = requestSerial;"), reopen[3].toStdString());
+    ASSERT_EQ(std::string("if( m_fpmReopenSerial == requestSerial ) m_fpmReopenScheduled = false;"), reopen[6].toStdString());
+
+    const QString update = fpmFunctionBody(source, QStringLiteral("void MainWindow::checkFocusPixelUpdate()"));
+    ASSERT_TRUE(update.contains(QStringLiteral("[this, status](int, int, bool ok) {")));
+    ASSERT_FALSE(update.contains(QStringLiteral("installed != updateFpm")));
+    const int installedAt = update.indexOf(QStringLiteral("&FocusPixelMapManager::updatesInstalled"));
+    ASSERT_TRUE(installedAt > 0);
+    ASSERT_TRUE(update.indexOf(QStringLiteral("if( !ok )"), installedAt) > installedAt);
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary cfa1c673 A2, A4, A6): a request decides for the loaded clip; retired
+// while pending it leaves the clip undecided, and an export opens that clip again (so its check holds the export) until
+// a decision or a present map settles it. A refused export restores the user's selection, and the batch dock's Start
+// queue goes through the same gate.
+TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
+    const int startAt = body.indexOf(QStringLiteral("m_fpmRequestClipPath = m_loadedClipFileName;"));
+    ASSERT_TRUE(startAt > body.indexOf(QStringLiteral("m_pFpmManager->isDownloaded( targetMlv )")));
+    ASSERT_TRUE(startAt < body.indexOf(QStringLiteral("m_pFpmManager->checkMapAvailabilityAsync( targetMlv );")));
+    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("m_fpmUndecidedClips.remove( m_loadedClipFileName );"))));
+    ASSERT_EQ(4, static_cast<int>(body.count(QStringLiteral("settleFpmRequest();"))));
+    const QStringList settle = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::settleFpmRequest(")));
+    const QStringList settleExpected = {
+        QStringLiteral("void MainWindow::settleFpmRequest( void )"), QStringLiteral("{"),
+        QStringLiteral("if( !m_fpmRequestClipPath.isEmpty() ) m_fpmUndecidedClips.remove( m_fpmRequestClipPath );"),
+        QStringLiteral("m_fpmRequestClipPath.clear();") };
+    ASSERT_EQ(settleExpected.join(QLatin1Char('\n')).toStdString(), settle.join(QLatin1Char('\n')).toStdString());
+
+    const QString add = fpmFunctionBody(source, QStringLiteral("bool MainWindow::addClipToExportQueue("));
+    ASSERT_TRUE(add.contains(QStringLiteral("const bool rowFpmUndecided = m_fpmUndecidedClips.contains( GET_CLIP( row )->getPath() );")));
+    const int reopenGate = add.indexOf(QStringLiteral("if( rowWasNeverLoaded || rowFpmUndecided )"));
+    ASSERT_TRUE(reopenGate > 0);
+    ASSERT_TRUE(reopenGate < add.indexOf(QStringLiteral("if( showFileInEditor( row ) ) return false;")));
+
+    const QString exportBody = fpmFunctionBody(source, QStringLiteral("void MainWindow::on_actionExport_triggered()"));
+    const int saved = exportBody.indexOf(QStringLiteral("const QItemSelection selectionBeforeExport = m_pSelectionModel->selection();"));
+    ASSERT_TRUE(saved > exportBody.indexOf(QStringLiteral("if( fpmRequestBlocksExport() ) return;")));
+    ASSERT_TRUE(saved < exportBody.indexOf(QStringLiteral("addClipToExportQueue(")));
+
+    const QString panel = fpmReadRepoFile(QStringLiteral("platform/qt/BatchPanel.cpp"));
+    ASSERT_TRUE(panel.contains(QStringLiteral("connect( m_startQueue, &QPushButton::clicked, this, &BatchPanel::startQueueRequested );")));
+    ASSERT_FALSE(panel.contains(QStringLiteral("&BatchManager::startQueue")));
+    const QString batch = fpmFunctionBody(source, QStringLiteral("void MainWindow::showBatchQueue("));
+    const int gate = batch.indexOf(QStringLiteral("if( fpmRequestBlocksExport() ) return;"));
+    ASSERT_TRUE(gate > batch.indexOf(QStringLiteral("&BatchPanel::startQueueRequested")));
+    ASSERT_TRUE(gate < batch.indexOf(QStringLiteral("m_pBatchManager->startQueue();")));
 }
 
 #include "test_focus_pixel_map_async.moc"
