@@ -4668,7 +4668,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         deadline (45 s ahead: the offer's own floor excludes it; 600 s: it does not) and the spec's path (ordinary, or <ClaimDir>\\ultra-magnus.claim.json). Oracle: the claim
         path is a chain output iff P and C; the offer is DEADLINE_NEAR at 45 s, RAN at 600 s iff P and C, else NOT_CENSUSED; ultra-magnus starts only on RAN."""
         p_anchor = "$suppRoom = ($null -eq $suppRoomCommand -or [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
-        c_anchor = "-and $null -ne $suppRoomCommand -and\n        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
+        c_anchor = ("-and $null -ne $suppRoomCommand -and\n        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc "
+                    "([DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $gBound) + 2.0))))")   # (r14 pass 29 A2: the census sample, judged at the pass's answer)
         spec_text = self.specs[0].read_text(encoding="utf-8")
         for i, (p, c, ahead, at_claim_path) in enumerate(itertools.product((True, False), (True, False), (45, 600), (False, True))):
             with self.subTest(plan_room=p, census_room=c, deadline_ahead=ahead, at_claim=at_claim_path):
@@ -4698,6 +4699,125 @@ $out | ConvertTo-Json -Compress -Depth 3
                 want = ("SKIPPED", "DEADLINE_NEAR") if ahead == 45 else (("RAN", None) if listed else ("SKIPPED", "NOT_CENSUSED"))
                 self.assertEqual([(s["status"], s.get("reason")) for s in sup], [want], sup)
                 self.assertEqual("ultra-magnus" in [v for _, v, _ in self.starts()], want[0] == "RAN", out)
+
+    def test_r14_p29_a1_the_census_names_each_entry_by_a_parse_no_caller_can_alias(self) -> None:
+        """r14 (adversary pass 29 A1 on 2dc020a0): the census named each entry's sheet and strip (its legId and backend) by parsing the planned text with ConvertFrom-Json BY
+        NAME, so a caller's alias answered the census while the proved offer helper (a cmdlet object) and the child read the bytes themselves: a proxy that forwards
+        normally and, only for this legId and calls without -NoEnumerate, reads backends ['cuda'] made the census list sheet-sp-a-ultra-magnus-cuda-... while the offer was
+        judged (and the leg runs) on cpu, so a spec hard-linked at sheet-sp-a-ultra-magnus-cpu-cinematic.png passed the identity pass and the leg force-copies onto it.
+        The census now parses with a ConvertFrom-Json cmdlet OBJECT and -NoEnumerate (the leg's own read), takes the planned text through the script's function object,
+        and runs no pipeline cmdlet (ForEach-Object, Where-Object, Sort-Object, Select-Object) by name. The adversary's input (no -Backend, -SheetCopyDir, that link), the
+        qualified alias spelling, a Get-PlanSpecText alias answering the same tampered text, and no alias (control): each refuses LEG_SPEC_IS_CHAIN_OUTPUT (exit 2) before
+        any leg starts, and no alias is ever consulted."""
+        spa = self.specs[0]
+        cfj_type = "[System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility').GetType('Microsoft.PowerShell.Commands.ConvertFromJsonCommand', $true)"
+        cfj = ("function global:Get-P29Alias { [CmdletBinding()] param([Parameter(ValueFromPipeline)][AllowEmptyString()][string]$InputObject, [switch]$NoEnumerate, "
+               "[switch]$AsHashtable, [int]$Depth = 1024, [string]$DateKind) begin { $buf = [System.Collections.Generic.List[string]]::new() } process { $buf.Add($InputObject) } "
+               f"end {{ $c = [System.Management.Automation.CmdletInfo]::new('ConvertFrom-Json', {cfj_type}); "
+               "$a = @{ InputObject = ($buf -join [char]10); Depth = $Depth }; if ($NoEnumerate) { $a.NoEnumerate = $true }; if ($AsHashtable) { $a.AsHashtable = $true }; "
+               "if ($DateKind) { $a.DateKind = $DateKind }; $o = & $c @a; "
+               "if (-not $NoEnumerate -and $null -ne $o -and $o -is [pscustomobject] -and [string]$o.legId -ceq 'sp-a') { $global:p20n++; $o.backends = @('cuda'); "
+               "if ($null -ne $o.criteria) { $o.criteria.supplementary = [pscustomobject]@{} } }; $o } }")
+        txt = ("function global:Get-P29Alias { param([byte[]]$Bytes) $t = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.Encoding]::UTF8, $true).ReadToEnd(); "
+               "if ($t.Contains('\"legId\": \"sp-a\"')) { $global:p20n++; $t = $t.Replace('\"backends\": [\"cpu\"]', '\"backends\": [\"cuda\"]') }; $t }")
+        self.assertIn('"legId": "sp-a"', spa.read_text(encoding="utf-8"))
+        self.assertIn('"backends": ["cpu"]', spa.read_text(encoding="utf-8"))
+        rows = (("ConvertFrom-Json", cfj), ("Microsoft.PowerShell.Utility\\ConvertFrom-Json", cfj), ("Get-PlanSpecText", txt), ("", ""))
+        for i, (alias, fn) in enumerate(rows):
+            with self.subTest(alias=alias or "none"):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                d = self.case / f"p29a1-{i}"
+                (d / "sheets").mkdir(parents=True)
+                os.link(spa, d / "sheets" / "sheet-sp-a-ultra-magnus-cpu-cinematic.png")
+                prelude = f"{fn}\nSet-Alias -Name '{alias}' -Value Get-P29Alias -Scope Global\n" if alias else ""
+                r = self._p20_inproc(RUNNER, [spa], prelude, "-SheetCopyDir", str(d / "sheets"), rd=d / "lane")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=2", "CALLS=0"], out)
+                self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, out)
+                self.assertEqual(self.starts(), [], "no leg starts on a refused plan")
+        chain = RUNNER.read_text(encoding="utf-8")
+        census = chain[chain.index("    $suppAnyEligible = $false\n"):chain.index("    $og = Get-VenueChainOutputRefusal ")]
+        plan_id = chain[chain.index("        $specText = "):chain.index("        if ($legId -cnotmatch ")]
+        for name, body in (("census", census), ("plan legId", plan_id)):
+            code = "\n".join(l.split("#", 1)[0] for l in body.splitlines())
+            for cmd in ("ConvertFrom-Json", "ForEach-Object", "Where-Object", "Sort-Object", "Select-Object", "Get-PlanSpecText", "| %", "| ?"):
+                with self.subTest(site=name, by_name=cmd):
+                    self.assertNotIn(cmd, code)
+
+    def test_r14_p29_a2_the_census_floor_holds_when_the_identity_pass_answers(self) -> None:
+        """r14 (adversary pass 29 A2 on 2dc020a0; pass 28 A2 on 800dc433): the census sampled the offer's admission floor BEFORE output path discovery and the file
+        identity pass, so a sample with 60.05 s left listed ultra-magnus's claim, the pass began with 59.8 s left, found the judged spec at that path and ended the chain
+        exit 2, although every offer after the census was DEADLINE_NEAR. The sample is now taken after the pass's bound ($gBound) is known, right before the pass, and
+        judged at now + max(0, $gBound) + 2 s: an ultra-magnus output is listed only when an offer still clears the floor when the pass answers (it is bounded by $gBound,
+        plus the 2 s reserve the bound already keeps).
+        (1) TIMING SWEEP (fake clock, never a sleep): the chain's own census expression, read from the runner and never re-typed, with its clock replaced by a fixed
+        instant, over remaining time r at the sample from -5 s to 125 s in 0.25 s steps (plus the points either side of 60, 62 and 92 s) x the pass bound g in
+        {-5, 0, 0.25, 1, 2, 10, 29.75, 30} s. Oracle (fractions.Fraction): listed == floor(r - max(0, g) - 2) >= 60, and so for every pass duration d in [0, max(0, g) + 2]
+        in 0.25 s steps a listed output has floor(r - d) >= 60 (SAFETY), and r >= 60 + max(0, g) + 2 is always listed (LIVENESS).
+        (2) The chain: the eligible spec at <ClaimDir>\\ultra-magnus.claim.json with -DeadlineUtc 80 s ahead (r < 92 at the census, so not listed: the Bachelor leg runs
+        and the offer is one final NOT_CENSUSED skip, the spec intact) and 600 s ahead (control: listed, exit 2 LEG_SPEC_IS_CHAIN_OUTPUT)."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        start = chain.index("    $suppPossible = ($suppEnabled")
+        expr = chain[start:chain.index("\n", chain.index("[bool](& $suppRoomCommand", start))].strip()
+        self.assertEqual(expr.count("[DateTime]::UtcNow"), 1, expr)
+        expr = expr.replace("[DateTime]::UtcNow", "$fakeNow")
+        rs = sorted(set([Fraction(k, 4) for k in range(-20, 501)] + [Fraction(n * 1000 + s, 1000) for n in (60, 62, 92) for s in (-50, -1, 0, 1, 50)]))
+        gs = [Fraction(-5), Fraction(0), Fraction(1, 4), Fraction(1), Fraction(2), Fraction(10), Fraction(119, 4), Fraction(30)]
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking",
+                 "$suppRoomCommand = & (Get-Module VenueChain) { ${function:Test-VenueSupplementaryRoom} }",
+                 "$suppEnabled = $true; $suppAnyEligible = $true",
+                 "$deadline = [datetime]::SpecifyKind([datetime]'2026-12-18T12:00:00', 'Utc')"]
+        points = []
+        for g in gs:
+            for r in rs:
+                ticks = r * 10_000_000
+                self.assertEqual(ticks.denominator, 1)
+                points.append((r, g))
+                lines.append(f"$gBound = [double]{float(g)!r}; $fakeNow = $deadline.AddTicks({-int(ticks)}); {expr}; [string]$suppPossible")
+        got = self._pwsh_script("p29a2-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(points))
+        bad = []
+        for (r, g), listed in zip(points, got):
+            gp = max(Fraction(0), g)
+            want = (r - gp - 2).__floor__() >= 60
+            if listed != str(want):
+                bad.append(("oracle", float(r), float(g), listed))
+            if listed == "True":
+                d = Fraction(0)
+                while d <= gp + 2:
+                    if (r - d).__floor__() < 60:
+                        bad.append(("safety", float(r), float(g), float(d)))
+                        break
+                    d += Fraction(1, 4)
+            if r >= 60 + gp + 2 and listed != "True":
+                bad.append(("liveness", float(r), float(g), listed))
+        self.assertEqual(bad[:20], [], f"{len(bad)} of {len(points)} points")
+        self.assertTrue(any(v == "True" for v in got) and any(v == "False" for v in got))
+        self.assertLess(chain.index("    $gBound = Get-VenueLegSpecReadBoundSec "), start, "the census sample follows the pass bound")
+        self.assertLess(start, chain.index("    $og = Get-VenueChainOutputRefusal "), "the census sample precedes the pass")
+        spec_text = self.specs[0].read_text(encoding="utf-8")
+        for i, (ahead, listed) in enumerate(((80, False), (600, True))):
+            with self.subTest(deadline_ahead=ahead):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                self.claims.mkdir(parents=True, exist_ok=True)
+                spec = self.claims / "ultra-magnus.claim.json"
+                spec.write_text(spec_text, encoding="utf-8")
+                args = self.chain_args(self.case / f"lane-P29A2-{i}", [spec], "-Backend", "cpu", "-SupplementaryHeldSec", "0", deadline_sec=ahead)
+                r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertEqual("LEG_SPEC_IS_CHAIN_OUTPUT" in (r.stdout + r.stderr), listed, out)
+                self.assertEqual(spec.read_text(encoding="utf-8"), spec_text, "the judged spec at the ultra-magnus claim path was replaced or deleted")
+                spec.unlink()
+                if listed:
+                    self.assertEqual(r.returncode, 2, out)
+                    self.assertEqual(self.starts(), [], out)
+                    continue
+                self.assertEqual(r.returncode, 0, out)
+                self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

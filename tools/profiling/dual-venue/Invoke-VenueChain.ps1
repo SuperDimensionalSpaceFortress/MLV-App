@@ -240,6 +240,10 @@ $here = $PSScriptRoot
 # name, which a caller's alias answered the same way; it is a CmdletInfo object invoked as an object)
 $vcImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
 & $vcImportModule ([IO.Path]::Combine($here, 'VenueChain.psm1')) -Force -DisableNameChecking
+# r14 (adversary pass 29 A1 on 2dc020a0): the parser the plan's legId and the output census read each planned text with, a cmdlet OBJECT (no command lookup, so no caller's
+# alias of ConvertFrom-Json answers the census while the proved offer helper and the child read the bytes themselves). Its type lives in an assembly pwsh loads lazily,
+# so the assembly is loaded by its name first (VenueChain.psm1 r12).
+$vcConvertFromJson = [System.Management.Automation.CmdletInfo]::new('ConvertFrom-Json', [System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility').GetType('Microsoft.PowerShell.Commands.ConvertFromJsonCommand', $true))
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
 # the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
 # of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
@@ -386,6 +390,9 @@ function Get-PlanSpecText([byte[]]$Bytes) {
     # decoded BOM-detected, as File.ReadAllText does (the text the legId and the planned leg type are read from)
     try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$Bytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
 }
+# r14 (adversary pass 29 A1 sweep): the planned text the offer decision AND the census read is decoded by this script's function OBJECT, never by name (a caller's alias
+# of Get-PlanSpecText outranks the function and answered both with text the child never reads)
+$planSpecTextFn = ${function:Get-PlanSpecText}
 function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecText, [string]$LegBackend, [string]$PlannedSha) {
     # EFVLS r3 A8 / r1 A2: the refusals Invoke-VenueLeg throws before it generates or submits anything, judged on THESE bytes by the predicate the lease batch calls
     # (Get-VenueLegSpecRefusal), so a spec the leg refuses costs no probe, claim or queue place. The strict legType read is this plan's own (Get-VenuePlannedLegType).
@@ -420,7 +427,7 @@ if ($LegSet) {
         if ($eRead.state -ceq 'OK') {
             $eSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$eRead.bytes)
             if ($eSha -cne [string]$e.specSha256) { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $eSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no probe or claim is taken on bytes the planner did not judge" }
-            $eText = Get-PlanSpecText ([byte[]]$eRead.bytes)
+            $eText = & $planSpecTextFn ([byte[]]$eRead.bytes)
             Assert-PlanSpecRunnable ([string]$e.specPath) ([byte[]]$eRead.bytes) $eText ([string]$e.backend) ([string]$e.specSha256)
         } else { $planDeadlineHit = $true }
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
@@ -448,8 +455,8 @@ if ($LegSet) {
         $specBytes = [byte[]]::new(0)
         if ($specJudged) { $specBytes = [byte[]]$specRead.bytes }
         $specSha256 = $(if ($specJudged) { Get-VenueLegSpecSha256 -Bytes $specBytes } else { '' })
-        $specText = Get-PlanSpecText $specBytes
-        $legId = try { [string](($specText | ConvertFrom-Json).legId) } catch { '' }
+        $specText = & $planSpecTextFn $specBytes
+        $legId = try { [string]((& $vcConvertFromJson -InputObject $specText -NoEnumerate -ErrorAction Stop).legId) } catch { '' }   # (r14 pass 29 A1: the cmdlet object)
         if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$') { $legId = [IO.Path]::GetFileNameWithoutExtension($path) }
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
         # EFVLS r3 A8 / r1 A2: the leg's own refusals on these bytes, before CHAIN_START, a probe or a claim
@@ -519,8 +526,8 @@ foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD.eligible = ($null -eq $sdD.err -and -not $sdD.why)
     $suppDecision[[string]$sdE.name] = $sdD
 }
+$suppPossible = $false   # (r13: read by every offer; set by the census below. r14: above $chainLogSafe, whose two lines are a mutation anchor of test_r3_adv_a1_...)
 $chainLogSafe = $false
-$suppPossible = $false   # (r13: read by every offer; set by the census below)
 if (-not $planDeadlineHit) {
     $guardSpecs = [System.Collections.Generic.List[string]]::new()
     $guardSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -532,14 +539,11 @@ if (-not $planDeadlineHit) {
     # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
     $suppAnyEligible = $false
+    $legAlts = [System.Collections.Generic.List[object]]::new()   # (r14 pass 29 A1/A2: each listed entry's ids, backend and decision; its venues are settled at the pass)
     foreach ($sdV in $suppDecision.Values) { if ($sdV.eligible) { $suppAnyEligible = $true } }   # (r10 pass 22 A3: the judged entries; an unjudged plan has none)
-    # r13 (adversary pass 27 A3 on acaa53cd): the floor is judged again HERE, at the census: the planning sample came before the decision work, so a census that ran with
-    # 59 s left still listed ultra-magnus's claim off a 60 s answer. An eligible entry the census leaves out is never launched (Invoke-SupplementaryCore: NOT_CENSUSED).
-    # (r13: and the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
-    # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
-    $suppPossible = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
-        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
-    if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    # r13 (adversary pass 27 A3 on acaa53cd): the floor is judged again at the census ($suppPossible, sampled just before the identity pass below): the planning sample came
+    # before the decision work, so a census that ran with 59 s left still listed ultra-magnus's claim off a 60 s answer. An eligible entry the census leaves out is never
+    # launched (Invoke-SupplementaryCore: NOT_CENSUSED).
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
     # r2 adversary pass 2 A2: the sheet folder's names are the look sheet AND the visual strip (strip-<legId>-...png) of THIS plan's legs; a directory at such a name counts with
@@ -561,9 +565,12 @@ if (-not $planDeadlineHit) {
         # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the
         # chain's name rule refuses, such as _fx, plans under the file name), so both ids are this plan's outputs. A legId that is not one plain leaf (a separator, a drive colon,
         # '.' or '..') puts the copy outside this folder's listing, where no census can see it: that plan is refused.
-        $specLegIds = @($plan | ForEach-Object { $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }; if ($null -ne $j) { "$($j.legId)" } })
-        $badLeaf = @($specLegIds | Where-Object { $_ -match '[\\/:]' -or $_ -ceq '.' -or $_ -ceq '..' }) | Select-Object -First 1
-        if ($null -ne $badLeaf) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$badLeaf' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($plan | ForEach-Object { [IO.Path]::GetFileName([string]$_.spec) } | Sort-Object -Unique) -join ', ')); no probe or claim is taken" }
+        # r14 (adversary pass 29 A1 on 2dc020a0): each entry's spec legId and backend are read from its planned text by the cmdlet OBJECT $vcConvertFromJson with -NoEnumerate
+        # (Invoke-VenueLeg.ps1 reads the spec with -NoEnumerate and runs its first listed backend), never ConvertFrom-Json by name: a caller's alias answered the census with
+        # backends ['cuda'] while the proved offer helper and the child read cpu, so the census listed sheet-<legId>-ultra-magnus-cuda-... and missed the cpu sheet the leg
+        # force-copies. Nor does the census run a pipeline cmdlet by name (ForEach-Object, Where-Object, Sort-Object, Select-Object): every walk below is a foreach loop.
+        $planLeaves = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($pe in $plan) { [void]$planLeaves.Add([IO.Path]::GetFileName([string]$pe.spec)) }
         # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
         # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png
         # (Invoke-VenueLeg.ps1), the venue being this chain's (or ultra-magnus when a supplementary leg is possible).
@@ -572,22 +579,40 @@ if (-not $planDeadlineHit) {
         # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
         # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A1 on a08e84db): ultra-magnus is a venue of an entry's names only when THAT entry can be offered there (the same
         # Get-VenueSupplementarySpecSkip as $suppPossible); one eligible entry no longer lists ultra-magnus sheets and strips for every other entry, which never writes them.
-        $legAlts = @($plan | ForEach-Object {
-            $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
-            $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
-            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            $entrySupp = ($suppPossible -and [bool]$suppDecision[[string]$_.name].eligible)
-            $venueAlt = (@($Venue) + $(if ($entrySupp) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
-            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); venues = $venueAlt } }
-        })
-        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $_.venues + ')-' + $_.be }) -join '|'
-        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $_.venues + ')-' + $_.be }) -join '|'
-        if ($legAlts.Count -gt 0) {
-            $topDirs += $sheetFs
-            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        # (r14 pass 29 A2: the venue of each entry's names is settled below, once the floor is sampled at the pass; here each entry keeps its ids, backend and decision)
+        foreach ($pe in $plan) {
+            $j = try { & $vcConvertFromJson -InputObject ([string]$pe.specText) -NoEnumerate -ErrorAction Stop } catch { $null }
+            $specLegId = $(if ($null -ne $j) { "$($j.legId)" } else { '' })
+            if ($specLegId -match '[\\/:]' -or $specLegId -ceq '.' -or $specLegId -ceq '..') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$specLegId' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($planLeaves) -join ', ')); no probe or claim is taken" }
+            $ids = [System.Collections.Generic.List[string]]::new()
+            $idSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($id in @([string]$pe.legId, $specLegId)) { if ($id -and $idSeen.Add($id)) { $ids.Add([regex]::Escape($id)) } }
+            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$pe.backend)) { [string]$pe.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
+            $peD = $suppDecision[[string]$pe.name]
+            if ($ids.Count -gt 0) { $legAlts.Add([pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); eligible = ($null -ne $peD -and [bool]$peD.eligible) }) }
         }
     }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+    # r14 (adversary pass 29 A2 on 2dc020a0, pass 28 A2 on 800dc433): the census's floor sample was taken BEFORE output path discovery and the identity pass, so a sample
+    # with 60.05 s left listed ultra-magnus's claim, the pass began with 59.8 s left, found the judged spec there and ended the chain exit 2, although every offer after the
+    # census was DEADLINE_NEAR. It is now taken HERE, the last step before the pass, and judged at now + the pass's bound + 2 s (the reserve the bound keeps): an ultra-magnus
+    # output is listed only when an offer still clears the floor when the pass answers. (A wall clock is no help: the floor is the module's one rule, judged at that instant.)
+    # (r13: the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
+    # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
+    $suppPossible = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
+        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $gBound) + 2.0))))
+    if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    if ($legAlts.Count -gt 0) {
+        $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
+        foreach ($la in $legAlts) {
+            $venueAlt = [regex]::Escape([string]$Venue) + $(if ($suppPossible -and $la.eligible) { '|' + [regex]::Escape('ultra-magnus') } else { '' })
+            $sheetParts.Add('(?:' + $la.ids + ')-(?:' + $venueAlt + ')-' + $la.be)
+            $stripParts.Add('(?:' + $la.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $la.be)
+        }
+        $sheetAlt = $sheetParts -join '|'; $stripAlt = $stripParts -join '|'
+        $topDirs += $sheetFs
+        $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+    }
     $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
         -OutputTopPatterns $topPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
         -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
