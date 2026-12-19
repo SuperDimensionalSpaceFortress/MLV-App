@@ -410,6 +410,7 @@ TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
     ASSERT_EQ(21144, validZeroDst[4]);
     // Sample 0 on a high-gain row is preserved as 0, matching kSrcPromoteMatch (`if (p != 0)`).
     ASSERT_EQ(0, validZeroDst[2]);
+    ASSERT_EQ(0, validZeroDst[5]);
 }
 
 TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)

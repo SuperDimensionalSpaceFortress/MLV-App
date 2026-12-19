@@ -737,7 +737,7 @@ def assess(plan, folder, read_only=False):
             if summary.get('reason') == 'AGENT_BUSY' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 20):
                 return 'reconcile', 'unexpected AGENT_BUSY exit code'
-            if summary.get('reason') == 'NO_MEASUREMENT' and 'exitCode' in summary and (
+            if summary.get('reason') == 'NO_MEASUREMENT' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
@@ -745,8 +745,7 @@ def assess(plan, folder, read_only=False):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
         if summary['reason'] == 'NO_MEASUREMENT':
-            if 'exitCode' in summary and (
-                    not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
+            if not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0:
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'

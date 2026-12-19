@@ -152,9 +152,9 @@ $stampDirtyOk = ($stampDirty -eq [int]$dirty)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
 elseif (-not $stampDirtyOk) { Write-Host "FAIL: provenance stamp dirty=$stampDirty != release dirty=$([int]$dirty)" -ForegroundColor Red }
-# adversary 0c125ea4 A4: a dirty-bit mismatch (app) and any oracle stamp mismatch fail closed HERE,
-# before the package lock, the prior-manifest retirement or any copy into the package.
-if ($stamp.Success -and $shaOk -and -not $stampDirtyOk) { exit 6 }
+# adversary 0c125ea4 A4 & 6f597941 A6: fail closed BEFORE package lock, prior-manifest retirement or copy
+# whenever the app stamp is missing, wrong SHA, or wrong dirty bit.
+if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }
 if ($builtOracleExe) {
     $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
     $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
@@ -314,33 +314,43 @@ public static class MLVBuildReleaseFinalPath {
                 suffix.Insert(0, Path.GetFileName(cur));
                 cur = parent;
             }
-            if (!string.IsNullOrEmpty(cur)) {
+            // adversary 6f597941 A2: if a previously existing target disappears or is moved aside between
+            // the existence check and resolution, re-walk up to the still-existing ancestor so alias and
+            // direct callers hash the exact same canonical path.
+            while (!string.IsNullOrEmpty(cur)) {
                 if (expired()) return null;
                 bool exists = Directory.Exists(cur);
                 if (!exists) {
                     if (expired()) return null;
                     exists = File.Exists(cur);
                 }
-                if (exists) {
-                    if (expired()) return null;
-                    string fin = Resolve(cur, expired);
-                    if (expired()) return null;
-                    if (!string.IsNullOrEmpty(fin)) {
-                        cur = fin.TrimEnd('\\', '/');
-                    } else {
-                        string root = Path.GetPathRoot(cur);
-                        string rel = cur.Substring(root.Length);
-                        string resolved = root;
-                        foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
-                            if (expired()) return null;
-                            string cand = Path.Combine(resolved, seg);
-                            var info = new DirectoryInfo(cand);
-                            var target = info.ResolveLinkTarget(true);
-                            resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
-                        }
-                        cur = resolved;
-                    }
+                if (!exists) {
+                    string parent = Path.GetDirectoryName(cur);
+                    if (string.IsNullOrEmpty(parent) || parent == cur) break;
+                    suffix.Insert(0, Path.GetFileName(cur));
+                    cur = parent;
+                    continue;
                 }
+                if (expired()) return null;
+                string fin = Resolve(cur, expired);
+                if (expired()) return null;
+                if (!string.IsNullOrEmpty(fin)) {
+                    cur = fin.TrimEnd('\\', '/');
+                    break;
+                }
+                if (!Directory.Exists(cur) && !File.Exists(cur)) continue;
+                string root = Path.GetPathRoot(cur);
+                string rel = cur.Substring(root.Length);
+                string resolved = root;
+                foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                    if (expired()) return null;
+                    string cand = Path.Combine(resolved, seg);
+                    var info = new DirectoryInfo(cand);
+                    var target = info.ResolveLinkTarget(true);
+                    resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                }
+                cur = resolved;
+                break;
             }
             // adversary 0c125ea4 A1: a resolved drive root trimmed to "C:" is drive-RELATIVE; restore its
             // separator so a not-yet-existing package under C:\ keys the same lock as an existing one.
@@ -486,6 +496,7 @@ if (-not $pkgLock.held) {
 $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
     if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
 }
+try {
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
@@ -736,5 +747,7 @@ try {
 }
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
-Exit-BuildPackageLock -LockState $pkgLock
+} finally {
+    Exit-BuildPackageLock -LockState $pkgLock
+}
 if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }
