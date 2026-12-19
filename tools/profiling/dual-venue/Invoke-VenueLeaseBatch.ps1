@@ -1957,11 +1957,15 @@ function Get-SpecReadBoundSec {
     # the bound the read had, never by a wall-clock re-read after it (a UTC clock stepped back during the read made a deadline-bounded timeout a usage refusal)
     $script:SpecReadBoundByDeadline = $false
     if ($dl -isnot [datetime]) { return $cap }
-    $script:SpecReadBoundByDeadline = (($dl - [DateTime]::UtcNow).TotalSeconds - 2.0) -lt $cap
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 18 A1): ONE UTC sample sets both the bound and which limit set it. Two samples (one for the flag, one for the
+    # bound) disagreed across the 122 s point: 122.25 s left at the first and 121.75 s at the second recorded "cap" for a 119.75 s deadline-bound read, and its timeout
+    # became a usage refusal
+    $room = ($dl - [DateTime]::UtcNow).TotalSeconds - 2.0
+    $script:SpecReadBoundByDeadline = $room -lt $cap
     # adversary pass 22 A1 (on d8ad4c8d): no floor. A 1 s floor let a read that started with 0.25 s left end 0.75 s past the deadline; a room under the reserve is a bound of 0, and
     # Read-SpecBytesWithin starts no read on it (TIMEOUT at once), so every caller's typed refusal lands before -DeadlineUtc
     # r20 (hosted CI on 41f4ffd9, test_artifact_preflight_r10_no_dual_venue_math_min_or_max_rounds_a_double_through_an_integer_first_operand): the first operand is a double in its own text
-    [Math]::Min([double]$cap, ($dl - [DateTime]::UtcNow).TotalSeconds - 2.0)
+    [Math]::Min([double]$cap, $room)
 }
 
 function Get-SpecDigestKey([string]$Path) {

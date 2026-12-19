@@ -11126,6 +11126,32 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             want = 3 if (row["code"] == "EXPORT_BUDGET_PREFLIGHT_TIMEOUT" and row["to"] and (row["rb"] - 2.0 < 120.0 or row["ra"] <= 2.0)) else 2
             self.assertEqual(row["exit"], want, row)
 
+    def test_vcsse1_r10_p18_a1_timing_sweep_the_bound_and_its_source_come_from_one_utc_sample(self) -> None:
+        """TIMING_SWEEP (r10, adversary pass 18 A1, introduced major): Get-SpecReadBoundSec read UTC once for "which limit set the bound" and again for the bound, so a pause
+        between the two across the 122 s point (122.25 s left, then 121.75 s) recorded the 120 s cap for a 119.75 s deadline-bound read, and the -LegSet route made its
+        timeout a usage refusal. Swept with a fake UTC clock that moves by a pause on EVERY read: room at entry 121.0..123.0 s (step 0.125, both sides of 122) x pause
+        {0, 0.05, 0.25, 0.5, 1, 2} s. Oracle: the recorded source is the deadline exactly when the returned bound is under the cap."""
+        text = RUNNER.read_text(encoding="utf-8")
+        fn = text.split("function Get-SpecReadBoundSec {", 1)[1].split("\nfunction ", 1)[0]
+        if os.name != "nt":
+            return
+        rooms = [121.0 + 0.125 * i for i in range(17)]
+        pauses = [0.0, 0.05, 0.25, 0.5, 1.0, 2.0]
+        script = ("$script:base = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $script:reads = 0\n"
+                  "function Get-FakeUtc { $script:reads++; $script:base.AddSeconds(-$script:room + $script:pause * ($script:reads - 1)) }\n"
+                  "$fn = 'function Get-SpecReadBoundSec {' + '" + fn.replace("'", "''") + "'\n"
+                  ". ([scriptblock]::Create(($fn -replace '\\[DateTime\\]::UtcNow', '(Get-FakeUtc)')))\n"
+                  "$deadline = $script:base\n"
+                  f"$rows = foreach ($r in @({', '.join(map(str, rooms))})) {{ foreach ($p in @({', '.join(map(str, pauses))})) {{\n"
+                  "    $script:room = $r; $script:pause = $p; $script:reads = 0; $b = Get-SpecReadBoundSec\n"
+                  "    [pscustomobject]@{ room = $r; pause = $p; bound = $b; byDeadline = [bool]$script:SpecReadBoundByDeadline; reads = $script:reads } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        rows = self._pwsh_json(script)
+        self.assertEqual(len(rows), len(rooms) * len(pauses))
+        for row in rows:
+            self.assertEqual(row["byDeadline"], row["bound"] < 120.0, row)
+            self.assertLessEqual(row["bound"], row["room"] - 2.0 + 1e-9, row)
+
     def test_vcsse1_r9_p16_a4_a_leg_set_plan_answered_or_cut_at_the_deadline_exits_3(self) -> None:
         """r9 (adversary pass 16 A4, introduced major; siblings Invoke-VenueChain.ps1:263): a complete leg-set plan the batch RECEIVED past -DeadlineUtc went on to the shape
         read, which had no room and refused it as usage (BATCH_USAGE SPEC_READ_TIMEOUT, exit 2). The batch now checks the end on the answer it receives (Stop-PlanDeadline,
