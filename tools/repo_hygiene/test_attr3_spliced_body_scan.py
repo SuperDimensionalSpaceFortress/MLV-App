@@ -6277,6 +6277,54 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertEqual(got, {"verbatim": "threw|free", "generator": "threw|free", "splice": "threw|free",
                                "module": "threw|free", "control": "verdict|free"})
 
+    def test_r21b_a1_priming_reads_a_reassigned_variable_once(self) -> None:
+        """r21 adversary pass A1 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): n copies of `$shared = 'Get-Date'`, then for each i
+        `$v<i> = $shared -join ''` and `& $v<i>`. Invoke-ReducePriming read every assignment to $shared (Get-AssignmentsTo copies the
+        index list) for each of the n variables it primed, and the rejected name was never memoized: n squared assignment records,
+        uncounted. assignmentReadWork now counts each record read from the index. Siblings (each reducer entry point the adversary
+        named): the same variables as a Get-Item -LiteralPath operand (Test-EngineDriveOperand), and a two-hop chain (`$w<i> = $v<i>`,
+        `& $w<i>`) whose priming walks through $v<i> to $shared."""
+        def shape(use):
+            def build(run_dir, size):
+                (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                body = "$shared = 'Get-Date'\n" * size + "".join(f"$v{i:05d} = $shared -join ''\n" + use(f"$v{i:05d}") for i in range(size))
+                (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+                return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+            return build
+
+        self.assert_linear({
+            "r21b-a1-command": (shape(lambda v: f"& {v}\n"), ("assignmentReadWork",)),
+            "r21b-a1-drive-operand": (shape(lambda v: f"$null = Get-Item -LiteralPath {v}\n"), ("assignmentReadWork",)),
+            "r21b-a1-two-hop": (shape(lambda v: f"$w{v[2:]} = {v}\n& $w{v[2:]}\n"), ("assignmentReadWork",)),
+        })
+
+    def test_r21b_a2_a_splice_source_that_cannot_be_read_is_a_splice_finding(self) -> None:
+        """r21 adversary pass A2 verbatim: -ModulePath M.psm1 and -SpliceSource S.ps1 (`Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'`),
+        byte 0 of S.ps1 locked by a read-only handle that shares reads. On the base, ParseFile reported the unreadable file as a parse
+        error, a splice finding ('splice source does not parse'); since the read moved to the held bytes (Get-ScannedInputText), CopyTo
+        threw past it and the scan ended with no verdict. A read error is a splice finding again (and the handle is released). Control:
+        the same source unlocked."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r21b-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "M.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for name in ("S.ps1", "C.ps1"):
+                (td / name).write_text("$null = Get-AttrCudaEmbeddedFunctionSource -Name 'Probe'\n", encoding="utf-8")
+            script = "$out = [ordered]@{}\n"
+            for label, source, locked in (("verbatim", td / "S.ps1", True), ("control", td / "C.ps1", False)):
+                script += (f"$splat = @{{ ModulePath = '{module}'; SpliceSource = '{source}' }}\n"
+                           "$lock = $null\n"
+                           + (f"$lock = [IO.FileStream]::new('{source}', 'Open', 'Read', 'Read'); $lock.Lock(0, 1)\n" if locked else "")
+                           + f"try {{ $text = . '{SCANNER}' @splat; $v = ($text -join \"`n\") | ConvertFrom-Json\n"
+                           "  $end = 'verdict:' + @($v.splicedViolations | Where-Object { $_.reason -like '*splice source does not parse*' }).Count }\n"
+                           "catch { $end = 'threw' }\n"
+                           "if ($null -ne $lock) { $lock.Unlock(0, 1); $lock.Dispose() }\n"
+                           f"try {{ $s = [IO.File]::Open('{source}', 'Open', 'ReadWrite', 'None'); $s.Dispose(); $held = 'free' }} catch {{ $held = 'held' }}\n"
+                           f"$out['{label}'] = \"$end|$held\"\n")
+            script += "$out | ConvertTo-Json -Compress\n"
+            got = json.loads(self.run_probe(script, "attr3-r21b-a2p-"))
+        self.assertEqual(got, {"verbatim": "verdict:1|free", "control": "verdict:0|free"})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""

@@ -265,6 +265,8 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                literalWork = 0L
                                # r20 (adversary pass 2 A1): arguments and format items Get-FormatLengthBound reads.
                                formatBoundWork = 0L
+                               # r21 (r21 adversary pass A1): assignment records read from the per-tree assignment index.
+                               assignmentReadWork = 0L
                                # r11 pass 13 A4: assignments a [scriptblock]-typed store check reads.
                                typedStoreWork = 0L
                                # r12 (sol r11 pass 13 A3): sibling entries read to find a node's position among its siblings.
@@ -1015,7 +1017,10 @@ function Get-AssignmentsTo($Root, [string]$Name) {
         $script:assignmentIndexes[$Root] = $index
     }
     $found = $null
-    if ($script:assignmentIndexes[$Root].TryGetValue($Name, [ref]$found)) { return @($found) }
+    if ($script:assignmentIndexes[$Root].TryGetValue($Name, [ref]$found)) {
+        if ($null -ne $script:scanCost -and $script:scanCost.Contains('assignmentReadWork')) { $script:scanCost.assignmentReadWork += $found.Count }
+        return @($found)
+    }
     return @()
 }
 $script:assignmentIndexes = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
