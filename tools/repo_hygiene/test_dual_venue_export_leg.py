@@ -3092,6 +3092,7 @@ def cdng_total_profile(build_id: str = BUILD_ID, zero: bool = False, set_rows: d
 CONTAINMENT = "EXPORT_STAGE_CONTAINMENT_MISMATCH"
 SUM_MISMATCH = "EXPORT_STAGE_SUM_MISMATCH"
 RECORD_INVALID = "EXPORT_RECORD_INVALID"
+SUM_UNDERIVABLE = "EXPORT_STAGE_SUM_UNDERIVABLE"
 # (name, cdng_total_profile arguments, the typed reason, text the problem must name). Dot I5 (#838 ask 6967301971): ONLY llrawproc_ms changes (40 -> 900) beside producer frames of 62 / 63 / 64 ms.
 TOTAL_CONTAINMENT_BAD = (
     ("dot_i5_only_the_total_changes_40_to_900", dict(set_rows={"llrawproc_ms": 900.0}), CONTAINMENT, "llrawproc"),
@@ -3132,11 +3133,21 @@ TOTAL_CONTAINMENT_BAD = (
     ("other_omitted_worker_total_below_the_present_children", dict(drop=("llrawproc_other_ms",), per_frame={7: {"llrawproc_total_ms": 10.0}}), SUM_MISMATCH, "llrawproc_total_ms"),
     # a second child omitted too: the lower bound is still of what is present
     ("two_children_omitted_the_rest_past_the_total", dict(drop=("llrawproc_other_ms", "llrawproc_dark_frame_ms"), per_frame={7: {"llrawproc_dual_iso_ms": 100.0}}), SUM_MISMATCH, "frame_index 7"),
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1, the typed absence rule): dng.c writes the seven timed children and llrawproc_other_ms beside EVERY llrawproc_ms bracket
+    # (export_profile_note_llrawproc_breakdown after each EXPORT_PROFILE_LLRAWPROC stage end; export_profile_stage_set sets the mask bit at 0 too), so on a frame that carries llrawproc_ms an
+    # ABSENT sum member is no stage the app skipped: "the bracket is longer than its children" cannot be judged, and is never taken as passed. Each row read PASS on a2469c5c.
+    ("other_absent_the_sum_cannot_be_derived", dict(drop=("llrawproc_other_ms",)), SUM_UNDERIVABLE, "llrawproc_other_ms"),
+    # (the bracket 3x the seven children (108 ms beside 36) on EVERY frame, inside a 200 ms producer frame, with the remainder omitted: the systematic gap the tenth rule exists to refuse)
+    ("other_absent_every_frame_bracket_three_times_its_children", dict(drop=("llrawproc_other_ms",), set_rows={"llrawproc_ms": 108.0, "producer_frame_ms": 200.0}), SUM_UNDERIVABLE,
+     "llrawproc_other_ms"),
+    # (a timed child omitted instead: 35 ms of children + 4 ms other beside a 78 ms bracket on every frame)
+    ("one_timed_child_absent_every_frame_bracket_twice_its_children", dict(drop=("llrawproc_chroma_smooth_ms",), set_rows={"llrawproc_ms": 78.0, "producer_frame_ms": 200.0}), SUM_UNDERIVABLE,
+     "llrawproc_chroma_smooth_ms"),
 )
 TOTAL_CONTAINMENT_CONTROLS = (
     ("normal", dict(), {}),
+    # (no llrawproc_ms on any frame: outside the typed absence rule, whose basis is the bracket)
     ("total_absent_children_present", dict(drop=("llrawproc_ms",)), {}),
-    ("other_absent_the_sum_cannot_be_derived", dict(drop=("llrawproc_other_ms",)), {}),
     ("one_frame_total_inside_both_parents", dict(per_frame={7: {"llrawproc_ms": 60.0, "llrawproc_other_ms": 24.0}}), {}),
     # a bracket longer than its children on ONE frame (60 ms beside 40 ms of children) is bracket entry/exit time the worker's clock does not see: a systematic-gap rule (more than a tenth
     # of the frames), which one frame does not meet. r2 (opus H3 / fable H4 boundary): 3 of 30 frames is exactly a tenth and is accepted; 4 of 30 is refused (bad case below)
@@ -3161,8 +3172,11 @@ TOTAL_CONTAINMENT_CONTROLS = (
      dict(zero=True, set_rows={"producer_frame_ms": 4.5, "llrawproc_ms": 1.0, "llrawproc_dual_iso_ms": 1.0}, per_frame={0: {"producer_frame_ms": 4.500009}}),
      dict(batch=batch_log(30, elapsed=0.1))),
     # r2 B2 controls: the lower bound only judges what is PRESENT: children inside the bracket and the worker total with the remainder omitted stay valid
-    ("other_omitted_worker_total_agrees_with_the_present_children", dict(drop=("llrawproc_other_ms",), set_rows={"llrawproc_total_ms": 40.0}), {}),
-    ("other_omitted_present_children_just_inside_the_tolerance", dict(zero=True, drop=("llrawproc_other_ms",), set_rows={"producer_frame_ms": 120.0, "llrawproc_ms": 106.0, "llrawproc_dual_iso_ms": 100.0}), {}),
+    # (EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 forced companion: these two omitted llrawproc_other_ms BESIDE llrawproc_ms, which the typed absence rule now refuses, so their fixtures carry the
+    # member (other 4 ms = the 40 ms worker total less 36 ms of children; other 0 at zero=True); the lower bound alone is kept by the control after them, with no bracket on any frame)
+    ("other_carried_worker_total_agrees_with_the_children", dict(set_rows={"llrawproc_total_ms": 40.0}), {}),
+    ("other_carried_children_just_inside_the_tolerance", dict(zero=True, set_rows={"producer_frame_ms": 120.0, "llrawproc_ms": 106.0, "llrawproc_dual_iso_ms": 100.0}), {}),
+    ("bracket_and_other_absent_worker_total_holds_the_present_children", dict(drop=("llrawproc_other_ms", "llrawproc_ms"), set_rows={"llrawproc_total_ms": 40.0}), {}),
     # r2 B3 (sol r1 INV-5): 29 frames at the documented 5 % + 1 ms tolerance (producer 40, bracket 43, children 43) and one frame a hair inside it: the means (40.0000093, 43.0000098) sit AT the
     # tolerance; rounded to 6 places before the gate (40.000009 -> 43.00000945 < 43.00001) they read INVALID on 29b664c2
     ("every_frame_at_the_tolerance_the_rounded_means_must_not_reject",
@@ -3219,6 +3233,356 @@ class CdngTotalContainmentTests(unittest.TestCase):
                 self.assertFalse(any("is a , not" in p for p in row["problems"]), row)
                 self.assertEqual(row["outcome"], "INVALID", row)
                 self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: ") and f in p for p in row["problems"]), row)
+
+    def test_r2_r3a_a_duplicate_member_or_a_timing_outside_the_writers_number_form_is_typed_under_empty_and_shipped_criteria(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5) and R3a (adversary A6), the reader both the writer and the receipt re-derivation use. R2: ConvertFrom-Json keeps only the
+        LAST of two members of one name, so frame 7's `"llrawproc_total_ms":"900","llrawproc_total_ms":40` read the 40 and PASSED (the string the record schema refuses was never seen),
+        and a manifest naming count twice read its last. The strict reader (ConvertFrom-DvStrictJsonBytes) refuses both, typed in the document's own code family. R3a: dng.c prints every
+        frame timing with %.6f, so a timing in another number form is no record the writer wrote: -1e-400 parsed to -0 and passed the sign check. Each row read PASS on a2469c5c."""
+        dup_profile = cdng_total_profile(per_frame={7: {"llrawproc_total_ms": 40.0}}).replace('"llrawproc_total_ms": 40.0', '"llrawproc_total_ms": "900", "llrawproc_total_ms": 40', 1)
+        dup_manifest = output_manifest(30).replace('"count": 30', '"count": 999, "count": 30', 1)
+        # (a clip that ran no llrawproc stage, dualIsoExpected=false, the shipped control no_llrawproc_stage_at_all, with frame 7's worker total written as -1e-400)
+        neg_zero = cdng_total_profile(drop_llrawproc=True, per_frame={7: {"llrawproc_total_ms": 12345.0}}).replace('"llrawproc_total_ms": 12345.0', '"llrawproc_total_ms": -1e-400', 1)
+        self.assertEqual((dup_profile.count('"llrawproc_total_ms"'), dup_manifest.count('"count"'), neg_zero.count("-1e-400")), (2, 2, 1))
+        bad = (("r2_profile_names_a_member_twice", dict(profile=dup_profile), RECORD_INVALID, "export-profile.json names a member twice in one object"),
+               ("r2_manifest_names_a_member_twice", dict(manifest=dup_manifest), "EXPORT_OUTPUT_MISMATCH", "output-manifest.json names a member twice in one object"),
+               ("r3a_a_timing_that_parses_to_negative_zero", dict(profile=neg_zero, dualIsoExpected=False), RECORD_INVALID, "llrawproc_total_ms is not in the writer's number form"))
+        # (controls: the writer's own form, the shipped fixture, and an exponent on a member that is no frame timing, which the form rule does not read)
+        exp_outside = cdng_total_profile().replace('"frame_count": 30', '"frame_count": 30, "build_ms": 1e-3', 1)
+        controls = (("normal", cdng_case(profile=cdng_total_profile())), ("integer_timings_in_writer_form", cdng_case(profile=cdng_total_profile().replace('"raw_read_ms": 4.0', '"raw_read_ms": 4'))),
+                    ("an_exponent_outside_the_frame_records", cdng_case(profile=exp_outside)))
+        cases = []
+        for _n, over, _code, _needle in bad:
+            cases.append(cdng_case(criteria=[], **over))
+            cases.append(cdng_case(**over))
+        proc, got = evidence_cases(cases + [c for _n, c in controls])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), len(cases) + len(controls), (len(got), proc.stderr[-3000:]))
+        for n, (name, _over, code, needle) in enumerate(bad):
+            for which, row in (("empty criteria", got[2 * n]), ("shipped criteria", got[2 * n + 1])):
+                with self.subTest(case=name, criteria=which):
+                    self.assertEqual(row["outcome"], "INVALID", row)
+                    self.assertTrue(any(p.startswith(code + ": ") and needle in p for p in row["problems"]), row["problems"])
+        for (name, _c), row in zip(controls, got[len(cases):]):
+            with self.subTest(control=name):
+                self.assertEqual((row["problems"], row["outcome"]), ([], "PASS"), row["problems"])
+
+    def test_r3b_a_stage_log_figure_past_the_ceiling_by_less_than_a_double_holds_is_typed(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R3b (adversary A6): Get-DvExportTimingProblem compared the stage log's EXACT [decimal] figure after a [double] cast, and 86400000.000000001
+        rounds onto the 24 h ceiling as a double. The literal record (one line on frame 7) and the same figure as the SUM of two conforming records of one stage on one frame (each
+        inside the ceiling; the reader adds a frame's repeated records) are each a timing past the ceiling. processed16_total is the outermost per-frame stage, so nothing else contains it,
+        and the batch wall (1000000 s) holds it."""
+        def log(frame7_total: list[str]) -> str:
+            out = []
+            for i in range(30):
+                for name, ms in (("raw_uint16_disk_read", 3.0), ("raw_uint16_decompress", 5.0), ("raw_uint16", 9.0), ("llrawproc", 20.0),
+                                 ("debayered_frame", 40.0), ("processing", 15.0), ("processed16_total", 56.0)):
+                    if i == 7 and name == "processed16_total":
+                        out += [f"[mlv-stage-timing] frame=7 stage=processed16_total ms={t}" for t in frame7_total]
+                    else:
+                        out.append(f"[mlv-stage-timing] frame={i} stage={name} ms={ms:.6f}")
+            return "\n".join(out) + "\n"
+        wide = batch_log(30, verified=30, elapsed=1000000.0)
+        literal = log(["86400000.000000001"])
+        summed = log(["86399999.000000001", "1.000000000"])     # exactly 86400000.000000001; as doubles 86399999.0 + 1.0 = the ceiling
+        control = log(["86399999.000000001", "0.999999999"])    # exactly the ceiling, 86400000.000000000
+        proc, got = evidence_cases([prores_case(stage=s, batch=wide, criteria=[]) for s in (literal, summed, control)])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 3, (len(got), proc.stderr[-3000:]))
+        # (the literal record was already held on its own [decimal] in Test-DvExportStageLogRecords on a2469c5c; the SUM of a frame's records went through the [double] cast and read PASS)
+        for name, row in (("literal_record", got[0]), ("sum_of_two_records", got[1])):
+            with self.subTest(case=name):
+                self.assertEqual(row["outcome"], "INVALID", row["problems"])
+                self.assertTrue(any(p.startswith(RECORD_INVALID + ": ") and "ceiling" in p for p in row["problems"]), row["problems"])
+        with self.subTest(control="sum_exactly_at_the_ceiling"):
+            self.assertEqual((got[2]["problems"], got[2]["outcome"]), ([], "PASS"), got[2]["problems"])
+        # the function's own contract: a [decimal] is judged as the decimal it is (a value past the ceiling or below 0 by less than a double holds), never after a [double] cast
+        proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n"
+                                  "@(& $m { foreach ($t in '86400000.000000001', '86400000.000000000', '-0.0000000000000000000000000001', '0') { [string](Get-DvExportTimingProblem ([decimal]::Parse($t, [Globalization.CultureInfo]::InvariantCulture))) } }) "
+                                  "| ConvertTo-Json -Compress -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertIn("ceiling", got[0])
+        self.assertEqual(got[1], "")
+        self.assertIn("negative", got[2])
+        self.assertEqual(got[3], "")
+
+    def test_r5_a_profile_timing_past_the_ceiling_by_less_than_a_double_holds_is_typed_against_an_exact_oracle(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (adversary A3 on 29866a79): ConvertFrom-Json reads a profile's *_ms member as a [double], and 86400000.000000001 rounds onto the 24 h
+        ceiling, so Test-DvExportCdngProfileRecords admitted it (the reader then read PASS). Differential: generated writer-form figures around the ceiling (and far from it), each in
+        producer_frame_ms and in raw_read_ms, against fractions.Fraction of the same text. A figure past the ceiling EXACTLY is EXPORT_RECORD_INVALID naming that member's ceiling;
+        one at or under it is not (Grok CoS #920 G2)."""
+        from fractions import Fraction
+        import random
+        rng = random.Random(20261217)
+        ceiling = Fraction(86400000)
+        texts = ["86400000.000000001", "86400000.000000000", "86400000", "86400000.5", "86399999.999999999", "86400001", "0", "1", "999999999999.999999999"]
+        for _ in range(40):
+            whole = rng.choice([86399999, 86400000, 86400000, 86400001, rng.randrange(0, 10 ** 12)])
+            digits = rng.randrange(0, 10)
+            frac = "" if digits == 0 else "." + "".join(rng.choice("0123456789") for _ in range(digits))
+            texts.append(f"{whole}{frac}")
+        texts.extend(["86400000." + "0" * k + "1" for k in range(0, 9)])
+        cases = []
+        # r10 (adversary r10 A2): raw_read_decode_unpack_ms and frame_total_ms are timings the writer prints (src/dng/dng.c) that the schema table does not list; the raw walk
+        # found them past the ceiling and the report dropped them, so the reader read PASS
+        for t in texts:
+            for member in ("producer_frame_ms", "raw_read_ms", "raw_read_decode_unpack_ms", "frame_total_ms"):
+                other = {"producer_frame_ms": "1.000000", "raw_read_ms": "1.000000"}
+                other[member] = t
+                extra = "".join(f',"{k}":{v}' for k, v in other.items() if k not in ("producer_frame_ms", "raw_read_ms"))
+                cases.append({"text": t, "member": member, "profile": '{"schema":"mlvapp.export_stage_profile.v1","build_id":"e","frame_count":1,"frames":[{"clip":"view-0",'
+                              f'"frame_index":0,"success":true,"producer_frame_ms":{other["producer_frame_ms"]},"raw_read_ms":{other["raw_read_ms"]}{extra},"llrawproc_dual_iso_ms":0}}]}}'})
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(cases), encoding="utf-8")
+            proc, got = run_pwsh_json("$cases = Get-Content -Raw -LiteralPath $env:A3_CASES -Encoding utf8 | ConvertFrom-Json\n$m = Get-Module DualVenueRunner\n"
+                                      "@(foreach ($c in $cases) { $t = [string]$c.profile; $p = $t | ConvertFrom-Json -NoEnumerate\n"
+                                      "  $r = & $m { param($p, $t) Test-DvExportCdngProfileRecords -Profile $p -ProfileText $t } $p $t\n"
+                                      "  ,@($r.problems | ForEach-Object { [string]$_ }) }) | ConvertTo-Json -Compress -Depth 4 -AsArray", A3_CASES=str(path))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), len(cases), proc.stderr[-3000:])
+        past_seen = 0
+        for case, problems in zip(cases, got):
+            past = Fraction(case["text"]) > ceiling
+            past_seen += past
+            named = [p for p in (problems or []) if p.startswith(RECORD_INVALID + ": ") and f"{case['member']} is past the" in p and "ceiling" in p]
+            with self.subTest(text=case["text"], member=case["member"]):
+                self.assertEqual(bool(named), past, problems)
+        self.assertGreater(past_seen, 10)
+        self.assertLess(past_seen, len(cases) - 10)
+
+    def test_r10_pass3_a1_a_soft_hyphen_twin_of_a_schema_timing_is_checked_as_its_own_member(self) -> None:
+        """adversary r10 pass 3 A1 (on d97a16ff): the raw-text form and ceiling reports skipped a member when `$schemaFields -contains $name`, a LINGUISTIC compare, so
+        "raw<U+00AD>_read_ms" (a soft hyphen) matched raw_read_ms although it is another member whose own value nothing checked: 86400001, -1 and 1e309 there read PASS.
+        For every schema timing name, its soft-hyphen twin carrying each of those texts is EXPORT_RECORD_INVALID naming the twin; the plain names at 1.000000 are not."""
+        proc, got = run_pwsh_json(
+            "$m = Get-Module DualVenueRunner\n"
+            "$names = & $m { @(@($script:ExportCdngTimingFields) + @($script:ExportCdngSchemaOnlyTimingFields)) }\n"
+            "@(foreach ($n in $names) { foreach ($v in '86400001', '-1', '1e309', '1.000000') {\n"
+            "  $twin = $n.Substring(0, 3) + [char]0x00AD + $n.Substring(3)\n"
+            "  $t = '{\"schema\":\"mlvapp.export_stage_profile.v1\",\"build_id\":\"e\",\"frame_count\":1,\"frames\":[{\"clip\":\"view-0\",\"frame_index\":0,\"success\":true,' +\n"
+            "       '\"producer_frame_ms\":1.000000,\"raw_read_ms\":1.000000,\"llrawproc_dual_iso_ms\":0,\"' + $twin + '\":' + $v + '}]}'\n"
+            "  $p = $t | ConvertFrom-Json -NoEnumerate\n"
+            "  $r = & $m { param($p, $t) Test-DvExportCdngProfileRecords -Profile $p -ProfileText $t } $p $t\n"
+            "  [ordered]@{ name = $n; value = $v; named = @($r.problems | Where-Object { ([string]$_).Contains(\": $twin \") }).Count } } }) | ConvertTo-Json -Compress -Depth 3 -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertGreater(len({c["name"] for c in got}), 20, got)
+        for case in got:
+            with self.subTest(name=case["name"], value=case["value"]):
+                self.assertEqual(case["named"] > 0, case["value"] != "1.000000", case)
+
+    # r11 (adversary r10 pass 4 A5): the raw texts the writer never prints (an exponent, a sign, an upper-case E) and one in the writer's form whose EXACT value is past
+    # the 24 h ceiling while its [double] is on it; each parses to a number ConvertFrom-Json reads as an ordinary timing
+    R11_REFUSED_RAW_TEXTS = ("6e1", "60E0", "0.6e2", "-0", "4e1", "86400000.000000001")
+    R11_REFUSED_RAW_MEMBERS = ("llrawproc_ms", "producer_frame_ms", "llrawproc_other_ms", "llrawproc_dual_iso_ms", "raw_read_ms", "llrawproc_total_ms")
+
+    @staticmethod
+    def r11_member_text(profile: str, member: str, text: str) -> str:
+        out, n = re.subn(rf'"{member}": [0-9.eE+-]+', f'"{member}": {text}', profile)
+        assert n > 0, member
+        return out
+
+    def test_r11_adv_a5_a_timing_refused_for_its_raw_text_is_judged_exactly_as_a_refused_value_never_measured(self) -> None:
+        """adversary r10 pass 4 A5 (on 016453a6): a timing the raw-text walk refuses (llrawproc_ms 6e1) was EXPORT_RECORD_INVALID and STILL fed the measurement as 60 ms,
+        which added EXPORT_STAGE_SUM_MISMATCH and published a stage row from it. Differential against an exact oracle, over every (member, raw text) pair generated
+        above: the SAME member holding a JSON string, which the record schema refuses for its value, is the reference. The two must derive the same metrics, the same
+        stage table and the same problems apart from the EXPORT_RECORD_INVALID wording, and the raw form must be refused naming the member."""
+        base = cdng_total_profile(set_rows={"llrawproc_total_ms": 40.0})
+        cases, keys = [], []
+        for member in self.R11_REFUSED_RAW_MEMBERS:
+            for text in self.R11_REFUSED_RAW_TEXTS:
+                cases.append(cdng_case(profile=self.r11_member_text(base, member, text), criteria=[]))
+                cases.append(cdng_case(profile=self.r11_member_text(base, member, json.dumps(text)), criteria=[]))
+                keys.append((member, text))
+        # control: the writer's own form of 60 ms in llrawproc_ms IS a measurement, and it is past its 40 ms of children on every frame
+        cases.append(cdng_case(profile=self.r11_member_text(base, "llrawproc_ms", "60.000000"), criteria=[]))
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 2 * len(keys) + 1)
+        self.assertTrue(any(p.startswith(SUM_MISMATCH) for p in got[-1]["problems"]), got[-1]["problems"])
+        for k, (member, text) in enumerate(keys):
+            raw, oracle = got[2 * k], got[2 * k + 1]
+            with self.subTest(member=member, text=text):
+                self.assertTrue(any(p.startswith(RECORD_INVALID) and f": {member} " in p for p in raw["problems"]), raw["problems"])
+                self.assertEqual([p for p in raw["problems"] if not p.startswith(RECORD_INVALID)], [p for p in oracle["problems"] if not p.startswith(RECORD_INVALID)])
+                self.assertEqual(raw["stages"], oracle["stages"])
+                self.assertEqual(raw["metrics"], oracle["metrics"])
+                self.assertEqual(raw["outcome"], "INVALID")
+
+    def test_r11_adv_a2_a_prores_leg_publishing_an_export_profile_is_held_to_the_strict_reader(self) -> None:
+        """adversary r10 pass 4 A2 (on 016453a6): the strict refusal of export-profile.json ran only on the CDNG route, so a ProRes leg that published
+        {"frames":[],"frames":[]} kept PASS. Every published JSON document is held to the strict reader whatever the format; a well-formed one changes nothing."""
+        cases = [prores_case(), prores_case(profile='{"frames":[],"frames":[]}'), prores_case(profile='{"frames":[]}'),
+                 prores_case(profile='{"memo":"\\uD800"}'), prores_case(profile='{"frames":[],}')]
+        proc, got = evidence_cases(cases)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, twice, plain, lone, comma = got
+        self.assertEqual(control["outcome"], "PASS", control["detail"])
+        self.assertEqual((plain["outcome"], plain["problems"], plain["metrics"]), (control["outcome"], control["problems"], control["metrics"]))
+        for label, g, why in (("twice", twice, "names a member twice"), ("lone", lone, "holds a string that is not Unicode text"), ("comma", comma, "is not strict JSON")):
+            with self.subTest(case=label):
+                self.assertEqual(g["outcome"], "INVALID", g["detail"])
+                self.assertTrue(any(p.startswith(f"{RECORD_INVALID}: export-profile.json {why}") for p in g["problems"]), g["problems"])
+
+    def test_r11_adv_a3_the_strict_reader_decodes_every_string_and_member_name(self) -> None:
+        """adversary r10 pass 4 A3 (on 016453a6): ConvertFrom-DvStrictJsonBytes walked member names and containers but never decoded a string VALUE, so a lone
+        surrogate escape passed and ConvertFrom-Json read it as U+FFFD. Every string value and every member name, at any depth, is now decoded; a surrogate PAIR
+        (one real character) is still read. On the CDNG route the profile and the manifest each refuse it with their own typed reason."""
+        docs = ['{"a":"\\uD800"}', '{"\\uD800":1}', '{"a":[{"b":"x\\uDC00"}]}', '{"a":"\\uD83D\\uDE00"}', '{"a":"plain"}']
+        proc, got = run_pwsh_json(
+            "$m = Get-Module DualVenueRunner\n"
+            "$docs = $env:DVE_DOCS | ConvertFrom-Json\n"
+            "@(foreach ($d in $docs) { $null -ne (& $m { param($t) ConvertFrom-DvStrictJsonBytes ([Text.UTF8Encoding]::new($false).GetBytes($t)) } $d) }) | ConvertTo-Json -Compress -AsArray",
+            DVE_DOCS=json.dumps(docs))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, [False, False, False, True, True])
+        lone = '{"memo":"\\uD800",'
+        proc, got = evidence_cases([cdng_case(criteria=[]), cdng_case(profile=lone + cdng_profile(30)[1:], criteria=[]),
+                                    cdng_case(manifest=lone + output_manifest(30)[1:], criteria=[])])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, prof, man = got
+        self.assertEqual(control["outcome"], "PASS", control["detail"])
+        self.assertTrue(any(p.startswith(f"{RECORD_INVALID}: export-profile.json holds a string that is not Unicode text") for p in prof["problems"]), prof["problems"])
+        self.assertTrue(any(p.startswith("EXPORT_OUTPUT_MISMATCH: output-manifest.json holds a string that is not Unicode text") for p in man["problems"]), man["problems"])
+
+    def test_r11_pass5_a6_an_accumulated_stage_timing_past_the_ceiling_is_no_sample(self) -> None:
+        """adversary r11 pass 5 A6 (on d4b37fbb): two conforming processed16_total records of one ProRes frame that sum past the exact ceiling were refused as a timing
+        and STILL published as a sample (meanMs from 86400000 ms), and fed the untimed residual. The refused sum contributes no measurement; the control is unchanged."""
+        # (frame 0's own processed16_total record is replaced by the two: as a [double] their sum rounds ONTO the ceiling, so only the exact sum is past it)
+        base, n = re.subn(r"^\[mlv-stage-timing\] frame=0 stage=processed16_total ms=[0-9.]+\n", "", stage_log(30), flags=re.M)
+        self.assertEqual(n, 1)
+        over = base + "[mlv-stage-timing] frame=0 stage=processed16_total ms=86400000.000\n[mlv-stage-timing] frame=0 stage=processed16_total ms=0.000000001\n"
+        proc, got = evidence_cases([prores_case(criteria=[]), prores_case(stage=over, criteria=[])])
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        control, bad = got
+        self.assertTrue(any(p.startswith(RECORD_INVALID) and "processed16_total frame 0" in p for p in bad["problems"]), bad["problems"])
+        means = [float(v) for v in re.findall(r'"(?:meanMs|medianMs|untimedPerFrameMs|denominatorMeanMs)":\s*(-?[0-9.eE+]+)', json.dumps(bad["stages"]))]
+        self.assertTrue(means, bad["stages"])
+        self.assertLess(max(means), 1000000.0, bad["stages"])
+        self.assertNotIn(86400000.0, means)
+
+    def test_r11_pass5_a5_a_relative_seek_dir_is_listed_where_powershell_found_it(self) -> None:
+        """adversary r11 pass 5 A5 (on d4b37fbb): Get-DvDirectoryEntries handed a RELATIVE path to .NET, which resolves it against the PROCESS directory, while the
+        Test-Path before it resolved it against PowerShell's location: another directory was listed (or a false unreadable thrown). It now lists PowerShell's."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "Set-Location -LiteralPath $env:DVE_PARENT\n"
+                "$v = & $m { Get-DvPairedSeekVerdict -SeekDir 'seek-rel' -Files @() -StillCount 1 }\n"
+                "[ordered]@{ mismatches = @($v.frameMismatches) } | ConvertTo-Json -Compress -Depth 4", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertTrue(any("'stray.png' is in paired-seek" in x for x in got["mismatches"]), got)
+
+    def test_r15_the_runner_names_no_engine_session_root_or_type_so_its_splices_stay_provable(self) -> None:
+        """r15 (fast-suites batch 20261218T171950Z on e92e8e99, test_attr3_spliced_body_scan SplicedBodyScanOnRealSourcesTests 4 failed): the r11 pass 5 A5
+        fix read $ExecutionContext.SessionState in Get-DvDirectoryEntries. DualVenueRunner.psm1 is a splice source, and the attr3 scan
+        (attr3_publish_write_scan.ps1 Test-TreeNamesSessionCarrier) reads ANY session root variable or engine type in the file as able to reach every
+        computed member (.$Backend), so its extractor calls became unproven-binding and no spliced body was enumerated. This is the fast pin of that
+        whole-file rule, by the PowerShell parser (a comment naming one is not a reference): no session root variable and no session engine type."""
+        proc, got = run_pwsh_json(
+            "$tokens = $null; $errs = $null\n"
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:DVE_RUNNER, [ref]$tokens, [ref]$errs)\n"
+            "$roots = @('PSCmdlet', 'ExecutionContext', 'Host', 'MyInvocation', 'this')\n"
+            "$typePattern = '(?i)(^|\\.)(runspace|runspacefactory|powershell|SessionState|SessionStateProxy|psvariable|PSVariableIntrinsics|EngineIntrinsics|psmoduleinfo|commandinfo|functioninfo|scriptblock|pshost|PSCmdlet)$'\n"
+            "$hits = @($ast.FindAll({ param($x)\n"
+            "  ($x -is [System.Management.Automation.Language.VariableExpressionAst] -and $roots -icontains ($x.VariablePath.UserPath -replace '^(?i)(global|script|local|private):', '')) -or\n"
+            "  (($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) -and $x.TypeName.FullName -match $typePattern) }, $true) |\n"
+            "  ForEach-Object { '{0}: {1}' -f $_.Extent.StartLineNumber, $_.Extent.Text })\n"
+            "[ordered]@{ parseErrors = @($errs).Count; hits = $hits } | ConvertTo-Json -Compress -Depth 3", DVE_RUNNER=str(DV / "DualVenueRunner.psm1"))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got["parseErrors"], 0, got)
+        self.assertEqual(got["hits"] or [], [], "DualVenueRunner.psm1 names an engine-session root or type; the attr3 splice scan then proves no extractor call")
+
+    def test_r15_a_listing_from_a_non_filesystem_location_is_unreadable_and_an_absolute_one_still_lists(self) -> None:
+        """r15: Get-DvDirectoryEntries resolves a relative path against PowerShell's FileSystem location (Get-Location, as Test-DvLocalReceiptRoot does), never
+        the engine session. From a location on another provider (Env:) a RELATIVE path names no directory: it is an IOException, the class the receipt guard
+        types EVIDENCE_UNREADABLE, never a provider error or a listing of the process directory. An ABSOLUTE path is listed from any location (control)."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "Set-Location -LiteralPath $env:DVE_PARENT\n"
+                "Set-Location Env:\n"
+                "$rel = & $m { try { $null = @(Get-DvDirectoryEntries -Path 'seek-rel'); 'listed' } catch { $_.Exception.GetType().FullName } }\n"
+                "$abs = & $m { param($p) @(Get-DvDirectoryEntries -Path $p | ForEach-Object { $_.Name }) } (Join-Path $env:DVE_PARENT 'seek-rel')\n"
+                "[ordered]@{ relative = $rel; absolute = @($abs) } | ConvertTo-Json -Compress -Depth 3", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        # (r16, adversary A1: a spelling that is not fully qualified is resolved by PowerShell itself, which finds no 'seek-rel' item under Env:, so it is the
+        # not-found member of the IOException class, DirectoryNotFoundException; the r15 rule -- typed unreadable, never a provider error -- is unchanged)
+        self.assertEqual(got["relative"], "System.IO.DirectoryNotFoundException", got)
+        self.assertEqual(got["absolute"], ["stray.png"], got)
+
+    def test_r16_a1_every_spelling_powershell_resolves_to_the_seek_dir_is_listed_there(self) -> None:
+        """adversary r16 A1 (on bad2e850, introduced in r11/r15): Get-DvDirectoryEntries resolved a path that is not fully qualified by .NET rules against the
+        location's ProviderPath, while Get-DvPairedSeekVerdict's Test-Path before it resolved it the PowerShell way. A provider-qualified spelling
+        (FileSystem::C:\\..., Microsoft.PowerShell.Core\\FileSystem::C:\\...) became <location>\\FileSystem::C:\\... and threw; a drive-relative one (C:seek) from
+        another provider's location threw; a PS-drive spelling (dvq:\\seek) and a drive-rooted one (\\seek, from dvq:\\) named another directory. Each now lists
+        the directory PowerShell found, so the stray still is a paired-seek mismatch. Controls: the absolute and the FileSystem-relative spellings still list."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "$p = $env:DVE_PARENT\n"
+                "$null = New-PSDrive -Name dvq -PSProvider FileSystem -Root $p -Scope Global\n"
+                "$probe = { param([string]$s) & $m { param($x) try { $v = Get-DvPairedSeekVerdict -SeekDir $x -Files @() -StillCount 1\n"
+                "  $(if (@($v.frameMismatches | Where-Object { ([string]$_).Contains(\"'stray.png' is in paired-seek\") }).Count -eq 1) { 'listed' } else { 'unlisted' }) }\n"
+                "  catch { 'threw ' + $_.Exception.GetType().FullName } } $s }\n"
+                "$out = [ordered]@{}\n"
+                "Set-Location -LiteralPath $p\n"
+                "$out['absolute'] = & $probe (Join-Path $p 'seek-rel')\n"
+                "$out['relative'] = & $probe 'seek-rel'\n"
+                "$out['provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'seek-rel'))\n"
+                "$out['module-provider-qualified'] = & $probe ('Microsoft.PowerShell.Core\\FileSystem::' + (Join-Path $p 'seek-rel'))\n"
+                "$out['ps-drive'] = & $probe 'dvq:\\seek-rel'\n"
+                "Set-Location Env:\n"
+                "$out['drive-relative-from-env'] = & $probe ($p.Substring(0, 2) + 'seek-rel')\n"
+                "Set-Location -LiteralPath 'dvq:\\'\n"
+                "$out['drive-rooted-from-ps-drive'] = & $probe '\\seek-rel'\n"
+                "Set-Location -LiteralPath $p\n"
+                "Remove-PSDrive -Name dvq -Scope Global\n"
+                "$out | ConvertTo-Json -Compress", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {k: "listed" for k in ("absolute", "relative", "provider-qualified", "module-provider-qualified", "ps-drive",
+                                                       "drive-relative-from-env", "drive-rooted-from-ps-drive")}, got)
+
+    def test_r16_a1_a_powershell_spelling_that_names_no_directory_is_a_typed_unreadable_never_a_provider_error(self) -> None:
+        """adversary r16 A1, the refusal side: a spelling PowerShell resolves to nothing is a DirectoryNotFoundException, and one that names a FILE or a
+        non-FileSystem item (an Env: variable) is an IOException; both are the class Test-DvReceiptValid's guard types EVIDENCE_UNREADABLE, never a provider error."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "a-file.txt").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "$p = $env:DVE_PARENT\n"
+                "$env:DVE_R16_VAR = 'x'\n"
+                "$probe = { param([string]$s) & $m { param($x) try { $null = @(Get-DvDirectoryEntries -Path $x); 'listed' } catch { $_.Exception.GetType().FullName } } $s }\n"
+                "$out = [ordered]@{}\n"
+                "Set-Location -LiteralPath $p\n"
+                "$out['missing-provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'no-such-dir'))\n"
+                "$out['file-provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'a-file.txt'))\n"
+                "$out['file-relative'] = & $probe 'a-file.txt'\n"
+                "$out['env-item'] = & $probe 'Env:\\DVE_R16_VAR'\n"
+                "$out | ConvertTo-Json -Compress", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {"missing-provider-qualified": "System.IO.DirectoryNotFoundException", "file-provider-qualified": "System.IO.IOException",
+                               "file-relative": "System.IO.IOException", "env-item": "System.IO.IOException"}, got)
+
+    def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
+        list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
+        proc, got = run_pwsh_json("$m = Get-Module DualVenueRunner\n"
+                                  "& $m { foreach ($f in @(@('first failure', 'second failure'), @())) { ,@(@(Get-DvPlaybackProblems -Playback @{ jobFailures = $f } -ExpectedClipId 'CLIP') | "
+                                  "Where-Object { ([string]$_).Contains('own oracle reported') } | ForEach-Object { [string]$_ }) } } | ConvertTo-Json -Compress -Depth 3 -AsArray")
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(sorted(got[0]), ["the job's own oracle reported: first failure", "the job's own oracle reported: second failure"], got)
+        self.assertEqual(got[1] or [], [], got)
 
     def test_the_rendered_path_gates_read_unrounded_means_so_a_log_at_the_tolerance_is_not_rejected(self) -> None:
         """r2 B3 (sol r1 INV-5), the rendered sibling of the CDNG case: 29 frames of processed16_total 40 / debayered_frame 43 (processing 0) and one frame a hair inside the 5 % + 1 ms
@@ -3663,6 +4027,314 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                 self.assertEqual(got["status"], "INVALID", got)
                 self.assertTrue(any("EVIDENCE_UNPARSABLE: um-run.json" in x and "exitCode" in x for x in got["reasons"]), got)
 
+    def r10_passing_export(self) -> tuple[dict, Path]:
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        return receipt, spec
+
+    def r10_um_run_seam(self, receipt: dict, spec: Path, label: str, when: str, action: str, eap: str = "Stop", dv: Path = DV) -> tuple[str, str, int]:
+        """A fresh copy of the evidence; um-run.json is locked or removed at the seam point `when` (see VALIDATOR_SEAM_PROBE)."""
+        from tools.repo_hygiene.test_dual_venue_paired_seek import validator_seam_row
+        work = self.tmp / f"r10-{label}"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+        return validator_seam_row(work, receipt, spec, work / "ev", when, action, work / "ev" / "um-run.json", sha=receipt["evidence"]["umRunJsonSha256"],
+                                  eap=eap, module=dv / "DualVenueRunner.psm1")
+
+    def test_r10_b1_um_run_json_turning_unreadable_after_its_hash_is_never_typed_invalid_json(self) -> None:
+        """fable r9 B1 / opus key3 INV-2 / sol r9 A2 note (catalogue row IO-01): Test-DvExportReceiptValid hashed um-run.json with one read and parsed a SECOND read
+        inside a catch-all, so a file locked or removed between the two was INVALID 'EVIDENCE_UNPARSABLE: um-run.json is not valid JSON' (and the writer ended the
+        leg INVALID, not UNRESOLVED). The file is now read ONCE: the hash and the parse are of the same bytes, so turning it unreadable after its hash changes
+        nothing, and a read that fails is typed INCOMPLETE EVIDENCE_UNREADABLE (the after-exists rows)."""
+        receipt, spec = self.r10_passing_export()
+        expect = {("after-hash", "lock"): ("VERIFIED_OFFLINE_TEST", ""), ("after-hash", "remove"): ("VERIFIED_OFFLINE_TEST", ""),
+                  ("after-exists", "lock"): ("INCOMPLETE", "EVIDENCE_UNREADABLE: um-run.json could not be read (IOException)"),
+                  ("after-exists", "remove"): ("INCOMPLETE", "EVIDENCE_UNREADABLE: um-run.json could not be read (FileNotFoundException)")}
+        for (when, action), want in expect.items():
+            for eap in ("Stop", "Continue"):
+                with self.subTest(when=when, action=action, eap=eap):
+                    status, text, fired = self.r10_um_run_seam(receipt, spec, f"b1-{when}-{action}-{eap}", when, action, eap)
+                    self.assertEqual(fired, 1, f"the seam never fired: {status} {text}")
+                    self.assertNotIn("not valid JSON", text)
+                    self.assertEqual((status, text), want)
+
+    def test_r10_b1_mutant_a_parse_that_rereads_um_run_json_is_caught(self) -> None:
+        """non-vacuity: the fixed reader with its parse reading the file again (the 6e4a18f1 shape) is INVALID 'not valid JSON' at the after-hash seam."""
+        receipt, spec = self.r10_passing_export()
+        mutant = self.mutated_runner([("DualVenueRunner.psm1", "try { $umRun = (ConvertTo-DvText $umBytes) |",
+                                       "try { $umRun = (ConvertTo-DvText ([IO.File]::ReadAllBytes($umFile))) |")])
+        status, text, fired = self.r10_um_run_seam(receipt, spec, "b1-mutant", "after-hash", "lock", dv=mutant)
+        self.assertEqual((status, text, fired), ("INVALID", "EVIDENCE_UNPARSABLE: um-run.json is not valid JSON", 1))
+
+    def test_r10_every_export_evidence_file_held_with_file_share_none_is_a_typed_incomplete_never_a_throw(self) -> None:
+        """fable r9 hardening EVIDENCE-UNREADABLE-EXPORT-LEG-HOLD-TEST-1 / opus key3 H2: the r4 hold sweep ran on a paired look leg only. On an export receipt each
+        evidence file held with FileShare.None for the whole call is INCOMPLETE EVIDENCE_UNREADABLE naming it, never INVALID and never a throw."""
+        from tools.repo_hygiene.test_dual_venue_paired_seek import VALIDATOR_HOLD_PROBE
+        receipt, spec = self.r10_passing_export()
+        rp = self.tmp / "r10-hold-receipt.json"
+        rp.write_text(json.dumps(receipt), encoding="utf-8")
+        proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(DV / "DualVenueRunner.psm1"), "DVE_RECEIPT_PATH": str(rp),
+                                                                      "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(spec), "DVE_INJECT_FIRST": ""})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("ROW\t"):
+                _, rel, status, text = (line.split("\t", 3) + [""])[:4]
+                rows[rel] = (status, text)
+        self.assertEqual(rows.pop("", ("absent", "")), ("VERIFIED_OFFLINE_TEST", ""), proc.stdout + proc.stderr)
+        for rel, (status, text) in sorted(rows.items()):
+            with self.subTest(held=rel):
+                self.assertNotEqual(status, "THREW", text)
+                if status != "VERIFIED_OFFLINE_TEST":
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)"))
+        for required in ("um-run.json", "export\\summary.json", "export\\export-profile.json", "export\\batch.log", "export\\output-manifest.json"):
+            self.assertEqual(rows.get(required), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {required} could not be read (IOException)"), sorted(rows))
+
+    def test_r10_adv_a1_the_writer_reaches_its_own_module_when_the_session_holds_another_copy(self) -> None:
+        """adversary r10 A1 (on d2649c63): the writer called the strict summary reader through & (Get-Module DualVenueRunner), which returns EVERY loaded module of that
+        name; with another copy imported from another path, & on that array threw before the receipt was written. It now uses the module object its own import returned."""
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        # (the session first imports the repository's own copy, then the mutant's line imports the copy beside it: two modules named DualVenueRunner)
+        anchor = "$ErrorActionPreference = 'Stop'"
+        mutant = self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, anchor + f"; Import-Module '{DV / 'DualVenueRunner.psm1'}'")])
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"], dv=mutant)
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+
+    @staticmethod
+    def r10_bytes_edit(path: Path, old: bytes, new: bytes) -> bytes:
+        raw = path.read_bytes()
+        assert raw.count(old) >= 1, (path, old)
+        raw = raw.replace(old, new, 1)
+        path.write_bytes(raw)
+        return raw
+
+    # adversary r10 A3: one lone byte that is not UTF-8 inside a string value of each published JSON document
+    R10_NOT_UTF8 = {"summary.json": (b"{", b'{"memo": "\xff", '), "export-profile.json": (b'"raw_input_state": "x"', b'"raw_input_state": "\xff"'),
+                    "output-manifest.json": (b"{", b'{"memo": "\xff", ')}
+
+    def test_r10_adv_a3_a_json_document_whose_bytes_are_not_utf8_is_refused_at_write_and_at_verify(self) -> None:
+        """adversary r10 A3 (on d2649c63): the writer and the validator decoded each JSON document with replacement, so a byte that is not UTF-8 reached the strict reader
+        as U+FFFD (valid UTF-8 once re-encoded) and the receipt bound bytes no check had refused: PASS and VERIFIED. Both now refuse the hashed bytes, with one reason."""
+        spec = self.export_spec(maxframes=30)
+        for name, (old, new) in self.R10_NOT_UTF8.items():
+            with self.subTest(at="write", file=name):
+                self.write_export_artifacts(30)
+                # (run_leg stamps the identity into summary.json through json.loads, which a byte that is not UTF-8 cannot pass: stamp first, then edit, then skip it)
+                self.stamp_identity("bachelor", self.build_sha)
+                self.r10_bytes_edit(self.artifacts / name, old, new)
+                self.stamp_identity = lambda *_: None
+                try:
+                    proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                finally:
+                    del self.stamp_identity
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(f"EVIDENCE_UNPARSABLE: export/{name} is not UTF-8 text, so it is not read", receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual(self.validate(receipt, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for name, (old, new) in self.R10_NOT_UTF8.items():
+            with self.subTest(at="verify", file=name):
+                work = self.tmp / f"ev-r10-a3-{name}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+                raw = self.r10_bytes_edit(work / "export" / name, old, new)
+                r = json.loads(json.dumps(receipt))
+                r["export"]["files"][name] = hashlib.sha256(raw).hexdigest()
+                if name == "summary.json" and r["evidence"].get("summaryJsonSha256"):
+                    r["evidence"]["summaryJsonSha256"] = r["export"]["files"][name]
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertIn(f"EVIDENCE_UNPARSABLE: export/{name} is not UTF-8 text, so it is not read", got["reasons"])
+
+    def test_r10_adv_a4_members_named_twice_by_case_are_typed_as_the_strict_reader_types_them(self) -> None:
+        """adversary r10 A4 (on d2649c63): ConvertFrom-Json throws on two members whose names differ only by case. The profile was then EXPORT_PROFILE_ABSENT 'does not parse'
+        (it is a record naming a member twice: EXPORT_RECORD_INVALID), and the writer typed such a summary EVIDENCE_ABSENT while the validator typed the same bytes
+        EVIDENCE_UNPARSABLE. The writer and the validator now give one reason for the summary, and the profile is the record refusal."""
+        spec = self.export_spec(maxframes=30)
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "export-profile.json", b'"raw_input_state": "x"', b'"RAW_INPUT_STATE": "z", "raw_input_state": "x"')
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        problems = receipt["export"]["problems"]
+        self.assertTrue(any(p.startswith("EXPORT_RECORD_INVALID: export-profile.json names a member twice") for p in problems), problems)
+        self.assertFalse(any(p.startswith("EXPORT_PROFILE_ABSENT: export-profile.json does not parse") for p in problems), problems)
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus", "Venue": "bachelor"')
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON", receipt["outcomeDetail"])
+        self.assertNotIn("EVIDENCE_ABSENT", receipt["outcomeDetail"])
+        # the validator, on a happy receipt whose summary is swapped for those bytes (hash claims updated), gives the same reason
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r10-a4"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus", "Venue": "bachelor"')
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON", got["reasons"])
+
+    def test_r11_adv_a1_a_document_refused_as_not_utf8_supplies_nothing_and_its_reason_is_kept_whatever_the_outcome(self) -> None:
+        """adversary r10 pass 4 A1 (on 016453a6): a JSON document refused because its bytes are not UTF-8 was still READ from its replaced text. The writer took the
+        profile's frame count and stage table from it, and when the export outcome was already INVALID (a manifest count mismatch) it dropped the UTF-8 reason. The
+        validator read the replaced summary text too, adding EXPORT_SUMMARY_MISMATCH reasons from bytes it had refused. A refused document now supplies nothing, and
+        its reason stays whatever the outcome is."""
+        spec = self.export_spec(maxframes=30)
+        reason = "EVIDENCE_UNPARSABLE: export/export-profile.json is not UTF-8 text, so it is not read"
+        for label, count_edit in (("profile-only", None), ("profile-and-manifest-count", (b'"count": 30,', b'"count": 29,'))):
+            with self.subTest(at="write", case=label):
+                self.write_export_artifacts(30)
+                self.r10_bytes_edit(self.artifacts / "export-profile.json", b'"raw_input_state": "x"', b'"raw_input_state": "\xff"')
+                if count_edit:
+                    self.r10_bytes_edit(self.artifacts / "output-manifest.json", *count_edit)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(reason, receipt["outcomeDetail"])
+                self.assertIsNone(receipt["metrics"]["profileFramesSucceeded"], receipt["metrics"])
+                self.assertIsNone(receipt["export"]["stages"], receipt["export"]["stages"])
+        # the validator: a summary whose bytes are not UTF-8 AND whose replaced text names another venue gives the UTF-8 reason only (nothing is read from it)
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r11-a1"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        self.r10_bytes_edit(work / "export" / "summary.json", b'"venue": "bachelor"', b'"venue": "ultra-magnus"')
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b"{", b'{"memo": "\xff", ')
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json is not UTF-8 text, so it is not read", got["reasons"])
+        self.assertEqual([x for x in got["reasons"] if x.startswith("EXPORT_SUMMARY_MISMATCH") or x.startswith("EVIDENCE_ABSENT")], [], got["reasons"])
+
+    def test_r11_adv_a3_a_summary_holding_a_lone_surrogate_escape_is_refused_at_write_and_at_verify(self) -> None:
+        """adversary r10 pass 4 A3 (on 016453a6): "\\uD800" is valid UTF-8 ASCII, System.Text.Json parses it, and the strict walk never decoded a string value, so
+        ConvertFrom-Json read it as U+FFFD and the summary bound PASS / VERIFIED_OFFLINE_TEST. Both now refuse it with one reason."""
+        spec = self.export_spec(maxframes=30)
+        lone = b'{"memo": "\\uD800", '
+        why = "EVIDENCE_UNPARSABLE: export/summary.json holds a string that is not Unicode text (a lone UTF-16 surrogate escape)"
+        self.write_export_artifacts(30)
+        self.r10_bytes_edit(self.artifacts / "summary.json", b"{", lone)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn(why, receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        work = self.tmp / "ev-r11-a3"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work)
+        raw = self.r10_bytes_edit(work / "export" / "summary.json", b"{", lone)
+        r = json.loads(json.dumps(receipt))
+        r["export"]["files"]["summary.json"] = hashlib.sha256(raw).hexdigest()
+        if r["evidence"].get("summaryJsonSha256"):
+            r["evidence"]["summaryJsonSha256"] = r["export"]["files"]["summary.json"]
+        got = self.validate(r, spec, evidence_dir=str(work))
+        self.assertEqual(got["status"], "INVALID", got)
+        self.assertTrue(any(x.startswith(why) for x in got["reasons"]), got["reasons"])
+
+    def test_r11_pass5_a3_a1_a_refused_published_document_makes_a_failure_terminal_invalid_at_write_and_at_verify(self) -> None:
+        """adversary r11 pass 5 A3 (and A1, on d4b37fbb): Get-DvExportOutcome returns a failure terminal (EXPORT_EXIT_NONZERO) as FAIL before it reads a problem, so a
+        published output-manifest.json the strict reader refuses ({"count":0,"count":0}), an EMPTY one (the reader's '' is 'absent') or one with two byte-order marks
+        stayed a product FAIL. A published document that is refused makes the leg INVALID whatever the outcome, at write and at re-derivation."""
+        spec = self.export_spec(maxframes=30)
+        bad = {"twice": ('{"count":0,"count":0}'.encode(), "EXPORT_OUTPUT_MISMATCH: output-manifest.json names a member twice"),
+               "empty": (b"", "EXPORT_OUTPUT_MISMATCH: output-manifest.json holds no JSON object"),
+               "two-boms": (b"\xef\xbb\xbf\xef\xbb\xbf{}", "EXPORT_OUTPUT_MISMATCH: output-manifest.json begins with more than one byte-order mark")}
+        for label, (raw, why) in bad.items():
+            with self.subTest(at="write", case=label):
+                self.write_export_artifacts(30, result="EXPORT_EXIT_NONZERO")
+                (self.artifacts / "output-manifest.json").write_bytes(raw)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_EXIT_NONZERO", 46), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(why, receipt["outcomeDetail"])
+        self.write_export_artifacts(30, result="EXPORT_EXIT_NONZERO")
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_EXIT_NONZERO", 46), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "FAIL", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for label, (raw, why) in bad.items():
+            with self.subTest(at="verify", case=label):
+                work = self.tmp / f"ev-r11-p5-{label}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(good["evidence"]["localEvidenceDir"], work)
+                (work / "export" / "output-manifest.json").write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"]["output-manifest.json"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(x.startswith(why) for x in got["reasons"]), got["reasons"])
+
+    def test_r11_pass5_a2_two_byte_order_marks_are_refused_by_the_writer_as_the_validator_refuses_them(self) -> None:
+        """adversary r11 pass 5 A2 (on d4b37fbb): the writer stripped EVERY leading U+FEFF (TrimStart) while the validator strips one, and the strict reader re-encoded a
+        remaining mark and skipped it, so a profile or summary that starts with two byte-order marks read PASS at write. The writer now decodes as the validator does."""
+        spec = self.export_spec(maxframes=30)
+        for name, why in (("export-profile.json", "EXPORT_RECORD_INVALID: export-profile.json begins with more than one byte-order mark"),
+                          ("summary.json", "EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON")):
+            with self.subTest(file=name):
+                self.write_export_artifacts(30)
+                p = self.artifacts / name
+                p.write_bytes(b"\xef\xbb\xbf\xef\xbb\xbf" + p.read_bytes())
+                # (the harness's identity stamp re-reads summary.json through Python's json, which refuses a BOM; an export leg reads no display.venue, so it is skipped)
+                self.stamp_identity = lambda *_a, **_k: None
+                try:
+                    proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                finally:
+                    del self.stamp_identity
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(why, receipt["outcomeDetail"])
+
+    def test_r11_pass5_a4_every_kept_reason_is_appended_even_when_the_detail_echoes_its_text(self) -> None:
+        """adversary r11 pass 5 A4 (on d4b37fbb): the writer appended the UTF-8 reasons only when the detail did not already CONTAIN the first one, and a profile member
+        named after that reason (a legal *_ms name, echoed by its raw-form refusal) suppressed both genuine reasons. Each kept reason is now appended whenever the
+        identity gate did not already name it."""
+        spec = self.export_spec(maxframes=30)
+        reasons = [f"EVIDENCE_UNPARSABLE: export/{n} is not UTF-8 text, so it is not read" for n in ("summary.json", "output-manifest.json")]
+        self.write_export_artifacts(30)
+        (self.artifacts / "summary.json").write_bytes(b"\xff")
+        (self.artifacts / "output-manifest.json").write_bytes(b"\xff")
+        p = self.artifacts / "export-profile.json"
+        p.write_bytes(p.read_bytes().replace(b'"raw_input_state": "x"', b'"raw_input_state": "x", "' + reasons[0].encode() + b'_ms": 1e0', 1))
+        # (the harness's identity stamp re-reads summary.json as UTF-8 text, which these bytes are not; an export leg reads no display.venue, so it is skipped)
+        self.stamp_identity = lambda *_a, **_k: None
+        try:
+            proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        finally:
+            del self.stamp_identity
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        detail = receipt["outcomeDetail"]
+        self.assertGreaterEqual(detail.count(reasons[0]), 2, detail)
+        self.assertGreaterEqual(detail.count(reasons[1]), 1, detail)
+
     def test_a_summary_observed_on_another_venue_is_invalid_at_write_and_at_verify(self) -> None:
         """adversary r2 A4 (on c3768da1): summary.venue is the host the job MEASURED on (Get-AttrCudaMeasurementVenue); only summary.declaredVenue was compared, so
         a Bachelor receipt whose job ran on Ultra-Magnus wrote PASS and re-derived VERIFIED. Both identity loops now compare it."""
@@ -3871,6 +4543,101 @@ class ExportRunnerTests(RunnerHarness, unittest.TestCase):
                 (work / "export" / "export-profile.json").write_bytes(raw)
                 r = json.loads(json.dumps(good))
                 r["export"]["files"]["export-profile.json"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(code in x for x in got["reasons"]), got)
+
+    def test_r1_an_absent_llrawproc_sum_member_beside_the_bracket_is_typed_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R1 (opus r1 H2 / fable r1 H1): the typed absence rule through the WRITER (Invoke-VenueLeg, the leg's shipped criteria) and the receipt
+        VALIDATOR (a good receipt whose hashed export-profile.json is rewritten, every claim updated to match): each R1 row is INVALID EXPORT_STAGE_SUM_UNDERIVABLE, never PASS.
+        The bracket-absent control still writes PASS and verifies."""
+        spec = self.export_spec(maxframes=30)
+        bad = [b for b in TOTAL_CONTAINMENT_BAD if b[2] == SUM_UNDERIVABLE]
+        self.assertEqual(len(bad), 3)
+        self.write_export_artifacts(30, profile_text=cdng_total_profile(self.sha, drop=("llrawproc_ms", "llrawproc_other_ms")))
+        proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        self.assertEqual(self.validate(receipt, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        for name, kw, code, needle in bad:
+            with self.subTest(case=name, via="writer"):
+                self.write_export_artifacts(30, profile_text=cdng_total_profile(self.sha, **kw))
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(code, receipt["outcomeDetail"])
+                self.assertIn(needle, receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        evdir = Path(good["evidence"]["localEvidenceDir"])
+        for name, kw, code, needle in bad:
+            with self.subTest(case=name, via="validator"):
+                work = self.tmp / f"ev-r1-{name}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(evdir, work)
+                raw = cdng_total_profile(self.sha, **kw).encode("utf-8")
+                (work / "export" / "export-profile.json").write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"]["export-profile.json"] = hashlib.sha256(raw).hexdigest()
+                got = self.validate(r, spec, evidence_dir=str(work))
+                self.assertEqual(got["status"], "INVALID", got)
+                self.assertTrue(any(code in x and needle in x for x in got["reasons"]), got)
+
+    def test_r2_a_member_named_twice_in_a_published_export_document_is_typed_at_write_and_in_the_receipt_rederivation(self) -> None:
+        """EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): ConvertFrom-Json keeps only the LAST of two members of one name, so a summary.json naming venue twice, a manifest naming
+        count twice or a profile frame naming llrawproc_total_ms twice read as the last one and PASSED. Writer (Invoke-VenueLeg, summary.json: EVIDENCE_UNPARSABLE; the profile
+        and manifest through the shared reader) and validator (a good receipt whose hashed document is rewritten, every claim updated) each type it, never PASS / VERIFIED."""
+        spec = self.export_spec(maxframes=30)
+        summary_dup = ('"venue": "bachelor"', '"venue": "ultra-magnus", "venue": "bachelor"')
+        dup_profile = cdng_total_profile(self.sha, per_frame={7: {"llrawproc_total_ms": 40.0}}).replace('"llrawproc_total_ms": 40.0', '"llrawproc_total_ms": "900", "llrawproc_total_ms": 40', 1)
+        dup_manifest = output_manifest(30).replace('"count": 30', '"count": 999, "count": 30', 1)
+        with self.subTest(document="summary.json", via="writer"):
+            self.write_export_artifacts(30)
+            s = (self.artifacts / "summary.json").read_text(encoding="utf-8")
+            self.assertEqual(s.count(summary_dup[0]), 1)
+            (self.artifacts / "summary.json").write_text(s.replace(*summary_dup), encoding="utf-8")
+            # (the harness's identity stamp re-serializes summary.json through Python's json, which keeps only the last member too; an export leg reads no display.venue, so it is skipped here)
+            self.stamp_identity = lambda *_a, **_k: None
+            try:
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+            finally:
+                del self.stamp_identity
+            self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+            self.assertIn(summary_dup[1], (Path(receipt["evidence"]["localEvidenceDir"]) / "export" / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+            self.assertIn("EVIDENCE_UNPARSABLE: export/summary.json names a member twice in one object", receipt["outcomeDetail"])
+        for doc, kw, code in (("export-profile.json", dict(profile_text=dup_profile), RECORD_INVALID), ("output-manifest.json", dict(manifest=dup_manifest), "EXPORT_OUTPUT_MISMATCH")):
+            with self.subTest(document=doc, via="writer"):
+                self.write_export_artifacts(30, **kw)
+                proc, receipt, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+                self.assertIsNotNone(receipt, proc.stdout[-3000:] + proc.stderr[-3000:])
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+                self.assertIn(f"{code}: {doc} names a member twice in one object", receipt["outcomeDetail"])
+        self.write_export_artifacts(30)
+        proc, good, _ = self.run_leg("bachelor", spec, token=("EXPORT_CAPTURED", 0), extra=["-Backend", "cpu"])
+        self.assertIsNotNone(good, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(good["outcome"], "PASS", good["outcomeDetail"])
+        self.assertEqual(self.validate(good, spec)["status"], "VERIFIED_OFFLINE_TEST")
+        evdir = Path(good["evidence"]["localEvidenceDir"])
+        summary_text = (evdir / "export" / "summary.json").read_text(encoding="utf-8")
+        for doc, text, code in (("summary.json", summary_text.replace(*summary_dup), "EVIDENCE_UNPARSABLE: export/summary.json names a member twice in one object"),
+                                ("export-profile.json", dup_profile, "EXPORT_RECORD_INVALID: export-profile.json names a member twice in one object"),
+                                ("output-manifest.json", dup_manifest, "EXPORT_OUTPUT_MISMATCH: output-manifest.json names a member twice in one object")):
+            with self.subTest(document=doc, via="validator"):
+                self.assertNotEqual(text, (evdir / "export" / doc).read_text(encoding="utf-8"))
+                work = self.tmp / f"ev-r2-{doc}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(evdir, work)
+                raw = text.encode("utf-8")
+                (work / "export" / doc).write_bytes(raw)
+                r = json.loads(json.dumps(good))
+                r["export"]["files"][doc] = hashlib.sha256(raw).hexdigest()
+                if doc == "summary.json" and r["evidence"].get("summaryJsonSha256"):
+                    r["evidence"]["summaryJsonSha256"] = hashlib.sha256(raw).hexdigest()
                 got = self.validate(r, spec, evidence_dir=str(work))
                 self.assertEqual(got["status"], "INVALID", got)
                 self.assertTrue(any(code in x for x in got["reasons"]), got)

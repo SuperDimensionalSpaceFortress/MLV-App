@@ -94,7 +94,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
+# (EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10, adversary r10 A1: the module object THIS import loaded, so a module-scope call reaches this copy even when the session holds
+# another DualVenueRunner imported from another path; Get-Module by name returned both, and & on that array threw before the receipt was written)
+$dvRunnerModule = Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -PassThru | Where-Object { $_.Name -ceq 'DualVenueRunner' } | Select-Object -First 1
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
 foreach ($seam in 'ConsentPath', 'VenueTablePath', 'RepoRoot', 'WorkDir', 'UmRunScript', 'GeneratorScript') {
@@ -834,7 +836,7 @@ $evidenceDir = Join-Path $evidenceBase $receipt.receiptId
 # <evidence>\export, hashed there into receipt.export.files, and read back by Get-DvExportEvidence; the outcome is Get-DvExportOutcome's, the same rule
 # Test-DvReceiptValid re-derives. A captured run whose identity, evidence or dual-ISO class does not bind is INVALID, never PASS or FAIL.
 if ($isExport) {
-    $exportFiles = [ordered]@{}; $exportTexts = @{}; $collected = $false
+    $exportFiles = [ordered]@{}; $exportTexts = @{}; $collected = $false; $exportNotUtf8 = [System.Collections.Generic.List[string]]::new(); $exportDocRefusals = [System.Collections.Generic.List[string]]::new()
     if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Container)) {
         $exportDir = Join-Path $evidenceDir 'export'
         Invoke-DvCollect 'mkdir' $exportDir { New-Item -ItemType Directory -Force -Path $exportDir | Out-Null }
@@ -845,7 +847,22 @@ if ($isExport) {
             Invoke-DvCollect 'copy' $src { Copy-Item -LiteralPath $src -Destination $dst }
             $exportBytes = [byte[]](Invoke-DvCollect 'read' $dst { , [IO.File]::ReadAllBytes($dst) })
             $exportFiles[$name] = Get-DvSha256OfBytes $exportBytes
-            $exportTexts[$name] = [Text.UTF8Encoding]::new($false).GetString($exportBytes).TrimStart([char]0xFEFF)
+            # r11 (adversary r11 pass 5 A2): decoded as the validator decodes it (ConvertTo-DvText): ONE leading byte-order mark is dropped, never every one (TrimStart read
+            # a document with two marks as clean text the validator refuses)
+            $exportText = [Text.UTF8Encoding]::new($false).GetString($exportBytes)
+            if ($exportText.Length -gt 0 -and $exportText[0] -eq [char]0xFEFF) { $exportText = $exportText.Substring(1) }
+            $exportTexts[$name] = $exportText
+            # r10 (adversary r10 A3): a JSON document is checked as the BYTES the receipt hashes. The text above replaces a byte that is not UTF-8 with U+FFFD, which the
+            # strict reader then accepted; the validator refuses the same bytes with the same reason (Test-DvExportJsonNotUtf8, module-private)
+            # r11 (adversary r10 pass 4 A1): and a refused document is not READ: its replaced text is dropped, so it supplies no metric, stage table or identity field
+            # (the profile of a refused export-profile.json is absent to the reader, as the validator, which re-derives nothing past an INVALID reason, never reads it)
+            if (& $dvRunnerModule { param($n, $b) Test-DvExportJsonNotUtf8 -Name $n -Bytes $b } $name $exportBytes) { $exportNotUtf8.Add($name); $exportTexts.Remove($name) }
+            # r11 (adversary r11 pass 5 A1 / A3): the profile and the manifest are judged as the bytes they are (Get-DvExportDocumentRefusal, the validator's call too), so a
+            # refused one is INVALID whatever the job's result (a failure terminal kept FAIL), and an EMPTY published one is not taken for an absent one
+            if (-not ($exportNotUtf8 -ccontains $name)) {
+                $docWhy = & $dvRunnerModule { param($n, $b) Get-DvExportDocumentRefusal -Name $n -Bytes $b } $name $exportBytes
+                if ($null -ne $docWhy) { $exportDocRefusals.Add([string]$docWhy) }
+            }
         }
         $umRunLocal = Join-Path $evidenceDir 'um-run.json'
         $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
@@ -857,7 +874,17 @@ if ($isExport) {
     }
     $receipt.export.files = $exportFiles
     $exportSummary = $null
-    if ($exportTexts.ContainsKey('summary.json')) { try { $exportSummary = $exportTexts['summary.json'] | ConvertFrom-Json -ErrorAction Stop } catch { $exportSummary = $null } }
+    # (r10, adversary r10 A4: a summary ConvertFrom-Json cannot read -- members whose names differ only by case -- is EVIDENCE_UNPARSABLE, as the validator types it, not ABSENT)
+    $exportSummaryUnparsable = $false
+    if ($exportTexts.ContainsKey('summary.json')) { try { $exportSummary = $exportTexts['summary.json'] | ConvertFrom-Json -ErrorAction Stop } catch { $exportSummary = $null; $exportSummaryUnparsable = $true } }
+    # EXPORT-CDNG-TOTAL-CONTAINMENT-2 R2 (adversary A5): the summary is read as the validator reads it (Test-DvExportReceiptValid), through the module's ONE strict refusal
+    # (Get-DvExportStrictJsonRefusal, called in the module's scope: it is not exported) on the same text: one JSON object, no member named twice (ConvertFrom-Json keeps only the
+    # last, so "venue" twice was bound by its last value). A refusal is typed below.
+    $exportSummaryStrict = $null
+    if ($null -ne $exportSummary) {
+        $exportSummaryStrict = & $dvRunnerModule { param($t) Get-DvExportStrictJsonRefusal $t } ([string]$exportTexts['summary.json'])
+        if ($null -ne $exportSummaryStrict) { $exportSummary = $null }
+    }
     $exportEvidence = Get-DvExportEvidence -Format ([string]$spec.export.format) -MaxFrames ([int]$spec.export.maxFrames) -DualIsoExpected ([bool]$spec.export.dualIsoExpected) `
         -ExpectedBuildId $SourceCommit -ProfileText ([string]$exportTexts['export-profile.json']) -StageLogText ([string]$exportTexts['stage-timing.log']) `
         -BatchLogText ([string]$exportTexts['batch.log']) -OutputManifestText ([string]$exportTexts['output-manifest.json'])
@@ -868,7 +895,13 @@ if ($isExport) {
     $receipt.export.containmentAdvisory = @($exportEvidence.containmentAdvisory)
     # the run IS the leg the receipt names: the hashed summary.json's own identity (the validator checks the same fields)
     $identityProblems = @()
+    $notUtf8Problems = @(foreach ($name in $exportNotUtf8) { "EVIDENCE_UNPARSABLE: export/$name is not UTF-8 text, so it is not read" })
+    $identityProblems += $notUtf8Problems
+    $identityProblems += @($exportDocRefusals)
     if (-not $collected) { $identityProblems += 'EVIDENCE_ABSENT: the job published no artifacts directory' }
+    elseif ($exportNotUtf8 -ccontains 'summary.json') { }   # (typed by the loop above; its replaced text is not read)
+    elseif ($exportSummaryUnparsable) { $identityProblems += 'EVIDENCE_UNPARSABLE: export/summary.json is not valid JSON' }
+    elseif ($null -ne $exportSummaryStrict) { $identityProblems += "EVIDENCE_UNPARSABLE: export/summary.json $exportSummaryStrict, so it is not read" }
     elseif ($null -eq $exportSummary) { $identityProblems += 'EVIDENCE_ABSENT: the job published no readable summary.json' }
     else {
         foreach ($pair in @(@('schema', 'export-stage-job.v1'), @('legType', 'export'), @('format', [string]$spec.export.format), @('clipId', [string]$spec.clipId), @('backend', 'cpu'),
@@ -880,7 +913,14 @@ if ($isExport) {
     $exportCriteria = Get-DvProp (Get-DvProp (Get-DvProp $spec 'criteria') ([string]$role)) 'cpu'
     $exportOutcome = Get-DvExportOutcome -ResultToken $token -ExitCode $exitCode -Evidence $exportEvidence -Criteria $exportCriteria
     $exportFinal = $exportOutcome.outcome; $exportDetail = [string]$exportOutcome.detail
-    if ((Test-DvOrdinalIn $exportFinal @('PASS', 'FAIL')) -and $identityProblems.Count -gt 0) { $exportFinal = 'INVALID'; $exportDetail = "the job result derives $($exportOutcome.outcome) but the run does not bind: $($identityProblems -join '; ')" }
+    $identityGateNamedThem = $false
+    if ((Test-DvOrdinalIn $exportFinal @('PASS', 'FAIL')) -and $identityProblems.Count -gt 0) { $exportFinal = 'INVALID'; $exportDetail = "the job result derives $($exportOutcome.outcome) but the run does not bind: $($identityProblems -join '; ')"; $identityGateNamedThem = $true }
+    # r11 (adversary r10 pass 4 A1): a document refused as not UTF-8 keeps its reason WHATEVER the outcome. The gate above names it only beside a PASS / FAIL, so an outcome
+    # already INVALID (the refused profile now reads absent; a manifest whose count does not bind) dropped it
+    # (r11, adversary r11 pass 5 A4: decided by whether the gate above NAMED them, never by a substring test of the detail, which a profile member named after the reason
+    # and echoed by its own refusal satisfied; the refused profile and manifest (pass 5 A1 / A3) are kept the same way)
+    $keptProblems = @(@($notUtf8Problems) + @($exportDocRefusals))
+    if (-not $identityGateNamedThem -and $keptProblems.Count -gt 0) { $exportDetail = "$exportDetail; $($keptProblems -join '; ')" }
     $receipt.export.verdict = $exportFinal
     Write-Output ("DVE_EXPORT format={0} framesExported={1} exportFps={2} largestStage={3} problems={4}" -f $spec.export.format, $exportEvidence.metrics.framesExported, $exportEvidence.metrics.exportFps, $exportEvidence.metrics.largestStage, @($exportEvidence.problems).Count)
     Complete-Receipt $exportFinal $exportDetail

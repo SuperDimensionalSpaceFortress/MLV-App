@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import shutil
 import struct
 import tempfile
 import unittest
@@ -1833,6 +1835,312 @@ class SameFrameLegSpecTests(unittest.TestCase):
         for name in cases:
             with self.subTest(spec=name):
                 self.assertEqual(rows[name][0], "", rows[name][1])
+
+
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7): one pwsh process holds each evidence file in turn with FileShare.None and calls the READER's
+# validator on the receipt; a row per file: ROW <tab> <path relative to the evidence dir, '' = nothing held> <tab> <status or THREW> <tab> <reasons or message>.
+VALIDATOR_HOLD_PROBE = r"""$ErrorActionPreference = 'Stop'
+Import-Module $env:DVE_MODULE -Force
+$dir = $env:DVE_EVIDENCE_DIR
+$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json
+$specBytes = [IO.File]::ReadAllBytes($env:DVE_SPEC_PATH)
+function Write-ValidatorRow([string]$Rel) {
+    try { $v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $dir -OfflineLegSpecBytes $specBytes; Write-Output ("ROW`t$Rel`t" + $v.status + "`t" + (@($v.reasons) -join ' ;; ')) }
+    catch { Write-Output ("ROW`t$Rel`tTHREW`t" + (([string]$_.Exception.Message) -replace '\s+', ' ')) }
+}
+if ($env:DVE_INJECT_FIRST) { $env:DVE_INJECT = '1' }
+Write-ValidatorRow ''
+$env:DVE_INJECT = ''
+# r7: FullName is the EXPANDED long form even when $dir is an 8.3 short form (hosted CI's C:\Users\RUNNER~1\...), so the cut is taken from the expanded root
+$root = [IO.Path]::GetFullPath($dir).TrimEnd('\')
+foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName)) {
+    $rel = $f.FullName.Substring($root.Length + 1)
+    $h = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try { Write-ValidatorRow $rel } finally { $h.Dispose() }
+}
+"""
+
+# EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10 (fable r9 B1 + B2, opus key3 INV-2, sol r9 finding 3): a file or directory that turns unreadable INSIDE the validator's call,
+# at one exact point, driven by a seam (no timing): the module's own functions are shadowed in its scope, so the action fires the moment the validator
+#   after-hash   -- has computed the sha256 $env:DVE_SEAM_SHA (by Get-DvSha256OfFile or Get-DvSha256OfBytes), or
+#   after-exists -- has seen Test-Path -LiteralPath $env:DVE_SEAM_TARGET answer True,
+# and the action is lock (FileShare.None, held to the end of the call) or remove (renamed away; a directory too). It fires once. One row:
+# RESULT <tab> <status or THREW> <tab> <reasons or message> <tab> fired=<n>. $env:DVE_EAP is the caller's $ErrorActionPreference (Stop or Continue).
+VALIDATOR_SEAM_PROBE = r"""$ErrorActionPreference = $env:DVE_EAP
+Import-Module $env:DVE_MODULE -Force
+$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json
+$specBytes = [IO.File]::ReadAllBytes($env:DVE_SPEC_PATH)
+& (Get-Module DualVenueRunner) {
+    $script:dvSeamFired = 0; $script:dvSeamHold = $null
+    $script:dvSeamTarget = [IO.Path]::GetFullPath($env:DVE_SEAM_TARGET)
+    $script:dvSeamOrigFile = ${function:Get-DvSha256OfFile}; $script:dvSeamOrigBytes = ${function:Get-DvSha256OfBytes}
+    function script:Invoke-DvSeam {
+        if ($script:dvSeamFired -gt 0) { return }
+        $script:dvSeamFired++
+        $t = $script:dvSeamTarget
+        if ($env:DVE_SEAM_ACTION -ceq 'lock') { $script:dvSeamHold = [IO.File]::Open($t, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }
+        # (r11, adversary r10 pass 4 A4: 'file' renames the directory away and puts a zero-byte ordinary FILE at its path, before the listing runs)
+        elseif ($env:DVE_SEAM_ACTION -ceq 'file') { [IO.Directory]::Move($t, $t + '.gone'); [IO.File]::WriteAllBytes($t, [byte[]]@()) }
+        elseif ([IO.Directory]::Exists($t)) { [IO.Directory]::Move($t, $t + '.gone') }
+        else { [IO.File]::Move($t, $t + '.gone') }
+    }
+    if ($env:DVE_SEAM_WHEN -ceq 'after-hash') {
+        function script:Get-DvSha256OfFile([string]$Path) { $h = & $script:dvSeamOrigFile $Path; if ($h -ceq $env:DVE_SEAM_SHA) { Invoke-DvSeam }; $h }
+        function script:Get-DvSha256OfBytes([byte[]]$Bytes) { $h = & $script:dvSeamOrigBytes $Bytes; if ($h -ceq $env:DVE_SEAM_SHA) { Invoke-DvSeam }; $h }
+    }
+    else {
+        function script:Test-Path {
+            $ok = Microsoft.PowerShell.Management\Test-Path @args
+            $i = [Array]::IndexOf([object[]]$args, '-LiteralPath')
+            if ($ok -and $i -ge 0 -and [string]::Equals([IO.Path]::GetFullPath([string]$args[$i + 1]), $script:dvSeamTarget, [StringComparison]::OrdinalIgnoreCase)) { Invoke-DvSeam }
+            $ok
+        }
+    }
+}
+try { $v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $env:DVE_EVIDENCE_DIR -OfflineLegSpecBytes $specBytes; $row = "RESULT`t" + $v.status + "`t" + (@($v.reasons) -join ' ;; ') }
+catch { $row = "RESULT`tTHREW`t" + (([string]$_.Exception.Message) -replace '\s+', ' ') }
+Write-Output ($row + "`tfired=" + (& (Get-Module DualVenueRunner) { $script:dvSeamFired }))
+"""
+
+
+def validator_seam_row(work: Path, receipt: dict, spec: Path, evidence_dir: Path, when: str, action: str, target: Path, sha: str = "",
+                       eap: str = "Stop", module: Path = DV / "DualVenueRunner.psm1") -> tuple[str, str, int]:
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r10: one VALIDATOR_SEAM_PROBE call -> (status or THREW, reasons or message, times the seam fired)."""
+    receipt_path = work / "seam-probe-receipt.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    proc = run_pwsh(["-Command", VALIDATOR_SEAM_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path), "DVE_EVIDENCE_DIR": str(evidence_dir),
+                                                                  "DVE_SPEC_PATH": str(spec), "DVE_SEAM_WHEN": when, "DVE_SEAM_ACTION": action,
+                                                                  "DVE_SEAM_TARGET": str(target), "DVE_SEAM_SHA": sha, "DVE_EAP": eap})
+    rows = [line.split("\t") for line in proc.stdout.splitlines() if line.startswith("RESULT\t")]
+    if proc.returncode != 0 or len(rows) != 1 or len(rows[0]) != 4 or not rows[0][3].startswith("fired="):
+        raise AssertionError("the seam probe gave no single RESULT row: " + proc.stdout + proc.stderr)
+    return rows[0][1], rows[0][2], int(rows[0][3][len("fired="):])
+
+
+def windows_short_path(path: str) -> str:
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r7: the 8.3 short spelling of an existing path (GetShortPathNameW), or the path itself when the volume gives it none."""
+    import ctypes  # Windows-only caller (requires_windows_pwsh); imported here so the module still imports elsewhere
+    buf = ctypes.create_unicode_buffer(32768)
+    n = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+    return buf.value if 0 < n < len(buf) else str(path)
+
+
+@requires_windows_pwsh
+class EvidenceUnreadableReaderTests(PairedStillsHarness, unittest.TestCase):
+    """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r4 (R4, adversary A7; design text: a read that throws "must never escape Test-DvReceiptValid as an exception").
+    Every evidence read inside the validator's call tree (um-run.json, export/<name>, the paired stills and Get-DvPairedSeekVerdict's re-read of them, the
+    contact frames, the sheet, ...) runs under ONE guard at its entry: a file held with FileShare.None ends the READER's call as a typed INCOMPLETE,
+    `EVIDENCE_UNREADABLE: <path> could not be read (<type>)`, never an exception. The WRITER keeps CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5's class: it
+    re-throws the typed verdict as DVE_EVIDENCE_VALIDATION_IO|<path>|<reason>, so the leg still ends UNRESOLVED. A throw that is not an I/O failure still escapes."""
+
+    def passing_receipt(self, leg_id: str) -> dict:
+        self.write_artifacts(sheet=True, raw_frames=True)
+        self.write_seek_stills([seek_sidecar(50), seek_sidecar(150)])
+        self.spec = self.paired_spec(leg_id)
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.spec, extra=["-Backend", "cpu"])
+        self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+        self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+        return receipt
+
+    def hold_rows(self, receipt: dict, module: Path = DV / "DualVenueRunner.psm1", inject_first: bool = False,
+                  evidence_dir: str | None = None) -> dict[str, tuple[str, str]]:
+        """One row per held file (the leg spec the runner ran is the paired-still contract in offline test mode, as the writer passes it).
+        inject_first: DVE_INJECT=1 for the unheld first call only (a mutated module throws on it), then the held calls run in the SAME process.
+        evidence_dir: the -EvidenceDir spelling to pass (r7: an 8.3 short form); default, the receipt's own localEvidenceDir."""
+        receipt_path = self.tmp / "hold-probe-receipt.json"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        proc = run_pwsh(["-Command", VALIDATOR_HOLD_PROBE], env_extra={"DVE_MODULE": str(module), "DVE_RECEIPT_PATH": str(receipt_path),
+                                                                      "DVE_EVIDENCE_DIR": evidence_dir or receipt["evidence"]["localEvidenceDir"], "DVE_SPEC_PATH": str(self.spec),
+                                                                      "DVE_INJECT_FIRST": "1" if inject_first else ""})
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("ROW\t"):
+                _, rel, status, text = (line.split("\t", 3) + [""])[:4]
+                rows[rel] = (status, text)
+        self.assertIn("", rows, proc.stdout + proc.stderr)
+        return rows
+
+    def test_r4_every_evidence_file_held_with_file_share_none_is_a_typed_incomplete_never_a_throw(self) -> None:
+        rows = self.hold_rows(self.passing_receipt("unreadable-reader"))
+        control, control_text = rows.pop("")
+        self.assertEqual(control, "VERIFIED_OFFLINE_TEST", "the unheld control re-derives: " + control_text)
+        unreadable = set()
+        for rel, (status, text) in sorted(rows.items()):
+            with self.subTest(held=rel):
+                self.assertNotEqual(status, "THREW", f"holding {rel} threw out of Test-DvReceiptValid: {text}")
+                if status != control:
+                    self.assertEqual(status, "INCOMPLETE", text)
+                    self.assertEqual(text, f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)")
+                    unreadable.add(rel)
+        # the sites the class sweep names: the run's records, um-run.json, the paired stills (and Get-DvPairedSeekVerdict's re-read) and the contact frames
+        # (this leg's validator does not read contact-sheet\sheet.png: holding it leaves the verdict unchanged, which the loop above admits)
+        for required in ("summary.json", "um-run.json", "paired-seek\\contact-sheet\\raw\\frame-00.png", "contact-frames.json", "contact-sheet\\raw\\frame-00.png"):
+            self.assertIn(required, unreadable, sorted(rows))
+
+    def test_r4_a_throw_that_is_not_an_io_failure_still_escapes_the_reader(self) -> None:
+        receipt = self.passing_receipt("unreadable-non-io")
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    if ($env:DVE_INJECT -eq '1') { throw 'INJECTED_NON_IO_FAILURE' }\n" + anchor)])
+        rows = self.hold_rows(receipt, dv / "DualVenueRunner.psm1", inject_first=True)
+        status, text = rows[""]
+        self.assertEqual(status, "THREW")
+        self.assertIn("INJECTED_NON_IO_FAILURE", text)
+        # r4 fix 1 (adversary A1 on 29866a79): the guard's re-entry state is released after an escaping throw, so the NEXT call in the same session is guarded
+        self.assertEqual(rows["summary.json"], ("INCOMPLETE", "EVIDENCE_UNREADABLE: summary.json could not be read (IOException)"))
+
+    def test_r7_an_evidence_dir_spelled_by_its_8dot3_short_form_still_names_each_unreadable_file_relative_to_it(self) -> None:
+        # Hosted CI on 25ea52c3 (windows shard 2/8): tempfile spelled the dir C:\Users\RUNNER~1\..., and .NET quotes the EXPANDED C:\Users\runneradmin\... in its
+        # IOException message, so the text prefix cut missed and the reason showed the full path. The reader now compares the expanded forms of both.
+        receipt = self.passing_receipt("unreadable-short-name")
+        long_dir = receipt["evidence"]["localEvidenceDir"]
+        short_dir = windows_short_path(long_dir)
+        if short_dir.casefold() == long_dir.casefold():
+            self.skipTest("this volume gives the evidence dir no 8.3 short name")
+        rows = self.hold_rows(receipt, evidence_dir=short_dir)
+        control, control_text = rows.pop("")
+        self.assertEqual(control, "VERIFIED_OFFLINE_TEST", "the unheld control re-derives under the short spelling: " + control_text)
+        for required in ("summary.json", "um-run.json", "contact-frames.json", "paired-seek\\contact-sheet\\raw\\frame-00.png"):
+            with self.subTest(held=required):
+                self.assertEqual(rows[required], ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {required} could not be read (IOException)"))
+
+    def test_r4_fix1_a1_no_caller_can_switch_the_guard_off(self) -> None:
+        # adversary A1 on 29866a79: the exported validator took -EvidenceIoUnguarded, a caller-supplied knob that skipped the guard. Its parameters are now exactly
+        # the documented ones; the re-entry state is module-private.
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'DualVenueRunner.psm1'}' -Force\n"
+                         "(Get-Command Test-DvReceiptValid).Parameters.Keys | Where-Object { $_ -notin [System.Management.Automation.PSCmdlet]::CommonParameters } | Sort-Object"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([l.strip() for l in proc.stdout.splitlines() if l.strip()],
+                         sorted(["Receipt", "RepoRoot", "EvidenceDir", "AllowOfflineTestMode", "OfflineLegSpecBytes", "ReceiptText"], key=str.lower))
+
+    def test_r4_fix1_a4_the_unreadable_path_keeps_an_apostrophe_and_a_double_space(self) -> None:
+        # adversary A4 on 29866a79 (and its writer sibling): the path was cut at an embedded apostrophe, and whitespace was collapsed BEFORE the path was taken
+        receipt = self.passing_receipt("unreadable-path-shape")
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        cases = {"apostrophe": "C:\\evidence\\owner's clip\\summary.json", "double-space": "C:\\evidence\\clip  1\\summary.json",
+                 "unc": "\\\\host\\share\\it's  here\\um-run.json"}
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, "    throw [System.IO.IOException]::new($env:DVE_IO_MESSAGE)\n" + anchor)])
+        # the writer's catch takes its path with the SAME helper (the sibling A4 names)
+        module = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        write = re.search(r"^function Write-DvReceipt \{.*?^\}", module, re.S | re.M).group(0)
+        validator = re.search(r"^function Test-DvReceiptValid \{.*?^\}", module, re.S | re.M).group(0)
+        for body in (write, validator):
+            self.assertIn("Get-DvQuotedPathInMessage", body)
+            self.assertNotIn("[^']+)'\")", body)
+        for case, path in cases.items():
+            with self.subTest(case=case):
+                message = f"The process cannot access the file '{path}' because it is being used by another process."
+                receipt_path = self.tmp / "path-shape-receipt.json"
+                receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'\nImport-Module '{dv / 'DualVenueRunner.psm1'}' -Force\n"
+                                 "$r = [IO.File]::ReadAllText($env:DVE_RECEIPT_PATH) | ConvertFrom-Json\n"
+                                 "$v = Test-DvReceiptValid -Receipt $r -AllowOfflineTestMode -EvidenceDir $env:DVE_EVIDENCE_DIR -OfflineLegSpecBytes ([IO.File]::ReadAllBytes($env:DVE_SPEC_PATH))\n"
+                                 "Write-Output ('PATH=' + $v.evidenceUnreadable.path)\nWrite-Output ('REASON=' + @($v.reasons)[0])\n"],
+                                env_extra={"DVE_RECEIPT_PATH": str(receipt_path), "DVE_EVIDENCE_DIR": receipt["evidence"]["localEvidenceDir"],
+                                           "DVE_SPEC_PATH": str(self.spec), "DVE_IO_MESSAGE": message})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("PATH=" + path, proc.stdout.splitlines(), proc.stdout)
+                self.assertIn(f"REASON=EVIDENCE_UNREADABLE: {path} could not be read (IOException)", proc.stdout.splitlines(), proc.stdout)
+
+    def test_r4_the_validators_own_tail_visual_unreadable_throw_is_typed_for_the_reader(self) -> None:
+        # SIBLING (the class sweep): the validator's DVE_TAIL_VISUAL_UNREADABLE throw (an app-visual.json held with FileShare.None) is an unreadable evidence file
+        # too. Its text stays (another card pins it, and the writer's tag is unchanged); the reader gets the typed verdict. Injected at the same seam as above.
+        receipt = self.passing_receipt("unreadable-tail-visual")
+        held = receipt["evidence"]["localEvidenceDir"] + "\\visual\\app-visual.json"
+        anchor = "    if ($textFacts.unreadable) { $invalid.Add("
+        inject = f"    throw \"DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence '{held}' could not be re-read: TAIL_VISUAL_UNREADABLE\"\n"
+        dv = self.mutated_runner([("DualVenueRunner.psm1", anchor, inject + anchor)])
+        status, text = self.hold_rows(receipt, dv / "DualVenueRunner.psm1")[""]
+        self.assertEqual(status, "INCOMPLETE", text)
+        self.assertEqual(text, "EVIDENCE_UNREADABLE: visual\\app-visual.json could not be read (DVE_TAIL_VISUAL_UNREADABLE)")
+
+    def test_r4_the_writer_keeps_an_unreadable_paired_still_unresolved(self) -> None:
+        # The typed reader verdict is re-thrown by Write-DvReceipt as today's DVE_EVIDENCE_VALIDATION_IO tag: the leg is UNRESOLVED, never INVALID
+        hold = ("\n$script:dvTestHold = [IO.File]::Open((Join-Path $evidenceDir 'paired-seek\\contact-sheet\\raw\\frame-00.png'), [IO.FileMode]::Open, "
+                "[IO.FileAccess]::Read, [IO.FileShare]::None)")
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", FINAL_COMPLETE_ANCHOR, hold + FINAL_COMPLETE_ANCHOR)])
+        self.write_artifacts(sheet=True, raw_frames=True)
+        self.write_seek_stills([seek_sidecar(50), seek_sidecar(150)])
+        proc, receipt, _ = self.run_leg("ultra-magnus", self.paired_spec("unreadable-writer"), extra=["-Backend", "cpu"], dv=dv)
+        out = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIsNotNone(receipt, out)
+        self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt["outcomeDetail"])
+        self.assertTrue(receipt["outcomeDetail"].startswith("evidence-validation-io: "), receipt["outcomeDetail"])
+        self.assertIn("frame-00.png", receipt["outcomeDetail"])
+
+    # the two directory listings in the validator's call tree: Read-DvContactFrames (contact-sheet\raw) and Get-DvPairedSeekVerdict (paired-seek\contact-sheet\raw)
+    R10_LISTED_DIRS = ("contact-sheet\\raw", "paired-seek\\contact-sheet\\raw")
+
+    def r10_seam(self, receipt: dict, label: str, rel: str, eap: str, module: Path = DV / "DualVenueRunner.psm1") -> tuple[str, str, int]:
+        """A fresh copy of the evidence; `rel` (a directory) is renamed away the moment the validator's Test-Path has found it."""
+        work = self.tmp / f"r10-{label}"
+        if work.exists():
+            shutil.rmtree(work)
+        shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+        return validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "remove", work / "ev" / rel, eap=eap, module=module)
+
+    def test_r10_b2_an_evidence_dir_removed_after_its_existence_check_is_a_typed_incomplete_under_stop_and_continue(self) -> None:
+        # fable r9 B2 / sol r9 finding 3 (new catalogue row IO-02): the listing of a directory removed between Test-Path and Get-ChildItem raised
+        # ItemNotFoundException, which is not an IOException, so under Stop it escaped Test-DvReceiptValid; under Continue the listing came back empty
+        # and the verdict was not the unreadable one. Both preferences now end typed INCOMPLETE EVIDENCE_UNREADABLE, naming the directory.
+        receipt = self.passing_receipt("unreadable-dir-removed")
+        for i, rel in enumerate(self.R10_LISTED_DIRS):
+            for eap in ("Stop", "Continue"):
+                with self.subTest(dir=rel, eap=eap):
+                    status, text, fired = self.r10_seam(receipt, f"b2-{i}-{eap}", rel, eap)
+                    self.assertEqual(fired, 1, f"the seam never saw Test-Path find {rel}: {status} {text}")
+                    # (r11, adversary r10 pass 4 A4: the listing is .NET enumeration now, so the removed directory is DirectoryNotFoundException, an IOException)
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (DirectoryNotFoundException)"))
+
+    def test_r10_b2_the_seam_with_nothing_removed_still_verifies(self) -> None:
+        # control: the same probe and seam, aimed at a path the validator never checks, leaves the verdict as it was under both preferences
+        receipt = self.passing_receipt("unreadable-dir-control")
+        for eap in ("Stop", "Continue"):
+            with self.subTest(eap=eap):
+                self.assertEqual(self.r10_seam(receipt, f"b2-control-{eap}", "no-such-dir", eap), ("VERIFIED_OFFLINE_TEST", "", 0))
+
+    def test_r10_b2_mutants_each_half_of_the_fix_is_load_bearing(self) -> None:
+        # non-vacuity. r11 (adversary r10 pass 4 A4): the two listings are Get-DvDirectoryEntries (.NET enumeration, which throws whatever the preference), so
+        # r10's two halves -- the guard's ItemNotFoundException and -ErrorAction Stop on Get-ChildItem -- no longer decide these rows; the listing does. With
+        # each listing put back to r10's Get-ChildItem, a directory replaced by a FILE after its Test-Path is listed as that file under Stop (not the unreadable
+        # verdict), and with -ErrorAction Stop dropped as well, a removed directory lists as empty under Continue (not the unreadable verdict either)
+        receipt = self.passing_receipt("unreadable-dir-mutants")
+        r10_listings = ("Get-ChildItem -LiteralPath $rawDir -Force -ErrorAction Stop)", "Get-ChildItem -LiteralPath $SeekDir -Force -ErrorAction Stop |")
+        r11_listings = ("Get-DvDirectoryEntries -Path $rawDir)", "Get-DvDirectoryEntries -Path $SeekDir |")
+        for i, (rel, listing, old) in enumerate(zip(self.R10_LISTED_DIRS, r11_listings, r10_listings)):
+            with self.subTest(dir=rel, mutant="r10-listing-file-replaced"):
+                mutant = self.mutated_runner([("DualVenueRunner.psm1", listing, old)])
+                work = self.tmp / f"r11-mut-file-{i}"
+                if work.exists():
+                    shutil.rmtree(work)
+                shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+                status, text, fired = validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "file", work / "ev" / rel, eap="Stop",
+                                                         module=mutant / "DualVenueRunner.psm1")
+                self.assertEqual(fired, 1)
+                self.assertNotEqual(status, "INCOMPLETE", text)
+            with self.subTest(dir=rel, mutant="no-stop-listing-removed"):
+                mutant = self.mutated_runner([("DualVenueRunner.psm1", listing, old.replace(" -ErrorAction Stop", ""))])
+                status, text, fired = self.r10_seam(receipt, f"b2-mut-list-{i}", rel, "Continue", module=mutant / "DualVenueRunner.psm1")
+                self.assertEqual(fired, 1)
+                self.assertNotEqual(status, "INCOMPLETE", text)
+
+    def test_r11_adv_a4_a_listed_dir_replaced_by_a_file_after_its_existence_check_is_a_typed_incomplete_under_stop_and_continue(self) -> None:
+        # adversary r10 pass 4 A4 (on 016453a6): Get-ChildItem -LiteralPath of an ordinary FILE returns that file and does not throw, so a listed directory renamed
+        # away and replaced by a zero-byte file of the same name after its Test-Path was read as an unlisted child (contact-sheet\raw) or a paired-still mismatch
+        # (paired-seek\contact-sheet\raw): INVALID, and the writer routed the leg INVALID instead of UNRESOLVED. The listing now refuses a path that is not a
+        # directory when it enumerates: INCOMPLETE EVIDENCE_UNREADABLE naming the directory, under either preference.
+        receipt = self.passing_receipt("unreadable-dir-replaced")
+        for i, rel in enumerate(self.R10_LISTED_DIRS):
+            for eap in ("Stop", "Continue"):
+                with self.subTest(dir=rel, eap=eap):
+                    work = self.tmp / f"r11-a4-{i}-{eap}"
+                    if work.exists():
+                        shutil.rmtree(work)
+                    shutil.copytree(receipt["evidence"]["localEvidenceDir"], work / "ev")
+                    status, text, fired = validator_seam_row(work, receipt, self.spec, work / "ev", "after-exists", "file", work / "ev" / rel, eap=eap)
+                    self.assertEqual(fired, 1, f"the seam never saw Test-Path find {rel}: {status} {text}")
+                    self.assertEqual((status, text), ("INCOMPLETE", f"EVIDENCE_UNREADABLE: {rel} could not be read (IOException)"))
 
 
 if __name__ == "__main__":
