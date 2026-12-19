@@ -5883,6 +5883,47 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         text = SCANNER.read_text(encoding="utf-8")
         self.assertIn("Assert-ModuleBytesUnchanged $modulePhysicalPaths\n$verdict = [ordered]@{", text.replace("\r\n", "\n"))
 
+    def test_r19_r17p2_a2_siblings_inputs_and_call_paths_that_change_while_the_scan_runs_end_the_run(self) -> None:
+        """sol r17 pass 2 A2 siblings (the same stale read): a generator, template or splice source is read once and its verdict describes
+        those bytes, and a call's spelled -ModulePath is bound mid-scan to the file it opens. Each read is recorded (Register-ScannedInput,
+        Register-CallPathBinding) and checked again after the last phase (Assert-ScanInputsUnchanged): a rewritten or deleted input, a
+        second read of one path with other bytes, and a spelling that no longer opens its bound file end the run. Controls: unchanged
+        input and binding. The three read sites and the end-of-scan call are pinned from the scanner's text."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r19-r17p2a2s-") as tmp:
+            td = _long_path(Path(tmp))
+            source, module = td / "src.ps1", td / "Probe.psm1"
+            script = self.scanner_function_script(["Assert-ScanInputsUnchanged", "Get-ScannedInputHash", "Register-ScannedInput", "Register-CallPathBinding",
+                                                   "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
+                f"$src = '{source}'; $mod = '{module}'\n"
+                "$out = [ordered]@{}\n"
+                "function Test-Row([string]$Label, [scriptblock]$Change) {\n"
+                "  [IO.File]::WriteAllText($src, \"Get-Date`n\"); [IO.File]::WriteAllText($mod, \"function Probe { 7 }`n\")\n"
+                "  $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  try {\n"
+                "    $null = Register-ScannedInput $src\n"
+                "    Register-CallPathBinding $mod (Get-PhysicalPath $mod)\n"
+                "    & $Change\n"
+                "    Assert-ScanInputsUnchanged; $script:out[$Label] = 'kept'\n"
+                "  } catch { $script:out[$Label] = 'threw' }\n"
+                "}\n"
+                "Test-Row 'control' { }\n"
+                "Test-Row 'input-rewritten' { [IO.File]::WriteAllText($src, \"Write-Verbose 'changed'`n\") }\n"
+                "Test-Row 'input-deleted' { [IO.File]::Delete($src) }\n"
+                "Test-Row 'input-read-twice' { [IO.File]::WriteAllText($src, \"Get-Date; 1`n\"); $null = Register-ScannedInput $src }\n"
+                "Test-Row 'call-path-gone' { [IO.File]::Delete($mod) }\n"
+                "Test-Row 'call-path-rebound' { Register-CallPathBinding $mod 'C:\\elsewhere\\Probe.psm1' }\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r19-r17p2a2sp-"))
+        self.assertEqual(got, {"control": "kept", "input-rewritten": "threw", "input-deleted": "threw", "input-read-twice": "threw",
+                               "call-path-gone": "threw", "call-path-rebound": "threw"})
+        text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+        for needle in ("[IO.File]::ReadAllText((Register-ScannedInput $generator))", "[IO.File]::ReadAllText((Register-ScannedInput $file))",
+                       "ParseFile((Register-ScannedInput $Path), [ref]$tokens, [ref]$errors)",
+                       "Register-CallPathBinding ([string]$site.bind.path) $physical",
+                       "Assert-ScanInputsUnchanged\nAssert-ModuleBytesUnchanged $modulePhysicalPaths\n$verdict = [ordered]@{"):
+            self.assertIn(needle, text)
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
