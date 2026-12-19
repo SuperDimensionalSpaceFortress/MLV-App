@@ -2093,8 +2093,9 @@ class HostSlowLj92CovariateR7LocationPremiseTests(unittest.TestCase):
     These rows pin that premise, so a build change that brings locations into venue logs goes RED here and reopens A3 instead of hiding it."""
 
     REPO = Path(__file__).resolve().parents[2]
-    # every build input a define could come from: qmake project files, CMake files and C/C++ sources and headers
-    BUILD_INPUT = re.compile(r"(?i)(\.(pro|pri|prf|cmake|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)|(^|/)CMakeLists\.txt)\Z")
+    # every build input a define could come from: qmake project files, CMake files and C/C++ sources and headers, and (r7 advisory adversary-117c2e92.json A5) every script or
+    # workflow that can pass one on qmake's command line (tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1 runs qmake with its own arguments)
+    BUILD_INPUT = re.compile(r"(?i)(\.(pro|pri|prf|cmake|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm|ps1|psm1|cmd|bat|sh|yml|yaml)|(^|/)CMakeLists\.txt)\Z")
 
     def test_r7_no_build_input_asks_a_release_build_for_the_message_log_context(self) -> None:
         # QT_MESSAGELOGCONTEXT is the one switch that makes a release build record ctx.file (so the writer would append a location). RED by mutation: one line
@@ -2103,7 +2104,8 @@ class HostSlowLj92CovariateR7LocationPremiseTests(unittest.TestCase):
         inputs = [p for p in tracked if p and self.BUILD_INPUT.search(p)]
         self.assertGreater(len(inputs), 100, "the build-input census found too few files to mean anything")
         self.assertIn("platform/qt/MLVApp.pro", inputs)
-        hits = [p for p in inputs if (self.REPO / p).is_file() and b"QT_MESSAGELOGCONTEXT" in (self.REPO / p).read_bytes()]
+        self.assertIn("tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1", inputs)
+        hits =[p for p in inputs if (self.REPO / p).is_file() and b"QT_MESSAGELOGCONTEXT" in (self.REPO / p).read_bytes()]
         self.assertEqual(hits, [], "a build input defines QT_MESSAGELOGCONTEXT: venue logs would carry Qt locations, and adversary-e658ad7c.json A3 is live again")
 
     def test_r7_the_venue_build_compiles_the_release_makefile(self) -> None:
@@ -2111,6 +2113,11 @@ class HostSlowLj92CovariateR7LocationPremiseTests(unittest.TestCase):
         build = (self.REPO / "tools" / "build-release.ps1").read_text(encoding="utf-8")
         self.assertIn("@('-f', 'Makefile.Release', \"-j$Jobs\")", build)
         self.assertNotRegex(build, r"(?i)Makefile\.Debug")
+        # (A5 sibling: the venue compile jobs build the release target too, never a debug one)
+        for job in ("tools/profiling/bachelor/playback-attr-3-cuda-assemble.ps1", "tools/profiling/bachelor/playback-attr-3-cuda-compile-job.ps1"):
+            text = (self.REPO / job).read_text(encoding="utf-8")
+            self.assertIn("'release'", text, job)
+            self.assertEqual(re.findall(r"(?i)Makefile\.Debug|CONFIG\s*\+?=\s*debug\b|['\"]debug['\"]", text), [], job)
         for pro in ("platform/qt/MLVApp.pro",):
             text = (self.REPO / pro).read_text(encoding="utf-8", errors="replace")
             self.assertEqual(re.findall(r"(?im)^\s*CONFIG\s*\+?=.*\bdebug\b.*$", text), [], pro)
