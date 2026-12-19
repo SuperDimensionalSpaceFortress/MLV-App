@@ -5897,10 +5897,13 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="attr3-r19-r17p2a2s-") as tmp:
             td = _long_path(Path(tmp))
             source, module = td / "src.ps1", td / "Probe.psm1"
+            # r19 pass 1 A1: a registered input is now HELD (read sharing only), so the change of each input row is made with the hold
+            # released (Close-ScannedInputs), the end check after it; the hold itself is test_r19p1_a1.
             script = self.scanner_function_script(["Assert-ScanInputsUnchanged", "Get-ScannedInputHash", "Register-ScannedInput", "Register-CallPathBinding",
-                                                   "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
+                                                   "Close-ScannedInputs", "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
                 f"$src = '{source}'; $mod = '{module}'\n"
                 "$out = [ordered]@{}\n"
+                "$script:heldInputs = [System.Collections.Generic.List[object]]::new()\n"
                 "function Test-Row([string]$Label, [scriptblock]$Change) {\n"
                 "  [IO.File]::WriteAllText($src, \"Get-Date`n\"); [IO.File]::WriteAllText($mod, \"function Probe { 7 }`n\")\n"
                 "  $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
@@ -5908,9 +5911,10 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 "  try {\n"
                 "    $null = Register-ScannedInput $src\n"
                 "    Register-CallPathBinding $mod (Get-PhysicalPath $mod)\n"
+                "    Close-ScannedInputs\n"
                 "    & $Change\n"
                 "    Assert-ScanInputsUnchanged; $script:out[$Label] = 'kept'\n"
-                "  } catch { $script:out[$Label] = 'threw' }\n"
+                "  } catch { $script:out[$Label] = 'threw' } finally { Close-ScannedInputs }\n"
                 "}\n"
                 "Test-Row 'control' { }\n"
                 "Test-Row 'input-rewritten' { [IO.File]::WriteAllText($src, \"Write-Verbose 'changed'`n\") }\n"
@@ -6037,9 +6041,10 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 template.write_text("$Work = Join-Path 'C:\\mlvtmp' $JobId\n" + line, encoding="utf-8")
             result = run_scan(templates=[td / f"{label}.ps1" for label in cases])
             for label in cases:
-                got[label] = sorted({v["rule"] for v in result["violations"] if re.split(r"[\\/]", v["source"])[-1] == f"{label}.ps1"})
-        self.assertIn("R4", got["verbatim"], describe(result["violations"]))
-        self.assertNotIn("R4", got["control"], describe(result["violations"]))
+                got[label] = sorted({v["rule"] for v in result["violations"] if str(v["source"]).endswith(f"{label}.ps1")})
+        shown = json.dumps(result["violations"], indent=1)
+        self.assertIn("R4", got["verbatim"], f"{got}\n{shown}")
+        self.assertNotIn("R4", got["control"], f"{got}\n{shown}")
         text = SCANNER.read_text(encoding="utf-8")
         for needle in ("return 'constructed:' + $node.Expression.TypeName.FullName", "$Ast.Type.TypeName.FullName -ieq 'string'",
                        "-icontains $parent.Type.TypeName.FullName"):

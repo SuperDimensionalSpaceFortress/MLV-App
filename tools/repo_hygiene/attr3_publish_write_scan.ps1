@@ -228,8 +228,10 @@
 #   - The scan reads the template with placeholders neutralised, not the emitted job text.
 #   - Allowlist rows in the caller (test_attr3_spliced_body_scan.py) are trusted as reviewed; their
 #     reasons are not re-proven here.
-#   - A -ModulePath module is held to the bytes it had at the start of the scan until its end (a change
-#     in between ends the run nonzero, r19); a module changed AFTER the scan ends is not seen.
+#   - Every input (module, generator, template, splice source) is held open, read sharing only, from its
+#     first read until the verdict is written, and every -ModulePath spelling must open the same file at
+#     the end of the scan (r19); a file changed AFTER the scan ends, or a link retargeted after that
+#     last check, is not seen.
 # A hostile author can defeat any static lint of PowerShell -- including by editing this file -- so review
 # of the template diff remains required.
 #
@@ -480,7 +482,7 @@ function Get-ViolationToken($Ast) {
     }
     if ($Ast -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and -not $Ast.Static) { return '.' + $Ast.Member.Extent.Text + '()' }
     if ($Ast -is [System.Management.Automation.Language.MemberExpressionAst]) {
-        if ($Ast.Static -and $Ast.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) { return (Get-TypeNameText $Ast.Expression.TypeName) + '::' + $Ast.Member.Extent.Text }
+        if ($Ast.Static -and $Ast.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) { return $Ast.Expression.TypeName.FullName + '::' + $Ast.Member.Extent.Text }
         return $Ast.Extent.Text
     }
     if ($Ast -is [System.Management.Automation.Language.AssignmentStatementAst]) { return $Ast.Left.Extent.Text }
@@ -598,10 +600,19 @@ function Get-TypeNameText($TypeName) {
     # r19 (sol r18 pass 3 A1, A3): the name a type is matched by, WITHOUT its assembly. TypeName.FullName carries the assembly of an
     # assembly-qualified spelling ([System.Char, System.Private.CoreLib] is 'System.Char,System.Private.CoreLib'; a Version= or
     # Culture= suffix too), and PowerShell resolves that spelling to the same type (probed on 7.6: it casts 102 to 'f', ::Create
-    # returns a ScriptBlock, an assembly-qualified [ref] writes its variable), so every anchored type pattern and every type-name
-    # comparison reads this instead. TypeName.Name is the name without the assembly for a plain, array or generic type name.
+    # returns a ScriptBlock, an assembly-qualified [ref] writes its variable), so every check that REFUSES a type (the script-block
+    # patterns, [ref], the session-type patterns, the [char] census, the [Alias()] attribute) reads this instead. TypeName.Name is the
+    # name without the assembly for a plain, array or generic type name. r19 pass 1 A5: never where the scan ALLOWS or FOLDS (an allow-list,
+    # a constant fold, a reported origin): an assembly-qualified spelling may name ANOTHER assembly's type of that name, so there the
+    # full spelling (TypeName.FullName) is compared and refused, as before.
     if ($null -eq $TypeName) { return '' }
     return [string]$TypeName.Name
+}
+
+function Test-TypeNameQualified($TypeName) {
+    # r19 pass 1 A5: $true when the spelling names an assembly ([System.Char, System.Private.CoreLib]), whose type the scan cannot know.
+    if ($null -eq $TypeName) { return $false }
+    return ([string]$TypeName.FullName -cne [string]$TypeName.Name)
 }
 
 function Get-UnwrappedOperand($Ast, [ref]$PassedCast, [switch]$KeepArray) {
@@ -625,7 +636,7 @@ function Get-UnwrappedOperand($Ast, [ref]$PassedCast, [switch]$KeepArray) {
             if ($Ast.Redirections.Count -gt 0) { break }
             $Ast = $Ast.Expression; continue
         }
-        if ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $Ast.Type.TypeName) -ieq 'string') {
+        if ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -ieq 'string') {
             if ($null -ne $PassedCast) { $PassedCast.Value = $true }
             $Ast = $Ast.Child; continue
         }
@@ -689,7 +700,7 @@ function Get-ConstantTypedUncached($Ast) {
     # r11 (sol r10 pass 12 A3): `[char]102L` (and 102u, 102s, 102ul, 0x66) is the character that number makes. r11 pass 13 A2: a '+'
     # with a char on its left concatenates like a string (`[char]65L + '-function.txt'` is 'A-function.txt', `[char]65 + 1` is 'A1'), so
     # its kind is 'string' and it folds like one (a char formats under -f as its one-character text).
-    elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $Ast.Type.TypeName) -match '(?i)^(System\.)?char$') {
+    elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -match '(?i)^(System\.)?char$') {
         $number = Get-GroupedOperand $Ast.Child
         if ($number -is [System.Management.Automation.Language.ConstantExpressionAst] -and $number -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and $null -ne $number.Value) {
             try { $typed = @{ value = [string][char]$number.Value; kind = 'string' } } catch { $typed = $null }
@@ -929,7 +940,7 @@ function Get-AssignmentConversionTypes($Left) {
     # The type names of every conversion wrapped around an assignment target, outermost first ([ValidateNotNull()] is not one).
     $types = [System.Collections.Generic.List[string]]::new()
     while ($Left -is [System.Management.Automation.Language.AttributedExpressionAst]) {
-        if ($Left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $types.Add((Get-TypeNameText $Left.Type.TypeName)) }
+        if ($Left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $types.Add($Left.Type.TypeName.FullName) }
         $Left = $Left.Child
     }
     return $types.ToArray()
@@ -984,13 +995,13 @@ function Get-AssignedObjectOrigin($Assignment) {
         break
     }
     if ($node -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-        if ($literalTypes -notcontains (Get-TypeNameText $node.Type.TypeName)) { return 'other' }
+        if ($literalTypes -notcontains $node.Type.TypeName.FullName) { return 'other' }
         $node = $node.Child
     }
     if ($node -is [System.Management.Automation.Language.HashtableAst]) { return 'literal' }
     if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Static -and
         $node.Member.Extent.Text -ceq 'new' -and $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-        return 'constructed:' + (Get-TypeNameText $node.Expression.TypeName)
+        return 'constructed:' + $node.Expression.TypeName.FullName
     }
     if ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'New-Object') {
         $typeArgs = Get-NamedArguments $node @('TypeName')
@@ -1822,8 +1833,11 @@ function Get-AliasContext($Root, [switch]$Imported) {
     # r10 (sol r9 pass 10 A2): a tree read with the imported aliases reads them through an overlay (Get-AliasDefinitions -Overlay), and its
     # passes compare only its OWN share, so the n imported aliases are neither copied nor summed nor re-checked per tree.
     $map = if ($Imported) { $script:importedAliases.map } else { @{} }
-    $wildcard = @(if ($Imported) { $script:importedAliases.wildcard })
-    $before = @($wildcard).Count
+    # r19 pass 1 A4: the imported wildcard list is passed as the one shared object (an `@(...)` copy per tree enumerated all of it before
+    # Get-AliasDefinitions refused an oversized list in one step), and its size is read from the collection, never by enumerating it.
+    $wildcard = @()
+    if ($Imported) { $wildcard = $script:importedAliases.wildcard }
+    $before = Get-AliasTargetSetSize $wildcard
     $context = $null
     for ($pass = 0; $pass -lt 8; $pass++) {
         $context = Get-AliasDefinitions $top $map $wildcard -Overlay:$Imported
@@ -1853,7 +1867,9 @@ function Get-AliasContext($Root, [switch]$Imported) {
         $targetSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         # r19 (sol r18 pass 3 A2 sibling): through PSBase; an alias named Values stood in for every target list, so the others went unchecked.
         foreach ($list in $ownMap.PSBase.Values) { foreach ($target in @($list)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
-        foreach ($target in @($context.wildcard)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } }
+        # r19 pass 1 A4: a tree that already has a problem (an oversized wildcard list among them) does not enumerate the list; each
+        # target read is charged to aliasWork.
+        if (-not $context.problem) { foreach ($target in $context.wildcard) { $script:scanCost.aliasWork++; if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
         if ($context.map -isnot [hashtable]) {
             # r18 (sol r17 pass 3 A1): the unanswered imported targets are a fixed list for the run, and each one is re-checked in every
             # tree that reads the imported map (n two-level chains A<i> -> U<i> -> Resolve-LaneLocal left n+1 of them for each of n
@@ -3232,6 +3248,9 @@ function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
     # (Get-ConstantTyped reads it), a string inside one is already counted above, and any other value in a [char] or [char[]] cast is a
     # character the scan cannot read: it may be any letter, so the operand can spell the word (fails closed).
     foreach ($c in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $x.Type.TypeName) -match '(?i)^(System\.)?char(\[\])?$' }, $true))) {
+        # r19 pass 1 A5: an assembly-qualified char type may be another assembly's type of that name: its value is a character the scan
+        # cannot read, so the operand may spell the word (fails closed).
+        if (Test-TypeNameQualified $c.Type.TypeName) { return $true }
         $typed = Get-ConstantTyped $c
         if ($null -ne $typed) { [void]$letters.Append($typed.value); continue }
         $child = Get-GroupedOperand $c.Child
@@ -3840,7 +3859,7 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
                         # applied; any other type constraint leaves the variable without a value.
                         for ($target = $assignments[0].Left; $null -ne $result -and $target -is [System.Management.Automation.Language.AttributedExpressionAst]; $target = $target.Child) {
                             if ($target -isnot [System.Management.Automation.Language.ConvertExpressionAst]) { $result = $null; break }
-                            $typeName = (Get-TypeNameText $target.Type.TypeName)
+                            $typeName = $target.Type.TypeName.FullName
                             if ($typeName -match '(?i)^(System\.)?string$') { $result = @{ value = [string]$result.value; kind = 'string' } }
                             elseif ($typeName -match '(?i)^(System\.)?char$') {
                                 $asChar = $null
@@ -4347,14 +4366,19 @@ function Test-ImportsPrecede($Root, $Definition) {
 
 function Get-DefinitionBefore([string]$Bare, $At) {
     # The definition Test-DefinedBeforeIn proves, or $null. r18 (sol r18 pass 2 A1): the caller also holds imports to it.
+    # r19 pass 1 A3: the one IN FORCE when $At runs, the qualifying definition that starts last (`function P { 3 }; Import-Module U;
+    # function P { 7 }; Take ${function:P}` reads the second, which the import precedes). The first one, already superseded, made S2
+    # compare the import with a definition that no longer answers.
     $definitions = $null
     if (-not (Get-NamedBlockFunctionDefinitions (Get-TreeTop $At)).TryGetValue($Bare, [ref]$definitions)) { return $null }
     if ($definitions.Count -gt $script:routeInfixLimit) { return $null }
+    $inForce = $null
     foreach ($definition in $definitions) {
         $script:scanCost.treeWalkWork++
-        if ($definition.Extent.EndOffset -le $At.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $At)) { return $definition }
+        if ($definition.Extent.EndOffset -le $At.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $At) -and
+            ($null -eq $inForce -or $definition.Extent.StartOffset -gt $inForce.Extent.StartOffset)) { $inForce = $definition }
     }
-    return $null
+    return $inForce
 }
 
 function Test-DefinedBeforeIn([string]$Bare, $At) {
@@ -4521,7 +4545,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
         }
         if ($parent -is [System.Management.Automation.Language.NamedBlockAst]) { return 'the output of a function or script' }
         if ($parent -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-            if (@('bool', 'void', 'System.Boolean', 'System.Void') -icontains (Get-TypeNameText $parent.Type.TypeName)) { return '' }
+            if (@('bool', 'void', 'System.Boolean', 'System.Void') -icontains $parent.Type.TypeName.FullName) { return '' }
             $node = $parent; continue
         }
         if ($parent -is [System.Management.Automation.Language.UnaryExpressionAst]) {
@@ -4950,7 +4974,7 @@ function Invoke-Scan([string]$Source, [string]$Text, [string[]]$ModuleFunctions,
         $memberName = $member.Member.Extent.Text
         if ($member.Static) {
             $typeText = if ($member.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-                (Get-TypeNameText $member.Expression.TypeName)
+                $member.Expression.TypeName.FullName
             } else {
                 '<non-type-expression>'
             }
@@ -5360,7 +5384,8 @@ function Assert-ScanInputsUnchanged {
 }
 
 $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-$script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+$script:heldInputs = [System.Collections.Generic.List[object]]::new()
+$script:callPathBindings =[System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
 
 function Get-ScannedInputHash([string]$Path) {
     # A SHA-256 (hex) of the file's bytes, or '' when it cannot be read (gone, locked): '' never equals a hash, so the check fails closed.
@@ -5368,14 +5393,27 @@ function Get-ScannedInputHash([string]$Path) {
 }
 
 function Register-ScannedInput([string]$Path) {
-    # r19 (sol r17 pass 2 A2 sibling): records the bytes of a generator, template or splice source as the scan reads it (the first read
-    # of a path; a later read of the same path must find the same bytes, or the run ends nonzero). Returns the full path to read.
+    # r19 (sol r17 pass 2 A2 sibling): records the bytes of a generator, template, splice source or module as the scan reads it (the first
+    # read of a path; a later read of the same path must find the same bytes, or the run ends nonzero). Returns the full path to read.
+    # r19 pass 1 A1: a check at the end alone cannot see an edit saved after it, or one undone before it. The first read OPENS the file
+    # with read sharing only and HOLDS it until the verdict is written (Close-ScannedInputs): no writer, delete or replace-by-rename can
+    # change it in between, and the hash is taken from that handle. Every later read of it (ReadAllText, ParseFile) shares read access.
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $hash = Get-ScannedInputHash $full
     $first = $null
-    if (-not $script:scannedInputHashes.TryGetValue($full, [ref]$first)) { $script:scannedInputHashes[$full] = $hash }
-    elseif (-not [string]::Equals($first, $hash, [StringComparison]::Ordinal)) { throw "the input '$full' changed between two reads of the scan, so the verdict does not describe it" }
+    if ($script:scannedInputHashes.TryGetValue($full, [ref]$first)) {
+        if (-not [string]::Equals($first, (Get-ScannedInputHash $full), [StringComparison]::Ordinal)) { throw "the input '$full' changed between two reads of the scan, so the verdict does not describe it" }
+        return $full
+    }
+    $stream = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $script:heldInputs.Add($stream)
+    $script:scannedInputHashes[$full] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.Stream]$stream))
     return $full
+}
+
+function Close-ScannedInputs {
+    # r19 pass 1 A1: releases every input Register-ScannedInput holds, once the verdict is written.
+    foreach ($held in @($script:heldInputs)) { if ($held -is [IDisposable]) { $held.Dispose() } }
+    $script:heldInputs.Clear()
 }
 
 function Register-CallPathBinding([string]$Spelling, $Physical) {
@@ -5396,6 +5434,15 @@ foreach ($modulePath in $ModulePath) {
     # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
     # exits 0 would let a caller that reads only the exit code pass on it.
     if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', reaches no file, or changed between resolution and read, so the scan cannot read the module it names" }
+    # r19 pass 1 A1: the module is held from here to the verdict (Register-ScannedInput), and the held bytes must be the ones just read.
+    $heldModule = Register-ScannedInput $physical
+    if (-not [string]::Equals([string]$script:scannedInputHashes[$heldModule], [string]$moduleFile.bytesSha256, [StringComparison]::Ordinal)) {
+        throw "the -ModulePath '$modulePath' changed between its read and its hold, so the scan cannot read the module it names"
+    }
+    # r19 pass 1 A2: every spelling (a second one of a module already read, and in template-only mode too) must still open this file at
+    # the end of the scan: a junction on it retargeted after the read hands the extractor another module (Assert-ScanInputsUnchanged).
+    $moduleSpelling = (Resolve-Path -LiteralPath $modulePath).ProviderPath
+    Register-CallPathBinding $moduleSpelling $physical
     if (Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.bytesSha256 $modulePath) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
     # C:\case\Repo\M.psm1 and C:\case\repo\M.psm1 in a case-sensitive directory are both 'M.psm1'); the later one is keyed by its full
@@ -5431,7 +5478,8 @@ for ($pass = 0; $pass -lt 8; $pass++) {
     foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) {
         # r10 (sol r9 pass 10 A2 sibling): read as an overlay and merged in place, so n modules of one alias each copy n entries in all,
         # not the whole imported map per module.
-        $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly -Overlay
+        # r19 pass 1 A4 sibling: the shared wildcard list itself, not an `@(...)` copy per module.
+        $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map $script:importedAliases.wildcard -TopLevelOnly -Overlay
         foreach ($ownKey in @($moduleAliases.map.own.PSBase.Keys)) {
             if (-not $script:importedAliases.map.ContainsKey($ownKey)) { $script:importedAliases.map[$ownKey] = $moduleAliases.map.own[$ownKey]; continue }
             foreach ($ownTarget in $moduleAliases.map.own[$ownKey]) { [void]$script:importedAliases.map[$ownKey].Add($ownTarget) }
@@ -5445,7 +5493,7 @@ for ($pass = 0; $pass -lt 8; $pass++) {
 }
 $script:importedAliasesFinal = $true
 # r2 (r1 pass 3 A8): the modules' -Prefix values, read once the aliases they import with are known; each tree's alias census reads them.
-$script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard)).list })
+$script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map $script:importedAliases.wildcard).list })
 
 foreach ($generator in $GeneratorPath) {
     $text = [IO.File]::ReadAllText((Register-ScannedInput $generator))
@@ -6015,3 +6063,4 @@ Assert-ModuleBytesUnchanged $modulePhysicalPaths
 $verdict = [ordered]@{ templates = @($scanned); violations = @($violations); spliced = @($spliced); splicedViolations = @($splicedViolations) }
 if ($CostCounters) { $verdict.costCounters = $script:scanCost }
 $verdict | ConvertTo-Json -Depth 6
+Close-ScannedInputs
