@@ -72,17 +72,17 @@ inline bool admissibleClean( bool ok, double ms )
     return ok && finite( ms );
 }
 
-// The end of the previous visit's reader call, when no work of the caller's own ran since (LiveR4Ops invalidates it in
-// startCache() and knownBad()). The next visit's clock starts there, not at its own plant(), so everything between two
-// consecutive calls (the previous visit's read-back and classification, this visit's plant) is charged to the later
-// visit and none of it runs untimed. Sol pass-8 A4 on f39771c6 (r5): with the clock starting at the visit's own plant(),
-// whatever ran between two calls passed while a worker's hold kept running, so a visit that waited out the hold read
-// shorter than the call itself took, by the probe's cost (a base of 241.7000100 ms read 241.6999894 against 241.7).
+// What the previous visit's read-back (the state loads and the picture probe's classification) cost, carried to the next
+// visit. Sol pass-8 A4 on f39771c6 (r5): a read-back that ran after the clock stopped ran untimed between two calls, while
+// a worker's hold kept running, so a visit that waited out the hold read shorter than the call itself took, by the
+// probe's cost (a base of 241.7000100 ms read 241.6999894 against 241.7; pass-7 A1: a scan of the output between visits
+// let a damaged visit the base timed at 755.10 ms read 754.10). The carry puts the probe's own time on the clock of the
+// visit that follows it. It is the time of the read-back alone, measured by now(): a pause of the caller's between two
+// calls is not the probe's and is not charged (pass-8 A2 on 6677efd9: charging the wall time between calls made a 240 ms
+// pause between two healthy visits refuse a damaged span).
 struct VisitChain
 {
-    bool valid = false;
-    double endMs = 0.0;
-    void invalidate() { valid = false; }
+    double carryMs = 0.0;
 };
 
 // One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel, call() is the reader, read() reads the
@@ -91,23 +91,25 @@ struct VisitChain
 // clock after plant() a wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only
 // the 3 ms known-bad shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain
 // stores and loads on the foreground thread), so they neither add a wait the reader would not make nor absorb one
-// between visits. With a chain the clock starts at the previous call's end instead (see VisitChain), so the reading is
-// never below the reader's own call: measured = (previous read-back + this plant) + this call >= this call, exactly,
-// for every worker schedule. read() runs after the clock stops and is charged to the next chained visit.
+// between visits. With a chain the reading is (plant + call) plus the previous visit's read-back, so it is never below
+// the reader's own call and no work of the probe runs untimed between two calls. read() runs after the clock stops; its
+// time is carried to the next chained visit.
 template <typename Now, typename Plant, typename Call, typename Read>
 double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read )
 {
-    const double start = chain != nullptr && chain->valid ? chain->endMs : now();
+    const double start = now();
     plant();
     call();
     const double end = now();
+    double carried = 0.0;
     if( chain != nullptr )
     {
-        chain->valid = true;
-        chain->endMs = end;
+        carried = chain->carryMs;
+        chain->carryMs = 0.0;
     }
     read();
-    return end - start;
+    if( chain != nullptr ) chain->carryMs = now() - end;
+    return ( end - start ) + carried;
 }
 
 template <typename Now, typename Plant, typename Call, typename Read>
@@ -117,7 +119,7 @@ double timedVisit( Now now, Plant plant, Call call, Read read )
 }
 
 // Whether a visit returned a picture, the probe LiveR4Ops::visit uses: plant() runs inside the timer before the reader's
-// call, classify() right after the call, and what it costs is charged to the next chained visit (r4policy::VisitChain).
+// call, classify() right after the call, and what it costs is carried to the next chained visit (r4policy::VisitChain).
 // Adversary pass-7 A1 on ff5d5d47: a scan of the whole output on every visit is work the bound never sees when it runs
 // untimed between two visits, so plant() writes kWords canary words spread evenly over the output, whatever its size:
 // canary(i) at position(i), never 0. Every path of the reader for a frame inside the clip overwrites the whole output
@@ -134,7 +136,7 @@ double timedVisit( Now now, Plant plant, Call call, Read read )
 // The one residual is an all-zero picture, which no read of the output can tell from the shortcut's zero-fill (pass-7
 // advisory A4): it reads as zeroed, which refuses a row that expected a good frame and never passes one.
 // The full scan runs only on a zero-fill (every sampled word 0), costs about 1 ms per 6.2M-word frame, and sits between
-// two calls, where r4policy::VisitChain charges it to the next visit: no work of the probe runs untimed.
+// two calls, where r4policy::VisitChain carries its time to the next visit: no work of the probe runs untimed.
 struct PictureProbe
 {
     static constexpr size_t kWords = 64;
@@ -185,19 +187,23 @@ struct PictureProbe
 
 // Whether a visit went through while another thread held a lock for the whole visit (the reader's known-bad shortcut takes
 // no cache lock, so a visit to a known-bad frame must return while a worker's hold is still in force). lock() and unlock()
-// are the holder thread's; visit() runs on the caller. The hold ends when the visit has returned or after capMs, whichever
-// is first, so it never depends on how long the visit took: a visit descheduled for 40 ms past any fixed hold time still
-// returns inside the hold (Sol pass-8 A1 on f39771c6: a fixed 400 ms hold let a healthy visit started 380 ms in and
-// preempted for 40 ms read as a release), while a visit that waits for the lock, charged or hidden, returns only at the
-// cap and reads as released. True: the visit returned while the hold was in force.
+// are the holder thread's; visit() runs on the caller. The hold ends when the visit has returned, or capMs after the visit
+// started, whichever is first, so it never depends on how long the visit took: a visit descheduled for 40 ms past any fixed
+// hold time still returns inside the hold (Sol pass-8 A1 on f39771c6: a fixed 400 ms hold let a healthy visit started
+// 380 ms in and preempted for 40 ms read as a release), while a visit that waits for the lock, charged or hidden, returns
+// only at the cap and reads as released. The cap runs from the visit's start, so a caller descheduled before the visit
+// cannot spend it (pass-9 A3 on 6677efd9); what is left is a visit that returns within microseconds of the cap, which
+// no caller-side sample can order. The holder is joined on every exit, a throwing visit included (pass-9 A10). True: the
+// visit returned while the hold was in force.
 template <typename Lock, typename Unlock, typename Visit>
 bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
 {
-    std::atomic<bool> held( false ), visitDone( false ), released( false );
+    std::atomic<bool> held( false ), visitStarted( false ), visitDone( false ), released( false );
     std::thread holder( [&]
     {
         lock();
         held = true;
+        while( !visitStarted ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         const auto begin = std::chrono::steady_clock::now();
         while( !visitDone &&
                std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begin ).count() < capMs )
@@ -205,26 +211,38 @@ bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
         released = true;
         unlock();
     } );
+    struct JoinOnExit
+    {
+        std::atomic<bool> &started;
+        std::atomic<bool> &done;
+        std::thread &t;
+        ~JoinOnExit()
+        {
+            started = true;
+            done = true;
+            if( t.joinable() ) t.join();
+        }
+    } joinOnExit{ visitStarted, visitDone, holder };
     while( !held ) std::this_thread::yield();
+    visitStarted = true;
     visit();
-    const bool releasedAtReturn = released;
-    visitDone = true;
-    holder.join();
-    return !releasedAtReturn;
+    return !released;   // sampled at the earliest point after the visit; the guard then ends the hold and joins
 }
 
-// Polls idle() every sleep() until it holds; false once nowMs() has passed timeoutMs when idle() was read, so an idle
-// first observed after the deadline is a timeout, never a completion (Sol pass-8 hardening on f39771c6: the old loop
-// returned true on the next condition read before it looked at the clock).
+// Polls idle() every sleep() until it holds; false once nowMs() has passed timeoutMs. The clock is read BEFORE each poll
+// and a poll starts only inside the deadline: an idle first observed after the deadline is a timeout, never a completion
+// (Sol pass-8 hardening on f39771c6: the old loop returned true on the next condition read before it looked at the clock),
+// no blocking read starts after the deadline (pass-9 A5 on 6677efd9: a poll that takes a lock a worker holds can run a
+// second past it), and an idle observed by a poll that started inside the deadline completes the wait however long the
+// caller was descheduled between reading the clock and the poll returning (pass-9 A4).
 template <typename Idle, typename Now, typename Sleep>
 bool waitUntilIdle( Idle idle, Now nowMs, Sleep sleep, double timeoutMs )
 {
     const double start = nowMs();
     for( ;; )
     {
-        const bool done = idle();
         if( nowMs() - start > timeoutMs ) return false;
-        if( done ) return true;
+        if( idle() ) return true;
         sleep();
     }
 }
@@ -341,9 +359,10 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     *out = s;
     if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
     // Pass-8 A1 on f39771c6: the known-bad visit costs about 3 ms against a 41.7 ms budget, so one 40 ms scheduler pause
-    // reads as a stall. It is a counted verdict, retried in a fresh open: a wait in the known-bad path is a code path and
-    // recurs in every trial, so a stall still fails the row (after kR4Trials trials); a pause does not.
-    if( !( s.badSecondMs <= kSlackMs ) ) return comparable ? Outcome::OutOfBounds : Outcome::NotComparable;
+    // reads as a stall. It is a counted verdict (OutOfBounds, from the bounds check below), retried in a fresh open: a wait
+    // in the known-bad path is a code path and recurs in every trial, so a stall still fails the row (after kR4Trials
+    // trials); a pause does not. The trial still runs its good-frame visits, so every refusal (no picture, not finite, no
+    // cache-served good visit) applies before this verdict can be retried (pass-9 A1 on 6677efd9).
     for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
