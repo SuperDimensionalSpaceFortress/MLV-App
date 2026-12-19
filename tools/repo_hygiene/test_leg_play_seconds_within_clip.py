@@ -199,9 +199,13 @@ def seek_frames_outside_clip(spec: dict) -> str | None:
     negative, or >= the frames the app loads, KNOWN_CLIP_PLAYED_FRAMES), else None. The app refuses such a target before the measured Play
     (SEEK_FRAME_OUT_OF_RANGE), and the schema, the play-window guard above and the seek shape refusal all admit it. An unknown clip, or a spec with no list,
     is None (never guessed). r1 pass 2 (A1): checked against the app's loaded count, so frame 1667 of two-part M16-1457 is admitted. r2 (pass 3 A1): keys
-    are read case-insensitively, as the runner reads them, and a case-duplicate key is flagged."""
+    are read case-insensitively, as the runner reads them, and a case-duplicate key is flagged. r21 (adversary pass 18 A2): only a look leg's list reaches
+    the app. Invoke-VenueLeg.ps1:332 makes a leg a look leg when `$spec.legType -ceq 'look'` (an absent or other legType is a speed leg), and :346 and
+    :690 and Get-DvLegSpecShapeRefusal read look.pairedSeekFrames on a look leg only, so a stray look object on a speed leg is no seek target."""
     try:
         clip_id = spec_get(spec, "clipId")
+        if spec_get(spec, "legType") != "look":
+            return None
         frames = listed_seek_frames(spec)
     except AmbiguousKey as exc:
         return f"{_leg_name(spec)}: {exc}"
@@ -262,23 +266,23 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
 
     def test_the_seek_frame_guard_is_not_vacuous(self) -> None:
         """It flags the r1 M16-1456 list (1124 and 1374 past 969 frames) and the first index past the end, and admits the last frame."""
-        r1 = {"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [125, 375, 625, 874, 1124, 1374]}}
+        r1 = {"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": [125, 375, 625, 874, 1124, 1374]}}
         self.assertIn("[1124, 1374]", seek_frames_outside_clip(r1) or "")
-        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1243", "look": {"pairedSeekFrames": [50, 937]}}))
-        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1243", "look": {"pairedSeekFrames": [50, 936]}}))
-        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-9999", "look": {"pairedSeekFrames": [99999]}}))   # an untracked clip is skipped
-        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 880]}}))
+        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1243", "look": {"pairedSeekFrames": [50, 937]}}))
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1243", "look": {"pairedSeekFrames": [50, 936]}}))
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-9999", "look": {"pairedSeekFrames": [99999]}}))   # an untracked clip is skipped
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 880]}}))
         # r1 pass 2 A1: two-part M16-1457 seeks inside the 2859 frames the app loads (1667 is a frame), not inside its 1667-frame first part
-        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 375, 625, 874, 1124, 1667]}}))
-        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 2859]}}))
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 375, 625, 874, 1124, 1667]}}))
+        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "look": {"pairedSeekFrames": [125, 2859]}}))
         # r1 pass 2 A4: a negative index names no frame
-        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1243", "look": {"pairedSeekFrames": [-1, 50]}}))
+        self.assertIsNotNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1243", "look": {"pairedSeekFrames": [-1, 50]}}))
 
     def test_the_guards_read_specs_in_nested_legs_folders(self) -> None:
         """r1 pass 2 (A2): a spec committed under legs/<sub>/ is bound by the runner (git ls-tree -r), so both guards must see it."""
         nested = sorted(p.relative_to(LEGS).as_posix() for p in leg_spec_files() if p.parent != LEGS)
         self.assertEqual(sorted(k for k in self.load_specs() if "/" in k), nested)
-        overrun = {"legId": "m16-1456-grade-corpus-overrun", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
+        overrun = {"legId": "m16-1456-grade-corpus-overrun", "legType": "look", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
         self.assertIsNotNone(seek_frames_outside_clip(overrun), "the pass-2 A2 input is flagged wherever it is committed")
 
     def test_the_hfr_conform_cells_on_m16_1456_play_a_window_the_gate_admits(self) -> None:
@@ -300,16 +304,16 @@ class LegPlaySecondsWithinClipTests(unittest.TestCase):
 
     def test_the_guard_is_not_vacuous(self) -> None:
         """It flags the pre-fix shape, admits a window that fits, skips an unknown clip and honours a start offset."""
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 25}))
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 17}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 16}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-9999", "playSeconds": 3000}))   # an untracked clip is skipped
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": 25}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": 17}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": 16}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 25}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-9999", "playSeconds": 3000}))   # an untracked clip is skipped
         # r2 (pass 3 A2): the gate counts both parts of M16-1457 (2859 frames), so a 25 s window (1498.5 frames) fits from start frame 1360, not 1361
         self.assertIsNotNone(window_overruns_clip(
-            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1361}}))
+            {"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1361}}))
         self.assertIsNone(window_overruns_clip(
-            {"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1360}}))
+            {"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 25, "generatorArgs": {"startFrame": 1360}}))
 
 
 class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
@@ -321,27 +325,27 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
 
     def test_a1_a_seek_list_under_any_key_casing_is_checked(self) -> None:
         """Pass 3 A1: `PairedSeekFrames` or an outer `Look` reaches the app (PowerShell reads 969), so the guard flags 969 under every spelling."""
-        for spec in ({"legId": "x", "clipId": "M16-1456", "look": {"PairedSeekFrames": self.SEEK_1456}},
-                     {"legId": "x", "clipId": "M16-1456", "Look": {"pairedSeekFrames": self.SEEK_1456}},
-                     {"LegId": "x", "ClipID": "M16-1456", "LOOK": {"PAIREDSEEKFRAMES": self.SEEK_1456}}):
+        for spec in ({"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"PairedSeekFrames": self.SEEK_1456}},
+                     {"legId": "x", "legType": "look", "clipId": "M16-1456", "Look": {"pairedSeekFrames": self.SEEK_1456}},
+                     {"LegId": "x", "LEGTYPE": "look", "ClipID": "M16-1456", "LOOK": {"PAIREDSEEKFRAMES": self.SEEK_1456}}):
             with self.subTest(spec=spec):
                 self.assertIn("969", seek_frames_outside_clip(spec) or "")
         # PowerShell's @() makes a bare number a one-element list: a scalar 969 is a seek target too
-        self.assertIn("969", seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": 969}}) or "")
-        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": 968}}))
+        self.assertIn("969", seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": 969}}) or "")
+        self.assertIsNone(seek_frames_outside_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": 968}}))
 
     def test_a1_keys_that_differ_only_by_case_are_flagged(self) -> None:
         """ConvertFrom-Json refuses such a spec ("keys with different casing"); the guard names it instead of reading one of the two."""
-        dup_seek = {"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80], "PairedSeekFrames": [969]}}
+        dup_seek = {"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80], "PairedSeekFrames": [969]}}
         self.assertIn("case", seek_frames_outside_clip(dup_seek) or "")
-        dup_look = {"legId": "x", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80]}, "Look": {"pairedSeekFrames": [80]}}
+        dup_look = {"legId": "x", "legType": "look", "clipId": "M16-1456", "look": {"pairedSeekFrames": [80]}, "Look": {"pairedSeekFrames": [80]}}
         self.assertIn("case", seek_frames_outside_clip(dup_look) or "")
-        self.assertIn("case", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": 16, "PlaySeconds": 16}) or "")
+        self.assertIn("case", window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": 16, "PlaySeconds": 16}) or "")
 
     def test_a1_the_window_guard_reads_every_key_case_insensitively(self) -> None:
         self.assertIsNotNone(window_overruns_clip({"LegId": "x", "ClipId": "M16-1456", "PlaySeconds": 25}))
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1361}}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1360}}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1361}}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 25, "GeneratorArgs": {"StartFrame": 1360}}))
 
     def test_a1_differential_every_key_casing_reads_as_the_canonical_spelling(self) -> None:
         """Property: for generated casings of every key the guards read, the verdict equals the verdict on the canonical spelling (the oracle)."""
@@ -355,10 +359,10 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
             count = KNOWN_CLIP_PLAYED_FRAMES[clip]
             for seeks in ([0, count - 1], [count], [5, count + 7], [-1]):
                 for play, start in ((16, 0), (25, 0), (48, 0), (25, 1361), (25, 0)):
-                    canonical = {"legId": "x", "clipId": clip, "playSeconds": play, "generatorArgs": {"startFrame": start},
+                    canonical = {"legId": "x", "legType": "look", "clipId": clip, "playSeconds": play, "generatorArgs": {"startFrame": start},
                                  "look": {"pairedSeekFrames": seeks}}
                     for _ in range(8):
-                        variant = {recase("legId"): "x", recase("clipId"): clip, recase("playSeconds"): play,
+                        variant = {recase("legId"): "x", recase("legType"): "look", recase("clipId"): clip, recase("playSeconds"): play,
                                    recase("generatorArgs"): {recase("startFrame"): start}, recase("look"): {recase("pairedSeekFrames"): seeks}}
                         self.assertEqual(seek_frames_outside_clip(variant) is None, seek_frames_outside_clip(canonical) is None, variant)
                         self.assertEqual(window_overruns_clip(variant) is None, window_overruns_clip(canonical) is None, variant)
@@ -368,8 +372,8 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
     def test_a2_two_part_m16_1457_is_bounded_by_the_frames_the_gate_counts(self) -> None:
         """Pass 3 A2: gui-smoke-length-gate.ps1 sums every part (2859 frames = 47.70 s at 59.94 fps), so a 28 s window fits and 48 s does not."""
         self.assertIsNone(window_overruns_clip({"legId": "m16-1457-28s-look", "clipId": "M16-1457", "playSeconds": 28}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 47}))
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1457", "playSeconds": 48}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 47}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1457", "playSeconds": 48}))
         self.assertAlmostEqual(clip_seconds("M16-1457"), 2859 / 59.94)
 
     def test_a2_property_the_window_verdict_matches_an_exact_oracle(self) -> None:
@@ -392,11 +396,27 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
         runner_ints_of_strings(["16", "17.5", "sixteen"])
         for raw, overrun in ((16.5, False), ("16", False), (16.4, False), (17.5, True), ("17.5", True), (16.6, True)):
             with self.subTest(raw=raw):
-                self.assertEqual(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}) is not None, overrun)
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "sixteen"}))
+                self.assertEqual(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": raw}) is not None, overrun)
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": "sixteen"}))
         # an absent playSeconds is the runner's default (Invoke-VenueLeg.ps1:339, 25 s), which overruns 969-frame M16-1456 and fits M16-1243
-        self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456"}))
-        self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1243"}))
+        self.assertIsNotNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456"}))
+        self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1243"}))
+
+    def test_r21_p18_a2_a_stray_look_on_a_speed_leg_is_no_seek_target(self) -> None:
+        """Adversary pass 18 A2: the tracked m16-1243-speed.json plus a stray look {pairedSeek true, pairedSeekFrames [937]} passed the schema, but the seek
+        guard called 937 out of range although the runner never sends a speed leg's list (Invoke-VenueLeg.ps1:332, :346, :690). Only legType -ceq 'look' is a
+        look leg: an absent legType, "speed" or a non-canonical "Look" is not, and the same list on a real look leg is still flagged (the control)."""
+        stray = {"contactSheetFrames": 1, "lookFlavor": "classic", "pairedSeek": True, "pairedSeekFrames": [937]}
+        speed = dict(json.loads((LEGS / "m16-1243-speed.json").read_text(encoding="utf-8")), look=stray)
+        self.assertEqual(speed["legType"], "speed")
+        self.assertIsNone(seek_frames_outside_clip(speed), "the reported input: a speed leg's stray list is never requested")
+        absent = {k: v for k, v in speed.items() if k != "legType"}
+        for spec in (absent, dict(absent, legType="Look"), dict(absent, legType="LOOK"), dict(absent, legType=None), dict(absent, legType=["look"])):
+            with self.subTest(legType=spec.get("legType", "<absent>")):
+                self.assertIsNone(seek_frames_outside_clip(spec))
+        self.assertIn("937", seek_frames_outside_clip(dict(absent, legType="look")) or "", "the control: a look leg's 937 is out of M16-1243's 937 frames")
+        self.assertIn("937", seek_frames_outside_clip(dict(absent, LegType="look")) or "", "a recased legType key binds as the runner binds it")
+        self.assertIn("case", seek_frames_outside_clip(dict(absent, legType="look", LegType="speed")) or "", "two casings of legType are refused")
 
     def test_a8_a_directory_named_like_a_spec_is_not_read(self) -> None:
         """Pass 3 A8: legs/published/v1.json/ is a directory, not a spec; the inventory lists files only."""
@@ -411,7 +431,7 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
         """Adversary A1 (pass 5): legs/published/m16-1456-hidden-look.json + U+00A0. DualVenueRunner.psm1:726 Trim()s the path before EndsWith('.json'), so the
         runner binds the blob; a `*.json` glob never lists it, so the seek, window, schema, native-arm and shipped-list guards never saw it (a 969 seek, a 17 s
         window and a pace criterion all passed). The inventory lists it, and the guards then flag the A1 input."""
-        hidden = {"legId": "m16-1456-hidden-look", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
+        hidden = {"legId": "m16-1456-hidden-look", "legType": "look", "clipId": "M16-1456", "playSeconds": 16, "look": {"pairedSeekFrames": [80, 240, 400, 560, 720, 969]}}
         for suffix in (" ", " ", "　", "   "):   # a plain space or tab cannot be a Windows file name; the runner's Trim() drops these too
             with self.subTest(suffix=repr(suffix)), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -483,11 +503,11 @@ class PlaySecondsConvertsAsTheRunnerConvertsTests(unittest.TestCase):
         runner_ints_of_strings(["0x10", "0b10000", "1_0", "0x11"])
         for raw in ("0x10", "0b10000"):
             with self.subTest(raw=raw):
-                self.assertEqual(play_seconds_as_run({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}), 16)
-                self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}))
+                self.assertEqual(play_seconds_as_run({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": raw}), 16)
+                self.assertIsNone(window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": raw}))
         # the sibling (:130): a value the runner really cannot convert is still flagged, and a converted one that overruns is flagged as an overrun
-        self.assertIn("[int]", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "1_0"}) or "")
-        self.assertIn("exceeds", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "0x11"}) or "")
+        self.assertIn("[int]", window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": "1_0"}) or "")
+        self.assertIn("exceeds", window_overruns_clip({"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": "0x11"}) or "")
 
     def test_p17_a1_differential_against_the_runner_conversion(self) -> None:
         """Property: for generated playSeconds values of every JSON type (and an absent key), play_seconds_as_run equals what pwsh's ConvertFrom-Json plus
@@ -504,7 +524,7 @@ class PlaySecondsConvertsAsTheRunnerConvertsTests(unittest.TestCase):
             values.append(rng.choice((str(n), f"{n:#x}" if n >= 0 else str(n), f"{n:#b}" if n >= 0 else str(n), f" {n}", f"{n}.{rng.randint(0, 9)}",
                                       f"{n}e0", f"{n}kb", f"{rng.random() * 40:.3f}")))
             values.append(round(rng.uniform(-2, 40), rng.randint(0, 2)))
-        docs = [{"legId": "x", "clipId": "M16-1456", "playSeconds": v} for v in values] + [{"legId": "x", "clipId": "M16-1456"}]
+        docs = [{"legId": "x", "legType": "look", "clipId": "M16-1456", "playSeconds": v} for v in values] + [{"legId": "x", "legType": "look", "clipId": "M16-1456"}]
         expected = self._pwsh_oracle(docs)
         runner_ints_of_strings([v for v in values if isinstance(v, str)])   # the guard's own path, one pwsh process for every string
         mismatches = [(d.get("playSeconds", "<absent>"), play_seconds_as_run(d), e) for d, e in zip(docs, expected) if play_seconds_as_run(d) != e]

@@ -8213,9 +8213,12 @@ function Test-DvCriteria {
             # caller (Invoke-VenueLeg, the export outcome, Test-DvReceiptValid) shares this evaluator. Numeric and string criteria compare as before.
             # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r20 (adversary pass 16 A1): a criterion whose value is a string is met only by a real string. `$true -eq 'cinematic'`
             # converts the string to a Boolean (non-empty: true), so a summary lookFlavorReported of true passed the corpus legs' lookFlavorReported eq "cinematic"
-            # (and `$true -ne 'classic'` failed it). String to string compares as before (PowerShell -eq / -ne, case-insensitive).
-            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -eq $want) } else { $actual -eq $want }) }
-            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif ($want -is [string]) { ($actual -is [string]) -and ($actual -ne $want) } else { $actual -ne $want }) }
+            # (and `$true -ne 'classic'` failed it).
+            # r21 (adversary pass 18 A1): string to string compares ORDINALLY, as Test-DvLookFlavorSame does. PowerShell's -eq is a culture comparison that ignores
+            # case and ignorable code points, so "cine<U+00AD>matic" (a soft hyphen) met eq "cinematic" and wrote a raw PASS for a flavour token the canonical
+            # oracle refuses. Every committed string criterion ("cinematic", "classic", "ok", "0xFFFFF") is spelled exactly as its producer writes it.
+            'eq' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -eq $want) } elseif ($want -is [string]) { ($actual -is [string]) -and [string]::Equals($actual, $want, [StringComparison]::Ordinal) } else { $actual -eq $want }) }
+            'ne' { $ok = $(if ($want -is [bool]) { ($actual -is [bool]) -and ($actual -ne $want) } elseif ($want -is [string]) { ($actual -is [string]) -and -not [string]::Equals($actual, $want, [StringComparison]::Ordinal) } else { $actual -ne $want }) }
             'gt' { $ok = ([double]$actual -gt [double]$want) }
             'ge' { $ok = ([double]$actual -ge [double]$want) }
             'lt' { $ok = ([double]$actual -lt [double]$want) }

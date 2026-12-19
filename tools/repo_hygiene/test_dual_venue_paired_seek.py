@@ -2585,22 +2585,25 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
         """r20 (adversary pass 16 A1): Test-DvCriteria compared a string criterion with PowerShell's coercive -eq, so a summary lookFlavorReported of the Boolean
         true met the corpus legs' lookFlavorReported eq "cinematic" (`$true -eq 'cinematic'` converts the string to a Boolean) and the runner wrote a raw PASS for a
         run that reported no flavour. Differential: every (op, criterion value, metric value) of a generated table is judged by the evaluator and by an exact
-        Python oracle (a Boolean criterion is met only by a Boolean, a string criterion only by a string, case-insensitively, as PowerShell -eq compares strings).
-        Then the three corpus specs' own criteria: a Boolean or an array flavour fails, the string "cinematic" passes (the control)."""
+        Python oracle (a Boolean criterion is met only by a Boolean, a string criterion only by a string, and r21 (adversary pass 18 A1) ORDINALLY: PowerShell's
+        culture -eq ignores case and ignorable code points, so "cine<U+00AD>matic" met "cinematic"). Then the three corpus specs' own criteria: a Boolean, an
+        array or a soft-hyphenated flavour fails, the string "cinematic" passes (the control)."""
         from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
-        wants = ["cinematic", "classic", "", True, False]
-        actuals = [True, False, 0, 1, 2.5, "cinematic", "CINEMATIC", "classic", "", "True", "False", "0", ["cinematic"], [True]]
+        wants = ["cinematic", "classic", "", "ok", "0xFFFFF", True, False]
+        actuals = [True, False, 0, 1, 2.5, "cinematic", "CINEMATIC", "Cinematic", "classic", "", "True", "False", "0", ["cinematic"], [True],
+                   "cine­matic", "­cinematic", "cinematic‍", "cinem​atic", "claſſic", "OK", "0xfffff", "­"]
 
         def oracle(op: str, want, actual) -> bool:
             if isinstance(want, bool):
                 same = type(actual) is bool and actual == want
                 return same if op == "eq" else (type(actual) is bool and actual != want)
-            same = type(actual) is str and actual.casefold() == want.casefold()
-            return same if op == "eq" else (type(actual) is str and actual.casefold() != want.casefold())
+            same = type(actual) is str and actual == want
+            return same if op == "eq" else (type(actual) is str and actual != want)
 
         cases = [{"op": op, "want": w, "actual": a} for op in ("eq", "ne") for w in wants for a in actuals]
         corpus = {rel: json.loads((DV / rel).read_text(encoding="utf-8"))["criteria"] for rel in GRADE_CORPUS_LEGS}
-        flavours = {"bool-true": True, "array": ["cinematic"], "classic": "classic", "control-cinematic": "cinematic"}
+        flavours = {"bool-true": True, "array": ["cinematic"], "classic": "classic", "control-cinematic": "cinematic",
+                    "p18-a1-soft-hyphen": "cine­matic", "p18-a1-capital": "Cinematic", "p18-a1-zero-width-joiner": "cinematic‍"}
         with tempfile.TemporaryDirectory(prefix="dve-paired-p16-a1-") as tmp:
             cases_path = Path(tmp) / "p16a1.json"
             cases_path.write_text(json.dumps({"cases": cases, "corpus": corpus, "flavours": flavours}), encoding="utf-8")
