@@ -636,8 +636,15 @@ _BLOCKING = re.compile(
 # A2: only when it is the expression's own reference; inside a '...' literal it is text GitHub writes into the script.
 # r11 pass 3294e417 A5: the index form `needs['<job>'].result` too, and an expression written over several lines.
 _JOB_RESULT = re.compile(r"\$\{\{.*?\}\}", re.S)
-# (The index without its quotes is how _unquoted's view writes it; the view as written still reads every quote.)
-_NEEDS_RESULT = re.compile(r"(NEEDS(?:\.[A-Z0-9_-]+|\['[A-Z0-9_-]+'\]|\[[A-Z0-9_-]+\])\.)RESULT(?![A-Z0-9_-])", re.I)
+# r12 (adversary fbf9f53e A3): the status read by index too (`needs['<job>']['result']`, `needs.<job>['result']`), the object
+# filter `needs.*.result` (contains(needs.*.result, 'failure')), and blanks inside a bracket. group(1) is the job reference,
+# group(2) the property; an index must be closed. (The index without its quotes is how _unquoted's view writes it; the view as
+# written still reads every quote.)
+_NEEDS_JOB = r"(?:\.[A-Z0-9_-]+|\.\*|\[\s*'[A-Z0-9_-]+'\s*\]|\[\s*[A-Z0-9_-]+\s*\])"
+_NEEDS_RESULT = re.compile(
+    r"(NEEDS" + _NEEDS_JOB + r")(\.RESULT(?![A-Z0-9_-])|\[\s*'RESULT'\s*\]|\[\s*RESULT\s*\])", re.I
+)
+_RESULT_WORD = re.compile("RESULT", re.I)
 # Characters that, right before `needs`, make it shell text rather than the expression's own context ($needs, .needs, a
 # backtick, a closing bracket, a quote): a span over several lines can be opened by a `${{` in a YAML comment, which GitHub
 # never reads, so there only a reference no shell can read as a member access is renamed.
@@ -705,6 +712,222 @@ def _unquoted(text: str) -> str:
 
 _UNQUOTE = re.compile(r"\$?[" + re.escape(_QUOTES.replace("`", "")) + r"]|\\")
 
+# r12 (r11 OPEN, BOUNDED-WAIT-GUARD-BASH-BRACE-EXPANSION-1): bash expands `w{a,}it` to the words `wait wit` before it runs
+# anything, so a name can be written in pieces. _braced reads each word of a line as bash's brace expansion does (bash manual
+# 3.5.1, and braces.c's brace_gobbler for the edge cases):
+# - a word ends at a blank outside quotes; '...', "..." and `...` (a backslash escapes inside the last two), a backslash
+#   escape, ${...}, $(...), <(...) and >(...) are passed over, so no brace in them opens or closes a group;
+# - a `{` opens a group whose `}` is the first one at the same level after a comma or a `..` at that level (a `}` before
+#   either is text: `{a}b,c}` is one group). With no such `}`, the search goes on after that `{`;
+# - a group holding a comma gives one word per top-level alternative, each expanded in turn; `{x..y}` / `{x..y..incr}` (two
+#   integers, or two letters) gives the sequence; any other group is text, its inside unexpanded;
+# - the preamble and the postscript go on every word (left to right, the postscript is expanded on its own).
+# A line can continue a quote opened on an earlier line, so the line is also read as starting inside each quote. A line whose
+# words would give more than _BRACE_WORDS words, or groups nested past _BRACE_DEPTH, is refused as unread (BRACE_UNREAD),
+# never skipped. GuardBraceExpansionOracleTests checks this against bash itself.
+_BRACE_WORDS = 4096
+BRACE_UNREAD = "BRACE EXPANSION PAST 4096 WORDS IS NOT READ"
+_INTEGER_SEQUENCE = re.compile(r"([+-]?\d+)\.\.([+-]?\d+)(?:\.\.([+-]?\d+))?")
+_CHARACTER_SEQUENCE = re.compile(r"([A-Za-z])\.\.([A-Za-z])(?:\.\.([+-]?\d+))?")
+
+
+class _BraceCap(Exception):
+    pass
+
+
+def _sequence(inner: str) -> list[str] | None:
+    """The words of a sequence expression's inside (`a..e`, `1..10..3`), or None when it is not one."""
+    integers = _INTEGER_SEQUENCE.fullmatch(inner)
+    characters = None if integers else _CHARACTER_SEQUENCE.fullmatch(inner)
+    match = integers or characters
+    if match is None:
+        return None
+    step = abs(int(match.group(3))) if match.group(3) else 1
+    step = step or 1
+    if integers:
+        first, last = int(match.group(1)), int(match.group(2))
+        if abs(last - first) // step + 1 > _BRACE_WORDS:
+            raise _BraceCap
+        # bash pads every word to the wider end when either end is written with a leading zero.
+        padded = any(len(end.lstrip("+-")) > 1 and end.lstrip("+-").startswith("0") for end in match.group(1, 2))
+        width = max(len(end.lstrip("+")) for end in match.group(1, 2)) if padded else 0
+        values = range(first, last + (1 if last >= first else -1), step if last >= first else -step)
+        return [f"{value:0{width}d}" if width else str(value) for value in values]
+    first, last = ord(match.group(1)), ord(match.group(2))
+    if abs(last - first) // step + 1 > _BRACE_WORDS:
+        raise _BraceCap
+    return [chr(value) for value in range(first, last + (1 if last >= first else -1), step if last >= first else -step)]
+
+
+# Groups nested deeper than this are refused as unread (BRACE_UNREAD) rather than read by a deeper recursion.
+_BRACE_DEPTH = 50
+
+
+def _passed_over(text: str, k: int, nesting: int = 0) -> int:
+    """The index after a quoted span, an escape, or a ${...} / $(...) / <(...) / >(...) that starts at k; k when none does.
+
+    Inside an expansion, quotes, escapes and further expansions are passed over too; nested past _BRACE_DEPTH is _BraceCap.
+    """
+    c, after = text[k], text[k + 1 : k + 2]
+    if c == "\\":
+        return min(k + 2, len(text))
+    if c == "'":
+        end = text.find("'", k + 1)
+        return len(text) if end < 0 else end + 1
+    if c in "\"`":
+        j = k + 1
+        while j < len(text) and text[j] != c:
+            j += 2 if text[j] == "\\" else 1
+        return min(j + 1, len(text))
+    if after and ((c == "$" and after in "{(") or (c in "<>" and after == "(")):
+        if nesting >= _BRACE_DEPTH:
+            raise _BraceCap
+        opener, closer, level, j = after, "}" if after == "{" else ")", 1, k + 2
+        while j < len(text):
+            skip = _passed_over(text, j, nesting + 1)
+            if skip != j:
+                j = skip
+                continue
+            if text[j] == opener:
+                level += 1
+            elif text[j] == closer:
+                level -= 1
+                if level == 0:
+                    return j + 1
+            j += 1
+        return len(text)
+    return k
+
+
+def _brace_open(text: str, start: int) -> int:
+    """Index of the first `{` at or after start that can open a group (outside quotes, escapes and ${...}), or -1."""
+    k, level = start, 0
+    while k < len(text):
+        skip = _passed_over(text, k)
+        if skip != k:
+            k = skip
+            continue
+        if text[k] == "{":
+            if level == 0:
+                return k
+            level += 1
+        elif text[k] == "}" and level:
+            level -= 1
+        k += 1
+    return -1
+
+
+def _brace_close(text: str, open_at: int) -> int:
+    """Index of the `}` that closes the group opened at open_at, or -1 (see the r12 note above _BRACE_WORDS)."""
+    k, level, separators = open_at + 1, 0, 0
+    while k < len(text):
+        skip = _passed_over(text, k)
+        if skip != k:
+            k = skip
+            continue
+        c = text[k]
+        if c == "}" and level == 0 and separators:
+            return k
+        if c == "{":
+            level += 1
+            if level > _BRACE_DEPTH:
+                raise _BraceCap
+        elif c == "}" and level:
+            level -= 1
+        elif level == 0 and (c == "," or (text[k : k + 2] == ".." and text[k + 2 : k + 3] != "}")):
+            separators += 1
+        k += 1
+    return -1
+
+
+def _alternatives(amble: str) -> list[str]:
+    """The group's inside cut at each comma outside quotes and inner groups."""
+    pieces, k, start, level = [], 0, 0, 0
+    while k < len(amble):
+        skip = _passed_over(amble, k)
+        if skip != k:
+            k = skip
+            continue
+        if amble[k] == "{":
+            level += 1
+        elif amble[k] == "}" and level:
+            level -= 1
+        elif amble[k] == "," and level == 0:
+            pieces.append(amble[start:k])
+            start = k + 1
+        k += 1
+    return pieces + [amble[start:]]
+
+
+def _brace_words(word: str, nesting: int = 0) -> list[str]:
+    """bash's brace expansion of one word (see the r12 note above _BRACE_WORDS); raises _BraceCap past the bounds.
+
+    Left to right: each group multiplies the words so far by its alternatives, which is bash's preamble, then each
+    alternative, then the postscript expanded on its own. Only an alternative is expanded by a nested call.
+    """
+    if nesting > _BRACE_DEPTH:
+        raise _BraceCap
+    words, rest, start = [""], word, 0
+    while True:
+        open_at = _brace_open(rest, start)
+        close_at = -1 if open_at < 0 else _brace_close(rest, open_at)
+        if open_at < 0:
+            return [each + rest for each in words]
+        if close_at < 0:
+            start = open_at + 1  # no group here: look for one after this `{`
+            continue
+        amble = rest[open_at + 1 : close_at]
+        # bash expands the alternatives when the inside holds a comma anywhere that no backslash escapes.
+        if "," in re.sub(r"\\.", "", amble, flags=re.S):
+            alternatives = [each for piece in _alternatives(amble) for each in _brace_words(piece, nesting + 1)]
+        else:
+            alternatives = _sequence(amble)
+            if alternatives is None and not rest[close_at + 1 :]:
+                return [each + rest for each in words]  # nothing after a group that is text: the rest is text
+            if alternatives is None:
+                alternatives = ["{" + amble + "}"]  # text, its inside unexpanded; the postscript still expands
+        if len(words) * len(alternatives) > _BRACE_WORDS:
+            raise _BraceCap
+        words = [each + rest[:open_at] + alternative for each in words for alternative in alternatives]
+        rest, start = rest[close_at + 1 :], 0
+
+
+def _shell_words(text: str) -> list[str]:
+    """The text cut into words and the blanks between them: a blank inside quotes or ${...} does not end a word."""
+    pieces, k, start = [], 0, 0
+    while k < len(text):
+        skip = _passed_over(text, k)
+        if skip != k:
+            k = skip
+            continue
+        if text[k] in " \t":
+            end = k
+            while end < len(text) and text[end] in " \t":
+                end += 1
+            pieces += [text[start:k], text[k:end]]
+            start = k = end
+            continue
+        k += 1
+    return pieces + [text[start:]]
+
+
+def _braced(text: str) -> list[str]:
+    """The line with each word replaced by its brace expansion's words, joined by a blank: read as written, and as
+    starting inside each quote (a quote opened on an earlier line). Raises _BraceCap past _BRACE_WORDS words in one reading."""
+    readings = []
+    for opened in ("", "'", '"', "`"):
+        pieces = _shell_words(opened + text)
+        total = 0
+        for index, piece in enumerate(pieces):
+            if "{" in piece:
+                words = _brace_words(piece)
+                total += len(words)
+                if total > _BRACE_WORDS:
+                    raise _BraceCap
+                pieces[index] = " ".join(words)
+        readings.append("".join(pieces))
+    return readings
+
 
 def _renamed(expression: str, bounded: bool) -> str:
     """Each needs reference in one `${{ }}` expression outside its '...' literals, renamed so it is not read as Result."""
@@ -714,7 +937,7 @@ def _renamed(expression: str, bounded: bool) -> str:
             return found.group(0)
         if bounded and found.start() and _NOT_A_CONTEXT.fullmatch(expression[found.start() - 1]):
             return found.group(0)
-        return found.group(1) + "STATUS"
+        return found.group(1) + _RESULT_WORD.sub("STATUS", found.group(2))
 
     return _NEEDS_RESULT.sub(one, expression)
 
@@ -820,7 +1043,20 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
             texts = _decodings(view)
             # r10 (adversary 6a816f2c A1): and each of those with its escapes read as separators (_separated); r11 (adversary
             # 3294e417 A4): and with its quotes and backslashes removed, as bash and PowerShell read a word (_unquoted).
-            for text_view in texts + [_separated(each) for each in texts] + [_unquoted(each) for each in texts]:
+            # r12 (r11 OPEN): and with bash's brace expansion done (_braced), as written and then with its quotes removed.
+            braced: list[str] = []
+            try:
+                for each in texts:
+                    # A group needs a `{`, a `}` and a comma or `..` (see _brace_close); a reading that expanded nothing adds
+                    # no view (a quote put before the line is no name character).
+                    if "{" in each and "}" in each and ("," in each or ".." in each):
+                        changed = [read for read, opened in zip(_braced(each), ("", "'", '"', "`")) if read != opened + each]
+                        braced += [reading for read in changed for reading in (read, _unquoted(read))]
+            except _BraceCap:
+                if (number, BRACE_UNREAD) not in seen:
+                    seen.add((number, BRACE_UNREAD))
+                    found.append(f"{number + 1}: {BRACE_UNREAD}")
+            for text_view in texts + [_separated(each) for each in texts] + [_unquoted(each) for each in texts] + braced:
                 for match in _BLOCKING.finditer(_job_status(_fold(text_view))):
                     if (number, match.group(0)) not in seen:
                         seen.add((number, match.group(0)))
@@ -1458,6 +1694,84 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(admitted=label):
                 self.assertEqual(blocking_names(text), [], label)
 
+    def test_r12_pass_fbf9f53e_a_job_status_read_by_index(self) -> None:
+        # r12 (adversary fbf9f53e A3, verbatim, and siblings). red-r12-fbf9f53e.txt: 9 of 16 wrong on fbf9f53e, 0 after.
+        one = "if: ${{{{ {} }}}}\n"
+        folded = "if: >-\n  ${{{{\n    {}\n  }}}}\n"
+        admitted = {
+            "A3 verbatim": "if: ${{ needs['build']['result'] == 'success' }}\n",
+            "A3 verbatim, folded": "if: >-\n  ${{\n    needs['build']['result'] == 'success'\n  }}\n",
+            "dotted job, indexed status": one.format("needs.build['result'] == 'success'"),
+            "dotted job, indexed status, folded": folded.format("needs.build['result'] == 'success'"),
+            "the object filter": one.format("contains(needs.*.result, 'failure')"),
+            "the object filter, folded": folded.format("!contains(needs.*.result, 'failure')"),
+            "blanks inside the brackets": one.format("needs[ 'build' ][ 'result' ] == 'success'"),
+            "any case": one.format("NEEDS['Build']['Result'] == 'success'"),
+            "two references": one.format("needs['a']['result'] == 'success' && needs.b['result'] != 'failure'"),
+        }
+        for label, text in admitted.items():
+            with self.subTest(admitted=label):
+                self.assertEqual(blocking_names(text), [], label)
+        refused = {
+            "in a literal": "steps:\n  - run: |\n      ($r).${{ 'needs.t[''result'']' }}\n",
+            "$needs under a commented ${{": "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      $needs['t']['Result']\n      # }}\n",
+            ".needs under a commented ${{": "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      ($root).needs['t']['Result']\n      # }}\n",
+            "an index outside any expression": "steps:\n  - shell: pwsh\n    run: |\n      $t['Result']\n",
+            "an unclosed index": "steps:\n  - shell: pwsh\n    run: |\n      $o = needs['t']['Result'\n",
+        }
+        for label, text in refused.items():
+            with self.subTest(refused=label):
+                self.assertNotEqual(blocking_names(text), [], label)
+        # The status is renamed, not the line skipped: a blocking name after it on the same line is still refused.
+        self.assertEqual(blocking_names(one.format("needs['t']['result'].Wait")), ["1: WAIT"])
+
+    def test_every_generated_job_status_reference_is_admitted_and_its_shell_spellings_refused(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (r12, adversary fbf9f53e A3): generated inputs against an oracle built from GitHub's
+        # expression grammar. A reference `needs <job> <property>` (each by member or by index, any case, blanks inside a
+        # bracket; the job also by the object filter `.*`) inside a `${{ }}` and outside its '...' literals is a job status:
+        # every placement and layout is admitted. The same reference in a literal, or as shell text (no expression, or a
+        # `$needs` / `.needs` under a `${{` that only a YAML comment opens) is a Result GitHub never evaluates: each is refused.
+        # (An index without quotes is no GitHub syntax; it is the form _unquoted's view writes, read by the tests above.)
+        jobs = (".build", ".Build_2", "['build']", "[ 'deploy-x' ]", ".*")
+        properties = (".result", ".Result", "['result']", "[ 'RESULT' ]")
+        contexts = ("{} == 'success'", "contains({}, 'failure')", "!cancelled() && {} != 'skipped'", "{}")
+        layouts = (
+            "if: ${{{{ {} }}}}\n",
+            "if: ${{{{{}}}}}\n",
+            "if: >-\n  ${{{{\n    {}\n  }}}}\n",
+            "steps:\n  - run: echo \"${{{{ {} }}}}\"\n",
+            "env:\n  S: ${{{{ {} }}}}\n",
+        )
+        rng = random.Random(20261219)
+        admitted: list[str] = []
+        refused_wrong: list[str] = []
+        checked = 0
+        for job in jobs:
+            for prop in properties:
+                needs = "".join(c.upper() if rng.random() < 0.5 else c for c in "needs")
+                reference = needs + job + prop
+                literal = needs + job.replace("'", "''") + prop.replace("'", "''")
+                for context in contexts:
+                    for layout in layouts:
+                        text = layout.format(context.format(reference))
+                        checked += 1
+                        if blocking_names(text):
+                            admitted.append(text)
+                controls = (
+                    "steps:\n  - run: |\n      ($r).${{ '" + literal + "' }}\n",
+                    "steps:\n  - shell: pwsh\n    run: |\n      $" + reference + "\n",
+                    "steps:\n  - shell: pwsh\n    run: |\n      " + reference + "\n",
+                    "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      $" + reference + "\n      # }}\n",
+                    "# ${{\nsteps:\n  - shell: pwsh\n    run: |\n      ($root)." + reference + "\n      # }}\n",
+                )
+                for control in controls:
+                    checked += 1
+                    if not blocking_names(control):
+                        refused_wrong.append(control)
+        self.assertEqual(admitted, [])
+        self.assertEqual(refused_wrong, [])
+        self.assertEqual(checked, len(jobs) * len(properties) * (len(contexts) * len(layouts) + 5))
+
     def test_every_generated_spelling_of_a_blocking_name_is_refused_where_it_is_written(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against an exact oracle. Each name in BLOCKING_NAMES (and Result,
         # and the -Wait switch) is spelled as PowerShell would still read it (random case, a backtick before a letter that is no
@@ -1804,6 +2118,122 @@ class GuardQuotedNameOracleTests(unittest.TestCase):
         self.assertEqual(admitted, [])
         # Not vacuous: PowerShell reads most of these as the name itself (463 measured; 3294e417 admitted 387 of them).
         self.assertGreaterEqual(positives, 400, positives)
+
+
+# r12 (r11 OPEN, BOUNDED-WAIT-GUARD-BASH-BRACE-EXPANSION-1; FIX-ROUND-CLASS-SWEEP-1 item 4): bash is the oracle for _braced.
+# Git for Windows' bash by its install path on Windows (a bare `bash` there can be WSL's launcher); `bash` on PATH elsewhere.
+_GIT_BASH = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+BASH = (str(_GIT_BASH) if _GIT_BASH.is_file() else None) if os.name == "nt" else shutil.which("bash")
+# Pieces of a generated word: groups, sequences (letters only within one case: a sequence that crosses `Z..a` writes a backtick,
+# which bash then runs as a command substitution), quotes, escapes and a parameter expansion of an unset variable.
+_BRACE_TOKENS = (
+    "{", "}", ",", "a", "b", "c", "..", "{a..c}", "{1..3}", "{a..e..2}", "{c..a}", "{01..3}", "{-2..1}", "{,}", "{a}",
+    "'{a,b}'", '"x,y"', "'a'", '"b"', "\\,", "\\{", "\\}", "${x}", "{!..#}", "'}'", '"{"', "\\..", "{A..C}", "{z..x}",
+)
+
+
+def _bash_quote_removal(word: str) -> str:
+    """bash's quote removal of one word made of _BRACE_TOKENS pieces (`${x}` expands to nothing: x is unset)."""
+    out, k, word = [], 0, word.replace("${x}", "")
+    while k < len(word):
+        c = word[k]
+        if c == "\\" and k + 1 < len(word):
+            out.append(word[k + 1])
+            k += 2
+        elif c == "'":
+            end = word.index("'", k + 1)
+            out.append(word[k + 1 : end])
+            k = end + 1
+        elif c == '"':
+            end = word.index('"', k + 1)
+            out.append(word[k + 1 : end])
+            k = end + 1
+        else:
+            out.append(c)
+            k += 1
+    return "".join(out)
+
+
+def _bash_words(words: list[str]) -> list[list[str]]:
+    """Each word as bash expands it (`printf '<%s>\\n' <word>`), in one bash process fed on stdin; empty words dropped."""
+    script = "".join(f"printf '<%s>\\n' {word}; echo @@\n" for word in words)
+    env = {key: value for key, value in os.environ.items() if key != "x"}
+    done = subprocess.run(
+        [BASH, "--noprofile", "--norc", "-s"], input=script, capture_output=True, text=True, encoding="utf-8", timeout=240,
+        env=env, creationflags=_NO_WINDOW,
+    )
+    if done.returncode != 0 or done.stderr:
+        raise AssertionError(f"bash failed: {done.returncode} {done.stderr[:500]}")
+    chunks = done.stdout.split("@@\n")[: len(words)]
+    if len(chunks) != len(words):
+        raise AssertionError(f"bash answered {len(chunks)} of {len(words)} words")
+    return [[line[1:-1] for line in chunk.splitlines() if line.startswith("<") and line.endswith(">") and line != "<>"] for chunk in chunks]
+
+
+@unittest.skipUnless(BASH, "bash is needed as the oracle")
+class GuardBraceExpansionOracleTests(unittest.TestCase):
+    """r12: differential, _brace_words against bash's own brace expansion, and every name bash expands a word to refused."""
+
+    def test_every_generated_word_expands_to_exactly_the_words_bash_gives(self) -> None:
+        rng = random.Random(20261219)
+        words = ["".join(rng.choice(_BRACE_TOKENS) for _ in range(rng.randrange(1, 9))) for _ in range(1500)]
+        expected = _bash_words(words)
+        wrong = []
+        for word, bash in zip(words, expected):
+            try:
+                ours = [each for each in (_bash_quote_removal(w) for w in _brace_words(word)) if each]
+            except _BraceCap:
+                ours = ["<cap>"]
+            if ours != bash:
+                wrong.append(f"{word!r}: bash={bash[:8]} ours={ours[:8]}")
+        self.assertEqual(wrong, [])
+        # Not vacuous: most words hold a group bash expands into more than one word.
+        self.assertGreater(sum(len(each) > 1 for each in expected), 600)
+
+    def test_every_name_bash_expands_a_word_to_is_refused(self) -> None:
+        # Each blocking name cut into pieces and written through groups, sequences and quotes. Oracle: bash's words; every word
+        # that holds a blocking name whole must have its line refused. Words that hold none are counted, not judged.
+        rng = random.Random(20261219)
+        shapes = (
+            "{p}{{{m},}}{s}", "{p}{{x,{m}}}{s}", "{{{p},q}}{m}{{{s},}}", "{p}{{{{{m},y}},z}}{s}", "{p}{{'{m}',}}{s}",
+            "{p}{{\"{m}\",x}}{s}", "{p}\\{{{m},}}\\}}{s}", "{p}{{{m}}}{s}", "{{x,}}{p}{m}{{,{s}}}", "{p}{{{m},}}{{,y}}{s}",
+        )
+        cases = []
+        for name in BLOCKING_NAMES:
+            for shape in shapes:
+                cut = rng.randrange(1, len(name)) if len(name) > 1 else 1
+                end = rng.randrange(cut, len(name) + 1)
+                word = shape.format(p=name[:cut], m=name[cut:end] or "x", s=name[end:])
+                letter = rng.randrange(len(name))
+                if name[letter].isalpha():
+                    cases.append(name[:letter] + "{" + name[letter] + ".." + name[letter] + "}" + name[letter + 1 :])
+                cases.append(word)
+        expanded = _bash_words(cases)
+        blocking = {name.upper() for name in BLOCKING_NAMES}
+        positives, admitted = 0, []
+        for word, words in zip(cases, expanded):
+            if not {each.upper() for each in words} & blocking:
+                continue
+            positives += 1
+            if blocking_names("steps:\n  - shell: bash\n    run: |\n      " + word + " $x\n") == []:
+                admitted.append(f"{word!r} -> {words[:6]}")
+        self.assertEqual(admitted, [])
+        self.assertGreater(positives, 5 * len(BLOCKING_NAMES))
+
+    def test_a_word_past_the_bounds_is_refused_as_unread(self) -> None:
+        # Past _BRACE_WORDS words, or groups nested past _BRACE_DEPTH, the line is refused, not skipped.
+        for label, word in {
+            "13 groups of two": "{a,b}" * 13,
+            "a long sequence": "{1..5000}",
+            "deep nesting": "{" * 60 + "a,b" + "}" * 60,
+            "deep ${": "${" * 60 + "x,y" + "}" * 60,
+        }.items():
+            with self.subTest(label):
+                self.assertIn(f"4: {BRACE_UNREAD}", blocking_names("steps:\n  - shell: bash\n    run: |\n      " + word + "\n"))
+        # A line with no comma and no `..` holds no group, however deep its ${...} nest: it is read as written only.
+        self.assertEqual(blocking_names("steps:\n  - shell: bash\n    run: |\n      " + "${" * 60 + "x" + "}" * 60 + "\n"), [])
+        # Just inside the bounds, an ordinary line is read and admitted.
+        self.assertEqual(blocking_names("steps:\n  - shell: bash\n    run: |\n      echo {a,b}{a,b}{a,b} {1..4000}\n"), [])
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
