@@ -73,6 +73,7 @@ void FocusPixelMapManager::resetOperation()
     m_targetExactName.clear();
     m_targetCameraPrefix.clear();
     m_pendingUrls.clear();
+    m_pendingLocalPaths.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
 }
@@ -132,6 +133,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_mode = mode;
     m_step = Step::FetchingCatalog;
     m_pendingUrls.clear();
+    m_pendingLocalPaths.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
     ++m_generation;
@@ -302,7 +304,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
         if( m_mode == Mode::InstallUpdates )
         {
-            m_pendingUrls = collectOutdatedMapUrls( files );
+            m_pendingUrls = collectOutdatedMapUrls( files, &m_pendingLocalPaths );
             m_expectedCount = m_pendingUrls.size();
             if( m_pendingUrls.isEmpty() )
             {
@@ -326,9 +328,16 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
 void FocusPixelMapManager::advanceDownloadQueue()
 {
-    if( !m_pendingUrls.isEmpty() )
+    while( !m_pendingUrls.isEmpty() )
     {
         const QUrl nextUrl = m_pendingUrls.takeFirst();
+        const QString localPath = m_pendingLocalPaths.isEmpty() ? QString() : m_pendingLocalPaths.takeFirst();
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A5): an update replaces an installed map; one removed
+        // before its turn is skipped (not recreated, not counted), as the synchronous updateAllMaps did
+        if( m_mode == Mode::InstallUpdates && !QFileInfo( localPath ).isFile() )
+        {
+            continue;
+        }
         startDownloadUrl( nextUrl );
         return;
     }
@@ -347,9 +356,10 @@ void FocusPixelMapManager::advanceDownloadQueue()
     }
 }
 
-QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files ) const
+QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths ) const
 {
     QList<QUrl> urls;
+    if( localPaths ) localPaths->clear();
     for( const QJsonValue &entry : files )
     {
         const QJsonObject obj = entry.toObject();
@@ -366,6 +376,7 @@ QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &file
             if( shaFile != shaJson )
             {
                 urls.append( QUrl( obj.value( "download_url" ).toString() ) );
+                if( localPaths ) localPaths->append( f.fileName() );
             }
         }
     }

@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -377,18 +378,44 @@ QStringList fpmCodeLines(const QString &text)
 
 } // namespace
 
-TEST(FpmDialogWiring, EveryClipManagerCancelClosesTheProgressDialogFirst)
+TEST(FpmDialogWiring, ClipManagerIsCancelledOnlyByRetireWhichClosesTheDialogFirst)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    // cancel() is silent, so the one place that cancels the clip manager closes the progress dialog first.
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_pFpmManager->cancel()"))));
+    const QStringList retire = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::retireFpmRequest()")));
+    const QStringList expected = {
+        QStringLiteral("void MainWindow::retireFpmRequest()"), QStringLiteral("{"), QStringLiteral("++m_fpmRequestSerial;"),
+        QStringLiteral("closeFpmStatusDialog();"), QStringLiteral("if( !m_pFpmManager ) return;"),
+        QStringLiteral("m_pFpmManager->cancel();"), QStringLiteral("m_pFpmManager->disconnect( this );") };
+    ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), retire.join(QLatin1Char('\n')).toStdString());
+
+    // Adversary 3d9d3918 A1 / A3: a new clip request (also for a clip that needs no map) and a session clear retire
+    // the request before anything else, and so does teardown.
+    const char *firstStatementSites[] = { "void MainWindow::focusPixelCheckAndInstallation()", "void MainWindow::deleteSession()" };
+    for (const char *site : firstStatementSites) {
+        const QStringList code = fpmCodeLines(fpmFunctionBody(source, QString::fromLatin1(site)));
+        ASSERT_TRUE(code.size() > 2);
+        ASSERT_EQ(std::string("retireFpmRequest();"), code[2].toStdString());
+    }
+    ASSERT_TRUE(fpmFunctionBody(source, QStringLiteral("MainWindow::~MainWindow()")).contains(QStringLiteral("retireFpmRequest();")));
+}
+
+// Adversary 3d9d3918 A2: Escape deletes a WA_DeleteOnClose progress dialog before its operation ends, so no completion
+// may hold a raw pointer to one.
+TEST(FpmDialogWiring, EveryFpmProgressDialogIsHeldByAGuardedPointer)
 {
     const QStringList lines = fpmCodeLines(fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")));
-    int cancels = 0;
-    for (int i = 0; i < lines.size(); ++i) {
-        if (!lines[i].contains(QStringLiteral("m_pFpmManager->cancel()"))) continue;
-        ++cancels;
-        // The destructor and the clip-replacement branch: cancel() is silent, so the close must come first.
-        ASSERT_TRUE(i > 0);
-        ASSERT_EQ(std::string("closeFpmStatusDialog();"), lines[i - 1].toStdString());
+    int created = 0;
+    for (const QString &line : lines) {
+        if (line.contains(QStringLiteral("new StatusFpmDialog"))) {
+            ++created;
+            ASSERT_EQ(std::string("QPointer<StatusFpmDialog> status = new StatusFpmDialog( this );"), line.toStdString());
+        }
+        ASSERT_FALSE(line == QStringLiteral("status->close();"));
     }
-    ASSERT_EQ(2, cancels);
+    ASSERT_EQ(2, created);
+    ASSERT_TRUE(lines.contains(QStringLiteral("if( status ) status->close();")));
 }
 
 TEST(FpmDialogWiring, EveryClipManagerDisconnectFollowsACloseOrANewTrackedDialog)
@@ -401,12 +428,13 @@ TEST(FpmDialogWiring, EveryClipManagerDisconnectFollowsACloseOrANewTrackedDialog
         ASSERT_TRUE(i > 2);
         const QString prev = lines[i - 1];
         if (prev == QStringLiteral("m_pFpmManager->cancel();")) {
-            ASSERT_EQ(std::string("closeFpmStatusDialog();"), lines[i - 2].toStdString());
+            ASSERT_EQ(std::string("if( !m_pFpmManager ) return;"), lines[i - 2].toStdString());
+            ASSERT_EQ(std::string("closeFpmStatusDialog();"), lines[i - 3].toStdString());
         } else {
             // The lambda that swaps the availability connection for the download one: the dialog it just opened
             // is the tracked one, and the replaced request's dialog was closed before it was created.
             ASSERT_EQ(std::string("status->open();"), prev.toStdString());
-            ASSERT_EQ(std::string("m_pFpmStatusDialog = status;"), lines[i - 2].toStdString());
+            ASSERT_EQ(std::string("m_pFpmStatusDialog = status.data();"), lines[i - 2].toStdString());
         }
     }
     ASSERT_EQ(2, disconnects);
@@ -417,6 +445,7 @@ TEST(FpmDialogWiring, ClipFpmDialogIsTrackedAndClosedOnlyThroughTheHelper)
     const QString header = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("QPointer<QDialog> m_pFpmStatusDialog;")));
     ASSERT_TRUE(header.contains(QStringLiteral("void closeFpmStatusDialog( void );")));
+    ASSERT_TRUE(header.contains(QStringLiteral("void retireFpmRequest( void );")));
     ASSERT_TRUE(header.contains(QStringLiteral("quint64 m_fpmRequestSerial = 0;")));
 
     const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
@@ -424,15 +453,20 @@ TEST(FpmDialogWiring, ClipFpmDialogIsTrackedAndClosedOnlyThroughTheHelper)
     ASSERT_FALSE(body.isEmpty());
     const QStringList code = fpmCodeLines(body);
 
-    // The serial is bumped before the "no focus pixels" early return, so any clip request outdates older prompts.
+    // The request is retired before the "no focus pixels" and "map already downloaded" early returns.
     ASSERT_TRUE(code.size() > 3);
-    ASSERT_EQ(std::string("const quint64 requestSerial = ++m_fpmRequestSerial;"), code[2].toStdString());
+    ASSERT_EQ(std::string("retireFpmRequest();"), code[2].toStdString());
+    ASSERT_EQ(std::string("const quint64 requestSerial = m_fpmRequestSerial;"), code[3].toStdString());
 
-    // The early returns that follow the cancel ("map already downloaded") come after the close.
-    const int closeAt = body.indexOf(QStringLiteral("closeFpmStatusDialog();"));
-    const int downloadedAt = body.indexOf(QStringLiteral("m_pFpmManager->isDownloaded( targetMlv )"));
-    ASSERT_TRUE(closeAt > 0);
-    ASSERT_TRUE(downloadedAt > closeAt);
+    // Adversary 3d9d3918 A3: a continuation is current only for the same request, the same clip open and a loaded
+    // session clip (New Session clears m_fileLoaded and retires the request).
+    const QString current = fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmRequestCurrent("));
+    ASSERT_TRUE(current.contains(QStringLiteral("requestSerial == m_fpmRequestSerial")));
+    ASSERT_TRUE(current.contains(QStringLiteral("clipGeneration == m_clipOpenGeneration")));
+    ASSERT_TRUE(current.contains(QStringLiteral("m_fileLoaded")));
+    ASSERT_TRUE(current.contains(QStringLiteral("m_pMlvObject == targetMlv")));
+    ASSERT_TRUE(body.contains(QStringLiteral("const unsigned long long clipGeneration = m_clipOpenGeneration;")));
+    ASSERT_TRUE(body.contains(QStringLiteral("if( !success || !available || !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )")));
 
     // No raw close of a captured dialog pointer is left: the downloadFinished lambda closes through the helper.
     ASSERT_FALSE(body.contains(QStringLiteral("status->close()")));
@@ -446,19 +480,84 @@ TEST(FpmDialogWiring, ClipFpmDialogIsTrackedAndClosedOnlyThroughTheHelper)
     ASSERT_TRUE(lambda.size() > 1);
     ASSERT_EQ(std::string("closeFpmStatusDialog();"), lambda[1].toStdString());
 
+    // Adversary 3d9d3918 A4: the success reopen frees the clip, so it is deferred while anything holds it.
+    const int reopenAt = lambda.indexOf(QStringLiteral("else showFileInEditor( SESSION_ACTIVE_CLIP_ROW );"));
+    ASSERT_TRUE(reopenAt > 4);
+    ASSERT_EQ(std::string("if( clipHeld ) scheduleClipReopenRetry( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, 0 );"),
+              lambda[reopenAt - 1].toStdString());
+    ASSERT_EQ(std::string("|| m_lookAssistPump.sessionOpen();"), lambda[reopenAt - 2].toStdString());
+    ASSERT_EQ(std::string("const bool clipHeld = m_exportInProgress || QApplication::activeModalWidget() != nullptr"),
+              lambda[reopenAt - 3].toStdString());
+    ASSERT_EQ(std::string("if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )"), lambda[reopenAt - 5].toStdString());
+    ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("showFileInEditor("))));
+
     // A clip switch inside msg.exec() outdates the prompt: re-checked after exec, before any dialog is created.
     const int execAt = body.indexOf(QStringLiteral("msg.exec();"));
     const int newDialogAt = body.indexOf(QStringLiteral("new StatusFpmDialog"));
     ASSERT_TRUE(execAt > 0);
     ASSERT_TRUE(newDialogAt > execAt);
     const QString afterExec = body.mid(execAt, newDialogAt - execAt);
-    ASSERT_TRUE(afterExec.contains(QStringLiteral("requestSerial != m_fpmRequestSerial")));
+    ASSERT_TRUE(afterExec.contains(QStringLiteral("if( !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )")));
     ASSERT_TRUE(afterExec.contains(QStringLiteral("closeFpmStatusDialog();")));
 
-    const QString helper = fpmFunctionBody(source, QStringLiteral("void MainWindow::closeFpmStatusDialog()"));
-    ASSERT_FALSE(helper.isEmpty());
-    ASSERT_TRUE(helper.contains(QStringLiteral("m_pFpmStatusDialog.clear();")));
-    ASSERT_TRUE(helper.indexOf(QStringLiteral("m_pFpmStatusDialog.clear();")) < helper.indexOf(QStringLiteral("->close();")));
+    // Adversary 3d9d3918 A11: the helper's whole body, so a disabled close cannot pass on names and order alone.
+    const QStringList helper = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::closeFpmStatusDialog()")));
+    const QStringList helperExpected = {
+        QStringLiteral("void MainWindow::closeFpmStatusDialog()"), QStringLiteral("{"),
+        QStringLiteral("if( !m_pFpmStatusDialog ) return;"), QStringLiteral("QDialog *dialog = m_pFpmStatusDialog;"),
+        QStringLiteral("m_pFpmStatusDialog.clear();"), QStringLiteral("dialog->close();") };
+    ASSERT_EQ(helperExpected.join(QLatin1Char('\n')).toStdString(), helper.join(QLatin1Char('\n')).toStdString());
+}
+
+// Adversary 3d9d3918 A5: Install Updates replaces installed maps; one removed before its turn is skipped (never
+// requested, recreated or counted), as the synchronous updateAllMaps did, so the install reports a shortfall.
+TEST(FpmAsync, InstallUpdatesSkipsAMapRemovedBeforeItsTurn)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedFpmCurrentDir cwd(dir.path());
+
+    const QString firstPath = dir.filePath(QStringLiteral("80000331_1808x1189.fpm"));
+    const QString secondPath = dir.filePath(QStringLiteral("80000331_1808x1190.fpm"));
+    for (const QString &path : { firstPath, secondPath }) {
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old-map\n");
+    }
+    const QByteArray newBytes("new-map\n");
+    const QString newSha = QString::fromLatin1(gitBlobSha1(newBytes));
+    const QByteArray catalog = QString(
+        R"([{"name":"80000331_1808x1189.fpm","sha":"%1","download_url":"https://example.invalid/80000331_1808x1189.fpm"},)"
+        R"({"name":"80000331_1808x1190.fpm","sha":"%1","download_url":"https://example.invalid/80000331_1808x1190.fpm"}])")
+        .arg(newSha).toUtf8();
+
+    FpmFakeNetworkManager nam;
+    FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+    int calls = 0;
+    int installed = -1;
+    int expected = -1;
+    bool ok = true;
+    QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+        ++calls;
+        installed = inst;
+        expected = exp;
+        ok = success;
+    });
+
+    fpm.installUpdatesAsync();
+    ASSERT_EQ(nam.replies.size(), 1);
+    nam.replies[0]->finishNow(true, catalog);
+    ASSERT_EQ(nam.replies.size(), 2);   // the first map is in flight
+    ASSERT_TRUE(QFile::remove(secondPath));
+    nam.replies[1]->finishNow(true, newBytes);
+
+    ASSERT_EQ(nam.replies.size(), 2);   // the removed map was never requested
+    ASSERT_EQ(calls, 1);
+    ASSERT_EQ(installed, 1);
+    ASSERT_EQ(expected, 2);
+    ASSERT_FALSE(ok);
+    ASSERT_FALSE(QFileInfo::exists(secondPath));
+    ASSERT_FALSE(fpm.isOperationInProgress());
 }
 
 #include "test_focus_pixel_map_async.moc"

@@ -1219,9 +1219,9 @@ private:
     class FocusPixelMapManager *m_pFpmManager = nullptr;
     class FocusPixelMapManager *m_pFpmUpdateManager = nullptr;
     // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: the clip FPM download's progress dialog. cancel() emits no
-    // downloadFinished, so whoever cancels m_pFpmManager closes this through closeFpmStatusDialog().
+    // downloadFinished, so m_pFpmManager is cancelled only by retireFpmRequest(), which closes this first.
     QPointer<QDialog> m_pFpmStatusDialog;
-    // Bumped on every focusPixelCheckAndInstallation(); a prompt continuation from an older request is stale.
+    // Bumped by retireFpmRequest() (every clip request, session clear, teardown); an older continuation is stale.
     quint64 m_fpmRequestSerial = 0;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
@@ -2813,6 +2813,8 @@ private:
     void setMarkColor(int clipNr , uint8_t mark);
     void focusPixelCheckAndInstallation( void );
     void closeFpmStatusDialog( void );
+    void retireFpmRequest( void );
+    bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
     //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).

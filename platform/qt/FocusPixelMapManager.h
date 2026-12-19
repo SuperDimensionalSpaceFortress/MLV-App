@@ -17,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QStringList>
 #include <QTimer>
 #include <QUrl>
 
@@ -76,7 +77,7 @@ private:
     QString baseDir( void ) const;
     QString getMapName( mlvObject_t *pMlvObject ) const;
     void advanceDownloadQueue( void );
-    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files ) const;
+    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths = nullptr ) const;
 
     DownloadManager *manager;
     QTimer m_timeoutTimer;
@@ -90,6 +91,8 @@ private:
     QString m_targetExactName;
     QString m_targetCameraPrefix;
     QList<QUrl> m_pendingUrls;
+    // InstallUpdates only: the installed map each pending URL replaces (one per URL, same order)
+    QStringList m_pendingLocalPaths;
     int m_expectedCount = 0;
     int m_installedCount = 0;
 };
