@@ -1939,6 +1939,10 @@ Add-Content "$PSScriptRoot/calls" $Id
                     session=7, cpu_frames=0, gpu_preview_frames=3,
                     gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
                     gpu_texture_no_readback_frames=0)),
+                ('no_summary', dict(gpuSummary=dict(
+                    cpu_frames=0, gpu_preview_frames=0,
+                    gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                    gpu_texture_no_readback_frames=0)), None),
             ):
                 sm_dir = root / f'session_{tag}'
                 sm_dir.mkdir()
