@@ -9574,7 +9574,8 @@ exit 0
         self.assertEqual(rows, [e for _, _, _, e in cases], out[-3000:])
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         look = text[text.index("double Look() {"):text.index("public bool Over()")]
-        self.assertRegex(look, r"if \(expired\) \{ return 0; \}\s*return Math\.Min\(capLeft, wallRaw - width\);")
+        # (r12 fix 2, adversary e4856d46 A2: and the first-end claim, published before expired, closes the look too)
+        self.assertRegex(look, r"if \(expired \|\| System\.Threading\.Volatile\.Read\(ref firstEnd\) != 0\) \{ return 0; \}\s*return Math\.Min\(capLeft, wallRaw - width\);")
 
     def test_legset_planner_r12b_a4_a_spent_cap_starts_no_further_blocking_import(self) -> None:
         """RED on f548f0318 (adversary f548f031 A4: the standalone wrapper's first import returned with the cap spent and the wrapper then started the loader module's

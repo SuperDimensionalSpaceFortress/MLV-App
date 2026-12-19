@@ -288,18 +288,20 @@ public static class VenueLegSpecNative {
                 bool wallPast = wallRaw <= 0;
                 bool wallAhead = wallRaw > width;
                 if (capLeft > 0 && !wallPast && !wallAhead) { continue; }
+                // (r12 fix 1, adversary f548f031 A2: a TIE claims NEITHER end: the cap is claimed only when the wall end placed as early as the bracket allows is strictly
+                // AFTER the cap's end (r12's first cut claimed the cap at a tie), the wall, as before, only when placed as late as it allows it is strictly before; a tie
+                // is 3, no certain order, which the loader's projection names DEADLINE, the tie rule.) The claim is made BEFORE expired is set, so a look that finds
+                // expired set finds the first end claimed too; and every look honours the claim itself as well (below), so the bound is closed from the claim on.
                 if (capLeft <= 0 || wallPast) {
-                    // (r12 fix 1, adversary f548f031 A2: a TIE claims NEITHER end: the cap is claimed only when the wall end placed as early as the bracket allows is
-                    // strictly AFTER the cap's end (r12's first cut claimed the cap at a tie), the wall, as before, only when placed as late as it allows it is strictly
-                    // before; a tie is 3, no certain order, which the loader's projection names DEADLINE, the tie rule)
                     int claim = (wallPast && at + wallRaw < capMs) ? 1 : ((capLeft <= 0 && from + wallRaw > capMs) ? 2 : 3);
-                    // (claimed BEFORE expired is set: a look that finds expired set returns at once, and the first end is already claimed by then)
                     System.Threading.Interlocked.CompareExchange(ref firstEnd, claim, 0);
                     expired = true; return 0;
                 }
                 // r12 fix 1 (adversary f548f031 A3): the latch is read AGAIN after the look's clock reads: a look paused before them, while another thread (the waiter)
-                // published expiry and the wall was stepped back, granted room and let the worker open the file after its caller had answered TIMEOUT
-                if (expired) { return 0; }
+                // published expiry and the wall was stepped back, granted room and let the worker open the file after its caller had answered TIMEOUT.
+                // r12 fix 2 (adversary e4856d46 A2, blocker): and the first-end CLAIM is read with it: the claim is published before expired, so a look between the two
+                // (the claimer suspended after its compare-exchange) saw expired false at both reads and granted room after the bound had closed
+                if (expired || System.Threading.Volatile.Read(ref firstEnd) != 0) { return 0; }
                 return Math.Min(capLeft, wallRaw - width);
             }
         }
