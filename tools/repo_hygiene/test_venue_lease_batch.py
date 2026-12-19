@@ -10310,6 +10310,79 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertIn("$utcEndAt = ([datetime]$EndUtc).ToUniversalTime()", body, "A7: -EndUtc is the instant it names")
         self.assertIn("Get-VenueUtcLeftSec -DeadlineUtc ([datetime]$EndUtc).ToUniversalTime()", venue, "A7: Wait-VenueBoundedExit -EndUtc too")
 
+    # r9 (adversary-27b57bac.json A6, introduced major): Invoke-VenueBoundedProcess -EndUtc on the listing route (no job proof). The cold baseline listing and the early tree
+    # record handed the snapshot helper the stopwatch alone (-Clock $callMs, -BudgetMs the relative bound), so a wall clock stepped past -EndUtc between the caller's own check
+    # and the helper's dispatch guard still started the 1 s CIM scan, and the kill waited for it. The helper is the REAL embedded one; only its CIM query is a stand-in that
+    # records, at the dispatch, what is left on each end. VenueChain's clock and wall-clock seams are virtual (one fake ms counter, the UTC tied to it plus a step), the exit
+    # waits are stand-ins that run to the nearer end, and the child is a real `cmd /c exit 0` (its kill and stream waits are not what is measured). At the helper's entry the
+    # test applies a suspension K (both clocks advance) and a forward UTC step J. Swept: scan {cold baseline, early tree record} x (TimeoutSec T, end E s away) {(10, 10),
+    # (10, 8.5), (10, 30), (120, 10), (10, none)} x J {0, 500, 999, 1000, 1001, 1900, 3600000} ms x K {0, 600, 1100} ms x D (a further forward UTC step while the scan under test
+    # runs) {0, 800, 3600000} ms = 630 points. A scan is dispatched iff BOTH ends still hold its 1 s timeout at the helper's entry, every dispatched scan had its timeout
+    # left on both ends at its dispatch, and the early record reaches the cleanup's confirmation iff it returned before both ends.
+    R9_A6_SCRIPT = (
+        "$global:fakeMs = 0.0; $global:jumpMs = 0.0; $global:t0 = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $global:mode = ''; $global:T = 10; $global:endAt = $null\n"
+        "$global:J = 0.0; $global:K = 0.0; $global:applied = $false; $global:entries = [Collections.Generic.List[object]]::new(); $global:disp = [Collections.Generic.List[object]]::new()\n"
+        "function global:Get-TestUtcLeft { if ($null -eq $global:endAt) { 1e12 } else { ($global:endAt - $global:t0.AddMilliseconds($global:fakeMs + $global:jumpMs)).TotalMilliseconds } }\n"
+        "& (Get-Module VenueChain) {\n"
+        "    if (-not $script:VenueProcessTreeHelpersLoaded) { throw 'the snapshot helpers did not load' }\n"
+        "    $script:VenueTestUtcNowScript = { $global:t0.AddMilliseconds($global:fakeMs + $global:jumpMs) }\n"
+        "    function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; $c | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:fakeMs * 1e4)) }; $c }\n"
+        "    function script:Wait-VenueBoundedExit { param($Process, $Clock, $BoundMs, $EndUtc, $UtcLeftMs) $t = [double]$BoundMs\n"
+        "        if ($null -ne $UtcLeftMs) { $t = [Math]::Min([double]$t, [double]$global:fakeMs + [Math]::Max(0.0, [double](& $UtcLeftMs))) }; if ($t -gt $global:fakeMs) { $global:fakeMs = $t }; $false }\n"
+        "    $global:origSnap = ${function:Get-AttrCudaProcessTreeSnapshot}\n"
+        "    function script:Get-AttrCudaProcessTreeSnapshot { param([int]$RootProcessId, [switch]$BaselineOnly, [AllowNull()][hashtable]$Baseline, [int]$OperationTimeoutSec, [double]$BudgetMs, [scriptblock]$Clock)\n"
+        "        $kind = $(if ($BaselineOnly) { 'baseline' } else { 'tree' }); if (-not $BaselineOnly) { $global:rootPid = $RootProcessId }; $global:inSnap = $true\n"
+        "        if (-not $global:applied -and $kind -ceq $global:mode) { $global:applied = $true; $global:fakeMs += $global:K; $global:jumpMs += $global:J }\n"
+        "        $global:entries.Add([pscustomobject]@{ kind = $kind; stepped = ($kind -ceq $global:mode); sw = [double]$global:T * 1000.0 - $global:fakeMs; utc = (Get-TestUtcLeft); grant = [double]$OperationTimeoutSec * 1000.0 })\n"
+        "        try { & $global:origSnap @PSBoundParameters } finally { $global:inSnap = $false } }\n"
+        # the cleanup's confirmation: records the record it was handed (a KNOWN tree is ok = $true) and confirms at once; it runs only when the cleanup has a tree at all
+        "    function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) $global:goneOk = [bool]($null -ne $Snapshot -and $Snapshot.ok -eq $true); [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } }\n"
+        "    function script:Get-CimInstance { param($ClassName, $Property, $OperationTimeoutSec, $ErrorAction)\n"
+        # the scan takes 300 ms, and the scan under test sees a further forward UTC step D while it runs (utcAfter: what is left of -EndUtc when it returns); its rows hold the
+        # root (pid read at the record's entry) under one baseline process, so a record taken in time is a KNOWN tree with no descendant (the kill is then confirmed)
+        "        if (-not $global:inSnap) { return @([pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; CreationDate = [datetime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }) }\n"
+        "        $ck = $(if ($null -ne $Property) { 'baseline' } else { 'tree' }); $d = [pscustomobject]@{ kind = $ck; sw = [double]$global:T * 1000.0 - $global:fakeMs; utc = (Get-TestUtcLeft); grant = [double]$OperationTimeoutSec * 1000.0; utcAfter = 0.0 }\n"
+        "        $global:fakeMs += 300.0; if ($ck -ceq $global:mode) { $global:jumpMs += $global:D }; $d.utcAfter = (Get-TestUtcLeft); $global:disp.Add($d)\n"
+        "        @([pscustomobject]@{ ProcessId = 4; ParentProcessId = 0; CreationDate = [datetime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }, [pscustomobject]@{ ProcessId = $global:rootPid; ParentProcessId = 4; CreationDate = [datetime]::new(2021, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }) }\n"
+        "}\n"
+        "$rows = foreach ($m in @('baseline', 'tree')) { foreach ($te in @(@(10, 10.0), @(10, 8.5), @(10, 30.0), @(120, 10.0), @(10, $null))) { foreach ($j in @(0, 500, 999, 1000, 1001, 1900, 3600000)) { foreach ($k in @(0, 600, 1100)) { foreach ($dd in @(0, 800, 3600000)) {\n"
+        "    $global:fakeMs = 0.0; $global:jumpMs = 0.0; $global:mode = $m; $global:T = [int]$te[0]; $global:J = [double]$j; $global:K = [double]$k; $global:applied = $false; $global:entries.Clear(); $global:disp.Clear()\n"
+        "    $global:D = [double]$dd; $global:rootPid = -1; $global:inSnap = $false; $global:goneOk = $false\n"
+        "    $global:endAt = $(if ($null -eq $te[1]) { $null } else { $global:t0.AddSeconds([double]$te[1]) })\n"
+        "    & (Get-Module VenueChain) { if ($global:mode -ceq 'baseline') { $script:VenueBaseline = $null; $script:VenueBaselineClock = $null } else { $script:VenueBaseline = @{ [int64]4 = [int64[]]@(1) }; $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew() } }\n"
+        "    $endArg = @{}; if ($null -ne $global:endAt) { $endArg['EndUtc'] = $global:endAt }\n"
+        "    $r = Invoke-VenueBoundedProcess -FilePath $env:ComSpec -ArgumentList @('/d', '/c', 'exit 0') -TimeoutSec $global:T -CleanupWaitMs 2000 @endArg\n"
+        "    [pscustomobject]@{ mode = $m; T = $te[0]; E = $te[1]; J = $j; K = $k; D = $dd; started = [bool]$r.started; timedOut = [bool]$r.timedOut; killConfirmed = $r.killConfirmed; used = [bool]$global:goneOk; entries = @($global:entries); disp = @($global:disp) } } } } } }\n"
+        "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 5 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+
+    def test_deadline_sliced_wait_r9_a6_a_snapshot_scan_starts_only_when_it_fits_the_utc_end_too_sweep(self) -> None:
+        script = "Import-Module ([IO.Path]::Combine('" + psq(DV) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n" + self.R9_A6_SCRIPT
+        rows = self._run_ps_json(script, timeout=420)["rows"]
+        self.assertEqual(len(rows), 630, rows)
+        late, lost, kept = [], [], []
+        for r in rows:
+            # the early record: a tree it took is handed to the cleanup's confirmation (used) only when the scan RETURNED with both ends still ahead (a scan that came back
+            # after -EndUtc is no record: the tree is unknown); the cleanup's own gone-check is a stand-in, so `used` is what the record fed it, not what a CIM re-scan saw
+            if r["mode"] == "tree" and r["started"]:
+                rec = [d for d in r["disp"] if d["kind"] == "tree"]
+                in_time = bool(rec) and rec[0]["utcAfter"] > 0 and rec[0]["sw"] - 300.0 >= 0
+                if bool(r["used"]) != in_time:
+                    kept.append((r["T"], r["E"], r["J"], r["K"], r["D"], r["used"]))
+            stepped = [e for e in r["entries"] if e["stepped"]]
+            self.assertEqual(len(stepped), 1, f"the scan under test was never entered, so the step was not exercised: {r}")
+            e = stepped[0]
+            fits = min(e["sw"], e["utc"]) >= e["grant"]
+            ran = any(d["kind"] == r["mode"] for d in r["disp"])
+            point = (r["mode"], r["T"], r["E"], r["J"], r["K"])
+            if fits and not ran:
+                lost.append(point)
+            # every dispatched scan (the one under test and any other the call made) had its whole timeout left on BOTH ends at its dispatch
+            if (ran and not fits) or any(min(d["sw"], d["utc"]) < d["grant"] for d in r["disp"]):
+                late.append(point)
+        self.assertEqual(lost, [], f"{len(lost)} of 630 points: a scan that fit both ends at its dispatch was not started (the fix must not turn the record off)")
+        self.assertEqual(late, [], f"{len(late)} of 630 points (mode, T, E, J ms, K ms): a snapshot scan started without its timeout left before the absolute end (-EndUtc) or the relative bound")
+        self.assertEqual(kept, [], f"{len(kept)} tree points (T, E, J ms, K ms, D ms, used): the record handed to the cleanup disagrees with whether it returned before both ends (a record that came back after -EndUtc was used, or one in time was dropped)")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
