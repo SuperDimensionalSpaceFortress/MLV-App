@@ -18,6 +18,8 @@ Windows-only (PowerShell tools).
 from __future__ import annotations
 
 import ast
+import glob
+import hashlib
 import json
 import os
 import random
@@ -355,12 +357,21 @@ def copy_runner_for_test(dest_dir: Path) -> Path:
 def assert_plan_inputs_copied(tc: unittest.TestCase, runner_copy: Path) -> None:
     """VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r3 (adversary pass 5 A4): a test copy of the runner holds every runner-relative data folder, file for file, so a bare leg name
     and a -LegSet resolve on it as on the real runner (and never exit 2 on a missing folder)."""
-    def files(root: Path) -> list[str]:
-        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()) if root.is_dir() else []
+    # r4 (adversary pass 7 A5): file for file means name AND bytes: a copy whose legsets\display-matrix.json was emptied to {} kept every name and still refused -LegSet
+    def files(root: Path) -> dict[str, str]:
+        return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()} if root.is_dir() else {}
     folders = runner_relative_data_folders()
     tc.assertEqual(folders, ["legs", "legsets"], "the runner's runner-relative data folders changed: re-check every test copy of the runner")
     for folder in folders:
-        tc.assertEqual(files(runner_copy.parent / folder), files(RUNNER.parent / folder), f"the test copy {runner_copy} lacks the runner's {folder}\\ tree")
+        tc.assertEqual(files(runner_copy.parent / folder), files(RUNNER.parent / folder), f"the test copy {runner_copy} lacks the runner's {folder}\\ tree, or holds other bytes in it")
+
+
+def refuse_empty_claim_counter(env: dict) -> dict:
+    """r4 (adversary pass 6 A3, second input): an env whose VC_TEST_CLAIM_ATTEMPTS is set to '' turns the claim-attempt counter off (its guard is the value's truthiness),
+    so a "no claim" row would read an empty list after a real request. Both classes' env() refuse it."""
+    if "VC_TEST_CLAIM_ATTEMPTS" in env and not env["VC_TEST_CLAIM_ATTEMPTS"]:
+        raise AssertionError("VC_TEST_CLAIM_ATTEMPTS='' turns the claim-attempt counter off: pass a counter folder")
+    return env
 
 
 @requires_windows_pwsh   # (r3 pass 6 A1: the r3 helpers go ABOVE this decorator, never between it and the class)
@@ -397,7 +408,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_CLAIM_PATH": str(self.claim_path), "FAKE_LEG_ROOT": str(self.case),
                   "VC_TEST_CLAIM_ATTEMPTS": str(self.attempts_dir)})
         e.update(extra)
-        return e
+        return refuse_empty_claim_counter(e)
 
     def claim_attempts(self) -> list[str]:
         """The venue of every claim request the chain made, in order (chain_args' instrumented copy and every mutated copy count them)."""
@@ -474,6 +485,13 @@ class VenueChainRunnerTests(unittest.TestCase):
             self.assertNotIn("no leg spec at", r.stdout + r.stderr, f"{label}: the bare leg name {bare} did not resolve: {r.stdout}{r.stderr}")
             outcomes.append(r.returncode)
         self.assertEqual(outcomes[0], outcomes[1], f"the instrumented copy ended {outcomes[0]} where the real runner ended {outcomes[1]} on the bare leg name {bare}")
+
+    def test_r4_pass6_a3_the_runner_env_refuses_an_empty_counter_folder_value(self) -> None:
+        """Adversary pass 6 A3 (second input, introduced minor), this class's env(): VC_TEST_CLAIM_ATTEMPTS='' turned the counter off, so a "no claim" row read an empty
+        list after a real request. env() now refuses it; its default still names this case's counter folder."""
+        with self.assertRaises(AssertionError, msg="VenueChainRunnerTests.env took VC_TEST_CLAIM_ATTEMPTS=''"):
+            self.env(VC_TEST_CLAIM_ATTEMPTS="")
+        self.assertEqual(self.env()["VC_TEST_CLAIM_ATTEMPTS"], str(self.attempts_dir))
 
     def write_claim(self, pid: int, created_iso: str, expires: datetime, run_dir: str = "C:\\elsewhere\\lane-OTHER") -> str:
         self.claims.mkdir(parents=True, exist_ok=True)
@@ -2619,7 +2637,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         e = dict(os.environ)
         e.update({"FAKE_QUIET_LOG": str(self.quiet_log), "FAKE_LEG_LOG": str(self.leg_log), "FAKE_LEG_ROOT": str(self.case)})
         e.update(extra)
-        return e
+        return refuse_empty_claim_counter(e)
 
     def chain_args(self, run_dir: Path, specs: list[Path], *extra: str, runner: Path = RUNNER, share: Path | None = None, venue: str = "bachelor", deadline_sec: int = 180) -> list[str]:
         return [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-Venue", venue,
@@ -2737,16 +2755,19 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # r2 pass 4 A3: counted where a claim is REQUESTED (Request-VenueClaim's entry: ticketless and ticketed, QUEUED answers included), not inside the low-level attempt helper.
     # r2 pass 4 A4: each request is its own new file in the counter folder, written inside try/catch, so the instrumentation shares no file between concurrent chains and
     # can never throw into the runner.
-    # r3 (adversary pass 5 A3): the file is the next free SLOT, named by its 000000-based number and holding the venue, taken with an atomic CreateNew (a taken slot moves on to the next number), so
+    # r3 (adversary pass 5 A3): the file is the lowest free SLOT, named by its 000000-based number and holding the venue, taken with an atomic CreateNew (a taken slot moves on to the next number), so
     # the slot order IS the request order, across processes and whatever the clock says; the old (QPC tick, pid, guid) key put two requests on one tick in pid/guid order.
     # r3 (adversary pass 5 A2): a request the counter could not record is never silent: the catch leaves a '<folder>.failed-<guid>' file beside the folder (its own new file),
     # and read_claim_attempts refuses to read on one, on a folder that no longer takes a new file, and on any name that is not one contiguous slot sequence.
     CLAIM_ATTEMPT_ANCHOR = ("        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, "
                             "$NowUtc = $null)\n")
     # (r3: the slot name is the number ALONE and the venue is the file's content: a '<n>.<venue>' name let two venues hold one slot number, which the race row caught)
-    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { $vcDir = $env:VC_TEST_CLAIM_ATTEMPTS; $vcN = [IO.Directory]::GetFiles($vcDir).Length; while ($true) { "
+    # r4 (adversary pass 7 A3): the walk starts at slot 0 and takes the LOWEST free slot, never at the folder's file count, so a stray file (the reader's own probe) never
+    # shifts a request past a gap. r4 (pass 7 A4): the last-slot check runs BEFORE each CreateNew, so no 7-digit name is ever written; every slot taken is a '.failed-' marker.
+    CLAIM_ATTEMPT_COUNTER = ("    if ($env:VC_TEST_CLAIM_ATTEMPTS) { try { $vcDir = $env:VC_TEST_CLAIM_ATTEMPTS; $vcN = 0; while ($true) { "
+                             "if ($vcN -gt 999999) { throw 'no free claim-attempt slot is left' }; "
                              "$vcP = [IO.Path]::Combine($vcDir, ('{0:D6}' -f $vcN)); try { $vcF = [IO.File]::Open($vcP, [IO.FileMode]::CreateNew); break } "
-                             "catch [IO.IOException] { if (-not [IO.File]::Exists($vcP) -or $vcN -ge 999999) { throw }; $vcN++ } }; "
+                             "catch [IO.IOException] { if (-not [IO.File]::Exists($vcP)) { throw }; $vcN++ } }; "
                              "try { $vcB = [Text.Encoding]::ASCII.GetBytes([string]$Venue); $vcF.Write($vcB, 0, $vcB.Length) } finally { $vcF.Dispose() } } "
                              "catch { try { [IO.File]::WriteAllText(($env:VC_TEST_CLAIM_ATTEMPTS + '.failed-' + [guid]::NewGuid().ToString('N')), ('{0} {1}' -f $Venue, $_.Exception.Message)) } "
                              "catch { $null = $_ } } }\n")
@@ -2913,6 +2934,96 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         r = self.request_claims(mod, ok, ["1", "bachelor"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.read_claim_attempts(ok), ["1", "bachelor"])
+
+    def request_claims_per_folder(self, module_dir: Path, jobs: list[tuple[Path, str]]) -> subprocess.CompletedProcess:
+        """ONE pwsh process that makes one counted ticketless request per (counter folder, venue) job, pointing the counter at that job's folder first (and releases
+        each claim it is granted): a sweep over many folders costs one module import."""
+        lines = [f"Import-Module '{module_dir / 'VenueChain.psm1'}' -Force"]
+        for folder, v in jobs:
+            lines.append(f"$env:VC_TEST_CLAIM_ATTEMPTS = '{folder}'; $q = Request-VenueClaim -Venue '{v}' -RunDir '{self.case}' -TtlSec 60 -ClaimDir '{self.claims}'; "
+                         f"if ($q.granted) {{ $null = Release-VenueClaim -Venue '{v}' -Nonce $q.claim.nonce -ClaimDir '{self.claims}' }}")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "; ".join(lines)], capture_output=True, text=True, timeout=300, env=self.env())
+
+    def test_r4_pass7_a3_a_stray_file_in_the_counter_folder_never_shifts_the_next_slot(self) -> None:
+        """Adversary pass 7 A3 (introduced minor): the counter started at the folder's FILE COUNT, so the reader's own probe-<guid>.tmp (made and removed to prove the folder
+        still takes a file), present while a request counted the folder, put that request in 000001; after the probe went, the only request read as a gap. The counter now
+        takes the LOWEST free slot, so a stray file never shifts it. Rows: a probe beside no slot, beside 000000, and beside 000000..000002."""
+        mod = self.counter_module_dir()
+        jobs, cases = [], []
+        for before in (0, 1, 3):
+            d = self.case / f"claim-attempts-probe-{before}"
+            d.mkdir()
+            for n in range(before):
+                (d / f"{n:06d}").write_bytes(b"ultra-magnus")
+            probe = d / "probe-0123456789abcdef0123456789abcdef.tmp"   # the reader's probe, paused before its unlink
+            probe.write_bytes(b"")
+            jobs.append((d, "bachelor"))
+            cases.append((d, probe, ["ultra-magnus"] * before + ["bachelor"]))
+        r = self.request_claims_per_folder(mod, jobs)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for d, probe, want in cases:
+            with self.subTest(before=len(want) - 1):
+                probe.unlink()   # the reader resumes and removes its probe
+                self.assertEqual(self.read_claim_attempts(d), want, sorted(p.name for p in d.iterdir()))
+
+    def test_r4_pass7_a4_the_counter_never_writes_a_slot_its_reader_refuses_sweep_over_the_last_slot(self) -> None:
+        """Adversary pass 7 A4 (introduced minor): with every slot 000000..999999 taken, D6 formatted 1000000 and CreateNew took it before the limit check, a name the
+        reader refuses. Sweep (the counter narrowed to ONE digit, so the slot space 0..9 is small enough to fill): k = 0..10 slots already taken, one more request each.
+        k <= 9: the request lands in slot k and the folder reads back k+1 rows; k = 10 (every slot taken): no file outside the slot space is written, and the request is
+        a '.failed-' marker beside the folder (never silent). RED on 89486b80 at k = 10 only (slot '10'). Width 2 at k = 99 and k = 100 is the same edge one digit up."""
+        mod = self.counter_module_dir()
+        vc = mod / "VenueChain.psm1"
+        text = vc.read_text(encoding="utf-8")
+        self.assertEqual((text.count("{0:D6}"), text.count("999999")), (1, 1), "the counter's slot width or last-slot token changed")
+        cases = [(1, k) for k in range(11)] + [(2, 99), (2, 100)]
+        for width in (1, 2):
+            narrowed = self.case / f"cnt-width-{width}"
+            shutil.copytree(mod, narrowed)
+            (narrowed / "VenueChain.psm1").write_text(text.replace("{0:D6}", "{0:D%d}" % width).replace("999999", "9" * width), encoding="utf-8")
+            jobs = []
+            for w, k in cases:
+                if w != width:
+                    continue
+                d = self.case / f"claim-attempts-w{w}-k{k}"
+                d.mkdir()
+                for n in range(k):
+                    (d / f"{n:0{w}d}").write_bytes(b"bachelor")
+                jobs.append((d, "ultra-magnus"))
+            r = self.request_claims_per_folder(narrowed, jobs)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for w, k in cases:
+            with self.subTest(width=w, taken=k):
+                d = self.case / f"claim-attempts-w{w}-k{k}"
+                names = sorted(p.name for p in d.iterdir())
+                self.assertTrue(all(re.fullmatch(r"[0-9]{%d}" % w, n, re.ASCII) for n in names), f"the counter wrote a name outside its {w}-digit slot space: {names}")
+                markers = sorted(self.case.glob(glob.escape(d.name) + ".failed-*"))
+                if k < 10 ** w:
+                    self.assertEqual(markers, [], [m.read_text(encoding="utf-8") for m in markers])
+                    self.assertEqual(names, [f"{n:0{w}d}" for n in range(k + 1)])
+                    self.assertEqual((d / f"{k:0{w}d}").read_bytes(), b"ultra-magnus")
+                else:
+                    self.assertEqual(len(markers), 1, f"a request with every slot taken was silent: {names}")
+                    self.assertEqual(len(names), k, names)
+
+    def test_r4_pass7_a5_a_runner_copy_with_the_same_names_and_other_bytes_is_refused(self) -> None:
+        """Adversary pass 7 A5 (introduced minor): the copy check compared names only, so a copy whose legsets\\display-matrix.json was emptied to {} passed it and still
+        refused -LegSet with exit 2. Each data folder is now compared name AND bytes. Control: an untouched copy passes."""
+        d = Path(tempfile.mkdtemp(prefix="a5-", dir=self.case))
+        copy = copy_runner_for_test(d)
+        assert_plan_inputs_copied(self, copy)
+        target = d / "legsets" / "display-matrix.json"
+        self.assertTrue(target.is_file(), "the committed display-matrix leg set moved")
+        target.write_text("{}", encoding="utf-8")
+        with self.assertRaises(AssertionError, msg="a copy with the same names and other bytes passed the copy check"):
+            assert_plan_inputs_copied(self, copy)
+
+    def test_r4_pass6_a3_the_supplementary_env_refuses_an_empty_counter_folder_value(self) -> None:
+        """Adversary pass 6 A3 (second input, introduced minor): env(VC_TEST_CLAIM_ATTEMPTS='') turned the counter off (its guard is the value's truthiness), so a
+        "no claim" row read an empty list after a real request. This class's env() now refuses it; a real folder is still accepted."""
+        with self.assertRaises(AssertionError, msg="VenueChainSupplementaryTests.env took VC_TEST_CLAIM_ATTEMPTS=''"):
+            self.env(VC_TEST_CLAIM_ATTEMPTS="")
+        self.assertEqual(self.env(VC_TEST_CLAIM_ATTEMPTS=str(self.case))["VC_TEST_CLAIM_ATTEMPTS"], str(self.case))
+        # (VenueChainRunnerTests.test_r4_pass6_a3_the_runner_env_refuses_an_empty_counter_folder_value is the sibling row for the other class's env())
 
     def test_r3_a4_the_supplementary_runner_copies_carry_the_runner_relative_plan_inputs(self) -> None:
         """Adversary pass 5 A4 siblings: this class's mutated_runner and multi_mutated_runner copies hold the runner's legs\\ and legsets\\ trees too."""
