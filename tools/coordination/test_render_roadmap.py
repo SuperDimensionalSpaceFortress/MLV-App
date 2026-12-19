@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import importlib.util
 import io
@@ -3648,6 +3649,186 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("%s is missing" % absent, err)
         self.assertNotIn("could not hold", err)
+
+    def test_r9_pass13_a1_a_default_companion_name_too_long_for_the_file_system_is_no_companion(self) -> None:
+        """r8 pass 13 A1: a bare --out whose stem is 249 characters derives <stem>-parked.md, a 259-character name no file system holds.
+        Its probe raised WinError 123 (ENAMETOOLONG on POSIX), so a valid single-file write exited 2 and a current --check exited 1.
+        An invalid-name answer from that probe means no companion can exist there: the single-file workflow goes on. Also driven by a
+        seam for each code a file system gives for a name it cannot hold (123, 206 on Windows; ENAMETOOLONG)."""
+        root = self.tmp_root()
+        out = root / ("a" * 249 + ".md")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+        self.assertEqual(code, 0, err.getvalue())
+        with contextlib.redirect_stderr(err):
+            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--check"])
+        self.assertEqual(code, 0, err.getvalue())
+        out2 = root / "roadmap.md"
+        companion = str(root / "roadmap-parked.md")
+        real_stat = os.stat
+        for winerror, number in ((123, errno.EINVAL), (206, errno.ENAMETOOLONG), (None, errno.ENAMETOOLONG)):
+            def too_long(path, *args, **kwargs):
+                if os.fspath(path) == companion:
+                    exc = OSError(number, "name too long (test)", companion)
+                    if winerror is not None:
+                        exc.winerror = winerror
+                    raise exc
+                return real_stat(path, *args, **kwargs)
+            for extra in ((), ("--check",)):
+                with self.subTest(winerror=winerror, errno=number, extra=extra):
+                    err = io.StringIO()
+                    with mock.patch.object(os, "stat", too_long), contextlib.redirect_stderr(err):
+                        try:
+                            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out2), *extra])
+                        except SystemExit as exc:
+                            code = exc.code
+                    self.assertEqual(code, 0, err.getvalue())
+
+    def test_r9_pass13_a2_a_queue_name_switched_to_the_output_during_the_write_is_restored(self) -> None:
+        """r8 pass 13 A2: queue.json reaches snapshot-a at the load; the publisher points it at snapshot-b (the output) while _put fsyncs,
+        after the last pre-write check. os.replace then installed rendered Markdown where the queue name reads. Each write is checked
+        again after its replace: a file the queue name now reaches is this run's to undo, so the run restores the snapshot's bytes and
+        exits 2. The queue name is a symbolic link here, modelled by os.path.samefile (no symlink privilege needed)."""
+        for flag in ("--out", "--parked-out"):
+            with self.subTest(flag=flag):
+                root = self.tmp_root()
+                snap_a, snap_b, queue = root / "snapshot-a.json", root / "snapshot-b.json", root / "queue.json"
+                snap_a.write_text(json.dumps(self.EMPTY), encoding="utf-8")
+                snap_b.write_text(json.dumps(dict(self.EMPTY, generated_utc="2026-12-16T14:01:00Z")), encoding="utf-8")
+                queue.write_bytes(snap_a.read_bytes())
+                before = snap_b.read_bytes()
+                state = {"published": False, "fsyncs": 0}
+                out, parked = (snap_b, root / "roadmap-parked.md") if flag == "--out" else (root / "roadmap.md", snap_b)
+                publish_at = 1 if flag == "--out" else 2
+                real_samefile, real_fsync, real_resolve = os.path.samefile, os.fsync, render_roadmap._resolve
+
+                def reach(path):
+                    return (snap_b if state["published"] else snap_a) if Path(os.fspath(path)) == queue else path
+
+                def samefile(a, b):
+                    return real_samefile(reach(a), reach(b))
+
+                def resolve(path):
+                    return real_resolve(reach(path))
+
+                def fsync(fd):
+                    state["fsyncs"] += 1
+                    real_fsync(fd)
+                    if state["fsyncs"] == publish_at:
+                        state["published"] = True
+                err = io.StringIO()
+                with mock.patch.object(os.path, "samefile", samefile), mock.patch.object(os, "fsync", fsync), \
+                        mock.patch.object(render_roadmap, "_resolve", resolve), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(queue), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertTrue(state["published"])
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertEqual(snap_b.read_bytes(), before, "the file the queue name reaches holds the snapshot again")
+
+    def test_r9_pass13_a3_a_folder_rotated_after_the_output_probe_is_refused(self) -> None:
+        """r8 pass 13 A3: --out stage\\roadmap.md --parked-out parked\\parked.md. stage is rotated after the output's probe and before its
+        identity was sampled, so the replacement was recorded as the folder the checks saw and the hold accepted it. The identity is
+        sampled before the probe and compared after it: a rotation in between refuses (exit 2) and no file in either folder changes."""
+        root = self.tmp_root()
+        stage, other = root / "stage", root / "parked"
+        stage.mkdir()
+        other.mkdir()
+        out, parked = stage / "roadmap.md", other / "parked.md"
+        out.write_bytes(b"OLD-M\n")
+        parked.write_bytes(b"OLD-P\n")
+        real_problem, done = render_roadmap._target_problem, {"rotated": False}
+
+        def problem(resolved):
+            answer = real_problem(resolved)
+            if Path(resolved) == out and not done["rotated"]:
+                done["rotated"] = True
+                os.rename(stage, root / "stage-old")
+                stage.mkdir()
+                out.write_bytes(b"NEW-M\n")
+            return answer
+        err = io.StringIO()
+        with mock.patch.object(render_roadmap, "_target_problem", problem), contextlib.redirect_stderr(err):
+            try:
+                code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+            except SystemExit as exc:
+                code = exc.code
+        self.assertTrue(done["rotated"])
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertEqual(out.read_bytes(), b"NEW-M\n")
+        self.assertEqual((root / "stage-old" / "roadmap.md").read_bytes(), b"OLD-M\n")
+        self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+        self.assertIn("changed", err.getvalue())
+
+    def test_r9_pass13_a4_an_absent_output_folder_that_appears_during_the_write_gets_no_file(self) -> None:
+        """r8 pass 13 A4: --out pending\\roadmap.md --parked-out docs\\roadmap-parked.md with pending absent. pending was made after the
+        last still() and before mkstemp, so the main file was installed there and the companion replaced; the final folder check then
+        exited outside the rollback, leaving both. A write refuses an absent output folder up front (mkstemp could not write there), and
+        the post-write folder and queue checks run inside the rollback. Both inputs: the folder made at the first mkstemp, and made after
+        both writes (before the read-back)."""
+        for when in ("mkstemp", "read-back"):
+            with self.subTest(when=when):
+                root = self.tmp_root()
+                pending, docs = root / "pending", root / "docs"
+                docs.mkdir()
+                out, parked = pending / "roadmap.md", docs / "roadmap-parked.md"
+                parked.write_bytes(b"OLD-P\n")
+                real_mkstemp, real_compare = tempfile.mkstemp, render_roadmap._compare
+
+                def mkstemp(*args, **kwargs):
+                    if when == "mkstemp" and not pending.exists():
+                        pending.mkdir()
+                    return real_mkstemp(*args, **kwargs)
+
+                def compare(target, before):
+                    if when == "read-back" and not pending.exists():
+                        pending.mkdir()
+                    return real_compare(target, before)
+                err = io.StringIO()
+                with mock.patch.object(tempfile, "mkstemp", mkstemp), mock.patch.object(render_roadmap, "_compare", compare), \
+                        contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out), "--parked-out", str(parked)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertFalse(out.exists(), "no file is installed in a folder that was absent at the checks")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n", "the companion keeps its bytes")
+                self.assertIn("no output file was changed", err.getvalue())
+
+    def test_r9_pass13_a5_a_temp_name_the_path_limit_refuses_falls_back_to_a_shorter_one(self) -> None:
+        """r8 pass 13 A5: _put's temp name (.render_roadmap-XXXXXXXX.tmp, 28 bytes) can exceed the system path limit where the output's
+        own name does not, so a valid long-path write exited 2. On ENAMETOOLONG (WinError 206) the temp is made again with the shortest
+        name mkstemp makes ('.' and 8 random characters, 9 bytes). Swept over file systems whose path limit is the output path plus 0..30
+        bytes: every limit at which the 9-byte name fits writes (exit 0); the documented limit is an output folder path within 10 bytes
+        of the system limit with an output name shorter than 9 bytes."""
+        root = self.tmp_root()
+        out = root / "roadmap.md"   # a 10-byte name: the 9-byte fallback always fits within the output path's own length
+        real_mkstemp = tempfile.mkstemp
+        for slack in range(0, 31):
+            limit = len(str(out)) + slack
+
+            def mkstemp(suffix=None, prefix=None, dir=None, text=False):
+                if len(os.path.join(dir, (prefix or "") + "x" * 8 + (suffix or ""))) > limit:
+                    exc = OSError(errno.ENAMETOOLONG, "path too long (test)")
+                    if os.name == "nt":
+                        exc.winerror = 206
+                    raise exc
+                return real_mkstemp(suffix=suffix, prefix=prefix, dir=dir, text=text)
+            with self.subTest(slack=slack):
+                if out.exists():
+                    out.unlink()
+                err = io.StringIO()
+                with mock.patch.object(tempfile, "mkstemp", mkstemp), contextlib.redirect_stderr(err):
+                    try:
+                        code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    except SystemExit as exc:
+                        code = exc.code
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual(out.read_bytes().decode("utf-8"), render_roadmap.render(self.EMPTY))
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap.md"], "no temp file is left")
 
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)

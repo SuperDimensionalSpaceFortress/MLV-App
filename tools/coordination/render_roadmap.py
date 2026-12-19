@@ -86,6 +86,7 @@ their canonical JSON, so the output never depends on the input row order.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import re
@@ -896,7 +897,7 @@ class _FolderHold:
     (r8 pass 12 A3, A5) A folder the run may not open (no list or traverse access) is checked by identity and not held; an absent one is
     not a failure (its outputs are missing), and still() refuses it once anything appears there."""
 
-    def __init__(self, folders: dict) -> None:
+    def __init__(self, folders: dict, write: bool = False) -> None:
         self.held = []   # (folder, fd or None, identity or None)
         try:
             for folder, expected in folders.items():
@@ -905,6 +906,8 @@ class _FolderHold:
                 except (FileNotFoundError, NotADirectoryError):   # (r8 pass 12 A5) absent: its outputs are missing, not a hold failure
                     if expected is not None:
                         raise _FolderMoved("the folder %s changed since the check (it is gone)" % folder)
+                    if write:   # (r8 pass 13 A4) a write refuses it: mkstemp cannot stage there, and one made later is not the checked one
+                        raise _FolderMoved("the folder %s does not exist" % folder)
                     self.held.append((folder, None, None))   # still() refuses it if it appears (a junction made in its place)
                     continue
                 except OSError:   # (r8 pass 12 A3) a folder the run may not open (POSIX mode 0300): checked by identity, not held
@@ -948,6 +951,12 @@ def _output_folders(files: list, folders: "dict | None") -> dict:
     return {str(resolved.parent): folders.get(str(resolved.parent)) for _shown, resolved, _text in files}
 
 
+def _name_too_long(exc: OSError) -> bool:
+    """True when `exc` says a name or path is longer, or a name is otherwise invalid, for the file system (r8 pass 13 A1, A5):
+    ENAMETOOLONG on POSIX; ERROR_INVALID_NAME (123: a component past 255 characters) or ERROR_FILENAME_EXCED_RANGE (206) on Windows."""
+    return exc.errno == errno.ENAMETOOLONG or getattr(exc, "winerror", None) in (123, 206)
+
+
 def _remove(name: "str | Path") -> None:
     """Unlink `name`, a file this run made, clearing its read-only bit first (r5 opus DC-07): Windows refuses to delete a read-only file
     (DeleteFileW, ERROR_ACCESS_DENIED), and this run makes read-only files itself: _put copies a read-only output's mode onto its temp
@@ -973,7 +982,14 @@ def _put(target: Path, data: bytes) -> None:
         umask = os.umask(0)
         os.umask(umask)
         mode = 0o666 & ~umask
-    fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".render_roadmap-", suffix=".tmp")
+    try:
+        fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".render_roadmap-", suffix=".tmp")
+    except OSError as exc:   # (r8 pass 13 A5) the 28-byte temp name passes the path limit where the output's own name did not
+        if not _name_too_long(exc):
+            raise
+        # the shortest name mkstemp makes: '.' and 8 random characters (9 bytes). Documented limit: an output name shorter than 9 bytes
+        # in a folder whose path is within 10 bytes of the system limit still cannot be staged, and is refused (exit 2, nothing changed).
+        fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".", suffix="")
     try:
         try:
             view = memoryview(data)
@@ -1038,13 +1054,23 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None, read_i
     a file CHANGED or UNVERIFIED (so _write_all does not claim every output was restored)."""
     names = ", ".join(str(shown) for shown, _r, _t in files)
     try:
-        hold = _FolderHold(_output_folders(files, folders))
+        hold = _FolderHold(_output_folders(files, folders), write=True)
     except OSError as exc:
         _die("could not hold the folders of %s (%s); no output file was changed" % (names, exc))
     try:
         return _write_in_hold(files, deferred, queue, read_id, hold, names)
     finally:
         hold.close()
+
+
+def _written_check(files: list, written: list, queues: tuple, read_id: "tuple | None", hold: "_FolderHold") -> None:
+    """Raise, inside _write_in_hold's rollback, when an output already written is now the --card-queue file (the file read, or what the
+    name reaches; r8 pass 13 A2: a publisher switched the name to the output while _put fsynced, after the pre-write check) or sits in a
+    folder that is no longer the checked one (r8 pass 13 A4)."""
+    for i, (target, _data) in enumerate(written):
+        if _is_read_file(target, read_id) or _is_queue(target, queues):
+            raise _Collision("%s became the --card-queue file %s while it was written" % (files[i][0], queues[-1]))
+        hold.still(target)
 
 
 def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "tuple | None", hold: "_FolderHold", names: str) -> bool:
@@ -1077,6 +1103,10 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
             hold.still(target)
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
             _put(target, data)
+            _written_check(files, targets[:i + 1], queues, read_id, hold)
+        # (r8 pass 13 A2, A4) after the last write every output is checked again INSIDE the rollback: the queue name switched to an output
+        # while it was staged, or an output folder that changed, undoes the writes (it used to exit at the read-back with the files left)
+        _written_check(files, targets, queues, read_id, hold)
     except BaseException as exc:
         interrupts = [] if isinstance(exc, OSError) else [exc]   # an interrupt the handler could not hold (not the main thread)
         changed, unverified, foreign = [], [], []
@@ -1089,12 +1119,14 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
             try:
                 target, before = targets[i][0], old[i]
                 if _compare(target, before) != "same":
-                    queue_now = _is_read_file(target, read_id) or _is_queue(target, queues)
-                    mine = False if queue_now else _this_run_wrote(target, targets[i][1])
+                    # (r8 pass 13 A2) only this run's exact bytes are restored over, the queue name's target included: a queue name
+                    # switched to an output while it was written reaches this run's Markdown, and the restore puts the snapshot back
+                    # (a new entry, never written through). The queue's own bytes are never this run's, so they are never touched.
+                    mine = _this_run_wrote(target, targets[i][1])
                     if mine is None:   # (r7 pass 10 A1) unreadable: not proven this run's, so never restored over or removed
                         unverified.append(str(files[i][0]))
                         continue
-                    if not mine:   # another writer's bytes, or now the queue (A1): never overwritten with a backup
+                    if not mine:   # another writer's bytes, or the queue (A1): never overwritten with a backup
                         foreign.append(str(files[i][0]))
                         continue
                     if before is None:
@@ -1157,6 +1189,8 @@ def _companion_exists(companion: Path, check: bool) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
+        if _name_too_long(exc):   # (r8 pass 13 A1) a derived name no file system holds (a 249-character stem): no companion exists
+            return False
         if check:
             print("render_roadmap: %s cannot be read (%s); the pair is not confirmed current" % (companion, exc), file=sys.stderr)
             raise SystemExit(1)
@@ -1448,6 +1482,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("%s must name a plain file: %s resolves to %r, which %s" % (flag, value, str(resolved), _name_problem(resolved)))
         if _prefix_problem(resolved):   # (r3 pass 6 A4) before _link, which reads the kept prefix as another volume
             ap.error("%s must name a plain file: %r %s" % (flag, str(resolved), _prefix_problem(resolved)))
+        # (r8 pass 13 A3) the folder's identity is sampled BEFORE the probe and compared after it: a rotation between the probe and a
+        # later sample was recorded as the folder the checks saw
+        seen = _folder_id(resolved.parent)
         try:
             problem = _target_problem(resolved)
         except OSError as exc:   # (r7 pass 11 A3) a refused metadata probe is neither missing nor a wrong kind of file
@@ -1463,7 +1500,8 @@ def main(argv: list[str] | None = None) -> int:
                      "or a device name such as NUL)" % (flag, str(value)))
         # (r7 pass 11 A2) the folder the checks saw; the write holds it. (r8 pass 12 A1) The FIRST identity a folder shows is kept: a later
         # check that sees another one means the folder was replaced between the two checks, and the run refuses.
-        seen = _folder_id(resolved.parent)
+        if _folder_id(resolved.parent) != seen:
+            ap.error("%s: the folder %s changed during its check (renamed away or replaced); re-run" % (flag, resolved.parent))
         if str(resolved.parent) in folders and folders[str(resolved.parent)] != seen:
             ap.error("%s: the folder %s changed between the checks of the two outputs (renamed away or replaced); re-run"
                      % (flag, resolved.parent))
