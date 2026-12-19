@@ -654,6 +654,18 @@ def _decoded(text: str) -> str:
     return _ESCAPE.sub(one, text)
 
 
+def _decodings(view: str) -> list[str]:
+    """The view, then it decoded again until nothing changes.
+
+    r10 (adversary 58314be1 A5): no cap on the number of decodes (six \\x5c in a chain hid the name). Each decode that changes
+    the text writes one character for at least four (\\xHH, `u{h}), so there are at most len(view) // 3 + 1 texts.
+    """
+    texts = [view]
+    while _decoded(texts[-1]) != texts[-1]:
+        texts.append(_decoded(texts[-1]))
+    return texts
+
+
 def _separated(text: str) -> str:
     """The text with each backslash escape read as spaces.
 
@@ -750,9 +762,7 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
         for number, view in views:
             # The text as written and decoded again until nothing changes: a decoded escape can make a name or break one
             # up, and (r9 pass ccb45746 A2) a YAML escape can write a PowerShell escape (\x60u{61} is `u{61}, then a).
-            texts = [view]
-            while len(texts) < 6 and _decoded(texts[-1]) != texts[-1]:
-                texts.append(_decoded(texts[-1]))
+            texts = _decodings(view)
             # r10 (adversary 6a816f2c A1): and each of those with its escapes read as separators (_separated).
             for text_view in texts + [_separated(each) for each in texts]:
                 for match in _BLOCKING.finditer(_job_status(_fold(text_view))):
@@ -1290,6 +1300,15 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertNotEqual(blocking_names('steps:\n  - shell: pwsh\n    run: "' + body + '"\n'), [], label)
         self.assertNotEqual(blocking_names('steps:\n  - shell: bash\n    run: "sleep 600 &\\nwait"\n'), [])
+        # r10 pass 58314be1 A5 (verbatim, and longer chains): each \x5c writes the backslash of the next escape. The number of
+        # decodes is pinned at k + 1 for k links, and within len // 3 + 1 texts, at k = 5, 10, 20, 40, 80 (linear in the chain).
+        self.assertNotEqual(blocking_names(_probe_workflow(r"echo \x5cx5cx5cx5cx5cx57ait-Job")), [])
+        for links in (5, 10, 20, 40, 80):
+            with self.subTest(links=links):
+                chain = "\\" + "x5c" * links + "x57ait-Job"
+                self.assertEqual(len(_decodings(chain)), links + 2)
+                self.assertLessEqual(len(_decodings(chain)), len(chain) // 3 + 1)
+                self.assertNotEqual(blocking_names(_probe_workflow("echo " + chain)), [])
         # Outside a string PowerShell reads `n as the letter n (the command is nWait-Job); inside one it is data.
         admitted = ('echo "line one\\nline two\\tthree"', "$d = 'C:\\temp\\new\\x'", "printf 'a\\nb\\n'", "$s = 1;`nWait-Job $j")
         for line in admitted:

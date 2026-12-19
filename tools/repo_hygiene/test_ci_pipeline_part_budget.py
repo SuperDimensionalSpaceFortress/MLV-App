@@ -857,10 +857,13 @@ class PipelinePartBudgetTests(unittest.TestCase):
         blown = solo_pattern + "|^OtherClass\\." + "(A|B)" * 30 + "$"
         self.assertNotEqual(_solo_alternatives_beyond_the_six(blown), [])
         # r10 (adversary bc764dfd A5): 600 nested groups around one spelling raised RecursionError; they are refused with a
-        # reason. 50 nested groups are still read.
+        # reason. 50 nested groups are still read (r10 pass 58314be1 A3), and 51 are refused.
         deep = solo_pattern + "|" + "(" * 600 + "^OtherClass\\." + ")" * 600
         self.assertEqual(_solo_alternatives_beyond_the_six(deep), ["the solo pattern nests groups deeper than 50"])
-        self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + "(" * 49 + "^OtherClass\\." + ")" * 49), [])
+        for groups, expected in ((1, []), (50, []), (51, ["the solo pattern nests groups deeper than 50"])):
+            with self.subTest(groups=groups):
+                nested = solo_pattern + "|" + "(" * groups + "^OtherClass\\." + ")" * groups
+                self.assertEqual(_solo_alternatives_beyond_the_six(nested), expected)
         # One of the six dropped is caught too: the six are solo, each by its exact name.
         dropped = solo_pattern.replace("P5_HandSetLevelsSurviveReopenAndLookAssist|", "", 1)
         self.assertNotEqual(dropped, solo_pattern)
@@ -874,7 +877,9 @@ _SOLO_GROUP_DEPTH_CAP = 50
 
 def _solo_spellings(pattern: str) -> list[str]:
     """Every string the solo pattern spells, `^` and `$` kept as characters (its shape: literals, `\\.`, groups, `|`, `^`, `$`)."""
-    depth = 0
+    # The open groups around the alternation being read: the whole pattern is read at -1 + 1 = 0 (r10 pass 58314be1 A3: it
+    # started at 0, so the pattern itself took one level and 50 nested groups were refused).
+    depth = -1
 
     def alternation(index: int) -> tuple[list[str], int]:
         nonlocal depth
