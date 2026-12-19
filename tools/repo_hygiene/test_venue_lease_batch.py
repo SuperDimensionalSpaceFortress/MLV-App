@@ -10359,10 +10359,19 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         script = "Import-Module ([IO.Path]::Combine('" + psq(DV) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n" + self.R9_A6_SCRIPT
         rows = self._run_ps_json(script, timeout=420)["rows"]
         self.assertEqual(len(rows), 630, rows)
-        late, lost, kept = [], [], []
+        late, lost, kept, held = [], [], [], []
         for r in rows:
-            # the early record: a tree it took is handed to the cleanup's confirmation (used) only when the scan RETURNED with both ends still ahead (a scan that came back
-            # after -EndUtc is no record: the tree is unknown); the cleanup's own gone-check is a stand-in, so `used` is what the record fed it, not what a CIM re-scan saw
+            # r10 (adversary-d517c2a4.json A1, introduced major): a record scan that STARTED in time still held the live child past -EndUtc when the wall clock stepped
+            # during it (a synchronous CIM call cannot be cut short), so with -EndUtc no record scan runs at all, on either route (r8 pass 17 did this for the job route
+            # only): the tree is then unknown and a timed-out kill unconfirmed, never a scan between the cutoff and the kill. 252 points: no tree scan entered, none used.
+            if r["mode"] == "tree" and r["E"] is not None:
+                if any(e["kind"] == "tree" for e in r["entries"]) or r["used"]:
+                    held.append((r["T"], r["E"], r["J"], r["K"], r["D"], r["used"]))
+                if any(min(d["sw"], d["utc"]) < d["grant"] for d in r["disp"]):
+                    late.append((r["mode"], r["T"], r["E"], r["J"], r["K"]))
+                continue
+            # the early record (no -EndUtc): a tree it took is handed to the cleanup's confirmation (used) only when the scan RETURNED inside the bound; the cleanup's own
+            # gone-check is a stand-in, so `used` is what the record fed it, not what a CIM re-scan saw
             if r["mode"] == "tree" and r["started"]:
                 rec = [d for d in r["disp"] if d["kind"] == "tree"]
                 in_time = bool(rec) and rec[0]["utcAfter"] > 0 and rec[0]["sw"] - 300.0 >= 0
@@ -10382,6 +10391,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(lost, [], f"{len(lost)} of 630 points: a scan that fit both ends at its dispatch was not started (the fix must not turn the record off)")
         self.assertEqual(late, [], f"{len(late)} of 630 points (mode, T, E, J ms, K ms): a snapshot scan started without its timeout left before the absolute end (-EndUtc) or the relative bound")
         self.assertEqual(kept, [], f"{len(kept)} tree points (T, E, J ms, K ms, D ms, used): the record handed to the cleanup disagrees with whether it returned before both ends (a record that came back after -EndUtc was used, or one in time was dropped)")
+        self.assertEqual(held, [], f"{len(held)} of 252 tree points with -EndUtc (T, E, J ms, K ms, D ms, used): a record scan ran while the child lived (adversary-d517c2a4.json A1: a wall-clock step during the scan held the kill past -EndUtc)")
 
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
@@ -13238,6 +13248,50 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         got = self.held_start("$script:DvNativeFault = @{ AssignProcessToJobObject = $false }; $script:DvNativeSkipCall = @{ AssignProcessToJobObject = $true }")
         self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), f"the fallback started a root after its allowance: {got}")
         self.assertFalse(got["ran"], got)
+
+    def test_deadline_sliced_wait_r10_a2_an_expired_end_utc_creates_no_child_on_the_job_route(self) -> None:
+        # adversary-d517c2a4.json A2 (introduced major): warm job route, -TimeoutSec 8 -CleanupWaitMs 1500, -EndUtc already 10 ms past when the call is made. The job branch
+        # created and assigned a SUSPENDED root before -BeforeResume read the cutoff (the refusal's native cleanup can wait seconds). DvStartGate runs between the root's creation
+        # and its assignment, so it records any creation; with the cutoff read before the job branch nothing is created and the call is the typed not-started refusal.
+        marker = self.tmp / "root-ran.txt"
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            "$global:created = 0; & $dvr { $script:DvStartGate = { $global:created++ } }\n"
+            f"$r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', \"Set-Content -LiteralPath '{psq(marker)}' -Value ran\") -TimeoutSec 8 -CleanupWaitMs 1500 -EndUtc ([DateTime]::UtcNow.AddMilliseconds(-10))\n"
+            "[ordered]@{ timedOut = $r.timedOut; started = $r.started; killConfirmed = $r.killConfirmed; exit = $r.exit; created = $global:created } | ConvertTo-Json -Compress\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["created"], 0, f"a root was created (suspended) after -EndUtc had passed: {got}")
+        self.assertEqual((got["started"], got["timedOut"], got["killConfirmed"], got["exit"]), (False, True, False, None), got)
+        self.assertFalse(marker.exists(), got)
+
+    def test_deadline_sliced_wait_r10_a1_sibling_no_tree_scan_at_the_timeout_with_end_utc(self) -> None:
+        # adversary-d517c2a4.json A1 sibling (VenueChain.psm1 the at-timeout record): a call granted under 5 s records the tree AT its timeout, a synchronous CIM scan before the
+        # kill. With -EndUtc that scan stood between the cutoff and the kill (the same hold as the early record), so with -EndUtc it never runs: the tree is unknown and the
+        # kill unconfirmed. Listing route (no warm-up), -TimeoutSec 3 -CleanupWaitMs 2000, -EndUtc 1.5 s out, a child that sleeps 30 s. Control: the same call without
+        # -EndUtc still records the tree at its timeout.
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
+            "$global:scans = [Collections.Generic.List[string]]::new()\n"
+            "& (Get-Module VenueChain) { if (-not $script:VenueProcessTreeHelpersLoaded) { throw 'the snapshot helpers did not load' }; $global:origSnap = ${function:Get-AttrCudaProcessTreeSnapshot}\n"
+            "  function script:Test-VenueBoundedJobReady { $false }\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param([int]$RootProcessId, [switch]$BaselineOnly, [AllowNull()][hashtable]$Baseline, [int]$OperationTimeoutSec, [double]$BudgetMs, [scriptblock]$Clock)\n"
+            "    if (-not $BaselineOnly) { $global:scans.Add('tree') }; & $global:origSnap @PSBoundParameters } }\n"
+            "$out = foreach ($withEnd in @($true, $false)) { $global:scans.Clear(); $endArg = @{}; if ($withEnd) { $endArg['EndUtc'] = [DateTime]::UtcNow.AddMilliseconds(1500) }\n"
+            "  $r = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 30') -TimeoutSec 3 -CleanupWaitMs 2000 @endArg\n"
+            "  [ordered]@{ withEnd = $withEnd; timedOut = $r.timedOut; started = $r.started; treeScans = $global:scans.Count } }\n"
+            "ConvertTo-Json -Compress -InputObject @($out)\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        with_end, without = got[0], got[1]
+        self.assertEqual((with_end["timedOut"], with_end["started"]), (True, True), got)
+        self.assertEqual(with_end["treeScans"], 0, f"a tree scan ran at the timeout with -EndUtc, holding the live child past the cutoff: {got}")
+        self.assertEqual((without["timedOut"], without["started"]), (True, True), got)
+        self.assertEqual(without["treeScans"], 1, f"the control: without -EndUtc the tree is still recorded at the timeout: {got}")
 
     def test_a_job_that_never_reads_empty_leaves_the_kill_unconfirmed(self) -> None:
         # the job's confirmation decides: a job that still shows an active process inside the budget (injected through the module-private seam) is an UNCONFIRMED kill
