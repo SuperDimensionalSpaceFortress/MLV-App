@@ -427,6 +427,13 @@ def check_modules(folder, binding, plan, row):
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
+    summary_obj = gui.get('log', {}).get('summary')
+    gpu_summary_obj = gui.get('log', {}).get('gpuSummary')
+    if isinstance(summary_obj, dict) and isinstance(gpu_summary_obj, dict):
+        s_sess = summary_obj.get('session')
+        g_sess = gpu_summary_obj.get('session')
+        if s_sess is not None and g_sess is not None:
+            require(s_sess == g_sess, f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
         gui.get('log', {}).get('gpuSummary'),

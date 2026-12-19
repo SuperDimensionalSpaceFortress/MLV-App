@@ -202,14 +202,25 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
 # from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
 # expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
-if ($SourceSha) {
+$stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
+$gitHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
+$gitRc = $LASTEXITCODE
+$gitDirty = if ($gitHead -and $gitRc -eq 0 -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
+if ($gitHead -and $gitRc -eq 0) {
+    if ($SourceSha -and $SourceSha.ToLowerInvariant() -ne $gitHead.ToLowerInvariant()) {
+        throw "-SourceSha ($SourceSha) mismatches git HEAD ($gitHead) in $stampRepo"
+    }
+    if ($PSBoundParameters.ContainsKey('SourceDirty') -and (($SourceDirty -ne 0) -ne ($gitDirty -ne 0))) {
+        throw "-SourceDirty ($SourceDirty) mismatches git dirty state ($gitDirty) in $stampRepo"
+    }
+    $stampHead = $gitHead.ToLowerInvariant()
+    $stampDirty = $gitDirty
+} elseif ($SourceSha) {
     $stampHead = $SourceSha.ToLowerInvariant()
     $stampDirty = if ($SourceDirty -ne 0) { 1 } else { 0 }
 } else {
-    $stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
-    $stampHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
-    if (-not $stampHead) { $stampHead = 'unknown' }
-    $stampDirty = if ($stampRepo -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
+    $stampHead = 'unknown'
+    $stampDirty = 0
 }
 
 $hitId = [guid]::NewGuid().ToString('N')

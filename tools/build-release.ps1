@@ -177,87 +177,56 @@ public static class MLVBuildReleaseFinalPath {
         timedOut = false;
         int waitMs = Math.Max(1, timeoutMs);
         DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
-        var cts = new System.Threading.CancellationTokenSource();
-        var task = Task.Run(() => {
-            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
-            var suffix = new List<string>();
-            string cur = rawFull;
-            while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
-                string parent = Path.GetDirectoryName(cur);
-                if (string.IsNullOrEmpty(parent) || parent == cur) break;
-                suffix.Insert(0, Path.GetFileName(cur));
-                cur = parent;
-            }
-            if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
-                string fin = Resolve(cur);
-                if (!string.IsNullOrEmpty(fin)) {
-                    cur = fin.TrimEnd('\\', '/');
-                } else {
-                    string root = Path.GetPathRoot(cur);
-                    string rel = cur.Substring(root.Length);
-                    string resolved = root;
-                    foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
-                        string cand = Path.Combine(resolved, seg);
-                        var info = new DirectoryInfo(cand);
-                        var target = info.ResolveLinkTarget(true);
-                        resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
-                    }
-                    cur = resolved;
-                }
-            }
-            foreach (string part in suffix) cur = Path.Combine(cur, part);
-            string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
-            if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
-            byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
-            string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
-            string lockParent = Path.GetDirectoryName(full);
-            if (string.IsNullOrEmpty(lockParent)) lockParent = full;
-            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
-            if (!Directory.Exists(lockParent)) Directory.CreateDirectory(lockParent);
-            string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
-            return new[] { lockPath, destHash };
-        }, cts.Token);
-        if (!task.Wait(waitMs)) {
-            cts.Cancel();
-            timedOut = true;
-            task.ContinueWith(t => { cts.Dispose(); if (t.IsFaulted) { var _ = t.Exception; } });
-            return null;
+        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+        var suffix = new List<string>();
+        string cur = rawFull;
+        while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
+            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+            string parent = Path.GetDirectoryName(cur);
+            if (string.IsNullOrEmpty(parent) || parent == cur) break;
+            suffix.Insert(0, Path.GetFileName(cur));
+            cur = parent;
         }
-        cts.Dispose();
-        return task.GetAwaiter().GetResult();
+        if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
+            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+            string fin = Resolve(cur);
+            if (!string.IsNullOrEmpty(fin)) {
+                cur = fin.TrimEnd('\\', '/');
+            } else {
+                string root = Path.GetPathRoot(cur);
+                string rel = cur.Substring(root.Length);
+                string resolved = root;
+                foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                    if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+                    string cand = Path.Combine(resolved, seg);
+                    var info = new DirectoryInfo(cand);
+                    var target = info.ResolveLinkTarget(true);
+                    resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                }
+                cur = resolved;
+            }
+        }
+        foreach (string part in suffix) cur = Path.Combine(cur, part);
+        string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
+        if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
+        byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
+        string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
+        string lockParent = Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(lockParent)) lockParent = full;
+        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+        if (!Directory.Exists(lockParent)) {
+            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+            Directory.CreateDirectory(lockParent);
+        }
+        string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
+        return new[] { lockPath, destHash };
     }
     public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
         timedOut = false;
         int waitMs = Math.Max(1, timeoutMs);
         DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
-        var cts = new System.Threading.CancellationTokenSource();
-        var task = Task.Run(() => {
-            if (cts.IsCancellationRequested || DateTime.UtcNow >= deadlineUtc) return null;
-            return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        }, cts.Token);
-        bool completed;
-        try {
-            completed = task.Wait(waitMs);
-        } catch (AggregateException ex) {
-            cts.Dispose();
-            if (ex.InnerException != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
-            throw;
-        }
-        if (!completed) {
-            cts.Cancel();
-            timedOut = true;
-            task.ContinueWith(t => {
-                cts.Dispose();
-                if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
-                    try { t.Result.Dispose(); } catch {}
-                } else if (t.IsFaulted) {
-                    var _ = t.Exception;
-                }
-            });
-            return null;
-        }
-        cts.Dispose();
-        return task.GetAwaiter().GetResult();
+        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
+        return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 }
 "@
