@@ -2242,6 +2242,13 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # r16 (adversary-282ba562.json A1): and the line's label is the lease's, which is the agent's one constant label ($script:QuietLeaseLabel, Get-AgentQuietLeaseLabel):
     # Write-LeaseBatchReceipt prints $l.label, and Start-QuietLeaseRequest gives every lease that label. A line naming another label (or null) is no writer's line
     if ($null -ne $Rec.PSObject.Properties['label'] -and -not [string]::Equals((Get-JsonRawStringMember $Line 'label'), (Get-AgentQuietLeaseLabel), [StringComparison]::Ordinal)) { return $null }
+    # r16 pass 33 (adversary-09c35318.json A2): a line of today's agent carries its label and both Stop-QuietLease texts: Write-LeaseBatchReceipt writes label and the
+    # releaseRc / wrapperRc pair in every line, and every Close-LeaseBatch and Close-LeaseBatchAfterRelease passes it a stop. A current line with no label, or with both
+    # stop fields absent or null, is no writer's line (an older agent's line, with none of the published fields, is read as before)
+    if ((Test-AgentWhyExact $Rec) -and ($null -eq $Rec.PSObject.Properties['label'] -or $null -eq (Get-JsonRawStringMember $Line 'releaseRc') -or $null -eq (Get-JsonRawStringMember $Line 'wrapperRc'))) { return $null }
+    # r16 pass 33 (adversary-09c35318.json A3): and its opener is a GATED job of the writing agent (Test-AgentGatedJobId: the patterns this line publishes, else the agent's
+    # defaults): only a gated job reaches Open-LeaseBatch; a light or stage job takes the exempt branch and opens no batch
+    if ($null -ne $Rec.PSObject.Properties['openedBy'] -and -not (Test-AgentGatedJobId (Get-JsonRawStringMember $Line 'openedBy') $Rec $Line)) { return $null }
     # r6 pass 13 (adversary-bd83d992.json A1, A2): the why every check below reads, exact (Get-AgentReceiptWhy: the agent's lossless whyB64 when it wrote one, else the line's
     # why string as its text holds it); a why that is not one JSON string, or a whyB64 that does not decode to it, is no evidence
     $wr = Get-AgentReceiptWhy $Rec $Line
@@ -2250,8 +2257,11 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # r16 A6: the idle why Update-LeaseBatchHold writes: the [int] of an idle time ABOVE the bound (so at least the bound once rounded) and the bound, the agent's
         # -LeaseBatchIdleSec in its ValidateRange(10, 1800) (Test-AgentWhyText). A bare legacy line (no schema, no why) is read as before this card
         if (-not $hasSchema -and $null -eq $Rec.PSObject.Properties['why']) { return $Rec }
-        if (Test-AgentWhyText $wr.why 'no job for (?<int_idle>[0-9]+)s > (?<int_bound>[0-9]+)s') { return $Rec }
-        return $null
+        if (-not (Test-AgentWhyText $wr.why 'no job for (?<int_idle>[0-9]+)s > (?<int_bound>[0-9]+)s')) { return $null }
+        # r16 pass 33 (adversary-09c35318.json A4): and the bound is the one this lease's agent published (admission.leaseBatch.idleSec, the same LeaseBatchIdleSec the
+        # why prints), which the runner records at the open ($script:leaseIdleBoundSec, per batch). Unknown (no published bound read): the range above only
+        if ($null -ne $script:leaseIdleBoundSec -and -not [string]::Equals(([regex]::Match([string]$wr.why, 's > ([0-9]+)s\z')).Groups[1].Value, ([int]$script:leaseIdleBoundSec).ToString([Globalization.CultureInfo]::InvariantCulture), [StringComparison]::Ordinal)) { return $null }
+        return $Rec
     }
     if ([string]::Equals([string]$Rec.endReason, 'other-job', [StringComparison]::Ordinal)) {
         # r3 (adversary-96f443ea.json A5) and r4 (sol r3b A2): the agent writes other-job with why exactly "job=<inbox job id>" (Sync-LeaseBatchForJob; Write-LeaseBatchReceipt
@@ -2447,15 +2457,20 @@ function Test-AgentPreLaunchFlagRefused([string]$Why, [int]$OwnerPid, [int]$Slot
     if (-not $m.Success) { return $false }
     $rc = 0
     if (-not [int]::TryParse($m.Groups[1].Value, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$rc)) { return $false }
-    if ($rc -ne 0) { return $true }
     $tail = $m.Groups[2].Value
     $lbl = Get-AgentQuietLeaseLabel
     $i = $tail.IndexOf('] err=[', [StringComparison]::Ordinal)
     while ($i -ge 5) {
         $out = $tail.Substring(5, $i - 5)
-        $flag = $null
-        try { $flag = (@($out -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1) | ConvertFrom-Json -ErrorAction Stop } catch { $flag = $null }
-        if ($null -eq $flag -or [string]$flag.state -cne "active" -or [string]$flag.label -cne $lbl -or [string]$flag.pid -ne [string]$OwnerPid -or [string]$flag.slot -ne [string]$Slot) { return $true }
+        $err = $tail.Substring($i + 7, $tail.Length - $i - 8)
+        # r16 pass 33 (adversary-09c35318.json A1): Receive-HeavySlotCli hands back stdout.Trim() and stderr.Trim(), so a split whose out or err begins or ends with white
+        # space is no text the writer prints (whatever the rc)
+        if ([string]::Equals($out, $out.Trim(), [StringComparison]::Ordinal) -and [string]::Equals($err, $err.Trim(), [StringComparison]::Ordinal)) {
+            if ($rc -ne 0) { return $true }
+            $flag = $null
+            try { $flag = (@($out -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1) | ConvertFrom-Json -ErrorAction Stop } catch { $flag = $null }
+            if ($null -eq $flag -or [string]$flag.state -cne "active" -or [string]$flag.label -cne $lbl -or [string]$flag.pid -ne [string]$OwnerPid -or [string]$flag.slot -ne [string]$Slot) { return $true }
+        }
         $i = $tail.IndexOf('] err=[', $i + 1, [StringComparison]::Ordinal)
     }
     $false
@@ -3017,6 +3032,11 @@ function Test-LegLeaseStopWritten {
     $adm = Get-JsonObjectMember $Result 'admission'
     $sc = Get-JsonObjectMember $adm 'slotContinuity'
     if (-not ($sc -is [string] -and [string]::Equals($sc, 'lost', [StringComparison]::Ordinal))) { return $false }
+    # r16 pass 33 (adversary-09c35318.json A5): and the admission is a batch lease's: the agent stops a job at its batch lease's bound only for a job admitted on that lease,
+    # and every batch admission, fresh (Open-LeaseBatch's caller) or reused, is mode "lease", label "clear". A stop beside label "exempt-light" or mode "status" is not one
+    $am = Get-JsonObjectMember $adm 'mode'
+    $al = Get-JsonObjectMember $adm 'label'
+    if (-not ($am -is [string] -and [string]::Equals($am, 'lease', [StringComparison]::Ordinal) -and $al -is [string] -and [string]::Equals($al, 'clear', [StringComparison]::Ordinal))) { return $false }
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     $su = $null
     $doc = $null
@@ -3695,6 +3715,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
     $openSubmitTs = 0L; $openResultTs = $null   # r4 (adversary r4 A1): monotonic instants of the open's submit and of its result's return (the idle anchor, Get-AgentJobEndTs)
     $script:agentEndReadUtc = $null   # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: per batch (Get-LeaseAgentEnd's read instant, Set-BatchLeaseAgentEnded's clamp bound)
     $script:agentEndTyped = $null     # r5 (adversary-1af4fe24.json A4): per batch, the agent record this batch's end was typed from (the close attaches it, never a later read)
+    $script:leaseIdleBoundSec = $null   # r16 pass 33 (adversary-09c35318.json A4): per batch, the idle bound this lease's agent published (an idle why must print it)
     # r5 (key3 F1): the try opens IMMEDIATELY after the keeper starts, so every throw from here on ends with the keeper stopped, the claim released and the batch
     # receipt written (the finally), and as a typed exit 12 (the catch). A throw outside it left the keeper runspace renewing the claim of a process that had died.
     try {
@@ -3852,6 +3873,9 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $pubIdle = Get-PublishedIdleBound $openLb.value
             $batchIdleSec = $(if ($pubIdle.state -ceq 'VALID') { $pubIdle.sec } elseif ($pubIdle.state -ceq 'ABSENT') {
                 if ($null -eq $agentIdleSec) { $agentIdleSec = Get-AgentLeaseBatchIdleSec (Join-Path $here '..\bachelor\ultra-magnus-agent.ps1') }; $agentIdleSec } else { $null })
+            # r16 pass 33 (adversary-09c35318.json A4): the bound an idle why of THIS lease must print is the one its agent published; the script default (an agent that
+            # predates the field, which may run with another -LeaseBatchIdleSec) is no such evidence, so nothing is recorded then and only the range is checked
+            $script:leaseIdleBoundSec = $(if ($pubIdle.state -ceq 'VALID') { $pubIdle.sec } else { $null })
             if ($null -eq $batchIdleSec) {
                 $b.endReason = 'AGENT_IDLE_BOUND_UNKNOWN'
                 $b.endDetail = $(if ($pubIdle.state -ceq 'INVALID') { "the agent published admission.leaseBatch.idleSec=$($pubIdle.text), not a whole number of seconds in 1..86400: its idle bound is unknown, so no probe or leg runs on lease $($b.leaseId)" }
