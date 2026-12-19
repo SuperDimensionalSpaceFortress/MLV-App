@@ -4933,7 +4933,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertNotIn("Past(", over_at)
         # (pass 34 A2: the monotonic tests first, the one wall sample next, so a TIMEOUT is never timed before it was decided; r16 pass 35 A2: and the cap is tested
         # again after that wall sample, so no answer is taken after the cap)
-        self.assertIn("bool capped = expired || sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n"
+        # (r16 pass 37 A1: an expiry already stamped answers its stamp first, so the cap test no longer reads the sticky flag)
+        self.assertIn("if (expired) { nowTicks = DecidedTicks(); return true; }\n            bool capped = sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n"
                       "            if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }\n            if (capped || ", over_at)
         # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
         # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
@@ -4946,7 +4947,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual([g for g in got if g not in ("OK True", "TIMEOUT False")], [], got)
         self.assertIn("TIMEOUT False", got)
         bound = text[text.index("public int LeftMs() {"):text.index("public bool WaitFor(")]
-        self.assertIn("(notAfter - DateTime.UtcNow.Ticks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond", bound)
+        # (r16 pass 37 A1: the wall sample the remaining time is computed from is kept, so a wait given up at the end is stamped with it)
+        self.assertIn("wallTicks = DateTime.UtcNow.Ticks; left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond)", bound)
 
     def test_r15_p32_a2_a_pass_without_ultra_magnus_lists_no_supplementary_only_name(self) -> None:
         """r15 (adversary pass 32 A2 on 8033238f): the census pass WITHOUT ultra-magnus's outputs (the retry under the floor, and the one pass of a chain that can make no
@@ -5331,6 +5333,105 @@ $out | ConvertTo-Json -Compress -Depth 3
                 sup = chain_result(r.stdout)["supplementary"]
                 self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")] if strip else [("RAN", None)], sup)
                 self.assertIn("bachelor", [v for _, v, _ in self.starts()], out)
+
+    def _p37_fake_bound(self) -> Path:
+        """As _p35_fake_bound, with a wait given up (WaitFor on a task that never runs) and a sticky expiry read twice."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
+        bound = bound.replace("sw.ElapsedMilliseconds", "P37Fake.NextMs()").replace("DateTime.UtcNow.Ticks", "P37Fake.NextWall()")
+        src = ("using System;\n"
+               "public static class P37Fake {\n"
+               "    public static long[] Ms = new long[] { 0 }; public static int Mi; public static long[] Wall = new long[] { 0 }; public static int Wi;\n"
+               "    public static long NextMs() { long v = Ms[Math.Min(Mi, Ms.Length - 1)]; Mi++; return v; }\n"
+               "    public static long NextWall() { long v = Wall[Math.Min(Wi, Wall.Length - 1)]; Wi++; return v; }\n"
+               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; }\n"
+               "}\n"
+               "public static class P37Host {\n"
+               "    static bool Past(long n) { return n > 0 && P37Fake.NextWall() >= n; }\n"
+               + bound +
+               "    public static string GiveUp(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P37Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter);\n"
+               "        bool done = b.WaitFor(new System.Threading.Tasks.Task(() => { }));\n"
+               "        long at; bool o = b.OverAt(out at);\n"
+               "        return done + \" \" + o + \" \" + at;\n"
+               "    }\n"
+               "    public static string Sticky(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P37Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter);\n"
+               "        long a1; bool o1 = b.OverAt(out a1); long a2; bool o2 = b.OverAt(out a2);\n"
+               "        return o1 + \" \" + a1 + \" \" + o2 + \" \" + a2;\n"
+               "    }\n"
+               "}\n")
+        p = self.case / "p37-fake-bound.cs"
+        p.write_text(src, encoding="utf-8")
+        return p
+
+    def test_r16_p37_a1_an_expiry_answers_the_sample_that_decided_it_whatever_the_clock_reads_after(self) -> None:
+        """r16 (adversary pass 37 A1 on 55661dc9): a wait given up at the absolute end (LeftMs read 18:00:00Z) was stamped by a FRESH wall sample after it, which a clock
+        corrected back read with 89 s left, so the deadline-cut census TIMEOUT was retried and the Bachelor probe could start; a sticky expiry (the worker's Check, then the
+        caller's OverAt) was re-stamped the same way. The expiry is now stamped once, with the sample that decided it.
+        TIMING SWEEP (fake clocks, no sleep): the module's Bound with its stopwatch and wall clock scripted. Given up at the end: the deciding wall sample at the end
+        N + {0, 1 tick, 1 s} x the next wall sample (a clock corrected back) N - {89 s, 1 tick, 0}; given up at the cap (control); and a sticky expiry read twice, the second
+        time with the clock back. Oracle: every stamp is the deciding sample (a cap's: the wall sample after it)."""
+        n = 638_000_000_000_000_000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p37_fake_bound()}'))"]
+        rows = []
+        for end in (n, n + 1, n + 10_000_000):
+            for back in (n - 890_000_000, n - 1, n):
+                rows.append(("giveup", end, back, f"False True {end}"))
+                lines.append(f"[P37Host]::GiveUp([long[]]@(1000), [long[]]@({end}, {back}), 30000, {n})")
+                rows.append(("sticky", end, back, f"True {end} True {end}"))
+                lines.append(f"[P37Host]::Sticky([long[]]@(1000), [long[]]@({end}, {back}), 30000, {n})")
+        rows.append(("cap", n - 1_000_000_000, n - 999_000_000, f"False True {n - 999_000_000}"))
+        lines.append(f"[P37Host]::GiveUp([long[]]@(30000), [long[]]@({n - 1_000_000_000}, {n - 999_000_000}), 30000, {n})")
+        got = self._pwsh_script("p37-a1-sweep.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        self.assertEqual([(k, e, b, g, w) for (k, e, b, w), g in zip(rows, got) if g != w], [])
+
+    def test_r16_p37_a2_an_answer_is_timed_when_the_comparison_gives_it(self) -> None:
+        """r16 (adversary pass 37 A2 on 55661dc9): Get-VenueChainOutputRefusal kept the native pass's answer time for an OK or a REFUSED it decided LATER, after its keyed
+        comparison, so a pause there (native answer with 60.05 s left, comparison done with 59.8 s) read room and let a supplementary-only refusal end the chain (exit 2).
+        The answer time is now the later of the native answer and a wall sample once the comparison is done, and an answer given at or after -NotAfterUtc is TIMEOUT.
+        Seam: a copy of the module that pauses 2.5 s before the comparison. Rows: REFUSED and OK with no end (the time is at least the pause's end), and REFUSED with an
+        end 1.5 s ahead (TIMEOUT, timed at or after the end)."""
+        runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+        pf = runner.parent / "VenueLegSpecPreflight.psm1"
+        anchor = "    # (r2 adversary pass 2 A6: one keyed lookup per output"
+        pt = pf.read_text(encoding="utf-8")
+        self.assertEqual(pt.count(anchor), 1)
+        pf.write_text(pt.replace(anchor, "    Start-Sleep -Milliseconds 2500   # (p37 A2 seam: the pause before the comparison)\n" + anchor), encoding="utf-8")
+        spec = self.case / "p37-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        script = (f"Import-Module '{pf}' -Force -DisableNameChecking\n"
+                  f"$b = [DateTime]::UtcNow; $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{spec}') -BoundSec 30; \"$($o.state) $($o.answerUtc -ge $b.AddMilliseconds(2500))\"\n"
+                  f"$b = [DateTime]::UtcNow; $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30; \"$($o.state) $($o.answerUtc -ge $b.AddMilliseconds(2500))\"\n"
+                  f"$n = [DateTime]::UtcNow.AddMilliseconds(1500); $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{spec}') -BoundSec 30 -NotAfterUtc $n; \"$($o.state) $($o.answerUtc -ge $n)\"\n")
+        got = self._pwsh_script("p37-a2.ps1", script)
+        self.assertEqual(got[-3:], ["REFUSED True", "OK True", "TIMEOUT True"])
+
+    def test_r16_p37_a3_a_callers_parameter_default_never_hides_the_selected_type(self) -> None:
+        """r16 (adversary pass 37 A3 on 55661dc9): the lease batch's Read-SpecBytesWithin read $VenueSpecReadType through the Get-Variable cmdlet, so a caller's
+        $PSDefaultParameterValues['Get-Variable:Exclude'] hid it and the read fell back to the process-wide type an older revision compiled. The value is read through
+        the session-state API. Row: the marker stale type (as test_r16_p36_a2), the selected type handed, that default set: the read answers OK."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        text = pre.read_text(encoding="utf-8")
+        src = text[text.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n"):text.index("\n'@")]
+        head = "        bytes = null; error = null; identity = null;\n        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }"
+        self.assertEqual(src.count(head), 1)
+        stale = self.case / "p37-stale.cs"
+        stale.write_text(src.replace(head, "        bytes = null; error = null; identity = null;\n        if (path != null) { error = \"STALE-TYPE\"; return 1; }\n"
+                                     "        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }"), encoding="utf-8")
+        spec = self.case / "p37-spec3.json"
+        spec.write_text("{}", encoding="utf-8")
+        batch = DV / "Invoke-VenueLeaseBatch.ps1"
+        script = (f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{stale}'))\nImport-Module '{pre}' -Force -DisableNameChecking\n"
+                  "$t = $null; $e = $null; $a = [System.Management.Automation.Language.Parser]::ParseFile('" + str(batch) + "', [ref]$t, [ref]$e)\n"
+                  "$fn = $a.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-SpecBytesWithin' }, $true)[0]\n"
+                  ". ([scriptblock]::Create($fn.Extent.Text))\n"
+                  "$global:VenueSpecReadType = & (Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }\n"
+                  "$global:PSDefaultParameterValues['Get-Variable:Exclude'] = 'VenueSpecReadType'\n"
+                  f"$r = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30; 'HIDDEN ' + $r.state + ' ' + $r.error\n")
+        got = self._pwsh_script("p37-a3.ps1", script)
+        self.assertEqual(got[-1:], ["HIDDEN OK "])
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

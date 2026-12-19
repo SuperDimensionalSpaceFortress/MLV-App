@@ -1589,7 +1589,8 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2 on 96066a55): the read runs on the type the preflight module selected for its own source
     # ($VenueSpecReadType: set after the module import below the header, and handed to the claim-guard worker as a global), never on a process-wide VenueLegSpecNative
     # an older revision compiled; with none handed (a body lifted alone), the process-wide type, as before
-    $rt = Get-Variable -Name VenueSpecReadType -ValueOnly -ErrorAction Ignore
+    # (r16 pass 37 A3: read through the session-state API, never the Get-Variable cmdlet, whose $PSDefaultParameterValues (-Exclude) a caller can set to hide it)
+    $rt = $ExecutionContext.SessionState.PSVariable.GetValue('VenueSpecReadType')
     if (-not ($rt -is [type] -and $null -ne $rt.GetMethod('ReadWithin', [type[]]@([string], [int], [int], [long], [byte[]].MakeByRefType(), [string].MakeByRefType())))) { $rt = [VenueLegSpecNative] }
     $rc = $rt::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }

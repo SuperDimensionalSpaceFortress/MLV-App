@@ -113,18 +113,28 @@ public static class VenueLegSpecNative {
         // r16 (adversary pass 35 A2 on 28423e01): the cap is tested AGAIN after the wall sample, so a pause between the first cap test and the wall sample can never accept
         // an answer timed after the cap (cap test at +29.999 s, wall sample at +30.199 s: a REFUSED kept where the TIMEOUT retry was owed). A cap seen only by that second
         // test is TIMEOUT, timed by a wall sample taken after it was seen, never by the earlier one.
+        // r16 (adversary pass 37 A1 on 55661dc9): the expiry is STAMPED ONCE, with the sample that decided it (Expire): an expiry seen later (sticky, by the caller after the
+        // worker's Check, or after WaitFor gave up at the absolute end) answers that stamp, never a fresh wall sample, which a clock corrected back after the end read with
+        // 89 s left (the deadline-cut TIMEOUT was retried and the Bachelor probe started).
+        long decided;
+        void Expire(long atTicks) { System.Threading.Interlocked.CompareExchange(ref decided, atTicks, 0L); expired = true; }
+        public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : DateTime.UtcNow.Ticks; }
         public bool OverAt(out long nowTicks) {
-            bool capped = expired || sw.ElapsedMilliseconds >= capMs;
+            if (expired) { nowTicks = DecidedTicks(); return true; }
+            bool capped = sw.ElapsedMilliseconds >= capMs;
             nowTicks = DateTime.UtcNow.Ticks;
             if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }
-            if (capped || (notAfter > 0 && nowTicks >= notAfter)) { expired = true; return true; }
+            if (capped || (notAfter > 0 && nowTicks >= notAfter)) { Expire(nowTicks); nowTicks = DecidedTicks(); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
-        public int LeftMs() {
+        public int LeftMs() { long ignored; return LeftMsAt(out ignored); }
+        // (r16 pass 37 A1: the wall sample the remaining time was computed from, so a wait given up at the absolute end is stamped with it)
+        int LeftMsAt(out long wallTicks) {
             long left = capMs - sw.ElapsedMilliseconds;
+            wallTicks = 0L;
             // (r15 pass 33 A3: rounded UP to whole ms, so the wait is given up only once the absolute end is reached, never in its last sub-millisecond)
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
+            if (notAfter > 0) { wallTicks = DateTime.UtcNow.Ticks; left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -133,8 +143,10 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
+                if (expired) { return false; }
+                long wall; int left = LeftMsAt(out wall);
+                // (r16 pass 37 A1: given up at the absolute end, the stamp is the wall sample that reached it; given up at the cap, a wall sample taken after)
+                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : DateTime.UtcNow.Ticks); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -395,7 +407,7 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!cutoff.WaitFor(t)) { answerTicks = DateTime.UtcNow.Ticks; return 2; } }
+        try { if (!cutoff.WaitFor(t)) { answerTicks = cutoff.DecidedTicks(); return 2; } }   // (r16 pass 37 A1: the stamp of the sample that decided it)
         catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (cutoff.OverAt(out answerTicks)) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
@@ -654,6 +666,18 @@ function Get-VenueChainOutputRefusal {
     $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes"; answerUtc = $answerUtc } }
+    # r16 (adversary pass 37 A2 on 55661dc9): an OK or a REFUSED is GIVEN when this wrapper returns it, after the keyed comparison below: a pause there (the native pass
+    # answered with 60.05 s left, the comparison ended with 59.8 s) kept the earlier time, so the chain read room and let a supplementary-only refusal end it (exit 2).
+    # Its time is the later of the native answer and a wall sample once the comparison is done (a clock stepped back in between never adds room), and an answer given
+    # at or after -NotAfterUtc is TIMEOUT, as the native pass answers one.
+    $endTicks = & ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc
+    $given = {
+        param($Answer)
+        $t2 = [DateTime]::UtcNow
+        if ($endTicks -gt 0 -and $t2.Ticks -ge $endTicks) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after the absolute end"; answerUtc = $t2 } }
+        if ($t2 -gt $Answer.answerUtc) { $Answer.answerUtc = $t2 }
+        $Answer
+    }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
     $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $specs.Count; $i++) { $names.Add($specs[$i]); $keys.Add([string]$sk[$i]) }
@@ -668,11 +692,12 @@ function Get-VenueChainOutputRefusal {
     for ($j = 0; $j -lt @($op).Count; $j++) {
         $i = 0
         if ($specByKey.TryGetValue([string]$ok[$j], [ref]$i)) {
-            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes"; answerUtc = $answerUtc }
+            return (& $given ([pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes"; answerUtc = $answerUtc }))
         }
     }
     # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
-    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique); answerUtc = $answerUtc }
+    $okKeys = [string[]]@($keys | Sort-Object -Unique)
+    & $given ([pscustomobject]@{ state = 'OK'; reason = ''; specKeys = $okKeys; answerUtc = $answerUtc })
 }
 
 function Resolve-VenueFileSystemPath {
