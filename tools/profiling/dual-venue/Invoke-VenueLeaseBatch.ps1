@@ -2210,7 +2210,13 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     $hasSchema = $null -ne $Rec.PSObject.Properties['schema']
     # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
     # r16 A6: and an idle line that names a schema names that one
-    if ((-not $idleEnd -or $hasSchema) -and -not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
+    # r17 (adversary-c40b4f9e.json A2): Write-LeaseBatchReceipt has written the schema in every line since the receipt's first commit (14516205f), so only a BARE idle line
+    # (no why, no whyB64 or published field, no opener, label or stop text: nothing the writer adds) is read without one. An idle line that keeps the writer's why, opener,
+    # label and stop fields and drops only the schema is no writer's line, and never outranks the genuine line after it (nor feeds the idle churn stop)
+    $p17 = $Rec.PSObject.Properties
+    $idleBare = $idleEnd -and -not $hasSchema -and -not (Test-AgentWhyExact $Rec) -and $null -eq $p17['why'] -and $null -eq $p17['openedBy'] -and $null -eq $p17['label'] -and
+        $null -eq $p17['releaseRc'] -and $null -eq $p17['wrapperRc']
+    if (-not $idleBare -and -not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
     # r13 (adversary-d7eb13ed.json A3): the lease id and its opener agree as the writer makes them, for every reason below. Start-QuietLeaseRequest names the lease
     # "<job id>.<12 lower-case hex>" ($JobId and a guid's 'N' text) for the job that requested it, and Open-LeaseBatch records that same job as the batch's openedBy, a job
     # of THIS batch (Get-LeaseBatchToken of it is the batch's token). Write-LeaseBatchReceipt prints both through the same '?' rule, so the line's two texts agree as the
@@ -2248,7 +2254,14 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     if ((Test-AgentWhyExact $Rec) -and ($null -eq $Rec.PSObject.Properties['label'] -or $null -eq (Get-JsonRawStringMember $Line 'releaseRc') -or $null -eq (Get-JsonRawStringMember $Line 'wrapperRc'))) { return $null }
     # r16 pass 33 (adversary-09c35318.json A3): and its opener is a GATED job of the writing agent (Test-AgentGatedJobId: the patterns this line publishes, else the agent's
     # defaults): only a gated job reaches Open-LeaseBatch; a light or stage job takes the exempt branch and opens no batch
-    if ($null -ne $Rec.PSObject.Properties['openedBy'] -and -not (Test-AgentGatedJobId (Get-JsonRawStringMember $Line 'openedBy') $Rec $Line)) { return $null }
+    # r17 (adversary-c40b4f9e.json A1): a CONTRADICTION refuses, never an unknown. The opener is a consistency check on a line whose reason is judged below, so it refuses
+    # only an opener the writing agent provably did not gate: a close job, or one Test-AgentLightJobId classes light ($true). When that class cannot be read here ($null: a
+    # writer on another regex runtime with a non-ASCII pattern, a culture whose ASCII casing differs), the opener names no contradiction and the line's own reason answers
+    # (a genuine idle, closed or agent-exit line of such an agent is evidence). A reason that names a job still needs that job classified gated (Test-AgentGatedJobId)
+    if ($null -ne $Rec.PSObject.Properties['openedBy']) {
+        $ob17 = Get-JsonRawStringMember $Line 'openedBy'
+        if ((Test-AgentCloseJobId $ob17) -or $true -eq (Test-AgentLightJobId $ob17 $Rec $Line)) { return $null }
+    }
     # r6 pass 13 (adversary-bd83d992.json A1, A2): the why every check below reads, exact (Get-AgentReceiptWhy: the agent's lossless whyB64 when it wrote one, else the line's
     # why string as its text holds it); a why that is not one JSON string, or a whyB64 that does not decode to it, is no evidence
     $wr = Get-AgentReceiptWhy $Rec $Line
@@ -2423,6 +2436,24 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
             # r16 (adversary-282ba562.json A3): and it is a refusal the writer's own renew test makes on the out it prints (Test-AgentPreLaunchFlagRefused): rc 0 with this
             # lease's active flag (state, label, pid, slot) passes that test, so the agent never writes this why for it
             if ($ok) { $ok = Test-AgentPreLaunchFlagRefused $why $hp16 $hs16 }
+        }
+        # r17 (adversary-c40b4f9e.json A4): and the renew record on the same line counts that refusal. Confirm-QuietLeaseHeldForLaunch runs $l.renewStarts++ before its
+        # renew call, then $l.renewSlow++ immediately before "pre-launch lease renew: <why>" (the call did not complete) and $l.renewFailures++ immediately before the flag
+        # refusal ("pre-launch lease renew rc=..."), on the batch's own lease, whose counters Write-LeaseBatchReceipt serializes in this line's renews (since the receipt's
+        # first commit). So the line names renews as ONE object whose counter for that refusal is a JSON whole number of at least 1, and whose starts is a whole number at
+        # least that counter (every failure and every slow call followed its own start). "failures": 0 beside the flag refusal is no writer's line; only a line of an
+        # agent that predates the published fields (no whyB64) may lack renews entirely
+        if ($ok -and [string]$why -cmatch '\Apre-launch holder-lost: pre-launch lease renew(?<form>: | rc=)') {
+            $cn17 = $(if ([string]::Equals($Matches['form'], ': ', [StringComparison]::Ordinal)) { 'slow' } else { 'failures' })
+            # (read by the record's own properties, so a renews published as an array is no object and is never member-enumerated)
+            $rp17 = $Rec.PSObject.Properties['renews']
+            if ($null -eq $rp17) { $ok = -not (Test-AgentWhyExact $Rec) }
+            elseif ($rp17.Value -isnot [System.Management.Automation.PSCustomObject]) { $ok = $false }
+            else {
+                $cp17 = $rp17.Value.PSObject.Properties[$cn17]; $sp17 = $rp17.Value.PSObject.Properties['starts']
+                $cv17 = $(if ($null -ne $cp17) { $cp17.Value } else { $null }); $sv17 = $(if ($null -ne $sp17) { $sp17.Value } else { $null })
+                $ok = ($cv17 -is [int] -or $cv17 -is [long]) -and ($sv17 -is [int] -or $sv17 -is [long]) -and $cv17 -ge 1 -and $sv17 -ge $cv17
+            }
         }
     } elseif ([string]::Equals($r, 'agent-exit', [StringComparison]::Ordinal)) {
         $ok = [string]::Equals($why, 'the agent is stopping', [StringComparison]::Ordinal)
@@ -3037,6 +3068,12 @@ function Test-LegLeaseStopWritten {
     $am = Get-JsonObjectMember $adm 'mode'
     $al = Get-JsonObjectMember $adm 'label'
     if (-not ($am -is [string] -and [string]::Equals($am, 'lease', [StringComparison]::Ordinal) -and $al -is [string] -and [string]::Equals($al, 'clear', [StringComparison]::Ordinal))) { return $false }
+    # r17 (adversary-c40b4f9e.json A3): and the rest of that admission as the writer builds it. Both batch admissions (the reuse in Get-LeaseBatchAdmission and the fresh
+    # lease in the gate's lease branch, ultra-magnus-agent.ps1) are state "clear" and exclusive the JSON true, and the stop branch keeps that admission as it was. A stop
+    # beside exclusive false (or missing, or not a boolean) or a state other than "clear" sits beside no real batch-lease admission: the caller reads this lease's receipt
+    $as17 = Get-JsonObjectMember $adm 'state'
+    $ax17 = Get-JsonObjectMember $adm 'exclusive'
+    if (-not ($as17 -is [string] -and [string]::Equals($as17, 'clear', [StringComparison]::Ordinal) -and $ax17 -is [bool] -and $ax17)) { return $false }
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     $su = $null
     $doc = $null
@@ -3103,7 +3140,7 @@ function Get-AdmissionLeaseBatch($Result) {
 
 function Get-PublishedIdleBound($LeaseBatch) {
     # r4 (Grok G7 on #817): admission.leaseBatch.idleSec as the running agent published it. ABSENT (an agent that predates the field) is the only case the caller may answer from
-    # the agent script's default; a key that is THERE but is not a whole number of seconds in 1..86400 (0, negative, too large, a string, a double, null) is INVALID: the running
+    # the agent script's default; a key that is THERE but is not a whole number of seconds in 10..1800 (r17: the agent's range; 0, negative, too large, a string, a double, null) is INVALID: the running
     # agent's bound is then unknown, and the caller fails closed (AGENT_IDLE_BOUND_UNKNOWN), never the repo copy's default.
     # r5 (adversary r4 pass 3 A1): a leaseBatch that is not ONE object (an array whose own properties hold no idleSec) is INVALID too, never ABSENT (Get-AdmissionLeaseBatch).
     $present = $false; $v = $null
@@ -3111,7 +3148,10 @@ function Get-PublishedIdleBound($LeaseBatch) {
     if ($LeaseBatch -is [System.Collections.IDictionary]) { if ($LeaseBatch.Contains('idleSec')) { $present = $true; $v = $LeaseBatch['idleSec'] } }
     elseif ($null -ne $LeaseBatch -and $null -ne $LeaseBatch.PSObject.Properties['idleSec']) { $present = $true; $v = $LeaseBatch.idleSec }
     if (-not $present) { return [pscustomobject]@{ state = 'ABSENT'; sec = $null; text = 'absent' } }
-    if (($v -is [int] -or $v -is [long]) -and $v -gt 0 -and $v -le 86400) { return [pscustomobject]@{ state = 'VALID'; sec = [int]$v; text = [string]$v } }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r17 (adversary-c40b4f9e.json A5): the bound's value domain is the agent's own, -LeaseBatchIdleSec's ValidateRange(10, 1800)
+    # (ultra-magnus-agent.ps1; pinned equal by test_venue_lease_batch.py), which Get-LeaseBatchAdmission publishes and Update-LeaseBatchHold prints in the idle why. 86400
+    # planned parked waits past any idle the agent can run with, and its idle why (bound at most 1800) could then never equal it: outside that range the bound is unknown
+    if (($v -is [int] -or $v -is [long]) -and $v -ge 10 -and $v -le 1800) { return [pscustomobject]@{ state = 'VALID'; sec = [int]$v; text = [string]$v } }
     [pscustomobject]@{ state = 'INVALID'; sec = $null; text = $(if ($null -eq $v) { 'null' } else { "$($v.GetType().Name) '$v'" }) }
 }
 
@@ -3878,7 +3918,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $script:leaseIdleBoundSec = $(if ($pubIdle.state -ceq 'VALID') { $pubIdle.sec } else { $null })
             if ($null -eq $batchIdleSec) {
                 $b.endReason = 'AGENT_IDLE_BOUND_UNKNOWN'
-                $b.endDetail = $(if ($pubIdle.state -ceq 'INVALID') { "the agent published admission.leaseBatch.idleSec=$($pubIdle.text), not a whole number of seconds in 1..86400: its idle bound is unknown, so no probe or leg runs on lease $($b.leaseId)" }
+                $b.endDetail = $(if ($pubIdle.state -ceq 'INVALID') { "the agent published admission.leaseBatch.idleSec=$($pubIdle.text), not a whole number of seconds in 10..1800 (the agent's -LeaseBatchIdleSec range): its idle bound is unknown, so no probe or leg runs on lease $($b.leaseId)" }
                     else { "the agent published no admission.leaseBatch.idleSec and its script ($(Join-Path $here '..\bachelor\ultra-magnus-agent.ps1')) gives no LeaseBatchIdleSec default: no probe or leg runs on lease $($b.leaseId)" })
                 Set-Stop 'AGENT_IDLE_BOUND_UNKNOWN' 10; LogBest "AGENT_IDLE_BOUND_UNKNOWN batch=$batchNo lease=$($b.leaseId) published=$($pubIdle.text) (no probe or leg runs on it; the lease is closed)"
             } else {
