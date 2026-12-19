@@ -1387,7 +1387,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         the read and before every identity read, and the wait is what is left before it."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
+        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks, clock, clockEndSec);", read)   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8: and the caller's monotonic window)
         self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
         self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1441,7 +1441,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10: the source is handed to Get-VenueNativeTypeOfSource, which compiles it under a name only it takes)
+        native = re.sub(r"//[^\n]*", "", text[text.index("Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1458,7 +1459,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'"):text.index("'@")])   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10)
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
@@ -1468,7 +1469,8 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8: and the caller's monotonic window, ClockPast)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\) \|\| ClockPast\(callerClock, callerEndSec\)\) \{ expired = true; return true; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
