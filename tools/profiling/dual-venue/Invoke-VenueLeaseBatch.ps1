@@ -831,8 +831,12 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
     # with NO room (a short lease's post-open guard), the legacy 2 s window in which the location checks still run (the content check then refuses with the budget's code). Unset
     # (inline, or a lifted test) it is the budget's sec. A budget with an absolute end never takes the no-room window (its worker is not started under the floor).
     $gb = $script:guardBudget
-    $endSec = $(if ($null -eq $gb) { 0.0 } elseif ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$gb.sec })
-    ($null -eq $gb) -or (($gb.clock.Elapsed.TotalSeconds + $AheadSec -lt $endSec) -and -not ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc -and (Get-GuardUtcNow).AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc))
+    if ($null -eq $gb) { return $true }
+    $endSec = $(if ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$gb.sec })
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A5): the UTC clock is read FIRST and the budget's clock LAST, so a caller paused inside the UTC read is seen on the
+    # budget's clock (it was sampled before the UTC call: 119.9 s, a pause to 120.3 s, and a read was admitted past a 120 s window)
+    if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc -and (Get-GuardUtcNow).AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
+    $gb.clock.Elapsed.TotalSeconds + $AheadSec -lt $endSec
 }
 
 function Get-GuardUtcNow {
@@ -1350,13 +1354,16 @@ function Invoke-InputGuard {
         # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
         # r4 (pass 8 A2): ONE sample of the budget's clock; the wait and its cutoff ON THE BUDGET'S CLOCK ($waitCutSec) both count from it, so a stall of this thread before
         # $waitClock starts below is spent from the budget, never added after it (the answer is refused past the cutoff, after the $done line)
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A4): the UTC sample is taken FIRST and the budget's clock LAST, and the remaining wait and its cutoff both come from
+        # these two samples: the clamp read the budget's clock AGAIN, so a stall between $waitAtSec and that read shortened the cutoff (a worker that answered inside the budget
+        # was abandoned as SHARE_UNREACHABLE). A stall between the two samples only overstates the UTC room, which the sliced wait and the $done check re-read fresh.
+        $waitAtUtc = Get-GuardUtcNow
         $waitAtSec = $gb.clock.Elapsed.TotalSeconds
-        # (its own later read of the clock can only shorten the wait: the cutoff below stays inside the budget's sec plus the grace)
         # r6 (pass 10 A1): the grace is inside the clamp: a caller paused past the budget got a fresh 0.5 s after the clamp to 0 (a 122.5 s cutoff for a 120 s budget). The
-        # cutoff ($waitAtSec plus this, read no earlier than $waitAtSec) is now at most max($waitAtSec, sec + 0.5), never later than the budget's end plus its grace.
-        $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec + 0.5 - $gb.clock.Elapsed.TotalSeconds) })
+        # cutoff ($waitAtSec plus this) is now exactly max($waitAtSec, sec + 0.5), never later than the budget's end plus its grace and never earlier while the budget has room.
+        $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec + 0.5 - $waitAtSec) })
         # (r3 pass 6 A2: a caller already past the end plus the grace is granted no wait at all; it was max(0, end - now) + 0.5)
-        if ($null -ne $endUtc) { $waitSec = [Math]::Min([double]$waitSec,[Math]::Max(0.0, ($endUtc - [DateTime]::UtcNow).TotalSeconds + 0.5)) }
+        if ($null -ne $endUtc) { $waitSec = [Math]::Min([double]$waitSec,[Math]::Max(0.0, ($endUtc - $waitAtUtc).TotalSeconds + 0.5)) }
         $waitCutSec = $waitAtSec + [double]$waitSec   # (r4 pass 8 A2)
         # r3 (pass 6 A2): the wait is SLICED (Get-GuardWaitSliceSec, at most 0.1 s), each slice sized from a fresh UTC read, so a UTC clock that moves past the absolute end while
         # the guard waits ends the wait within one slice (one relative WaitOne never looked); and an answer is taken only while UTC is not past the end plus the grace (re-checked
@@ -1848,6 +1855,19 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 10 A8): under a guard budget (a claim or open guard's worker, which has no -DeadlineUtc in scope) the read ALSO gets an absolute
+    # end: the end of the guard's read window, turned into a UTC instant from a UTC sample taken FIRST and the budget's clock read LAST, and its absolute endUtc when it has one.
+    # A relative bound alone restarted on the native pool thread, so a caller paused after sizing it (or a pool callback that ran late) opened the spec past the window.
+    $rgb = $script:guardBudget
+    if ($null -ne $rgb) {
+        $rUtcTicks = [DateTime]::UtcNow.Ticks
+        $rEndSec = $(if ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$rgb.sec })
+        $rLeftSec = [Math]::Max(0.0, $rEndSec - $rgb.clock.Elapsed.TotalSeconds)
+        $rTicks = $rUtcTicks + [long][Math]::Floor([Math]::Min(86400.0, $rLeftSec) * 10000000.0)
+        if ($rgb.PSObject.Properties['endUtc'] -and $null -ne $rgb.endUtc) { $rTicks = [Math]::Min([long]$rTicks, [long]([DateTime]$rgb.endUtc).ToUniversalTime().Ticks) }
+        $rTicks = [Math]::Max([long]1, [long]$rTicks)   # (an end at or before tick 0 is past, never "no end")
+        $notAfterTicks = $(if ($notAfterTicks -gt 0) { [Math]::Min([long]$notAfterTicks, [long]$rTicks) } else { [long]$rTicks })
+    }
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the very handle the bytes were read through ('' off Windows), so a caller records the file it
     # JUDGED (Add-JudgedInputId), never one sampled by another open before or after the read
     $id = $null

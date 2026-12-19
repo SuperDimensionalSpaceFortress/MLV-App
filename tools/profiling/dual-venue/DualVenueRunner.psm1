@@ -3000,10 +3000,17 @@ function Get-DvLegSetPlan {
     #>
     param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '', $NotAfterUtc = $null)
     # r6 (pass 10 A5): -NotAfterUtc, the caller's absolute end (a [datetime]; anything else is no end): no spec read starts at or past it
-    $notAfterTicks = $(if ($NotAfterUtc -is [datetime]) { [long]$NotAfterUtc.ToUniversalTime().Ticks } else { [long]0 })
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A3): a supplied end at or before tick 0 (DateTime.MinValue) is an end long past, never the native reader's "no end" (0)
+    $notAfterTicks = $(if ($NotAfterUtc -is [datetime]) { [Math]::Max([long]1, [long]$NotAfterUtc.ToUniversalTime().Ticks) } else { [long]0 })
+    # r7 (pass 11 A3): and the deadline is checked before EVERY file-system read of the planner (the set's lookup and its bytes, each leg's lookup and link walk), not only
+    # before the spec read: a locked or stalled set file answered its own error, or held the caller, past an end that had already passed
+    $planDeadline = { param([string]$What) if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read $What; nothing was planned" } }
+    & $planDeadline 'the leg set'
     if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
+    & $planDeadline 'the leg set'
     $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
     $dvDir = Split-Path -Parent $setDir
+    & $planDeadline 'the leg set'
     $set = [IO.File]::ReadAllText($LegSetPath) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
@@ -3016,6 +3023,7 @@ function Get-DvLegSetPlan {
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
+        & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the leg's lookup
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
         if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
@@ -3024,6 +3032,7 @@ function Get-DvLegSetPlan {
         # r10 (adversary r10 A2): a link that is already in place (the spec, or a directory on its way under legs/, legs/ itself included) is refused early, with its own message.
         # r11: this walk is an early refusal only, NOT the identity judgment: a link swapped in after it, or a hard link (no reparse bit), passes it. The judgment is made below,
         # from the bytes that were read.
+        & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the link walk
         if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
         # r7 (sol r6 INV-3): ONE read of the file's bytes serves both the judgment below and the plan entry's specSha256 (RAW sha256, no line-ending normalisation: the hash
         # Invoke-VenueLeg's -ExpectSpecSha256 takes), so the child that runs this entry is bound to the exact bytes the planner approved
