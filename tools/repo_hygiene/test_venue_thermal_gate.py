@@ -437,9 +437,9 @@ class ThermalGateModuleTests(unittest.TestCase):
                      # LEGS-2 r2 (adversary-0ef116c9.json A3): the thermal admission's fresh re-ask (a clock read and the budget function, in memory)
                      "if ($null -ne $ThermalState) { $el = Get-ThermalElapsedSec $ThermalState -Ceiling }",
                      "if ($null -ne $ThermalState -and -not (Get-VenueThermalProbeBudget -CapSec $ThermalWaitCapSec -DispatchGraceSec $ThermalDispatchGraceSec -ElapsedSec $el ",
-                     "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }",
-                     # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r2 (adversary-2d1b5516.json A1): the same deadline re-read for a probe outside a thermal wait (a clock read, in memory)
-                     "if ($null -eq $ThermalState -and $null -ne $deadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
+                     # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r3, adversary-2584b479.json A4: $hasDeadline is any batch deadline, so this one re-read also holds a probe outside a
+                     # thermal wait; r2's separate non-thermal re-read was folded into it)
+                     "if ($hasDeadline -and [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds) -lt 1) { return [pscustomobject]@{ expiredBeforeDispatch = $true } }")
         while after and after[0].lstrip().startswith(in_memory):
             after.pop(0)
         self.assertTrue(after and after[0].lstrip().startswith("$captured = @(& $pwshExe @qArgs *>&1"), after[:1])
