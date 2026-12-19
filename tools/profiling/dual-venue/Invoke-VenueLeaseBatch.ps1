@@ -880,22 +880,77 @@ function Invoke-ClaimRetryRequest {
     # so a throw after the worker started neither hands a grant to nobody nor disposes a running worker (Dispose() would wait for it). A2: the late cutoff is the deadline, no parameter.
     # The first request of a run is master's inline call, untouched; so are Invoke-VenueChain.ps1's two callers. A worker that threw rethrows here (the caller's REQUEST_THREW).
     # .OUTPUTS Request-VenueClaim's object, or { granted = $false; state = REQUEST_NO_ROOM | REQUEST_NO_ANSWER | REQUEST_LATE_GRANT; why; broken = @(); claim = $null }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): the room and the wait read -DeadlineUtc through VenueChain's Get-VenueUtcLeftSec (one wall-clock
+    # read, fail closed), and the wait is SLICED as Invoke-VenueBoundedRead's -EndUtc wait is (VenueChain.psm1, VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1): both ends re-read before every
+    # slice, so a wall-clock step across -DeadlineUtc less the reserve ends the wait within one slice. ONE WaitOne sized from the room at the start held the batch for the rest of it.
     param([Parameter(Mandatory)][DateTime]$DeadlineUtc, [Parameter(Mandatory)][hashtable]$RequestArgs)
-    $room = ($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds
+    $chain = Get-Module VenueChain
+    # r2 pass 1 (adversary-b78c2e02.json A6): the stopwatch starts BEFORE the room is sampled, so a suspension between the sample and the clock is spent from the allowance too
+    $waitClock = [Diagnostics.Stopwatch]::StartNew()
+    # r3 (adversary-bfb454a9.json A4): -DeadlineUtc is placed ON this stopwatch by ONE joint sample ($script:ClaimRetryClockPair: stopwatch, wall clock, stopwatch, taken again
+    # while the two stopwatch reads lie apart), so a stall inside the sizing is charged once, never on the stopwatch AND in the room. Every end below is a stopwatch end: the
+    # deadline's ($dEnd), the cap's (counted from the clock's start, A6) and the start floor's. $room is what is left as of the sample.
+    $p0 = & $script:ClaimRetryClockPair $waitClock $DeadlineUtc
+    $dEnd = [double]$p0.endOnClock; $room = $dEnd - [double]$p0.now
     if ($room -lt $script:ClaimRetryRequestMinSec) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null
             why = "no claim request was made: $([Math]::Round([Math]::Max(0.0, $room), 2)) s were left before -DeadlineUtc, under the $($script:ClaimRetryRequestMinSec) s a retry's request starts with" }
     }
-    $timeoutSec = [Math]::Min([double]($room - $script:ClaimRetryRequestReserveSec), [double]$script:ClaimRetryRequestMaxSec)
-    $boundWhat = $(if ($timeoutSec -lt $room - $script:ClaimRetryRequestReserveSec) { "the most a retry's request is waited for" } else { "the time left before -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s" })
-    $state = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; result = $null; error = $null; release = $null })
-    $ps = $null; $started = $false; $ended = $false; $decided = $false
+    # r1 adversary A3: the bound is counted on ONE clock started where it is sized, so the worker's setup is spent from it, never granted again after BeginInvoke
+    $waitEndUtc = $DeadlineUtc.AddSeconds(-$script:ClaimRetryRequestReserveSec); $slice = & $chain { $script:VenueUtcWaitSliceSec }
+    $timeoutSec = [Math]::Min([double]($dEnd - $script:ClaimRetryRequestReserveSec), [double]$script:ClaimRetryRequestMaxSec)
+    # r2 pass 1 (adversary-b78c2e02.json A5): the request STARTS only with $script:ClaimRetryRequestMinSec left before -DeadlineUtc, on both clocks, at the launch and at the worker's
+    # own gate (the wait's ends, $waitEndUtc and $timeoutSec, are for the answer)
+    $startEndUtc = $DeadlineUtc.AddSeconds(-$script:ClaimRetryRequestMinSec)
+    $startEndSec = [Math]::Min([double]$timeoutSec, [double]($dEnd - $script:ClaimRetryRequestMinSec))
+    $boundWhat = $(if ($timeoutSec -lt $dEnd - $script:ClaimRetryRequestReserveSec) { "the most a retry's request is waited for" } else { "the time left before -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s" })
+    $state = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; pastEnd = $false; result = $null; error = $null; release = $null })
+    $ps = $null; $started = $false; $ended = $false; $decided = $false; $utcCut = $false; $gaveUp = $false; $endReached = $false
     try {
         $ps = [powershell]::Create()
         [void]$ps.AddScript($script:ClaimRetryRequestWorker.ToString())
-        [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); request = $RequestArgs; lateAfterUtc = $DeadlineUtc; state = $state })
+        # r2 (adversary-061458d7.json A1): the worker's own gate is handed the ABSOLUTE end ($waitEndUtc, never an instant rebuilt from a remainder on a later wall-clock read) and this
+        # wait's STOPWATCH with its end, as Read-VenueFileBytesBounded's worker is (VenueChain: clock, clockEndSec): it sends nothing once EITHER has passed, so a wall clock stepped back
+        # after the launch cannot carry it past the monotonic cap, and a caller suspended before the launch cannot carry it past the absolute end
+        # r2 pass 1 (adversary-b78c2e02.json A5): the gate's ends are the START ends ($startEndUtc, $startEndSec); A4: the wait's ends go over too (answerEndUtcTicks, answerEndSec), so
+        # the worker records under the lock whether it decided past either (pastEnd), whatever the wall clock reads when the caller wakes
+        $workerArg = @{ chainModule = (Join-Path $here 'VenueChain.psm1'); request = $RequestArgs; lateAfterUtc = $DeadlineUtc; state = $state; endUtcTicks = $startEndUtc.Ticks; clock = $waitClock; clockEndSec = [double]$startEndSec
+            answerEndUtcTicks = $waitEndUtc.Ticks; answerEndSec = [double]$timeoutSec }
+        [void]$ps.AddArgument($workerArg)
+        # r1 adversary A1: both ends are read again right before the worker starts (as Invoke-VenueBoundedRead does): a caller descheduled past them during the setup sends no request
+        # r3 (adversary-bfb454a9.json A1): through the joint sample, whose stopwatch read comes AFTER the wall-clock lookup, so a lookup that stalls is spent, never a stale allowance
+        $pl = & $script:ClaimRetryClockPair $waitClock $startEndUtc
+        $leftAtLaunch = [Math]::Min([double]$startEndSec, [double]$pl.endOnClock) - [double]$pl.now
+        if (-not ($leftAtLaunch -gt 0)) {
+            return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null
+                why = "no claim request was made: the $($script:ClaimRetryRequestMinSec) s before -DeadlineUtc a retry's request starts with were reached while its worker was set up" }
+        }
+        # pass 2 A2: and the worker itself sends nothing once either end has passed by its own reads (a caller suspended between this check and the worker's first step); r2 A1: those
+        # ends are the ones handed over above, never rebuilt here
         $async = $ps.BeginInvoke(); $started = $true
-        $ended = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($timeoutSec))
+        # r8 (sol r7 B3): the publication of a cutoff, handed to every joint sample taken while the worker may still reach its gate, so a cutoff one of its tries sees is published
+        # before it tries again (the slice loop's own publication below stays: it covers the stopwatch end, which the sample does not judge)
+        $publishCut = { [Threading.Monitor]::Enter($state.lock); try { if (-not $state.decided) { $state.abandoned = $true } } finally { [Threading.Monitor]::Exit($state.lock) } }
+        # r1 adversary A2: an end reached is the end, no look after it (the base's one WaitOne never looked past its bound either). Which side a grant lands on is decided once, under the
+        # lock below, as before: a grant the worker decided first is the claim loop's (which still refuses one at or after -DeadlineUtc, and cuts or skips its guard), any other it releases itself.
+        while ($true) {
+            # r3 (adversary-bfb454a9.json A1): both ends read as of ONE fresh stopwatch read, taken after the wall-clock lookup ($script:ClaimRetryClockPair)
+            $pw = & $script:ClaimRetryClockPair $waitClock $waitEndUtc $publishCut
+            $utcLeft = [double]$pw.endOnClock - [double]$pw.now
+            $left = [Math]::Min([double]$timeoutSec, [double]$pw.endOnClock) - [double]$pw.now
+            # r4 (adversary-af437ef2.json A2): a cutoff this caller saw is published to the worker AT ONCE, under the lock, before anything else (the answer sample below, the
+            # finally): a worker whose import ends after the cut reads abandoned at its gate, whatever the wall clock reads there after a rollback. It was published only in the finally.
+            # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4 sibling): a worker that had already ENDED when the end was reached is no live worker
+            # ($ended: not counted as abandoned, disposed); its answer is still past the end (the gave-up judgement below), never used
+            # r1 pass 21 (adversary-8b56285d.json A1, blocker): an end REACHED here is final ($endReached): the gave-up judgement below takes it as given up whatever the answer sample
+            # reads after it (a wall clock rolled back between this read and that sample read room again and the grant was taken)
+            if (-not ($left -gt 0)) { $utcCut = -not ($utcLeft -gt 0); $endReached = $true; [Threading.Monitor]::Enter($state.lock); try { if (-not $state.decided) { $state.abandoned = $true } } finally { [Threading.Monitor]::Exit($state.lock) }; $ended = $async.IsCompleted; break }
+            if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $ended = $true; break }
+        }
+        # pass 2 A1: the wait GAVE UP when it ended at an end, or its wake found either end passed (the worker finished, but after the cutoff)
+        # r3 (adversary-bfb454a9.json A1): judged on the joint sample too, so an answer is never taken on a stopwatch read that a stalled wall-clock lookup made stale
+        $pg = & $script:ClaimRetryClockPair $waitClock $waitEndUtc $publishCut
+        $gaveUp = $endReached -or -not $ended -or -not (([Math]::Min([double]$timeoutSec, [double]$pg.endOnClock) - [double]$pg.now) -gt 0)
     } finally {
         if ($started) {
             [Threading.Monitor]::Enter($state.lock)
@@ -905,16 +960,48 @@ function Invoke-ClaimRetryRequest {
         }
         if ($null -ne $ps -and (-not $started -or $ended)) { $ps.Dispose() }
     }
+    # r2 pass 1 (adversary-b78c2e02.json A4): an answer the worker decided past either end of the wait (recorded under the lock) is past it, even when the wall clock reads
+    # earlier again by the time this caller wakes: it is given up on as one seen past the end
+    if ($decided -and $state.pastEnd) { $gaveUp = $true }
     if (-not $decided) {
         return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ANSWER'; broken = @(); claim = $null
-            why = "the claim request did not answer in $([Math]::Round($timeoutSec, 2)) s, $boundWhat; it was given up on, and a claim it may still be granted is released by it, never used" }
+            why = "the claim request did not answer in $([Math]::Round($timeoutSec, 2)) s, $boundWhat$(if ($utcCut) { " (the wall clock reached -DeadlineUtc less $($script:ClaimRetryRequestReserveSec) s first, $([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s in)" }); it was given up on, and a claim it may still be granted is released by it, never used" }
     }
-    if ($state.late) {
-        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @(); claim = $null
-            why = "the claim request was granted at or after -DeadlineUtc; that claim is released ($(if ($state.release) { $state.release } else { 'by the request''s worker' })), never used" }
+    # r2 (adversary-061458d7.json A3): the claim is said to be released only on an answer that leaves no claim of this nonce (Get-ClaimReleaseWording); the worker's own release may
+    # not have answered yet when this is read
+    # r4 pass 2 (adversary-ec774de0.json A3): the worker marks late from abandoned alone, so since the cutoff is published at the cut a worker that then decided NO grant (its gate's
+    # REQUEST_NO_ROOM, a denial, a throw) is late too. Only a real grant is a late GRANT with a release under way; any other late answer falls through to the given-up answer below.
+    if ($state.late -and $null -ne $state.result -and $state.result.granted) {
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @($state.result.broken); claim = $null
+            why = "the claim request was granted at or after -DeadlineUtc, and is never used: $(Get-ClaimReleaseWording ([string]$state.release) 'the request''s worker')" }
+    }
+    # pass 2 A1: the cap and the end are final. A grant the worker decided after the wait gave up (it reached the lock first, or the wake was past an end) is never used: it is let go
+    # here, bounded (Invoke-ClaimRetryRelease: NO_ROOM past -DeadlineUtc, the claim then broken as dead-pid), and the saved refusal follows as for a late grant.
+    # r2 (adversary-061458d7.json A2): and NO answer decided after the wait gave up is used, a denial (LIVE, BUSY, QUEUED) or a throw as much as a grant: each is the typed
+    # REQUEST_NO_ANSWER, so the claim loop ends on the saved refusal and never starts another pass on an answer that came after its bound
+    $seenSec = $waitClock.Elapsed.TotalSeconds
+    # r1 pass 22 (adversary-3fe67d32.json A5): the stale claims an answer broke stay on the given-up refusals below (the answer is not used; what it already did to the claim folder is still logged)
+    $lateBroken = @(if ($null -ne $state.result -and $null -ne $state.result.PSObject.Properties['broken']) { $state.result.broken })
+    if ($gaveUp -and $null -ne $state.result -and $state.result.granted) {
+        $rel = try { [string](Invoke-ClaimRetryRelease $DeadlineUtc ([string]$state.result.claim.nonce)) } catch { "THREW $($_.Exception.Message -replace '\s+', ' ')" }
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = $lateBroken; claim = $null
+            why = "the claim request was granted after its wait had ended ($([Math]::Round($seenSec, 2)) s in, $boundWhat), and is never used: $(Get-ClaimReleaseWording $rel)" }
+    }
+    if ($gaveUp) {
+        $lateWhat = $(if ($null -ne $state.result) { "'$([string]$state.result.state)'" } elseif ($state.error) { "a throw ($($state.error))" } else { 'nothing' })
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ANSWER'; broken = $lateBroken; claim = $null
+            why = "the claim request answered only after its wait had ended ($([Math]::Round($seenSec, 2)) s in, $boundWhat): its answer, $lateWhat, is not used" }
     }
     if ($state.error) { throw $state.error }
     $state.result
+}
+
+function Get-ClaimReleaseWording([string]$Answer, [string]$Pending = '') {
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r2 (adversary-061458d7.json A3): what a refusal says of a claim it let go. Released only on an answer that leaves no claim of this nonce
+    # behind (Release-VenueClaim's RELEASED, NOT_OURS or ABSENT); BUSY, NO_ROOM, NO_ANSWER, NOT_STARTED, a throw or no answer yet leave it naming this process until it exits (dead-pid).
+    if ($Answer -cin @('RELEASED', 'NOT_OURS', 'ABSENT')) { return "that claim is released ($Answer)" }
+    if (-not $Answer -and $Pending) { return "that claim is being released by $Pending, and is NOT known to be released yet: until it is, it names this process and is broken as dead-pid once the process exits" }
+    "that claim is NOT known to be released ($(if ($Answer) { $Answer } else { 'no answer' })): it still names this process, so it is broken as dead-pid once the process exits"
 }
 
 function Close-BatchTicket([string]$Why) {
@@ -982,23 +1069,58 @@ function Invoke-ClaimRetryRelease([DateTime]$DeadlineUtc, [string]$Nonce) {
                 why = "the release of a claim granted on a retry $Why, so nothing more is written into -RunDir (it may be on that share)" } }
         }
     }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): the room and the wait read -DeadlineUtc through VenueChain's Get-VenueUtcLeftSec, and the wait is
+    # sliced (Invoke-ClaimRetryRequest's rule), so a wall-clock step across -DeadlineUtc less the tail ends it within one slice, never the rest of a WaitOne sized at the start.
     $answered = $false; $why = 'ended before it answered'
     try {
-        $sec = [Math]::Min([double](($DeadlineUtc - [DateTime]::UtcNow).TotalSeconds - $script:ClaimRetryRefusalTailSec), [double]$script:ClaimRetryRequestReserveSec)
-        if ($sec -le 0) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; $why = 'had no time left before -DeadlineUtc'; return "NO_ROOM (no time was left before -DeadlineUtc to release it; the claim still names this process, so it is broken as dead-pid once the process exits)" }
+        $chain = Get-Module VenueChain
+        $waitClock = [Diagnostics.Stopwatch]::StartNew(); $waitEndUtc = $DeadlineUtc.AddSeconds(-$script:ClaimRetryRefusalTailSec); $slice = & $chain { $script:VenueUtcWaitSliceSec }   # r1 adversary A3: one clock from here
+        # r3 (adversary-bfb454a9.json A1, A4): both ends are read through ONE joint sample ($script:ClaimRetryClockPair), whose stopwatch read comes after the wall-clock lookup, so a
+        # stalled lookup never leaves a stale positive allowance (a slice started, or an answer taken, past the cap); and -DeadlineUtc is placed on this stopwatch by that sample,
+        # so a stall in the sizing is charged once. $sec is a stopwatch end: the reserve counted from the clock's start, or the deadline less the tail, whichever is first.
+        # r8 (sol r7 B3): a cutoff a try of the sample sees is published to the worker (flags.cancel, its gate) before the sample tries again; before the worker's flags exist
+        # (the room sample below) there is no worker to tell
+        $leftNow = { $p = & $script:ClaimRetryClockPair $waitClock $waitEndUtc { if ($null -ne $relFlags) { $relFlags.cancel = $true } }; [Math]::Min([double]$sec, [double]$p.endOnClock) - [double]$p.now }
+        $p0 = & $script:ClaimRetryClockPair $waitClock $DeadlineUtc
+        $sec = [Math]::Min([double]([double]$p0.endOnClock - $script:ClaimRetryRefusalTailSec), [double]$script:ClaimRetryRequestReserveSec)
+        if ($sec - [double]$p0.now -le 0) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; $why = 'had no time left before -DeadlineUtc'; return "NO_ROOM (no time was left before -DeadlineUtc to release it; the claim still names this process, so it is broken as dead-pid once the process exits)" }
         $ps = $null; $abandoned = $false
         try {
             $ps = [powershell]::Create()
             [void]$ps.AddScript($script:ClaimRetryReleaseWorker.ToString())
-            [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); venue = $Venue; nonce = $Nonce; claimDir = $ClaimDir })
+            # pass 2 A2: the worker's own gate; r2 (adversary-061458d7.json A1): handed the ABSOLUTE end and this wait's stopwatch with its end (Invoke-ClaimRetryRequest's rule)
+            # r2 pass 1 (adversary-b78c2e02.json A3, A4): flags.cancel is set by this caller once it gives the release up (the worker's gate reads it), and flags.late by the worker
+            # when its release answered past either end (this caller then takes no answer)
+            $relFlags = [hashtable]::Synchronized(@{ cancel = $false; late = $false })
+            $workerArg = @{ chainModule = (Join-Path $here 'VenueChain.psm1'); venue = $Venue; nonce = $Nonce; claimDir = $ClaimDir; endUtcTicks = $waitEndUtc.Ticks; clock = $waitClock; clockEndSec = [double]$sec; flags = $relFlags }
+            [void]$ps.AddArgument($workerArg)
+            # r1 adversary A1: both ends read again right before the worker starts: one passed during the setup starts no release (counted, as the no-room exit above)
+            $leftAtLaunch = & $leftNow
+            if (-not ($leftAtLaunch -gt 0)) { & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; $why = 'had no time left before -DeadlineUtc once its worker was set up'; return "NO_ROOM (the time before -DeadlineUtc ran out while the release's worker was set up; the claim still names this process, so it is broken as dead-pid once the process exits)" }
             $async = $ps.BeginInvoke()
-            if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($sec))) {
+            # r1 adversary A2: an end reached is the end (no look after it), and an answer whose wake finds either end passed is not taken: the release is then given up on, as the base's one WaitOne did at its bound
+            $done = $false
+            # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4 sibling): whether the worker had ENDED when the wait stopped ($relSettled); a settled
+            # release whose answer came after an end is not taken (no release: the suppression goes on), but it is no live worker: not counted, not stopped, disposed
+            $relSettled = $false
+            while ($true) {
+                $left = & $leftNow
+                if (-not ($left -gt 0)) { $relSettled = $async.IsCompleted; break }
+                if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $relSettled = $true; $done = ((& $leftNow) -gt 0) -and -not $relFlags.late; break }
+            }
+            if (-not $done -and $relSettled) {
+                $relFlags.cancel = $true
+                $why = "answered only after its wait had ended ($([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s in), so its answer is not taken"
+                return "NO_ANSWER (answered only after its wait had ended, $([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s in; not taken)"
+            }
+            if (-not $done) {
                 # a worker still running is a live thread the host would wait for at exit: counted, asked to stop, never joined or disposed (Dispose() would wait for it)
-                $abandoned = $true
+                $relFlags.cancel = $true; $abandoned = $true
                 & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
                 try { [void]$ps.BeginStop($null, $null) } catch { }
-                $why = "did not answer in $([Math]::Round($sec, 2)) s"
-                return "NO_ANSWER (no answer in $([Math]::Round($sec, 2)) s)"
+                # r1 adversary A5: the wait actually given, not the bound sized at the start
+                $why = "did not answer in $([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s"
+                return "NO_ANSWER (no answer in $([Math]::Round($waitClock.Elapsed.TotalSeconds, 2)) s)"
             }
             # r8 pass 1 (adversary r8 A1): an answer that released nothing (BUSY: the claim is still there and its opens were refused) is no release either; only one that leaves
             # no claim of this nonce behind (Release-VenueClaim's RELEASED, NOT_OURS or ABSENT) keeps the suppression off
@@ -1050,16 +1172,71 @@ $script:ClaimRetryRequestMaxSec = 600
 $script:ClaimRetryGuardGraceSec = 0.5
 # the least of that last second kept for the refusal's own print after the release (Invoke-ClaimRetryRelease waits the reserve at most, and never into this)
 $script:ClaimRetryRefusalTailSec = 0.25
+# VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r3 (adversary-bfb454a9.json A1, A4): ONE joint sample of a wait's stopwatch and an absolute UTC end, for every wait in this file that
+# reads both (Invoke-ClaimRetryRequest, Invoke-ClaimRetryRelease, Invoke-InputGuard). It reads the stopwatch (c1), the wall clock through VenueChain's Get-VenueUtcLeftSec (u),
+# and the stopwatch again (c2), and reads all three again (at most $script:ClaimRetryClockTries times) while c1 and c2 lie more than $script:ClaimRetryClockSkewSec apart: a
+# stall inside the sample (a caller descheduled, a slow lookup) is then not charged at all once one clean sample is had, and at most once otherwise. It returns the end placed
+# on the stopwatch, c1 + u (the wall clock was read at or after c1, so this end is never later than the true one: fail closed by the gap at most), and now = c2, the LAST
+# read, so a remainder min(stopwatch end, endOnClock) - now is never a stale allowance. Get-VenueUtcLeftSec's own fail-closed 0 reads as an end already at c1.
+$script:ClaimRetryClockSkewSec = 0.02
+$script:ClaimRetryClockTries = 4
+$script:ClaimRetryClockPair = {
+    param($Clock, [DateTime]$EndUtc, [scriptblock]$OnCut = $null)
+    # r3 pass 1 (adversary-162134d2.json A1): a CUTOFF any try saw is final: a try whose wall-clock read left u at or under 0 (the end had passed, or the wall clock could not be
+    # read: Get-VenueUtcLeftSec's fail-closed 0) pins the end at its c1 + u, and no later try that reads more room (a UTC rollback after it) can clear it ($cutEnd). Otherwise
+    # the LAST try places the end, so a once-only stall that the re-sample got past is not charged (A4). At least one try is always made (do/while), so a missing tries value
+    # samples once and never leaves the end unset.
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B3 = OPEN 96dd23d2-A4): that cutoff was held only here ($cutEnd) until the sample returned, so while it tried again (its
+    # stopwatch reads lay over the skew apart) a worker whose import ended after a UTC rollback read its gate open and started work after a cutoff its caller had seen. -OnCut
+    # (the caller's publication: abandoned under the request's lock, the release's and the guard's flags.cancel) runs at the FIRST try whose end is certain to have passed at
+    # its own last read ($cutEnd at or before c2: u at or under 0, or an earlier try's c2 + u reached), before any later try's wall-clock read, and once. A try that only
+    # stalled (u above 0) publishes nothing, so a stall the re-sample gets past is still not charged; and when it ran, endOnClock is at or before now, so the caller's own
+    # answer is the same cutoff.
+    $pairChain = Get-Module VenueChain; $c1 = 0.0; $u = 0.0; $c2 = 0.0; $i = 0; $cutEnd = [double]::PositiveInfinity; $cutPublished = $false
+    do {
+        $c1 = [double]$Clock.Elapsed.TotalSeconds
+        $u = [double](& $pairChain { param($e) Get-VenueUtcLeftSec -DeadlineUtc $e } $EndUtc)
+        $c2 = [double]$Clock.Elapsed.TotalSeconds
+        # r3 pass 2 (adversary-3e8539b4.json A1): EVERY try bounds the end, not only one that saw u at or under 0: its wall-clock read lay between c1 and c2, so on an honest
+        # wall clock the end lies in [c1 + u, c2 + u], and no later try may place it past c2 + u (a UTC rollback after this try reads more room). An effective cutoff a
+        # try saw (the release's tail, the request's start floor, the guard's content floor, all derived from this end) is then final too. A once-only stall the re-sample
+        # got past stays uncharged: the stalled try's c2 + u is at or after the true end. A try with u at or under 0 still pins the end at c1 + u.
+        $cutEnd = [Math]::Min($cutEnd, $(if (-not ($u -gt 0)) { $c1 + $u } else { $c2 + $u }))
+        if ($null -ne $OnCut -and -not $cutPublished -and -not ($cutEnd -gt $c2)) { $cutPublished = $true; $null = & $OnCut }
+        $i++
+    } while ($c2 - $c1 -gt $script:ClaimRetryClockSkewSec -and $i -lt $script:ClaimRetryClockTries)
+    [pscustomobject]@{ endOnClock = [Math]::Min($cutEnd, $c1 + $u); now = $c2 }
+}
 # r6: the retry's claim request on its worker (Invoke-ClaimRetryRequest; r7 moved the literal here, its one writer). The hand-off is decided once, under the lock: given up on first, or
 # granted at or after the deadline, the worker releases its own grant.
 $script:ClaimRetryRequestWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
     $S = $A.state; $r = $null; $err = $null
-    try { Import-Module $A.chainModule -Force -DisableNameChecking; $rq = $A.request; $r = Request-VenueClaim @rq } catch { $err = $_.Exception.Message -replace '\s+', ' ' }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 pass 2 A2: no request is sent once the caller's wait end has passed by this worker's own reads, the import included. r2 (adversary-061458d7.json
+    # A1): EITHER end, the absolute one (endUtcTicks) on the wall clock or the caller's stopwatch end (clock, clockEndSec), so neither a backward step nor a stale remainder reopens it
+    try { Import-Module $A.chainModule -Force -DisableNameChecking; $rq = $A.request
+        # r2 pass 1 (adversary-b78c2e02.json A3): and none once the caller has given it up (abandoned): a cutoff the caller saw is final, whatever the wall clock reads here later
+        # r8 pass 17 (adversary-bc5acaca.json A4): the caller's flag is read LAST, after both clocks, so a cutoff the caller published while this gate read its clocks (and a
+        # UTC rollback after it) is still seen; read first, it was a stale false by the time the gate opened
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 162134d2-A3): the same gate is asked AGAIN right before every claim-folder write the request makes (Request-VenueClaim
+        # -BeforeWrite), so a worker descheduled after this gate read its ends open (or given up by its caller meanwhile) creates or breaks no claim after that
+        $gateOpen = { -not (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or $S.abandoned) }.GetNewClosure()
+        $noRoom = [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null; why = 'no claim request was made: its worker started after the wait it was given had ended' }
+        $r = $(if (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or $S.abandoned) { $noRoom } else {
+            $rr = Request-VenueClaim @rq -BeforeWrite $gateOpen
+            # r1 pass 22 (adversary-3fe67d32.json A5): a NOT_STARTED attempt may already have broken a stale claim (or removed stale tickets) before the gate closed: that
+            # evidence is kept on the typed refusal (broken, staleTickets), so the claim loop still logs CLAIM_STALE_BROKEN for it
+            if ($null -ne $rr -and [string]$rr.state -ceq 'NOT_STARTED') { $noRoom.why = 'no claim was written: the wait its worker was given ended (or its caller gave it up) before the claim-folder write'
+                $noRoom.broken = @($rr.broken); if ($null -ne $rr.PSObject.Properties['staleTickets']) { $noRoom | Add-Member -NotePropertyName staleTickets -NotePropertyValue @($rr.staleTickets) -Force }; $noRoom } else { $rr } }) } catch { $err = $_.Exception.Message -replace '\s+', ' ' }
     $late = $false
     [Threading.Monitor]::Enter($S.lock)
-    try { $S.decided = $true; $late = $S.abandoned -or ($null -ne $r -and $r.granted -and [DateTime]::UtcNow -ge $A.lateAfterUtc); $S.late = $late; $S.result = $r; $S.error = $err }
+    # r2 pass 2 (adversary-0ab96572.json A3): ONE wall-clock sample at the decision, read for both the late cutoff and the wait's answer end, so a clock that recovers between two
+    # reads cannot mark the answer late for one and timely for the other
+    try { $decNowTicks = [DateTime]::UtcNow.Ticks
+        $S.decided = $true; $late = $S.abandoned -or ($null -ne $r -and $r.granted -and $decNowTicks -ge $A.lateAfterUtc.ToUniversalTime().Ticks); $S.late = $late; $S.result = $r; $S.error = $err
+        # r2 pass 1 (adversary-b78c2e02.json A4): whether this answer was decided past either end of the caller's wait, read here, at the decision
+        $S.pastEnd = ($A.answerEndUtcTicks -gt 0 -and $decNowTicks -ge $A.answerEndUtcTicks) -or ($null -ne $A.clock -and $null -ne $A.answerEndSec -and $A.clock.Elapsed.TotalSeconds -ge $A.answerEndSec) }
     finally { [Threading.Monitor]::Exit($S.lock) }
     if ($late -and $null -ne $r -and $r.granted) { try { $S.release = [string](Release-VenueClaim -Venue $A.request.Venue -Nonce $r.claim.nonce -ClaimDir $A.request.ClaimDir) } catch { $S.release = "THREW $($_.Exception.Message -replace '\s+', ' ')" } }
 }
@@ -1067,8 +1244,21 @@ $script:ClaimRetryRequestWorker = {
 $script:ClaimRetryReleaseWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
+    # r2 pass 1 (adversary-b78c2e02.json A4): an answer produced past either end is marked where it is produced (the finally below), so a wall clock read earlier again later cannot
+    # make it timely. r2 pass 2 (adversary-0ab96572.json A5): a finally around the whole worker, its import included, so an outcome that THROWS past an end is marked late too (the
+    # caller then takes neither the answer nor the throw: no answer, as at its bound)
+    try {
     Import-Module $A.chainModule -Force -DisableNameChecking
-    Release-VenueClaim -Venue $A.venue -Nonce $A.nonce -ClaimDir $A.claimDir
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 pass 2 A2: nothing is deleted once the caller's wait end has passed by this worker's own reads (the caller then reads no release).
+    # r2 (adversary-061458d7.json A1): either end, the absolute one or the caller's stopwatch end (the request worker's rule)
+    # r2 pass 1 (adversary-b78c2e02.json A3): and nothing once the caller has given it up (flags.cancel)
+    # r8 pass 17 (adversary-bc5acaca.json A4): flags.cancel read LAST, after both clocks (the request worker's rule)
+    if (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or ($null -ne $A.flags -and $A.flags.cancel)) { return 'NOT_STARTED' }
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried b78c2e02-A7): the same gate AGAIN right before the delete itself (Release-VenueClaim -BeforeDelete, after its open and
+    # re-read), so a release whose open or read ran past its cutoff deletes nothing (NOT_STARTED)
+    $gateOpen = { -not (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or ($null -ne $A.flags -and $A.flags.cancel)) }.GetNewClosure()
+    Release-VenueClaim -Venue $A.venue -Nonce $A.nonce -ClaimDir $A.claimDir -BeforeDelete $gateOpen
+    } finally { if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true } }
 }
 $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefusal', 'Wait-GuardReadSeam', 'Set-GuardProgress', 'Get-RunDirOutputRefusal', 'Get-OutputZones', 'Get-PhysicalPath', 'Get-FileIdentity', 'Remove-TrailingSeparator', 'Get-LegSpecRefusal',
     'Test-NothingAtName', 'Get-InputUnresolvedCode',   # r12 (#704 merge): Get-InputOutputRefusal now calls these two (r5b, r6)
@@ -1076,13 +1266,58 @@ $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefu
 $script:GuardWorker = {
     param($A)
     $ErrorActionPreference = 'Stop'
+    # r2 pass 2 (adversary-0ab96572.json A5): the late mark (r2 pass 1 A4) is made in a finally around the whole worker, its imports included, so a guard that THROWS past either
+    # end of the caller's wait is marked late too, and the caller takes the cutoff's SHARE_UNREACHABLE, never that throw's LEG_PLAN_INVALID
+    try {
     Import-Module $A.chainModule -Force -DisableNameChecking
     if ($A.runnerModule) { Import-Module $A.runnerModule -Force }
     if ($A.preflightModule) { Import-Module $A.preflightModule -DisableNameChecking }   # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg's refusals (Get-LegSpecRefusal, -LegPlan only)
     foreach ($k in $A.vars.Keys) { Set-Variable -Name $k -Value $A.vars[$k] -Scope Global }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 pass 2 A2: a guard whose deadline end (set only for a budget cut to -DeadlineUtc) passed before this worker's first read reads nothing.
+    # r2 (adversary-061458d7.json A1): either end, the absolute one (endUtcTicks) or the caller's stopwatch end (clock, clockEndSec), the request worker's rule
+    # r2 pass 1 (adversary-b78c2e02.json A3): and none once the caller has given the guard up (flags.cancel)
+    # r8 pass 17 (adversary-bc5acaca.json A4): flags.cancel read LAST, after both clocks (the request worker's rule)
+    if (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or ($null -ne $A.flags -and $A.flags.cancel)) {
+        return [pscustomobject]@{ hit =[pscustomobject]@{ kind = 'content'; item = 0; code = 'SHARE_UNREACHABLE'; locationUnknown = $true; noAnswer = $true; readAbandoned = $false
+            why = 'the guard''s reads were not started: its deadline end passed before its worker began; an input whose location is unknown is refused, and nothing more is written into -RunDir; no leg runs on it' }; abandoned = 0 }
+    }
+    # r2 (adversary-d3930a4c.json A3): a budget cut to -DeadlineUtc (.endUtc) bounds the content reads on the wall clock too. Every content check measures the room left as
+    # sec less the budget's stopwatch (Get-InputContentRefusal: each spec and build read's start, the spec's bound, the manifest share and its end), so this worker's copy of the
+    # budget has sec cut, ONCE as the worker starts, to the stopwatch's elapsed plus what is then left before endUtc (never longer than its own sec). A worker that begins with
+    # under $GuardReadMinSec left before endUtc starts no content read (the typed no-room refusal). r2 pass 1 (adversary-b78c2e02.json A1): a plain number, never a property
+    # re-read on the wall clock: a room that fell between a read's start check and its bound turned the bound negative (a read's default allowance) or under its floor. After the
+    # cut the room is the budget's stopwatch alone, as before; a later wall-clock step is the caller's wait's (it ends at endUtc + 0.5 s). The caller's budget is not changed.
+    $gbIn = Get-Variable -Name guardBudget -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $gbIn -and $null -ne $gbIn.PSObject.Properties['endUtc'] -and $gbIn.endUtc -is [datetime]) {
+        $gbW = [pscustomobject]@{}
+        foreach ($p in $gbIn.PSObject.Properties) { if ($p.Name -cne 'sec') { $gbW | Add-Member -NotePropertyName $p.Name -NotePropertyValue $p.Value } }
+        # r3 (adversary-bfb454a9.json A4): the stopwatch and the wall clock are sampled jointly (the caller's $script:ClaimRetryClockPair rule, its skew and tries handed over in
+        # vars): stopwatch, wall clock, stopwatch, read again while the two stopwatch reads lie apart, so a stall between the two reads is not charged twice (on the stopwatch
+        # AND in the UTC remainder); the end is placed from the FIRST stopwatch read (fail closed by the gap at most)
+        $cutTries = 0; $cutSkew = $(if ($null -ne $ClaimRetryClockSkewSec) { [double]$ClaimRetryClockSkewSec } else { 0.0 }); $cutMax = $(if ($null -ne $ClaimRetryClockTries) { [int]$ClaimRetryClockTries } else { 1 })
+        # r3 pass 1 (adversary-162134d2.json A1): a CUTOFF any try saw (the UTC end at or past its read) is final ($cutPinned), whatever a later try reads after a UTC rollback;
+        # otherwise the LAST try places the cut, so a once-only stall the re-sample got past is not charged (A4)
+        $cutPinned = [double]::PositiveInfinity; $cutSec = 0.0
+        do { $cutC1 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutNow = [DateTime]::UtcNow; $cutC2 = [double]$gbIn.clock.Elapsed.TotalSeconds; $cutTries++
+            # r3 pass 2 (adversary-3e8539b4.json A1): every try bounds the cut at its c2 + u (the helper's rule), so a content floor a try saw crossed stays crossed
+            $cutU = ($gbIn.endUtc.ToUniversalTime() - $cutNow).TotalSeconds; $cutSec = $cutC1 + $cutU; $cutPinned = [Math]::Min($cutPinned, $(if (-not ($cutU -gt 0)) { $cutSec } else { $cutC2 + $cutU })) } while ($cutC2 - $cutC1 -gt $cutSkew -and $cutTries -lt $cutMax)
+        $cutSec = [Math]::Min($cutPinned, $cutSec)
+        $gbW | Add-Member -NotePropertyName sec -NotePropertyValue ([Math]::Min([double]$gbIn.sec, [double]$cutSec))
+        Set-Variable -Name guardBudget -Value $gbW -Scope Global
+        # r3 pass 2 (adversary-3e8539b4.json A2): a cut that leaves the budget already spent (its UTC end passed between the worker's gate and this cut) starts no read at all,
+        # the location pass included: the gate's typed refusal (every location unknown, nothing more written into -RunDir), with noRoom, as the no-room content refusal has
+        if (-not ([double]$gbW.sec - [double]$gbIn.clock.Elapsed.TotalSeconds -gt 0)) {
+            return [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'content'; item = 0; code = 'SHARE_UNREACHABLE'; locationUnknown = $true; noAnswer = $true; readAbandoned = $false; noRoom = $true
+                why = 'the guard''s reads were not started: its budget''s UTC end had passed by the time its worker cut the budget to it; an input whose location is unknown is refused, and nothing more is written into -RunDir; no leg runs on it' }; abandoned = 0 }
+        }
+    }
     $hit = Get-InputOutputRefusal
     # the share reads this worker itself gave up on: the caller adds them to its own count, so Complete-VenueProcess still exits at once
     [pscustomobject]@{ hit = $hit; abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) }
+    } finally {
+        # r2 pass 1 (adversary-b78c2e02.json A4): a guard that ended past either end of the caller's wait says so here, when it ended (flags.late); the caller then takes no answer
+        if ($null -ne $A.flags -and (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec))) { $A.flags.late = $true }
+    }
 }
 
 function Invoke-InputGuard {
@@ -1093,27 +1328,96 @@ function Invoke-InputGuard {
     $gb = $script:guardBudget
     if ($null -eq $gb) { return Get-InputOutputRefusal }
     $script:lastGuardSeam = $gb.seam
-    $left = $gb.sec - $gb.clock.Elapsed.TotalSeconds
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r1 adversary A3: a deadline-ended wait spends the worker's setup from $bound too; r2 pass 1 (adversary-b78c2e02.json A6): its clock
+    # starts BEFORE the budget is sampled, so nothing between the sample and the clock is granted again
+    $boundClock = [Diagnostics.Stopwatch]::StartNew()
+    # r3 (adversary-bfb454a9.json A4): the budget's stopwatch is read between two reads of $boundClock, again while those lie more than $script:ClaimRetryClockSkewSec apart (the
+    # $script:ClaimRetryClockPair rule), and $bound is placed on $boundClock from the FIRST of them ($boundAt): a stall before the budget's read is then charged once (in $left),
+    # never again on $boundClock as well (a 4 s budget gave up at 3.5 s after a 1 s stall there)
+    $boundTries = 0; $boundSkew = $(if ($null -ne $script:ClaimRetryClockSkewSec) { [double]$script:ClaimRetryClockSkewSec } else { 0.0 }); $boundMax = $(if ($null -ne $script:ClaimRetryClockTries) { [int]$script:ClaimRetryClockTries } else { 1 })
+    # r3 pass 1 (adversary-162134d2.json A1, A4): both clocks here are stopwatches (monotonic, never rolled back), so a budget one try saw spent stays spent on every later try
+    # by itself; the LAST try places the budget's end on $boundClock ($boundEnd), so a once-only stall the re-sample got past is not charged, and $left is read as of that try
+    $boundEnd = 0.0
+    do { $boundAt = [double]$boundClock.Elapsed.TotalSeconds; $boundEnd = $boundAt + ($gb.sec - $gb.clock.Elapsed.TotalSeconds); $boundAt2 = [double]$boundClock.Elapsed.TotalSeconds; $boundTries++ } while ($boundAt2 - $boundAt -gt $boundSkew -and $boundTries -lt $boundMax)
+    $left = $boundEnd - $boundAt
     # no room to read in (a short lease, no leg can start on it): the location checks still run, for the write suppression, inside 2 s (r4 adversary pass 2 A1: not 10, which ran
     # far past such a room); the content check then refuses with $gb.code before any content read. A location check still running then fails closed, typed $gb.code.
     $noRoom = $left -lt $script:GuardReadMinSec
-    $bound = $(if ($noRoom) { 2 } else { $left + 0.5 })
-    $prog = [hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })
+    $bound = $boundAt + $(if ($noRoom) { 2 } else { $left + 0.5 })
+    $guardFlags = [hashtable]::Synchronized(@{ cancel = $false; late = $false })   # r2 pass 1 (adversary-b78c2e02.json A3, A4): the release's flags, for the guard's worker
+    $prog =[hashtable]::Synchronized(@{ locationsDone = $false; item = 0; at = 'the start of the guard'; steps = [Collections.ArrayList]::Synchronized([Collections.ArrayList]::new()) })
     $vars = @{ guardedInputs = $script:guardedInputs; guardBudget = $gb; guardProgress = $prog; GuardReadMinSec = $script:GuardReadMinSec; guardDelaySeam = $script:guardDelaySeam; legPlanMode = $legPlanMode; AgentShare = $AgentShare
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
-        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
+        ClaimRetryClockSkewSec = $script:ClaimRetryClockSkewSec; ClaimRetryClockTries = $script:ClaimRetryClockTries }   # r3 (adversary-bfb454a9.json A4): the worker's budget cut samples by the same rule
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
         foreach ($n in $script:GuardWorkerFunctions) { $iss.Commands.Add([Management.Automation.Runspaces.SessionStateFunctionEntry]::new($n, (Get-Item -LiteralPath "function:$n").Definition)) }
         $ps = [powershell]::Create($iss)
         [void]$ps.AddScript($script:GuardWorker.ToString())
-        [void]$ps.AddArgument(@{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars })
+        $guardArg = @{ chainModule = (Join-Path $here 'VenueChain.psm1'); runnerModule = $(if ($legPlanMode) { Join-Path $here 'DualVenueRunner.psm1' } else { '' }); preflightModule = $(if ($legPlanMode) { Join-Path $here 'VenueLegSpecPreflight.psm1' } else { '' }); vars = $vars; endUtcTicks = 0L; clock = $null; clockEndSec = 0.0; flags = $guardFlags }
+        [void]$ps.AddArgument($guardArg)
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 (#1000 r4 class sweep of pass-6 A5): a budget cut to the run's deadline (a claim granted on a retry) carries that end as an instant
+        # (.endUtc), and the wait is sliced as Invoke-ClaimRetryRequest's: $bound re-read on $boundClock (A3: started where it was sized) and endUtc + 0.5 s through Get-VenueUtcLeftSec
+        # before every slice, so a wall-clock step across it ends the guard within one slice. A budget with no such end (a fixed claim TTL, the gate's 30 s, the lease's room) waits as before.
+        $gbEnd = $(if ($null -ne $gb.PSObject.Properties['endUtc'] -and $gb.endUtc -is [datetime]) { $gb.endUtc.AddSeconds(0.5) } else { $null })
+        $chain = Get-Module VenueChain
+        # r3 (adversary-bfb454a9.json A1): both ends read as of ONE stopwatch read taken after the wall-clock lookup ($script:ClaimRetryClockPair), so a stalled lookup never leaves
+        # a stale allowance: no slice started, and no answer acted on, past $bound or endUtc + 0.5 s
+        # r8 (sol r7 B3): a cutoff a try of the sample sees is published to the worker (flags.cancel, its gate) before the sample tries again
+        $leftNow = { $p = & $script:ClaimRetryClockPair $boundClock $gbEnd { $guardFlags.cancel = $true }; [Math]::Min([double]$bound, [double]$p.endOnClock) - [double]$p.now }
+        # r1 adversary A1: that end is read again right before the worker starts: one passed during the setup starts no read (fail closed: every location unknown, nothing more into -RunDir)
+        if ($null -ne $gbEnd -and -not ((& $leftNow) -gt 0)) {
+            return [pscustomobject]@{ kind = 'content'; item = 0; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $true; noAnswer = $true; readAbandoned = $false
+                why = "the guard's reads were not started: the run's deadline end of $($gb.what) passed while its worker was set up; an input whose location is unknown is refused, and nothing more is written into -RunDir; no leg runs on it" }
+        }
+        # pass 2 A2: and the worker starts no read once that end has passed by its own reads (a caller suspended between this check and the worker's first step). r2 (adversary-061458d7.json
+        # A1): it is handed that ABSOLUTE end and this wait's stopwatch with its end, never an instant rebuilt from a remainder (Invoke-ClaimRetryRequest's rule)
+        if ($null -ne $gbEnd) { $guardArg.endUtcTicks = $gbEnd.ToUniversalTime().Ticks; $guardArg.clock = $boundClock; $guardArg.clockEndSec = [double]$bound }
         $async = $ps.BeginInvoke()
-        if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound))) {
-            $abandoned = $true
+        $done = $false
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4): whether the worker had ENDED when this wait stopped ($settled: its handle signalled, or it
+        # was complete when an end was reached). A settled worker whose answer is late is not used, but it is no live worker: never counted as abandoned, stopped or left
+        # undisposed, and never typed as a read still running
+        $settled = $false
+        if ($null -eq $gbEnd) { $done = $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($bound - $boundAt)); $settled = $done -or $async.IsCompleted }   # r3: the same relative wait as before ($bound is now placed at $boundAt)
+        else {
+            # r1 adversary A2: an end reached is the end (no look after it), and an answer whose wake finds either end passed is not acted on (given up on, as at the bound)
+            $slice = & $chain { $script:VenueUtcWaitSliceSec }
+            while ($true) {
+                $left = & $leftNow
+                if (-not ($left -gt 0)) { $settled = $async.IsCompleted; break }
+                if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $slice)))) { $settled = $true; $done = ((& $leftNow) -gt 0) -and -not $guardFlags.late; break }
+            }
+        }
+        if (-not $done -and $settled) {
+            # r1 (A4): the answer came after an end: refused as the cutoff's SHARE_UNREACHABLE, as before, but no read is running, so nothing is counted for it (the reads the
+            # worker itself gave up on still are), and a location is unknown only when the worker had not verified every location
+            $guardFlags.cancel = $true
+            $lateOut = try { @($ps.EndInvoke($async)) } catch { @() }
+            $n = $(if ($lateOut.Count -gt 0 -and $null -ne $lateOut[-1].PSObject.Properties['abandoned']) { [int]$lateOut[-1].abandoned } else { 0 })
+            if ($n -gt 0) { & (Get-Module VenueChain) { param($k) $script:VenueAbandonedReads += $k } $n }
+            # r1 pass 21 (adversary-8b56285d.json A3): the late answer is not used, but what it says of the shares is kept: a read the worker itself gave up on ($n, still running),
+            # or a hit of its own whose location is unknown (an unresolved location, a nested read given up on), leaves every location unknown and the write suppression on,
+            # exactly as the abandon branch below does; and a read given up on inside it is a read given up on (readAbandoned)
+            $lateHit = $(if ($lateOut.Count -gt 0 -and $null -ne $lateOut[-1].PSObject.Properties['hit']) { $lateOut[-1].hit } else { $null })
+            $lateHitUnknown = $null -ne $lateHit -and $null -ne $lateHit.PSObject.Properties['locationUnknown'] -and [bool]$lateHit.locationUnknown
+            $lateHitAbandoned = $null -ne $lateHit -and $null -ne $lateHit.PSObject.Properties['readAbandoned'] -and [bool]$lateHit.readAbandoned
+            $unknown = (-not $prog.locationsDone) -or ($n -gt 0) -or $lateHitUnknown
+            # and a late hit that turns the write suppression on by its kind (an alias, an output not inspected, an input that no longer resolves) is returned as it is: a
+            # refusal either way, and its kind keeps every write out of -RunDir (the typed SHARE_UNREACHABLE would have dropped that)
+            # r1 pass 22 (adversary-3fe67d32.json A3, blocker): a guard answered only after its end RAN OUT OF ROOM on the inputs' share, so its refusal carries noRoom: the
+            # refusal and the summary then write nothing more into -RunDir and probe no share unbounded (Stop-InputIsOutput, the claim loop's suppression), as the abandon
+            # branch's unknown location did before r1, and as a late hit's own noRoom said (it was dropped)
+            if ($null -ne $lateHit -and (Test-SuppressingHit $lateHit)) { $lateHit.why = "$($lateHit.why) (this answer came only after the end of $($gb.what); it is kept for the write suppression its kind carries)"; $lateHit | Add-Member -NotePropertyName noRoom -NotePropertyValue $true -Force; return $lateHit }
+            return [pscustomobject]@{ kind = 'content'; item = [int]$prog.item; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $unknown; noAnswer = (-not $prog.answeredFailure); readAbandoned = ($n -gt 0) -or $lateHitAbandoned; noRoom = $true
+                why = "the guard's reads ended only after the end of $($gb.what) (at $($prog.at), $([Math]::Round($gb.clock.Elapsed.TotalSeconds, 1)) s in), so their answer is not used$(if ($unknown) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })$(if ($prog.answeredFailure) { "; an input had already answered with a failure: $($prog.answeredFailure)" }); no leg runs on it [$(Get-GuardTimingText $prog $gb (($n -gt 0) -or $lateHitAbandoned))]" }
+        }
+        if (-not $done) {
+            $guardFlags.cancel = $true; $abandoned = $true
             & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
             try { [void]$ps.BeginStop($null, $null) } catch { }
             # r3 (adversary r3 A2): a pass that had already been answered with a failure is that failure, refused on this poll as ever, not a read to try again: noAnswer stays off
@@ -1372,7 +1676,8 @@ function New-GuardBudget([double]$Sec, [string]$What, [string]$Code, [bool]$Cont
     # r4: ONE absolute deadline for every read of the guard (Invoke-InputGuard bounds them all by it). $Seam names the guard for -GuardReadDelay (claim | gate | open).
     # r5 (key3 r4 B1, Dot 6457724432): $ArtifactsOff: the specs and the manifests are re-read but no cached artifact is hashed -- a batch that holds no claim reads nothing more than
     # master's wait did from the venue's share; the artifacts are hashed again once the claim is held.
-    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1: endUtc, the budget's end as an instant when it was cut to -DeadlineUtc (set by the claim loop on a retry's grant; Invoke-InputGuard's wait ends there too)
+    [pscustomobject]@{ clock = [Diagnostics.Stopwatch]::StartNew(); sec = $Sec; what = $What; code = $Code; contentOff = $ContentOff; seam = $Seam; artifactsOff = $ArtifactsOff; endUtc = $null }
 }
 
 function Get-InputContentRefusal {
@@ -1384,11 +1689,29 @@ function Get-InputContentRefusal {
     # each spec and compares its bytes with the ones the export-budget preflight judged (specSha256); the scalar forms read nothing else here (their one build is read by the leg job)
     # r3 adversary A2: the open still held in the agent's gate is guarded for locations only; its content is checked once the result is in hand, inside the lease's room
     if ($null -ne $script:guardBudget -and $script:guardBudget.contentOff) { return $null }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r4 (adversary-af437ef2.json A1): a budget cut to the run's deadline carries its UTC content end (.endUtc). The worker's one-time cut
+    # placed that end on the budget's stopwatch, but a forward wall-clock step AFTER the cut still let a spec or build read START past the content end (and its answer was taken
+    # inside the caller's 0.5 s grace). The room each content read starts with, and is bounded by, is now the LESSER of the stopwatch remainder and what the wall clock leaves
+    # before .endUtc (the stopwatch read first, so a stall between the two reads only shortens the room): a step past the end is no room (the typed refusal, no read started); a
+    # step back never lengthens the stopwatch's room. A budget with no .endUtc (a fixed claim TTL, the gate's 30 s, the lease's room) keeps the stopwatch alone.
+    $contentEndUtc = $(if ($null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $script:guardBudget.endUtc.ToUniversalTime() } else { $null })
+    # r5 (hosted CI on da2db047, heavy 1/23): the stopwatch remainder keeps its pinned spelling; the UTC content end is applied to it as a second, separate cap
+    # r6 (adversary-72ee3e2d.json A3): the stopwatch was sampled BEFORE the wall-clock lookup and its remainder used as it was, so a stall between the two reads left the room
+    # stale (a 1 s pause there read 2.5 s with 1.5 s left, and a read started under the 2 s floor). Both ends are now placed on the stopwatch (the UTC end at the stopwatch sample
+    # taken before the lookup plus the UTC remainder: never later than the true end) and the room is what is left of the nearer end at a stopwatch sample taken AFTER the lookup.
+    # .at is that last sample, the instant the room is true at (the spec read is charged the time since it).
+    $contentRoomAt = {
+        $r = [double]($script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds)
+        $endSec = [double]$script:guardBudget.sec
+        if ($null -ne $contentEndUtc) { $endSec = [Math]::Min([double]$endSec, ([double]$script:guardBudget.sec - $r) + [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }
+        $at = [double]$script:guardBudget.clock.Elapsed.TotalSeconds
+        [pscustomobject]@{ room = [double]($endSec - $at); at = $at } }
+    $contentRoom = { (& $contentRoomAt).room }
     foreach ($g in $script:guardedInputs) {
         if (-not $legPlanMode -and $g.kind -cne 'spec') { continue }
         # r4 adversary A1 (pass 1), A2 (pass 2): under 2 s left of the budget no content read STARTS, checked before EACH spec and build read (a spec read comes before the builds,
         # and an earlier read can use up the room): the typed refusal is at once, never after a read that spends the leg reserve
-        if (($g.kind -ceq 'spec' -or $g.kind -ceq 'build') -and $null -ne $script:guardBudget -and ($script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec) {
+        if (($g.kind -ceq 'spec' -or $g.kind -ceq 'build') -and $null -ne $script:guardBudget -and -not ((& $contentRoom) -ge $script:GuardReadMinSec)) {
             # r20 (hosted CI on 41f4ffd9, test_r3_a_leg_still_running_at_lease_end_is_killed_as_a_whole_tree_and_uncounted): on master the scalar forms (-LegSpec, -LegSet) read no spec
             # here, so a lease whose room after the open held the leg and no re-read still ran the leg. That stays so: the scalar form SKIPS a spec re-read it has no room for (it
             # is not refused), and the bytes the leg runs are still bound to the judged ones by the leg's own -ExpectSpecSha256 (DVE_LEG_SPEC_CHANGED). The plan form keeps r4's refusal.
@@ -1399,23 +1722,68 @@ function Get-InputContentRefusal {
         }
         Set-GuardProgress $g "the $($g.kind) input $($g.path)" 'content'
         if ($g.kind -ceq 'spec') {
-            Wait-GuardReadSeam 'spec'
             # r19 (sol r18 B1, B2): the spec's bytes, read within what is left of the guard's budget, must be the bytes the export-budget preflight judged. A change is the typed
             # SPEC_CHANGED_AFTER_PREFLIGHT before the lease opens (the claim guard) and before any leg runs (the open guard); a read with no answer in the budget is SHARE_UNREACHABLE
             # (no answer: a claim-wait pass is read again next poll), as a manifest read is.
-            $specBound = $(if ($null -ne $script:guardBudget) { $script:guardBudget.sec - $script:guardBudget.clock.Elapsed.TotalSeconds } else { Get-SpecReadBoundSec })
-            $noAnswerHit = [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
+            # r5 pass 12 (adversary-4ee212ab.json A2): the stopwatch instant the read is sized at, sampled BEFORE the room (so the time charged to the read below is never less
+            # than what really passed since the room was read)
+            # r6 (adversary-72ee3e2d.json A3): the room and the instant it is true at come from ONE joint sample ($contentRoomAt: the stopwatch read after the wall-clock lookup)
+            $specSizedSec = 0.0; $specBound = $null
+            if ($null -ne $script:guardBudget) { $sz = & $contentRoomAt; $specSizedSec = [double]$sz.at; $specBound = [double]$sz.room } else { $specBound = Get-SpecReadBoundSec }   # r4 A1: the lesser of the stopwatch and the UTC content end
+            # r4 pass 2 (adversary-ec774de0.json A2): the 2 s floor is checked again HERE, where the read is sized (after the progress step, which can take the room the
+            # check above saw): a read is never started with less, with the same answer as the check above (the scalar form skips it only at the open guard)
+            if ($null -ne $script:guardBudget -and -not ($specBound -ge $script:GuardReadMinSec)) {
+                if (-not $legPlanMode -and [string]$script:guardBudget.seam -ceq 'open') { continue }
+                return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to re-read the $($g.kind) input $($g.path); no leg runs on it" }
+            }
+            # r5 (hosted CI on da2db047, heavy 5/23): the -GuardReadDelay 'spec' offline seam is the READ's own duration (as the identity and existence seams sleep inside their
+            # bounded native walk), so it runs once the read is sized, never between the floor check and the sizing: there it read as room taken before the read and refused a
+            # read sized with room. Production passes no seam and this returns at once; the progress step is still re-checked by the sizing check above.
+            Wait-GuardReadSeam 'spec'
+            # r5 pass 12 (adversary-4ee212ab.json A2): the read's own clock starts only at the call below, so it is handed what is LEFT of the allowance sized above (the time
+            # since $specSizedSec, the seam's simulated duration or a real suspension, comes out of it), never the whole allowance again: the read ends where the sizing put its
+            # end, and a spent remainder goes over as it is (Get-LegSpecRefusal and Read-SpecBytesWithin read a bound under 0 as no time, never as a default; r4 A3)
+            # r6 (adversary-72ee3e2d.json A2): the reader's own clock starts at its entry, so an answer it returns can lie past the end sized here (a stall between this line
+            # and its clock start is not charged to it). The end the sizing fixed ($specEndSec on the guard's stopwatch, and the budget's UTC content end) is checked again once
+            # the read returns: an answer after either end is not taken (the typed no-room refusal, as a read that never started; nothing is read again on it)
+            $specEndSec = $(if ($null -ne $script:guardBudget) { [double]$specSizedSec + [double]$specBound } else { [double]::PositiveInfinity })
+            if ($null -ne $script:guardBudget) { $specBound = [double]$specBound - ([double]$script:guardBudget.clock.Elapsed.TotalSeconds - $specSizedSec) }
+            # r6 pass 15 (adversary-590381e3.json A2): the wall clock is looked up FIRST and the stopwatch sampled after it, so a stall before the lookup is on the stopwatch sample
+            $specLate = {
+                if ($null -eq $script:guardBudget) { return $false }
+                $uLeft = $(if ($null -ne $contentEndUtc) { [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds } else { [double]::PositiveInfinity })
+                $eNow = [double]$script:guardBudget.clock.Elapsed.TotalSeconds
+                ($uLeft -le 0.0) -or ($eNow -gt $specEndSec) }
+            # r6 pass 15 (adversary-590381e3.json A4): the native reader floors its bound to whole milliseconds and starts nothing at 0 ms, so a bound under 1 ms is spent too
+            # (whole milliseconds >= 1 exactly when bound * 1000 >= 1; NaN compares false, so it is spent too; the guard rounds no room, r7 sol r6 B1)
+            $specSpent = { ($null -ne $script:guardBudget) -and -not (([double]$specBound * 1000.0) -ge 1.0) }
+            $lateHit = $(if ($null -ne $script:guardBudget) { [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the leg spec $($g.path) had no time left of what $($script:guardBudget.what) sized for its read, or answered after that end, so no answer is taken; no leg runs on it" } })
+            $noAnswerHit =[pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; noAnswer = $true; readAbandoned = $true; locationUnknown = $true; why = "the leg spec $($g.path) did not answer within $([Math]::Round([Math]::Max(0.0, $specBound), 2)) s of the guard's budget, so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" }
             if ($legPlanMode) {
                 # r20 (hosted CI on 41f4ffd9, test_r12_a2b_a_leg_spec_the_leg_would_throw_on_after_the_wait_is_refused_before_the_lease): master's typed refusals come FIRST, so a spec
                 # changed in the wait into one the leg would throw on is LEG_SPEC_INVALID (or BAD_BACKEND) as on master; only a spec that is still runnable but is not the judged bytes
                 # is SPEC_CHANGED_AFTER_PREFLIGHT. Both come from ONE bounded read (Get-LegSpecRefusal answers '' with the sha256 of the bytes it judged), so no second read can differ.
                 $sr = @(Get-LegSpecRefusal $g.path $g.backend $specBound)
-                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { return $noAnswerHit }
+                # r6 pass 14 (adversary-c70bb815.json A4): a bound spent before the read (at or under 0) starts nothing (the native reader answers TIMEOUT before any task), so it
+                # is the typed no-room refusal, never a read given up on with its location unknown
+                # r8 (sol r7 B1 = OPEN 96dd23d2-A3): and so is a POSITIVE bound whose UTC content end passed before the reader's entry: the reader says it launched nothing
+                # (NOT_LAUNCHED), which the relative bound alone could not show
+                # r8 pass 17 (adversary-bc5acaca.json A5): and so is a read whose task SETTLED before the caller looked (an answer after the end, nothing left running)
+                # r8 pass 18 (adversary-27b57bac.json A1): only under a guard budget (the one place $lateHit exists); an inline re-check with no budget keeps its typed
+                # timeout refusal (a $null $lateHit returned here read as a clean pass)
+                if ([string]$sr[0] -ceq 'SPEC_READ_TIMEOUT') { if ((& $specSpent) -or ($null -ne $lateHit -and $sr.Count -gt 3 -and [string]$sr[3] -cin @('NOT_LAUNCHED', 'SETTLED'))) { return $lateHit }; return $noAnswerHit }
+                if (& $specLate) { return $lateHit }   # r6 A2: an answer after the sized end is not taken, whatever it says
                 if ($sr[0]) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = [string]$sr[0]; why = [string]$sr[1] } }
                 if ($g.specSha256 -and [string]$sr[2] -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $($sr[2]), judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
             } elseif ($g.specSha256) {
                 $specRead = Read-SpecBytesWithin $g.path $specBound
-                if ($specRead.state -ceq 'TIMEOUT') { return $noAnswerHit }
+                # r6 pass 14 A4: a spent bound started nothing: no room (skipped at the open guard, as below), never a read given up on
+                # r8 (sol r7 B1): nor did a read the reader never launched (the UTC content end passed before its entry), whatever the relative bound read
+                # r8 pass 18 (adversary-27b57bac.json A1): the launch / settled typing only under a guard budget; with none, a TIMEOUT stays the typed no-answer refusal
+                if ($specRead.state -ceq 'TIMEOUT') { if ((& $specSpent) -or ($null -ne $lateHit -and ($specRead.launched -eq $false -or $specRead.settled -eq $true))) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }; return $noAnswerHit }
+                # r6 A2: an answer after the sized end is not taken; at the open guard the scalar form skips it as it skips a read it had no room for (the leg's own
+                # -ExpectSpecSha256 still binds the bytes it runs)
+                if (& $specLate) { if ([string]$script:guardBudget.seam -ceq 'open') { continue }; return $lateHit }
                 if ($specRead.state -cne 'OK') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_READ_FAILED'; why = "the leg spec $($g.path) could not be read again after the preflight ($($specRead.error -replace '\s+', ' ')), so its bytes cannot be compared with the ones the export budget judged; no leg runs on it" } }
                 $nowSha = Get-BytesSha256 $specRead.bytes
                 if ($nowSha -cne [string]$g.specSha256) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SPEC_CHANGED_AFTER_PREFLIGHT'; why = "the leg spec $($g.path) changed after the export budget preflight judged it (sha256 $nowSha, judged $($g.specSha256)); no lease is spent on bytes the budget did not judge" } }
@@ -1443,7 +1811,12 @@ function Get-InputContentRefusal {
             # the two reads (NTP, a VM resume) read as the share spent and a healthy build ended SHARE_UNREACHABLE (noAnswer false: no retry) with most of the guard left. No wall-clock read
             # sits between the two monotonic clocks now.
             $shareClock0 = $null; $shareEndSec = 0.0
-            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, $script:guardBudget.sec - $shareAtSec); $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share) }
+            # r4 (adversary-af437ef2.json A1): the share is the lesser of the stopwatch remainder at $shareAtSec and the UTC content end, so a step past that end is no room. r5 (hosted
+            # CI on da2db047, heavy 5/23): the r26 pinned form `$share = Min(<cap>, <budget> - <one sample>)` stays as it is and the UTC end caps it in a separate statement
+            if ($null -ne $script:guardBudget) { $shareAtSec = $script:guardBudget.clock.Elapsed.TotalSeconds; $share = [Math]::Min(330.0, $script:guardBudget.sec - $shareAtSec); if ($null -ne $contentEndUtc) { $share = [Math]::Min([double]$share, [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds) }; $shareClock0 = $script:guardBudget.clock; $shareEndSec = $shareAtSec + [Math]::Max(0.0, $share)
+                # r6 (adversary-72ee3e2d.json A3): the share's end is placed from the sample before the wall-clock lookup (never later than the true end), and the share the floor
+                # below checks and the read is handed is what is left of that end at a stopwatch sample taken AFTER the lookup: a stall between the two is charged, never room
+                $share = [double]$shareEndSec - [double]$script:guardBudget.clock.Elapsed.TotalSeconds }
             if ($share -lt $script:GuardReadMinSec) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "no time is left in $($script:guardBudget.what) to read and hash the staged build for $short; no leg runs on it" } }
             # r5 (key3 r4 B1): no artifact hash while no claim is held (a budget with artifactsOff); the manifest itself is still re-read and compared
             $verifyArtifacts = -not ($null -ne $script:guardBudget -and $script:guardBudget.artifactsOff)
@@ -1459,6 +1832,12 @@ function Get-InputContentRefusal {
             # is a no-room hit like the two above (noRoom: its refusal reads no input again). The share's own remainder, measured from before the call, never the budget's (pass 2 A1: the
             # share is capped at 330 s, so a 1000 s budget still had 671 s when the share ran out). An artifact read that ERRORED with room left stays an answered failure.
             $noRoomHash = (-not $gaveUp) -and [bool]$st.artifactsUnhashed -and ($share - $shareClock.Elapsed.TotalSeconds) -lt $script:GuardReadMinSec
+            # r6 (adversary-72ee3e2d.json A1): VenueChain bounds the manifest read and the hash on the guard's stopwatch only, so a wall clock stepped past the budget's UTC content
+            # end after the sizing still returned an answer, and it was taken. An answer the guard holds once that end has passed is not taken (the typed no-room refusal)
+            # r6 pass 14 (adversary-c70bb815.json A2): and one held after the share's STOPWATCH end ($shareEndSec), which VenueChain checks inside the call, not at its return
+            # r6 pass 15 (adversary-590381e3.json A2): the wall clock first, then the stopwatch, so a stall before the lookup is on the stopwatch sample
+            $buildUtcLeft = $(if ($null -ne $contentEndUtc) { [double]($contentEndUtc - [DateTime]::UtcNow).TotalSeconds } else { [double]::PositiveInfinity })
+            if (-not $gaveUp -and $null -ne $script:guardBudget -and (($buildUtcLeft -le 0.0) -or ([double]$script:guardBudget.clock.Elapsed.TotalSeconds -gt [double]$shareEndSec))) { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = $script:guardBudget.code; noAnswer = $true; noRoom = $true; readAbandoned = $false; why = "the staged build for $short answered after the end of $($script:guardBudget.what), so the answer is not taken; no leg runs on it" } }
             if ($st.state -ceq 'UNREACHABLE') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; locationUnknown = $gaveUp; noAnswer = $gaveUp; noRoom = $noRoomHash; readAbandoned = $gaveUp; why = "the staged build manifest for $short could not be read after the claim wait (or the open) within $within at $($st.path): $($st.error -replace '\s+', ' '); its digest cannot be re-validated, so no leg runs on it$(if ($gaveUp) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })" } }
             if ($st.state -cne 'STAGED' -and $st.state -cne 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'SHARE_UNREACHABLE'; why = "the staged build manifest for $short read as '$($st.state)' after the claim wait; only STAGED with the validated digest opens a lease" } }
             if ($st.state -ceq 'NOT_STAGED') { return [pscustomobject]@{ kind = 'content'; item = $g.item; code = 'BUILD_NOT_STAGED'; why = "no staged build manifest for $short at $($st.path) any more; the runner stages and builds nothing" } }
@@ -1583,8 +1962,16 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
+    # r4 pass 2 (adversary-ec774de0.json A1): a guard worker (no -DeadlineUtc in its scope) whose budget was cut to the run's deadline hands that budget's UTC content end (.endUtc)
+    # over as the absolute end: no read starts at or after it and no answer is taken after it, whatever the wall clock did after the bound was sized
+    if ($script:deadline -isnot [datetime] -and $null -ne $script:guardBudget -and $null -ne $script:guardBudget.PSObject.Properties['endUtc'] -and $script:guardBudget.endUtc -is [datetime]) { $notAfterTicks = [long]$script:guardBudget.endUtc.ToUniversalTime().Ticks }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): and whether the read was launched at all (the native reader's own answer, taken where it decides it), so a TIMEOUT
+    # that fired before any read started (a positive bound, the UTC end passed before the reader's entry) is told from a read given up on (Get-InputContentRefusal)
+    # r8 pass 17 (adversary-bc5acaca.json A5): and whether its task SETTLED (finished) before the caller looked, so a read that finished just before a suspended caller's
+    # post-wait check is an answer after the end, never a read given up on (settled)
+    $id = $null; $started = 0
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e, [ref]$id, [ref]$started)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; launched = ([int]$started -ne 0); settled = ([int]$started -eq 2) }
 }
 
 function Get-BytesSha256([byte[]]$Bytes) {
@@ -1607,8 +1994,13 @@ function Get-LegSpecRefusal([string]$Path, [string]$Backend, [double]$BoundSec =
     # r19 (sol r18 B2 sibling :1340): the read is bounded (Read-SpecBytesWithin), by what is left before -DeadlineUtc or by the caller's guard budget; no answer in it is the typed
     # SPEC_READ_TIMEOUT, never a read that holds the batch past its deadline. A read that threw stays what it was (not a JSON object).
     # r20: the read's result is $specRead, never $rd (rd is the rmdir alias the owner-footage route census refuses as a delete primitive, test_dual_venue_owner_footage_gate.py)
-    $specRead = Read-SpecBytesWithin $Path $(if ($BoundSec -ge 0) { $BoundSec } else { Get-SpecReadBoundSec })
-    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it" }
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r4 (adversary-3e8539b4.json A3): "no bound given" is whether the caller passed one, never its sign. A guard whose budget was spent
+    # between its floor check and this read passes a NEGATIVE remainder, and reading that as "none" handed the read Get-SpecReadBoundSec (the 120 s cap in the guard worker, which
+    # has no -DeadlineUtc in scope). A bound that was passed is used as it is: Read-SpecBytesWithin starts no read on one at or under 0 (TIMEOUT at once, SPEC_READ_TIMEOUT here).
+    $specRead = Read-SpecBytesWithin $Path $(if ($PSBoundParameters.ContainsKey('BoundSec')) { $BoundSec } else { Get-SpecReadBoundSec })
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): a fourth element NOT_LAUNCHED when the reader started no read (the content guard types that as no room, not as a read
+    # given up on); every other caller reads the first two
+    if ($specRead.state -ceq 'TIMEOUT') { return 'SPEC_READ_TIMEOUT', "'$Path' cannot be run: the leg spec could not be read within the time left before -DeadlineUtc (or the guard's budget); no claim or lease is taken on it", '', $(if ($specRead.launched -eq $false) { 'NOT_LAUNCHED' } elseif ($specRead.settled -eq $true) { 'SETTLED' } else { '' }) }
     if ($specRead.state -cne 'OK') { return 'LEG_SPEC_INVALID', "'$Path' is not a JSON object" }   # a read that threw stays what it was (not a JSON object)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the judging moved to VenueLegSpecPreflight.psm1 (Get-VenueLegSpecRefusal), the ONE predicate Invoke-VenueChain.ps1 and this script's scalar
     # route (Get-ScalarLegShapeRefusal) call too: not one JSON object; R2-NARROW-1 r2 (adversary-7c5bfe86.json A7) a legType the strict reader cannot type ('unknown': the shape check
@@ -1681,7 +2073,11 @@ function Get-ExportBudgetRefusal([string]$Path) {
     $boundFloor = [Math]::Floor([Math]::Min([double]$script:ExportBudgetPreflightCapSec, $room))
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the export budget preflight was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor   # (in range: the floor is between 1 and the 120 s cap)
-    $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-PreflightBudgetOnly', '-ClipId', $clipId, '-Format', $format, '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
+    # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B2): the child's bound is deadline-derived, so its wait also gets the ABSOLUTE end the room was measured to (-DeadlineUtc less
+    # the reserve and the cleanup budget): Invoke-VenueBoundedProcess slices both its exit waits against it, so a wall-clock step past it ends the wait within one slice (one
+    # relative -TimeoutSec held the batch for the rest of it); a child seen exiting after it is a timeout, and none is started past it
+    $childEndUtc = $deadline.AddSeconds(-$script:ExportBudgetPreflightReserveSec - ($script:ExportBudgetPreflightCleanupMs / 1000.0))
+    $bp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-PreflightBudgetOnly', '-ClipId', $clipId, '-Format', $format, '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs -EndUtc $childEndUtc
     if ($bp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($bp.started -eq $false) { "'$Path' cannot be run: the export budget preflight was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the export budget preflight did not answer in $boundSec s and was killed ($(if ($bp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $text = (@($bp.stdout, $bp.stderr) | Where-Object { $_ }) -join "`n"
     if ($text -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: $($Matches[0] -replace '\s+', ' ')" }
@@ -1694,7 +2090,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
     $boundFloor = [Math]::Floor([Math]::Min([double]$script:ExportBudgetPreflightCapSec, $room))
     if ($boundFloor -lt 1) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started, $([Math]::Round([Math]::Max(0.0, $room), 1)) s were left before -DeadlineUtc (less $($script:ExportBudgetPreflightReserveSec) s)" }
     $boundSec = [int]$boundFloor
-    $fp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-DescribeTimeBudgetBytes', '0', '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs
+    $fp = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', $ExportBudgetScript, '-DescribeTimeBudgetBytes', '0', '-MaxFrames', [string][int]$frames) -TimeoutSec $boundSec -CleanupWaitMs $script:ExportBudgetPreflightCleanupMs -EndUtc $childEndUtc   # r8 (sol r7 B2): the same absolute end
     if ($fp.timedOut) { return 'EXPORT_BUDGET_PREFLIGHT_TIMEOUT', $(if ($fp.started -eq $false) { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor was not started: the process listing before its launch used the whole $boundSec s allowance (nothing was launched, so nothing was killed)" } else { "'$Path' cannot be run: the clip did not resolve here and the clip-independent export budget floor did not answer in $boundSec s and was killed ($(if ($fp.killConfirmed) { 'kill confirmed' } else { 'kill UNCONFIRMED: the child may still be running' }))" }) }
     $floorText = (@($fp.stdout, $fp.stderr) | Where-Object { $_ }) -join "`n"
     if ($floorText -match '(?m)DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED[^\r\n]*') { return 'EXPORT_TIME_BUDGET_EXCEEDED', "'$Path' cannot be run: the clip did not resolve here, and the clip-independent floor alone (a 0-byte clip) is refused: $($Matches[0] -replace '\s+', ' ')" }
@@ -2682,12 +3078,20 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             $retryRoom = ($deadline - [DateTime]::UtcNow).TotalSeconds
             $retryGuardSec = $retryRoom - $script:ClaimRetryGuardGraceSec - $script:ClaimRetryRequestReserveSec
             if ($retryGuardSec -lt $claimGuardSec) { $claimGuardSec = $retryGuardSec; $claimGuardWhat += ", cut to the run's deadline after an unfinished read (less $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s)" }
-            if ($claimGuardSec -lt $script:GuardReadMinSec) { $retryGrantNoRoom = "the claim was then granted with $([Math]::Round([Math]::Max(0.0, $retryRoom), 2)) s left before -DeadlineUtc, too little for its guard (under $($script:GuardReadMinSec) s once $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s are kept), so it was released and no guard ran" }
+            if ($claimGuardSec -lt $script:GuardReadMinSec) { $retryGrantNoRoom = "the claim was then granted with $([Math]::Round([Math]::Max(0.0, $retryRoom), 2)) s left before -DeadlineUtc, too little for its guard (under $($script:GuardReadMinSec) s once $($script:ClaimRetryGuardGraceSec) s and $($script:ClaimRetryRequestReserveSec) s are kept), so no guard ran" }   # r2 (adversary-061458d7.json A3): whether it was released is said by the release's own answer, below
         }
         if ($retryRoomGone) { $hit = $unfinishedHit; if ($requestThrew) { $hit.why = "$($hit.why) (the claim request then threw: $requestThrew)" } elseif ($requestUnanswered) { $hit.why = "$($hit.why) ($requestUnanswered)" } }
         elseif ($retryGrantNoRoom) { $hit = $unfinishedHit; $hit.why = "$($hit.why) ($retryGrantNoRoom) $(Get-ClaimWaitUnfinishedText $unfinished $noAnswers)" } else {
             $script:guardBudget = $(if ($req.granted) { New-GuardBudget $claimGuardSec $claimGuardWhat 'SHARE_UNREACHABLE' $false 'claim' }
                 else { New-GuardBudget $script:ClaimWaitGuardSec "the claim wait (no claim held: locations, specs and manifests only, $($script:ClaimWaitGuardSec) s)" 'SHARE_UNREACHABLE' $false 'claim' $true })
+            # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1: a claim granted on a retry ends at the run's deadline at the latest (r3 above), so its guard carries that end as an instant too
+            # (-DeadlineUtc less the same grace and reserve the cut keeps): Invoke-InputGuard's wait then ends at it on the wall clock, whichever way the clock steps after the cut
+            if ($req.granted -and $grantedOnRetry) { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue $deadline.AddSeconds(-$script:ClaimRetryGuardGraceSec - $script:ClaimRetryRequestReserveSec) -Force }
+            # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried ec774de0-A5): a no-claim pass is started only while a whole pass fits before -DeadlineUtc (Test-ClaimWaitRetryRoom),
+            # but that was read on the wall clock BEFORE this budget was built, and the pass itself then ran on its 30 s stopwatch alone: a wall clock stepped past the deadline in
+            # between started its reads past it and waited 30.5 s more. It now carries the deadline as an instant too (less the guard's 0.5 s grace, so its wait ends AT -DeadlineUtc):
+            # Invoke-InputGuard starts no read once it has passed and ends its sliced wait at it, whichever way the wall clock steps
+            if (-not $req.granted) { $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue $deadline.AddSeconds(-$script:ClaimRetryGuardGraceSec) -Force }
             # r4 (key3 H3): this runs before the batch try below, so a throw here once the claim is granted releases the claim and ends typed (exit 2), never an exit 1 with the claim held to its TTL
             try { $hit = Invoke-InputGuard }
             catch {
@@ -2719,7 +3123,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         }
         if ($hit) {
             # the ticket is left to be reaped as dead-pid (the process ends in this refusal): no claim-folder I/O ahead of the bounded release and the typed refusal
-            if ($req.granted) { try { [void]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { } }
+            # r2 (adversary-061458d7.json A3): a retry grant with no room for its guard says what its release answered (Get-ClaimReleaseWording), never "released" on BUSY or NO_ROOM
+            if ($req.granted) {
+                $relAnswer = try { [string]$(if ($grantedOnRetry) { Invoke-ClaimRetryRelease $deadline $req.claim.nonce } else { Release-VenueClaim -Venue $Venue -Nonce $req.claim.nonce -ClaimDir $ClaimDir }) } catch { "THREW $($_.Exception.Message -replace '\s+', ' ')" }
+                if ($retryGrantNoRoom) { $hit.why = "$($hit.why) ($(Get-ClaimReleaseWording $relAnswer))" }
+            }
             # r3 (opus r2b H3): once a batch receipt exists, this refusal ends the run like any other stop: the summary (receiptPersistFailures included) is printed before the typed
             # exit 2. A location hit turns the write suppression on first (Test-OpenOutputAlias's rule): the refused input may be batch.log itself, so nothing more goes into -RunDir.
             # r3 pass 3 (adversary r3 A1): the summary runs inside the refusal, AFTER its own log line, so the logWriteFailures it reports counts that line too.

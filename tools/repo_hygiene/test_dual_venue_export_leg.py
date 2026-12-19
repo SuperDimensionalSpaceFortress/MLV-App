@@ -5412,7 +5412,9 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
         # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the one read moved INTO the seam, at the dispatch, from the caller's clock and the absolute bound; no figure read in the body crosses the call
         self.assertNotIn("$leftMs = $TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds", body)
-        self.assertIn("$leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs))", venue)
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin): without an absolute end the one read returns the wait's answer; with -EndUtc the wait is sliced and
+        # both ends are read again before every slice (pinned by that card's tests)
+        self.assertIn("$leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; return [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs))", venue)
         self.assertIn("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)", body)
         self.assertIn("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0)", body)
         self.assertLess(body.index("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)"), body.index("$timedOut = (-not $exited)"))
@@ -5729,7 +5731,11 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         snapshot pass -BudgetMs as the absolute bound with the caller's clock, the confirmation call passes -WaitMs=-CleanupWaitMs with that clock; the old relative forms are gone."""
         venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
-        self.assertIn("-BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs", body)
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin, adversary-27b57bac.json A6): the absolute bound is $scanBoundMs and the clock $scanClockMs, which reads
+        # the caller's stopwatch ($callMs) and also holds -EndUtc when given (without it, it reads as $callMs)
+        self.assertIn("$scanBoundMs = [double]$TimeoutSec * 1000.0", body)
+        self.assertIn("$e = [double](& $callMs)", body)
+        self.assertIn("-BudgetMs $scanBoundMs -Clock $scanClockMs", body)
         self.assertIn("-BudgetMs $CleanupWaitMs -Clock $cleanupMs", body)
         self.assertIn("Wait-AttrCudaProcessTreeGone -Snapshot $tree -WaitMs $CleanupWaitMs -Clock $cleanupMs", body)
         self.assertIn("$callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()", body)
@@ -5737,7 +5743,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertNotIn("-BudgetMs ([Math]::Max(", body, "no relative allowance is handed to the snapshot")
         self.assertNotIn("-WaitMs ([int][Math]::Floor(", body, "no relative allowance is handed to the wait")
         # the late-result rejections stay as defence in depth
-        self.assertIn("if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null }", body)
+        self.assertIn("if ([double](& $scanClockMs) -gt $scanBoundMs) { $tree = $null }", body)   # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin): the same clock as the scan
         self.assertIn("if ($cleanup.Elapsed.TotalMilliseconds -gt $CleanupWaitMs) { $treeGone = $false }", body)
         # the other callers in the tree carry no outer bound (the job's own waits): they pass no budget, so no stale allowance can cross
         job = (ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1").read_text(encoding="utf-8")
@@ -5776,7 +5782,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
         # sol r2 A4 on b428e461: one call clock; the census needs 5 s granted and the wait is what that clock leaves after listing, launch and stream setup
         self.assertIn("$TimeoutSec -ge 5 -and", body)
-        self.assertIn("-BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs }", body)   # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the cold listing carries the bound too
+        self.assertIn("-BaselineOnly -OperationTimeoutSec 1 -BudgetMs $scanBoundMs -Clock $scanClockMs }", body)   # R2-RESIDUE-3 r2 (adversary A2 on 3853fb75): the cold listing carries the bound too (VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 superseded pin: on the one scan clock)
         self.assertIn("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)", body)   # R2-RESIDUE r1 (sol A2): was Max(1.0, ...); R2-RESIDUE-2 r1: one read, rounded up, re-read on return
         self.assertLess(body.index("$censusClock = New-VenueBoundedClock"), body.index("Get-AttrCudaProcessTreeSnapshot -BaselineOnly"))
         self.assertLess(body.index("[Diagnostics.Process]::Start($psi)"), body.index("Wait-VenueBoundedExit -Process $p -Clock $callMs -BoundMs ($TimeoutSec * 1000.0)"))

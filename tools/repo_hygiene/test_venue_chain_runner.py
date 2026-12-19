@@ -1401,7 +1401,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r10 (superseded pin): the read now types how far its worker got, so `started = 2;` (the task settled) sits between the
+        # catch and the re-test; the bound is still re-tested after the wait and before the result is taken
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*started = 2;\n\s*if \(b\.Over\(\)\) \{ return 2; \}\n\s*bytes = \(byte\[\]\)t\.Result\[0\]")
         collect = text[text.index("public static int CollectWithin("):]
         self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
 
@@ -1466,7 +1468,8 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (superseded pin, carried 96dd23d2-A7 sibling): the wall clock is looked up first and the stopwatch read after it
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(Past\(notAfter\) \|\| sw\.ElapsedMilliseconds >= capMs\) \{ expired = true; return true; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:

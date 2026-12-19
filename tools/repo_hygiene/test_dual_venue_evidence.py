@@ -7513,7 +7513,8 @@ exit 0
     # printed its refusal and was then cut at the cap (TIMEOUT) was never read for one at all.
     # DV-PLANNED-SPEC-HASH-BIND-R9-R2-RESIDUE-1 (adversary pass 2 A1): a directory squatting on the supplementary transcript's path makes the copy's WriteAllText throw. Injected right
     # after the child returns, so it is the same on the old and the new line that writes the copy.
-    SUPP_RUN_ANCHOR = "        $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec\n"
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1: the call now splats the run deadline as -EndUtc (@sEndArg); the anchor follows the line
+    SUPP_RUN_ANCHOR = "        $sr = Invoke-VenueBoundedProcess -FilePath $pwshExe -ArgumentList $sArgs -TimeoutSec $capSec @sEndArg\n"
     SUPP_SQUAT = SUPP_RUN_ANCHOR + "        if ($env:DVT_SUPP_SQUAT) { $null = New-Item -ItemType Directory -Path $sOut -Force }   # TEST FIXTURE: the transcript path cannot be written\n"
 
     def supp_swap_run(self, *extra: str, hang: bool = False, squat: bool = False):
