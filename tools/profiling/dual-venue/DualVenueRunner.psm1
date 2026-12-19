@@ -365,8 +365,11 @@ function Test-DvGateOpen {
     # output (a stray line beside a $false, two values, nothing, a throw) is a refusal. [bool] of a two-element array is $true. No parameter type here: this file is a splice
     # source (see Start-DvGitInJob's r3 note), so the gate is invoked as the caller already type-checked it.
     param([Parameter(Mandatory)]$Gate)
-    $answer = @(try { & $Gate } catch { })   # the @() outside: an assignment from a try statement unrolls a one-element array (StrictMode then has no .Count on it)
-    ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
+    # the @() outside: an assignment from a try statement unrolls a one-element array (StrictMode then has no .Count on it). r1 pass 22 (adversary-3fe67d32.json A1): a gate
+    # that THROWS is closed, whatever it wrote before the throw ({ $true; throw } kept its $true)
+    $threw = $false
+    $answer = @(try { & $Gate } catch { $threw = $true })
+    (-not $threw) -and ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
 }
 
 function Start-DvGitInJob {

@@ -972,7 +972,7 @@ function Invoke-ClaimRetryRequest {
     # r4 pass 2 (adversary-ec774de0.json A3): the worker marks late from abandoned alone, so since the cutoff is published at the cut a worker that then decided NO grant (its gate's
     # REQUEST_NO_ROOM, a denial, a throw) is late too. Only a real grant is a late GRANT with a release under way; any other late answer falls through to the given-up answer below.
     if ($state.late -and $null -ne $state.result -and $state.result.granted) {
-        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @(); claim = $null
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @($state.result.broken); claim = $null
             why = "the claim request was granted at or after -DeadlineUtc, and is never used: $(Get-ClaimReleaseWording ([string]$state.release) 'the request''s worker')" }
     }
     # pass 2 A1: the cap and the end are final. A grant the worker decided after the wait gave up (it reached the lock first, or the wake was past an end) is never used: it is let go
@@ -980,14 +980,16 @@ function Invoke-ClaimRetryRequest {
     # r2 (adversary-061458d7.json A2): and NO answer decided after the wait gave up is used, a denial (LIVE, BUSY, QUEUED) or a throw as much as a grant: each is the typed
     # REQUEST_NO_ANSWER, so the claim loop ends on the saved refusal and never starts another pass on an answer that came after its bound
     $seenSec = $waitClock.Elapsed.TotalSeconds
+    # r1 pass 22 (adversary-3fe67d32.json A5): the stale claims an answer broke stay on the given-up refusals below (the answer is not used; what it already did to the claim folder is still logged)
+    $lateBroken = @(if ($null -ne $state.result -and $null -ne $state.result.PSObject.Properties['broken']) { $state.result.broken })
     if ($gaveUp -and $null -ne $state.result -and $state.result.granted) {
         $rel = try { [string](Invoke-ClaimRetryRelease $DeadlineUtc ([string]$state.result.claim.nonce)) } catch { "THREW $($_.Exception.Message -replace '\s+', ' ')" }
-        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = @(); claim = $null
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_LATE_GRANT'; broken = $lateBroken; claim = $null
             why = "the claim request was granted after its wait had ended ($([Math]::Round($seenSec, 2)) s in, $boundWhat), and is never used: $(Get-ClaimReleaseWording $rel)" }
     }
     if ($gaveUp) {
         $lateWhat = $(if ($null -ne $state.result) { "'$([string]$state.result.state)'" } elseif ($state.error) { "a throw ($($state.error))" } else { 'nothing' })
-        return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ANSWER'; broken = @(); claim = $null
+        return [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ANSWER'; broken = $lateBroken; claim = $null
             why = "the claim request answered only after its wait had ended ($([Math]::Round($seenSec, 2)) s in, $boundWhat): its answer, $lateWhat, is not used" }
     }
     if ($state.error) { throw $state.error }
@@ -1223,7 +1225,10 @@ $script:ClaimRetryRequestWorker = {
         $noRoom = [pscustomobject]@{ granted = $false; state = 'REQUEST_NO_ROOM'; broken = @(); claim = $null; why = 'no claim request was made: its worker started after the wait it was given had ended' }
         $r = $(if (($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) -or ($null -ne $A.clock -and $A.clock.Elapsed.TotalSeconds -ge $A.clockEndSec) -or $S.abandoned) { $noRoom } else {
             $rr = Request-VenueClaim @rq -BeforeWrite $gateOpen
-            if ($null -ne $rr -and [string]$rr.state -ceq 'NOT_STARTED') { $noRoom.why = 'no claim was written: the wait its worker was given ended (or its caller gave it up) before the claim-folder write'; $noRoom } else { $rr } }) } catch { $err = $_.Exception.Message -replace '\s+', ' ' }
+            # r1 pass 22 (adversary-3fe67d32.json A5): a NOT_STARTED attempt may already have broken a stale claim (or removed stale tickets) before the gate closed: that
+            # evidence is kept on the typed refusal (broken, staleTickets), so the claim loop still logs CLAIM_STALE_BROKEN for it
+            if ($null -ne $rr -and [string]$rr.state -ceq 'NOT_STARTED') { $noRoom.why = 'no claim was written: the wait its worker was given ended (or its caller gave it up) before the claim-folder write'
+                $noRoom.broken = @($rr.broken); if ($null -ne $rr.PSObject.Properties['staleTickets']) { $noRoom | Add-Member -NotePropertyName staleTickets -NotePropertyValue @($rr.staleTickets) -Force }; $noRoom } else { $rr } }) } catch { $err = $_.Exception.Message -replace '\s+', ' ' }
     $late = $false
     [Threading.Monitor]::Enter($S.lock)
     # r2 pass 2 (adversary-0ab96572.json A3): ONE wall-clock sample at the decision, read for both the late cutoff and the wait's answer end, so a clock that recovers between two
@@ -1404,8 +1409,11 @@ function Invoke-InputGuard {
             $unknown = (-not $prog.locationsDone) -or ($n -gt 0) -or $lateHitUnknown
             # and a late hit that turns the write suppression on by its kind (an alias, an output not inspected, an input that no longer resolves) is returned as it is: a
             # refusal either way, and its kind keeps every write out of -RunDir (the typed SHARE_UNREACHABLE would have dropped that)
-            if ($null -ne $lateHit -and (Test-SuppressingHit $lateHit)) { $lateHit.why = "$($lateHit.why) (this answer came only after the end of $($gb.what); it is kept for the write suppression its kind carries)"; return $lateHit }
-            return [pscustomobject]@{ kind = 'content'; item = [int]$prog.item; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $unknown; noAnswer = (-not $prog.answeredFailure); readAbandoned = ($n -gt 0) -or $lateHitAbandoned
+            # r1 pass 22 (adversary-3fe67d32.json A3, blocker): a guard answered only after its end RAN OUT OF ROOM on the inputs' share, so its refusal carries noRoom: the
+            # refusal and the summary then write nothing more into -RunDir and probe no share unbounded (Stop-InputIsOutput, the claim loop's suppression), as the abandon
+            # branch's unknown location did before r1, and as a late hit's own noRoom said (it was dropped)
+            if ($null -ne $lateHit -and (Test-SuppressingHit $lateHit)) { $lateHit.why = "$($lateHit.why) (this answer came only after the end of $($gb.what); it is kept for the write suppression its kind carries)"; $lateHit | Add-Member -NotePropertyName noRoom -NotePropertyValue $true -Force; return $lateHit }
+            return [pscustomobject]@{ kind = 'content'; item = [int]$prog.item; code = $(if ($noRoom -and $gb.code) { $gb.code } else { 'SHARE_UNREACHABLE' }); locationUnknown = $unknown; noAnswer = (-not $prog.answeredFailure); readAbandoned = ($n -gt 0) -or $lateHitAbandoned; noRoom = $true
                 why = "the guard's reads ended only after the end of $($gb.what) (at $($prog.at), $([Math]::Round($gb.clock.Elapsed.TotalSeconds, 1)) s in), so their answer is not used$(if ($unknown) { '; an input whose location is unknown is refused, and nothing more is written into -RunDir' })$(if ($prog.answeredFailure) { "; an input had already answered with a failure: $($prog.answeredFailure)" }); no leg runs on it [$(Get-GuardTimingText $prog $gb (($n -gt 0) -or $lateHitAbandoned))]" }
         }
         if (-not $done) {

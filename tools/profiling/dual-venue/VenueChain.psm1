@@ -149,8 +149,11 @@ function Test-VenueGateOpen {
     # boolean $true. Any other output (a diagnostic string beside a $false, two values, nothing, a throw) is closed: [bool] of a two-element array is $true, so a refusal
     # with a stray success-stream line used to read as approval.
     param([Parameter(Mandatory)][scriptblock]$Gate)
-    $answer = @(try { & $Gate } catch { })   # the @() outside: an assignment from a try statement unrolls a one-element array
-    ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
+    # the @() outside: an assignment from a try statement unrolls a one-element array. r1 pass 22 (adversary-3fe67d32.json A1): a gate that THROWS is closed, whatever it
+    # wrote before the throw ({ $true; throw } kept its $true)
+    $threw = $false
+    $answer = @(try { & $Gate } catch { $threw = $true })
+    (-not $threw) -and ($answer.Count -eq 1) -and ($answer[0] -is [bool]) -and $answer[0]
 }
 
 function Remove-VenueClaimIfUnchanged {
