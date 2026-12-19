@@ -2216,6 +2216,9 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     $p17 = $Rec.PSObject.Properties
     $idleBare = $idleEnd -and -not $hasSchema -and -not (Test-AgentWhyExact $Rec) -and $null -eq $p17['why'] -and $null -eq $p17['openedBy'] -and $null -eq $p17['label'] -and
         $null -eq $p17['releaseRc'] -and $null -eq $p17['wrapperRc']
+    # r17 pass 35 (adversary-543f86fd.json A2): and BARE is a closed set, not a list of what it lacks: every member is one of token, leaseId, endReason, endedUtc and
+    # heldSec (the earliest reader's lines). slot, held, renews or any other member the writer adds makes it a writer's line, which names the schema
+    if ($idleBare) { foreach ($q17 in $p17) { if (@('token', 'leaseId', 'endReason', 'endedUtc', 'heldSec') -notcontains $q17.Name) { $idleBare = $false } } }
     if (-not $idleBare -and -not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
     # r13 (adversary-d7eb13ed.json A3): the lease id and its opener agree as the writer makes them, for every reason below. Start-QuietLeaseRequest names the lease
     # "<job id>.<12 lower-case hex>" ($JobId and a guid's 'N' text) for the job that requested it, and Open-LeaseBatch records that same job as the batch's openedBy, a job
@@ -2451,7 +2454,10 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
             elseif ($rp17.Value -isnot [System.Management.Automation.PSCustomObject]) { $ok = $false }
             else {
                 $cp17 = $rp17.Value.PSObject.Properties[$cn17]; $sp17 = $rp17.Value.PSObject.Properties['starts']
-                $cv17 = $(if ($null -ne $cp17) { $cp17.Value } else { $null }); $sv17 = $(if ($null -ne $sp17) { $sp17.Value } else { $null })
+                # r17 pass 35 (adversary-543f86fd.json A1): assigned directly, never through $(...), which unrolled [1] into 1 (a scalar JSON whole number only)
+                $cv17 = $null; $sv17 = $null
+                if ($null -ne $cp17) { $cv17 = $cp17.Value }
+                if ($null -ne $sp17) { $sv17 = $sp17.Value }
                 $ok = ($cv17 -is [int] -or $cv17 -is [long]) -and ($sv17 -is [int] -or $sv17 -is [long]) -and $cv17 -ge 1 -and $sv17 -ge $cv17
             }
         }
@@ -3074,6 +3080,20 @@ function Test-LegLeaseStopWritten {
     $as17 = Get-JsonObjectMember $adm 'state'
     $ax17 = Get-JsonObjectMember $adm 'exclusive'
     if (-not ($as17 -is [string] -and [string]::Equals($as17, 'clear', [StringComparison]::Ordinal) -and $ax17 -is [bool] -and $ax17)) { return $false }
+    # r17 pass 35 (adversary-543f86fd.json A3): and its leaseUntil is its leaseBatch.untilEpoch. Both batch admissions write leaseUntil = $a.until and the leaseBatch's
+    # untilEpoch from the same $l.active.until in one expression, so the two agree as one [long] whatever the stop's reason; a stop beside two different untils sits beside
+    # no admission the agent writes (the lease-end why's until= is checked against untilEpoch below)
+    $lb17 = (Get-AdmissionLeaseBatch $Result).value
+    $ue17 = $(if ($null -ne $lb17) { Get-JsonObjectMember $lb17 'untilEpoch' } else { $null })
+    $lu17 = Get-JsonObjectMember $adm 'leaseUntil'
+    $ut17 = @()
+    foreach ($n17 in @($ue17, $lu17)) {
+        if (-not ($n17 -is [int] -or $n17 -is [long] -or $n17 -is [double] -or $n17 -is [decimal])) { return $false }
+        $d17 = [double]$n17
+        if ([double]::IsNaN($d17) -or [double]::IsInfinity($d17) -or $d17 -le 0) { return $false }
+        try { $ut17 += [string][long]$d17 } catch { return $false }
+    }
+    if (-not [string]::Equals($ut17[0], $ut17[1], [StringComparison]::Ordinal)) { return $false }
     if ([string]::IsNullOrEmpty($Text)) { return $false }
     $su = $null
     $doc = $null
