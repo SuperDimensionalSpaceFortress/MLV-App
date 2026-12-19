@@ -2072,6 +2072,56 @@ class GeneratorTests(_GeneratorCase):
                 self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_REFUSED", proc.stdout, f"{label}: a typed 'nothing written' refusal after something was written: " + proc.stdout)
                 self.assertIn("THREW REFERENCE_FRAME_JOB_WRITE_FAILED", proc.stdout, proc.stdout + proc.stderr)
 
+    def test_a_folder_another_run_created_first_is_never_counted_as_this_runs(self) -> None:
+        # r17, adversary r16 pass A3 on cf62b0fa, its own input: two runs share a missing output folder. Run B creates it after run A has seen it missing and
+        # before A's own create, and holds A's destination open (FileShare.Read). A's CreateDirectory returned B's folder, A counted it as its own ("exists
+        # afterwards"), and the failed open threw the untyped REFERENCE_FRAME_JOB_WRITE_FAILED although A created nothing and wrote nothing: the typed refusal
+        # REFERENCE_FRAME_JOB_PUBLISH_FAILED (exit 21) was owed. The interleaving is exact, not timed: a line breakpoint on the session's folder-create call
+        # (every code line of the session part that calls CreateDirectory: `::CreateDirectory(`, or the exclusive create's `.Invoke(`) runs B's step just
+        # before A's k-th create attempt. Swept over the missing depth (1 and 2 levels) and k: B first (A created nothing: typed), B after A made the outer
+        # level (A created a folder: untyped, as the base), and never (control: the job is written).
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
+        text = GENERATOR.read_text(encoding="utf-8")
+        session_end = text[:text.index("# --- ISOLATION (end) ---")].count("\n") + 1
+        create_lines = [number for number, line in enumerate(text.splitlines(), 1)
+                        if number < session_end and not line.lstrip().startswith("#") and "CreateDirectory" in line.split("#", 1)[0]
+                        and ("::CreateDirectory(" in line or ".Invoke(" in line)]
+        self.assertNotEqual(create_lines, [], "the session part has no folder-create call")
+        for depth in (1, 2):
+            for steal_at in (1, 2, 0):
+                if steal_at > depth:
+                    continue
+                label = f"depth-{depth}-steal-{steal_at or 'never'}"
+                with self.subTest(label=label):
+                    root = self.tmp / f"race-r17-{label}"
+                    root.mkdir(exist_ok=True)
+                    final_dir = root.joinpath(*[f"level{index}" for index in range(1, depth + 1)])
+                    out = final_dir / "reference.job.ps1"
+                    action = (f"$global:rfHits++; if ($global:rfHits -eq {steal_at}) {{ [void][IO.Directory]::CreateDirectory({_q(str(final_dir))}); "
+                              f"$global:rfHeld = [IO.FileStream]::new({_q(str(out))}, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read); $global:rfStole = $true }}")
+                    command = (f"$global:rfHits = 0; $global:rfStole = $false; $global:rfHeld = $null; "
+                               f"$null = Set-PSBreakpoint -Script {_q(str(GENERATOR))} -Line {','.join(str(line) for line in create_lines)} -Action {{ {action} }}; "
+                               f"try {{ $lines = @(try {{ & {_q(str(GENERATOR))} {call}{_q(str(out))} | ForEach-Object {{ [string]$_ }} }} catch {{ 'THREW ' + $_.Exception.Message }}); "
+                               "$code = $LASTEXITCODE } finally { if ($null -ne $global:rfHeld) { $global:rfHeld.Dispose() } }; "
+                               "Write-Output \"STOLE=$($global:rfStole) HITS=$($global:rfHits) CODE=$code\"; $lines")
+                    proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], env=env)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    if steal_at == 0:
+                        self.assertIn("STOLE=False", proc.stdout, proc.stdout)
+                        self.assertIn("RESULT=REFERENCE_FRAME_JOB_EMITTED", proc.stdout, f"{label}: control: the job was not written: " + proc.stdout + proc.stderr)
+                        self.assertEqual(out.read_text(encoding="utf-8"), self.emitted())
+                        continue
+                    self.assertIn("STOLE=True", proc.stdout, f"{label}: control: the other run's step never ran before this run's create attempt {steal_at}: " + proc.stdout)
+                    self.assertEqual(out.read_bytes(), b"", f"{label}: this run wrote into the other run's held destination")
+                    if steal_at == 1:
+                        self.assertNotIn("THREW", proc.stdout, f"adversary r16 A3 on cf62b0fa ({label}): a run that created no folder and wrote nothing threw untyped: " + proc.stdout)
+                        self.assertIn("RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED", proc.stdout, proc.stdout + proc.stderr)
+                        self.assertIn(f"CODE={REFUSED_EXIT}", proc.stdout)
+                    else:
+                        self.assertNotIn("RESULT=REFERENCE_FRAME_JOB_REFUSED", proc.stdout, f"{label}: a typed 'nothing written' refusal after this run created a folder: " + proc.stdout)
+                        self.assertIn("THREW REFERENCE_FRAME_JOB_WRITE_FAILED", proc.stdout, proc.stdout + proc.stderr)
+
     def test_a_bound_value_reaches_the_child_exactly_whatever_its_length_or_text(self) -> None:
         # adversary pass-21 A3 on 004bde6a and pass-22 A1 on 76f90f51, their own inputs: every bound parameter went to the child on its command line as
         # `-Name:value`, so -AgentRoot (' ' * 32760), which the base read as blank and replaced by the venue root, made the command line too long for Windows
@@ -3873,6 +3923,46 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                     self.assertEqual(ran.returncode, 0, f"{label}: a value the pinned guard accepts stopped the capture: " + ran.stdout + ran.stderr + said)
                     self.assertNotIn("MLVAPP_PLAY_PACE_MODE", self.probed_env(probe), f"{label}: the scrubbed name reached the app")
 
+    def test_the_scrub_guard_judges_a_name_the_job_also_sets_at_the_value_the_capture_would_hold(self) -> None:
+        # r17, adversary r16 pass A2 on cf62b0fa, its own input and its class: the capture sets every -ExtraEnv key in its own process before its two guard
+        # calls (capture-reference-frame.ps1: Set-Item env: for each key, then the no-argument call and the call with the -ExtraEnv table), so an inherited
+        # value of a name the job's -ExtraEnv also sets never reaches its guard. The off job judged the inherited value (MLVAPP_PLAYBACK_QUALITY_MODE=2 where
+        # the profile sets 1) and refused (44) a request the capture accepts. Swept over every name the off job's -ExtraEnv sets (the profile's quality mode
+        # and both recon switches) and over which call the bundled guard judges (the table, the process environment of the no-argument call, both). Control:
+        # an inherited name the job does NOT set is still judged at its inherited value and refused.
+        param_line = "    param([hashtable]$Environment = $null)"
+
+        def rule(name: str, calls: str) -> str:
+            read = {"both": f"$judged = if ($null -eq $Environment) {{ [System.Environment]::GetEnvironmentVariable('{name}') }} else {{ $Environment['{name}'] }}",
+                    "table": f"$judged = if ($null -eq $Environment) {{ $null }} else {{ $Environment['{name}'] }}",
+                    "process": f"$judged = if ($null -eq $Environment) {{ [System.Environment]::GetEnvironmentVariable('{name}') }} else {{ $null }}"}[calls]
+            return (param_line + f"\n    {read}\n    if ([string]$judged -ceq 'ambient-sentinel') {{ return [pscustomobject]@{{ verdict = 'PASS_THROUGH_REFUSED'; "
+                    f"message = 'PASS_THROUGH_REFUSED (env={name} reason=inherited-value)' }} }}")
+        cases = (("quality-both", "MLVAPP_PLAYBACK_QUALITY_MODE", "both", False),
+                 ("quality-table", "MLVAPP_PLAYBACK_QUALITY_MODE", "table", False),
+                 ("quality-process", "MLVAPP_PLAYBACK_QUALITY_MODE", "process", False),
+                 ("recon-both", "MLVAPP_GPU_PLAYBACK_RECON", "both", False),
+                 ("export-both", "MLVAPP_GPU_EXPORT", "both", False),
+                 ("control-label-not-set-by-the-job", "MLVAPP_TEST_LABEL", "both", True))
+        for label, name, calls, refused in cases:
+            with self.subTest(label=label):
+                self.agent = self.tmp / f"agent-scrub-override-{label}"
+                (self.agent / "cache").mkdir(parents=True)
+                (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+                probe = self.tmp / f"scrub-override-{label}-env.txt"
+                ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"scrub-override-{label}", more_edits=(self.guard_swap(param_line, rule(name, calls)),),
+                                                                                      env_probe=probe, inherited_env={name: "ambient-sentinel"})
+                captured = pub / "capture-stdout.txt"
+                said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+                if refused:
+                    self.assertEqual(ran.returncode, 44, f"{label}: an inherited name the job does not set was not judged: " + ran.stdout + ran.stderr + said)
+                    self.assertIn(f"CAPTURE: REFUSED - PASS_THROUGH_REFUSED (env={name} reason=inherited-value)", said)
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
+                else:
+                    self.assertEqual(ran.returncode, 0, f"adversary r16 A2 on cf62b0fa ({label}): the job refused a request the capture accepts, judging an "
+                                     "inherited value the capture replaces before its guard: " + ran.stdout + ran.stderr + said)
+                    self.assertNotEqual(self.probed_env(probe).get(name), "ambient-sentinel", f"{label}: the inherited value reached the app")
+
     def test_every_value_the_job_records_reaches_the_capture_whatever_the_capture_scripts_defaults(self) -> None:
         # adversary A2 on cc0944cb, its own inputs: the job OMITTED -DisableLookAssist when the profile said false and -PresentedFrames when it was -1 (auto), so a
         # capture script's default ([switch]$DisableLookAssist = $true, [int]$PresentedFrames = 0) decided what the app ran while result.json recorded the job's
@@ -5024,7 +5114,9 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                      "$script:GateExtension = '.' + 'MLV'\n$script:GateNames = @('A', 'B')\n$script:GatePolicy = @{\n    'h' = 'allow'; 'help' = 'allow'\n}\n" + guard),
                     ("committed", (ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1").read_bytes().decode("utf-8"))]
         payloads = [{"b64": base64.b64encode(text.encode("utf-8")).decode("ascii")} for _, text in scripts]
-        functions = "Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters,Test-ReferenceFrameParentEnvironmentGuard"
+        # r17 (adversary r16 pass A1 on cf62b0fa): the value rule of a top-level assignment is its own named function, Test-ReferenceFrameGateLoadValue
+        functions = ("Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters,Test-ReferenceFrameGateLoadValue,"
+                     "Test-ReferenceFrameParentEnvironmentGuard")
         checked = _run_generator_functions(self.tmp, functions, "Test-ReferenceFrameParentEnvironmentGuard", payloads)
         loaded = _run_generator_functions(self.tmp, functions, "GuardLoadOracle", payloads)
         self.assertEqual((len(checked), len(loaded)), (len(scripts), len(scripts)))
