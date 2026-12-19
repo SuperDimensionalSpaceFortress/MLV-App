@@ -1977,9 +1977,9 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     # (a body lifted alone by a unit harness, without the preflight module the script imports, pins nothing: NOPIN, as off Windows)
     $gatePin = $(if (Get-Command Lock-VenueChainOutputName -ErrorAction Ignore) { Lock-VenueChainOutputName -Path (Join-Path $RunDir 'gate.log') } else { [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } })
     if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
-        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (adversary-98d446fb.json A2 and A3 siblings): best-effort (a stderr that cannot be written never stops the probe running with no
-        # gate log), and the reason, which names the path, is a JSON string with every non-ASCII character escaped so any console code page prints the name exactly
-        try { [Console]::Error.WriteLine("gate log not handed to the probe ${Name}: $(ConvertTo-Json -InputObject ($gatePin.reason -replace '\s+', ' ') -Compress -EscapeHandling EscapeNonAscii)") } catch { }
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (adversary-98d446fb.json A2 sibling): best-effort, as the chain's Write-ChainDiag is (a stderr that cannot be written never stops
+        # the probe running with no gate log)
+        try { [Console]::Error.WriteLine("gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')") } catch { }
         $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
     } elseif ($gatePin.state -ceq 'PINNED') {
         $script:QuietGatePin = $gatePin.pin

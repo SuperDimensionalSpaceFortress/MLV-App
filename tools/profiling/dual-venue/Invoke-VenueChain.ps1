@@ -158,14 +158,17 @@ function Get-GateLogs {
 
 function Get-RateTable {
     $logs = Get-GateLogs
-    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue
-    [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records) }
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (sol r7 B1): the logs whose mark is not UTF-8 are counted (foreignEncoding=<n> on the source line): UTF-8 lines a hard-cutoff probe
+    # appended to such a log are not read, so the history says how many logs may hold records it could not see (a number, so the line stays bounded)
+    $foreign = [System.Collections.Generic.List[object]]::new()
+    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -ForeignEncodingLog $foreign
+    [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records); foreign = $foreign.Count }
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Table') {
     $now = $(if ($NowUtc) { [DateTimeOffset]::Parse($NowUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { [DateTime]::UtcNow })
     $rt = Get-RateTable
-    Write-Output "QUIET_RATE_SOURCES logs=$($rt.logs.Count)"
+    Write-Output "QUIET_RATE_SOURCES logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign)"
     Format-VenueQuietRateTable -Table $rt.table -Venue $Venue
     $w = Select-VenueQuietWindow -Table $rt.table -NowUtc $now -PreferRatePercent $PreferRatePercent -HorizonHours $WindowHorizonHours -MinProbes $MinWindowProbes
     Write-Output ('WINDOW_CHOICE=' + ($w | ConvertTo-Json -Compress))
@@ -463,9 +466,7 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, [str
     $gateLog = Join-Path $RunDir 'gate.log'
     $gatePin = Lock-VenueChainOutputName -Path $gateLog -SpecKeys $script:chainSpecKeys
     if ($gatePin.state -ceq 'REFUSED' -or $gatePin.state -ceq 'FAILED') {
-        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (adversary-98d446fb.json A3 sibling): the reason names the path, so it is a JSON string with every non-ASCII character escaped
-        # (a console code page such as 437 printed a non-ASCII folder as '?', so the line no longer named the file)
-        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $(ConvertTo-Json -InputObject ($gatePin.reason -replace '\s+', ' ') -Compress -EscapeHandling EscapeNonAscii)"
+        Write-ChainDiag "$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\s+', ' ')"
         $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
     }
     try {
@@ -698,7 +699,7 @@ $rateTable = $null
 if ($PreferQuietWindows) {
     $rt = Get-RateTable
     $rateTable = $rt.table
-    L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
+    L "QUIET_RATE_TABLE logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
 }
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 

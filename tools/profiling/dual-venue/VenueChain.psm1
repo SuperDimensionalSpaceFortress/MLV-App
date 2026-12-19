@@ -37,8 +37,8 @@
 #
 # QUIET RATE. ConvertFrom-VenueGateLog reads the PROBE lines Wait-VenueQuiet.ps1 appends to a gate log (v1 shape:
 # `PROBE venue-quiet-probe-<yyyyMMddTHHmmssfff>Z <venue> samples=<a/b/c> mean=<m> state=QUIET|BUSY|UNKNOWN ...`); the hour is the UTC hour of the job id's
-# stamp and a job id seen in two logs is counted once (each log in the encoding its own mark names, else UTF-8; a log whose mark is not UTF-8 is named on stderr as
-# GATE_LOG_FOREIGN_ENCODING, because lines appended to it in UTF-8 are not read). Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
+# stamp and a job id seen in two logs is counted once (each log in the encoding its own mark names, else UTF-8; a log whose mark is not UTF-8 is handed back in
+# -ForeignEncodingLog and counted by the chain as foreignEncoding=<n>, because lines appended to it in UTF-8 are not read). Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
 # counted apart and is never a probe that measured anything). Select-VenueQuietWindow decides whether a chain should wait for a later hour.
 # Nothing here reads a venue share, submits a job or touches a process.
 
@@ -814,46 +814,41 @@ function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
     The venue's quiet probes from one or more gate logs: one record per job id (a job id seen twice counts once), hour = the UTC hour of the job id's stamp.
-    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9: each log is read as the base read it ([IO.File]::ReadAllLines: one UTF-8 StreamReader that lets the file's byte-order mark name
-    another encoding, lines broken at CRLF, CR or LF), through ONE reader, line by line, so a log of any size streams and nothing reads it a second time. A log whose mark
-    names an encoding other than UTF-8 (UTF-16 or UTF-32: another tool wrote it) is NAMED on stderr, `GATE_LOG_FOREIGN_ENCODING encoding=<name> path=<log>`, as soon as
-    that reader has decoded its mark: a probe run with a hard cutoff appends its lines in UTF-8 whatever the file holds (Wait-VenueQuiet.ps1), so a run dir reused with such
-    a log can hold PROBE records this read cannot see, and the history says so instead of losing them silently (sol r7 B1). It does not guess at them: a UTF-16 line can hold
-    the exact bytes of a UTF-8 line, so a log of mixed encodings has no one decoding, and r8's byte scan for records in every encoding fabricated or lost records and scanned
-    without bound (adversary-42ec2264.json A1-A5). A log with no mark is read as UTF-8 and is not named.
-    r9 (adversary-98d446fb.json): the log is opened sharing READ AND WRITE (as run-um-auto-smoke.ps1 reads a live log), so a probe that appends while the table reads is never
-    refused (A1; the base's ReadAllLines shared read only, for the length of its read); the note is best-effort, a stderr that cannot be written never costs the table (A2), and
-    its path is a JSON string with every non-ASCII character escaped, so any console code page carries it exactly (A3); a path given twice is read and named once (A4). A log's
-    records count only once it is read to its end: a read that fails part way adds none of them and is reported as the base's failed ReadAllLines was, by the error preference
-    (A5: under SilentlyContinue the base skipped such a log; a stream must not leave half of it in the history).
+    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9: each log is read exactly as the base's [IO.File]::ReadAllLines read it (one UTF-8 StreamReader that lets the file's byte-order
+    mark name another encoding, sharing read only, every line read and the file closed BEFORE any line is matched; lines broken at CRLF, CR or LF), and that same reader
+    tells which encoding it decoded. A log whose mark names an encoding other than UTF-8 (UTF-16 or UTF-32: another tool wrote it) is added to -ForeignEncodingLog, when the
+    caller passes one, as @{ path; encoding }: a probe run with a hard cutoff appends its lines in UTF-8 whatever the file holds (Wait-VenueQuiet.ps1), so a run dir reused
+    with such a log can hold PROBE records this read cannot see, and the caller says so (Invoke-VenueChain.ps1: foreignEncoding=<n>) instead of losing them silently (sol r7
+    B1). Nothing here guesses at them: a UTF-16 line can hold the exact bytes of a UTF-8 line, so a log of mixed encodings has no one decoding, and r8's byte scan for records
+    in every encoding fabricated or lost records and scanned without bound (adversary-42ec2264.json A1-A5). Nothing here writes to any stream either (adversary-98d446fb.json
+    A2/A3, adversary-dfb05dfa.json A3: a stderr note could throw, lose a non-ASCII path, or block on a full pipe). A log with no mark is UTF-8 and is not listed.
+    adversary-98d446fb.json A5: a log counts only once it is read to its end; a read that fails part way adds none of its lines and is reported through the error preference
+    (under SilentlyContinue the base skipped such a log and read the next one; under Stop it threw). adversary-dfb05dfa.json A1/A2/A4: every path given is read (no folding
+    of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base).
     #>
-    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue)
+    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [System.Collections.Generic.List[object]]$ForeignEncodingLog = $null)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
-    $read = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        if (-not $read.Add($p)) { continue }
-        $hits = [System.Collections.Generic.List[object]]::new()
-        $whole = $false
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $whole = $false; $enc = $null
         $fs = $null; $sr = $null
         try {
-            $fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            $fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
             $sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)
             # Peek reads the first block, which is where the reader takes the mark: CurrentEncoding is then the encoding every line below is decoded in
             [void]$sr.Peek()
-            if ($sr.CurrentEncoding.CodePage -ne 65001) {
-                try { [Console]::Error.WriteLine('GATE_LOG_FOREIGN_ENCODING encoding=' + $sr.CurrentEncoding.WebName + ' path=' + (ConvertTo-Json -InputObject $p -Compress -EscapeHandling EscapeNonAscii)) } catch { }
-            }
-            while ($null -ne ($line = $sr.ReadLine())) {
-                $m = $rx.Match($line)
-                if ($m.Success -and $m.Groups[3].Value -ceq $Venue) { $hits.Add($m) }
-            }
+            $enc = $sr.CurrentEncoding
+            while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }
             $whole = $true
         } catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }
         if (-not $whole) { continue }
-        foreach ($m in $hits) {
+        if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
+        foreach ($line in $lines) {
+            $m = $rx.Match($line)
+            if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value
             if ($seen.ContainsKey($id)) { continue }
             $seen[$id] = $true

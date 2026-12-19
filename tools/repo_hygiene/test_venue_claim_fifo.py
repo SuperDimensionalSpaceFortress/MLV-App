@@ -2297,16 +2297,11 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
     # re-probe with its hard cutoff answers QUIET. The writers are the base's (the r8 first pass's caller-side mark read is gone: adversary-4ab2eff8.json A1-A5).
     # r9 (adversary-42ec2264.json A1-A5): r8's byte scan that looked for each record in every encoding is gone. A UTF-16 line can hold the exact bytes of a UTF-8 append, so a
     # mixed log has no unambiguous decoding, and every rule of that scan fabricated (A1) or lost (A2) a record, or scanned or buffered without bound (A3-A5). The reader is the
-    # base's again (the file's mark decides, else UTF-8) and NAMES every log whose mark is not UTF-8 on stderr (GATE_LOG_FOREIGN_ENCODING encoding=<name> path=<log>): the
-    # UTF-16 / UTF-32 cells read ["BUSY"] (what the mark says) and the loss of the UTF-8 QUIET record is typed, never silent. A UTF-8 log, with or without the UTF-8 mark,
-    # reads both records and is not named. RED on 42ec2264: the UTF-16 and UTF-32 cells read ["BUSY", "QUIET"] through the scan and no log is named.
-    # r9 (adversary-98d446fb.json A3): the path is a JSON string with every non-ASCII character escaped, so the note is ASCII whatever the console code page
-    FOREIGN_NOTE_RX = r"(?m)^GATE_LOG_FOREIGN_ENCODING encoding=(\S+) path=(\"[ -~]*\")\r?$"
+    # base's again (the file's mark decides, else UTF-8) and hands every log whose mark is not UTF-8 back to the caller (-ForeignEncodingLog: encoding, path; the chain counts
+    # them as foreignEncoding=<n>): the UTF-16 / UTF-32 cells read ["BUSY"] (what the mark says) and the loss of the UTF-8 QUIET record is typed, never silent. A UTF-8 log,
+    # with or without the UTF-8 mark, reads both records and is not listed. RED on 42ec2264: the UTF-16 and UTF-32 cells read ["BUSY", "QUIET"] through the scan, no log listed.
+    # r9 fix 2 (adversary-98d446fb.json A2/A3, adversary-dfb05dfa.json A3): the reader writes nothing to stderr (a note there could throw, lose a non-ASCII path or block).
     FOREIGN_WEB_NAMES = {"utf-16-le": "utf-16", "utf-16-be": "utf-16BE", "utf-32-le": "utf-32", "utf-32-be": "utf-32BE"}
-
-    @classmethod
-    def foreign_notes(cls, err: str) -> list[tuple[str, str]]:
-        return [(enc, json.loads(path)) for enc, path in re.findall(cls.FOREIGN_NOTE_RX, err)]
     SEED_BUSY = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=90,90,90 mean=90.0% state=BUSY note=seed é\r\n"
     BATCH_PROBE_PS = r"""
 param([string]$Batch, [string]$Preflight, [string]$Thermal, [string]$Chain, [string]$RunDir, [string]$QuietScript, [string]$Share, [string]$Pwsh)
@@ -2329,9 +2324,11 @@ $global:seenArgs = @()
 $q = Invoke-QuietProbe 'leg' 'r8' 120 $th
 if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }
 Import-Module $Chain -Force -DisableNameChecking
-$recs = ConvertFrom-VenueGateLog -Path @((Join-Path $RunDir 'gate.log')) -Venue bachelor
+$fl = [System.Collections.Generic.List[object]]::new()
+$recs = ConvertFrom-VenueGateLog -Path @((Join-Path $RunDir 'gate.log')) -Venue bachelor -ForeignEncodingLog $fl
 $states = @($recs | ForEach-Object { [string]$_.state })
-[ordered]@{ verdict = [string]$q.verdict; code = [string]$q.code; args = @($global:seenArgs | ForEach-Object { [string]$_ }); states = $states } | ConvertTo-Json -Compress -Depth 4
+$foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
+[ordered]@{ verdict = [string]$q.verdict; code = [string]$q.code; args = @($global:seenArgs | ForEach-Object { [string]$_ }); states = $states; foreign = $foreign } | ConvertTo-Json -Compress -Depth 4
 """
 
     def run_batch_probe(self, name: str, seed: bytes | None) -> tuple[dict, Path, str]:
@@ -2352,7 +2349,16 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
         got["states"] = [got["states"]] if isinstance(got["states"], str) else list(got["states"] or [])
+        got["foreign"] = self.pairs(got.get("foreign"))
         return got, run / "gate.log", r.stderr
+
+    @staticmethod
+    def pairs(v: object) -> list[tuple[str, str]]:
+        # ConvertTo-Json writes one pair as a flat 2-list and none as null or []
+        if not v:
+            return []
+        v = [v] if isinstance(v[0], str) else v
+        return [(str(a), str(b)) for a, b in v]
 
     def test_encoding_preserve_1_r9_a_reused_marked_gate_log_is_read_by_its_mark_and_named(self) -> None:
         cells = (("utf-16-le", "utf-16-le", b"\xff\xfe"), ("utf-16-be", "utf-16-be", b"\xfe\xff"), ("utf-32-le", "utf-32-le", b"\xff\xfe\x00\x00"),
@@ -2368,19 +2374,18 @@ $states = @($recs | ForEach-Object { [string]$_.state })
                 raw = log.read_bytes()
                 self.assertTrue(raw.startswith(seed), f"the seed's bytes changed: {raw[:80]!r}")
                 self.assertGreater(len(raw), len(seed), "the probe appended nothing")
-                notes = self.foreign_notes(err)
+                notes = got["foreign"]
                 if codec == "utf-8":
                     self.assertEqual(got["states"], ["BUSY", "QUIET"], f"{label}: the quiet-rate history lost a probe record: {got['states']} {raw[:240]!r}")
-                    self.assertEqual(notes, [], f"{label}: a UTF-8 log is named foreign: {err}")
+                    self.assertEqual(notes, [], f"{label}: a UTF-8 log is listed foreign: {got}")
                 else:
                     self.assertEqual(got["states"], ["BUSY"], f"{label}: the reader guessed at bytes its mark does not name: {got['states']} {raw[:240]!r}")
-                    self.assertEqual(notes, [(self.FOREIGN_WEB_NAMES[codec], str(log))], f"{label}: the reader did not name the log whose mark is not UTF-8: {err}")
+                    self.assertEqual(notes, [(self.FOREIGN_WEB_NAMES[codec], str(log))], f"{label}: the reader did not list the log whose mark is not UTF-8: {got}")
         with self.subTest(seed="absent"):
             got, log, err = self.run_batch_probe("absent", None)
             self.assertFalse(log.read_bytes().startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")), log.read_bytes()[:8])
             self.assertEqual(got["states"], ["QUIET"], f"{got} {err}")
-            self.assertEqual(self.foreign_notes(err), [], err)
-            self.assertNotIn("GATE_LOG_FOREIGN_ENCODING", err)
+            self.assertEqual(got["foreign"], [], got)
 
     # The reader's contract as an exact oracle (r9): [IO.StreamReader]::new(path, UTF-8, detectEncodingFromByteOrderMarks) decodes the whole file in the encoding its mark names
     # (.NET's order: FE FF, then FF FE 00 00 before FF FE, then EF BB BF, then 00 00 FE FF), else UTF-8, invalid bytes as U+FFFD; ReadLine breaks at CRLF, CR or LF and at nothing
@@ -2388,12 +2393,16 @@ $states = @($recs | ForEach-Object { [string]$_.state })
     # adversary-98d446fb.json A6: Python's \S and \b are not .NET's, so the oracle spells .NET's classes out. .NET \s is [\f\n\r\t\v\x85\p{Z}] (Python's also takes U+001C-U+001F),
     # \d is \p{Nd} in both, and .NET's \b sees a word character in \p{L}, \p{Mn}, \p{Nd}, \p{Pc}, U+200C and U+200D (Python's \w has no Mn, U+200C or U+200D).
     NET_NONSPACE = r"[^\f\n\r\t\v\x85 \xa0  -     　]"
-    PROBE_RX = re.compile(r"^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (" + NET_NONSPACE + r"+) samples=" + NET_NONSPACE + r"+ mean=(" + NET_NONSPACE
-                          + r"+) state=(QUIET|BUSY|UNKNOWN)")
+    # adversary-dfb05dfa.json A9: .NET matches UTF-16 code units, so a character past U+FFFF is two surrogates: neither is a digit (\d) nor a word character (\b)
+    NET_DIGIT = r"(?:(?![\U00010000-\U0010ffff])\d)"
+    PROBE_RX = re.compile(r"^PROBE (venue-quiet-probe-(" + NET_DIGIT + "{8}T" + NET_DIGIT + "{6})" + NET_DIGIT + "{3}Z) (" + NET_NONSPACE + r"+) samples=" + NET_NONSPACE
+                          + r"+ mean=(" + NET_NONSPACE + r"+) state=(QUIET|BUSY|UNKNOWN)")
 
     @staticmethod
     def net_word_char(ch: str) -> bool:
         import unicodedata
+        if ord(ch) > 0xFFFF:
+            return False
         return unicodedata.category(ch) in ("Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Nd", "Pc") or ch in "‌‍"
 
     @classmethod
@@ -2534,23 +2543,30 @@ $states = @($recs | ForEach-Object { [string]$_.state })
                 (d / f"edge-{name}-{codec}.log").write_bytes((boms[codec] if codec != "utf-8" else b"")
                                                              + f"PROBE {jid} bachelor samples={samples} mean=1.0% state={tail}\r\n".encode(codec))
                 cases[f"edge-{name}-{codec}"] = []
-        # A4: one log given twice is read and named once
+        # adversary-dfb05dfa.json A9: a state word followed by a character past U+FFFF (a surrogate pair in .NET: a \b, so a record)
+        jid = probe_line()[1][0]
+        (d / "edge-astral-utf-8.log").write_bytes(f"PROBE {jid} bachelor samples=1/1/1 mean=1.0% state=QUIET{chr(0x10400)}\r\n".encode("utf-8"))
+        cases["edge-astral-utf-8"] = []
+        # a log given twice is read twice, as the base read every path given (adversary-dfb05dfa.json A1: folding spellings lost a log), its record counted once, and it is
+        # listed once per time it was read
         twice = d / "adv98-a4-twice.log"
         twice.write_bytes(b"\xff\xfe" + a2_busy.encode("utf-16-le"))
         q = lambda s: str(s).replace("'", "''")
-        script = (f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n$out = [ordered]@{{}}\n"
-                  + "".join(f"$r = ConvertFrom-VenueGateLog -Path @('{q(d / (k + '.log'))}') -Venue bachelor; $out['{k}'] = @($r | ForEach-Object {{ ,@([string]$_.jobId, [string]$_.state) }})\n"
+        rows = ("@($r | ForEach-Object {{ ,@([string]$_.jobId, [string]$_.state) }})", "@($fl | ForEach-Object {{ ,@([string]$_.encoding, [string]$_.path) }})")
+        script = (f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n$out = [ordered]@{{}}; $fo = [ordered]@{{}}\n"
+                  + "".join(f"$fl = [System.Collections.Generic.List[object]]::new(); $r = ConvertFrom-VenueGateLog -Path @('{q(d / (k + '.log'))}') -Venue bachelor "
+                            f"-ForeignEncodingLog $fl; $out['{k}'] = {rows[0]}; $fo['{k}'] = {rows[1]}\n".replace("{{", "{").replace("}}", "}")
                             for k in cases)
-                  + f"$r = ConvertFrom-VenueGateLog -Path @('{q(twice)}', '{q(twice)}') -Venue bachelor; $out['adv98-a4-twice'] = @($r | ForEach-Object {{ ,@([string]$_.jobId, [string]$_.state) }})\n"
-                  + "$out | ConvertTo-Json -Compress -Depth 5\n")
+                  + f"$fl = [System.Collections.Generic.List[object]]::new(); $r = ConvertFrom-VenueGateLog -Path @('{q(twice)}', '{q(twice)}') -Venue bachelor "
+                    f"-ForeignEncodingLog $fl; $out['adv98-a4-twice'] = {rows[0]}; $fo['adv98-a4-twice'] = {rows[1]}\n".replace("{{", "{").replace("}}", "}")
+                  + "[ordered]@{ records = $out; foreign = $fo } | ConvertTo-Json -Compress -Depth 6\n")
         f = self.case / "r8-mixed-read.ps1"
         f.write_text(script, encoding="utf-8")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        got = json.loads(r.stdout.strip().splitlines()[-1])
-        notes = {p: w for w, p in self.foreign_notes(r.stderr)}
-        self.assertEqual(len(self.foreign_notes(r.stderr)), len(notes), f"a log is named twice: {r.stderr}")
-        self.assertEqual(r.stderr.count("GATE_LOG_FOREIGN_ENCODING"), len(notes), f"a note the pattern does not read: {r.stderr[-2000:]}")
+        self.assertEqual(r.stderr, "", "the reader writes nothing to stderr")
+        both = json.loads(r.stdout.strip().splitlines()[-1])
+        got, fo = both["records"], both["foreign"]
         foreign = 0
         for k in cases:
             with self.subTest(log=k):
@@ -2560,85 +2576,69 @@ $states = @($recs | ForEach-Object { [string]$_.state })
                 g = got[k]
                 g = [g] if g and isinstance(g[0], str) else list(g or [])
                 self.assertEqual([list(x) for x in g], want, f"{k}: {p.read_bytes()[:400]!r}")
-                self.assertEqual(notes.get(str(p)), web, f"{k}: the GATE_LOG_FOREIGN_ENCODING note: {r.stderr[-2000:]}")
-        # the generated set exercises both sides of the note, and the adversary rows read what their mark says: A1 fabricates nothing, A2's UTF-16 / UTF-32 logs are named
+                self.assertEqual(self.pairs(fo[k]), [(web, str(p))] if web else [], f"{k}: the -ForeignEncodingLog entry: {fo[k]}")
+        # the generated set exercises both sides of the list, and the adversary rows read what their mark says: A1 fabricates nothing, A2's UTF-16 / UTF-32 logs are listed
         self.assertGreater(foreign, 10)
         self.assertLess(foreign, len(cases) - 10)
         self.assertEqual(self.own_encoding_oracle((d / "adv42-a1.log").read_bytes()), ([], "utf-16"))
         self.assertEqual(self.own_encoding_oracle((d / "adv42-a2-utf-16-le.log").read_bytes())[0], [["venue-quiet-probe-20261201T010204005Z", "BUSY"]])
-        # A4: the log given twice: its record once and its note once (the "named twice" check above counts every note)
+        self.assertEqual(len(self.own_encoding_oracle((d / "edge-astral-utf-8.log").read_bytes())[0]), 1)
         g = got["adv98-a4-twice"]
         self.assertEqual([list(x) for x in ([g] if g and isinstance(g[0], str) else list(g or []))], [["venue-quiet-probe-20261201T010204005Z", "BUSY"]])
-        self.assertEqual(notes.get(str(twice)), "utf-16", r.stderr[-2000:])
+        self.assertEqual(self.pairs(fo["adv98-a4-twice"]), [("utf-16", str(twice))] * 2)
         # A6: the .NET classes decide the edge rows (a hyphen is no word character and U+001C is no \s: a record each; U+0085, U+00A0 and U+3000 are \s, and U+200C, U+200D and
         # U+0301 are word characters: no record)
         self.assertEqual({k[5:-6]: len(self.own_encoding_oracle((d / (k + ".log")).read_bytes())[0]) for k in cases if k.startswith("edge-") and k.endswith("-utf-8")},
-                         {"zwnj": 0, "acute": 0, "hyphen": 1, "fs": 1, "nbsp": 0, "zwj": 0, "nel": 0, "ideo": 0})
+                         {"zwnj": 0, "acute": 0, "hyphen": 1, "fs": 1, "nbsp": 0, "zwj": 0, "nel": 0, "ideo": 0, "astral": 1})
 
-    # r9 (adversary-42ec2264.json A3, A5): every log is read the one way, line by line through ONE reader, whatever its size. There is no size branch (A5: a length read before
-    # the bytes could pass a cap the read then exceeded), nothing reads the whole file (A3: `$(...)` gathered the ReadLines fallback whole; ReadAllBytes / ReadAllLines hold it),
-    # and the encoding the note names is the one that reader decoded with (no second open to go stale). Pinned by the function's code, comments aside.
-    def test_encoding_preserve_1_r9_the_history_reader_streams_one_reader_with_no_size_branch(self) -> None:
+    # r9 (adversary-42ec2264.json A3, A5): every log is read the one way, through ONE reader, whatever its size: there is no size branch (A5: a length read before the bytes
+    # could pass a cap the read then exceeded), and the encoding listed is the one that reader decoded with (no second open to go stale). r9 fix 2: that read IS the base's
+    # ReadAllLines (adversary-dfb05dfa.json A2 and A4: read-only sharing, so no writer rewrites the file under the read, and every line held as the base held them;
+    # adversary-98d446fb.json A1: the file is closed BEFORE any line is matched, so the reader holds it no longer than the base did), every path given is read (dfb05dfa A1),
+    # and nothing in the reader writes to a stream (98d446fb A2/A3, dfb05dfa A3). Pinned by the function's code, comments aside.
+    def test_encoding_preserve_1_r9_the_history_reader_is_the_base_read_on_one_reader(self) -> None:
         mod = MODULE.read_text(encoding="utf-8").replace("\r\n", "\n")
         fn = mod[mod.index("function ConvertFrom-VenueGateLog {"):]
         fn = re.sub(r"(?s)<#.*?#>", "", fn[:fn.index("\n}\n") + 3])
         code = "\n".join(l.strip() for l in fn.splitlines() if l.strip() and not l.lstrip().startswith("#"))
-        # r9 (adversary-98d446fb.json A1): the one reader shares read AND write, so a probe's append while the table reads is never refused
-        self.assertIn("$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)", code)
+        self.assertIn("$fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)", code)
         self.assertIn("$sr = [IO.StreamReader]::new($fs, [Text.UTF8Encoding]::new($false), $true)", code)
-        self.assertIn("while ($null -ne ($line = $sr.ReadLine())) {", code)
-        self.assertIn("finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }", code)
-        self.assertIn("$sr.CurrentEncoding", code)
-        for token in ("ReadAllBytes", "ReadAllLines", "ReadLines(", "ReadToEnd", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1", "[IO.File]::"):
-            self.assertNotIn(token, code, f"r9: {token} is back in the history reader")
-        for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes"):
-            self.assertNotIn(token, mod, f"r9: r8's byte scan ({token}) is back in the module")
-        # A2 and A3: the one stderr write is best-effort and its path is ASCII JSON
-        self.assertEqual(len(re.findall(r"\[Console\]::Error\.WriteLine\(", code)), 1, code)
-        self.assertIn("try { [Console]::Error.WriteLine('GATE_LOG_FOREIGN_ENCODING encoding=' + $sr.CurrentEncoding.WebName + ' path=' + (ConvertTo-Json -InputObject $p -Compress "
-                      "-EscapeHandling EscapeNonAscii)) } catch { }", code)
-        # A2 and A3 siblings: the two "gate log not handed to the probe" diagnostics print their reason (which names the path) as ASCII JSON; the batch's is best-effort too (the
-        # chain's goes through Write-ChainDiag, which already is)
+        self.assertIn("$enc = $sr.CurrentEncoding", code)
+        self.assertIn("while ($null -ne ($line = $sr.ReadLine())) { $lines.Add($line) }", code)
+        self.assertIn("} catch { $PSCmdlet.WriteError($_) } finally { if ($null -ne $sr) { $sr.Dispose() } elseif ($null -ne $fs) { $fs.Dispose() } }", code)
+        # the file is closed (the finally above) before the first line is matched, and a log read part way counts for nothing
+        self.assertLess(code.index("finally { if ($null -ne $sr) { $sr.Dispose() }"), code.index("$m = $rx.Match($line)"))
+        self.assertLess(code.index("if (-not $whole) { continue }"), code.index("$m = $rx.Match($line)"))
+        self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
+        for token in ("ReadAllBytes", "ReadAllLines", "ReadLines(", "ReadToEnd", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1", "[IO.File]::",
+                      "FileShare]::ReadWrite", "HashSet", "[Console]::", "Write-Host", "Write-Warning", "Write-Information", "ConvertTo-Json"):
+            self.assertNotIn(token, code, f"r9: {token} is in the history reader")
+        for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes", "GATE_LOG_FOREIGN_ENCODING"):
+            self.assertNotIn(token, mod, f"r9: {token} is back in the module")
+        # the chain counts the listed logs on its two source lines; the pin diagnostics are the base's text (the batch's is best-effort, as the chain's Write-ChainDiag)
+        run = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("$records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -ForeignEncodingLog $foreign", run)
+        self.assertIn('Write-Output "QUIET_RATE_SOURCES logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign)"', run)
+        self.assertIn('L "QUIET_RATE_TABLE logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign) hours=', run)
         for script, line in ((RUNNER, "Write-ChainDiag \"$(if ($gatePin.state -ceq 'REFUSED') { 'LEG_SPEC_IS_CHAIN_OUTPUT ' })gate log not handed to the probe ${Name}: "
-                                      "$(ConvertTo-Json -InputObject ($gatePin.reason -replace '\\s+', ' ') -Compress -EscapeHandling EscapeNonAscii)\""),
-                             (DV / "Invoke-VenueLeaseBatch.ps1", "try { [Console]::Error.WriteLine(\"gate log not handed to the probe ${Name}: $(ConvertTo-Json -InputObject "
-                                                                 "($gatePin.reason -replace '\\s+', ' ') -Compress -EscapeHandling EscapeNonAscii)\") } catch { }")):
+                                      "$($gatePin.reason -replace '\\s+', ' ')\""),
+                             (DV / "Invoke-VenueLeaseBatch.ps1", "try { [Console]::Error.WriteLine(\"gate log not handed to the probe ${Name}: $($gatePin.reason -replace '\\s+', ' ')\") } "
+                                                                 "catch { }")):
             text = [l.strip() for l in script.read_text(encoding="utf-8").splitlines() if "gate log not handed to the probe" in l and not l.lstrip().startswith("#")]
             self.assertEqual(text, [line], script.name)
-        self.assertIn("function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }", RUNNER.read_text(encoding="utf-8"))
+        self.assertIn("function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text) } catch { } }", run)
 
-    # r9 (adversary-98d446fb.json A1, A2, A3, A5), by behaviour, in one pwsh process:
-    # A1: while the reader is reading a large log (150000 lines), the base's two writers (AppendAllText, the hard-cutoff appender; Add-Content under Stop, the plain one) append
-    #     to it from the main thread over and over: every append succeeds, and enough of them overlap the read. RED on 98d446fb: the reader shared read only and refused them.
-    # A2: with [Console]::Error replaced by a disposed writer, a UTF-16 log still gives its record under Stop. RED on 98d446fb: the note threw and the table was lost.
-    # A3: with the console encoding set to ASCII (a code page that has no CJK), the note for a log under a non-ASCII folder is ASCII and its JSON path decodes to the exact path.
-    #     RED on 98d446fb: the folder printed as '??'.
-    # A5: a log whose second block is byte-range locked by another handle fails part way: under -ErrorAction SilentlyContinue none of its records count (the base's ReadAllLines
-    #     added none) and the next log is read; under Stop the call throws. RED on 98d446fb: the first block's record was already in the history.
+    # r9, by behaviour, in one pwsh process:
+    # adversary-98d446fb.json A2: with [Console]::Error replaced by a disposed writer, a UTF-16 log still gives its record under Stop (RED on 98d446fb: its note threw).
+    # adversary-98d446fb.json A5: a log whose second block is byte-range locked by another handle fails part way: under -ErrorAction SilentlyContinue none of its records count
+    #     (the base's ReadAllLines added none) and the next log is read; under Stop the call throws (RED on 98d446fb: the call threw under SilentlyContinue too).
+    # adversary-98d446fb.json A3: a log under a non-ASCII folder is listed with its exact path and nothing reaches stderr.
     READER_FAULTS_PS = r"""
-param([string]$Module, [string]$Dir)
+param([string]$Module, [string]$Dir, [string]$Cjk)
 $ErrorActionPreference = 'Stop'
 Import-Module $Module -Force -DisableNameChecking
 $out = [ordered]@{}
 $rec = 'PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET'
-# A1
-$big = Join-Path $Dir 'a1-big.log'
-[IO.File]::WriteAllText($big, (($rec + "`r`n") * 150000))
-$ps = [PowerShell]::Create()
-[void]$ps.AddScript("param(`$m, `$p) Import-Module `$m -Force -DisableNameChecking; @(ConvertFrom-VenueGateLog -Path @(`$p) -Venue bachelor).Count").AddArgument($Module).AddArgument($big)
-$h = $ps.BeginInvoke()
-$ok = 0; $refused = @(); $overlap = 0; $i = 0
-while (-not $h.IsCompleted -and $i -lt 400) {
-    $i++
-    $line = "PROBE venue-quiet-probe-20261202T0102$('{0:d2}' -f ($i % 60))$('{0:d3}' -f $i)Z bachelor samples=1/1/1 mean=1.0% state=BUSY"
-    try {
-        if ($i % 2) { [IO.File]::AppendAllText($big, $line + [Environment]::NewLine) } else { $line | Add-Content -LiteralPath $big }
-        $ok++; if (-not $h.IsCompleted) { $overlap++ }
-    } catch { $refused += $_.Exception.Message }
-    [Threading.Thread]::Sleep(5)
-}
-$readCount = try { $ps.EndInvoke($h) } catch { -1 }; $ps.Dispose()
-$out.a1 = [ordered]@{ ok = $ok; overlap = $overlap; refused = @($refused | Select-Object -First 2); read = @($readCount)[0] }
 # A2
 $u16 = Join-Path $Dir 'a2-utf16.log'
 [IO.File]::WriteAllText($u16, $rec + "`r`n", [Text.UnicodeEncoding]::new($false, $true))
@@ -2659,41 +2659,58 @@ try {
     catch { $out.a5silent = 'THREW ' + $_.Exception.Message }
     try { [void](ConvertFrom-VenueGateLog -Path @($locked, $good) -Venue bachelor -ErrorAction Stop); $out.a5stop = 'RETURNED' } catch { $out.a5stop = 'THREW' }
 } finally { $lk.Unlock(8192, 1000000); $lk.Dispose() }
-$out | ConvertTo-Json -Compress -Depth 4
+# A3
+$cjkDir = Join-Path $Dir $Cjk
+[void][IO.Directory]::CreateDirectory($cjkDir)
+$cjkLog = Join-Path $cjkDir 'gate.log'
+[IO.File]::WriteAllText($cjkLog, $rec + "`r`n", [Text.UnicodeEncoding]::new($false, $true))
+$fl = [System.Collections.Generic.List[object]]::new()
+$out.a3 = @(ConvertFrom-VenueGateLog -Path @($cjkLog) -Venue bachelor -ForeignEncodingLog $fl | ForEach-Object { $_ } | ForEach-Object { [string]$_.state })
+$out.a3foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
+$out.a3path = $cjkLog
+# ASCII JSON: stdout uses the console code page, which may have no CJK
+$out | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii
 """
 
-    def test_encoding_preserve_1_r9_the_history_reader_shares_writes_survives_its_note_and_counts_only_whole_logs(self) -> None:
+    def test_encoding_preserve_1_r9_the_history_reader_survives_a_dead_stderr_and_counts_only_whole_logs(self) -> None:
         d = self.case / "r9-faults"
         d.mkdir()
         f = self.case / "r9-faults.ps1"
         f.write_text(self.READER_FAULTS_PS, encoding="utf-8")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d)], capture_output=True, text=True, timeout=300)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d), "-Cjk", "東京"],
+                           capture_output=True, text=True, encoding="utf-8", timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        with self.subTest(a="A1"):
-            self.assertEqual(got["a1"]["refused"], [], f"an append was refused while the table read the log: {got['a1']}")
-            self.assertGreaterEqual(got["a1"]["overlap"], 5, f"too few appends overlapped the read to prove anything: {got['a1']}")
-            self.assertGreaterEqual(got["a1"]["read"], 1, got["a1"])
         with self.subTest(a="A2"):
             self.assertEqual(got["a2"], ["QUIET"], got["a2"])
         with self.subTest(a="A5"):
             self.assertEqual(got["a5silent"], ["venue-quiet-probe-20261204T010203004Z"], f"a log that failed part way left records in the history: {got['a5silent']}")
             self.assertEqual(got["a5stop"], "THREW")
         with self.subTest(a="A3"):
-            folder = d / "東京"
-            folder.mkdir()
-            log = folder / "gate.log"
-            log.write_bytes(b"\xff\xfe" + (self.SEED_BUSY).encode("utf-16-le"))
-            q = lambda s: str(s).replace("'", "''")
-            g = self.case / "r9-a3.ps1"
-            # stderr as a console code page with no CJK would print it: an ASCII writer on the real stderr handle (setting OutputEncoding needs a console, which CI may lack)
-            g.write_text("$w = [IO.StreamWriter]::new([Console]::OpenStandardError(), [Text.ASCIIEncoding]::new()); $w.AutoFlush = $true; [Console]::SetError($w)\n"
-                         f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n"
-                         f"[void](ConvertFrom-VenueGateLog -Path @('{q(log)}') -Venue bachelor)\n", encoding="utf-8-sig")
-            r3 = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(g)], capture_output=True, timeout=120)
-            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
-            err = r3.stderr.decode("ascii", errors="strict")
-            self.assertEqual(self.foreign_notes(err), [("utf-16", str(log))], err)
+            self.assertEqual(got["a3"], ["QUIET"], got)
+            self.assertEqual(self.pairs(got["a3foreign"]), [("utf-16", got["a3path"])], got)
+            self.assertIn("東京", got["a3path"])
+            self.assertNotIn("GATE_LOG_FOREIGN_ENCODING", r.stderr)
+
+    # r9 (sol r7 B1; adversary-dfb05dfa.json A3): the chain's quiet-rate table counts the logs whose mark is not UTF-8 on its source line, and writes nothing to stderr for
+    # them however many there are (60 BOM-only UTF-16 logs: a note per log on stderr could fill a pipe nobody drains). The UTF-8 log's record is in the table.
+    def test_encoding_preserve_1_r9_the_quiet_rate_table_counts_foreign_logs_on_its_source_line(self) -> None:
+        d = self.case / "r9-table"
+        d.mkdir()
+        logs = []
+        for i in range(60):
+            p = d / f"u16-{i:02d}.log"
+            p.write_bytes(b"\xff\xfe")
+            logs.append(p)
+        plain = d / "plain.log"
+        plain.write_bytes(b"PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET\r\n")
+        logs.append(plain)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(RUNNER), "-QuietRateTable", "-Venue", "bachelor",
+                            "-GateLogPath", ",".join(str(p) for p in logs), "-NowUtc", "2026-12-01T05:00:00Z"], capture_output=True, text=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^QUIET_RATE_SOURCES logs=61 foreignEncoding=60\r?$", r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^QUIET_RATE hour=01Z probes=1 quiet=1 ", r.stdout)
+        self.assertEqual(r.stderr, "", r.stderr[-2000:])
 
     # r9 (adversary-42ec2264.json A4: the scan's CR and LF searches each ran to the end of the file from every hit, quadratic on an LF-only or CR-only log): the reader is one pass,
     # so its time is LINEAR in the log's length for every line-break class. Pinned as a scaling ratio, not a wall-clock cap: the read of n and 4n records of an LF-only, CR-only and
