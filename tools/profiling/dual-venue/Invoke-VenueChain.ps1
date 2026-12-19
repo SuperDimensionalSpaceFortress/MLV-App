@@ -512,8 +512,11 @@ $suppDecision = @{}
 # Time only runs down, so no offer of this invocation can reach the ultra-magnus claim; the table stays empty and the census lists no ultra-magnus output, where a spec at
 # ultra-magnus's claim path was refused LEG_SPEC_IS_CHAIN_OUTPUT. The floor is the module's one rule (Test-VenueSupplementaryRoom), read as the proved object above; a
 # sibling without it judges as before (its decisions throw VENUE_HELPER_MISSING anyway).
-$suppRoom = ($null -eq $suppRoomCommand -or [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
-$suppJudge = ($suppEnabled -and -not $planDeadlineHit -and $suppRoom)
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A3 on 28423e01): but a planning sample is no longer one of them. Since r14/r15 the census judges the floor at
+# its own answer time (a refusal or a timeout under the floor there is retried without ultra-magnus's outputs, so no spec at an output no offer can reach is refused),
+# and the planning sample only excluded entries before that: a clock stepped back after planning (59.9 s at planning, 61.7 s at the census answer) left an eligible
+# entry unjudged, so its held offer with 61.4 s left was one final NOT_CENSUSED skip. Every entry is judged at planning; the census answer time alone decides the floor.
+$suppJudge = ($suppEnabled -and -not $planDeadlineHit)
 foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD = @{ why = ''; err = $null; eligible = $true }
     try {
@@ -549,7 +552,8 @@ if (-not $planDeadlineHit) {
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
     # r2 adversary pass 2 A2: the sheet folder's names are the look sheet AND the visual strip (strip-<legId>-...png) of THIS plan's legs; a directory at such a name counts with
     # everything under it (the copy writes inside it)
-    $topDirs = @($RunDir); $topPatterns = @('^(gate\.log|quiet-.+\.out\.txt|leg-.+\.out\.txt)\z')
+    # (r16 pass 35 A1: the RunDir's names are built per pass below: $runNoUm, and $runWithUm with the eligible entries' own supplementary names)
+    $topDirs = @($RunDir)
     # r10 (adversary pass 13 A3): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1 $stripDir;
     # the chain passes no -ReceiptRoot, so the leg's default under its main checkout), a folder the census never listed. That folder (VenueLegSpecPreflight.psm1
     # Get-VenueLegDefaultStripDir, the leg's own rule) is listed now, for the strip names only: no look sheet is copied without -SheetCopyDir.
@@ -611,10 +615,24 @@ if (-not $planDeadlineHit) {
     # write (leg-<name>.out.txt, quiet-<name>-pre-claim|under-claim.out.txt), so a plan name of that shape stays an output.
     $ownRunNames = [System.Collections.Generic.List[string]]::new()
     foreach ($pe in $plan) { $pn = [regex]::Escape([string]$pe.name); $ownRunNames.Add('leg-' + $pn + '\.out\.txt'); $ownRunNames.Add('quiet-' + $pn + '-(?:pre-claim|under-claim)\.out\.txt') }
-    $runNoUm = '^(gate\.log|(?!(?:leg-.+-ultra-magnus-supplementary|quiet-.+-um-suppl-.+)\.out\.txt\z)(?:quiet-.+\.out\.txt|leg-.+\.out\.txt)' + $(if ($ownRunNames.Count -gt 0) { '|' + ($ownRunNames -join '|') } else { '' }) + ')\z'
+    $runBase = 'gate\.log|(?!(?:leg-.+-ultra-magnus-supplementary|quiet-.+-um-suppl-.+)\.out\.txt\z)(?:quiet-.+\.out\.txt|leg-.+\.out\.txt)' + $(if ($ownRunNames.Count -gt 0) { '|' + ($ownRunNames -join '|') } else { '' })
+    $runNoUm = '^(' + $runBase + ')\z'
+    # r16 (adversary pass 35 A1 on 28423e01): the pass WITH ultra-magnus's outputs kept the broad wildcards for every entry, so with one entry eligible a NOT-eligible
+    # entry's supplementary-only transcript (leg-02-nosupp-cpu-ultra-magnus-supplementary.out.txt) was an output too and a spec linked there ended the chain exit 2 with
+    # room left, although its offer is skipped before either name is written. That pass now lists the pass without ultra-magnus plus the exact supplementary names of
+    # the ELIGIBLE entries only: the offer's transcript (Invoke-SupplementaryCore $sOut) and its probe's (Invoke-QuietProbe <name> um-suppl-<trigger>, trigger held or
+    # after-leg), the same per-entry rule as the sheet and strip names.
+    $umRunNames = [System.Collections.Generic.List[string]]::new()
+    foreach ($pe in $plan) {
+        $peD = $suppDecision[[string]$pe.name]
+        if ($null -eq $peD -or -not [bool]$peD.eligible) { continue }
+        $pn = [regex]::Escape([string]$pe.name)
+        $umRunNames.Add('leg-' + $pn + '-ultra-magnus-supplementary\.out\.txt'); $umRunNames.Add('quiet-' + $pn + '-um-suppl-(?:held|after-leg)\.out\.txt')
+    }
+    $runWithUm = '^(' + $runBase + $(if ($umRunNames.Count -gt 0) { '|' + ($umRunNames -join '|') } else { '' }) + ')\z'
     foreach ($withUm in $(if ($umListed) { @($true, $false) } else { @($false) })) {
         $passFiles = @(@($chainLogFs) + $claimFiles + $(if ($withUm) { @(Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir) } else { @() }))
-        $passDirs = @($topDirs); $passPatterns = @($(if ($withUm) { $topPatterns } else { $runNoUm }))
+        $passDirs = @($topDirs); $passPatterns = @($(if ($withUm) { $runWithUm } else { $runNoUm }))
         if ($legAlts.Count -gt 0) {
             $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
             foreach ($la in $legAlts) {
@@ -838,7 +856,8 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $suppD = $suppDecision[[string]$Leg.name]
     # r13 (adversary pass 27 A1 on d37fe89a): an entry the admission floor left unjudged ($suppRoom false at planning, r12 pass 26 A4) is no SUPPLEMENTARY_ERROR: it goes
     # on to the stop and floor checks below as a judged entry does (DEADLINE_NEAR under the floor, as before r12). Only a judged plan missing an entry is a defect.
-    if ($null -eq $suppD -and $suppRoom) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
+    # (r16 pass 35 A3: every entry of a judged plan is judged, whatever the planning clock read)
+    if ($null -eq $suppD -and $suppJudge) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
     if ($null -ne $suppD) {
         if ($null -ne $suppD.err) { throw $suppD.err }
         $why = $suppD.why
@@ -851,7 +870,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # is never launched there: its claim and sheet names were not checked against the judged specs. Under the floor it is DEADLINE_NEAR (above); a wall clock that went BACK
     # since then cannot make it censused, so with room again it is one final NOT_CENSUSED skip, never DEADLINE_NEAR with room left nor a claim the census did not list.
     # (r15 pass 32 A5: the detail names what the census did, never one fixed reason: an entry unjudged at planning, or the census's own note)
-    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec ($(if ($null -eq $suppD) { 'this leg was not judged at planning, which ran under the admission floor, so the output census listed no ultra-magnus output for it' } else { $suppCensusNote }))" $true; return }
+    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec ($(if ($null -eq $suppD) { 'this leg was not judged at planning, so the output census listed no ultra-magnus output for it' } else { $suppCensusNote }))" $true; return }
     $idle = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir
     if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "holder $($idle.holder) liveTickets=$($idle.liveTickets)" $false; return }
     $share = $SupplementaryAgentShare

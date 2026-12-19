@@ -24,8 +24,16 @@ Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
 $script:VenueCensusNative = $null   # (r15 pass 33 A2: the type the census runs on, Get-VenueCensusNativeType)
 
+function Test-VenueCensusNativeType($Type) {
+    # r16 (adversary pass 35 A4 on 28423e01): a census type is a [Type] whose CollectWithin exists; any other cached value (a DateTime a caller's alias answered) is none
+    $Type -is [type] -and $null -ne $Type.GetMethod('CollectWithin')
+}
+
 function Initialize-VenueLegSpecNative {
-    if ($null -ne $script:VenueCensusNative) { return }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A4 on 28423e01): every helper here is called through this module's own function object (${function:...}),
+    # never by name, so a caller's global alias of a helper's name (Get-VenueCensusNativeType -> Get-Date) cannot answer it; a cached value that is no census type is
+    # selected again.
+    if (& ${function:Test-VenueCensusNativeType} $script:VenueCensusNative) { return }
     if (-not ('VenueLegSpecNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -95,18 +103,20 @@ public static class VenueLegSpecNative {
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
-        public bool Over() {
-            if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
-            return false;
-        }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A2 on 28423e01): Over() is OverAt's rule (the cap tested again after the wall sample), so a read or a
+        // worker step decides by the same samples a census answer does
+        public bool Over() { long ignored; return OverAt(out ignored); }
         // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A3 on 7bfc885b): Over() that hands back the ONE wall-clock sample it decided by, so a census answer's time
         // is the sample that made its state (a clock read before Over() and a step between the two gave a TIMEOUT the time of a sample with 60 s left).
         // r15 (pass 34 A2 on 199609cb): the monotonic tests come FIRST and the one wall sample LAST, so a TIMEOUT the cap (or an earlier expiry) decided is never timed
         // before it was decided (a wall sample read first and a pause before the stopwatch test timed a cap TIMEOUT with 60.12 s left when 59.92 s were).
+        // r16 (adversary pass 35 A2 on 28423e01): the cap is tested AGAIN after the wall sample, so a pause between the first cap test and the wall sample can never accept
+        // an answer timed after the cap (cap test at +29.999 s, wall sample at +30.199 s: a REFUSED kept where the TIMEOUT retry was owed). A cap seen only by that second
+        // test is TIMEOUT, timed by a wall sample taken after it was seen, never by the earlier one.
         public bool OverAt(out long nowTicks) {
             bool capped = expired || sw.ElapsedMilliseconds >= capMs;
             nowTicks = DateTime.UtcNow.Ticks;
+            if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }
             if (capped || (notAfter > 0 && nowTicks >= notAfter)) { expired = true; return true; }
             return false;
         }
@@ -393,9 +403,11 @@ public static class VenueLegSpecNative {
     }
 }
 '@
-        [VenueLegSpecNative]::Revision = (Get-VenueLegSpecNativeSource).revision
+        [VenueLegSpecNative]::Revision = (& ${function:Get-VenueLegSpecNativeSource}).revision
     }
-    $script:VenueCensusNative = Get-VenueCensusNativeType
+    $t = & ${function:Get-VenueCensusNativeType}
+    if (-not (& ${function:Test-VenueCensusNativeType} $t)) { throw "VENUE_CENSUS_NATIVE_TYPE_INVALID the identity pass's type could not be selected (got '$t')" }
+    $script:VenueCensusNative = $t
 }
 
 function Get-VenueLegSpecNativeSource {
@@ -415,7 +427,7 @@ function Get-VenueCensusNativeType {
     # 199609cb): nor is a type reused because its CollectWithin merely TAKES an answer time (7bfc885b's did, with the split timestamp and the truncated wait). The census
     # runs on the loaded VenueLegSpecNative only when it is tagged with THIS source's revision (the module that compiled it set Revision); otherwise this module's own source
     # is compiled once under a name derived from it (VenueLegSpecNativeR<revision>), so every revision of the source gets its own type.
-    $own = Get-VenueLegSpecNativeSource
+    $own = & ${function:Get-VenueLegSpecNativeSource}   # (r16 pass 35 A4: the function object, never the name)
     $t = 'VenueLegSpecNative' -as [type]
     $f = $(if ($null -ne $t) { $t.GetField('Revision') } else { $null })
     if ($null -ne $f -and [string]$f.GetValue($null) -ceq $own.revision) { return $t }
@@ -461,12 +473,12 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
-    Initialize-VenueLegSpecNative
-    $ms = ConvertTo-VenueBoundMs $BoundSec
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling: this module's helpers through their function objects, never by name)
+    $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
@@ -623,8 +635,9 @@ function Get-VenueChainOutputRefusal {
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): every answer carries answerUtc, the UTC time it was given (the native pass's own answer time;
     # a path refused before the pass answers when it is refused), so the caller judges a deadline at the answer, never by a clock sample after this call returned.
-    Initialize-VenueLegSpecNative
-    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
+    # r16 (adversary pass 35 A4 on 28423e01): the helpers are called through this module's function objects, and a census type that cannot be selected is a typed FAILED
+    try { & ${function:Initialize-VenueLegSpecNative} } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "the identity pass is unavailable ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    $full ={ param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
     try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
@@ -632,9 +645,9 @@ function Get-VenueChainOutputRefusal {
     try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
-    $ms = ConvertTo-VenueBoundMs $BoundSec
+    $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null; $at = [long]0
-    $rc = $script:VenueCensusNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+    $rc = $script:VenueCensusNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
     $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }
@@ -684,7 +697,7 @@ function Write-VenueChainOutput {
     the write would go through, so no byte of the spec changes. Returns state WRITTEN | REFUSED | FAILED and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $e = $null
     $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
@@ -697,7 +710,7 @@ function Open-VenueChainOutput {
     identity-checked against -SpecKeys and truncated now. Returns state OPEN (stream set; the caller writes with Write-VenueChainOpenOutput and disposes it) | REFUSED | FAILED, and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $s = $null; $e = $null
     $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
@@ -722,7 +735,7 @@ function Lock-VenueChainOutputName {
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $h = $null; $e = $null
     $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
@@ -764,5 +777,6 @@ function Get-VenueLegDefaultStripDir {
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
-Initialize-VenueLegSpecNative
+# (r16 pass 35 A4: through the function object, so a caller's alias of the name set before the import is never called)
+& ${function:Initialize-VenueLegSpecNative}
 Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir

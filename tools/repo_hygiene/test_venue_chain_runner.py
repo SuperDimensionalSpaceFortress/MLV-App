@@ -4669,19 +4669,18 @@ $out | ConvertTo-Json -Compress -Depth 3
         SEAM SWEEP (no sleep, no real clock race): the planning sample P and the census sample C are pinned true or false in a mutated runner, crossed with the real
         deadline (45 s ahead: the offer's own floor excludes it; 600 s: it does not) and the spec's path (ordinary, or <ClaimDir>\\ultra-magnus.claim.json). Oracle: the claim
         path is a chain output iff P and C; the offer is DEADLINE_NEAR at 45 s, RAN at 600 s iff P and C, else NOT_CENSUSED; ultra-magnus starts only on RAN."""
-        p_anchor = "$suppRoom = ($null -eq $suppRoomCommand -or [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
         # (r14 pass 29 A2 / pass 30 A1-A2: the census's floor is judged when the identity pass answers; C pins that answer-time sample. r15 pass 32 A1: at the pass's own
-        # answer time, $og.answerUtc)
+        # answer time, $og.answerUtc. r16 pass 35 A3: the planning sample P is gone (every entry is judged at planning; test_r16_p35_a3 sweeps a shifted planning clock),
+        # so the census answer alone decides: the oracle's "P and C" is C)
         c_anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))"
         spec_text = self.specs[0].read_text(encoding="utf-8")
-        for i, (p, c, ahead, at_claim_path) in enumerate(itertools.product((True, False), (True, False), (45, 600), (False, True))):
-            with self.subTest(plan_room=p, census_room=c, deadline_ahead=ahead, at_claim=at_claim_path):
+        self.assertNotIn("$suppRoom = ", RUNNER.read_text(encoding="utf-8"))
+        for i, (c, ahead, at_claim_path) in enumerate(itertools.product((True, False), (45, 600), (False, True))):
+            p = True
+            with self.subTest(census_room=c, deadline_ahead=ahead, at_claim=at_claim_path):
                 for f in (self.leg_log, self.quiet_log, self.claims / "ultra-magnus.claim.json"):   # (a failed row never leaves its claim-path spec to the next)
                     f.unlink(missing_ok=True)
-                runner = self.mutated_runner(p_anchor, f"$suppRoom = ${str(p).lower()}", 1)
-                text = runner.read_text(encoding="utf-8")
-                self.assertEqual(text.count(c_anchor), 1)
-                runner.write_text(text.replace(c_anchor, f"$roomAtAnswer = ${str(c).lower()}"), encoding="utf-8")
+                runner = self.mutated_runner(c_anchor, f"$roomAtAnswer = ${str(c).lower()}", 1)
                 self.claims.mkdir(parents=True, exist_ok=True)
                 spec = self.claims / "ultra-magnus.claim.json" if at_claim_path else self.specs[0]
                 if at_claim_path:
@@ -4922,11 +4921,14 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertIn("if (cutoff.OverAt(out answerTicks)) { return 2; }\n        specKeys = t.Result[0];", collect)
         self.assertIn("catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; }", collect)
         over_at = text[text.index("public bool OverAt(out long nowTicks) {"):text.index("public void Check(string why)")]
-        self.assertEqual(over_at.count("DateTime.UtcNow"), 1, "OverAt decides by one clock sample")
+        # (r16 pass 35 A2: one wall sample decides the absolute end; a second one only times a TIMEOUT the cap's re-test decided after it)
+        self.assertEqual(over_at.count("DateTime.UtcNow"), 2, "OverAt decides by one clock sample, and re-times only a cap seen after it")
         self.assertIn("(notAfter > 0 && nowTicks >= notAfter)", over_at)
         self.assertNotIn("Past(", over_at)
-        # (pass 34 A2: the monotonic tests first, the one wall sample last, so a TIMEOUT is never timed before it was decided)
-        self.assertIn("bool capped = expired || sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n            if (capped || ", over_at)
+        # (pass 34 A2: the monotonic tests first, the one wall sample next, so a TIMEOUT is never timed before it was decided; r16 pass 35 A2: and the cap is tested
+        # again after that wall sample, so no answer is taken after the cap)
+        self.assertIn("bool capped = expired || sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n"
+                      "            if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }\n            if (capped || ", over_at)
         # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
         # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
         # time is rounded UP to whole ms, so it is never given up in the end's last sub-millisecond)
@@ -5057,6 +5059,168 @@ $out | ConvertTo-Json -Compress -Depth 3
             with self.subTest(row=name):
                 got = self._pwsh_script(f"p34-a1-{i}.ps1", prelude + f"Import-Module '{pre}' -Force -DisableNameChecking\n" + probe + "\n")
                 self.assertEqual(got[-1:], [want])
+
+    def test_r16_p35_a1_a_with_um_pass_lists_the_supplementary_names_of_eligible_entries_only(self) -> None:
+        """r16 (adversary pass 35 A1 on 28423e01): the census pass WITH ultra-magnus's outputs kept the broad RunDir wildcards (leg-.+.out.txt, quiet-.+.out.txt) for
+        every entry, so with one eligible entry (sp-a) a NOT-eligible entry's supplementary-only transcript (leg-02-nosupp-cpu-ultra-magnus-supplementary.out.txt, or its
+        quiet-...-um-suppl-<trigger> probe) was an output too, and a spec hard-linked there ended the chain LEG_SPEC_IS_CHAIN_OUTPUT (exit 2) with room left, although
+        the offer skips that entry before it writes either name. The with-ultra-magnus pass now lists the pass without ultra-magnus plus the exact supplementary names
+        of the eligible entries. Rows: the adversary's three names of the ineligible entry (the chain runs, sp-a's offer RAN, nosupp never reaches ultra-magnus, the
+        spec intact); controls refused (sp-a's own supplementary transcript and probe, and nosupp's own Bachelor transcript)."""
+        nosupp = self.case / "nosupp.json"
+        nosupp.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "nosupp", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {}}}), encoding="utf-8")
+        spa = self.specs[0]
+        rows = (("leg-02-nosupp-cpu-ultra-magnus-supplementary.out.txt", nosupp, False),
+                ("quiet-02-nosupp-cpu-um-suppl-after-leg.out.txt", nosupp, False),
+                ("quiet-02-nosupp-cpu-um-suppl-held.out.txt", nosupp, False),
+                ("leg-01-sp-a-cpu-ultra-magnus-supplementary.out.txt", spa, True),
+                ("quiet-01-sp-a-cpu-um-suppl-after-leg.out.txt", spa, True),
+                ("leg-02-nosupp-cpu.out.txt", nosupp, True))
+        for i, (leaf, target, refused) in enumerate(rows):
+            with self.subTest(leaf=leaf):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                rd = self.case / f"lane-P35A1-{i}"
+                rd.mkdir(parents=True)
+                os.link(target, rd / leaf)
+                before = target.read_text(encoding="utf-8")
+                r = subprocess.run(self.chain_args(rd, [spa, nosupp], "-Backend", "cpu", deadline_sec=600), capture_output=True, text=True, encoding="utf-8",
+                                   errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertEqual(target.read_text(encoding="utf-8"), before, "the judged spec was replaced or deleted")
+                self.assertEqual("LEG_SPEC_IS_CHAIN_OUTPUT" in (r.stdout + r.stderr), refused, out)
+                (rd / leaf).unlink(missing_ok=True)
+                if refused:
+                    self.assertEqual(r.returncode, 2, out)
+                    self.assertEqual(self.starts(), [], out)
+                    continue
+                self.assertEqual(r.returncode, 0, out)
+                self.assertEqual(sorted((l, v) for l, v, _ in self.starts()), [("nosupp.json", "bachelor"), ("sp-a.json", "bachelor"), ("sp-a.json", "ultra-magnus")], out)
+        chain = RUNNER.read_text(encoding="utf-8")
+        loop = chain[chain.index("    foreach ($withUm in "):chain.index("    if ($og.state -ceq 'TIMEOUT') {")]
+        self.assertNotIn("$topPatterns", loop, "the with-ultra-magnus pass still lists the broad RunDir wildcards for every entry")
+
+    def _p35_fake_bound(self) -> Path:
+        """The identity pass's Bound class, read from the module and compiled with its two clocks replaced by scripted fakes (no sleep, no real clock)."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
+        self.assertGreater(bound.count("sw.ElapsedMilliseconds"), 0)
+        self.assertGreater(bound.count("DateTime.UtcNow.Ticks"), 0)
+        bound = bound.replace("sw.ElapsedMilliseconds", "P35Fake.NextMs()").replace("DateTime.UtcNow.Ticks", "P35Fake.NextWall()")
+        src = ("using System;\n"
+               "public static class P35Fake {\n"
+               "    public static long[] Ms = new long[] { 0 }; public static int Mi; public static long[] Wall = new long[] { 0 }; public static int Wi;\n"
+               "    public static long NextMs() { long v = Ms[Math.Min(Mi, Ms.Length - 1)]; Mi++; return v; }\n"
+               "    public static long NextWall() { long v = Wall[Math.Min(Wi, Wall.Length - 1)]; Wi++; return v; }\n"
+               "}\n"
+               "public static class P35Host {\n"
+               "    static bool Past(long n) { return n > 0 && P35Fake.NextWall() >= n; }\n"
+               + bound +
+               "    public static string Run(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P35Fake.Ms = ms; P35Fake.Mi = 0; P35Fake.Wall = wall; P35Fake.Wi = 0;\n"
+               "        long t; bool o = new Bound(capMs, notAfter).OverAt(out t);\n"
+               "        P35Fake.Mi = 0; P35Fake.Wi = 0;\n"
+               "        bool o2 = new Bound(capMs, notAfter).Over();\n"
+               "        return o + \" \" + t + \" \" + o2;\n"
+               "    }\n"
+               "}\n")
+        p = self.case / "p35-fake-bound.cs"
+        p.write_text(src, encoding="utf-8")
+        return p
+
+    def test_r16_p35_a2_an_answer_seen_after_the_cap_is_a_timeout_whatever_pause_splits_the_samples(self) -> None:
+        """r16 (adversary pass 35 A2 on 28423e01): Bound.OverAt tested the monotonic cap BEFORE its one wall sample and never after it, so a caller suspended between the
+        two (cap test at +29.999 s, wall sample at +30.199 s) took an answer after the 30 s cap with an answer time past it: the census kept a with-ultra-magnus REFUSED
+        (exit 2) where the TIMEOUT retry without ultra-magnus was owed, and the fault path could publish FAILED after the cap. The cap is now tested again after the wall
+        sample; a cap seen there is TIMEOUT, timed by a wall sample taken after it was seen. Over() (ReadWithin, every worker Check) is the same rule.
+        TIMING SWEEP (fake clocks, no sleep): the Bound class compiled from the module with its stopwatch and wall clock scripted. The first stopwatch reading m1 from
+        29.700 s to 30.100 s in 25 ms steps x the pause p between the cap test and the wall sample in {0, 1, 10, 99, 100, 200, 500, 1000} ms (the reading after it is
+        m1 + p) x the absolute end at the wall sample w1 in {none, w1 - 1 tick, w1, w1 + 1 tick, w1 + 1 s}. Oracle: over iff m1 >= cap or m1 + p >= cap or w1 >= end; an
+        accepted answer is timed w1; a TIMEOUT the second cap reading decided is timed by the wall sample after it (w2); Over() agrees with OverAt."""
+        cap = 30000
+        w1, w2 = 638_000_000_000_000_000, 638_000_000_000_000_000 + 7
+        rows, lines = [], [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p35_fake_bound()}'))"]
+        for m1 in range(29700, 30101, 25):
+            for p in (0, 1, 10, 99, 100, 200, 500, 1000):
+                for end in (None, w1 - 1, w1, w1 + 1, w1 + 10_000_000):
+                    rows.append((m1, p, end))
+                    lines.append(f"[P35Host]::Run([long[]]@({m1}, {m1 + p}), [long[]]@({w1}, {w2}), {cap}, {0 if end is None else end})")
+        got = self._pwsh_script("p35-a2-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (m1, p, end), g in zip(rows, got):
+            first = m1 >= cap
+            second = not first and m1 + p >= cap
+            wall = end is not None and w1 >= end
+            over = first or second or wall
+            t = w2 if (second and not first) else w1
+            want = f"{over} {t} {over}"
+            if g != want:
+                bad.append((m1, p, end, g, want))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+        self.assertTrue(any(r[0] < cap <= r[0] + r[1] for r in rows), "the sweep crosses the cap inside a pause")
+
+    def test_r16_p35_a3_a_planning_clock_sample_never_excludes_an_entry_the_census_answer_admits(self) -> None:
+        """r16 (adversary pass 35 A3 on 28423e01): the planning sample of the offer's admission floor still decided which entries the census judged, so a clock stepped
+        back after planning (59.9 s at planning, 61.7 s at the census answer) left an eligible entry unjudged: the census listed no ultra-magnus output, and the held offer
+        with 61.4 s left was one final NOT_CENSUSED skip. Every entry is now judged at planning, and the census answer time alone decides the floor.
+        SEAM SWEEP (no sleep): the planning block's clock is read SHIFTED by s seconds in a mutated runner (a planning sample later than the census answer by s), over s in
+        {0, 300, 539, 541, 545, 559, 560, 600, 1000} with -DeadlineUtc 600 s ahead, so the planning sample sees from 600 s down to -400 s while the real census answer has
+        about 600 s. Oracle: the offer RAN and ultra-magnus started for every s (the planning sample never decides); the planning block samples no clock at all."""
+        for s in (0, 300, 539, 541, 545, 559, 560, 600, 1000):
+            with self.subTest(planning_shift_sec=s):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                runner = self.mutated_runner("$suppDecision = @{}\n", "$suppDecision = @{}\n", 1)
+                text = runner.read_text(encoding="utf-8")
+                a, b = text.index("$suppDecision = @{}\n"), text.index("$suppCensusNote = ")
+                runner.write_text(text[:a] + text[a:b].replace("[DateTime]::UtcNow", f"[DateTime]::UtcNow.AddSeconds({s})") + text[b:], encoding="utf-8")
+                args = self.chain_args(self.case / f"lane-P35A3-{s}", [self.specs[0]], "-Backend", "cpu", runner=runner, deadline_sec=600)
+                r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertEqual(r.returncode, 0, out)
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(x["status"], x.get("reason")) for x in sup], [("RAN", None)], sup)
+                self.assertIn("ultra-magnus", [v for _, v, _ in self.starts()], out)
+        chain = RUNNER.read_text(encoding="utf-8")
+        start, end = chain.index("$suppDecision = @{}\n"), chain.index("$suppCensusNote = ")
+        self.assertNotIn("[DateTime]::UtcNow", chain[start:end], "the planning block still samples the clock")
+        self.assertNotIn("-NowUtc", chain[start:end], "the planning block still judges the floor")
+
+    def test_r16_p35_a4_a_callers_alias_never_answers_the_census_helpers(self) -> None:
+        """r16 (adversary pass 35 A4 on 28423e01): the census initializer called Get-VenueCensusNativeType and Get-VenueLegSpecNativeSource BY NAME, so a caller's global
+        alias (Get-VenueCensusNativeType -> Get-Date) answered it: the module cached a DateTime as the census type and the census call threw a method error instead of a
+        typed answer. Every census helper (those two, Initialize-VenueLegSpecNative, ConvertTo-VenueBoundMs, ConvertTo-VenueNotAfterTicks) is now called through the
+        module's own function object, and a cached value that is not a [Type] with CollectWithin is never used. Rows (one process each): an alias of each helper name set
+        BEFORE the import (the census answers OK and REFUSED with an answer time, the alias is never called); a cached non-type and a cached type without CollectWithin
+        (same answers); and the adversary's chain input in process (-NoSupplementary, the Get-Date alias): exit 0, the alias never called."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        spec = self.case / "p35-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        fn = "function global:Get-P35Alias { $global:p20n++; Get-Date }\n"
+        probe = (f"$b = [DateTime]::UtcNow; $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30; $o2 = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputFiles @('{spec}') -BoundSec 30; "
+                 "$e = [DateTime]::UtcNow; $in = { param($x) $x.answerUtc -is [datetime] -and $b -le $x.answerUtc -and $x.answerUtc -le $e }; "
+                 "\"$($o.state) $(& $in $o) $($o2.state) $(& $in $o2) CALLS=$global:p20n\"")
+        names = ("Get-VenueCensusNativeType", "Get-VenueLegSpecNativeSource", "Initialize-VenueLegSpecNative", "ConvertTo-VenueBoundMs", "ConvertTo-VenueNotAfterTicks")
+        rows = [(f"alias {n}", f"$global:p20n = 0\n{fn}Set-Alias -Name '{n}' -Value Get-P35Alias -Scope Global\nImport-Module '{pre}' -Force -DisableNameChecking\n") for n in names]
+        rows += [(f"cached {v}", f"$global:p20n = 0\nImport-Module '{pre}' -Force -DisableNameChecking\n& (Get-Module VenueLegSpecPreflight) {{ $script:VenueCensusNative = {v} }}\n")
+                 for v in ("(Get-Date)", "[datetime]")]
+        for i, (name, prelude) in enumerate(rows):
+            with self.subTest(row=name):
+                got = self._pwsh_script(f"p35-a4-{i}.ps1", prelude + probe + "\n")
+                self.assertEqual(got[-1:], ["OK True REFUSED True CALLS=0"])
+        prelude = fn + "Set-Alias -Name Get-VenueCensusNativeType -Value Get-P35Alias -Scope Global\n"
+        r = self._p20_inproc(RUNNER, [self.specs[0]], prelude, "-Backend", "cpu", "-NoSupplementary", rd=self.case / "p35a4-chain")
+        out = r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual([l for l in r.stdout.splitlines() if l.startswith(("EXIT=", "CALLS="))], ["EXIT=0", "CALLS=0"], out)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
+        # (the module's parsed commands: no command anywhere in it names one of these helpers; a string or a comment that mentions one is no call)
+        called = self._pwsh_script("p35-a4-ast.ps1", f"$t = $null; $e = $null; $a = [System.Management.Automation.Language.Parser]::ParseFile('{pre}', [ref]$t, [ref]$e)\n"
+                                   "foreach ($c in $a.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) { [string]$c.GetCommandName() }\n")
+        self.assertIn("Add-Type", called, "the parse found the module's commands")
+        for n in names:
+            with self.subTest(by_name=n):
+                self.assertNotIn(n, called, f"{n} is still called by name")
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's
