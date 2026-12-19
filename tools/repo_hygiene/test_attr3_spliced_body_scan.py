@@ -1558,6 +1558,8 @@ class SplicedBodyScanPsScriptRootTests(unittest.TestCase):
         "PsrTeeVariable": "'C:\\dirty' | Tee-Object -Variable PSScriptRoot | Out-Null\n",
         "PsrTeeVar": "'C:\\dirty' | Tee-Object -Var PSScriptRoot | Out-Null\n",
         "PsrSessionVariable": "Invoke-WebRequest -Uri 'http://example.invalid' -SessionVariable PSScriptRoot | Out-Null\n",
+        # r19 (sol r18 pass 3 A1/A3 sibling): an assembly-qualified [ref] is still [ref] (probed on 7.6: it writes the variable).
+        "PsrRefQualified": "$null = [int]::TryParse('1', [ref, System.Management.Automation]$PSScriptRoot)\n",
     }
     CONTROLS = {
         # No rebinding: the call still binds to Clean.psm1 by full path.
@@ -5745,6 +5747,108 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             "control": ("$p = @{ InputObject = 1 }\n$leaked = Write-Output @p\n", []),
         }
         self.assert_rows(rows, "attr3-r18c-a2-")
+
+    # r19 (sol r18 pass 3 A1, A3): assembly-qualified spellings of a type. The parser keeps the assembly in TypeName.FullName
+    # ('System.Char,System.Private.CoreLib') and not in TypeName.Name, and PowerShell resolves the type the same way (probed on 7.6:
+    # `[System.Char, System.Private.CoreLib]102` is 'f'; `[System.Management.Automation.ScriptBlock, System.Management.Automation]::Create`
+    # returns a ScriptBlock; `[ref, System.Management.Automation]$z` passed to a [ref] parameter writes $z).
+    R19_SCRIPTBLOCK_SPELLINGS = (
+        "System.Management.Automation.ScriptBlock, System.Management.Automation",
+        "Management.Automation.ScriptBlock,System.Management.Automation",
+        " System.Management.Automation.ScriptBlock ,System.Management.Automation ",
+        "System.Management.Automation.ScriptBlock, System.Management.Automation, Version=7.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35",
+    )
+    R19_CHAR_SPELLINGS = (
+        "System.Char, System.Private.CoreLib",
+        "char, System.Private.CoreLib",
+        " System.Char ,System.Private.CoreLib ",
+        "System.Char, System.Private.CoreLib, Version=9.0.0.0, Culture=neutral",
+    )
+
+    def test_r19_a1_an_assembly_qualified_scriptblock_type_is_runtime_code(self) -> None:
+        """sol r18 pass 3 A1 verbatim: `$b = [System.Management.Automation.ScriptBlock, System.Management.Automation]::Create('Write-Output
+        7')` then `1 | ForEach-Object $b`. The anchored script-block type pattern read TypeName.FullName, which carries the assembly, so
+        ::Create was not runtime code and the extractor call bound. Siblings (each spelling): a conversion that is not an assignment target,
+        an -as conversion, and a later string store into a typed variable. Controls: a typed variable that holds only a literal block, and
+        an untyped literal block."""
+        rows = {}
+        for k, spelling in enumerate(self.R19_SCRIPTBLOCK_SPELLINGS):
+            rows[f"create-{k}"] = (f"$b = [{spelling}]::Create('Write-Output 7')\n1 | ForEach-Object $b\n", ["unproven-binding"])
+            rows[f"convert-{k}"] = (f"$s = 'Write-Output 7'\n$x = [{spelling}]$s\n", ["unproven-binding"])
+            rows[f"as-{k}"] = (f"$s = 'Write-Output 7'\n$x = $s -as [{spelling}]\n", ["unproven-binding"])
+            rows[f"typed-later-store-{k}"] = (f"[{spelling}]$b = {{ 7 }}\n$b = 'Write-Output 8'\n& $b\n", ["unproven-binding"])
+            rows[f"control-typed-literal-{k}"] = (f"[{spelling}]$b = {{ 7 }}\n& $b\n", [])
+        rows["control-untyped-literal"] = ("$b = { Write-Output 7 }\n1 | ForEach-Object $b\n", [])
+        self.assert_rows(rows, "attr3-r19-a1-")
+
+    def test_r19_a3_an_assembly_qualified_char_cast_is_its_character_against_an_exact_oracle(self) -> None:
+        """sol r18 pass 3 A3 verbatim: `Get-Item -LiteralPath (([System.Char, System.Private.CoreLib]102)+...+':Probe')` is function:Probe,
+        an engine origin, but folding and the [char] census matched TypeName.FullName, which carries the assembly, and saw only ':Probe'.
+        Property (an exact oracle, Python chr): generated code points under every spelling of the char type, the scalar and the array cast;
+        a path whose characters spell 'function' (any case) is an origin, one that does not is not. Control: 'gunction:Probe'."""
+        import random
+        rng = random.Random(19)
+        rows = {}
+        def drive_row(label, codes, spelling, array):
+            if array:
+                name, _, assembly = spelling.partition(",")
+                operand = f"([string]::new([{name.strip()}[],{assembly}]@({', '.join(str(c) for c in codes)}))+':Probe')"
+            else:
+                operand = "(" + "+".join(f"([{spelling}]{c})" for c in codes) + "+':Probe')"
+            spelled = "".join(chr(c) for c in codes)
+            want = ["unproven-binding"] if spelled.lower() == "function" else []
+            rows[label] = (f"Get-Item -LiteralPath {operand} -ErrorAction SilentlyContinue\n", want)
+        word = [ord(ch) for ch in "function"]
+        drive_row("verbatim", word, "System.Char, System.Private.CoreLib", False)
+        for k, spelling in enumerate(self.R19_CHAR_SPELLINGS):
+            drive_row(f"spelling-{k}", word, spelling, False)
+            drive_row(f"array-{k}", word, spelling, True)
+            upper = [ord(ch) if rng.random() < 0.5 else ord(ch.upper()) for ch in "function"]
+            drive_row(f"mixed-case-{k}", upper, spelling, False)
+            other = list(word)
+            other[rng.randrange(len(other))] = ord(rng.choice("gqxz"))
+            drive_row(f"other-word-{k}", other, spelling, False)
+        drive_row("control-gunction", [ord(ch) for ch in "gunction"], "System.Char, System.Private.CoreLib", False)
+        for label, (body, want) in list(rows.items()):
+            if label.startswith("array-"):
+                self.assertIn("[]", body, label)
+        self.assert_rows(rows, "attr3-r19-a3-")
+
+    def test_r19_a2_an_alias_named_like_a_dictionary_member_is_an_alias(self) -> None:
+        """sol r18 pass 3 A2 verbatim: `Set-Alias Keys Get-Date`. The overlay copy read $InitialMap.own.Keys, and PowerShell's member lookup
+        on a hashtable answers a KEY before the property, so it enumerated the alias's targets (get-date) and then read .Count of the
+        missing own['get-date'] entry: strict mode threw before the JSON. Siblings (the r12 pass 1 A2 class: every Keys / Values read of a
+        map keyed by source names goes through PSBase): an alias named Values hid every other alias's targets, so an alias no command
+        answers was not checked; Count; the same names on the module side. Controls: the unresolvable alias alone, and a plain alias."""
+        rows = {
+            "verbatim": ("Set-Alias Keys Get-Date\n", []),
+            "values": ("Set-Alias Values Get-Date\n", []),
+            "count": ("Set-Alias Count Get-Date\n", []),
+            "values-hides-unresolved": ("Set-Alias Values Get-Date\nSet-Alias Zed Not-AR19-Command\n", ["unproven-binding"]),
+            "keys-hides-unresolved": ("Set-Alias Keys Get-Date\nSet-Alias Zed Not-AR19-Command\n", ["unproven-binding"]),
+            "control-unresolved": ("Set-Alias Zed Not-AR19-Command\n", ["unproven-binding"]),
+            "control-plain": ("Set-Alias Zed Get-Date\n", []),
+        }
+        self.assert_rows(rows, "attr3-r19-a2-")
+
+    def test_r19_a2_module_aliases_named_like_dictionary_members(self) -> None:
+        """sol r18 pass 3 A2, module side: a -ModulePath module's top-level `Set-Alias Values Get-Date` (and Keys) is merged into the
+        imported map through `.map.own.Keys` and measured through `.map.Values`, the same key-before-property lookup. The scan must
+        finish and the splice must bind; a module alias that no command answers next to it must still make the call unproven."""
+        cases = {
+            "keys": ("Set-Alias Keys Get-Date\n", []),
+            "values": ("Set-Alias Values Get-Date\n", []),
+            "values-hides-unresolved": ("Set-Alias Values Get-Date\nSet-Alias Zed Not-AR19-Command\n", ["unproven-binding"]),
+        }
+        got = {}
+        for label, (aliases, _) in cases.items():
+            with tempfile.TemporaryDirectory(prefix=f"attr3-r19-a2m-{label}-") as tmp:
+                td = _long_path(Path(tmp))
+                (td / "Extractor.psm1").write_text(aliases + standard_extractor_module(["Probe"]), encoding="utf-8")
+                (td / "src.ps1").write_text(self.CALL, encoding="utf-8")
+                result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+                got[label] = sorted(set(self.call_tokens(result, "src.ps1")))
+        self.assertEqual(got, {label: want for label, (_, want) in cases.items()})
 
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
