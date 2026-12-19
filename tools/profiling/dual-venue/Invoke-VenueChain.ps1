@@ -598,7 +598,7 @@ if (-not $planDeadlineHit) {
     # and left an offer with 85 s at the answer NOT_CENSUSED (pass 30 A1). So: the pass lists every eligible entry's ultra-magnus outputs ($umListed), and then
     #   - it answers OK: an offer can be made iff the floor holds at the answer ($suppPossible = $roomAtAnswer);
     #   - it refuses (or fails) while the floor holds at the answer: an offer can still claim or write there, so the refusal stands;
-    #   - it refuses (or fails) with the floor gone at the answer: no offer can reach ultra-magnus, so the pass runs again WITHOUT the ultra-magnus outputs, and only that
+    #   - it refuses, fails or times out with the floor gone at the answer: no offer can reach ultra-magnus, so the pass runs again WITHOUT the ultra-magnus outputs, and only that
     #     pass's answer is the chain's (no offer is made: $suppPossible stays false, every offer is DEADLINE_NEAR or NOT_CENSUSED).
     # (r13: the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
     # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
@@ -625,7 +625,9 @@ if (-not $planDeadlineHit) {
         if (-not $withUm) { break }
         $roomAtAnswer = ($null -ne $suppRoomCommand -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
         if ($og.state -ceq 'OK') { $suppPossible = $roomAtAnswer; break }
-        if ($og.state -ceq 'TIMEOUT' -or $roomAtAnswer) { break }   # (a timeout keeps its own handling below; with room an offer can still write there: the refusal stands)
+        # (with room an offer can still write there: the refusal stands, and a timeout keeps its own handling below. r14 pass 31 A1 on 33d18883: a TIMEOUT under the
+        # floor is retried like a refusal, since an ultra-magnus output that never answered (its claim file's metadata stalled) is one no offer can reach)
+        if ($roomAtAnswer) { break }
         Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
     }
     if ($og.state -ceq 'TIMEOUT') {

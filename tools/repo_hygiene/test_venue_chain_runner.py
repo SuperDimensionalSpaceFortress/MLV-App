@@ -4811,6 +4811,31 @@ $out | ConvertTo-Json -Compress -Depth 3
                 self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
                 sup = chain_result(r.stdout)["supplementary"]
                 self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
+        # (4) pass 31 A1 on 33d18883: a pass with ultra-magnus's outputs listed that TIMES OUT under the floor (its claim file's metadata stalled) is retried without
+        # them, as a refusal is; with the floor holding the timeout keeps its own handling (the full 30 s bound: SPEC_READ_TIMEOUT, exit 2). Seam: the with-ultra-magnus
+        # pass's answer is pinned TIMEOUT (the real pass still runs, so the retry's answer is a real one), crossed with the answer-time sample.
+        um_pass = "        if (-not $withUm) { break }\n"
+        for i, room in enumerate((True, False)):
+            with self.subTest(timeout_with_um=True, room_at_answer=room):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                runner = self.mutated_runner(anchor, f"$roomAtAnswer = ${str(room).lower()}", 1)
+                text = runner.read_text(encoding="utf-8")
+                self.assertEqual(text.count(um_pass), 1)
+                runner.write_text(text.replace(um_pass, um_pass + "        $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'p31 seam: the ultra-magnus claim did not answer' }\n"), encoding="utf-8")
+                args = self.chain_args(self.case / f"lane-P31-{i}", [self.specs[0]], "-Backend", "cpu", "-SupplementaryHeldSec", "0", runner=runner, deadline_sec=600)
+                r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                if room:
+                    self.assertEqual(r.returncode, 2, out)
+                    self.assertIn("SPEC_READ_TIMEOUT", r.stderr, out)
+                    self.assertEqual(self.starts(), [], out)
+                    continue
+                self.assertEqual(r.returncode, 0, out)
+                self.assertIn("SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered TIMEOUT", r.stderr, out)
+                self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's
