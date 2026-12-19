@@ -727,6 +727,8 @@ function Get-ConstantTyped($Ast) {
 # 20000 single assignments, or a '+' of 20000 parts, recursed one PowerShell call per link until the scan died with CallDepthOverflow
 # before its verdict. Past the bound a read has no value, $script:reduceDepthOverflow says why, and every caller that acts on a
 # reduction fails closed on it (Get-VerifiedReduction's $script:lastReduceOverflow, Test-EngineDriveOperand).
+# A chain of assignments costs no depth (Invoke-ReducePriming reduces it deepest first); the bound holds expression nesting (a '+' or a
+# -f of 20000 parts), where a read is one or two PowerShell frames.
 $script:reduceDepthLimit = 512
 $script:reduceDepth = 0
 $script:reduceDepthOverflow = $false
@@ -3850,16 +3852,40 @@ function Test-SingleBindingVariable($Root, [string]$Name) {
     return (-not (Get-EngineVariableRoute $Root $Name))
 }
 
+function Invoke-ReducePriming($Rhs, $Root, $Visiting, $Memo) {
+    # r20 (adversary pass A1): reduce every variable $Rhs rests on (a single plain '=' to a local variable, not yet memoized and not on the
+    # reduction in progress), deepest first, by an explicit-stack post-order walk. Each one is then a memo hit for the reduction that
+    # follows, so `$v<i> = $v<i-1>` for 20000 links no longer recurses once per link. The values are the ones the recursion would make:
+    # the same reducer, the same memo and the same names in progress.
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $order = [System.Collections.Generic.List[object]]::new()
+    $isRead = { param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $x.Splatted }
+    foreach ($read in @($Rhs.FindAll($isRead, $false))) { $stack.Push(@($read, $false)) }
+    while ($stack.Count -gt 0) {
+        $frame = $stack.Pop()
+        if ($frame[1]) { $order.Add($frame[0]); continue }
+        $name = Get-VariableName $frame[0]
+        if (@('', 'local') -notcontains $name.scope.ToLowerInvariant()) { continue }
+        if ($Memo.ContainsKey($name.name) -or $Visiting.Contains($name.name) -or -not $seen.Add($name.name)) { continue }
+        $assignments = @(Get-AssignmentsTo $Root $name.name)
+        if ($assignments.Count -ne 1 -or $assignments[0].Operator -ne [System.Management.Automation.Language.TokenKind]::Equals -or
+            (Get-AssignmentTarget $assignments[0].Left) -isnot [System.Management.Automation.Language.VariableExpressionAst]) { continue }
+        $stack.Push(@($frame[0], $true))
+        foreach ($inner in @($assignments[0].Right.FindAll($isRead, $false))) { $stack.Push(@($inner, $false)) }
+    }
+    $unused = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($read in $order) { $null = Get-ReducedTyped $read $Root $Visiting $unused }
+}
+
 function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
     # r20 (adversary pass A1): one nested reduction, held to $script:reduceDepthLimit. `$v0 = 'Get-Date'`, `$v<i> = $v<i-1>` for 20000
     # links and `& $v20000` followed every link by recursion before any was memoized, and the scan died with CallDepthOverflow before its
-    # verdict. Past the bound the read has no value and $script:reduceDepthOverflow is set, so the caller fails closed.
+    # verdict. Past the bound the read has no value and $script:reduceDepthOverflow is set, so the caller fails closed. The check and the
+    # count are inline (a try around the body, no wrapper function), so a nested read costs one PowerShell frame, as before the bound.
     if (Test-ReduceDepthExceeded) { return $null }
     $script:reduceDepth++
-    try { return (Get-ReducedTypedAtDepth $Ast $Root $Visiting $Deferred) } finally { $script:reduceDepth-- }
-}
-
-function Get-ReducedTypedAtDepth($Ast, $Root, $Visiting, $Deferred) {
+    try {
     # E1 reduce: Get-ConstantTyped plus single-assignment constant propagation -- a variable whose only binding is one plain '=' of a
     # reducible expression, followed transitively and cycle-safe. r1 adversary A3: a name is in $Visiting only while its own right-hand side
     # is being reduced, so a variable read twice ('function:Get-' + $leaf + $leaf) reduces both times. r1 adversary A5: the expensive
@@ -3918,6 +3944,10 @@ function Get-ReducedTypedAtDepth($Ast, $Root, $Visiting, $Deferred) {
                     $assignments = @(Get-AssignmentsTo $Root $v.name)
                     if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
                         (Get-AssignmentTarget $assignments[0].Left) -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                        # r20 (adversary pass A1): the variables this value rests on are reduced first, deepest first, by a loop
+                        # (Invoke-ReducePriming), so each link below is a memo hit and a chain of any length costs one nested read per
+                        # link of expression nesting, not one per assignment.
+                        Invoke-ReducePriming $assignments[0].Right $Root $Visiting $memo
                         $result = Get-ReducedTyped $assignments[0].Right $Root $Visiting $deps
                         # r2 pass 4 A3: a typed target converts the value it stores (`[char]$ch = 102` holds 'f'): [string] and [char] are
                         # applied; any other type constraint leaves the variable without a value.
@@ -3945,6 +3975,7 @@ function Get-ReducedTypedAtDepth($Ast, $Root, $Visiting, $Deferred) {
     # r1 pass 2 A7: a value this long is no provider path or command name; stop growing it.
     if ($null -ne $result -and ([string]$result.value).Length -gt $script:reducedLengthLimit) { $result = $null }
     return $result
+    } finally { $script:reduceDepth-- }
 }
 
 function Get-FormatLengthBound([string]$Format, $Arguments) {

@@ -6146,11 +6146,11 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
     def test_r20_a1_a_deep_assignment_chain_ends_in_a_verdict(self) -> None:
         """r20 adversary pass A1 verbatim: `$v0 = 'Get-Date'`, then `$v<i> = $v<i-1>` for i = 1 .. 20000, then `& $v20000`. The reducer
         followed each link by recursion before any link was memoized, so PowerShell ended the scan with CallDepthOverflow before its
-        verdict. Past the reduction depth bound the value is unreadable and the scan fails closed: the call is refused. Siblings (each
-        call site of the reducer, and the constant folder's own recursion): the chain naming Invoke-Expression (E4), the chain naming
-        function:Probe under Set-Item (the engine drive operand), the same chain under the unnamed extractor call check, and a '+' of
-        20000 empty strings and 'Get-Date' as a command name (Get-ConstantTyped). Control: a chain of 100 links still reduces to
-        Get-Date and binds."""
+        verdict. A chain is now reduced deepest first by a loop (Invoke-ReducePriming), so the verbatim chain reduces to Get-Date and
+        binds; expression nesting past the depth bound has no value and fails closed. Siblings (each call site of the reducer, and the
+        constant folder's own recursion): the chain naming Invoke-Expression (E4), the chain naming function:Probe under Set-Item before
+        an S2 read (the engine drive operand), the chain naming the extractor (the unnamed extractor call check), and a '+' of 20000
+        empty strings and 'Get-Date' as a command name (past the bound: refused). Control: a chain of 100 links."""
         n = self.R20_CHAIN_LINKS
 
         def chain(first: str, links: int) -> str:
@@ -6159,7 +6159,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         plus = "& (" + " + ".join(["''"] * n) + " + 'Get-Date')\n"
         s2 = "function Probe { 7 }\nfunction Take { param($b) $b }\n"
         rows = {
-            "verbatim": (chain("Get-Date", n) + f"& $v{n}\n", ["unproven-binding"]),
+            "verbatim": (chain("Get-Date", n) + f"& $v{n}\n", []),
             "iex": (chain("Invoke-Expression", n) + f"& $v{n} 'Write-Output 7'\n", ["unproven-binding"]),
             # The write replaces Probe before the S2 read, so the read may hand out another block: a write the scan cannot read is one.
             "drive": (s2 + chain("function:Probe", n) + f"Set-Item -LiteralPath $v{n} -Value {{ 8 }}\n$leaked = Take ${{function:Probe}}\n",
