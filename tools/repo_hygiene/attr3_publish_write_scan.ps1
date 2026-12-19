@@ -5456,7 +5456,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
         # a plain file and the open (a swap before the open is the record the handle holds, and the caller's second resolution compares it).
         $opened = $null
         if ($index -eq $components.Count - 1 -and $Hold -is [ref]) {
-            try { $opened = [IO.FileStream]::new($current, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } catch { return $null }
+            # r21 (adversary pass 2 A1): the open's error is kept ($script:holdOpenError), so a caller can tell a file that exists but
+            # cannot be opened (another handle denies read sharing, or holds write access) from a path with no identity.
+            try { $opened = [IO.FileStream]::new($current, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read) } catch { $script:holdOpenError = $_.Exception; return $null }
         }
         $item = $null
         try { $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop } catch { if ($null -ne $opened) { $opened.Dispose() }; return $null }
@@ -5579,6 +5581,7 @@ function Assert-ScanInputsUnchanged {
 
 $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
 $script:heldInputs = [System.Collections.Generic.List[object]]::new()
+$script:holdOpenError = $null
 $script:scannedInputBytes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
 $seenModuleSpellings = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $script:callPathBindings =[System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
@@ -5606,9 +5609,15 @@ function Register-ScannedInput([string]$Path) {
     $bound = $null
     if ($script:callPathBindings.TryGetValue($full, [ref]$bound) -and $script:scannedInputBytes.ContainsKey($bound)) { return $bound }
     $held = $null
+    $script:holdOpenError = $null
     $physical = Get-PhysicalPath $full 0 ([ref]$held)
     if ($null -eq $physical -or $held -isnot [IO.FileStream]) {
         if ($held -is [IDisposable]) { $held.Dispose() }
+        # r21 (adversary pass 2 A1): an existing file the scan could not open is an I/O error (its cause kept), so a splice source that
+        # cannot be opened is a splice finding (Get-SpliceCallSites), as a read that fails is; any other input still ends the run.
+        if ($null -ne $script:holdOpenError) {
+            throw [System.IO.IOException]::new("the input '$full' cannot be opened for reading ($($script:holdOpenError.Message)), so the scan cannot hold the file it names", $script:holdOpenError)
+        }
         throw "the input '$full' crosses more than 32 links, steps through a link with '..' or reaches no file, so the scan cannot hold the file it names"
     }
     # r21 (r20 adversary pass 3 A1): until Register-HeldInput takes it (holds it until Close-ScannedInputs, or disposes it), the handle is
