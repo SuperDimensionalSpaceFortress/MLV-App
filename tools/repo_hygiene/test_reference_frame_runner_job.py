@@ -419,6 +419,40 @@ class GeneratorTests(_GeneratorCase):
                     self.assertEqual(proc.returncode, 0, f"{label}: a gate write of a name the capture never binds was refused: " + proc.stdout + proc.stderr)
                     self.assertTrue(out.exists())
 
+    def test_a_gate_write_of_a_name_the_capture_binds_anywhere_or_by_name_is_refused(self) -> None:
+        # r18, adversary r18 pass A3 on 9bf0733a, its own inputs and its class: the bound-name scan read only the capture's top-level statements before the
+        # first one that dot-sources, so a binding nested in a block (`if ($true) { [int]$CapturePreviewCount = 1; . <gate> }`) or made by name
+        # (New-Variable -Name CaptureSequence -Option ReadOnly) was missed, and the gate's write of it was admitted and threw at load. Every variable the
+        # capture names anywhere, and every identifier it spells as a string or bareword, now counts as bound. Control: a fresh name is admitted.
+        clone = self.tmp / "parentguard-capture-anywhere-repo"
+        self.clone_fixture_repo(clone, self.head)
+        gate_rel, capture_rel = "tools/profiling/gui-smoke-length-gate.ps1", "tools/profiling/capture-reference-frame.ps1"
+        gate_text = (clone / gate_rel).read_bytes().decode("utf-8")
+        capture_text = (clone / capture_rel).read_bytes().decode("utf-8")
+        newline = "\r\n" if "\r\n" in gate_text else "\n"
+        load = ". (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')"
+        self.assertEqual(capture_text.count(load), 1, "capture gate-load anchor vanished")
+        cases = (("a3-9bf0733a-typed-binding-in-a-block", capture_text.replace(load, "if ($true) { [int]$CapturePreviewCount = 1; " + load + " }"),
+                  "$CapturePreviewCount = 'preview'", True),
+                 ("a3-9bf0733a-new-variable-read-only", capture_text.replace(load, "New-Variable -Name CaptureSequence -Option ReadOnly -Value 0; " + load),
+                  "$CaptureSequence = 1", True),
+                 ("sibling-set-variable-bareword", capture_text.replace(load, "Set-Variable -Name CaptureStage -Value 0 -Option Constant; " + load),
+                  "$CaptureStage = 1", True),
+                 ("control-a-fresh-name", capture_text.replace(load, "if ($true) { [int]$CapturePreviewCount = 1; " + load + " }"), "$GuiSmokeFixtureNote = 'x'", False))
+        for label, capture, gate_line, refused in cases:
+            with self.subTest(label=label):
+                self.assertNotEqual(capture, capture_text, f"{label}: mutation anchor vanished")
+                (clone / capture_rel).write_bytes(capture.encode("utf-8"))
+                proc, out = self._generate_at_committed_tools(clone, gate_rel, (gate_line + newline + gate_text).encode("utf-8"), f"parentguard-anywhere-{label}",
+                                                              extra=("-GpuPlaybackRecon", "off"))
+                if refused:
+                    self.refused(proc, "REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD")
+                    self.assertFalse(out.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, f"{label}: a gate write of a name the capture never binds was refused: " + proc.stdout + proc.stderr)
+                    self.assertTrue(out.exists())
+        (clone / capture_rel).write_bytes(capture_text.encode("utf-8"))
+
     def test_a_capture_script_whose_guard_the_off_job_cannot_judge_in_place_is_refused(self) -> None:
         # r18 (adversary r17 pass A1 on 204ef128 and the d03cff86-A1 residual): an off job judges the scrubbed names by running the bundled capture script
         # itself, with the job's own arguments, up to the first top-level statement after the one that calls its guard (a line breakpoint the generator
@@ -3922,6 +3956,49 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                     self.assertEqual(ran.returncode, 0, f"{label}: benign scrubbed names alone stopped the capture: " + ran.stdout + ran.stderr + said)
                     env = self.probed_env(probe)
                     self.assertEqual([key for key in env if key.upper().startswith(("MLVAPP_UNUSED_", "MLVAPP_LABEL_"))], [], f"{label}: a scrubbed name reached the app")
+
+    def capture_swap_entry(self, anchor: str, replacement: str) -> tuple[str, str]:
+        """A job-text edit that swaps the bundle's capture-reference-frame.ps1 for one with `anchor` replaced (a tooling commit whose capture differs; the
+        replacement keeps the line count, so the lines the generator baked from the committed capture still name the same statements)."""
+        committed = _git("show", f"{self.head}:{CLOSURE[0]}")
+        text = committed.decode("utf-8")
+        self.assertEqual(text.count(anchor), 1, f"capture mutation anchor vanished: {anchor}")
+        self.assertNotIn("\n", replacement.replace(anchor, ""), "a capture swap must keep the line count")
+        mutated = text.replace(anchor, replacement).encode("utf-8")
+        old = f"sha256 = '{hashlib.sha256(committed).hexdigest()}'; base64 = '{base64.b64encode(committed).decode('ascii')}'"
+        new = f"sha256 = '{hashlib.sha256(mutated).hexdigest()}'; base64 = '{base64.b64encode(mutated).decode('ascii')}'"
+        return old, new
+
+    def test_the_capture_runs_once_and_its_own_pre_guard_outcome_is_the_jobs(self) -> None:
+        # r18, adversary r18 pass A1 and A2 on 9bf0733a, their own inputs: the r18 judge ran the capture's prefix in a child of its own and then the capture
+        # again, so (A1) a capture that creates a file CreateNew in its -OutDir before its guard failed its second run, and (A2) a capture's own exit before
+        # its guard (41 here; 3 and 17 are the committed ones) became 227 captureSetup, losing its code and output. The capture now runs ONCE, with the
+        # inherited names, and scrubs them in its own process right after its guard; its outcome is the job's. Control: the same pre-guard rule not met.
+        out_dir_line = "New-Item -ItemType Directory -Force -Path $OutDir | Out-Null"
+        stop_line = "$ErrorActionPreference = 'Stop'"
+        cases = (("a1-9bf0733a-create-new-before-the-guard", out_dir_line,
+                  out_dir_line + "; [IO.File]::Open((Join-Path $OutDir 'capture-metadata.ready'), [IO.FileMode]::CreateNew).Dispose()", "sample", 0),
+                 ("a2-9bf0733a-pre-guard-exit", stop_line,
+                  stop_line + "; if ($env:MLVAPP_TEST_LABEL -ceq 'sample') { Write-Output 'CAPTURE: REFUSED - PRE_GUARD_REFUSAL'; exit 41 }", "sample", 41),
+                 ("control-a2-pre-guard-rule-not-met", stop_line,
+                  stop_line + "; if ($env:MLVAPP_TEST_LABEL -ceq 'sample') { Write-Output 'CAPTURE: REFUSED - PRE_GUARD_REFUSAL'; exit 41 }", "idle", 0))
+        for label, anchor, replacement, value, expected in cases:
+            with self.subTest(label=label):
+                self.agent = self.tmp / f"agent-once-{label}"
+                (self.agent / "cache").mkdir(parents=True)
+                (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
+                ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"once-{label}", more_edits=(self.capture_swap_entry(anchor, replacement),),
+                                                                                      inherited_env={"MLVAPP_TEST_LABEL": value})
+                captured = pub / "capture-stdout.txt"
+                said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
+                self.assertEqual(ran.returncode, expected, f"adversary r18 on 9bf0733a ({label}): " + ran.stdout + ran.stderr + said)
+                if expected == 0:
+                    self.assertTrue(args_file.exists(), f"{label}: the capture did not launch the app")
+                else:
+                    self.assertIn("CAPTURE: REFUSED - PRE_GUARD_REFUSAL", said, f"{label}: the capture's own output was lost")
+                    result = json.loads((pub / "result.json").read_text(encoding="utf-8-sig"))
+                    self.assertEqual(result["steps"].get("capture"), expected, f"{label}: result.json does not record the capture's own code: {result}")
+                    self.assertFalse(args_file.exists(), f"{label}: the app was launched")
 
     def guard_swap(self, anchor: str, replacement: str) -> tuple[str, str]:
         """capture_swap for the bundle's gui-smoke-length-gate.ps1 (the guard the off job dot-sources): the stand-in for a tooling commit whose guard differs."""
