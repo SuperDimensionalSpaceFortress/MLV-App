@@ -148,7 +148,9 @@ function Remove-VenueClaimIfUnchanged {
     # Opens the claim exclusively (only FileShare.Delete, so no one can read, write or take it meanwhile), re-reads it and deletes it only when it still
     # holds -ExpectedText (or, with -ExpectedNonce, that nonce). Returns REMOVED | CHANGED | ABSENT | BUSY.
     # r11 pass 1 (adversary A1): -MaxAttempts (1..5, default 5) is how many opens are tried; the late grant's final probe asks for one.
-    param([Parameter(Mandatory)][string]$Path, [string]$ExpectedText = $null, [string]$ExpectedNonce = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried b78c2e02-A7): -BeforeDelete (optional; a caller with a cutoff, the retry release's worker) is asked right before the
+    # delete, after the open and the re-read; $false deletes nothing and answers NOT_STARTED, so a delete never follows a cutoff that passed while the open waited or the file was read.
+    param([Parameter(Mandatory)][string]$Path, [string]$ExpectedText = $null, [string]$ExpectedNonce = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5, [scriptblock]$BeforeDelete = $null)
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'ABSENT' }
         $fs = $null
@@ -164,6 +166,7 @@ function Remove-VenueClaimIfUnchanged {
                 $same = ($null -ne $j -and [string]$j.nonce -ceq $ExpectedNonce)
             } else { $same = ($text -ceq $ExpectedText) }
             if (-not $same) { return 'CHANGED' }
+            if ($null -ne $BeforeDelete -and -not [bool](& $BeforeDelete)) { return 'NOT_STARTED' }
             [IO.File]::Delete($Path)   # allowed while our handle is open because it shares Delete; the name is gone once the handle closes
             return 'REMOVED'
         } finally { $fs.Dispose() }
@@ -173,8 +176,11 @@ function Remove-VenueClaimIfUnchanged {
 
 function Invoke-VenueClaimAttempt {
     # The one-shot, ticketless attempt: the pre-VENUE-CLAIM-FIFO-1 Request-VenueClaim, unchanged.
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 162134d2-A3): -BeforeWrite (optional; a caller with a cutoff, the retry request's worker) is asked right before EVERY
+    # claim-folder write of the attempt (each CreateNew and each stale claim's removal); $false writes nothing more and answers granted=$false, state NOT_STARTED. A worker whose
+    # gate read its ends open and was then descheduled past them (or given up by its caller) creates no claim after that.
     param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$RunDir, [string]$Purpose = '', [int]$TtlSec = 10800,
-        [string]$ClaimDir = '', [int]$OwnerPid = $PID)
+        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [scriptblock]$BeforeWrite = $null)
     $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     $ownerStart = Get-VenueProcessStartUtc $OwnerPid
@@ -188,6 +194,7 @@ function Invoke-VenueClaimAttempt {
         }
         $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($claim | ConvertTo-Json -Compress) + "`n")
         $created = $false
+        if ($null -ne $BeforeWrite -and -not [bool](& $BeforeWrite)) { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = $path; broken = @($broken) } }
         try {
             $fs = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)   # the only way a claim is taken
             try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
@@ -200,7 +207,8 @@ function Invoke-VenueClaimAttempt {
             'LIVE' { return [pscustomobject]@{ granted = $false; state = 'LIVE'; claim = $seen.claim; path = $path; broken = @($broken) } }
             'BUSY' { Start-Sleep -Milliseconds 100; continue }
             'STALE' {
-                $r = Remove-VenueClaimIfUnchanged -Path $path -ExpectedText $seen.text
+                $r = Remove-VenueClaimIfUnchanged -Path $path -ExpectedText $seen.text -BeforeDelete $BeforeWrite
+                if ($r -ceq 'NOT_STARTED') { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = $path; broken = @($broken) } }
                 if ($r -ceq 'REMOVED') { $broken.Add([pscustomobject]@{ reason = $seen.reason; claim = $seen.claim }) }
                 continue
             }
@@ -633,8 +641,11 @@ function Request-VenueClaim {
     -NowUtc is the clock for tickets only (a test seam); the claim's own expiry always uses the real clock.
     #>
     param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$RunDir, [string]$Purpose = '', [ValidateRange(60, 86400)][int]$TtlSec = 10800,
-        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, $NowUtc = $null)
+        [string]$ClaimDir = '', [int]$OwnerPid = $PID, [switch]$UseTicket, $Ticket = $null, [ValidateRange(1, 86400)][int]$TicketStaleAfterSec = 90, $NowUtc = $null, [scriptblock]$BeforeWrite = $null)
     $attemptArgs = @{ Venue = $Venue; RunDir = $RunDir; Purpose = $Purpose; TtlSec = $TtlSec; ClaimDir = $ClaimDir; OwnerPid = $OwnerPid }
+    # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 162134d2-A3): -BeforeWrite gates the CLAIM writes of the attempt (Invoke-VenueClaimAttempt: each CreateNew and each
+    # stale claim's removal), ticketless or as the oldest ticket; the ticket's own bookkeeping writes (the flip, the heartbeat, the reaper) are not claim writes and are not gated
+    if ($null -ne $BeforeWrite) { $attemptArgs['BeforeWrite'] = $BeforeWrite }
     if (-not $UseTicket -and $null -eq $Ticket) {
         return (Invoke-VenueClaimAttempt @attemptArgs | Add-Member -NotePropertyName ticket -NotePropertyValue $null -PassThru | Add-Member -NotePropertyName queue -NotePropertyValue @() -PassThru |
             Add-Member -NotePropertyName position -NotePropertyValue 0 -PassThru | Add-Member -NotePropertyName staleTickets -NotePropertyValue @() -PassThru | Add-Member -NotePropertyName note -NotePropertyValue '' -PassThru)
@@ -798,11 +809,12 @@ function Format-VenueTicketQueue {
 function Release-VenueClaim {
     <#
     .SYNOPSIS
-    Release the venue's claim if it is still the one with -Nonce. Returns RELEASED | NOT_OURS | ABSENT | BUSY.
+    Release the venue's claim if it is still the one with -Nonce. Returns RELEASED | NOT_OURS | ABSENT | BUSY, and NOT_STARTED when -BeforeDelete (optional; VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1
+    r1, carried b78c2e02-A7: the retry release's worker's cutoff) refused the delete right before it (nothing deleted).
     #>
-    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)
+    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5, [scriptblock]$BeforeDelete = $null)
     $path = Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir
-    switch (Remove-VenueClaimIfUnchanged -Path $path -ExpectedNonce $Nonce -MaxAttempts $MaxAttempts) {
+    switch (Remove-VenueClaimIfUnchanged -Path $path -ExpectedNonce $Nonce -MaxAttempts $MaxAttempts -BeforeDelete $BeforeDelete) {
         'REMOVED' { 'RELEASED' }
         'CHANGED' { 'NOT_OURS' }
         default { $_ }
@@ -1338,19 +1350,25 @@ function Invoke-VenueBoundedRead {
             # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r1: the wait ends at the earliest of -TimeoutSec (on $waitClock), the caller's end (-EndSec on ITS -Clock) and the UTC end, every one
             # re-read LIVE before every slice (adversary-677afe0a.json A1 and its sibling, the stopwatch-only wait: a remainder sampled once and waited for later was granted again in full
             # after a stall between the two), so a stall or a wall-clock step costs at most one slice
+            # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 sibling :1342): the wall clock is looked up FIRST and both stopwatches are read AFTER it, so a
+            # lookup that stalls is charged to the stopwatch remainders (read after the stall), never waited for again on a remainder sampled before it
             while ($true) {
-                $left = $TimeoutSec - $waitClock.Elapsed.TotalSeconds
-                if ($null -ne $Clock) { $left = [Math]::Min($left, $EndSec - $Clock.Elapsed.TotalSeconds) }
+                $utcLeft = [double]::PositiveInfinity
                 if ($hasUtc) {
                     $utcLeft = Get-VenueUtcLeftSec -DeadlineUtc $EndUtc
                     if ($utcLeft -le 0) { $utcCut = $true; $done = $async.AsyncWaitHandle.WaitOne(0); break }
-                    $left = [Math]::Min($left, $utcLeft)
                 }
+                $left = [Math]::Min([double]($TimeoutSec - $waitClock.Elapsed.TotalSeconds), [double]$utcLeft)
+                if ($null -ne $Clock) { $left = [Math]::Min($left, $EndSec - $Clock.Elapsed.TotalSeconds) }
                 # an end already passed still looks once (WaitOne(0), as the single wait did): a worker that HAS answered is then judged by the late-answer checks below, and disposed
                 if (-not ($left -gt 0)) { $done = $async.AsyncWaitHandle.WaitOne(0); break }
                 if ($async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds([Math]::Min($left, $script:VenueUtcWaitSliceSec)))) { $done = $true; break }
             }
         }
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 = 3e8539b4-A6, VenueChain.psm1:1376): an answer's UTC end is looked up BEFORE the stopwatch reads
+        # that judge it (its own bound below, the caller's -EndSec), so a final wall-clock lookup that stalls past either stopwatch end is caught by those reads; read last, it let
+        # an answer seen inside the stopwatch ends be acted on after them
+        $utcPastAtAnswer = $done -and $hasUtc -and -not $utcCut -and ((Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0)
         # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r2 (adversary-48578eab.json A1, and pass-2 ADVISORY A2 on the no-clock path): when the answer was SEEN, on the read's own clock, sampled at the wake
         $seenSec = $waitClock.Elapsed.TotalSeconds
         if (-not $done) {
@@ -1373,7 +1391,7 @@ function Invoke-VenueBoundedRead {
         }
         # VENUE-HOSTLOAD-WAIT-UTC-DEADLINE-1 r1: and on the UTC end too, re-read on the wake that saw the answer. adversary-9bc903a3.json A1: an end the wait already SAW passed ($utcCut)
         # is final, so a later read that recovers (a clock stepped back, one read that threw or answered null) never turns an answer found by that last look into one acted on
-        if ($utcCut -or ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0)) {
+        if ($utcCut -or $utcPastAtAnswer) {
             return [pscustomobject]@{ answered = $false; value = @(); error = "an answer seen after the caller's absolute end is never acted on" }
         }
         [pscustomobject]@{ answered = $true; value = @($ps.EndInvoke($async)); error = $null }
@@ -1428,6 +1446,9 @@ function Read-VenueFileBytesBounded {
     if ($PSBoundParameters.ContainsKey('EndUtc')) {
         if ($script:VenueTestPostReadDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostReadDelayMs) }
         if ((Get-VenueUtcLeftSec -DeadlineUtc $EndUtc.ToUniversalTime()) -le 0) { throw "the read of '$([IO.Path]::GetFileName($Path))' did not finish: an answer seen after the caller's absolute end is never acted on" }
+        # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 sibling :1430): this UTC-only look comes after the bounded read's own stopwatch checks, so a lookup that
+        # stalls could carry the answer past the caller's stopwatch end; that end is read again AFTER it
+        if ($null -ne $Clock -and ($Clock.Elapsed.TotalSeconds - $EndSec) -gt 0) { throw "the read of '$([IO.Path]::GetFileName($Path))' did not finish: an answer seen after the call's end is never acted on" }
     }
     $got = @($r.value)
     if ($got.Count -eq 0) {
@@ -2946,9 +2967,11 @@ function Invoke-VenueBoundedProcess {
     if ($jobReady) {
         try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
         if ($job -ne [IntPtr]::Zero) {
-            try { $started = & $script:VenueDvRunner { param($j, $s, $b) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b } } $job $psi $resumeInTime } catch { $started = $null }
+            # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A1): Start-DvGitInJob reads -BeforeResume again right before CreateProcessW, so a cutoff passed
+            # during its preparation creates no root (DV_GIT_CREATE_REFUSED, nothing to clean up); and a refused start's cleanup waits at most this call's -CleanupWaitMs (5 s at most, as before)
+            try { $started = & $script:VenueDvRunner { param($j, $s, $b, $w) $n = Get-DvJobNative; if ($null -ne $n) { Start-DvGitInJob -Native $n -Job $j -Psi $s -BeforeResume $b -CleanupWaitMs $w } } $job $psi $resumeInTime ([Math]::Min(5000, $CleanupWaitMs)) } catch { $started = $null }
             if ($null -ne $started -and $null -ne $started.Failure) {
-                if ($started.Failure -ceq 'DV_GIT_RESUME_REFUSED') { [MlvVenueBoundedJob]::Close($job); return $notStarted }
+                if ($started.Failure -cin @('DV_GIT_RESUME_REFUSED', 'DV_GIT_CREATE_REFUSED')) { [MlvVenueBoundedJob]::Close($job); return $notStarted }
                 if ($started.Failure -ceq 'DV_GIT_STREAM_FAILED') { [MlvVenueBoundedJob]::Close($job); throw "VENUE_BOUNDED_START_FAILED the root ran but its output could not be read; it was terminated with its job ($($started.Detail))" }
                 $started = $null
             }

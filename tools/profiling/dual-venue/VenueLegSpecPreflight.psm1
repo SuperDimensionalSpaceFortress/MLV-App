@@ -103,7 +103,9 @@ public static class VenueLegSpecNative {
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            // VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 sibling): the wall clock is looked up FIRST and the stopwatch read after it, so a lookup that
+            // stalls past the cap is on that read (read first, a stale "inside the cap" let an answer seen after it be taken)
+            if (Past(notAfter) || sw.ElapsedMilliseconds >= capMs) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
