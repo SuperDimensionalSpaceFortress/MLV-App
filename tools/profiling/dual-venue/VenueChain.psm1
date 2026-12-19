@@ -2776,7 +2776,7 @@ function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Paramete
         $utcLeftMs = 1000.0 * [double](Get-VenueUtcLeftSec -DeadlineUtc $EndUtc)
         $leftMs = [Math]::Min([double]($BoundMs - [double](& $Clock)), $utcLeftMs)
         if (-not ($leftMs -gt 0.0)) { return $false }
-        if ([bool]$Process.WaitForExit([int][Math]::Ceiling([Math]::Min($leftMs, 1000.0 * [double]$script:VenueUtcWaitSliceSec)))) { return $true }
+        if ([bool]$Process.WaitForExit([int][Math]::Ceiling([Math]::Min([double]$leftMs, 1000.0 * [double]$script:VenueUtcWaitSliceSec)))) { return $true }
     } }
 
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: the kill of a timed-out child is confirmed from a Windows JOB OBJECT the root is in before it runs. Every process a member starts is
