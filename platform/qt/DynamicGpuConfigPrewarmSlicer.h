@@ -797,22 +797,37 @@ public:
     // install) and the call overruns it by at most that one unit (the count bound it replaces admitted a second 5 ms install at
     // 6 ms; an admit asked before the prune admitted an install that started after it).
     // LockMode::Try: a mutex the worker holds ends the call (nothing waits); results stay for the next call.
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r6 (Grok CoS G1 on 312a41f8; adversary 312a41f8-A8): a dropped queued or staged job's
+    // snapshot (its shared_ptr may be the LAST reference: a processing clone, processingFreeClone) is never destroyed under a
+    // queue mutex or before admit(): the prunes and a pending cancel MOVE it to m_droppedStaged / m_droppedQueued, and each
+    // free is an admitted unit, freed after the unlock (as r5 did for a cancelled result).
     template <typename Install, typename Admit = AdmitAll>
     size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install, const Admit &admit = Admit(),
                   LockMode mode = LockMode::Wait )
     {
         std::lock_guard<std::mutex> staged( m_stagedMutex );
-        m_staged.erase( std::remove_if( m_staged.begin(), m_staged.end(),
-                                        [baseGen, epoch]( const Staged &s ) {
-                                            return s.q.job.baseGen != baseGen || s.q.job.epoch != epoch;
-                                        } ),
-                        m_staged.end() );
+        {
+            size_t kept = 0;
+            for( size_t i = 0; i < m_staged.size(); ++i )
+            {
+                Staged &s = m_staged[i];
+                if( s.q.job.baseGen != baseGen || s.q.job.epoch != epoch )
+                {
+                    m_droppedStaged.push_back( std::move( s.q.source ) );
+                    continue;
+                }
+                if( kept != i ) m_staged[kept] = std::move( s );
+                ++kept;
+            }
+            m_staged.erase( m_staged.begin() + static_cast<std::ptrdiff_t>( kept ), m_staged.end() ); // moved-from only
+        }
         size_t handed = 0;
         bool prepared = false;
         for( ;; )
         {
             std::list<Done> taken; // this iteration's unit; a result of another identity is freed here, after the unlock
-            bool cancelledUnit = false;
+            SourcePtr freedSource; // this iteration's unit when it is a dropped snapshot: freed here, after the unlock
+            bool freeUnit = false;
             {
                 std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
                 if( mode == LockMode::Try )
@@ -827,18 +842,41 @@ public:
                 if( !prepared )
                 {
                     publishStagedLocked();
-                    m_queue.erase( std::remove_if( m_queue.begin(), m_queue.end(),
-                                                   [baseGen, epoch]( const Queued &q ) {
-                                                       return q.job.baseGen != baseGen || q.job.epoch != epoch;
-                                                   } ),
-                                   m_queue.end() );
+                    size_t kept = 0;
+                    for( size_t i = 0; i < m_queue.size(); ++i )
+                    {
+                        Queued &q = m_queue[i];
+                        if( q.job.baseGen != baseGen || q.job.epoch != epoch )
+                        {
+                            m_droppedQueued.push_back( std::move( q ) );
+                            continue;
+                        }
+                        if( kept != i ) m_queue[kept] = std::move( q );
+                        ++kept;
+                    }
+                    m_queue.erase( m_queue.begin() + static_cast<std::ptrdiff_t>( kept ), m_queue.end() ); // moved-from only
                     prepared = true;
                 }
                 if( !m_cancelledDone.empty() ) // r5 (pass on 1cd33c83, A2): the free of a cancelled result is an admitted unit
                 {
                     if( !admit() ) break;
                     taken.splice( taken.end(), m_cancelledDone, m_cancelledDone.begin() );
-                    cancelledUnit = true;
+                    freeUnit = true;
+                }
+                else if( !m_droppedStaged.empty() || !m_droppedQueued.empty() ) // r6: so is the free of a dropped snapshot
+                {
+                    if( !admit() ) break;
+                    if( !m_droppedStaged.empty() )
+                    {
+                        freedSource = std::move( m_droppedStaged.front() );
+                        m_droppedStaged.pop_front();
+                    }
+                    else
+                    {
+                        freedSource = std::move( m_droppedQueued.front().source );
+                        m_droppedQueued.pop_front();
+                    }
+                    freeUnit = true;
                 }
                 else
                 {
@@ -847,7 +885,7 @@ public:
                     taken.splice( taken.end(), m_done, m_done.begin() );
                 }
             }
-            if( cancelledUnit ) continue; // freed now, after the unlock
+            if( freeUnit ) continue; // freed now, after the unlock
             Done &d = taken.back();
             if( d.job.baseGen != baseGen || d.job.epoch != epoch ) continue; // dropped: its payload is freed now
             install( d.job, std::move( d.payload ) );
@@ -887,6 +925,7 @@ public:
     {
         dropStaged();
         std::deque<Queued> droppedQueue;
+        std::deque<Queued> droppedSources;
         std::list<Done> droppedDone;
         m_cancelPending.store( true, std::memory_order_release );
         std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
@@ -897,22 +936,31 @@ public:
             droppedDone.swap( m_done );
         }
         droppedDone.splice( droppedDone.end(), m_cancelledDone );
+        droppedSources.swap( m_droppedQueued ); // r6: the dropped snapshots go too, freed after the unlock
         lock.unlock();
     }
 
     // cancel, then wait until no job is in flight (adversary pass on a86c7e0b, A1): a snapshot, and every clone the worker makes
     // of it, borrows clip memory (setMlvProcessing points the processing object at the clip's dual-ISO state), so the clip may be
     // freed only once no build is running. Waits for at most the one build in flight.
+    // r6 (Grok CoS G1 on 312a41f8): what it drops is moved to locals declared before the lock and freed after the unlock, so
+    // the worker's finish never waits behind a snapshot or payload free.
     void cancelAndWaitIdle( void )
     {
         dropStaged();
+        std::deque<Queued> droppedQueue;
+        std::deque<Queued> droppedSources;
+        std::list<Done> droppedDone;
+        std::list<Done> lateDone;
         std::unique_lock<std::mutex> lock( m_mutex );
         m_cancelPending.store( false, std::memory_order_relaxed );
-        m_queue.clear();
-        m_done.clear();
-        m_cancelledDone.clear();
+        droppedQueue.swap( m_queue );
+        droppedSources.swap( m_droppedQueued );
+        droppedDone.swap( m_done );
+        droppedDone.splice( droppedDone.end(), m_cancelledDone );
         m_idle.wait( lock, [this]() { return !m_inFlight; } );
-        m_done.clear(); // the result of that build, if it finished in between
+        lateDone.swap( m_done ); // the result of that build, if it finished in between
+        lock.unlock();
     }
     bool idle( void ) const
     {
@@ -922,15 +970,20 @@ public:
 
     // Drops every queued job and every finished result and refuses later submits; the job in flight is dropped when it finishes.
     // The owner calls it, then joins the worker (waitTake returns false), before freeing what the worker could still use.
+    // r6 (Grok CoS G1 on 312a41f8): what it drops is freed after the unlock (locals declared before the lock).
     void stop( void )
     {
         dropStaged();
+        std::deque<Queued> droppedQueue;
+        std::deque<Queued> droppedSources;
+        std::list<Done> droppedDone;
         std::lock_guard<std::mutex> lock( m_mutex );
         m_stopped = true;
         m_cancelPending.store( false, std::memory_order_relaxed );
-        m_cancelledDone.clear();
-        m_queue.clear();
-        m_done.clear();
+        droppedDone.swap( m_cancelledDone );
+        droppedDone.splice( droppedDone.end(), m_done );
+        droppedQueue.swap( m_queue );
+        droppedSources.swap( m_droppedQueued );
         m_cv.notify_all();
     }
 
@@ -1006,6 +1059,9 @@ private:
         {
             if( it->front ) submitLocked( it->q.job, it->q.source, true );
         }
+        // r6 (Grok CoS G1 sibling): a staged job submit refused (a duplicate, or after stop) may hold its snapshot's last
+        // reference; every staged reference goes to m_droppedQueued, never destroyed here under both mutexes.
+        for( Staged &s : m_staged ) m_droppedQueued.push_back( std::move( s.q ) );
         m_staged.clear();
     }
     size_t stagedLocked( uint64_t baseGen, uint64_t epoch ) const
@@ -1017,10 +1073,15 @@ private:
         }
         return n;
     }
+    // A lifecycle drop (cancel, cancelAndWaitIdle, stop): the staged jobs and the dropped staged snapshots are freed after the
+    // unlock (r6: locals declared before the lock).
     void dropStaged( void )
     {
+        std::deque<Staged> dropped;
+        std::deque<SourcePtr> droppedSources;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
-        m_staged.clear();
+        dropped.swap( m_staged );
+        droppedSources.swap( m_droppedStaged );
     }
 
     size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
@@ -1044,10 +1105,21 @@ private:
     // The finished results are MOVED (one O(1) splice) to m_cancelledDone, never freed here (r5, adversary pass on 1cd33c83, A2:
     // a pending cancel applied inside a playing drain freed every result before admit() was asked): drain frees them one
     // admitted unit at a time; cancel, cancelAndWaitIdle and stop free the rest. They never count and are never installed.
+    // r6 (Grok CoS G1 on 312a41f8; adversary 312a41f8-A8): the queued jobs' snapshots are MOVED to m_droppedQueued the same way
+    // (m_queue.clear() destroyed them here, under the mutex and, in a playing drain, before admit()). When no dropped snapshot
+    // is waiting already, the whole queue goes by one deque swap; otherwise its entries are moved after the waiting ones.
     void applyPendingCancelLocked( void )
     {
         if( !m_cancelPending.exchange( false, std::memory_order_acq_rel ) ) return;
-        m_queue.clear();
+        if( m_droppedQueued.empty() )
+        {
+            m_droppedQueued.swap( m_queue );
+        }
+        else
+        {
+            for( Queued &q : m_queue ) m_droppedQueued.push_back( std::move( q ) );
+            m_queue.clear(); // moved-from only
+        }
         m_cancelledDone.splice( m_cancelledDone.end(), m_done );
     }
 
@@ -1066,12 +1138,16 @@ private:
     // waits for it never waits on the worker. Lock order: m_stagedMutex, then m_mutex.
     mutable std::mutex m_stagedMutex;
     std::deque<Staged> m_staged;
+    std::deque<SourcePtr> m_droppedStaged; // r6: snapshots of staged jobs drain pruned; drain frees one per admitted unit
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)
     std::deque<Queued> m_queue;
     std::list<Done> m_done; // a list, so finish() and drain() move a node in or out by splice (O(1), no allocation)
     std::list<Done> m_cancelledDone; // r5: results a pending cancel dropped; drain frees one per admitted unit
+    // r6: snapshots of queued jobs a prune or a pending cancel dropped, and of published staged jobs; drain frees one per
+    // admitted unit, after the unlock
+    std::deque<Queued> m_droppedQueued;
     BuildJob m_current;
     bool m_inFlight = false;
     bool m_stopped = false;

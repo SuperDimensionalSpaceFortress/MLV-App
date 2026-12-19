@@ -1196,11 +1196,16 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingSubmitNeverWaitsOnTheQueueMutex)
     ASSERT_TRUE( queue.submit( job, source, false ) );
     dynamic_prewarm::BuildJob taken;
     ParkingQueue::SourcePtr src;
-    ASSERT_TRUE( queue.take( taken, src ) );
-    queue.finish( ParkingPayload( kParkingValue ), 50.0 );
-    g_parkNextDestroy = true;
-    // r5: cancel() frees what it drops after the unlock now; cancelAndWaitIdle (nothing in flight) still frees it under the mutex.
-    std::thread holder( [&queue]() { queue.cancelAndWaitIdle(); } ); // parks inside the mutex
+    // r6: cancelAndWaitIdle frees what it drops after the unlock now (Grok CoS G1), so the holder is the worker: its take
+    // overwrites the last reference to a source whose free parks, inside the mutex (the r5 lifecycle-cancel test's shape).
+    std::thread holder( [&queue]() {
+        dynamic_prewarm::BuildJob t;
+        ParkingQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+            parkHere();
+            delete s;
+        } );
+        queue.take( t, held );
+    } );
     ASSERT_TRUE( waitFor( g_parked, 5000 ) );
     std::atomic<bool> done( false );
     bool first = false;
@@ -1220,9 +1225,10 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingSubmitNeverWaitsOnTheQueueMutex)
     ASSERT_TRUE( didNotWait );
     ASSERT_TRUE( first );
     ASSERT_FALSE( duplicate );
-    ASSERT_EQ( static_cast<size_t>( 1 ), queue.outstanding( 3, 3 ) ); // staged
+    ASSERT_EQ( static_cast<size_t>( 2 ), queue.outstanding( 3, 3 ) ); // the worker's job in flight + the staged miss
     ASSERT_FALSE( queue.take( taken, src ) );                          // not published yet
-    ASSERT_EQ( static_cast<size_t>( 0 ), queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {} ) );
+    queue.finish( ParkingPayload( 5 ), 1.0 );                         // the worker's job
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {} ) );
     ASSERT_TRUE( queue.take( taken, src ) );                           // the drain published it
     ASSERT_TRUE( sameBuild( taken, miss ) );
     ASSERT_EQ( static_cast<uint64_t>( 0 ), taken.walkStamp );
@@ -1233,8 +1239,8 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingSubmitNeverWaitsOnTheQueueMutex)
 
 TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
 {
-    // r4 (pass 4 on dc4fae50, A2): while Play is checked the GUI only tries the mutex. Another holder parks inside it (a cancel
-    // freeing a slow payload); tryOutstanding answers false at once, and a Try drain installs nothing and returns at once; the
+    // r4 (pass 4 on dc4fae50, A2): while Play is checked the GUI only tries the mutex. Another holder parks inside it (r6: the
+    // worker's take freeing a slow source); tryOutstanding answers false at once, and a Try drain installs nothing and returns at once; the
     // result stays for the next call.
     resetParking();
     ParkingQueue queue;
@@ -1247,10 +1253,19 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
     dynamic_prewarm::BuildJob taken;
     ParkingQueue::SourcePtr src;
     ASSERT_TRUE( queue.take( taken, src ) );
-    queue.finish( ParkingPayload( kParkingValue ), 50.0 );
-    g_parkNextDestroy = true;
-    // r5: a clip free's cancelAndWaitIdle (nothing in flight) frees the finished result under the mutex, and parks there.
-    std::thread holder( [&queue]() { queue.cancelAndWaitIdle(); } );
+    queue.finish( ParkingPayload( 6 ), 50.0 ); // a finished result, waiting for drain
+    job.tuple = distinctTuple( 2 );
+    ASSERT_TRUE( queue.submit( job, source, false ) );
+    // r6: cancelAndWaitIdle frees what it drops after the unlock now (Grok CoS G1), so the holder is the worker: its take of the
+    // second job overwrites the last reference to a source whose free parks, inside the mutex.
+    std::thread holder( [&queue]() {
+        dynamic_prewarm::BuildJob t;
+        ParkingQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+            parkHere();
+            delete s;
+        } );
+        queue.take( t, held );
+    } );
     ASSERT_TRUE( waitFor( g_parked, 5000 ) );
     std::atomic<bool> done( false );
     bool known = true;
@@ -1271,7 +1286,9 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingCallsNeverWaitOnTheQueueMutex)
     ASSERT_EQ( static_cast<size_t>( 0 ), handed );
     size_t n = 99;
     ASSERT_TRUE( queue.tryOutstanding( 3, 3, n ) );
-    ASSERT_EQ( static_cast<size_t>( 0 ), n );
+    ASSERT_EQ( static_cast<size_t>( 2 ), n ); // the finished result stayed for the next call, and the second job is in flight
+    ASSERT_EQ( static_cast<size_t>( 1 ), queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, ParkingPayload && ) {},
+                                                      ParkingQueue::AdmitAll(), ParkingQueue::LockMode::Try ) );
     resetParking();
 }
 
@@ -1489,6 +1506,234 @@ TEST(LookAssistDynamic, PrewarmWorkerPlayingDrainAdmitsEachFreeOfACancelledResul
     ASSERT_EQ( 5 * 4 * 3, cases );
     g_clock = 0.0;
     g_freeCost = 0.0;
+    resetParking();
+}
+
+namespace
+{
+// A queued job's snapshot whose free (the last reference: a processing clone, processingFreeClone) costs g_freeCost on the fake
+// clock g_clock and records when it started (r6, Grok CoS G1 on 312a41f8 / adversary 312a41f8-A8).
+AsyncFakeQueue::SourcePtr costlyFreeSource( void )
+{
+    return AsyncFakeQueue::SourcePtr( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+        g_freeStarts.push_back( g_clock );
+        g_clock += g_freeCost;
+        delete s;
+    } );
+}
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmWorkerPlayingDrainAdmitsEachFreeOfADroppedQueuedSnapshot)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r6 (Grok CoS G1 on 312a41f8; adversary 312a41f8-A8): a queued job holds its snapshot
+    // (shared_ptr), and the queue may hold its LAST reference once the snapshot was replaced. The playing drain's prune of the
+    // other identity's queued jobs (erase) and a pending cancel it applies (m_queue.clear) destroyed them under the queue mutex
+    // BEFORE admit() was asked, so the drain ran past its entry deadline by every snapshot free. Each such free is a unit:
+    // admitted before the deadline, one at a time, after the unlock; the rest wait for the next call.
+    // TIMING-BOUND-SWEEP on a fake clock: drop route (prune, pending cancel) x start offset x free cost x queued count.
+    const double deadline = dynamic_prewarm::kSliceBudgetMs;
+    const double starts[] = { 0.0, 4.0, 5.9, 5.99, 6.001 };
+    const double freeCosts[] = { 0.05, 1.0, 3.0, 7.0 };
+    const int counts[] = { 1, 2, 4 };
+    int cases = 0;
+    for( int route = 0; route < 2; ++route ) // 0: prune of an older epoch; 1: a cancel left pending, applied by the drain
+    {
+        for( const double start : starts )
+        {
+            for( const double freeCost : freeCosts )
+            {
+                for( const int count : counts )
+                {
+                    resetParking();
+                    g_freeStarts.clear();
+                    g_freeCost = 0.0;
+                    g_clock = 0.0;
+                    AsyncFakeQueue queue;
+                    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+                    std::thread worker;
+                    if( route == 1 )
+                    {
+                        dynamic_prewarm::BuildJob first;
+                        first.baseGen = 3;
+                        first.epoch = 3;
+                        first.tuple = distinctTuple( 50 ); // the worker takes it while holding the mutex, and parks
+                        ASSERT_TRUE( queue.submit( first, source, false ) );
+                    }
+                    dynamic_prewarm::BuildJob job;
+                    job.baseGen = 3;
+                    job.epoch = route == 0 ? 2 : 3;
+                    for( int i = 0; i < count; ++i )
+                    {
+                        job.tuple = distinctTuple( i );
+                        ASSERT_TRUE( queue.submit( job, costlyFreeSource(), false ) );
+                    }
+                    if( route == 1 )
+                    {
+                        worker = std::thread( [&queue]() {
+                            dynamic_prewarm::BuildJob t;
+                            AsyncFakeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+                                parkHere();
+                                delete s;
+                            } );
+                            queue.take( t, held );
+                        } );
+                        ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+                        std::atomic<bool> done( false );
+                        std::thread gui( [&]() {
+                            queue.cancel();
+                            done = true;
+                        } );
+                        const bool didNotWait = waitFor( done, 500 );
+                        g_release = true;
+                        worker.join();
+                        gui.join();
+                        ASSERT_TRUE( didNotWait );
+                    }
+                    ASSERT_EQ( static_cast<size_t>( 0 ), g_freeStarts.size() ); // nothing freed yet
+                    g_freeCost = freeCost;
+                    g_clock = start;
+                    const auto beforeDeadline = []() { return g_clock < dynamic_prewarm::kSliceBudgetMs; };
+                    size_t installed = 0;
+                    queue.drain( 3, 3, [&installed]( const dynamic_prewarm::BuildJob &, int && ) { ++installed; }, beforeDeadline,
+                                 AsyncFakeQueue::LockMode::Try );
+                    ASSERT_EQ( static_cast<size_t>( 0 ), installed );
+                    for( const double s : g_freeStarts ) ASSERT_TRUE( s < deadline );
+                    size_t expected = 0;
+                    for( double t = start; expected < static_cast<size_t>( count ) && t < deadline; t += freeCost ) ++expected;
+                    ASSERT_EQ( expected, g_freeStarts.size() );
+                    // A not-playing drain frees the rest; none is installed.
+                    g_clock = 0.0;
+                    g_freeCost = 0.0;
+                    queue.drain( 3, 3, [&installed]( const dynamic_prewarm::BuildJob &, int && ) { ++installed; } );
+                    ASSERT_EQ( static_cast<size_t>( 0 ), installed );
+                    ASSERT_EQ( static_cast<size_t>( count ), g_freeStarts.size() );
+                    g_freeStarts.clear();
+                    ++cases;
+                }
+            }
+        }
+    }
+    ASSERT_EQ( 2 * 5 * 4 * 3, cases );
+    g_clock = 0.0;
+    g_freeCost = 0.0;
+    resetParking();
+}
+
+namespace
+{
+// Frees a snapshot and asks, from another thread, whether the queue mutex is free at that moment (idle() takes it). A free run
+// under the mutex leaves that thread waiting past the bound and is counted (r6, Grok CoS G1 / adversary 312a41f8-A8).
+struct QueueMutexProbe
+{
+    AsyncFakeQueue *queue = nullptr;
+    int frees = 0;
+    int freesUnderMutex = 0;
+    std::vector<std::thread> askers;
+    void joinAll( void )
+    {
+        for( std::thread &t : askers ) t.join();
+        askers.clear();
+    }
+};
+
+AsyncFakeQueue::SourcePtr probedSource( QueueMutexProbe &probe )
+{
+    return AsyncFakeQueue::SourcePtr( new AsyncFakeSource(), [&probe]( const AsyncFakeSource *s ) {
+        std::shared_ptr<std::atomic<bool>> got = std::make_shared<std::atomic<bool>>( false );
+        AsyncFakeQueue *q = probe.queue;
+        probe.askers.emplace_back( [q, got]() {
+            q->idle();
+            got->store( true );
+        } );
+        if( !waitFor( *got, 300 ) ) ++probe.freesUnderMutex;
+        ++probe.frees;
+        delete s;
+    } );
+}
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmWorkerNeverFreesAQueuedSnapshotUnderTheQueueMutex)
+{
+    // r6 (Grok CoS G1 on 312a41f8; adversary 312a41f8-A8 and its siblings): every route that drops a queued job's snapshot frees
+    // it after the queue mutex is released: the drain's prune, a cancel left pending and applied by a submit, by the worker's
+    // take or by a drain, cancelAndWaitIdle and stop. A free under the mutex makes every other holder (the worker, a Wait call)
+    // wait behind processingFreeClone.
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 3;
+    job.epoch = 2;
+    for( int route = 0; route < 6; ++route )
+    {
+        QueueMutexProbe probe;
+        {
+            AsyncFakeQueue queue;
+            probe.queue = &queue;
+            const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+            if( route >= 1 && route <= 3 )
+            {
+                dynamic_prewarm::BuildJob first;
+                first.baseGen = 3;
+                first.epoch = 3;
+                first.tuple = distinctTuple( 50 ); // the worker takes it while holding the mutex, and parks
+                ASSERT_TRUE( queue.submit( first, source, false ) );
+            }
+            for( int i = 0; i < 2; ++i )
+            {
+                job.tuple = distinctTuple( i );
+                ASSERT_TRUE( queue.submit( job, probedSource( probe ), false ) );
+            }
+            if( route >= 1 && route <= 3 ) // a cancel left pending while the worker holds the mutex
+            {
+                resetParking();
+                std::thread worker( [&queue]() {
+                    dynamic_prewarm::BuildJob t;
+                    AsyncFakeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+                        parkHere();
+                        delete s;
+                    } );
+                    queue.take( t, held );
+                } );
+                ASSERT_TRUE( waitFor( g_parked, 5000 ) );
+                queue.cancel();
+                g_release = true;
+                worker.join();
+                resetParking();
+            }
+            const auto none = []( const dynamic_prewarm::BuildJob &, int && ) {};
+            switch( route )
+            {
+            case 0: // the drain's prune of an older epoch
+                queue.drain( 3, 3, none );
+                break;
+            case 1: // the pending cancel applied by a submit, then a drain
+                job.epoch = 3;
+                job.tuple = distinctTuple( 60 );
+                queue.submit( job, source, false, AsyncFakeQueue::LockMode::Try );
+                job.epoch = 2;
+                queue.drain( 3, 3, none );
+                break;
+            case 2: // the pending cancel applied by the worker's take, then a drain
+            {
+                dynamic_prewarm::BuildJob t;
+                AsyncFakeQueue::SourcePtr s;
+                queue.take( t, s );
+                queue.drain( 3, 3, none );
+                break;
+            }
+            case 3: // the pending cancel applied by a playing drain
+                queue.drain( 3, 3, none, AsyncFakeQueue::AdmitAll(), AsyncFakeQueue::LockMode::Try );
+                break;
+            case 4:
+                queue.cancelAndWaitIdle();
+                break;
+            default:
+                queue.stop();
+                break;
+            }
+            probe.joinAll();
+            ASSERT_EQ( 2, probe.frees );
+        }
+        ASSERT_EQ( 0, probe.freesUnderMutex );
+    }
     resetParking();
 }
 
