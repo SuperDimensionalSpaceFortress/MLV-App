@@ -1324,6 +1324,44 @@ class VenueChainRunnerTests(unittest.TestCase):
                          "old: kw= (nothing), pw= (no cause), kc=TIMEOUT, kr=...kind=unanswered, pc=...kind=unanswered\n" + out)
         self.assertFalse((d / "n.txt").exists(), "a pin past its grant created the name")
 
+    def test_r10_p16_a1_an_answer_judged_late_is_read_before_its_cause_is_judged(self) -> None:
+        """r10 (adversary pass 16 A1 on 68fb6418, = pass 15 A2; siblings :460 :474 :529): the kind reader judged an ANSWERED worker non-OK (its own clock read late, or a
+        forward step undone) and disposed it BEFORE reading the answer, so a worker's '#KIND_READ_CUT_DEADLINE' was dropped and the full 30 s grant made it the cap's
+        TIMEOUT (kind=unanswered, exit 2 instead of 3). And a worker that completed while its caller was descheduled past the grant (the wait loop's last slice computed 0
+        before it looked again) was abandoned unread, the kind reader's and the pin's alike (a completed rc 4 cause=deadline pin was kind=unanswered). Both now read the
+        worker first (EndInvoke, or IsCompleted on a wait that ran out) and keep the cause it names. Controls: a late answer with no deadline cause stays the cap's
+        (TIMEOUT / kind=unanswered), and a late rc 0 pin is released and refused as late, never admitted."""
+        d = self.case / "r10-p16-a1"
+        d.mkdir(parents=True)
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*' -or $x.Name -eq 'Lock-TranscriptName') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$TranscriptDeadline = 'DEADLINE'; $deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            # (1) answered, judged non-OK by a clock read late (a step undone): the seam reads TIMEOUT unless the cause was SEEN
+            "function Get-TranscriptCutStateNow([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) { if ($DeadlineSeen) { 'DEADLINE' } else { 'TIMEOUT' } }; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$a1 = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_COMPLETE' }; "
+            f"$a1c = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            # (2) completed while the caller was descheduled: the wait reports no answer after the worker finished; the real clock rule (10 min of room, full grant) reads TIMEOUT
+            f"foreach ($f in $ast.FindAll({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptCutStateNow' }}, $true)) {{ . ([scriptblock]::Create($f.Extent.Text)) }}; "
+            "function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec, [hashtable]$Cut = $null) { [void]$Handle.AsyncWaitHandle.WaitOne(20000); $false }; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$a2 = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_COMPLETE' }; "
+            f"$a2c = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin (deadline)'; pin = $null; path = $null; cause = 'deadline' } }; "
+            f"$p2 = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null; cause = 'grant' } }; "
+            f"$p2c = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 0; reason = ''; pin = [IO.File]::Open($P, 'OpenOrCreate', 'ReadWrite', 'None'); path = $P; cause = '' } }; "
+            f"$p0 = Lock-TranscriptName '{d / 'c.txt'}'; $p0closed = try {{ [IO.File]::Open('{d / 'c.txt'}', 'Open', 'ReadWrite', 'None').Dispose(); $true }} catch {{ $false }}; "
+            "\"a1=$a1 a1c=$a1c a2=$a2 a2c=$a2c p2=$p2 p2c=$($p2c -like '*kind=unanswered*') p0=$($p0.refusal -like '*kind=unanswered*'):$($null -eq $p0.pin):$p0closed\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "a1=DEADLINE a1c=TIMEOUT a2=DEADLINE a2c=TIMEOUT p2=DEADLINE p2c=True p0=True:True:True",
+                         "old: a1=TIMEOUT (disposed unread), a2=TIMEOUT and p2=...kind=unanswered (abandoned unread)\n" + out)
+
     def test_r9_p14_a1_class_the_native_spec_read_and_census_name_a_deadline_cut(self) -> None:
         """r9 (pass 14 A1 class, sibling sweep): the planning spec read (Read-PlanSpec), the supplementary re-read and the output census all ran on the native Bound with
         -NotAfterUtc, whose TIMEOUT did not say which end ended it, so each caller judged the cut by reading the wall clock AGAIN: after a step back a full-cap read was the

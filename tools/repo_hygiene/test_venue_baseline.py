@@ -501,6 +501,29 @@ class VenueBaselineTests(unittest.TestCase):
             capture_output=True, text=True, timeout=120)
         self.assertIn("d=True:True c=True:False", out.stdout, "old: d=True: (no cause)\n" + out.stdout + out.stderr)
 
+    def test_r10_p16_a1_invoke_bounded_keeps_a_late_answer_for_its_caller(self) -> None:
+        """r10 (the chain's adversary pass 16 A1, this script's siblings :136/:143/:313/:327): an answer that came after $Sec (the caller descheduled past its grant) was
+        disposed unread, so the kind worker's '#DEADLINE' (a forward step it saw, undone before the caller looked) was lost and a full 30 s grant read USAGE
+        (TRANSCRIPT_PATH_REFUSED kind=unanswered) instead of BASELINE_CAP_EXCEEDED (exit 24). A worker that completed after the wait loop's last slice was abandoned unread
+        the same way. Both are still refused as late (ok=false, timedOut), and the value they carried is now handed back. The caller's pause is a fixture: 1.5 s injected
+        after the wait loop of the production function. Control: an answer within $Sec is ok, and a worker still running when the caller looks is abandoned (no value)."""
+        text = BASELINE.read_text(encoding="utf-8")
+        tok = "# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when"   # the first line after the wait loop
+        self.assertEqual(text.count(tok), 1, "seam anchor changed")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); "
+            f". ([scriptblock]::Create($f.Extent.Text.Replace('{tok}', 'Start-Sleep -Milliseconds 1500 {tok}'))); "
+            "$late = Invoke-Bounded { '#DEADLINE' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "$after = Invoke-Bounded { Start-Sleep -Milliseconds 400; '#DEADLINE' } @() 30 ([DateTime]::UtcNow.AddMilliseconds(200)); "
+            "$hung = Invoke-Bounded { Start-Sleep -Seconds 20; 'x' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            ". ([scriptblock]::Create($f.Extent.Text)); $ok = Invoke-Bounded { 'fast' } @() 30 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "\"late=$($late.ok):$($late.timedOut):$($late.value) after=$($after.ok):$($after.deadlineCut):$($after.value) hung=$($hung.ok):$($null -eq $hung.value) ok=$($ok.ok):$($ok.value)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("late=False:True:#DEADLINE after=False:True:#DEADLINE hung=False:True ok=True:fast", out.stdout,
+                      "old: late=False:True: (the value dropped), after=False:True: (abandoned unread)\n" + out.stdout + out.stderr)
+
     def test_r9_p12_a5_a_kind_check_its_floored_allowance_ended_is_the_cap_stop(self) -> None:
         """r9 (adversary pass 12 A5, and pass 14 A1's sibling :318): the transcript-kind grant is the whole seconds left before the deadline (30 s cap). A worker that did not
         answer within a grant SHORTER than the cap was cut by the deadline's room, yet with the fraction of a second the floor left the caller read UtcNow < deadline and

@@ -138,9 +138,17 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [da
     }
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
     # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
+    # r10 (the chain's pass 16 A1, siblings :136/:143): a late answer is still refused (ok=false, timedOut), but its value is READ and handed back, so a worker that named
+    # the deadline's cut ('#DEADLINE') keeps it for the caller: it was disposed unread, and a full 30 s grant then read USAGE (kind=unanswered) instead of the cap's stop.
+    # A worker that completed after the wait's last slice (the caller descheduled) is read the same way, never abandoned unread.
+    $late = $false; $lateUtc = $false
     if ($answered) {
         $lateUtc = ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc)
-        if ($sw.Elapsed.TotalSeconds -gt $Sec -or $lateUtc) { $ps.Dispose(); return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = $lateUtc; value = $null; error = "answered after the $Sec s cap or -NotAfterUtc" } }
+        $late = ($sw.Elapsed.TotalSeconds -gt $Sec -or $lateUtc)
+    } elseif ($async.IsCompleted) { $late = $true }
+    if ($late) {
+        $lv = @(try { $ps.EndInvoke($async) } catch { } finally { $ps.Dispose() })
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($lateUtc -or $deadlineCut); value = $(if ($lv.Count -gt 0) { $lv[0] } else { $null }); error = "answered after the $Sec s cap or -NotAfterUtc" }
     }
     if (-not $answered) {
         try { [void]$ps.BeginStop($null, $null) } catch { }

@@ -405,10 +405,13 @@ function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) 
     $answered = Wait-TranscriptWorker $h $sw $bound $wc
     $state = Get-TranscriptCutStateNow $wc.deadline $bound $CapSec $answered $sw.Elapsed.TotalSeconds
     # (r1 pass 2 A2: an abandoned worker is counted in VenueAbandonedReads, as the baseline's and the lease batch's are, so Complete-VenueProcess ends the process at once)
-    if (-not $answered) { $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
-    if ($state -cne 'OK') { $ps.Dispose(); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
-    $r = [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ })
-    $ps.Dispose()
+    # r10 (pass 16 A1): a worker that completed while its caller was descheduled past the wait's last slice is READ, never abandoned unread: its cause decides below
+    if (-not $answered -and -not $h.IsCompleted) { $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null); return [pscustomobject]@{ state = $state; lines = [string[]]@() } }
+    # r10 (pass 16 A1): the answer is read BEFORE a non-OK state returns, so a worker's own deadline cut ('#KIND_READ_CUT_DEADLINE') is kept: an answered worker judged
+    # non-OK by a clock read late (a step undone) was disposed unread, and a full 30 s grant made the deadline's cut the cap's TIMEOUT (kind=unanswered, exit 2)
+    $r = try { [string[]]@($ps.EndInvoke($h) | ForEach-Object { [string]$_ }) } catch { [string[]]@() } finally { $ps.Dispose() }
+    if ($wc.deadline -or (@($r) -ccontains '#KIND_READ_CUT_DEADLINE')) { return [pscustomobject]@{ state = 'DEADLINE'; lines = [string[]]@() } }
+    if (-not $answered -or $state -cne 'OK') { return [pscustomobject]@{ state = $(if ($state -ceq 'OK') { 'TIMEOUT' } else { $state }); lines = [string[]]@() } }
     # r5 (adversary pass 8 A3): the worker's grant clock and this caller's stopwatch start apart, so the caller's OK alone does not prove the worker read every name: an answer
     # without the completion marker is an unanswered read (the deadline's or the cap's, by the same rule), never an empty OK
     # r9 (pass 14 A1): a worker the deadline cut says so, and that cause is kept: it is never judged again against a wall clock read later (one that stepped back read TIMEOUT)
@@ -528,7 +531,9 @@ function Lock-TranscriptName([string]$Path) {
     $wc = @{ deadline = $false }   # r9 (pass 11 A6 / pass 14 A1 sibling :507): the wait's own deadline cut is kept
     $answered = Wait-TranscriptWorker $h $sw $bound $wc
     $state = Get-TranscriptCutStateNow $wc.deadline $bound 30.0 $answered $sw.Elapsed.TotalSeconds
-    if (-not $answered) {
+    # r10 (pass 16 A1, sibling :531): a pin worker that completed while this caller was descheduled past the wait's last slice is read below (its rc 4 cause=deadline kept,
+    # a late pin released and refused as late), never abandoned unread with its handle open
+    if (-not $answered -and -not $h.IsCompleted) {
         $g.stop = $true; & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }; [void]$ps.BeginStop($null, $null)
         return @{ refusal = $(if ($state -ceq 'DEADLINE') { $script:TranscriptDeadline } else { "path=$Path kind=unanswered (its pin did not answer within 30 s)" }); pin = $null; path = $Path }
     }
