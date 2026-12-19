@@ -9212,11 +9212,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         handshake = ("$env:MLV_T_ARMED = '1'; $w = [Diagnostics.Stopwatch]::StartNew(); while ($env:MLV_T_INSEAM -cne '1' -and $w.ElapsedMilliseconds -lt 5000) { [Threading.Thread]::Sleep(5) }; $env:MLV_T_STEP = '1'\n")
         (stub / "VenueChain.psm1").write_text(
             "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + psq(stub) + "\\released.log', \"$Nonce`n\"); 'RELEASED' }\n"
-            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir)\n" + handshake +
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir)\n"
+            # r1 pass 22 (adversary-3fe67d32.json A5): an attempt whose gate closed after it broke a stale claim answers NOT_STARTED with that claim in broken
+            "if ($env:MLV_T_MODE -ceq 'notstarted') { return [pscustomobject]@{ granted = $false; state = 'NOT_STARTED'; claim = $null; path = 'p'; broken = @([pscustomobject]@{ reason = 'dead-pid'; claim = [pscustomobject]@{ ownerPid = 1; runDir = 'old'; expiresUtc = 'x' } }) } }\n"
+            + handshake +
             "[pscustomobject]@{ granted = $true; state = 'TAKEN'; broken = @(); claim = [pscustomobject]@{ nonce = 'grant1' }; why = '' } }\n", encoding="utf-8")
         (stub / "guard-worker.ps1").write_text(
             "param($A)\n$A.vars.guardProgress.locationsDone = $true\n[Threading.Thread]::Sleep(100); $env:MLV_T_STEP = '1'\n"
             "if ($env:MLV_T_MODE -ceq 'nested') { [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; locationUnknown = $true; noAnswer = $true; readAbandoned = $true; why = 'a nested read given up on' }; abandoned = 1 } }\n"
+            "elseif ($env:MLV_T_MODE -ceq 'none') { [pscustomobject]@{ hit = $null; abandoned = 0 } }\n"
             "else { [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'runDir'; item = 1; code = 'INPUT_IS_OUTPUT'; locationUnknown = $false; why = 'an input is the run directory' }; abandoned = 0 } }\n", encoding="utf-8")
         script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Invoke-ClaimRetryRelease', 'Invoke-ClaimRetryRequest', 'Get-ClaimReleaseWording', 'Test-AliasHit', 'Test-SuppressingHit') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
@@ -9233,11 +9237,14 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$env:MLV_T_MODE = 'rollback'; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''; $script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
                   "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
                   f"$out.request = [ordered]@{{ granted = [bool]$r.granted; state = [string]$r.state; cutReads = $global:cutReads; released = @(if (Test-Path '{psq(stub)}\\released.log') {{ [IO.File]::ReadAllLines('{psq(stub)}\\released.log') }}) }}\n"
-                  "foreach ($m in 'nested', 'alias') { $env:MLV_T_MODE = $m; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''\n"
+                  "$env:MLV_T_MODE = 'notstarted'; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''\n"
+                  "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                  "$out.notstarted = [ordered]@{ state = [string]$r.state; broken = @($r.broken).Count }\n"
+                  "foreach ($m in 'nested', 'alias', 'none') { $env:MLV_T_MODE = $m; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''\n"
                   "  $before = & (Get-Module VenueChain) { $script:VenueAbandonedReads }\n"
                   "  $script:guardBudget = New-GuardBudget 10 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(10)) -Force\n"
                   "  $h = Invoke-InputGuard\n"
-                  "  $out[$m] = [ordered]@{ kind = [string]$h.kind; code = [string]$h.code; unknown = [bool]$h.locationUnknown; readAbandoned = [bool]$(if ($null -ne $h.PSObject.Properties['readAbandoned']) { $h.readAbandoned }); abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) - $before } }\n"
+                  "  $out[$m] = [ordered]@{ kind = [string]$h.kind; code = [string]$h.code; unknown = [bool]$h.locationUnknown; readAbandoned = [bool]$(if ($null -ne $h.PSObject.Properties['readAbandoned']) { $h.readAbandoned }); noRoom = [bool]$(if ($null -ne $h.PSObject.Properties['noRoom']) { $h.noRoom }); abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) - $before } }\n"
                   "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject $out)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
         got = self._run_ps_json(script, timeout=120)
         req = got["request"]
@@ -9248,6 +9255,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((got["nested"]["kind"], got["nested"]["unknown"], got["nested"]["readAbandoned"], got["nested"]["abandoned"]), ("content", True, True, 1),
                          f"a late guard dropped its own nested unknown location / read given up on: {got}")
         self.assertEqual((got["alias"]["kind"], got["alias"]["code"]), ("runDir", "INPUT_IS_OUTPUT"), f"a late guard dropped the suppressing hit it returned: {got}")
+        # r1 pass 22 (adversary-3fe67d32.json A3, blocker): every late refusal carries noRoom (the guard ran out of room on the share), so nothing more probes -RunDir
+        self.assertEqual([got[m]["noRoom"] for m in ("nested", "alias", "none")], [True, True, True], f"a late guard refusal dropped noRoom: {got}")
+        self.assertEqual((got["none"]["code"], got["none"]["unknown"], got["none"]["readAbandoned"]), ("SHARE_UNREACHABLE", False, False), got)
+        # A5: the stale claim a NOT_STARTED attempt already broke stays on the typed refusal
+        self.assertEqual(got["notstarted"], {"state": "REQUEST_NO_ROOM", "broken": 1}, f"the stale claim a gated attempt broke was dropped: {got}")
 
     def test_open_introduced_r1_a4_a_settled_worker_observed_late_is_never_typed_or_counted_as_abandoned_sweep(self) -> None:
         # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4, introduced major, and its siblings :943/:955 and :1100/:1105): a worker whose reads had ENDED
@@ -13496,7 +13508,7 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
             "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
             "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
-            "$out = foreach ($case in @(@('stray-false', { 'diagnostic'; $false }), @('true', { $true }))) {\n"
+            "$out = foreach ($case in @(@('stray-false', { 'diagnostic'; $false }), @('true', { $true }), @('true-then-throw', { $true; throw 'gate failed' }))) {\n"
             "  $f = & $dvr { param($gate) $n = Get-DvJobNative; $job = $n::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero); $created = 0; $script:DvStartGate = { $global:createdRoots++ }; $global:createdRoots = 0\n"
             "    $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec); [void]$psi.ArgumentList.Add('/d'); [void]$psi.ArgumentList.Add('/c'); [void]$psi.ArgumentList.Add('exit 0')\n"
             "    try { $s = Start-DvGitInJob -Native $n -Job $job -Psi $psi -BeforeResume $gate -CleanupWaitMs 2000\n"
@@ -13510,6 +13522,8 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         got = json.loads(p.stdout.strip().splitlines()[-1])
         self.assertEqual(got[0], {"case": "stray-false", "failure": "DV_GIT_CREATE_REFUSED", "created": 0}, f"a refusal beside a stray line was read as go: {got}")
         self.assertEqual(got[1], {"case": "true", "failure": "", "created": 1}, f"the control did not start the root: {got}")
+        # r1 pass 22 (adversary-3fe67d32.json A1): a gate that writes $true and then throws is closed
+        self.assertEqual(got[2], {"case": "true-then-throw", "failure": "DV_GIT_CREATE_REFUSED", "created": 0}, f"a gate that threw after a $true was read as go: {got}")
 
     def test_open_introduced_r1_carried_96dd23d2_a7_a_stalled_final_utc_lookup_never_carries_an_answer_past_a_stopwatch_end_sweep(self) -> None:
         # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 = 3e8539b4-A6, VenueChain.psm1 Invoke-VenueBoundedRead, and its sibling Read-VenueFileBytesBounded's
@@ -13592,8 +13606,14 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             "$mine = Request-VenueClaim -Venue bachelor -RunDir 'r' -Purpose 'p' -TtlSec 60 -ClaimDir $dir\n"
             "$a9rel = try { [string](Release-VenueClaim -Venue bachelor -Nonce $mine.claim.nonce -ClaimDir $dir -BeforeDelete { 'diagnostic'; $false }) } catch { 'THREW ' + $_.Exception.Message }\n"
             "$a9relFile = Test-Path -LiteralPath $path\n"
+            # r1 pass 22 (adversary-3fe67d32.json A1): a gate that writes $true and then THROWS is closed (both gates)
+            "$a1rel = try { [string](Release-VenueClaim -Venue bachelor -Nonce $mine.claim.nonce -ClaimDir $dir -BeforeDelete { $true; throw 'gate failed' }) } catch { 'THREW ' + $_.Exception.Message }\n"
+            "$a1relFile = Test-Path -LiteralPath $path; if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }\n"
+            "$a1req = try { Request-VenueClaim -Venue bachelor -RunDir 'r' -Purpose 'p' -TtlSec 60 -ClaimDir $dir -BeforeWrite { $true; throw 'gate failed' } } catch { [pscustomobject]@{ granted = $false; state = 'THREW ' + $_.Exception.Message } }\n"
+            "$a1reqFile = Test-Path -LiteralPath $path\n"
             "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @(@($rows) + @($rel)); requestGated = $w['ClaimRetryRequestWorker'].Contains('Request-VenueClaim @rq -BeforeWrite $gateOpen'); releaseGated = $w['ClaimRetryReleaseWorker'].Contains('-BeforeDelete $gateOpen')\n"
-            "  a4 = [ordered]@{ state = [string]$a4.state; folderMade = (Test-Path -LiteralPath $fresh) }; a9 = [ordered]@{ reqGranted = [bool]$a9req.granted; reqState = [string]$a9req.state; reqFile = $a9reqFile; rel = $a9rel; relFile = $a9relFile } }))\n")
+            "  a4 = [ordered]@{ state = [string]$a4.state; folderMade = (Test-Path -LiteralPath $fresh) }; a9 = [ordered]@{ reqGranted = [bool]$a9req.granted; reqState = [string]$a9req.state; reqFile = $a9reqFile; rel = $a9rel; relFile = $a9relFile }\n"
+            "  a1 = [ordered]@{ rel = $a1rel; relFile = $a1relFile; reqGranted = [bool]$a1req.granted; reqState = [string]$a1req.state; reqFile = $a1reqFile } }))\n")
         p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = json.loads(p.stdout.strip().splitlines()[-1])
@@ -13613,6 +13633,8 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         self.assertEqual(got["a4"], {"state": "NOT_STARTED", "folderMade": False}, f"a closed gate still created the claim folder (adversary-8b56285d.json A4): {got}")
         self.assertEqual(got["a9"], {"reqGranted": False, "reqState": "NOT_STARTED", "reqFile": False, "rel": "NOT_STARTED", "relFile": True},
                          f"a gate that refused beside a stray output line was read as approval (adversary-8b56285d.json A9): {got}")
+        self.assertEqual(got["a1"], {"rel": "NOT_STARTED", "relFile": True, "reqGranted": False, "reqState": "NOT_STARTED", "reqFile": False},
+                         f"a gate that wrote $true and then threw was read as approval (adversary-3fe67d32.json A1): {got}")
         self.assertTrue(got["requestGated"], f"the retry request's worker does not hand its gate to Request-VenueClaim: {got}")
         self.assertTrue(got["releaseGated"], f"the retry release's worker does not hand its gate to Release-VenueClaim: {got}")
 
