@@ -2373,7 +2373,7 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
         # A1: the late monotonic reading comes after the bracket's second wall reading
-        self.assertLess(judge.index("long wall2 = DateTime.UtcNow.Ticks;"), judge.index("long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();"))
+        self.assertLess(judge.index("long wall2 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;"), judge.index("long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();"))
         # A2 (the rollback case; a clock step cannot be scheduled from a test: pinned on the code): an earlier snapshot's sighting is carried forward on the
         # monotonic clock to the labelling reading, never replaced by a later pre-expiry estimate
         self.assertIn("if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }", judge)
@@ -2734,6 +2734,36 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
                 self.assertTrue(res["timeout"], f"a parse whose room ran out answered: {res}")
                 self.assertFalse(Fraction(301, 10) + (90 - Fraction(301, 10)) - 2 <= 30)
                 self.assertFalse(res["deadline"], f"a cap stop already seen was relabelled the deadline's by a later wall step: {res}")
+
+    def test_vpgvp1_r15_b64c54d3_a1_a_wall_step_after_the_second_wall_reading_never_answers_live_past_the_wall_end(self) -> None:
+        """adversary pass b64c54d3 A1 (major, introduced): the final judgement read wall1, monoNow, wall2, then monoLate, and judged its LIVE answer on monoLate
+        but on the wall reading taken BEFORE it, so a forward wall-clock step between wall2 and monoLate (past NotAfterUtc) was never seen and ReadWithin answered
+        OK after the wall end. The judgement now reads the wall clock a third time after monoLate: a live answer needs the wall end unspent at that reading too,
+        and a late bracket (wall2..wall3) wider than the tight width is taken again before a live answer. Swept on the new native seam (TestWallStepTicks added to
+        the wall clock once, on the caller's judgement, right after its second wall reading; TestWallStepSkip 0 = the wait's first judgement, 1 = the final
+        judgement when the read is fast): the wall end D = 1000 and 4000 ms away x the step S = 0, D - 600, D + 50, D + 1000 and 60000 ms, cap 30 s, after one
+        warm-up read. Exact oracle: a step at or past the wall end (S >= D) is TIMEOUT, labelled the wall end's (the cap is 30 s away); a step that ends at least
+        500 ms before it (S + 500 <= D) is OK."""
+        p = self.case / "r15-b64c54d3-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(sk, d, s) for sk in (0, 1) for d in (1000, 4000) for s in (0, d - 600, d + 50, d + 1000, 60000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({sk}, {d}, {s})" for sk, d, s in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestWallOffsetTicks = [long]0; $T::TestWallStepSkip = [int]$row[0]; "
+                "$T::TestWallStepTicks = [long]$row[2] * [TimeSpan]::TicksPerMillisecond; $na = [DateTime]::UtcNow.AddMilliseconds([int]$row[1]).Ticks; "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, $na, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestWallStepTicks = [long]0; $T::TestWallStepSkip = 0; $T::TestWallOffsetTicks = [long]0; $o.Add(@($rc, $w)) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (sk, d, s), (rc, wall) in zip(rows, got):
+            with self.subTest(skip=sk, wall_end_ms=d, step_ms=s):
+                if s >= d:
+                    self.assertEqual(rc, 2, "a read judged after a wall step past the wall end answered OK (A1)")
+                    self.assertTrue(wall, "a timeout the wall end stopped (the cap 30 s away) was labelled the cap's")
+                if s + 500 <= d:
+                    self.assertEqual(rc, 0, "a read whose wall step ended well before the wall end was not OK")
 
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that

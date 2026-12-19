@@ -165,6 +165,20 @@ public static class VenueLegSpecNative {
     // so test_venue_chain_runner.py sees a call that started after its caller gave up
     public static int TestNoFollowOpenPauseMs;
     public static int TestNoFollowCalls;
+    // r15 (adversary b64c54d3 A1): offline test seams only (0 in production): TestWallOffsetTicks is added to every wall reading of a judgement (a fake wall-clock
+    // step that persists), and TestWallStepTicks is added to it ONCE, by the judgement on a thread that is NOT a pool thread (the caller's), right after its second
+    // wall reading and before its late monotonic reading, after TestWallStepSkip such readings were let through, so test_venue_chain_runner.py can step the wall
+    // clock forward exactly where the adversary did
+    public static long TestWallOffsetTicks;
+    public static long TestWallStepTicks;
+    public static int TestWallStepSkip;
+    static void StepWallAfterSecondReading(bool entry) {
+        if (!entry && TestWallStepTicks != 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+            if (System.Threading.Interlocked.Decrement(ref TestWallStepSkip) >= 0) { return; }
+            long step = System.Threading.Interlocked.Exchange(ref TestWallStepTicks, 0L);
+            if (step != 0) { System.Threading.Interlocked.Add(ref TestWallOffsetTicks, step); }
+        }
+    }
     static void PauseAfterNoFollowOpen() {
         if (TestNoFollowOpenPauseMs > 0 && System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
             int pause = System.Threading.Interlocked.Exchange(ref TestNoFollowOpenPauseMs, 0);
@@ -259,11 +273,12 @@ public static class VenueLegSpecNative {
             bool wallSeenOnce = false;
             long seenWall = 0, seenMono = 0; int seenAttempt = 0;
             for (int attempt = 1; ; attempt++) {
-                long wall1 = DateTime.UtcNow.Ticks;
+                long wall1 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;
                 if (TestSamplePausePoint == 0) { PauseBetweenSamples(entry); }
                 long monoNow = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (TestSamplePausePoint == 1) { PauseBetweenSamples(entry); }
-                long wall2 = DateTime.UtcNow.Ticks;
+                long wall2 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;
+                StepWallAfterSecondReading(entry);   // r15 (b64c54d3 A1): test seam only, a no-op in production
                 long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();
                 long wallNow = Math.Max(wall1, wall2);
                 // (the sighting is paired with monoLate, read after BOTH wall readings, so carrying it forward never over-states the wall's overshoot)
