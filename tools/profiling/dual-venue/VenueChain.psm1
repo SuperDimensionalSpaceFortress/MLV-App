@@ -2767,14 +2767,15 @@ try { . ([scriptblock]::Create((Get-VenueProcessTreeHelperSource))); $script:Ven
 function New-VenueBoundedClock { [Diagnostics.Stopwatch]::StartNew() }
 # R2-RESIDUE-3 r2 (adversary A1 on 3853fb75): the wait takes the caller's clock and the ABSOLUTE bound on it, and reads the clock ONCE here, at the dispatch, so a caller suspended between its own
 # earlier read and this call hands the wait nothing stale: the grant is the whole milliseconds left NOW, rounded up (nothing left grants no wait).
-function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs, $EndUtc = $null)
-    if ($EndUtc -isnot [datetime]) { $leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; return [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
+function Wait-VenueBoundedExit { param([Parameter(Mandatory)]$Process, [Parameter(Mandatory)][scriptblock]$Clock, [Parameter(Mandatory)][double]$BoundMs, [Nullable[datetime]]$EndUtc = $null, [scriptblock]$UtcLeftMs = $null)
+    if ($null -eq $EndUtc -and $null -eq $UtcLeftMs) { $leftMs = $BoundMs - [double](& $Clock); if ($leftMs -le 0.0) { return $false }; return [bool]$Process.WaitForExit([int][Math]::Ceiling($leftMs)) }
     # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B2): with the caller's ABSOLUTE end (-EndUtc, a deadline-derived bound) the wait is SLICED at $script:VenueUtcWaitSliceSec and
     # both ends are read again before every slice (the wall clock through Get-VenueUtcLeftSec first, then the stopwatch), so a wall-clock step past -EndUtc ends it within one
-    # slice; ONE WaitForExit sized at the start held the caller for the rest of the relative bound. Nothing left on either end grants no wait.
+    # slice; ONE WaitForExit sized at the start held the caller for the rest of the relative bound. Nothing left on either end grants no wait. -UtcLeftMs is the caller's own
+    # reader of that remainder in ms (Invoke-VenueBoundedProcess's, which keeps a cutoff any read saw: r8 pass 17 A2), used in place of -EndUtc.
     while ($true) {
-        $utcLeftMs = 1000.0 * [double](Get-VenueUtcLeftSec -DeadlineUtc $EndUtc)
-        $leftMs = [Math]::Min([double]($BoundMs - [double](& $Clock)), $utcLeftMs)
+        $sliceUtcMs = $(if ($null -ne $UtcLeftMs) { [double](& $UtcLeftMs) } else { 1000.0 * [double](Get-VenueUtcLeftSec -DeadlineUtc ([datetime]$EndUtc)) })
+        $leftMs = [Math]::Min([double]($BoundMs - [double](& $Clock)), $sliceUtcMs)
         if (-not ($leftMs -gt 0.0)) { return $false }
         if ([bool]$Process.WaitForExit([int][Math]::Ceiling([Math]::Min([double]$leftMs, 1000.0 * [double]$script:VenueUtcWaitSliceSec)))) { return $true }
     } }
@@ -2871,7 +2872,7 @@ function Invoke-VenueBoundedProcess {
     the job reading no active process inside the same cleanup budget (the job is also terminated after Kill($true), which reaches orphans the tree kill cannot).
     #>
     param([Parameter(Mandatory)][string]$FilePath, [Parameter(Mandatory)][string[]]$ArgumentList, [Parameter(Mandatory)][ValidateRange(1, 86400)][int]$TimeoutSec,
-          [ValidateRange(100, 60000)][int]$CleanupWaitMs = 15000, $EndUtc = $null)
+          [ValidateRange(100, 60000)][int]$CleanupWaitMs = 15000, [Nullable[datetime]]$EndUtc = $null)
     # VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B2): -EndUtc (optional) is the caller's ABSOLUTE end for the child's allowance (a -TimeoutSec sized from a deadline). With it,
     # no child is resumed or started once the wall clock has passed it, both exit waits are sliced and read it again before every slice (Wait-VenueBoundedExit -EndUtc), the
     # early tree record starts only when its scan fits what is left of it too, and a root seen exiting once it has passed is a timeout, as one seen past -TimeoutSec is. Every read
@@ -2894,12 +2895,17 @@ function Invoke-VenueBoundedProcess {
     # the suspension as free time. Each helper decides at the moment of dispatch against this clock.
     $callMs = { $censusClock.Elapsed.TotalMilliseconds }.GetNewClosure()
     # r8 (sol r7 B2): the absolute end's reads (the function's own scriptblock is captured, so the closures below still run it in this module); none without -EndUtc
+    # r8 pass 17 (adversary-bc5acaca.json A2): a cutoff ANY read saw is final ($utcCut): a lead wait that saw -EndUtc passed and a wall clock rolled back after it can no
+    # longer let the final wait or its late check take the exit. A7: -EndUtc is typed ([Nullable[datetime]]: a string is parsed, never a silently missing end), and the lead's
+    # end is the same reader less the 2 s lead (no AddSeconds on an extreme instant)
     $endArg = @{}; $leadEndArg = @{}; $utcLeftMs = { [double]::PositiveInfinity }
-    if ($EndUtc -is [datetime]) {
-        $endArg['EndUtc'] = $EndUtc; $leadEndArg['EndUtc'] = $EndUtc.AddSeconds(-2.0); $utcLeftFn = ${function:Get-VenueUtcLeftSec}
-        $utcLeftMs = { 1000.0 * [double](& $utcLeftFn -DeadlineUtc $EndUtc) }.GetNewClosure()
+    if ($null -ne $EndUtc) {
+        $utcEndAt = [datetime]$EndUtc; $utcLeftFn = ${function:Get-VenueUtcLeftSec}; $utcCut = @{ cut = $false }
+        $utcLeftMs = { if ($utcCut.cut) { return 0.0 }; $v = 1000.0 * [double](& $utcLeftFn -DeadlineUtc $utcEndAt); if (-not ($v -gt 0.0)) { $utcCut.cut = $true; return 0.0 }; $v }.GetNewClosure()
+        $endArg['UtcLeftMs'] = $utcLeftMs; $leadEndArg['UtcLeftMs'] = { [double](& $utcLeftMs) - 2000.0 }.GetNewClosure()
     }
-    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
+    # r8 pass 17 (adversary-bc5acaca.json A1): with -EndUtc the cold listing (a 1 s CIM scan) is refreshed only while 3 s are left before it too, as before -TimeoutSec
+    if ($script:VenueProcessTreeHelpersLoaded -and $TimeoutSec -ge 5 -and [double](& $utcLeftMs) -ge 3000.0 -and ($null -eq $script:VenueBaselineClock -or $script:VenueBaselineClock.Elapsed.TotalSeconds -gt 30)) {
         $script:VenueBaseline = $null
         try { $script:VenueBaseline = Get-AttrCudaProcessTreeSnapshot -BaselineOnly -OperationTimeoutSec 1 -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs } catch { $script:VenueBaseline = $null }
         $script:VenueBaselineClock = [Diagnostics.Stopwatch]::StartNew()
@@ -2921,7 +2927,9 @@ function Invoke-VenueBoundedProcess {
     # the call's ONE clock against its absolute bound, DV_GIT_RESUME_REFUSED) and the fallback Process.Start re-reads it too, so nothing is started after the allowance: both end as the
     # typed not-started refusal above (started=$false, timedOut=$true, killConfirmed=$false).
     $notStarted = [pscustomobject]@{ exit = $null; timedOut = $true; started = $false; killConfirmed = $false; stdout = ''; stderr = '' }
-    $resumeInTime = { [double](& $callMs) -lt $TimeoutSec * 1000.0 -and [double](& $utcLeftMs) -gt 0.0 }.GetNewClosure()   # r8 (sol r7 B2): and before -EndUtc
+    # r8 (sol r7 B2): and before -EndUtc; r8 pass 17 (adversary-bc5acaca.json A3): the wall clock is looked up FIRST and the stopwatch read after it, so a lookup that stalls
+    # past -TimeoutSec is on the stopwatch read (a stopwatch read taken before it was a stale "in time")
+    $resumeInTime = { $utcOk = [double](& $utcLeftMs) -gt 0.0; $utcOk -and [double](& $callMs) -lt $TimeoutSec * 1000.0 }.GetNewClosure()
     $job = [IntPtr]::Zero; $jobProof = $false; $started = $null
     if ($jobReady) {
         try { $job = [MlvVenueBoundedJob]::Create() } catch { $job = [IntPtr]::Zero }
@@ -2960,8 +2968,9 @@ function Invoke-VenueBoundedProcess {
         # moment it is granted; a caller resumed at or past the bound launches no scan (the tree is then unknown, an unconfirmed kill, never a scan that delays the kill past the deadline).
         # R2-RESIDUE-2 r1 (sol B2): the snapshot decodes its rows under -BudgetMs (what is left of the allowance at the dispatch; past it the tree is unknown), and a snapshot that came back past the bound is
         # never used, so a record dispatched in time cannot hold the kill past the deadline and then feed late evidence to the cleanup.
-        # r8 (sol r7 B2): and only when it fits what is left before -EndUtc as well
-        if (-not $exitedEarly) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(([Math]::Min([double]($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds), [double](& $utcLeftMs)) - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
+        # r8 (sol r7 B2): and only when it fits what is left before -EndUtc as well. r8 pass 17 (adversary-bc5acaca.json A1): with -EndUtc and the job proof no record scan runs
+        # at all (the kill's proof is the job, which never reads $tree), so no synchronous scan stands between a wall-clock step past -EndUtc and the kill
+        if (-not $exitedEarly -and -not ($jobProof -and $null -ne $EndUtc)) { try { $earlyGrantSec = [int][Math]::Min(1.0, [Math]::Floor(([Math]::Min([double]($TimeoutSec * 1000.0 - $censusClock.Elapsed.TotalMilliseconds), [double](& $utcLeftMs)) - 100.0) / 1000.0)); if ($earlyGrantSec -ge 1) { $tree = Get-AttrCudaProcessTreeSnapshot -RootProcessId $p.Id -Baseline $script:VenueBaseline -OperationTimeoutSec $earlyGrantSec -BudgetMs ($TimeoutSec * 1000.0) -Clock $callMs; if ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0) { $tree = $null } } } catch { $tree = $null } }
     }
     # sol r2-b A2: a root seen exiting only after the call's allowance ran out is not a success: with no time left the run counts as timed out (the kill then reaches an exited root, or its tree)
     # R2-RESIDUE-2 r1 (sol B1 = key3 B1, refiled A2): ONE clock read fixes the grant (the whole milliseconds left, rounded UP, so a child due inside the allowance is waited for: the old floor polled

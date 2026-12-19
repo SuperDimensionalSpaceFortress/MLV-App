@@ -44,16 +44,17 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
-        bool launched;
-        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, out bytes, out error, out identity, out launched);
+        int started;
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, out bytes, out error, out identity, out started);
     }
-    // VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): the read also answers whether it was LAUNCHED (its worker task started). A TIMEOUT with launched false is a read
-    // that never started (no bound, or the absolute end already reached at entry): nothing was opened and nothing is left running on the share, so a caller types it as no
-    // room, never as a read given up on with the input's location unknown. A TIMEOUT with launched true may have a read still held on the share.
-    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out bool launched) {
-        bytes = null; error = null; identity = null; launched = false;
+    // VENUE-LEASE-BATCH-DEADLINE-SLICED-WAIT-1 r8 (sol r7 B1): the read also answers how far its worker got (started): 0 = never LAUNCHED (no bound, or the absolute end
+    // already reached at entry: nothing was opened); 1 = launched and given up on while it still ran (a read may still be held on the share); 2 = launched and SETTLED (the
+    // task finished, answered or threw, before the caller looked: nothing is left running). A caller types a TIMEOUT with 0 or 2 as no room / an answer after the end, and
+    // only one with 1 as a read given up on with the input's location unknown (r8 pass 17 A5: a task that finished just before a suspended caller's post-wait check).
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out int started) {
+        bytes = null; error = null; identity = null; started = 0;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
-        launched = true;
+        started = 1;
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -83,7 +84,8 @@ public static class VenueLegSpecNative {
             }
         });
         try { if (!b.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        catch (AggregateException e) { started = 2; if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        started = 2;
         if (b.Over()) { return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
