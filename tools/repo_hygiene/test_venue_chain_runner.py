@@ -3730,6 +3730,24 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertIn("injected: the chain log is held", r.stderr, "the lost chain log is reported, not silent")
         self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
 
+    def test_r10_p17_a3_any_supplementary_result_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r10 (adversary pass 17 A3 on a0482ad5, introduced): the stdout fallback was turned on by a DEADLINE_NEAR skip only, so any other supplementary result (a leg that
+        ran, a NO_SUPPLEMENTARY_CRITERIA skip) followed by a chain log that stopped taking writes threw at the final CHAIN_RESULT append: exit 1, no CHAIN_RESULT, while the
+        primary leg had run. From the first supplementary offer on, the fallback is on: exit 0 and CHAIN_RESULT stand."""
+        final = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(final), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(final, final + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n"), encoding="utf-8")
+        rd = self.case / "lane-r10-p17-a3"
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        self.assertEqual(r.returncode, 0, "old: exit 1, the final append threw past the run\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual(([l["status"] for l in res["legs"]], res["stopReason"]), (["RAN"], None), res)
+        self.assertTrue(res["supplementary"], res)
+        self.assertIn("injected: the chain log is held", r.stderr, "the lost chain log is reported, not silent")
+
     def test_tdr2_p4_a3_a_supplementary_refusal_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
         """r2 pass 4 A3: a supplementary transcript refusal is no chain stop, so a chain log that failed at the final CHAIN_RESULT append threw: exit 1, no CHAIN_RESULT. Once
         any transcript refusal is seen, a failing chain log falls back to stdout. The failure is injected at that one append."""

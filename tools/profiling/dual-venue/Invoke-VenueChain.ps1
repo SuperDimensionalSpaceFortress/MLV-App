@@ -217,10 +217,10 @@ function L([string]$Message) {
     if ($script:chainLogSafe) {
         $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys
         if ($w.state -ceq 'REFUSED') { $script:chainLogSafe = $false; Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): the chain log is not written from here on" }
-        elseif ($w.state -cne 'WRITTEN' -and ($script:transcriptRefusal -or $script:transcriptRefusalSeen -or $script:suppDeadlineSeen -or $script:stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE'))) {   # (r2 pass 4 A3: a supplementary refusal too; r10 pass 16 A3: a supplementary DEADLINE_NEAR skip)
+        elseif ($w.state -cne 'WRITTEN' -and ($script:transcriptRefusal -or $script:transcriptRefusalSeen -or $script:suppEvidenceSeen -or $script:stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE'))) {   # (r2 pass 4 A3: a supplementary refusal too; r10 pass 16 A3: a supplementary DEADLINE_NEAR skip)
             # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (pass 2 A3): once a transcript refusal is decided, a chain log that cannot be written (read-only, held) never costs the typed
             # stop or CHAIN_RESULT: the log stops and stdout goes on. r8 (pass 13 A1, the pass 12 A2 sibling): so does a DEADLINE stop (a cut check's exit 3)
-            $script:chainLogSafe = $false; Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): the $(if ($script:stopReason) { $script:stopReason } elseif ($script:transcriptRefusal -or $script:transcriptRefusalSeen) { 'TRANSCRIPT_PATH_REFUSED' } else { 'DEADLINE_NEAR' }) record goes to stdout only"
+            $script:chainLogSafe = $false; Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): the $(if ($script:stopReason) { $script:stopReason } elseif ($script:transcriptRefusal -or $script:transcriptRefusalSeen) { 'TRANSCRIPT_PATH_REFUSED' } else { 'CHAIN_RESULT' }) record goes to stdout only"
         }
         elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
     }
@@ -382,7 +382,9 @@ $transcriptKindScript = {
         } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { } catch { $k = 'unreadable' }
         if ($k) { "path=$p kind=$k" }
     }
-    if (-not $cut) { '#KIND_READ_COMPLETE' }
+    # r10 (adversary pass 17 A1): the completion marker is published only after a FINAL clock sample: a last lookup that started before -DeadlineUtc and returned after it
+    # is the deadline's cut (a caller whose clock stepped back would otherwise accept the late answer as OK)
+    if (-not $cut) { if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#KIND_READ_CUT_DEADLINE' } else { '#KIND_READ_COMPLETE' } }
 }
 function Get-TranscriptRefusalsWithin([string[]]$Paths, [double]$CapSec = 30.0) {
     # r1 adversary A7: the kinds are read on a worker (the worker is abandoned, never joined: a stalled -RunDir share cannot hold the chain past its deadline).
@@ -450,8 +452,10 @@ function Get-TranscriptWaitSliceMs([double]$BoundSec, [double]$ElapsedSec, [date
     # (monotonic elapsed) nor of the room before -DeadlineUtc less its 2 s reserve (the wall clock, read again for EVERY slice, so a caller descheduled before the wait or a
     # forward UTC step during it is seen within one slice). 0 = stop waiting.
     $left = [Math]::Min([double]($BoundSec - $ElapsedSec), ($DeadlineUtc - $NowUtc).TotalSeconds - 2.0)   # r7 (hosted CI, the r10 Min/Max lint): a double first operand, never the Int32 overload
-    if ($left -le 0) { return 0 }
-    [int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0)))
+    # r10 (adversary pass 17 A4): rounded DOWN, never up to a 1 ms floor: a room under 1 ms is no slice (0 = stop), so a slice never exceeds the grant or the UTC room
+    $ms = [Math]::Min(50.0, [Math]::Floor($left * 1000.0))
+    if ($ms -lt 1.0) { return 0 }
+    [int]$ms
 }
 function Wait-TranscriptAnswer([scriptblock]$WaitSlice, [scriptblock]$ElapsedSec, [scriptblock]$NowUtc, [double]$BoundSec, [datetime]$DeadlineUtc, [hashtable]$Cut = $null) {
     # r3 (r2 pass 5 A2): ONE WaitOne of a grant sampled before the wait slept through a delay before it and a UTC step during it. The wait is sliced (Get-TranscriptWaitSliceMs)
@@ -461,7 +465,8 @@ function Wait-TranscriptAnswer([scriptblock]$WaitSlice, [scriptblock]$ElapsedSec
     while ($true) {
         $el = [double](& $ElapsedSec); $now = [datetime](& $NowUtc)
         $ms = Get-TranscriptWaitSliceMs $BoundSec $el $now $DeadlineUtc
-        if ($ms -le 0) { if ($null -ne $Cut -and ($DeadlineUtc - $now).TotalSeconds -le 2.0) { $Cut.deadline = $true }; return $false }
+        # (r10 pass 17 A4: the slice is 0 once the room is under 1 ms, so the room's cut is judged by that same rule, never by an exact 2.0 s that a rounding residue misses)
+        if ($ms -le 0) { if ($null -ne $Cut -and (($DeadlineUtc - $now).TotalSeconds - 2.0) * 1000.0 -lt 1.0) { $Cut.deadline = $true }; return $false }
         if ([bool](& $WaitSlice $ms)) { return $true }
     }
 }
@@ -551,7 +556,7 @@ function Lock-TranscriptName([string]$Path) {
     if ($kind) { return @{ refusal = $kind; pin = $null; path = $Path } }
     @{ refusal = "path=$Path kind=unpinned (it could not be pinned: $($r.reason -replace '\s+', ' '); a write by name could follow a link made later)"; pin = $null; path = $Path }
 }
-$transcriptRefusal = ''; $chainLogRefused = $false; $script:transcriptRefusalSeen = $false; $script:suppDeadlineSeen = $false
+$transcriptRefusal = ''; $chainLogRefused = $false; $script:transcriptRefusalSeen = $false; $script:suppEvidenceSeen = $false
 if (-not $planDeadlineHit) {
     # r2 (r1 pass 3 A3): this runs BEFORE the identity census below, which walks a directory at a transcript name: an unlistable one (or one holding a spec) ended the run in a
     # LEG_SPEC_IS_CHAIN_OUTPUT usage refusal with no CHAIN_RESULT. With a refusal decided here, a census that cannot clear the outputs only keeps the chain log off.
@@ -913,6 +918,7 @@ $suppProbeStaleSec = Get-VenueTicketProbeStaleSec -QuietMaxWaitSec 0 -AdmissionW
 $script:suppRemote = $null
 
 function Add-SuppResult([object]$Leg, [string]$Trigger, [string]$Status, [hashtable]$Extra) {
+    $script:suppEvidenceSeen = $true   # r10 (pass 17 A3): any supplementary result keeps the primary exit and CHAIN_RESULT if the chain log stops taking writes
     $r = [ordered]@{ name = $Leg.name; spec = $Leg.spec; backend = $Leg.backend; venue = $suppVenue; role = 'supplementary'; trigger = $Trigger; status = $Status }
     foreach ($k in $Extra.Keys) { $r[$k] = $Extra[$k] }
     $suppResults.Add([pscustomobject]$r)
@@ -924,7 +930,8 @@ function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string
     if ($Reason -ceq 'TRANSCRIPT_PATH_REFUSED') { $script:transcriptRefusalSeen = $true }   # r2 pass 4 A3: a chain log that fails from here on falls back to stdout, CHAIN_RESULT included
     # r10 (adversary pass 16 A3): so does a supplementary DEADLINE_NEAR skip (r3 made a supplementary transcript check the deadline cut one, where it was a TRANSCRIPT_PATH_REFUSED
     # skip): a chain log that stops taking writes after it never costs the primary exit or CHAIN_RESULT; the skip stays supplementary evidence
-    if ($Reason -ceq 'DEADLINE_NEAR') { $script:suppDeadlineSeen = $true }
+    # r10 (pass 17 A3): every skip reason, not only DEADLINE_NEAR (Add-SuppResult and Invoke-SupplementaryCore set it too)
+    $script:suppEvidenceSeen = $true
     Add-SuppResult $Leg $Trigger 'SKIPPED' @{ reason = $Reason; detail = $Detail }
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (r1 adversary A10): the offer's state is settled BEFORE the log line, and the line is best effort, so a -ChainLog that cannot be written
     # never adds a second (SUPPLEMENTARY_ERROR) row for the same offer nor escapes the wrapper
@@ -935,6 +942,9 @@ function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string
 }
 
 function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
+    # r10 (adversary pass 17 A3, siblings :1073 :1097 :1106): from the first supplementary offer on, a chain log that stops taking writes falls back to stdout (a supplementary
+    # line that could not be logged left the sink enabled, and the final CHAIN_RESULT append then threw past the primary exit)
+    $script:suppEvidenceSeen = $true
     $st = $suppState[$Leg.name]
     if ($null -eq $st) { $st = @{ done = $false; nextUtc = [DateTime]::MinValue }; $suppState[$Leg.name] = $st }
     if ($st.done) { return }
@@ -1392,7 +1402,7 @@ $resultLine = 'CHAIN_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 6)
 if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity guard did not clear; r2 adversary A1: and only through the identity-checked writer)
     $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys
     if ($w.state -ceq 'REFUSED') { Write-ChainDiag "LEG_SPEC_IS_CHAIN_OUTPUT -ChainLog $($w.reason): CHAIN_RESULT goes to stdout only" }
-    elseif ($w.state -cne 'WRITTEN' -and ($transcriptRefusal -or $script:transcriptRefusalSeen -or $script:suppDeadlineSeen -or $stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE'))) { Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): CHAIN_RESULT goes to stdout only" }   # r1 pass 2 A3; r8 (pass 13 A1): a DEADLINE stop too
+    elseif ($w.state -cne 'WRITTEN' -and ($transcriptRefusal -or $script:transcriptRefusalSeen -or $script:suppEvidenceSeen -or $stopReason -cin @('TRANSCRIPT_PATH_REFUSED', 'DEADLINE'))) { Write-ChainDiag "the chain log '$ChainLog' was not writable ($($w.reason -replace '\s+', ' ')): CHAIN_RESULT goes to stdout only" }   # r1 pass 2 A3; r8 (pass 13 A1): a DEADLINE stop too
     elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
 }
 Write-Output $resultLine

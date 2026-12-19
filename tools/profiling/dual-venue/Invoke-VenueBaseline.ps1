@@ -134,8 +134,10 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [da
     while ($true) {
         $wallLeft = $(if ($NotAfterUtc -eq [datetime]::MaxValue) { [double]::MaxValue } else { ($NotAfterUtc - [DateTime]::UtcNow).TotalSeconds })
         $left = [Math]::Min([double]($Sec - $sw.Elapsed.TotalSeconds), [double]$wallLeft)
-        if ($left -le 0) { $deadlineCut = ($wallLeft -le 0); break }
-        if ($async.AsyncWaitHandle.WaitOne([int][Math]::Max(1.0, [Math]::Min(50.0, [Math]::Ceiling($left * 1000.0))))) { $answered = $true; break }
+        # r10 (the chain's pass 17 A4, sibling :138): the slice is rounded DOWN; a room under 1 ms ends the wait (a 1 ms floor waited past the grant or -NotAfterUtc)
+        $sliceMs = [Math]::Min(50.0, [Math]::Floor($left * 1000.0))
+        if ($sliceMs -lt 1.0) { $deadlineCut = ($wallLeft * 1000.0 -lt 1.0); break }
+        if ($async.AsyncWaitHandle.WaitOne([int]$sliceMs)) { $answered = $true; break }
     }
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
     # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
@@ -323,11 +325,12 @@ $tkRead = Invoke-Bounded {
     param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks)
     @(foreach ($b in $Backends) {
         if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
+        # (r10, the chain's pass 17 A1 sibling :327: the last lookup's own end is sampled below the loop, so a lookup that returned past the deadline is the cut too)
         $tp = Join-Path $Dir "chain-$b.out.txt"
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
-    }) -join "`n"
+    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#DEADLINE' }) -join "`n"
 } @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks) $tkSec $deadline
 # r9 (the chain's pass 14 A1 siblings :308/:315/:318): a deadline cut SEEN by the worker ('#DEADLINE') or by the wait (deadlineCut) is the cap's stop, whatever the wall
 # clock reads now (one stepped back made it USAGE: a TRANSCRIPT_PATH_REFUSED path=<deadline>). pass 12 A5: a grant shorter than the 30 s cap was the room left before the
@@ -430,6 +433,9 @@ function Write-ChainTranscriptCopy([string]$Backend, [string]$tText) {
         $h = $null; $pp = $null; $e = $null
         $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)
         try {
+            # r10 (adversary pass 17 A2): the native pin's last grant check is before its final-path metadata stage, so a pin can come back after the copy's grant ended;
+            # the write starts only inside that grant (monotonic and UTC), else the copy is refused and nothing is written
+            if ($rc -eq 0 -and ([Diagnostics.Stopwatch]::GetTimestamp() -ge $QpcEnd -or [DateTime]::UtcNow.Ticks -ge $UtcEnd)) { return "REFUSED path=$P kind=late (the pin answered after the copy's grant ended; nothing was written)" }
             if ($rc -ne 0 -or -not $pp) {
                 $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
                 $k = $(if ($null -eq $a) { '' } elseif ($a -is [string]) { $a } elseif ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
