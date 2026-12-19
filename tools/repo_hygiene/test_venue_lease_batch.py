@@ -344,6 +344,13 @@ def agent_published_fields(culture: str = AGENT_RECEIPT_CULTURE) -> dict[str, st
     return {"gateExemptJobPatternB64": agent_b64(exempt), "gateStageJobPatternB64": agent_b64(stage), "cultureName": culture, "regexRuntime": agent_regex_runtime()}
 
 
+def agent_opener_fields(tok: str = "0123456789ab") -> dict[str, object]:
+    # r16 (adversary-282ba562.json A5): a line of today's agent names its batch's opener (Write-LeaseBatchReceipt's openedBy, in every line since the receipt's first
+    # commit), the lease id Start-QuietLeaseRequest made for it ("<openedBy>.<12 lower-case hex>") and the opened batch's active holder (slot, held)
+    own = f"lease-batch-open-20261218T120000Z-lb{tok}"
+    return {"openedBy": own, "leaseId": own + ".111111111111", "slot": 1, "held": "1:4242"}
+
+
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1: the agent's receipt line for a batch lease it ended (ultra-magnus-agent.ps1 Close-LeaseBatch writes logs\lease-batch-<token>.jsonl at
 # once), dot-sourced by the AGENTEND probe and by the fake um-run's open (FAKE_AE_AT=open). FAKE_AE_REASON (other-job) / FAKE_AE_ENDED (now) / FAKE_AE_HELD (130) / FAKE_AE_WHY: its
 # fields. FAKE_AE_SHAPE: array (endReason ["<reason>"]) | token (another token's line) | lease (another lease id) | nonobj (the record inside a JSON array, a line that does not
@@ -357,7 +364,8 @@ function Add-FakeAgentEnd([string]$Token, [string]$LeaseId) {
     $rec = [ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $Token; leaseId = $LeaseId
         endedUtc = $(if ($env:FAKE_AE_ENDED) { [string]$env:FAKE_AE_ENDED } else { [DateTimeOffset]::UtcNow.ToString('o') })
         heldSec = $(if ($env:FAKE_AE_HELD) { [int]$env:FAKE_AE_HELD } else { 130 }); endReason = $reason
-        why = $(if ($env:FAKE_AE_WHY) { ([string]$env:FAKE_AE_WHY).Replace('<TOKEN>', $Token) } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
+        why = $(if ($env:FAKE_AE_WHY) { ([string]$env:FAKE_AE_WHY).Replace('<TOKEN>', $Token) } elseif ($reason -ceq 'idle') { 'no job for 301s > 300s' } else { 'job=mix42-ba-picture106-02a08be' }); jobsRun = 0 }
+    # r16 (adversary-282ba562.json A6): an idle line carries Update-LeaseBatchHold's own why ("no job for <idle>s > <bound>s"), like the agent's, unless a row gives its own
     # the agent's Stop-QuietLease outcome (Write-LeaseBatchReceipt: [string] releaseRc and wrapperRc): released by default; FAKE_AE_WRAPPER_RC / FAKE_AE_RELEASE_RC override, 'none' omits
     foreach ($kv in @(@('releaseRc', [string]$env:FAKE_AE_RELEASE_RC), @('wrapperRc', [string]$env:FAKE_AE_WRAPPER_RC))) {
         if ($kv[1] -ne 'none') { $rec[$kv[0]] = $(if ($kv[1]) { $kv[1] } else { '0' }) }
@@ -1995,7 +2003,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
 
     def test_foreign_job_admit_g1_an_idle_end_is_unchanged_and_still_counts_as_churn(self) -> None:
         # control: endReason idle through the same reader is LEASE_IDLE_ENDED exactly as before, and -IdleEndedZeroLegMax 1 stops the run on it (LEASE_IDLE_CHURN, exit 14)
-        r = self.run_batch(self.specs[:1], "-IdleEndedZeroLegMax", "1", **{**self.FJ_R1, "FAKE_AE_REASON": "idle"})
+        # r16 (adversary-282ba562.json A6): with the idle why the agent writes (Update-LeaseBatchHold), not FJ_R1's other-job why
+        r = self.run_batch(self.specs[:1], "-IdleEndedZeroLegMax", "1", **{**self.FJ_R1, "FAKE_AE_REASON": "idle", "FAKE_AE_WHY": "no job for 301s > 300s"})
         self.assertEqual(r.returncode, 14, r.stdout + r.stderr)
         [b1] = self.batches()
         self.assertEqual((b1["endReason"], b1["legsAttempted"]), ("LEASE_IDLE_ENDED", 0), b1)
@@ -2233,7 +2242,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r12 (adversary-a5272365.json A3): the agent's -GateStageJobPattern validator, verbatim
                " 'Test-AgentStagePatternAdmitted',"
                # r14 (adversary-54846d56.json A2): the writer's stop-field pairs (slot with held, releaseRc with wrapperRc)
-               " 'Test-AgentReceiptStopFieldsPaired') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Test-AgentReceiptStopFieldsPaired',"
+               # r16 (adversary-282ba562.json A1, A3): the agent's one lease label, the label a start failure may name, the writer's renew-flag test
+               " 'Get-AgentQuietLeaseLabel', 'Get-AgentLeaseLabelRx', 'Test-AgentPreLaunchFlagRefused') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
@@ -2376,7 +2387,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         cases["qmark"] = ("job=mix?42", None)
         lines = {k: json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": v[2] if len(v) > 2 else "other-job",
                                 "why": self._r9_printable_oracle(v[0]) if isinstance(v[0], str) else v[0],
-                                "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **agent_published_fields(),
+                                "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0", **agent_published_fields(), **agent_opener_fields(tok),
                                 "whyB64": agent_b64(v[0] if isinstance(v[0], str) else "")}) for k, v in cases.items()}
         # (from a file: the published fields make the inline literal longer than a command line)
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
@@ -2579,7 +2590,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertTrue(any(x != self._r5_other_job_oracle(w, tok, True) for w, x in zip(whys, want)), "the legacy half must differ from the published half somewhere")
         lines = [json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job", "why": self._r9_printable_oracle(w) if p else w,
                              "endedUtc": "2026-12-15T07:06:00.0000000Z", "wrapperRc": "0", "releaseRc": "0",
-                             **({**agent_published_fields(), "whyB64": agent_b64(w)} if p else {})})
+                             **({**agent_published_fields(), **agent_opener_fields(tok), "whyB64": agent_b64(w)} if p else {})})
                  for w, p in zip(whys, modes)]
         lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "lines.json"
         lf.write_text(json.dumps(lines), encoding="ascii")
@@ -2669,6 +2680,10 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # r8 (adversary-35b95289.json A1, A2, A4): a line of today's agent publishes its patterns and culture (agent_published_fields: its defaults, en-US) and the lease's
         # untilEpoch (1797318360, the until= every job-stopped-lease-end row names); legacy=True is an agent that predates the published fields
         pub = {} if legacy else agent_published_fields()
+        # r16 (adversary-282ba562.json A5): today's agent names the batch's opener in every line (Write-LeaseBatchReceipt's openedBy, since the receipt's first commit), and the
+        # lease id Start-QuietLeaseRequest made for it; a row that gives neither gets this batch's open job, and its holder below
+        if not legacy and "openedBy" not in kw and "leaseId" not in kw:
+            kw = {**kw, "openedBy": f"lease-batch-open-20261218T120000Z-lb{tok}", "leaseId": f"lease-batch-open-20261218T120000Z-lb{tok}.111111111111"}
         # r10 (adversary-a4e9ab76.json A2): today's agent publishes its exact why with its patterns (a line with one and not the other is no writer's), so a line of it
         # carries whyB64 of its why when that why is the writer's printable text already (no '?': a '?' stands for an unknown character, which a row gives itself)
         if not legacy and "whyB64" not in kw and isinstance(why, str) and "?" not in why and all(ord(c) <= 0x7E or c in "\x85  " for c in why):
@@ -2814,7 +2829,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             # r6 pass 13 (adversary-bd83d992.json A1): a pattern and an id with a character the writer prints as '?' ([char]0xE9) survive through the B64 fields
             "$GateExemptJobPattern = '^venue-quiet-probe-|^mix42-\\p{P}+$|^mix' + [char]0xE9 + '42$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            # r16 (adversary-282ba562.json A5 class; r15 pass 31 A4): an opened batch's lease has its active object (Open-LeaseBatch opens only on an active lease)
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=dve-x-health' -Stop $null\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix42-' + [char]0xE9) -Stop $null\n"
@@ -3062,7 +3078,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "$GateExemptJobPattern = '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$'; $GateStageJobPattern = '^attr3-stage-fixture-tiny_dual_iso-0123456789ab\\z'\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
             # r15 pass 31 (adversary-15247618.json A4): an opened batch's lease is active (Open-LeaseBatch), so it carries its active object
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             + "".join(f"Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why ('job=mix' + [char]{c} + '42') -Stop $null\n" for c in chars)
             + f"[IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}')\n"
@@ -3309,7 +3325,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "$cls = [ordered]@{ upper = [string](Get-GateExemptClass -JobId 'MIX-render'); lower = [string](Get-GateExemptClass -JobId 'mix-render') }\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
             # r15 pass 31 (adversary-15247618.json A4): an opened batch's lease is active (Open-LeaseBatch), so it carries its active object
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "Write-LeaseBatchReceipt -Batch $b -Reason 'other-job' -Why 'job=MIX-render' -Stop $null\n"
             f"[ordered]@{{ cls = $cls; line = [IO.File]::ReadAllText('{psq(case / 'lease-batch-0123456789ab.jsonl')}').Trim() }} | ConvertTo-Json -Compress\n"
@@ -3361,7 +3377,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "$LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateExemptJobPattern = '\\Amix-'; $GateStageJobPattern = '^x\\z'\n"
             f"$whys = @([IO.File]::ReadAllText('{psq(wf)}') | ConvertFrom-Json)\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
+            "$l = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; active = $null; activeAt = $null; renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $l; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "$out = [ordered]@{ writer = [ordered]@{}; printable = [ordered]@{}; exact = [ordered]@{} }; $k = 0\n"
             f"foreach ($wc in {', '.join(repr(c) for c in writer_cultures)}) {{\n"
@@ -3878,7 +3894,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             f"$logs = '{psq(case)}'; $outbox = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120\n"
             "$GateExemptJobPattern = '" + exempt + "'; $GateStageJobPattern = '" + stage + "'\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$lease = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'x'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null;"
+            "$lease = [pscustomobject]@{ id = 'leg-lb0123456789ab.0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; active = [pscustomobject]@{ slot = 1; held = '1:4242'; until = 1797318360.0 }; activeAt = $null;"
             " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$b = [pscustomobject]@{ token = '0123456789ab'; lease = $lease; activeUtc = 'x'; openedBy = 'leg-lb0123456789ab'; jobs = [Collections.Generic.List[object]]::new(); lightJobs = [Collections.Generic.List[string]]::new(); requests = 1; refusals = @() }\n"
             "$stop = [pscustomobject]@{ releaseRc = '0'; rc = '0' }; $why = 'job=caf' + [char]0xE9 + '-render'\n"
@@ -4405,13 +4421,18 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "ok_a3_consistent_legacy": (ln("other-job", "job=render-fresh", legacy=True, leaseId=lid, openedBy=own), "FOREIGN_JOB_IN_LEASE"),
             "ok_a3_consistent_agent_exit": (ln("agent-exit", "the agent is stopping", leaseId=lid, openedBy=own), "LEASE_AGENT_ENDED"),
             "ok_a3_consistent_leg": (ln("other-job", "job=render-fresh", leaseId=f"leg 1-lb{tok}.0123456789ab", openedBy=f"leg 1-lb{tok}"), "FOREIGN_JOB_IN_LEASE"),
-            "ok_a3_absent": (ln("other-job", "job=render-fresh", leaseId=lid), "FOREIGN_JOB_IN_LEASE"),
+            # r16 (adversary-282ba562.json A5, superseding this row's r13 control): a line of TODAY's agent always names its opener (Write-LeaseBatchReceipt has written
+            # openedBy since the receipt's first commit), so one with none is no writer's line; an older agent's line (no published fields) still names none to contradict
+            "a3_absent_current": (ln("other-job", "job=render-fresh", leaseId=lid), None),
+            "ok_a3_absent_legacy": (ln("other-job", "job=render-fresh", legacy=True, leaseId=lid), "FOREIGN_JOB_IN_LEASE"),
         }
         self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
-        # the idle end keeps its route (read as before this card): an idle line's opener is not judged
+        # r16 (adversary-282ba562.json A6, superseding r13's "an idle line's opener is not judged"): an idle line is the writer's like every other, its opener included:
+        # "x" is no opener of this batch, the batch's own open job is
         idle = json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": lid, "openedBy": "x", "endReason": "idle", "why": "no job for 301s > 300s",
                            "endedUtc": "2026-12-15T07:06:00.0000000Z", "heldSec": 301, "jobsRun": 1})
-        self.assertEqual(self._r6_classes({"idle": idle}), {"idle": "LEASE_IDLE_ENDED"})
+        idle_own = json.dumps({**json.loads(idle), "openedBy": own, "slot": 1, "held": "1:4242"})
+        self.assertEqual(self._r6_classes({"idle": idle, "idle_own": idle_own}), {"idle": None, "idle_own": "LEASE_IDLE_ENDED"})
 
     # ---------------------------------------------------------------- r14: adversary-54846d56.json (pass 27) A1, A2
     def _r14_agent_binds_under_defaults(self, name: str, rows: dict[str, tuple[str, str]]) -> dict[str, bool]:
@@ -4547,7 +4568,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             "a2_rc_wrapper_without_release": (ln(*oj, releaseRc=None, wrapperRc="0"), None),
             "ok_a2_slot_held": (ln(*oj, slot=1, held="1:5"), "FOREIGN_JOB_IN_LEASE"),
             "ok_a2_slot_held_padded": (ln(*oj, slot=1, held="01:5"), "FOREIGN_JOB_IN_LEASE"),
-            "ok_a2_slot_held_null": (ln(*oj, slot=None, held=None), "FOREIGN_JOB_IN_LEASE"),
+            # r16 (adversary-282ba562.json A5): a line of today's agent names its opener, and an opened batch has a holder (r15 pass 31 A4), so slot and held null is an
+            # older agent's line, which names neither
+            "ok_a2_slot_held_null": (ln(*oj, legacy=True, slot=None, held=None), "FOREIGN_JOB_IN_LEASE"),
             "ok_a2_agent_exit_slot": (ln("agent-exit", stop, slot=3, held="3:9"), "LEASE_AGENT_ENDED"),
             "ok_a2_not_needed_exit_code": (ln(*oj, releaseRc="not-needed", wrapperRc="-1"), "FOREIGN_JOB_IN_LEASE"),
             "ok_a2_release_still_running": (ln(*oj, releaseRc="0", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
@@ -4582,7 +4605,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         rnd = random.Random(27)
         def oracle(slot: object, held: object) -> bool:
             if slot is None and held is None:
-                return True
+                # r16 (adversary-282ba562.json A5): each row is a line of today's agent, which names the batch's opener (_r6_line), and an opened batch's line has its
+                # holder (r15 pass 31 A4): no slot and no held is no such line
+                return False
             if not isinstance(slot, int) or isinstance(slot, bool) or not isinstance(held, str):
                 return False
             m = re.fullmatch(r"([0-9]+):([0-9]+)", held)
@@ -4903,6 +4928,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         }
         files = {k: [nonsense, v, genuine] for k, v in rows.items()}
         self.assertEqual(self._r12_scan_classes(files), {k: ("LEASE_IDLE_ENDED" if k.startswith("ok_") else "FOREIGN_JOB_IN_LEASE") for k in rows})
+        # the idle bound's range is the agent's own -LeaseBatchIdleSec ValidateRange, pinned equal to the reader's
+        agent = (DV.parent / "bachelor" / "ultra-magnus-agent.ps1").read_text(encoding="utf-8")
+        am = re.search(r"\[ValidateRange\(([0-9]+), ([0-9]+)\)\]\s*\[int\]\$LeaseBatchIdleSec\b", agent)
+        self.assertIsNotNone(am)
+        self.assertIn(f"$val['bound'] -lt {am.group(1)} -or $val['bound'] -gt {am.group(2)}", RUNNER.read_text(encoding="utf-8"))
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
@@ -4948,7 +4978,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             f"$logs = '{psq(case)}'; $LeaseRenewSec = 30; $script:LeaseRenewStaleSec = 120; $GateStageJobPattern = '{agent_default_patterns()[1]}'\n"
             "$p = [Diagnostics.Process]::Start('cmd.exe', '/c exit 1'); $p.WaitForExit()\n"
             # r13 (adversary-d7eb13ed.json A3): the lease id Start-QuietLeaseRequest makes for the batch's opener ("<openedBy>.<12 lower-case hex>")
-            "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'leg-lb0123456789ab.0123456789ab'; jobId = 'leg-lb0123456789ab'; label = 'x'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
+            "$lease = [pscustomobject]@{ ok = $true; renewCall = $null; proc = $p; pid = $p.Id; id = 'leg-lb0123456789ab.0123456789ab'; jobId = 'leg-lb0123456789ab'; label = 'quiet-lease mlv'; minutes = 45; errTask = [Threading.Tasks.Task]::FromResult('');"
             " outLines = @(); recordFile = (Join-Path $logs 'none.lease.json'); active = [pscustomobject]@{ slot = 1; held = '1:4242'; ownerPid = 4242; until = 1797318360.0 }; activeAt = $null;"
             " renewStarts = 1; renewsOk = 1; renewFailures = 0; renewSlow = 0; renewMaxGapSec = 3 }\n"
             "$stop = Stop-QuietLease -Lease $lease -Why 'w'\n"
@@ -5101,6 +5131,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             if exact is not None:
                 # r10 (adversary-a4e9ab76.json A2): whyB64 comes with the agent's other published fields (patterns, culture, regex runtime), never alone
                 kw.update(agent_published_fields())
+                # r16 (adversary-282ba562.json A5): and today's agent names its opener and the opened batch's holder
+                kw.update(agent_opener_fields())
                 kw["whyB64"] = self._b64(exact)
             lines[k] = json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": "0123456789ab", "leaseId": "L1", "endReason": "other-job", "why": "job=caf?",
                                    "endedUtc": "2026-12-15T07:06:00.0000000Z", "releaseRc": "0", **kw})

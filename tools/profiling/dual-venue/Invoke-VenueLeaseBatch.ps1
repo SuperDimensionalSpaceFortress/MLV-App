@@ -2202,9 +2202,15 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # exact scalar only (adversary A2: a one-element array casts to 'idle'); the line is one JSON object for this token and lease id, both ordinal (Read-VenueLeaseBatchReceipt)
     if ($Rec.endReason -isnot [string] -or [string]::IsNullOrWhiteSpace([string]$Rec.endReason)) { return $null }
     $Rec | Add-Member -NotePropertyName endedUtc -NotePropertyValue (Get-JsonRawStringMember $Line 'endedUtc') -Force
-    if ([string]::Equals([string]$Rec.endReason, 'idle', [StringComparison]::Ordinal)) { return $Rec }   # idle: read as before this card
+    # r16 (adversary-282ba562.json A6): an idle line is judged as the writer writes it, never returned ahead of the checks below. The scan (-All) returned "idle" with why
+    # "job=foreign-a", releaseRc "not-needed" beside "still-running" and held "1:0" before any check, so it hid the genuine line after it and fed the idle churn stop. The
+    # agent writes idle from Update-LeaseBatchHold alone, through the same Write-LeaseBatchReceipt as every other reason (schema, opener, holder, stop fields), with why
+    # "no job for <[int] idle>s > <LeaseBatchIdleSec>s". Only a bare line with neither schema nor why (no agent field to judge: read as before this card) skips the why
+    $idleEnd = [string]::Equals([string]$Rec.endReason, 'idle', [StringComparison]::Ordinal)
+    $hasSchema = $null -ne $Rec.PSObject.Properties['schema']
     # r2 (adversary-410115c1.json A2): any other end is the agent's own receipt only, the schema its Write-LeaseBatchReceipt writes (ultra-magnus-agent.ps1), an exact scalar
-    if (-not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
+    # r16 A6: and an idle line that names a schema names that one
+    if ((-not $idleEnd -or $hasSchema) -and -not ($Rec.schema -is [string] -and [string]::Equals([string]$Rec.schema, 'mlv-agent-lease-batch.v1', [StringComparison]::Ordinal))) { return $null }
     # r13 (adversary-d7eb13ed.json A3): the lease id and its opener agree as the writer makes them, for every reason below. Start-QuietLeaseRequest names the lease
     # "<job id>.<12 lower-case hex>" ($JobId and a guid's 'N' text) for the job that requested it, and Open-LeaseBatch records that same job as the batch's openedBy, a job
     # of THIS batch (Get-LeaseBatchToken of it is the batch's token). Write-LeaseBatchReceipt prints both through the same '?' rule, so the line's two texts agree as the
@@ -2229,10 +2235,24 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     # r10 (adversary-eadb2531.json A3): and each of them is a value the writer writes (strings it can produce), whatever the reason: a present field with null, [], false
     # or an object is no writer's line even for a reason whose why names no job
     if (-not (Test-AgentReceiptFieldsWhole $Rec $Line)) { return $null }
+    # r16 (adversary-282ba562.json A5): Write-LeaseBatchReceipt has written openedBy in every line since the receipt's first commit (14516205f), so a line of today's agent
+    # (the published fields, whole: Test-AgentWhyExact) with no openedBy member is no writer's line. Deleting it skipped the opener rule above and the opened batch's holder
+    # rule (Test-AgentReceiptStopFieldsPaired), and slot and held null with releaseRc "0" read as a confirmed release that lowered the lease's end
+    if ((Test-AgentWhyExact $Rec) -and $null -eq $Rec.PSObject.Properties['openedBy']) { return $null }
+    # r16 (adversary-282ba562.json A1): and the line's label is the lease's, which is the agent's one constant label ($script:QuietLeaseLabel, Get-AgentQuietLeaseLabel):
+    # Write-LeaseBatchReceipt prints $l.label, and Start-QuietLeaseRequest gives every lease that label. A line naming another label (or null) is no writer's line
+    if ($null -ne $Rec.PSObject.Properties['label'] -and -not [string]::Equals((Get-JsonRawStringMember $Line 'label'), (Get-AgentQuietLeaseLabel), [StringComparison]::Ordinal)) { return $null }
     # r6 pass 13 (adversary-bd83d992.json A1, A2): the why every check below reads, exact (Get-AgentReceiptWhy: the agent's lossless whyB64 when it wrote one, else the line's
     # why string as its text holds it); a why that is not one JSON string, or a whyB64 that does not decode to it, is no evidence
     $wr = Get-AgentReceiptWhy $Rec $Line
     if (-not $wr.ok) { return $null }
+    if ($idleEnd) {
+        # r16 A6: the idle why Update-LeaseBatchHold writes: the [int] of an idle time ABOVE the bound (so at least the bound once rounded) and the bound, the agent's
+        # -LeaseBatchIdleSec in its ValidateRange(10, 1800) (Test-AgentWhyText). A bare legacy line (no schema, no why) is read as before this card
+        if (-not $hasSchema -and $null -eq $Rec.PSObject.Properties['why']) { return $Rec }
+        if (Test-AgentWhyText $wr.why 'no job for (?<int_idle>[0-9]+)s > (?<int_bound>[0-9]+)s') { return $Rec }
+        return $null
+    }
     if ([string]::Equals([string]$Rec.endReason, 'other-job', [StringComparison]::Ordinal)) {
         # r3 (adversary-96f443ea.json A5) and r4 (sol r3b A2): the agent writes other-job with why exactly "job=<inbox job id>" (Sync-LeaseBatchForJob; Write-LeaseBatchReceipt
         # turns any byte outside printable ASCII into '?', and a job id is a file name, so it has no space), only for a GATED job whose batch token is NOT this one (Get-LeaseBatchToken
@@ -2309,8 +2329,8 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     $wrcRx = $(if ($null -ne $wrcText -and $wrcText -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wrcText 'int')) { [regex]::Escape($wrcText) } else { '(?!)' })
     # r15 pass 31 (adversary-15247618.json A3 sibling): a renew start failure names the lease's own label (Start-HeavySlotCli prints its arguments, "lease renew --label
     # <$Lease.label>"), the label this line publishes (Write-LeaseBatchReceipt's label, the same '?' rule): "--label x" is no writer's text. No label, no such why
-    $lblText = Get-JsonRawStringMember $Line 'label'
-    $lblRx = $(if (-not [string]::IsNullOrEmpty($lblText)) { [regex]::Escape($lblText) } else { '(?!)' })
+    # r16 (adversary-282ba562.json A1): and that label is the agent's one constant, never the line's own text taken on trust (Get-AgentLeaseLabelRx)
+    $lblRx = Get-AgentLeaseLabelRx $Line
     if ($why -isnot [string]) { $ok = $false }
     elseif ([string]::Equals($r, 'closed', [StringComparison]::Ordinal)) {
         $jid = Get-AgentReceiptJobId $why '' $ex
@@ -2382,14 +2402,63 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         # names another slot or pid than its own slot and held is no line the writer can produce
         $fm = [regex]::Match([string]$why, "\Apre-launch holder-lost: pre-launch lease renew rc=-?[0-9]+ did not return this lease's active flag \(slot (-?[0-9]+), pid (-?[0-9]+)\): out=\[")
         if ($ok -and $fm.Success) {
-            $ok = [string]::Equals((Get-JsonRawNumberMember $Line 'slot'), $fm.Groups[1].Value, [StringComparison]::Ordinal) -and
-                [string]::Equals((Get-JsonRawStringMember $Line 'held'), "$($fm.Groups[1].Value):$($fm.Groups[2].Value)", [StringComparison]::Ordinal)
+            # r16 (adversary-282ba562.json A2): held keeps heavy-slot.py's own digits ("1:04240": ConvertFrom-QuietLeaseActiveLine keeps leading zeros), while the why prints
+            # $l.active.slot and $l.active.ownerPid, both [int]: each held part is compared by its [int] text, never as written. The slot is the line's slot as before
+            $inv16 = [Globalization.CultureInfo]::InvariantCulture
+            $hm16 = [regex]::Match([string](Get-JsonRawStringMember $Line 'held'), '\A([0-9]+):([0-9]+)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $hs16 = 0; $hp16 = 0
+            $ok = [string]::Equals((Get-JsonRawNumberMember $Line 'slot'), $fm.Groups[1].Value, [StringComparison]::Ordinal) -and $hm16.Success -and
+                [int]::TryParse($hm16.Groups[1].Value, [Globalization.NumberStyles]::None, $inv16, [ref]$hs16) -and [int]::TryParse($hm16.Groups[2].Value, [Globalization.NumberStyles]::None, $inv16, [ref]$hp16) -and
+                [string]::Equals($hs16.ToString($inv16), $fm.Groups[1].Value, [StringComparison]::Ordinal) -and [string]::Equals($hp16.ToString($inv16), $fm.Groups[2].Value, [StringComparison]::Ordinal)
+            # r16 (adversary-282ba562.json A3): and it is a refusal the writer's own renew test makes on the out it prints (Test-AgentPreLaunchFlagRefused): rc 0 with this
+            # lease's active flag (state, label, pid, slot) passes that test, so the agent never writes this why for it
+            if ($ok) { $ok = Test-AgentPreLaunchFlagRefused $why $hp16 $hs16 }
         }
     } elseif ([string]::Equals($r, 'agent-exit', [StringComparison]::Ordinal)) {
         $ok = [string]::Equals($why, 'the agent is stopping', [StringComparison]::Ordinal)
     }
     if (-not $ok) { return $null }
     $Rec
+}
+
+function Get-AgentQuietLeaseLabel {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r16 (adversary-282ba562.json A1): the agent's one lease label, its $script:QuietLeaseLabel (ultra-magnus-agent.ps1; pinned equal by
+    # test_venue_lease_batch.py). Start-QuietLeaseRequest gives every lease it, and its request, renew and release calls all name it ("--label quiet-lease mlv")
+$script:AgentQuietLeaseLabel = 'quiet-lease mlv'
+    $script:AgentQuietLeaseLabel
+}
+
+function Get-AgentLeaseLabelRx([string]$Line) {
+    # r16 (adversary-282ba562.json A1): the label a start failure on this receipt line may name ("heavy-slot.py lease release --label <label> failed to start", the
+    # pre-launch renew's "lease renew --label <label>"), as a regex: the agent's constant (Get-AgentQuietLeaseLabel), and only when the line publishes that same label. The
+    # line's own label is never the source: "x" beside "--label x" read the expectation from the text it was meant to check. '(?!)' (matches nothing) otherwise
+    $lbl = Get-AgentQuietLeaseLabel
+    if ([string]::Equals((Get-JsonRawStringMember $Line 'label'), $lbl, [StringComparison]::Ordinal)) { return [regex]::Escape($lbl) }
+    '(?!)'
+}
+
+function Test-AgentPreLaunchFlagRefused([string]$Why, [int]$OwnerPid, [int]$Slot) {
+    # r16 (adversary-282ba562.json A3): is <Why> ("pre-launch holder-lost: pre-launch lease renew rc=<rc> did not return this lease's active flag (slot <s>, pid <p>):
+    # out=[<stdout>] err=[<stderr>]") a refusal the agent's Confirm-QuietLeaseHeldForLaunch makes. The agent writes it only when its own test of the renew result fails:
+    # rc -ne 0, or the last non-blank stdout line is no JSON, or its state is not "active", its label is not the lease's, its pid or slot is not the lease's active
+    # owner pid and slot. That test is run here on the printed stdout, the same expression the agent runs. A stdout holding "] err=[" splits the text more than one way,
+    # so the why is the writer's when ANY split is a refusal. $false (no writer's why) when every reading passes the agent's test, or the text is not that why
+    $m = [regex]::Match($Why, "\Apre-launch holder-lost: pre-launch lease renew rc=(-?[0-9]+) did not return this lease's active flag \(slot -?[0-9]+, pid -?[0-9]+\): (out=\[[\s\S]*\] err=\[[\s\S]*\])\z")
+    if (-not $m.Success) { return $false }
+    $rc = 0
+    if (-not [int]::TryParse($m.Groups[1].Value, [Globalization.NumberStyles]::AllowLeadingSign, [Globalization.CultureInfo]::InvariantCulture, [ref]$rc)) { return $false }
+    if ($rc -ne 0) { return $true }
+    $tail = $m.Groups[2].Value
+    $lbl = Get-AgentQuietLeaseLabel
+    $i = $tail.IndexOf('] err=[', [StringComparison]::Ordinal)
+    while ($i -ge 5) {
+        $out = $tail.Substring(5, $i - 5)
+        $flag = $null
+        try { $flag = (@($out -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 1) | ConvertFrom-Json -ErrorAction Stop } catch { $flag = $null }
+        if ($null -eq $flag -or [string]$flag.state -cne "active" -or [string]$flag.label -cne $lbl -or [string]$flag.pid -ne [string]$OwnerPid -or [string]$flag.slot -ne [string]$Slot) { return $true }
+        $i = $tail.IndexOf('] err=[', $i + 1, [StringComparison]::Ordinal)
+    }
+    $false
 }
 
 function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
@@ -2434,8 +2503,8 @@ function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
         # no -Script) and waits with Complete-HeavySlotCli -TimeoutSec 30, so the why is "did not return within 30 s" or one of that start's failures ("python not found
         # (...)", "heavy-slot.py not found (...)", "heavy-slot.py lease release --label <label> failed to start: <message>"). "within 31 s" or "(timeout)" is no writer's
         # r15 pass 31 (adversary-15247618.json A3): and a start failure names the lease's own label, the one this line publishes ("--label x" is no writer's text)
-        $lbl = Get-JsonRawStringMember $Line 'label'
-        $lblRx = $(if (-not [string]::IsNullOrEmpty($lbl)) { [regex]::Escape($lbl) } else { '(?!)' })
+        # r16 (adversary-282ba562.json A1): the agent's one constant label, and only when this line publishes that label (Get-AgentLeaseLabelRx)
+        $lblRx = Get-AgentLeaseLabelRx $Line
         $notDone = '\Anot-done \((?:did not return within 30 s|python not found \([\s\S]*\)|heavy-slot\.py not found \([\s\S]*\)|heavy-slot\.py lease release --label ' + $lblRx + ' failed to start: [\s\S]*)\)\z'
         $rrOk = [string]::Equals($rr, 'not-needed', [StringComparison]::Ordinal) -or $rr -cmatch $notDone -or
             ($rr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $rr 'int'))
@@ -2694,6 +2763,10 @@ function Test-AgentWhyText($Text, [string]$Pattern) {
     # r9 (adversary-da922c67.json A2): the pre-launch renew's timeout is the agent's -LeaseRenewTimeoutSec, [ValidateRange(1, 30)], and the active flag's slot is the
     # digits heavy-slot.py's active line carries (never negative)
     if (($val.ContainsKey('timeout') -and ($val['timeout'] -lt 1 -or $val['timeout'] -gt 30)) -or ($val.ContainsKey('slot') -and $val['slot'] -lt 0)) { return $false }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r16 (adversary-282ba562.json A6): idle (Update-LeaseBatchHold: "$idle -gt $LeaseBatchIdleSec", printed as [int]$idle, which
+    # rounds, so the idle text is at least the bound), the bound the agent's -LeaseBatchIdleSec in its ValidateRange(10, 1800) (pinned equal by test_venue_lease_batch.py)
+    if ($val.ContainsKey('idle') -and $val.ContainsKey('bound') -and -not ($val['idle'] -ge $val['bound'])) { return $false }
+    if ($val.ContainsKey('bound') -and ($val['bound'] -lt 10 -or $val['bound'] -gt 1800)) { return $false }
     $true
 }
 
@@ -2931,6 +3004,14 @@ function Test-LegLeaseStopWritten {
     if (-not (Test-JsonObject $Stop)) { return $false }
     $ex = Get-JsonObjectMember $Result 'exitCode'
     if (-not (($ex -is [int] -or $ex -is [long]) -and $ex -eq 124)) { return $false }
+    # r16 (adversary-282ba562.json A4): and the result's own flags are the ones Invoke-QueuedJob publishes beside a stop. The stop is written only on its lease-bound branch,
+    # after the cancel branch and before the timeout one, and that result carries timedOut, cancelled, queueExpired, orphaned and adopted, each the JSON false. A stop beside
+    # cancelled=true or timedOut=true (or with one of them missing or not a boolean) is no stop the agent writes: the caller reads this lease's receipt instead
+    foreach ($fl in 'timedOut', 'cancelled', 'queueExpired', 'orphaned', 'adopted') {
+        if (-not (Test-JsonObjectHasMember $Result $fl)) { return $false }
+        $fv = Get-JsonObjectMember $Result $fl
+        if (-not ($fv -is [bool] -and -not $fv)) { return $false }
+    }
     $g = Get-JsonObjectMember $Stop 'guardSec'
     if (-not (($g -is [int] -or $g -is [long]) -and $g -eq 10)) { return $false }
     $adm = Get-JsonObjectMember $Result 'admission'
