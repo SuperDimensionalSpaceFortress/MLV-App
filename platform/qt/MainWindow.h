@@ -2831,6 +2831,11 @@ private:
     bool fpmRequestPending( void ) const;
     bool fpmRequestBlocksExport( void );
     void settleFpmRequest( void );
+    // r3 (adversary d0f0204d A1, A2): a clip still owes its focus pixel map decision (held from the batch dispatch), a
+    // decision was released (the held batch jobs are dispatched again), and a reopen that started no check resumes one
+    bool fpmDecisionOpenFor( const QString &clipPath ) const;
+    void fpmDecisionReleased( void );
+    void resumeFpmDecisionIfUndecided( void );
     bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );

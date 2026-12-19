@@ -310,13 +310,9 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         {
             // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A3): the whole catalog is queued in order and each
             // installed map is checked at its turn, as updateAllMaps did; one current now can be outdated by then
+            // r3 (adversary d0f0204d A5): none outdated at listing still walks every entry at its turn (one can be outdated
+            // by then); an empty catalog ends at once in advanceDownloadQueue with updatesInstalled( 0, 0, true )
             m_expectedCount = queueInstalledMapUpdates( files );
-            if( m_expectedCount == 0 )
-            {
-                resetOperation();
-                emit updatesInstalled( 0, 0, true );
-                return;
-            }
             m_step = Step::DownloadingFile;
             advanceDownloadQueue();
             return;

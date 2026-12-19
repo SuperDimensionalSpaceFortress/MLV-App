@@ -1094,6 +1094,15 @@ void BatchManager::clearFinished()
     for( const QString &id : ids ) removeJob( id );
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): any of the job's clips owes its focus pixel map decision. */
+bool BatchManager::dispatchHeld( const BatchJob &job ) const
+{
+    if( !m_dispatchHold ) return false;
+    for( const BatchJobClip &clip : job.clips )
+        if( m_dispatchHold( clip.path ) ) return true;
+    return false;
+}
+
 void BatchManager::schedule()
 {
     if( !m_queueRunning || m_proofRun.active ) return;
@@ -1118,6 +1127,7 @@ void BatchManager::schedule()
         for( const QueuedJob &q : m_store.jobs() )
         {
             if( q.state != QueuedJobState::Queued ) continue;
+            if( dispatchHeld( q.job ) ) continue; /* r3 (adversary d0f0204d A2): its clip's FPM decision is open */
             const bool wantsGpu = q.gpuExport && !isRenderedFormat( q.job.exportFormat );
             if( wantsGpu )
             {

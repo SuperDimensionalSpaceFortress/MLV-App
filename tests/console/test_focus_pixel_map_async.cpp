@@ -771,8 +771,10 @@ TEST(FpmDialogWiring, FpmReopenRetriesAnOpenABusyPrepTaskRefused)
     const QStringList run = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::runFpmReopen(")));
     const QStringList expected = {
         QStringLiteral("void MainWindow::runFpmReopen( int row, quint64 requestSerial )"), QStringLiteral("{"),
+        QStringLiteral("const QItemSelection selectionBeforeReopen = m_pSelectionModel->selection();"),
         QStringLiteral("const int openResult = showFileInEditor( row );"),
-        QStringLiteral("if( clipOpenAbortKeptRetainedClip( openResult ) ) scheduleFpmReopen( row, m_clipOpenGeneration, requestSerial );") };
+        QStringLiteral("if( clipOpenAbortKeptRetainedClip( openResult ) ) scheduleFpmReopen( row, m_clipOpenGeneration, requestSerial );"),
+        QStringLiteral("else if( openResult == 0 && !selectionBeforeReopen.isEmpty() ) m_pSelectionModel->select( selectionBeforeReopen, QItemSelectionModel::ClearAndSelect );") };
     ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), run.join(QLatin1Char('\n')).toStdString());
 
     const QString reopen = fpmFunctionBody(source, QStringLiteral("void MainWindow::scheduleFpmReopen("));
@@ -888,11 +890,12 @@ TEST(FpmDialogWiring, ReopenSeesTheOpenCodeAndUpdateSuccessIsTheManagersVerdict)
     ASSERT_EQ(std::string("if( m_fpmReopenSerial == requestSerial ) m_fpmReopenScheduled = false;"), reopen[6].toStdString());
 
     const QString update = fpmFunctionBody(source, QStringLiteral("void MainWindow::checkFocusPixelUpdate()"));
-    ASSERT_TRUE(update.contains(QStringLiteral("[this, status](int, int, bool ok) {")));
+    // r3 (adversary d0f0204d A4): the manager's verdict, and a shortfall against the confirmed offer (growth passes)
+    ASSERT_TRUE(update.contains(QStringLiteral("[this, status, updateFpm](int installed, int, bool ok) {")));
     ASSERT_FALSE(update.contains(QStringLiteral("installed != updateFpm")));
     const int installedAt = update.indexOf(QStringLiteral("&FocusPixelMapManager::updatesInstalled"));
     ASSERT_TRUE(installedAt > 0);
-    ASSERT_TRUE(update.indexOf(QStringLiteral("if( !ok )"), installedAt) > installedAt);
+    ASSERT_TRUE(update.indexOf(QStringLiteral("if( !ok || installed < updateFpm )"), installedAt) > installedAt);
 }
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary cfa1c673 A2, A4, A6): a request decides for the loaded clip; retired
@@ -912,7 +915,8 @@ TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
     const QStringList settleExpected = {
         QStringLiteral("void MainWindow::settleFpmRequest( void )"), QStringLiteral("{"),
         QStringLiteral("if( !m_fpmRequestClipPath.isEmpty() ) m_fpmUndecidedClips.remove( m_fpmRequestClipPath );"),
-        QStringLiteral("m_fpmRequestClipPath.clear();") };
+        QStringLiteral("m_fpmRequestClipPath.clear();"),
+        QStringLiteral("fpmDecisionReleased();") };
     ASSERT_EQ(settleExpected.join(QLatin1Char('\n')).toStdString(), settle.join(QLatin1Char('\n')).toStdString());
 
     const QString add = fpmFunctionBody(source, QStringLiteral("bool MainWindow::addClipToExportQueue("));
@@ -933,6 +937,132 @@ TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
     const int gate = batch.indexOf(QStringLiteral("if( fpmRequestBlocksExport() ) return;"));
     ASSERT_TRUE(gate > batch.indexOf(QStringLiteral("&BatchPanel::startQueueRequested")));
     ASSERT_TRUE(gate < batch.indexOf(QStringLiteral("m_pBatchManager->startQueue();")));
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A5): Install Updates gives every catalog entry its turn even
+// when none was outdated at listing (a second writer can make one outdated between the listing and its turn, which no
+// test can interleave inside one synchronous call, so the route is pinned as source). Behaviour of the route: an all
+// current catalog and an empty one each end with one updatesInstalled( 0, 0, true ) and request no map.
+TEST(FpmAsync, InstallUpdatesWalksEveryEntryEvenWhenNoneIsOutdatedAtListing)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/FocusPixelMapManager.cpp"));
+    ASSERT_EQ(0, static_cast<int>(source.count(QStringLiteral("emit updatesInstalled( 0, 0, true );"))));
+    const QStringList lines = fpmCodeLines(source);
+    const int listed = lines.indexOf(QStringLiteral("m_expectedCount = queueInstalledMapUpdates( files );"));
+    ASSERT_TRUE(listed > 0);
+    ASSERT_EQ(std::string("m_step = Step::DownloadingFile;"), lines[listed + 1].toStdString());
+    ASSERT_EQ(std::string("advanceDownloadQueue();"), lines[listed + 2].toStdString());
+
+    for (int entries = 0; entries <= 2; ++entries) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        const QByteArray bytes("2 3\n");
+        const QString sha = QString::fromLatin1(gitBlobSha1(bytes));
+        QStringList rows;
+        for (int i = 0; i < entries; ++i) {
+            const QString name = QStringLiteral("80000331_1808x%1.fpm").arg(1189 + i);
+            QFile f(dir.filePath(name));
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write(bytes);
+            rows << QString(R"({"name":"%1","sha":"%2","download_url":"https://example.invalid/%1"})").arg(name, sha);
+        }
+        const QByteArray catalog = (QStringLiteral("[") + rows.join(QLatin1Char(',')) + QStringLiteral("]")).toUtf8();
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        int calls = 0;
+        int installed = -1;
+        int expected = -1;
+        bool ok = false;
+        QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+            ++calls;
+            installed = inst;
+            expected = exp;
+            ok = success;
+        });
+        fpm.installUpdatesAsync();
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies[0]->finishNow(true, catalog);
+        ASSERT_EQ(nam.replies.size(), 1);   // every map current at its turn: none requested
+        ASSERT_EQ(calls, 1);
+        ASSERT_EQ(installed, 0);
+        ASSERT_EQ(expected, 0);
+        ASSERT_TRUE(ok);
+        ASSERT_FALSE(fpm.isOperationInProgress());
+    }
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A1): rename unloads the clip (retiring a pending request, so
+// the clip is undecided under its old path) and reopens it through openMlv, which starts no check. The undecided entry
+// follows the new name, and a successful reopen resumes the check, so Export and Export Current Frame wait for it. The
+// reopen after an export is the same openMlv route (sibling).
+TEST(FpmDialogWiring, ARenamedOrReopenedUndecidedClipGetsItsCheckAgain)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QStringList resume = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided(")));
+    const QStringList resumeExpected = {
+        QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided( void )"), QStringLiteral("{"),
+        QStringLiteral("if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( m_loadedClipFileName ) ) focusPixelCheckAndInstallation();") };
+    ASSERT_EQ(resumeExpected.join(QLatin1Char('\n')).toStdString(), resume.join(QLatin1Char('\n')).toStdString());
+
+    const QString rename = fpmFunctionBody(source, QStringLiteral("void MainWindow::renameActiveClip("));
+    ASSERT_FALSE(rename.isEmpty());
+    const int oldPath = rename.indexOf(QStringLiteral("const QString oldClipPath = m_pModel->clip( row )->getPath();"));
+    const int unload = rename.indexOf(QStringLiteral("freeActiveMlvObjectAfterLifecycleBarrier( \"rename-clip\" );"));
+    ASSERT_TRUE(oldPath > 0);
+    ASSERT_TRUE(oldPath < unload);
+    const int renamed = rename.indexOf(QStringLiteral("m_pModel->clip( row )->setPathName( newFileName, newFilePath );"));
+    const int rekey = rename.indexOf(QStringLiteral("if( m_fpmUndecidedClips.remove( oldClipPath ) ) m_fpmUndecidedClips.insert( newFilePath );"));
+    ASSERT_TRUE(rekey > renamed);
+    ASSERT_TRUE(renamed > unload);
+    const QStringList renameLines = fpmCodeLines(rename);
+    ASSERT_EQ(std::string("else if( reopenResult == 0 ) resumeFpmDecisionIfUndecided();   // r3 (adversary d0f0204d A1)"),
+              renameLines.last().toStdString());
+    ASSERT_TRUE(rename.indexOf(QStringLiteral("resumeFpmDecisionIfUndecided();")) > rename.indexOf(QStringLiteral("openMlv( ACTIVE_CLIP->getPath() );")));
+
+    const int exportReopen = source.indexOf(QStringLiteral("const int reopenResult = openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName() );"));
+    ASSERT_TRUE(exportReopen > 0);
+    const int cleared = source.indexOf(QStringLiteral("m_exportInProgress = false;"), exportReopen);
+    ASSERT_TRUE(cleared > exportReopen);
+    const QStringList afterCleared = fpmCodeLines(source.mid(cleared, 400));
+    ASSERT_TRUE(afterCleared.size() > 1);
+    ASSERT_EQ(std::string("if( !reopenResult ) resumeFpmDecisionIfUndecided();"), afterCleared[1].toStdString());
+    const QString header = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("void resumeFpmDecisionIfUndecided( void );")));
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): the Start button gate saw only the loaded clip, and
+// every other dispatch (a finished job, add, resume, retry, a GPU gate refresh) saw nothing. The window now gives the
+// batch manager a dispatch hold: a job whose clip is undecided, or is the loaded clip with a pending request, waits;
+// every settle point releases it. BatchManager.DispatchHoldKeepsAHeldClipQueuedUntilReleased drives the hold itself.
+TEST(FpmDialogWiring, BatchDispatchHoldsAClipThatOwesItsDecision)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QStringList open = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmDecisionOpenFor(")));
+    const QStringList openExpected = {
+        QStringLiteral("bool MainWindow::fpmDecisionOpenFor( const QString &clipPath ) const"), QStringLiteral("{"),
+        QStringLiteral("if( m_fpmUndecidedClips.contains( clipPath ) ) return true;"),
+        QStringLiteral("return !m_fpmRequestClipPath.isEmpty() && clipPath == m_fpmRequestClipPath && fpmRequestPending();") };
+    ASSERT_EQ(openExpected.join(QLatin1Char('\n')).toStdString(), open.join(QLatin1Char('\n')).toStdString());
+    const QStringList released = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::fpmDecisionReleased(")));
+    ASSERT_EQ(3, static_cast<int>(released.size()));
+    ASSERT_EQ(std::string("if( m_pBatchManager ) m_pBatchManager->resumeHeldDispatch();"), released[2].toStdString());
+
+    // Every point that removes a clip from the undecided set or settles a request releases the hold.
+    const QString check = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
+    ASSERT_EQ(2, static_cast<int>(check.count(QStringLiteral("fpmDecisionReleased();"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_fpmUndecidedClips.remove( m_fpmRequestClipPath );"))));
+
+    const QString batch = fpmFunctionBody(source, QStringLiteral("void MainWindow::showBatchQueue("));
+    ASSERT_TRUE(batch.contains(QStringLiteral("m_pBatchManager->setDispatchHold( [this]( const QString &clipPath ) { return fpmDecisionOpenFor( clipPath ); } );")));
+
+    const QString manager = fpmReadRepoFile(QStringLiteral("platform/qt/BatchManager.cpp"));
+    const QString schedule = fpmFunctionBody(manager, QStringLiteral("void BatchManager::schedule()"));
+    const int queuedOnly = schedule.indexOf(QStringLiteral("if( q.state != QueuedJobState::Queued ) continue;"));
+    const int held = schedule.indexOf(QStringLiteral("if( dispatchHeld( q.job ) ) continue;"));
+    ASSERT_TRUE(queuedOnly > 0);
+    ASSERT_TRUE(held > queuedOnly);
+    ASSERT_TRUE(held < schedule.indexOf(QStringLiteral("id = q.job.id;")));
 }
 
 #include "test_focus_pixel_map_async.moc"

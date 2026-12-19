@@ -84,6 +84,13 @@ public:
     void clearFinished();
 
     bool queueRunning() const { return m_queueRunning; }
+
+    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a queued job with a clip the hold names (its focus
+     * pixel map decision is still open in the window) is not dispatched; the owner calls resumeHeldDispatch() once a
+     * decision settles. No hold set: every queued job is eligible, as before. */
+    void setDispatchHold( std::function<bool( const QString &clipPath )> hold ) { m_dispatchHold = std::move( hold ); }
+    void resumeHeldDispatch() { schedule(); }
+    bool dispatchHeld( const BatchJob &job ) const;
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
     /* Pure classifiers for local vs network filesystems (public for deterministic unit tests). */
@@ -269,6 +276,7 @@ private:
     QString m_testGpuUuid;
     QString m_scratchParentForTest;
     std::function<void()> m_setupDoneHookForTest;
+    std::function<bool( const QString &clipPath )> m_dispatchHold;
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;

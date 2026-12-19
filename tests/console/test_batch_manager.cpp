@@ -218,6 +218,43 @@ TEST(BatchManager, TwoQueuedJobsWithOneOutputRefuseTheLaterAtLaunch)
     ASSERT_EQ(0, m.pool().runningCount());
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a job whose clip the dispatch hold names (its focus pixel
+ * map decision is open in the window) stays Queued through every schedule pass, also one after another job is dispatched,
+ * and is dispatched by resumeHeldDispatch() once released. Both jobs are rendered jobs, which launch refuses while
+ * rendered jobs are off, so "dispatched" is visible as Failed and no child process starts. */
+TEST(BatchManager, DispatchHoldKeepsAHeldClipQueuedUntilReleased)
+{
+    IsolatedSettings settings;
+    ASSERT_TRUE(!BatchManager::renderedJobsAllowed());
+    QTemporaryDir store;
+    writeQueue( store.path(), QByteArray(
+        "{\"schema\":\"mlvapp.batch-queue/1\",\"jobs\":["
+        "{\"state\":\"queued\",\"job\":{\"id\":\"held\",\"clips\":[\"C:/c/A\"],\"output\":\"D:/out\",\"format\":\"rendered\","
+        "\"rendered\":{\"codec\":\"h264\",\"container\":\"mp4\"}}},"
+        "{\"state\":\"queued\",\"job\":{\"id\":\"free\",\"clips\":[\"C:/c/B\"],\"output\":\"D:/out2\",\"format\":\"rendered\","
+        "\"rendered\":{\"codec\":\"h264\",\"container\":\"mp4\"}}}]}") );
+    BatchManager m( store.path() );
+    QString error;
+    ASSERT_TRUE(m.loadQueue( &error ));
+    ASSERT_EQ(2, m.store().jobs().size());
+    bool holding = true;
+    QStringList asked;
+    m.setDispatchHold( [&]( const QString &clip ) { asked << clip; return holding && clip.endsWith( QStringLiteral("/A") ); } );
+    m.startQueue();
+    ASSERT_TRUE(findJob( m, QStringLiteral("held") )->state == QueuedJobState::Queued);
+    ASSERT_TRUE(findJob( m, QStringLiteral("free") )->state == QueuedJobState::Failed);
+    ASSERT_TRUE(m.queueRunning());   /* a held job keeps the queue running */
+    ASSERT_TRUE(!asked.isEmpty());
+    m.resumeHeldDispatch();          /* still held: nothing changes */
+    ASSERT_TRUE(findJob( m, QStringLiteral("held") )->state == QueuedJobState::Queued);
+    holding = false;
+    m.resumeHeldDispatch();
+    ASSERT_TRUE(findJob( m, QStringLiteral("held") )->state == QueuedJobState::Failed);
+    ASSERT_TRUE(findJob( m, QStringLiteral("held") )->message.contains( QStringLiteral("Rendered") ));
+    ASSERT_EQ(0, m.pool().runningCount());
+    ASSERT_TRUE(!m.queueRunning());
+}
+
 TEST(BatchManager, ARemovalThatCannotBeSavedKeepsTheJobAndItsReceipt)
 {
     IsolatedSettings settings;
