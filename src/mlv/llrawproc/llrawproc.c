@@ -3750,10 +3750,22 @@ static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTe
 
 /* r11 (sol r10 B1; prior 4b0306a5:A2, b6832e0f:A2): the identity half of "the probe's own". Only igpu_recon_create notes a
  * create: site (create:device_count, create:set_device, ...), and the loader calls it only under the backend mutex the probe
- * holds, so a note of another operation queued after the mark never carries one. */
+ * holds, so a note of another operation queued after the mark never carries one.
+ * r14 (adversary 09272715:A1): a DLL built before r11 (which the loader still serves: the pending-word split is for it)
+ * notes create's CKN failures at the stringized call, as its CKN took no site. Those exact sites are the create's too: every
+ * fork/master igpu_recon_cuda.cu version notes them only inside igpu_recon_create (the r14 run's create-sites history scan),
+ * so its proven create loss books the startup key instead of going out unattributed. Matched whole, never as a prefix. */
 static int llrawproc_gpu_note_is_the_creates(const igpu_cuda_error_t * e)
 {
-    return e && strncmp(e->site, "create:", 7) == 0;
+    static const char * const legacy_create_sites[] = {
+        "cudaSetDevice(dev)", "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"
+    };
+    size_t i;
+    if(!e) return 0;
+    if(strncmp(e->site, "create:", 7) == 0) return 1;
+    for(i = 0; i < sizeof(legacy_create_sites) / sizeof(legacy_create_sites[0]); ++i)
+        if(strcmp(e->site, legacy_create_sites[i]) == 0) return 1;
+    return 0;
 }
 
 /* After the unlock: emitted as orphans, or freed when no sink is installed. */

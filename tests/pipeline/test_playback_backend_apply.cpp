@@ -4267,15 +4267,18 @@ std::string stageRecords()
 
 int g_dllCreateNotesCode = 0;
 unsigned long long g_createDrops = 0;
+// r14 (adversary 09272715:A1): the site the DLL's create notes g_dllCreateNotesCode at. A DLL built before r11 notes its
+// create failures at the stringized call ("stream_rc", "cudaSetDevice(dev)", ...), not at a "create:" site.
+const char *g_dllCreateNotesSite = "create:device_count";
 
 // The probe's create fails. It notes g_dllCreateNotesCode in the DLL's own ring (the fake's, wired by
-// llrpSetGpuReconCreateForTestingFakeErrors), or g_createNotesCode straight into the released notes, or reports
-// g_createDrops lost notes; each only when non-zero.
+// llrpSetGpuReconCreateForTestingFakeErrors) at g_dllCreateNotesSite, or g_createNotesCode straight into the released
+// notes, or reports g_createDrops lost notes; each only when non-zero.
 void *createThatNotesInTheDllAndFails(const char *backendName)
 {
     g_createdNames.push_back(backendName ? std::string(backendName) : std::string("<null>"));
     if (g_dllCreateNotesCode != 0)
-        llrpFakeGpuBackendNoteCudaErrorForTesting(0, g_dllCreateNotesCode, "cudaErrorFromCreate", "create:device_count");
+        llrpFakeGpuBackendNoteCudaErrorForTesting(0, g_dllCreateNotesCode, "cudaErrorFromCreate", g_dllCreateNotesSite);
     if (g_createNotesCode != 0) llrpNoteReleasedCudaErrorForTesting(0, g_createNotesCode);
     if (g_createDrops != 0) llrpNoteReleasedCudaDropsForTesting(0, g_createDrops);
     return nullptr;
@@ -4296,6 +4299,7 @@ struct SplitScope
         g_createdNames.clear();
         g_createNotesCode = 0;
         g_dllCreateNotesCode = 0;
+        g_dllCreateNotesSite = "create:device_count";
         g_createDrops = 0;
         llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
     }
@@ -4313,6 +4317,7 @@ struct SplitScope
         g_createdNames.clear();
         g_createNotesCode = 0;
         g_dllCreateNotesCode = 0;
+        g_dllCreateNotesSite = "create:device_count";
         g_createDrops = 0;
     }
 };
@@ -4672,6 +4677,88 @@ TEST(PlaybackBackendApply, APendingWordOnlyDllsProbeLossBooksTheStartupKey)
     playback_backend::profilingPresetChanged(false);
     llrpSetGpuReconCreateForTestingFakeErrors(0);
     g_dllCreateNotesCode = 0;
+    ASSERT_EQ(std::string("[cuda]"), createdNames());
+    ASSERT_TRUE(lost);
+    const std::vector<std::string> keys = storedLossKeys();
+    ASSERT_EQ(2, (int)keys.size());
+    ASSERT_EQ(2, countOf(keys, startupLossKey()));
+    ASSERT_TRUE(storedSafeStart());
+    ASSERT_EQ(std::string("unknown"), storedSafeStartClipProfile());
+}
+
+// r14 (adversary 09272715:A1): a DLL built before r11 notes its create failures at the stringized call, because its CKN
+// took no site: "cudaSetDevice(dev)", "cudaGetDeviceProperties(&prop, dev)" and "stream_rc" (and "const_rc" in one older
+// version). The loader still serves such a DLL (the pending-word split exists for it), so a create loss it notes provably
+// after the mark is the probe's own and books the startup key. r11 required a "create:" prefix and sent it out unattributed.
+// Every create site any fork/master igpu_recon_cuda.cu ever noted (create-sites-history-1.py over all 40 versions; none is
+// noted outside igpu_recon_create in any version), on each DLL shape that has a count at the mark: pending words only (fake
+// mode 4), sequence word and pending words (1), sequence word only (2). A render-path call site (cudaSetDevice(b->device),
+// what a render's CK notes) is another operation's: it stays unattributed on every shape.
+TEST(PlaybackBackendApply, ALegacyDllsCreateSiteIsTheProbesOwnOnEveryShape)
+{
+    const char *const createSites[] = {"create:device_count", "create:set_device", "create:device_properties",
+                                       "create:event_create", "create:stream_create", "cudaSetDevice(dev)",
+                                       "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"};
+    const char *const otherSites[] = {"cudaSetDevice(b->device)", "render:old", "stream_rc ", "xstream_rc",
+                                      "cudaSetDevice(dev", "create"};
+    int points = 0;
+    for (const int mode : {4, 1, 2})
+    {
+        for (const bool own : {true, false})
+        {
+            const char *const *sites = own ? createSites : otherSites;
+            const int n = own ? (int)(sizeof(createSites) / sizeof(createSites[0]))
+                              : (int)(sizeof(otherSites) / sizeof(otherSites[0]));
+            for (int s = 0; s < n; ++s)
+            {
+                const std::string tag = "mode=" + std::to_string(mode) + " site=" + sites[s] + " ";
+                Scope scope;
+                SplitScope split;
+                llrpSetGpuReconCreateForTestingFakeErrors(mode);
+                g_dllCreateNotesCode = 719;
+                g_dllCreateNotesSite = sites[s];
+                double ms = 0.0;
+                const int available = llrpGpuPlaybackReconProbeBackend("cuda", &ms);
+                ASSERT_EQ(0, available);
+                ASSERT_EQ(tag + "[" + (own ? LLRP_GPU_STAGE_PROBE_CREATE : LLRP_GPU_STAGE_PROBE_UNATTRIBUTED) +
+                              " 719 dropped=0]",
+                          tag + stageRecords());
+                ++points;
+            }
+        }
+    }
+    ASSERT_EQ(3 * (9 + 6), points);
+}
+
+// 09272715:A1 through the breaker, literally: as APendingWordOnlyDllsProbeLossBooksTheStartupKey, but the DLL is a base
+// (pre-r11) build whose final stream creation fails with 719 at its "stream_rc" site. It is the probe's own loss: it books
+// the startup key, meets the earlier startup-key loss at 1759999940000 and sets the safe start. r11 sent it out unattributed:
+// CUDA suppressed, one stored row, and no safe start.
+TEST(PlaybackBackendApply, ABaseDllsStreamCreateLossBooksTheStartupKey)
+{
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    llrpInstallFakeGpuPlaybackReconBackendForTesting(0);   // an empty fake ring, and no backend loaded
+    llrpSetGpuReconCreateForTestingFakeErrors(4);
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();                                        // 1760000000000
+    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    g_createNotesCode = 0;
+    llrpSetGpuReconCreateForTesting(createThatNotesInTheDllAndFails);
+    g_dllCreateNotesCode = 719;                                  // the base DLL's create: stream creation fails
+    g_dllCreateNotesSite = "stream_rc";
+    playback_backend::profilingPresetChanged(true);
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    llrpSetGpuReconCreateForTestingFakeErrors(0);
+    g_dllCreateNotesCode = 0;
+    g_dllCreateNotesSite = "create:device_count";
     ASSERT_EQ(std::string("[cuda]"), createdNames());
     ASSERT_TRUE(lost);
     const std::vector<std::string> keys = storedLossKeys();

@@ -486,7 +486,10 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * r11 (sol r10 B1, B2): a code is the probe's only by its identity, never by
  * its place alone: it lies provably after the mark AND its site is a "create:"
  * site (only igpu_recon_create notes those, and it runs only under the backend
- * mutex the probe holds). A code whose owner the record cannot prove goes out as
+ * mutex the probe holds). r14: or one of the exact sites a DLL built before
+ * r11 noted inside igpu_recon_create ("cudaSetDevice(dev)",
+ * "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"; no version
+ * notes them anywhere else). A code whose owner the record cannot prove goes out as
  * LLRP_GPU_STAGE_PROBE_UNATTRIBUTED: one provably after the mark at any other
  * site (another operation's), one the pending split cannot place because the
  * ring dropped notes after the mark, and every appended code of a DLL that gave
