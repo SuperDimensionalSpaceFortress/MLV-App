@@ -1499,7 +1499,9 @@ TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileK
     ASSERT_TRUE(end > start);
     const QString body = breaker.mid(start, end - start);
     const int clock = body.indexOf(QStringLiteral("currentUtcMs()"));
-    const int key = body.indexOf(QStringLiteral("profileKey("));
+    // r17 (adversary 07ec20c4:A5): the bare name, so a spaced call (`profileKey (`) or a key held in a variable formed by one
+    // is seen too.
+    const int key = body.indexOf(QStringLiteral("profileKey"));
     ASSERT_TRUE(clock > 0);
     ASSERT_TRUE(key > 0);
     ASSERT_EQ(std::string("first clock reading before the first profile key"),
