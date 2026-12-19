@@ -3196,6 +3196,7 @@ MainWindow::~MainWindow()
     m_playbackDueWake.reset();
     if( m_pFpmManager )
     {
+        closeFpmStatusDialog();
         m_pFpmManager->cancel();
     }
     if( m_pFpmUpdateManager )
@@ -46441,6 +46442,9 @@ void MainWindow::setMarkColor(int clipNr, uint8_t mark)
 //Check if a focus pixel map is needed and installed, if not download and install it
 void MainWindow::focusPixelCheckAndInstallation()
 {
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: every clip request makes the continuations of earlier ones stale
+    const quint64 requestSerial = ++m_fpmRequestSerial;
+
     if( !m_pMlvObject || llrpDetectFocusDotFixMode( m_pMlvObject ) == 0 )
     {
         return;
@@ -46452,6 +46456,9 @@ void MainWindow::focusPixelCheckAndInstallation()
     }
     else
     {
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (Dot H1): cancel() emits no downloadFinished and disconnect() drops
+        // the lambda that closed the progress dialog, so the replaced request's dialog is closed here
+        closeFpmStatusDialog();
         m_pFpmManager->cancel();
         m_pFpmManager->disconnect( this );
     }
@@ -46462,8 +46469,8 @@ void MainWindow::focusPixelCheckAndInstallation()
         return;
     }
 
-    connect(m_pFpmManager, &FocusPixelMapManager::mapAvailabilityChecked, this, [this, targetMlv](bool available, bool success) {
-        if( !success || !available || m_pMlvObject != targetMlv || !m_pMlvObject )
+    connect(m_pFpmManager, &FocusPixelMapManager::mapAvailabilityChecked, this, [this, targetMlv, requestSerial](bool available, bool success) {
+        if( !success || !available || requestSerial != m_fpmRequestSerial || m_pMlvObject != targetMlv || !m_pMlvObject )
         {
             return;
         }
@@ -46494,17 +46501,25 @@ void MainWindow::focusPixelCheckAndInstallation()
         {
             return;
         }
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: a clip switch inside msg.exec() replaced this request (and may have
+        // freed targetMlv); opening a dialog or disconnecting here would orphan the new clip's availability check
+        if( requestSerial != m_fpmRequestSerial || m_pMlvObject != targetMlv )
+        {
+            return;
+        }
 
+        closeFpmStatusDialog();
         StatusFpmDialog *status = new StatusFpmDialog( this );
         status->setAttribute( Qt::WA_DeleteOnClose );
+        m_pFpmStatusDialog = status;
         status->open();
 
         m_pFpmManager->disconnect( this );
-        connect(m_pFpmManager, &FocusPixelMapManager::downloadFinished, this, [this, status, targetMlv, all](bool ok) {
-            status->close();
+        connect(m_pFpmManager, &FocusPixelMapManager::downloadFinished, this, [this, targetMlv, requestSerial, all](bool ok) {
+            closeFpmStatusDialog();
             if( ok )
             {
-                if( m_pMlvObject == targetMlv )
+                if( requestSerial == m_fpmRequestSerial && m_pMlvObject == targetMlv )
                 {
                     showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
                 }
@@ -46522,6 +46537,15 @@ void MainWindow::focusPixelCheckAndInstallation()
     });
 
     m_pFpmManager->checkMapAvailabilityAsync( targetMlv );
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: close the clip FPM progress dialog, if one is open
+void MainWindow::closeFpmStatusDialog()
+{
+    if( !m_pFpmStatusDialog ) return;
+    QDialog *dialog = m_pFpmStatusDialog;
+    m_pFpmStatusDialog.clear();
+    dialog->close();
 }
 
 //Trigger check for FPM update
