@@ -770,7 +770,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 Test-GuardReadStart "the listing of $dp"   # (r5 pass 9 A2)
                 foreach ($c in @(Get-GuardedTreeItems $dp | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (r7 pass 10 A3: one folder at a time, each inside the window)
                     Test-GuardReadStart "the target of $($c.FullName)"   # (r5 pass 9 A2)
-                    $target =$(try { Get-PhysicalPath $c.FullName } catch { $null })
+                    $target =$(try { Get-PhysicalPath $c.FullName } catch { if ([string]$_.Exception.Message -clike 'GUARD_END*') { throw }; $null })   # (r8 pass 15 A3 sibling: the window's end is not "no target")
                     if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true } }
                 }
             }
@@ -883,10 +883,12 @@ function Get-InputUnresolvedCode([string]$Path, [switch]$SkipRead) {
         if ([IO.Directory]::Exists($Path)) { return 'INPUT_UNREADABLE' }
         if (-not $SkipRead) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); $fs.Dispose() }
         return ''
-    } catch { }
+    } catch { if ([string]$_.Exception.Message -clike 'GUARD_END*') { return 'GUARD_END' } }   # r8 (pass 15 A3 sibling): a query the window cut is no answer about the input
     # r6 (adversary r6 A1): only "not found" is gone; an input whose lookup is DENIED is there and will not open (Test-NothingAtName)
     if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
-    if (Test-NothingAtName $Path) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; try { $null = Get-PhysicalPath ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))); return 'INPUT_VANISHED' } catch { } }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 15 A3): Get-PhysicalPath and Get-FileIdentity throw GUARD_END when the read window closed under an open that
+    # answered late (r7 pass 11 A6, pass 12 A3); that is NO answer about the input, never INPUT_UNREADABLE (an answered refusal that skipped the claim-wait retry, exit 2)
+    if (Test-NothingAtName $Path) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; try { $null = Get-PhysicalPath ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Path))); return 'INPUT_VANISHED' } catch { if ([string]$_.Exception.Message -clike 'GUARD_END*') { return 'GUARD_END' } } }
     'INPUT_UNREADABLE'
 }
 

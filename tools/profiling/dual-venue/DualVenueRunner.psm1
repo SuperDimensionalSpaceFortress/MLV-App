@@ -3163,6 +3163,9 @@ function Get-DvLegSetPlan {
             $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor; plannedLegType = $c.plannedLegType; specIdentity = $c.specIdentity })
         }
     }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 15 A2): the plan itself is answered only before the end: decoding, validation and expansion after the last read
+    # ran past it, and a complete plan came back late (the batch then refused its shape read as usage, exit 2). A plan finished at or past the end is DVE_LEGSET_DEADLINE.
+    & $planDeadline 'the plan it built'
     [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
 }
 

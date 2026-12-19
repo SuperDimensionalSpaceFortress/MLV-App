@@ -10771,6 +10771,40 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { Stop-PlanDeadline $_.Exception.Message }; Stop-Usage $_.Exception.Message }", text)
 
+    def test_vcsse1_r8_p15_a2_the_planner_answers_its_plan_only_before_the_end(self) -> None:
+        """r8 (adversary pass 15 A2, introduced major): Get-DvLegSetPlan's last deadline check was its last read; decoding, validation and expansion after it ran past the
+        end and a complete plan came back late (3 of 10 calls at a 60 ms end). The plan is now checked against the end as the planner's LAST statement before it answers."""
+        f = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8").split("function Get-DvLegSetPlan {", 1)[1].split("\nfunction ", 1)[0]
+        tail = [ln.strip() for ln in f.rstrip().splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        self.assertEqual(tail[-3], "& $planDeadline 'the plan it built'", tail[-4:])
+        self.assertTrue(tail[-2].startswith("[pscustomobject]@{ legSet = $setName;"), tail[-4:])
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -DisableNameChecking\n"
+                  f"$set = '{psq(DV / 'legsets' / 'display-matrix.json')}'\n"
+                  "$o = [ordered]@{}; $o.future = try { 'PLANNED ' + @((Get-DvLegSetPlan -LegSetPath $set -Repeats 2 -NotAfterUtc ([DateTime]::UtcNow.AddMinutes(10))).plan).Count } catch { 'ERR ' + $_.Exception.Message }\n"
+                  "$o | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertTrue(str(got["future"]).startswith("PLANNED "), got)
+
+    def test_vcsse1_r8_p15_a3_a_guard_end_inside_the_unresolved_check_is_no_answer(self) -> None:
+        """r8 (adversary pass 15 A3, introduced major): Get-InputUnresolvedCode swallowed the GUARD_END that Get-PhysicalPath (and Get-FileIdentity) throw when the read window
+        closed under a late open, and answered INPUT_UNREADABLE (an answered refusal: no claim-wait retry, exit 2). It now answers GUARD_END (no answer), in the first try
+        and in the parent-folder lookup after Test-NothingAtName; any other failure keeps its answer. The location walk's link-target lookup rethrows GUARD_END too."""
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-InputUnresolvedCode' }, $true); . ([scriptblock]::Create($fd.Extent.Text))\n"
+                  "function Test-GuardAskRoom([double]$AheadSec = 0.2) { $true }\n"
+                  "$script:calls = 0; $script:mode = ''; $script:gone = $false\n"
+                  "function Get-PhysicalPath([string]$p) { $script:calls++; if ($script:mode -ceq 'first-end' -or ($script:mode -ceq 'parent-end' -and $script:calls -ge 2)) { throw \"GUARD_END the read window closed before the final path of $p\" }; throw 'access denied' }\n"
+                  "function Test-NothingAtName([string]$p) { $script:gone }\n"
+                  "$o = [ordered]@{}\n"
+                  "foreach ($c in @(@('first-end', $false), @('parent-end', $true), @('other', $false), @('other', $true))) { $script:calls = 0; $script:mode = $c[0]; $script:gone = $c[1]\n"
+                  "  $o[\"$($c[0])-$($c[1])\"] = Get-InputUnresolvedCode 'C:\\fixture\\spec.json' }\n"
+                  "$o | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(got, {"first-end-False": "GUARD_END", "parent-end-True": "GUARD_END", "other-False": "INPUT_UNREADABLE", "other-True": "INPUT_UNREADABLE"}, got)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("$target =$(try { Get-PhysicalPath $c.FullName } catch { if ([string]$_.Exception.Message -clike 'GUARD_END*') { throw }; $null })", text)
+
     def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
         """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read
         through, under the path as spelled: the shape check (Get-LegSpecRefusal, Get-ScalarLegShapeRefusal), the export budget read, the leg-id read, the plan read and the
