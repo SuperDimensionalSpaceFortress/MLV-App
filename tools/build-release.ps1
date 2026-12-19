@@ -203,7 +203,7 @@ public static class MLVBuildReleaseFinalPath {
                 if (!expired()) {
                     T r = work(expired);
                     result = r;
-                    if (System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
+                    if (DateTime.UtcNow >= deadlineUtc || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
                         result = null;
                         var disp = r as IDisposable;
                         if (disp != null) { try { disp.Dispose(); } catch {} }
