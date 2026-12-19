@@ -355,6 +355,8 @@ function Test-IfClauseCondition($If, $Node) {
 }
 # r5 (pass 6 A6): Get-ConstantTyped is memoized per AST node, so a caller that folds every node of a '+' chain stays linear.
 $script:constantTypedMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+# r20 (adversary pass A1 sibling): the nodes whose fold passed the depth bound (Get-ConstantTyped).
+$script:constantOverflowNodes = [System.Collections.Generic.HashSet[object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r5 (pass 7 A1): Get-LiteralTextSummary's per-node memo.
 $script:literalTextMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 # r11 (sol r10 pass 12 A5): each node's children (one walk per tree) and each node's literal fragment summary, memoized.
@@ -459,9 +461,21 @@ function Get-AstSnippet($Ast, [int]$Max = 160, [switch]$FirstLine) {
     return $out.ToString()
 }
 
+# r20 (adversary pass A2): the most characters of one reason. A file-wide reason (an engine value escape, a $PSDefaultParameterValues
+# route, a $PSScriptRoot rebinding) is copied into the finding of every call in the file, so a reason that grew with one source line
+# made n calls cost n times that line: n squared characters of JSON. Each source text a reason quotes is a bounded snippet
+# (Get-AstSnippet), each file-wide reason is bounded where it is kept, and each finding's reason is bounded where it is added.
+$script:reasonLengthLimit = 2048
+
+function Get-BoundedReason([string]$Reason) {
+    # $Reason, or its first $script:reasonLengthLimit characters and a note that it was cut. Reads only those characters.
+    if ($null -eq $script:reasonLengthLimit -or $Reason.Length -le $script:reasonLengthLimit) { return $Reason }
+    return $Reason.Substring(0, $script:reasonLengthLimit) + " ... (reason cut at $($script:reasonLengthLimit) characters)"
+}
+
 function Add-Violation([string]$Source, $Ast, [string]$Rule, [string]$Reason, [string]$Origin = '', [string]$Token = '') {
     $text = Get-AstSnippet $Ast 160
-    $record = [ordered]@{ source = $Source; line = $Ast.Extent.StartLineNumber; rule = $Rule; text = $text; reason = $Reason }
+    $record = [ordered]@{ source = $Source; line = $Ast.Extent.StartLineNumber; rule = $Rule; text = $text; reason = (Get-BoundedReason $Reason) }
     if ($script:bodyMode) { $record['token'] = if ($Token) { $Token } else { Get-ViolationToken $Ast }; $record['origin'] = $Origin }
     $violations.Add($record)
 }
@@ -686,11 +700,42 @@ function Get-ConstantTyped($Ast) {
     # '+' node of a chain, cost one fold per node instead of one per node per enclosing node. Callers only read the answer.
     if ($null -eq $Ast) { return $null }
     $memoized = $null
-    if ($script:constantTypedMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
+    if ($script:constantTypedMemo.TryGetValue($Ast, [ref]$memoized)) {
+        if ($null -eq $memoized -and $null -ne $script:constantOverflowNodes -and $script:constantOverflowNodes.Contains($Ast)) { $script:reduceDepthOverflow = $true }
+        return $memoized
+    }
     $script:scanCost.constantVisits++
-    $typed = Get-ConstantTypedUncached $Ast
+    # r20 (adversary pass A1 sibling): a '+' nested past the depth bound (`& ('' + '' + ... + 'Get-Date')`, 20000 parts) recursed until
+    # PowerShell ended the scan with CallDepthOverflow. Past $script:reduceDepthLimit it has no constant value (Test-ReduceDepthExceeded
+    # records the overflow). A fold that overflowed is memoized as no value and its node kept in $script:constantOverflowNodes, so a
+    # later read of it reports the overflow again and each node is folded once (a census that folds every '+' of the chain stays linear).
+    if (Test-ReduceDepthExceeded) { return $null }
+    $overflowBefore = $script:reduceDepthOverflow
+    $script:reduceDepthOverflow = $false
+    $script:reduceDepth++
+    try { $typed = Get-ConstantTypedUncached $Ast } finally { $script:reduceDepth-- }
+    $overflowed = [bool]$script:reduceDepthOverflow
+    $script:reduceDepthOverflow = [bool]$overflowBefore -or $overflowed
+    if ($overflowed -and $null -ne $script:constantOverflowNodes) { [void]$script:constantOverflowNodes.Add($Ast) }
     $script:constantTypedMemo[$Ast] = $typed
     return $typed
+}
+
+# r20 (adversary pass A1): the most nested folds (Get-ConstantTyped) and reductions (Get-ReducedTyped) one read may stack. A chain of
+# 20000 single assignments, or a '+' of 20000 parts, recursed one PowerShell call per link until the scan died with CallDepthOverflow
+# before its verdict. Past the bound a read has no value, $script:reduceDepthOverflow says why, and every caller that acts on a
+# reduction fails closed on it (Get-VerifiedReduction's $script:lastReduceOverflow, Test-EngineDriveOperand).
+$script:reduceDepthLimit = 512
+$script:reduceDepth = 0
+$script:reduceDepthOverflow = $false
+$script:lastReduceOverflow = $false
+
+function Test-ReduceDepthExceeded {
+    # True (and the overflow recorded) when one more nested fold or reduction would pass $script:reduceDepthLimit. A probe that loads
+    # these functions alone has no limit set, and then nothing is past it.
+    if ($null -eq $script:reduceDepthLimit -or [int]$script:reduceDepth -lt $script:reduceDepthLimit) { return $false }
+    $script:reduceDepthOverflow = $true
+    return $true
 }
 
 function Get-ConstantTypedUncached($Ast) {
@@ -1053,7 +1098,7 @@ function Get-ReceiverOrigin($Target, $Root) {
     # r9 (opus r8 B1, the unproven-binding class rule): Set-Variable / New-Variable / Remove-Variable / Clear-Variable / Get-Variable,
     # the variable: drive, a variable parameter and the session-state API bind the receiver by a route this origin cannot follow, so
     # the receiver is unproven, never 'literal'. The reason is kept for the separate unproven-binding finding Invoke-Scan reports.
-    $script:receiverRouteReason = Get-VariableRoute $Root $v.name
+    $script:receiverRouteReason = Get-BoundedReason (Get-VariableRoute $Root $v.name)
     if ($script:receiverRouteReason) { $origins += 'unproven-binding' }
     if ($origins.Count -eq 0) { return 'unbound' }
     # A receiver is fresh only if an assignment of a fresh object comes first, in a block that encloses the property
@@ -1726,14 +1771,14 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
                 $hasAliasRoute = $true
                 $leaf = Get-ProviderLeaf $Matches[1]
                 $target = if ($n.Operator -eq [System.Management.Automation.Language.TokenKind]::Equals) { Get-SingleConstant $n.Right } else { $null }
-                if ($null -eq $target) { $problems.Add("``$($left.Extent.Text) = ...`` with a target that is not a string constant") }
+                if ($null -eq $target) { $problems.Add("``$(Get-AstSnippet $left 160) = ...`` with a target that is not a string constant") }
                 else { & $addAlias $leaf $target }
             }
             elseif ($user -match '^(?i:function):(.*)$') {
                 $leaf = Get-ProviderLeaf $Matches[1]
                 $value = Get-UnwrappedOperand $n.Right -KeepArray
                 if ($value -is [System.Management.Automation.Language.VariableExpressionAst] -and $value.VariablePath.UserPath -match '^(?i:function):(.*)$') { & $addAlias $leaf (Get-ProviderLeaf $Matches[1]) }
-                elseif ($value -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $problems.Add("``$($left.Extent.Text) = ...`` with a body that is not a script block in the source") }
+                elseif ($value -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) { $problems.Add("``$(Get-AstSnippet $left 160) = ...`` with a body that is not a script block in the source") }
             }
             continue
         }
@@ -2585,7 +2630,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             $memberName = Get-MemberNameValue $n.Member
             if ($null -eq $memberName) {
                 # A member name the scan cannot fold may be any of them, on a receiver that may be the session itself.
-                if (Test-MemberReceiverMayBeSession $n $Root) { return "a member name the scan cannot read as a string constant ($($n.Member.Extent.Text)), on a receiver that may reach the session-state API" }
+                if (Test-MemberReceiverMayBeSession $n $Root) { return "a member name the scan cannot read as a string constant ($(Get-AstSnippet $n.Member 160)), on a receiver that may reach the session-state API" }
                 continue
             }
             # r9 adversary A3: $PSCmdlet.GetVariableValue(<name>) hands back a variable's value (the defaults dictionary itself) by a name.
@@ -3084,7 +3129,7 @@ function Get-FunctionAliasAttributes($Function) {
         foreach ($argument in @($attribute.PositionalArguments)) {
             foreach ($operand in @(Expand-Operands $argument)) {
                 $value = Get-ConstantString $operand
-                if ($null -eq $value) { $results.Add(@{ name = ''; problem = "an [Alias()] attribute whose name is not a string constant ($($operand.Extent.Text))" }) }
+                if ($null -eq $value) { $results.Add(@{ name = ''; problem = "an [Alias()] attribute whose name is not a string constant ($(Get-AstSnippet $operand 160))" }) }
                 else { $results.Add(@{ name = $value; problem = '' }) }
             }
         }
@@ -3804,6 +3849,15 @@ function Test-SingleBindingVariable($Root, [string]$Name) {
 }
 
 function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
+    # r20 (adversary pass A1): one nested reduction, held to $script:reduceDepthLimit. `$v0 = 'Get-Date'`, `$v<i> = $v<i-1>` for 20000
+    # links and `& $v20000` followed every link by recursion before any was memoized, and the scan died with CallDepthOverflow before its
+    # verdict. Past the bound the read has no value and $script:reduceDepthOverflow is set, so the caller fails closed.
+    if (Test-ReduceDepthExceeded) { return $null }
+    $script:reduceDepth++
+    try { return (Get-ReducedTypedAtDepth $Ast $Root $Visiting $Deferred) } finally { $script:reduceDepth-- }
+}
+
+function Get-ReducedTypedAtDepth($Ast, $Root, $Visiting, $Deferred) {
     # E1 reduce: Get-ConstantTyped plus single-assignment constant propagation -- a variable whose only binding is one plain '=' of a
     # reducible expression, followed transitively and cycle-safe. r1 adversary A3: a name is in $Visiting only while its own right-hand side
     # is being reduced, so a variable read twice ('function:Get-' + $leaf + $leaf) reduces both times. r1 adversary A5: the expensive
@@ -3849,10 +3903,15 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
             # one name, and Test-DeferredBindings walks the dependency graph once per tree, so no set of every ancestor is copied per link.
             if ($memo.TryGetValue($v.name, [ref]$entry)) {
                 if ($null -ne $entry.typed) { [void]$Deferred.Add($v.name) }
+                # r20 (adversary pass A1): a variable whose reduction passed the depth bound keeps that reason, so every later read of it
+                # fails closed too (a bare $null would read as a value built at run time, the declared limit).
+                if ($entry.overflow) { $script:reduceDepthOverflow = $true }
                 $result = $entry.typed
             }
             elseif ($Visiting.Add($v.name)) {
                 $deps = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                $overflowBefore = $script:reduceDepthOverflow
+                $script:reduceDepthOverflow = $false
                 try {
                     $assignments = @(Get-AssignmentsTo $Root $v.name)
                     if ($assignments.Count -eq 1 -and $assignments[0].Operator -eq [System.Management.Automation.Language.TokenKind]::Equals -and
@@ -3873,7 +3932,9 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
                         }
                     }
                 } finally { [void]$Visiting.Remove($v.name) }
-                $memo[$v.name] = @{ typed = $result; deps = $deps }
+                $overflowed = [bool]$script:reduceDepthOverflow
+                $script:reduceDepthOverflow = [bool]$overflowBefore -or $overflowed
+                $memo[$v.name] = @{ typed = $result; deps = $deps; overflow = $overflowed }
                 if ($null -ne $result) { [void]$Deferred.Add($v.name) }
             }
         }
@@ -3981,10 +4042,14 @@ function Test-DeferredBindings($Root, $Deferred) {
 
 function Get-VerifiedReduction($Ast, $Root) {
     # Get-ReducedTyped, then the single-binding proof of every variable it followed; $null when any of them is bound another way.
+    # r20 (adversary pass A1): $script:lastReduceOverflow says whether a $null answer is a read past the depth bound (the caller fails
+    # closed on it) rather than a value built at run time. It is set last, after the binding proof, which may reduce other operands.
     $deferred = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $script:reduceDepthOverflow = $false
     $reduced = Get-ReducedTyped $Ast $Root ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) $deferred
-    if ($null -eq $reduced) { return $null }
-    if (-not (Test-DeferredBindings $Root $deferred)) { return $null }
+    $overflowed = [bool]$script:reduceDepthOverflow
+    if ($null -ne $reduced -and -not (Test-DeferredBindings $Root $deferred)) { $reduced = $null }
+    $script:lastReduceOverflow = $overflowed
     return $reduced
 }
 
@@ -3994,7 +4059,10 @@ function Test-EngineDriveOperand($Ast, $Root) {
     if ($null -eq $Ast -or (Test-DataLiteralOperand $Ast)) { return $false }
     foreach ($operand in @(Expand-Operands $Ast)) {
         $deferred = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $script:reduceDepthOverflow = $false
         $reduced = Get-ReducedTyped $operand $Root ([System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) $deferred
+        # r20 (adversary pass A1 sibling): an operand read past the depth bound may be a path on any drive (fail closed).
+        if ($null -eq $reduced -and $script:reduceDepthOverflow) { return $true }
         if ($null -ne $reduced) {
             # Only a value on one of the drives needs the single-binding proof; any other value is no origin either way.
             if ($reduced.value -match $script:engineDrivePattern -and (Test-DeferredBindings $Root $deferred)) { return $true }
@@ -4018,8 +4086,8 @@ function Get-EngineOrigin($Node) {
     if ($Node -is [System.Management.Automation.Language.VariableExpressionAst]) {
         # r18 (sol r18 pass 2 A2): a splat hands its value to the command as an argument (`Write-Output @Host` emits the host), so a
         # splatted session root or function: / alias: read is the same origin as the plain read; any other splatted variable is not one.
-        if ($script:sessionRootVariables -icontains (Get-VariableName $Node).name) { return "the session root $($Node.Extent.Text)" }
-        if ($Node.VariablePath.UserPath -match '^(?i:function|alias):' -and -not (Test-AssignmentTargetNode $Node)) { return "the provider read $($Node.Extent.Text)" }
+        if ($script:sessionRootVariables -icontains (Get-VariableName $Node).name) { return "the session root $(Get-AstSnippet $Node 160)" }
+        if ($Node.VariablePath.UserPath -match '^(?i:function|alias):' -and -not (Test-AssignmentTargetNode $Node)) { return "the provider read $(Get-AstSnippet $Node 160)" }
         return ''
     }
     if ($Node -is [System.Management.Automation.Language.CommandAst]) {
@@ -4078,6 +4146,10 @@ function Get-EngineRuntimeSite($Node, $Root) {
         # r1 adversary A1 sibling: `& $c $p` whose command name reduces to a constant (`$c = 'Invoke-Expression'`) runs that command.
         if ($names.Count -eq 0 -and $Node.InvocationOperator -ne [System.Management.Automation.Language.TokenKind]::Unknown -and $Node.CommandElements.Count -gt 0) {
             $reducedName = Get-VerifiedReduction $Node.CommandElements[0] (Get-TreeTop $Node)
+            # r20 (adversary pass A1): a name read past the depth bound may be any command.
+            if ($null -eq $reducedName -and $script:lastReduceOverflow) {
+                return "runtime code (a command name the scan cannot reduce: its parts nest or chain deeper than $($script:reduceDepthLimit) reads)"
+            }
             if ($null -ne $reducedName -and $reducedName.kind -eq 'string') {
                 # r1 pass 2 A4: through the -Prefix values too, as a literal name is (Get-ResolvedCommandNames).
                 $script:prefixPeelOverflow = $false
@@ -4100,7 +4172,7 @@ function Get-EngineRuntimeSite($Node, $Root) {
             # be any command: it fails closed, as an unreadable item path built from literals does. A name that holds a variable or a
             # command is a run-time-built value, the scan's declared limit, and is unchanged.
             elseif ($null -eq $reducedName -and (Test-BuiltFromLiteralsOnly $Node.CommandElements[0])) {
-                return "runtime code (a command name built from literals the scan cannot read: $(($Node.CommandElements[0].Extent.Text -split "`n")[0]))"
+                return "runtime code (a command name built from literals the scan cannot read: $(Get-AstSnippet $Node.CommandElements[0] 160 -FirstLine))"
             }
         }
         # r17 (sol r17 pass 2 A1): a module's custom object (Import-Module / New-Module -AsCustomObject) carries the module's functions as
@@ -4182,13 +4254,13 @@ function Get-EngineRuntimeSite($Node, $Root) {
     if ($Node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]) {
         $memberName = Get-MemberNameValue $Node.Member
         # r2 (r1 pass 3 A7): a method called by a name the scan cannot read (`$code.$member()`) may be .Invoke or ::Create.
-        if ($null -eq $memberName) { return "runtime code (a method call $($Node.Member.Extent.Text)() by a name the scan cannot read)" }
+        if ($null -eq $memberName) { return "runtime code (a method call $(Get-AstSnippet $Node.Member 160)() by a name the scan cannot read)" }
         if ($Node.Static) {
             if ($Node.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
                 if ($memberName -ieq 'Create' -and (Get-TypeNameText $Node.Expression.TypeName) -match $script:engineScriptBlockTypePattern) { return "runtime code ([$((Get-TypeNameText $Node.Expression.TypeName))]::Create)" }
             }
             # A static ::Create on a type the scan cannot read (`$t = [scriptblock]; $t::Create($p)`) may be the script block factory.
-            elseif ($memberName -ieq 'Create') { return "runtime code ($($Node.Expression.Extent.Text)::Create on a type the scan cannot read)" }
+            elseif ($memberName -ieq 'Create') { return "runtime code ($(Get-AstSnippet $Node.Expression 160)::Create on a type the scan cannot read)" }
             return ''
         }
         if ($script:engineRuntimeMembers -icontains $memberName) { return "runtime code (.$memberName())" }
@@ -4241,7 +4313,7 @@ function Get-ModuleInertShape($Command, $Root) {
     foreach ($x in @($block.FindAll({ param($n) $true }, $true))) {
         if ($x -is [System.Management.Automation.Language.AssignmentStatementAst]) {
             foreach ($v in @((Get-AssignmentTarget $x.Left).FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) {
-                if (@('', 'local') -notcontains (Get-VariableName $v).scope.ToLowerInvariant()) { return "the & operator on it with a script block that assigns $($v.Extent.Text)" }
+                if (@('', 'local') -notcontains (Get-VariableName $v).scope.ToLowerInvariant()) { return "the & operator on it with a script block that assigns $(Get-AstSnippet $v 160)" }
             }
         }
         elseif ($x -is [System.Management.Automation.Language.DataStatementAst]) { return 'the & operator on it with a script block that holds a data section' }
@@ -4281,9 +4353,9 @@ function Get-ModuleInertShape($Command, $Root) {
             if (([string]$x.Value) -match $script:engineDrivePattern) { return 'the & operator on it with a script block that names a function:, alias: or variable: path' }
         }
         elseif ($x -is [System.Management.Automation.Language.VariableExpressionAst]) {
-            if ($x.VariablePath.UserPath -match '^(?i:function|alias|variable):') { return "the & operator on it with a script block that reads $($x.Extent.Text)" }
+            if ($x.VariablePath.UserPath -match '^(?i:function|alias|variable):') { return "the & operator on it with a script block that reads $(Get-AstSnippet $x 160)" }
             # r1 pass 2 A2: any scope-qualified variable (`foreach ($script:AttrCudaModulePath in ...)`, a read of $script:x) or a splat.
-            if (@('', 'local') -notcontains (Get-VariableName $x).scope.ToLowerInvariant()) { return "the & operator on it with a script block that names $($x.Extent.Text)" }
+            if (@('', 'local') -notcontains (Get-VariableName $x).scope.ToLowerInvariant()) { return "the & operator on it with a script block that names $(Get-AstSnippet $x 160)" }
             if ($x.Splatted) { return 'the & operator on it with a script block that splats' }
         }
         elseif ($x -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $x.Type.TypeName) -ieq 'ref') {
@@ -4484,7 +4556,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
                 $memberName = Get-MemberNameValue $chain.Member
                 # r2 pass 4 A10: a CALL of a data-named member (`$m.Definition()`, an exported script method) is not a data read.
                 if ($chain.Static -or $chain -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -or $null -eq $memberName -or
-                    $script:engineDataMembers -inotcontains $memberName) { return "the member $($chain.Member.Extent.Text)" }
+                    $script:engineDataMembers -inotcontains $memberName) { return "the member $(Get-AstSnippet $chain.Member 160)" }
                 if (-not ($chain.Parent -is [System.Management.Automation.Language.MemberExpressionAst] -and [object]::ReferenceEquals($chain.Parent.Expression, $chain))) { return '' }
             }
         }
@@ -4538,7 +4610,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
                 }
                 if ($i + 1 -eq $elements.Count - 1 -and $next -is [System.Management.Automation.Language.CommandAst] -and $inertTail -and
                     $next.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Unknown -and (Test-StockOutNull $next $Root)) { return '' }
-                return "a pipeline into $(($next.Extent.Text -split "`n")[0])"
+                return "a pipeline into $(Get-AstSnippet $next 160 -FirstLine)"
             }
             $node = $parent; continue
         }
@@ -4574,7 +4646,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
         if ($parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals($parent.Right, $node)) {
             # r1 pass 2 A1: an assignment used as a VALUE (`Write-Output ($null = Get-Command X)`, `if ($c = ...)`) hands the value on too.
             if ($parent.Parent -isnot [System.Management.Automation.Language.StatementBlockAst] -and $parent.Parent -isnot [System.Management.Automation.Language.NamedBlockAst]) {
-                return "an assignment used as a value ($(($parent.Parent.Extent.Text -split "`n")[0]))"
+                return "an assignment used as a value ($(Get-AstSnippet $parent.Parent 160 -FirstLine))"
             }
             $target = Get-AssignmentTarget $parent.Left
             if ($target -is [System.Management.Automation.Language.VariableExpressionAst] -and $target.VariablePath.UserPath -ieq 'null') { return '' }
@@ -4582,7 +4654,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
                 -not $target.Splatted -and @('', 'local') -contains (Get-VariableName $target).scope.ToLowerInvariant()) {
                 return (Get-EngineVariableShape $parent $target $Root)
             }
-            return "an assignment to $($parent.Left.Extent.Text)"
+            return "an assignment to $(Get-AstSnippet $parent.Left 160)"
         }
         if ($parent -is [System.Management.Automation.Language.CommandAst]) {
             $index = Get-ChildPosition $parent.CommandElements $node
@@ -4590,7 +4662,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
                 if ($Read -and $parent.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand) { return (Get-ModuleInertShape $parent $Root) }
                 return "the $($parent.InvocationOperator) operator on it"
             }
-            return "an argument of $(($parent.Extent.Text -split "`n")[0])"
+            return "an argument of $(Get-AstSnippet $parent 160 -FirstLine)"
         }
         if ($parent -is [System.Management.Automation.Language.CommandParameterAst]) { return "the argument of -$($parent.ParameterName)" }
         return "a $($parent.GetType().Name)"
@@ -4645,6 +4717,8 @@ function Get-EngineValueEscape($Root) {
             if ($shape) { $reason = "an engine value escapes its containment ($origin at line $($n.Extent.StartLineNumber) reaches $shape), so it may reach a module's session state"; break }
         }
     }
+    # r20 (adversary pass A2): kept bounded, since every receiver, route and call in the tree may quote it.
+    $reason = Get-BoundedReason $reason
     $script:engineEscapes[$Root] = $reason
     return $reason
 }
@@ -4656,23 +4730,38 @@ function Get-LiteralTextSummary($Ast) {
     # a command or a script block (a run-time-built value, the declared limit).
     $memoized = $null
     if ($script:literalTextMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
-    $summary = $null
-    $inner = Get-UnwrappedOperand $Ast
-    if ($inner -is [System.Management.Automation.Language.BinaryExpressionAst] -and $inner.Operator -eq [System.Management.Automation.Language.TokenKind]::Plus) {
-        $left = Get-LiteralTextSummary $inner.Left
-        $right = if ($null -ne $left) { Get-LiteralTextSummary $inner.Right } else { $null }
-        if ($null -ne $left -and $null -ne $right) { $summary = Join-LiteralTextSummary $left $right }
+    # r20 (adversary pass A1 sibling): an explicit post-order walk of the '+' nodes, not one PowerShell call per level: a '+' of 20000
+    # parts ended the scan with CallDepthOverflow. A frame is (node, children done); the summaries are the ones the recursion made.
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    $stack.Push(@($Ast, $false))
+    while ($stack.Count -gt 0) {
+        $frame = $stack.Pop()
+        $node = $frame[0]
+        if ($script:literalTextMemo.ContainsKey($node)) { continue }
+        $summary = $null
+        $inner = Get-UnwrappedOperand $node
+        if ($inner -is [System.Management.Automation.Language.BinaryExpressionAst] -and $inner.Operator -eq [System.Management.Automation.Language.TokenKind]::Plus) {
+            if (-not $frame[1]) {
+                $stack.Push(@($node, $true))
+                $stack.Push(@($inner.Right, $false))
+                $stack.Push(@($inner.Left, $false))
+                continue
+            }
+            $left = $script:literalTextMemo[$inner.Left]
+            $right = $script:literalTextMemo[$inner.Right]
+            if ($null -ne $left -and $null -ne $right) { $summary = Join-LiteralTextSummary $left $right }
+        }
+        else {
+            # r11 (sol r10 pass 12 A5): any other node is read by its constant value when it folds to one, else by its literal fragments in
+            # source order (Get-LiteralFragmentSummary: the same text the old walk joined, '' for a number), summarized per node from its
+            # children's summaries. The old walk of every node's whole subtree (and a literal-only test that walked it again) made n nested
+            # -f formats cost n(n+3)/2 node reads; each node is now read once.
+            $text = Get-ConstantString $node
+            $summary = if ($null -ne $text) { New-LiteralTextSummary $text } else { Get-LiteralFragmentSummary $node }
+        }
+        $script:literalTextMemo[$node] = $summary
     }
-    else {
-        # r11 (sol r10 pass 12 A5): any other node is read by its constant value when it folds to one, else by its literal fragments in
-        # source order (Get-LiteralFragmentSummary: the same text the old walk joined, '' for a number), summarized per node from its
-        # children's summaries. The old walk of every node's whole subtree (and a literal-only test that walked it again) made n nested
-        # -f formats cost n(n+3)/2 node reads; each node is now read once.
-        $text = Get-ConstantString $Ast
-        $summary = if ($null -ne $text) { New-LiteralTextSummary $text } else { Get-LiteralFragmentSummary $Ast }
-    }
-    $script:literalTextMemo[$Ast] = $summary
-    return $summary
+    return $script:literalTextMemo[$Ast]
 }
 
 function New-LiteralTextSummary([string]$Text) {
@@ -4718,24 +4807,45 @@ function Get-LiteralFragmentSummary($Ast) {
     # Memoized per node and built from the children's summaries, so every node of a tree is summarized once.
     $memoized = $null
     if ($script:fragmentSummaryMemo.TryGetValue($Ast, [ref]$memoized)) { return $memoized }
-    $script:scanCost.literalWork++
-    $summary = $null
-    if ($Ast -is [System.Management.Automation.Language.VariableExpressionAst]) {
-        if (@('true', 'false', 'null') -contains $Ast.VariablePath.UserPath.ToLowerInvariant()) { $summary = New-LiteralTextSummary '' }
-    }
-    elseif ($Ast -is [System.Management.Automation.Language.CommandAst] -or $Ast -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
-            $Ast -is [System.Management.Automation.Language.UsingExpressionAst]) { $summary = $null }
-    elseif ($Ast -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $summary = New-LiteralTextSummary ([string]$Ast.Value) }
-    else {
-        $summary = New-LiteralTextSummary ''
-        foreach ($child in (Get-AstChildren $Ast)) {
-            $part = Get-LiteralFragmentSummary $child
-            if ($null -eq $part) { $summary = $null; break }
-            $summary = Join-LiteralTextSummary $summary $part
+    # r20 (adversary pass A1 sibling): an explicit post-order walk, not one PowerShell call per level of nesting (a '+' of 20000 parts, or
+    # any expression nested that deep, ended the scan with CallDepthOverflow). A frame is (node, its children once expanded); a node is
+    # summarized when all its children are, from their memoized summaries, in source order.
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    $stack.Push(@($Ast, $null))
+    while ($stack.Count -gt 0) {
+        $frame = $stack.Peek()
+        $node = $frame[0]
+        if ($script:fragmentSummaryMemo.ContainsKey($node)) { [void]$stack.Pop(); continue }
+        $summary = $null
+        $leaf = $true
+        if ($node -is [System.Management.Automation.Language.VariableExpressionAst]) {
+            if (@('true', 'false', 'null') -contains $node.VariablePath.UserPath.ToLowerInvariant()) { $summary = New-LiteralTextSummary '' }
         }
+        elseif ($node -is [System.Management.Automation.Language.CommandAst] -or $node -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or
+                $node -is [System.Management.Automation.Language.UsingExpressionAst]) { $summary = $null }
+        elseif ($node -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $summary = New-LiteralTextSummary ([string]$node.Value) }
+        else { $leaf = $false }
+        if (-not $leaf -and $null -eq $frame[1]) {
+            # Get-AstChildren hands back its List whole (`return , $children`), so its elements are read from the List itself.
+            $frame[1] = (Get-AstChildren $node).ToArray()
+            for ($k = $frame[1].Count - 1; $k -ge 0; $k--) {
+                if (-not $script:fragmentSummaryMemo.ContainsKey($frame[1][$k])) { $stack.Push(@($frame[1][$k], $null)) }
+            }
+            continue
+        }
+        [void]$stack.Pop()
+        $script:scanCost.literalWork++
+        if (-not $leaf) {
+            $summary = New-LiteralTextSummary ''
+            foreach ($child in $frame[1]) {
+                $part = $script:fragmentSummaryMemo[$child]
+                if ($null -eq $part) { $summary = $null; break }
+                $summary = Join-LiteralTextSummary $summary $part
+            }
+        }
+        $script:fragmentSummaryMemo[$node] = $summary
     }
-    $script:fragmentSummaryMemo[$Ast] = $summary
-    return $summary
+    return $script:fragmentSummaryMemo[$Ast]
 }
 
 function Get-DefaultParameterValuesReference($Root) {
@@ -5576,7 +5686,7 @@ if ($SpliceSource.Count -eq 0) {
         $moduleDefaults = Get-DefaultParameterValuesReference $moduleAsts[$key]
         if ($null -ne $moduleDefaults) {
             $violations.Add([ordered]@{ source = $key; line = $moduleDefaults.Ast.Extent.StartLineNumber; rule = 'unproven-binding'; text = $key
-                                         reason = "the module refers to `$PSDefaultParameterValues or holds a route ($($moduleDefaults.Reason)), so a call that imports it binds the way the route says" })
+                                         reason = (Get-BoundedReason "the module refers to `$PSDefaultParameterValues or holds a route ($(Get-BoundedReason $moduleDefaults.Reason)), so a call that imports it binds the way the route says") })
         }
     }
 }
@@ -5587,7 +5697,7 @@ $splicedViolations = [System.Collections.Generic.List[object]]::new()
 
 function Add-SpliceFinding([string]$Source, [int]$Line, [string]$Function, [string]$Text, [string]$Reason, [string]$Token = 'splice') {
     # -Token 'unproven-binding' marks the r9 class: the module (or default) a call binds to cannot be proven statically.
-    $splicedViolations.Add([ordered]@{ source = $Source; module = ''; function = $Function; line = $Line; rule = 'splice'; token = $Token; origin = ''; text = $Text; reason = $Reason })
+    $splicedViolations.Add([ordered]@{ source = $Source; module = ''; function = $Function; line = $Line; rule = 'splice'; token = $Token; origin = ''; text = $Text; reason = (Get-BoundedReason $Reason) })
 }
 
 function Get-PsScriptRootRebinding($Root) {
@@ -5839,13 +5949,14 @@ function Get-SpliceCallSites([string]$Path) {
         }
         if ($null -ne $best) {
             $replacedText = Get-AstSnippet $best.candidate.Ast 120
-            $importedReplacement = "an alias or function a -ModulePath module defines ($($best.key)) replaces a command the scan evaluates ($replacedText)"
+            $importedReplacement = Get-BoundedReason "an alias or function a -ModulePath module defines ($($best.key)) replaces a command the scan evaluates ($replacedText)"
         }
         $script:moduleReplacementMemo[$replacementKey] = $importedReplacement
     }
-    $rootRebinding = Get-PsScriptRootRebinding $ast
+    # r20 (adversary pass A2): both are copied into every call's reason below, so each is bounded once here.
+    $rootRebinding = Get-BoundedReason (Get-PsScriptRootRebinding $ast)
     $defaults = Get-DefaultParameterValuesReference $ast
-    $defaultsReference = if ($null -ne $defaults) { $defaults.Reason } else { '' }
+    $defaultsReference = if ($null -ne $defaults) { Get-BoundedReason $defaults.Reason } else { '' }
     # Command names are case-insensitive and a module-qualified name (<Module>\Get-AttrCudaEmbeddedFunctionSource)
     # resolves to the same command: compare the part after the last backslash, ignoring case.
     $extractorCalls = $ast.FindAll({
@@ -5889,6 +6000,8 @@ function Get-SpliceCallSites([string]$Path) {
         $element = $unnamed.CommandElements[0]
         $reducedName = Get-VerifiedReduction $element (Get-TreeTop $unnamed)
         $why = ''
+        # r20 (adversary pass A1 sibling): a name read past the depth bound may be the extractor.
+        if ($null -eq $reducedName -and $script:lastReduceOverflow) { $why = "its command name nests or chains deeper than $($script:reduceDepthLimit) reads, so it may be the extractor" }
         if ($null -ne $reducedName -and $reducedName.kind -eq 'string') {
             $script:prefixPeelOverflow = $false
             $runsAs = @(Resolve-NameThroughContext $unnamed $reducedName.value)

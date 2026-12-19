@@ -6154,10 +6154,13 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return f"$v0 = '{first}'\n" + "".join(f"$v{i} = $v{i - 1}\n" for i in range(1, links + 1))
 
         plus = "& (" + " + ".join(["''"] * n) + " + 'Get-Date')\n"
+        s2 = "function Probe { 7 }\nfunction Take { param($b) $b }\n"
         rows = {
             "verbatim": (chain("Get-Date", n) + f"& $v{n}\n", ["unproven-binding"]),
             "iex": (chain("Invoke-Expression", n) + f"& $v{n} 'Write-Output 7'\n", ["unproven-binding"]),
-            "drive": (chain("function:Probe", n) + f"Set-Item -LiteralPath $v{n} -Value {{ 8 }}\n", ["unproven-binding"]),
+            # The write replaces Probe before the S2 read, so the read may hand out another block: a write the scan cannot read is one.
+            "drive": (s2 + chain("function:Probe", n) + f"Set-Item -LiteralPath $v{n} -Value {{ 8 }}\n$leaked = Take ${{function:Probe}}\n",
+                      ["unproven-binding"]),
             "extractor": (chain("Get-AttrCudaEmbeddedFunctionSource", n) + f"$x = & $v{n} -Name 'Probe'\n", ["unproven-binding"]),
             "plus": (plus, ["unproven-binding"]),
             "control": (chain("Get-Date", 100) + "& $v100\n", []),
