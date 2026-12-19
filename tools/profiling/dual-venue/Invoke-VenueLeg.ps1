@@ -102,6 +102,19 @@ foreach ($seam in 'ConsentPath', 'VenueTablePath', 'RepoRoot', 'WorkDir', 'UmRun
         throw "DVE_TEST_SEAM_IN_PRODUCTION -$seam is a test-only override and is refused without -OfflineTestMode: consent and the venue table are read only from the committed tracked files"
     }
 }
+# VENUE-CHAIN-ENUM-CASE-PARITY-1: ValidateSet binds -Venue Ultra-Magnus and -Backend CPU but keeps that spelling, which went verbatim into the receipt (venue.declared, the
+# job stem, the sheet names) where every reader compares ordinally. Each is the set member its binder matched (the same -eq), once, before any read of it. Plain foreach and plain
+# assignment only: no cmdlet (Get-Variable / Set-Variable / Select-Object), which a caller's $PSDefaultParameterValues reaches (r1 adversary A1, A2: Scope=1 read or wrote the caller's variables).
+if ($Venue) {
+    $canonVenue = $null; foreach ($m in @('bachelor', 'ultra-magnus')) { if ($m -eq $Venue) { $canonVenue = $m; break } }
+    if ($null -eq $canonVenue) { throw "DVE_USAGE -Venue '$Venue' is not one of bachelor, ultra-magnus" }
+    $Venue = $canonVenue
+}
+if ($Backend) {
+    $canonBackend = $null; foreach ($m in @('cuda', 'cpu')) { if ($m -eq $Backend) { $canonBackend = $m; break } }
+    if ($null -eq $canonBackend) { throw "DVE_USAGE -Backend '$Backend' is not one of cuda, cpu" }
+    $Backend = $canonBackend
+}
 if ($OfflineTestMode) {
     if (-not $PSBoundParameters.ContainsKey('UmRunScript')) { throw 'DVE_OFFLINE_TEST_REQUIRES_STUB_UMRUN offline test mode needs an explicit -UmRunScript stub; the real um-run.ps1 is never a default here' }
     $realUmRun = [IO.Path]::GetFullPath((Join-Path $here '..\um-run.ps1'))
@@ -183,7 +196,9 @@ if ($null -ne $setPlan) {
         if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) { $childArgs += @('-SheetCopyDir', $SheetCopyDir) }
         if ($OfflineTestMode) { $childArgs += '-OfflineTestMode' }
         foreach ($seam in 'ConsentPath', 'VenueTablePath', 'RepoRoot', 'WorkDir', 'UmRunScript', 'GeneratorScript') {
-            if ($PSBoundParameters.ContainsKey($seam)) { $childArgs += @("-$seam", [string](Get-Variable -Name $seam -ValueOnly)) }
+            # VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary A1 sibling): the value is read by name in THIS scope, never by Get-Variable (a caller's 'Get-Variable:Scope' default read its own)
+            $seamValue = switch -CaseSensitive ($seam) { 'ConsentPath' { $ConsentPath } 'VenueTablePath' { $VenueTablePath } 'RepoRoot' { $RepoRoot } 'WorkDir' { $WorkDir } 'UmRunScript' { $UmRunScript } 'GeneratorScript' { $GeneratorScript } }
+            if ($PSBoundParameters.ContainsKey($seam)) { $childArgs += @("-$seam", [string]$seamValue) }
         }
         # r7 (adversary r7 A2): a child that refuses (DVE_LEG_SPEC_CHANGED) exits non-zero BY DESIGN and its refusal is a row, so this walk must not inherit a caller's
         # $PSNativeCommandUseErrorActionPreference = $true (with the Stop preference above it would turn that exit into a terminating error and end the walk before the typed row and the summary)

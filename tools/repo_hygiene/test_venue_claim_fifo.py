@@ -154,6 +154,55 @@ class VenueClaimFifoTests(unittest.TestCase):
             return []
         return [l.split()[2] for l in self.leg_log.read_text(encoding="utf-8").splitlines() if l.startswith("START ")]
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-ENUM-CASE-PARITY-1 (adversary-a73430b2.json A9, DISTINGUISHED)
+    def test_enum_case_a9_an_uppercase_venue_never_reads_or_breaks_a_live_lowercase_claim(self) -> None:
+        """A9 (VenueChain.psm1:134, a source trace) said -Venue BACHELOR reads a live 'bachelor' claim past its 30 s grace as unreadable, so STALE, and breaks it. It does
+        not: Get-VenueClaimPath accepts only the canonical lower-case name (since 596c6d41e), so every claim/ticket entry point refuses BACHELOR before any read, and the
+        live claim keeps its bytes. Pinned here, with the fail-closed half: a claim whose venue field names ANOTHER venue never reads as this venue's LIVE claim."""
+        out = self.ps("""
+$c = Request-VenueClaim -Venue bachelor -RunDir 'run-A' -ClaimDir $d
+$p = Get-VenueClaimPath -Venue bachelor -ClaimDir $d
+[IO.File]::SetLastWriteTimeUtc($p, [DateTime]::UtcNow.AddSeconds(-31))
+$before = [IO.File]::ReadAllText($p)
+$refusals = @(foreach ($v in 'BACHELOR', 'Bachelor', "bach$([char]0xAD)elor") {
+    foreach ($op in 'get', 'request', 'ticket', 'path') {
+        try {
+            switch ($op) {
+                'get' { [void](Get-VenueClaim -Venue $v -ClaimDir $d) }
+                'request' { [void](Request-VenueClaim -Venue $v -RunDir 'run-B' -ClaimDir $d) }
+                'ticket' { [void](New-VenueTicket -Venue $v -RunDir 'run-B' -ClaimDir $d) }
+                'path' { [void](Get-VenueClaimPath -Venue $v -ClaimDir $d) }
+            }
+            "$op=ACCEPTED"
+        } catch { "$op=$(if ($_.Exception.Message -clike 'VENUE_CLAIM_USAGE*') { 'REFUSED' } else { $_.Exception.Message })" }
+    }
+})
+$live = Get-VenueClaim -Venue bachelor -ClaimDir $d
+$after = [IO.File]::ReadAllText($p)
+# fail-closed: a claim file under bachelor's name whose venue field is another venue's is never bachelor's LIVE claim (past the writer's grace it is unreadable)
+$foreign = ($before | ConvertFrom-Json); $foreign.venue = 'ultra-magnus'
+[IO.File]::WriteAllText($p, ($foreign | ConvertTo-Json -Compress)); [IO.File]::SetLastWriteTimeUtc($p, [DateTime]::UtcNow.AddSeconds(-31))
+$f = Get-VenueClaim -Venue bachelor -ClaimDir $d
+[ordered]@{ granted = $c.granted; refusals = @($refusals | Select-Object -Unique); state = $live.state; same = ($before -ceq $after); nonce = ($live.claim.nonce -ceq $c.claim.nonce)
+    tickets = @(Get-ChildItem -LiteralPath $d -Directory -ErrorAction SilentlyContinue | ForEach-Object Name); foreignState = $f.state; foreignReason = $f.reason } | ConvertTo-Json -Compress
+""")
+        self.assertTrue(out["granted"], out)
+        self.assertEqual(out["refusals"], ["get=REFUSED", "request=REFUSED", "ticket=REFUSED", "path=REFUSED"], out)
+        self.assertEqual((out["state"], out["same"], out["nonce"]), ("LIVE", True, True), "the live lower-case claim was read as stale or broken: " + json.dumps(out))
+        self.assertEqual(out["tickets"], [], "a refused spelling made a ticket folder")
+        self.assertEqual((out["foreignState"], out["foreignReason"]), ("STALE", "unreadable"), out)
+
+    def test_enum_case_r1_a5_a_venue_name_with_a_final_lf_is_no_venue_name(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary-4f4617ec.json A5): the claim path's '^...$' also matched before a final LF, so 'bachelor' + LF passed and named
+        'bachelor<LF>.claim.json', not bachelor's claim. RED on fork/master 8c6e586b (path=ACCEPTED). Every claim, ticket and ledger path goes through Get-VenueClaimPath."""
+        out = self.ps("""
+$r = @(foreach ($v in "bachelor`n", "ultra-magnus`n", "bachelor`r`n") { try { [void](Get-VenueClaimPath -Venue $v -ClaimDir $d); 'ACCEPTED' } catch { $(if ($_.Exception.Message -clike 'VENUE_CLAIM_USAGE*') { 'REFUSED' } else { $_.Exception.Message }) } })
+$ok = Get-VenueClaimPath -Venue bachelor -ClaimDir $d
+[ordered]@{ r = $r; leaf = [IO.Path]::GetFileName($ok) } | ConvertTo-Json -Compress
+""")
+        self.assertEqual(out["r"], ["REFUSED", "REFUSED", "REFUSED"], out)
+        self.assertEqual(out["leaf"], "bachelor.claim.json", out)
+
     # ---------------------------------------------------------------- (a) first come, first served
     A_FIRST = """
 $A = New-VenueTicket -Venue bachelor -RunDir 'run-A' -ClaimDir $d

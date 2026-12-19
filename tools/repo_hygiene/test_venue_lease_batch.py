@@ -4226,6 +4226,23 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         return self.write_plan([self.item(self.specs[0], "A", a, "cpu"), self.item(self.specs[1], "A", a, "cpu"),
                                 self.item(self.specs[0], "B", b, "cuda"), self.item(self.specs[1], "B", b, "cuda")])
 
+    def test_enum_case_parity_scalar_venue_and_backend_bind_as_the_canonical_word(self) -> None:
+        """VENUE-CHAIN-ENUM-CASE-PARITY-1 (adversary-440b2b0e.json A11 sibling Invoke-VenueLeaseBatch.ps1, 03df3007 A10): ValidateSet('bachelor') binds -Venue BACHELOR and
+        ValidateSet('cuda', 'cpu') binds -Backend CPU, keeping the caller's spelling. RED on fork/master 8c6e586b: the caps probe ran, then Get-VenueClaimPath (canonical
+        lower-case names only) threw an untyped VENUE_CLAIM_USAGE (exit 1, no leg), and CPU reached the leg verbatim. Each is now the set member it bound to."""
+        for n, (venue, backend) in enumerate((("BACHELOR", "CPU"), ("Bachelor", "Cuda"))):
+            with self.subTest(venue=venue, backend=backend):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                self._stage_case()
+                args, e = self.batch_cmd(self.specs[:1], "-Venue", venue, "-Backend", backend, FAKE_LEG_ARGS=str(self.leg_args))
+                args[args.index("-LegScript") + 1] = str(self.tmp / "fake-leg-args.ps1")
+                r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("VENUE_CLAIM_USAGE", r.stdout + r.stderr)
+                self.assertEqual([(c["leaf"], c["backend"]) for c in self.leg_calls()], [("fx-a", backend.lower())], r.stdout + r.stderr)
+                self.assertTrue(any("BATCH_RUN_START venue=bachelor " in l for l in r.stdout.splitlines()), r.stdout)
+                self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).
         r = self.run_plan(self.ab_block_plan(), "-PlanOrder", "Interleave")

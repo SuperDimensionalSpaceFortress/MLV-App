@@ -369,6 +369,17 @@ if (2 * $LivenessRenewSec -gt $LivenessWindowSec) { Stop-Usage "-LivenessRenewSe
 $legPlanMode = ($PSCmdlet.ParameterSetName -ceq 'Plan')
 # -PlanOrder binds case-insensitively; every later test of it is case-sensitive, so name the canonical spelling once (sol r3 A1)
 $PlanOrder = @('AsGiven', 'Interleave', 'ThermalSpread') | Where-Object { $_ -ieq $PlanOrder } | Select-Object -First 1
+# VENUE-CHAIN-ENUM-CASE-PARITY-1: -Venue and -Backend bind the same way and kept the caller's spelling: -Venue BACHELOR ran the caps probe, then Get-VenueClaimPath (lower-case
+# names only) threw an untyped VENUE_CLAIM_USAGE, and -Backend CPU reached the leg as CPU. Each is the set member its binder matched (the same -eq), once, before any read of it.
+# A plain foreach, never a pipeline (a caller's $PSDefaultParameterValues reaches Select-Object; #1118 r3)
+$canonVenue = $null; foreach ($cv in @('bachelor')) { if ($cv -eq $Venue) { $canonVenue = $cv; break } }
+if ($null -eq $canonVenue) { Stop-Usage "BAD_VENUE -Venue '$Venue' is not one of bachelor" }
+$Venue = $canonVenue
+if ($Backend) {
+    $canonBackend = $null; foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $Backend) { $canonBackend = $cb; break } }
+    if ($null -eq $canonBackend) { Stop-Usage "BAD_BACKEND -Backend '$Backend' is not one of cuda, cpu" }
+    $Backend = $canonBackend
+}
 $HeatFrom = @($HeatFrom | Where-Object { $_ })
 # r3 pass 2 A5: a path Test-Path cannot probe (a NUL in it) is not an existing path, never a throw
 $HeatFrom = @($HeatFrom | ForEach-Object { $p = $_; $isPath = $(try { [bool](Test-Path -LiteralPath $p) } catch { $false }); if ($isPath) { $p } else { $p -split ',' | ForEach-Object { $_.Trim() } } } | Where-Object { $_ })
