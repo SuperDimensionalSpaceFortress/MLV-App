@@ -133,8 +133,11 @@ param(
 $ErrorActionPreference = 'Stop'
 # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9): ValidateSet matches any case and keeps the caller's spelling, while every later check is ordinal (-ceq 'Stop', the
 # claim and ticket readers' `venue -cne $Venue`). So each accepted spelling becomes the canonical word here, once, before anything reads it.
-$OnUnknown = $(if ([string]::Equals($OnUnknown, 'Continue', [StringComparison]::OrdinalIgnoreCase)) { 'Continue' } else { 'Stop' })
-$Venue = $(if ([string]::Equals($Venue, 'ultra-magnus', [StringComparison]::OrdinalIgnoreCase)) { 'ultra-magnus' } else { 'bachelor' })
+# r9 (adversary pass 15 A1): ValidateSet admits a spelling by the INVARIANT culture's ignore-case compare, which ignores characters such as U+00AD (soft hyphen), so an
+# ordinal compare here sent 'ultra-<U+00AD>magnus' to bachelor and 'Conti<U+00AD>nue' to Stop. The word is chosen by that same compare, so the member ValidateSet matched is
+# the member kept.
+$OnUnknown = $(if ([cultureinfo]::InvariantCulture.CompareInfo.Compare([string]$OnUnknown, 'Continue', [Globalization.CompareOptions]::IgnoreCase) -eq 0) { 'Continue' } else { 'Stop' })
+$Venue = $(if ([cultureinfo]::InvariantCulture.CompareInfo.Compare([string]$Venue, 'ultra-magnus', [Globalization.CompareOptions]::IgnoreCase) -eq 0) { 'ultra-magnus' } else { 'bachelor' })
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.

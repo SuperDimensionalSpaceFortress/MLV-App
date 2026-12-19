@@ -1358,6 +1358,41 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("if ($sBound -lt 30.0 -or [bool]$sRead.deadlineCut) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'", text)
         self.assertIn("if ($gBound -lt 30.0 -or [bool]$og.deadlineCut -or", text)
 
+    def test_r9_p15_a1_property_the_canonical_word_is_the_one_validateset_matched(self) -> None:
+        """r9 (adversary pass 15 A1, blocker): ValidateSet admits a spelling by the invariant culture's ignore-case compare, which IGNORES U+00AD (soft hyphen) and similar
+        characters, while the r8 canonicalization compared ordinally: 'ultra-<U+00AD>magnus' ran as bachelor, 'Conti<U+00AD>nue' as Stop, and the baseline's
+        'ba<U+00AD>chelor' as ultra-magnus. Differential property test against an exact oracle, PowerShell's OWN ValidateSet: for generated spellings (every case
+        variant pattern plus U+00AD or U+200B inserted at every position) that a one-member ValidateSet admits, the runner's and the baseline's canonicalization lines
+        must yield that member."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        base = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        lines = [l for l in chain.splitlines() if l.startswith("$OnUnknown = $(if (") or l.startswith("$Venue = $(if (")]
+        blines = [l for l in base.splitlines() if l.startswith("$Venue = $(if (")]
+        self.assertEqual((len(lines), len(blines)), (2, 1), "canonicalization lines moved")
+        sim = self.case / "p15a1.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "function Test-Member([string]$Word, [string]$Member) { $sb = [scriptblock]::Create(\"param([ValidateSet('$Member')][string]`$X) `$true\"); try { [bool](& $sb -X $Word) } catch { $false } }\n"
+            "function Get-Spellings([string]$W) {\n"
+            "  $out = [Collections.Generic.List[string]]::new(); $out.Add($W); $out.Add($W.ToUpperInvariant()); $out.Add(($W.ToCharArray() | ForEach-Object -Begin { $i = 0 } -Process { $i++; if ($i % 2) { [string]$_ } else { ([string]$_).ToUpperInvariant() } }) -join '')\n"
+            "  foreach ($ch in [char]0x00AD, [char]0x200B) { for ($k = 0; $k -le $W.Length; $k++) { $out.Add($W.Insert($k, [string]$ch)) } }\n"
+            "  $out }\n"
+            "$n = 0; $bad = 0\n"
+            "foreach ($case in @(@('ultra-magnus', 'bachelor', 'chain'), @('bachelor', 'ultra-magnus', 'chain'), @('bachelor', 'ultra-magnus', 'base'), @('ultra-magnus', 'bachelor', 'base'), @('Continue', 'Stop', 'unk'), @('Stop', 'Continue', 'unk'))) {\n"
+            "  foreach ($s in (Get-Spellings $case[0])) {\n"
+            "    $want = $(if (Test-Member $s $case[0]) { $case[0] } elseif (Test-Member $s $case[1]) { $case[1] } else { '' }); if (-not $want) { continue }\n"
+            "    $n++; $Venue = $s; $OnUnknown = $s\n"
+            "    if ($case[2] -eq 'unk') { " + lines[0] + " ; $got = $OnUnknown } elseif ($case[2] -eq 'chain') { " + lines[1] + " ; $got = $Venue } else { " + blines[0] + " ; $got = $Venue }\n"
+            "    if ($got -cne $want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH kind=$($case[2]) input=$([string]::Join(',', ($s.ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }))) got=$got want=$want\") } }\n"
+            "  } }\n"
+            "\"points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", "old (ordinal): 'ultra-<U+00AD>magnus' -> bachelor\n" + r.stdout)
+        self.assertGreater(int(m.group(1)), 100, r.stdout)
+
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
         FileShare.Read during the probe made the second open fail and threw the observed verdict away. The handle is now held across the probe, as the base's redirect held it."""

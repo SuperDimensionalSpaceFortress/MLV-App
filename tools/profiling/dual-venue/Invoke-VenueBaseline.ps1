@@ -80,7 +80,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9 sibling): ValidateSet matches any case and keeps the caller's spelling; the chain call, the claim status read and the
 # ordinal receipt venue check below want the canonical word, so it is fixed here once
-$Venue = $(if ([string]::Equals($Venue, 'bachelor', [StringComparison]::OrdinalIgnoreCase)) { 'bachelor' } else { 'ultra-magnus' })
+# r9 (adversary pass 15 A1 sibling): chosen by ValidateSet's own compare (invariant culture, ignore case: U+00AD is ignorable), never an ordinal one
+$Venue = $(if ([cultureinfo]::InvariantCulture.CompareInfo.Compare([string]$Venue, 'bachelor', [Globalization.CompareOptions]::IgnoreCase) -eq 0) { 'bachelor' } else { 'ultra-magnus' })
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
