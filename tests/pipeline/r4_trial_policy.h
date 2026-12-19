@@ -4,9 +4,13 @@
 #ifndef MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 #define MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <thread>
 #include <vector>
 
 namespace r4policy
@@ -68,47 +72,78 @@ inline bool admissibleClean( bool ok, double ms )
     return ok && finite( ms );
 }
 
+// The end of the previous visit's reader call, when no work of the caller's own ran since (LiveR4Ops invalidates it in
+// startCache() and knownBad()). The next visit's clock starts there, not at its own plant(), so everything between two
+// consecutive calls (the previous visit's read-back and classification, this visit's plant) is charged to the later
+// visit and none of it runs untimed. Sol pass-8 A4 on f39771c6 (r5): with the clock starting at the visit's own plant(),
+// whatever ran between two calls passed while a worker's hold kept running, so a visit that waited out the hold read
+// shorter than the call itself took, by the probe's cost (a base of 241.7000100 ms read 241.6999894 against 241.7).
+struct VisitChain
+{
+    bool valid = false;
+    double endMs = 0.0;
+    void invalidate() { valid = false; }
+};
+
 // One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel, call() is the reader, read() reads the
-// reader's state back; now() is a clock in ms (steady_clock live, a fake one in the sweep). Adversary pass-5 A1 on
-// 6f72c6e5: the clock starts BEFORE plant(), so whatever plant() costs is on the clock; with the clock after plant() a
-// wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only the 3 ms known-bad
-// shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain stores and loads
-// on the foreground thread), so they neither add a wait the reader would not make nor absorb one between visits.
+// reader's state back and classifies the output; now() is a clock in ms (steady_clock live, a fake one in the sweep).
+// Adversary pass-5 A1 on 6f72c6e5: the clock starts BEFORE plant(), so whatever plant() costs is on the clock; with the
+// clock after plant() a wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only
+// the 3 ms known-bad shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain
+// stores and loads on the foreground thread), so they neither add a wait the reader would not make nor absorb one
+// between visits. With a chain the clock starts at the previous call's end instead (see VisitChain), so the reading is
+// never below the reader's own call: measured = (previous read-back + this plant) + this call >= this call, exactly,
+// for every worker schedule. read() runs after the clock stops and is charged to the next chained visit.
+template <typename Now, typename Plant, typename Call, typename Read>
+double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read )
+{
+    const double start = chain != nullptr && chain->valid ? chain->endMs : now();
+    plant();
+    call();
+    const double end = now();
+    if( chain != nullptr )
+    {
+        chain->valid = true;
+        chain->endMs = end;
+    }
+    read();
+    return end - start;
+}
+
 template <typename Now, typename Plant, typename Call, typename Read>
 double timedVisit( Now now, Plant plant, Call call, Read read )
 {
-    const double start = now();
-    plant();
-    call();
-    const double ms = now() - start;
-    read();
-    return ms;
+    return timedVisit( now, static_cast<VisitChain *>( nullptr ), plant, call, read );
 }
 
 // Whether a visit returned a picture, the probe LiveR4Ops::visit uses: plant() runs inside the timer before the reader's
-// call, classify() after the timer stops. Adversary pass-7 A1 on ff5d5d47: what classify() reads runs untimed before the
-// next visit, and a worker holding the cache lock can drain there, so wordsRead is work the bound never sees. A full scan
-// of a zeroed 1920x1080 RGB output (about 1 ms) let a damaged visit the base timed at 755.10 ms read 754.10 ms against
-// 754.90 ms. So the probe works on kWords canary words spread evenly over the output, whatever its size: plant() writes
-// canary(i) at each position, and every path of the reader for a frame inside the clip overwrites the whole output
+// call, classify() right after the call, and what it costs is charged to the next chained visit (r4policy::VisitChain).
+// Adversary pass-7 A1 on ff5d5d47: a scan of the whole output on every visit is work the bound never sees when it runs
+// untimed between two visits, so plant() writes kWords canary words spread evenly over the output, whatever its size:
+// canary(i) at position(i), never 0. Every path of the reader for a frame inside the clip overwrites the whole output
 // (getMlvRawFrameDebayeredChecked in src/mlv/video_mlv.c: the known-bad shortcut and each failed decode or allocation
 // memset it to 0, each picture is a memcpy of a full frame). After the call:
-//   every canary word reads 0                          -> zeroed (a no-picture path);
-//   some word reads neither 0 nor its canary           -> a picture;
+//   some sampled word reads neither 0 nor its canary   -> a picture;
+//   every sampled word reads 0                         -> a zero-fill, or a picture whose sampled words happen to be 0:
+//                                                         the whole output is then scanned, once, and a single non-zero
+//                                                         word makes it a picture (Sol pass-8 A3 on f39771c6: a decoded
+//                                                         frame with word 1 = 7 and every sampled word 0 read as zeroed,
+//                                                         and the surviving sentinel then mislabelled the cache copy as
+//                                                         a known-bad shortcut); no non-zero word at all is zeroed;
 //   anything else (the canaries survived: no write)    -> neither.
-// The residual is a picture whose kWords sampled words are all 0 or equal to their canary: it reads as no picture,
-// which refuses a row that expected a good frame (GoodFrameNoPicture) and never passes one; an all-zero picture is the
-// same class (pass-7 advisory A4). The bookkeeping after the timer is then O(kWords), the same order as the base's own
-// clock read and loop step.
+// The one residual is an all-zero picture, which no read of the output can tell from the shortcut's zero-fill (pass-7
+// advisory A4): it reads as zeroed, which refuses a row that expected a good frame and never passes one.
+// The full scan runs only on a zero-fill (every sampled word 0), costs about 1 ms per 6.2M-word frame, and sits between
+// two calls, where r4policy::VisitChain charges it to the next visit: no work of the probe runs untimed.
 struct PictureProbe
 {
     static constexpr size_t kWords = 64;
     size_t wordsPlanted = 0;   // words plant() wrote (inside the timer)
-    size_t wordsRead = 0;      // words classify() read (after the timer, before the next visit)
+    size_t wordsRead = 0;      // words classify() read (charged to the next chained visit)
     bool picture = false;      // the call wrote a picture
     bool zeroed = false;       // the call zeroed the output (every no-picture path of the reader)
     static size_t words( size_t n ) { return n < kWords ? n : kWords; }
-    // Canary i's word: evenly spread over [0, n), first and last word included; distinct and increasing for n > kWords.
+    // Canary i's position: evenly spread over [0, n), first and last word included; distinct and increasing for n > kWords.
     static size_t position( size_t i, size_t n )
     {
         return n <= kWords ? i : (size_t)( (unsigned long long)i * (unsigned long long)( n - 1 ) / ( kWords - 1 ) );
@@ -123,6 +158,7 @@ struct PictureProbe
     {
         wordsRead = words( n );
         picture = false;
+        zeroed = false;
         size_t zeros = 0;
         for( size_t i = 0; i < wordsRead; ++i )
         {
@@ -132,14 +168,71 @@ struct PictureProbe
             else if( v != canary( i ) )
                 picture = true;
         }
-        zeroed = wordsRead > 0 && zeros == wordsRead;
+        if( picture || wordsRead == 0 || zeros != wordsRead ) return;
+        // Every sampled word is 0: a zero-fill, or a picture that is 0 at its samples. One pass over the output settles it.
+        for( size_t i = 0; i < n; ++i )
+        {
+            ++wordsRead;
+            if( buf[i] != 0 )
+            {
+                picture = true;
+                return;
+            }
+        }
+        zeroed = true;
     }
 };
 
+// Whether a visit went through while another thread held a lock for the whole visit (the reader's known-bad shortcut takes
+// no cache lock, so a visit to a known-bad frame must return while a worker's hold is still in force). lock() and unlock()
+// are the holder thread's; visit() runs on the caller. The hold ends when the visit has returned or after capMs, whichever
+// is first, so it never depends on how long the visit took: a visit descheduled for 40 ms past any fixed hold time still
+// returns inside the hold (Sol pass-8 A1 on f39771c6: a fixed 400 ms hold let a healthy visit started 380 ms in and
+// preempted for 40 ms read as a release), while a visit that waits for the lock, charged or hidden, returns only at the
+// cap and reads as released. True: the visit returned while the hold was in force.
+template <typename Lock, typename Unlock, typename Visit>
+bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
+{
+    std::atomic<bool> held( false ), visitDone( false ), released( false );
+    std::thread holder( [&]
+    {
+        lock();
+        held = true;
+        const auto begin = std::chrono::steady_clock::now();
+        while( !visitDone &&
+               std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begin ).count() < capMs )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        released = true;
+        unlock();
+    } );
+    while( !held ) std::this_thread::yield();
+    visit();
+    const bool releasedAtReturn = released;
+    visitDone = true;
+    holder.join();
+    return !releasedAtReturn;
+}
+
+// Polls idle() every sleep() until it holds; false once nowMs() has passed timeoutMs when idle() was read, so an idle
+// first observed after the deadline is a timeout, never a completion (Sol pass-8 hardening on f39771c6: the old loop
+// returned true on the next condition read before it looked at the clock).
+template <typename Idle, typename Now, typename Sleep>
+bool waitUntilIdle( Idle idle, Now nowMs, Sleep sleep, double timeoutMs )
+{
+    const double start = nowMs();
+    for( ;; )
+    {
+        const bool done = idle();
+        if( nowMs() - start > timeoutMs ) return false;
+        if( done ) return true;
+        sleep();
+    }
+}
+
 // Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
-// hold, and a failed clean render never enters the reference). OutOfBounds is only ever a GOOD frame past its bound
-// (contention can do that once); a bad frame past its bound is BadFrameStalled. The rest are refusals that fail the row
-// at once.
+// hold, and a failed clean render never enters the reference). OutOfBounds is a GOOD frame past its bound or the SECOND
+// visit to a known-bad frame past its 41.7 ms (contention can do either once, pass-8 A1); a FIRST visit to a bad frame
+// or a damaged-span visit past its bound is BadFrameStalled. The rest are refusals that fail the row at once.
 enum class Outcome
 {
     Held,
@@ -247,7 +340,10 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     s.badSecondMs = ops.visit( k );
     *out = s;
     if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
-    if( !( s.badSecondMs <= kSlackMs ) ) return Outcome::BadFrameStalled;
+    // Pass-8 A1 on f39771c6: the known-bad visit costs about 3 ms against a 41.7 ms budget, so one 40 ms scheduler pause
+    // reads as a stall. It is a counted verdict, retried in a fresh open: a wait in the known-bad path is a code path and
+    // recurs in every trial, so a stall still fails the row (after kR4Trials trials); a pause does not.
+    if( !( s.badSecondMs <= kSlackMs ) ) return comparable ? Outcome::OutOfBounds : Outcome::NotComparable;
     for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
