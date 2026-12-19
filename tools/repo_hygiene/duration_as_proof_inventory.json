@@ -4622,6 +4622,16 @@
       "lines": [
         1265
       ]
+    },
+    {
+      "path": "platform/qt/FocusPixelMapManager.cpp",
+      "anchor": "if ( m_downloadTimeoutMs > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Config check enabling the optional QTimer timeout for FocusPixelMapManager network requests (0 disables timeout in tests); never used as run-proof.",
+      "lines": [
+        143
+      ]
     }
   ]
 }
