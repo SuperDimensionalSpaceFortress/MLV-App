@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from tools.factory import gpu_evidence as gate
+from tools.factory import gpu_fixture
 from tools.factory.gpu_export_check import check_tags, read_tags, saved_curve_check, verify_export
 
 
@@ -1984,3 +1986,32 @@ Add-Content "$PSScriptRoot/calls" $Id
             # sol r57 Blocker 2: build-backend-dll.ps1 refuses -SourceSha / -SourceDirty that disagree with git checkout
             self.assertIn('mismatches git HEAD', backend_text)
             self.assertIn('mismatches git dirty state', backend_text)
+
+            # luna r80 A2: duplicate JSON keys (e.g. malformed log.gpuSummary before valid dict) must fail closed
+            dup_dir = root / 'dup_gpu_summary_key'
+            dup_dir.mkdir()
+            (dup_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            (dup_dir / 'preview-1-warm.modules.json').write_text(json.dumps(dict(
+                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(dup_dir / 'binding.json'),
+                host='ultra-magnus', attempt=1, scale=1, mode='warm', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+            raw_dup = (
+                '{"process":{"exitCode":0,"timedOut":false,"id":1234,"startedAtUtc":"2026-12-17T00:00:00Z","endedAtUtc":"2026-12-17T00:00:10Z"},'
+                '"inputBindings":{"executable":{"sha256":"' + HEX + '","embeddedCommit":"' + SHA + '","dirty":0}},'
+                '"log":{"summary":{"session":7},"gpuSummary":[],"gpuSummary":{"session":7,"cpu_frames":0,"gpu_preview_frames":0,"gpu_recon_readback_frames":3,"gpu_texture_readback_frames":0,"gpu_texture_no_readback_frames":0}},'
+                '"validation":{"ok":true,"scale":1,"presentedFrames":3}}'
+            )
+            (dup_dir / 'preview-1-warm.receipt.json').write_text(raw_dup, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'duplicate JSON key: gpuSummary'):
+                gate.check_modules(dup_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), sm_row)
+
+            # luna r80 A1: gpu_fixture disk floor accounts for staged clip + all 18 retained export outputs
+            clip_path = ROOT / 'tests/fixtures/clips/large_dual_iso.mlv'
+            clip_bytes = clip_path.stat().st_size
+            fake_exe_dir = root / 'fake_exe_dir'
+            (fake_exe_dir / 'platforms').mkdir(parents=True)
+            (fake_exe_dir / 'MLVApp.exe').write_bytes(b'exe')
+            (fake_exe_dir / 'platforms/qwindows.dll').write_bytes(b'dll')
+            with mock.patch.object(gpu_fixture.shutil, 'disk_usage', return_value=mock.Mock(free=20 * 1024**3 + clip_bytes + 16 * 1024**2)), \
+                 mock.patch.object(sys, 'argv', ['gpu_fixture.py', '--exe', str(fake_exe_dir / 'MLVApp.exe'), '--source', SHA, '--out', str(root / 'fx_out'), '--clip', str(clip_path)]):
+                with self.assertRaisesRegex(ValueError, 'projected disk floor'):
+                    gpu_fixture.main()

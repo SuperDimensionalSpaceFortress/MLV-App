@@ -34,6 +34,18 @@ def _is_strict_int(value):
     return type(value) is int
 
 
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        require(key not in obj, f'duplicate JSON key: {key}')
+        obj[key] = value
+    return obj
+
+
+def _load_json_strict(text):
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys)
+
+
 def affected(paths):
     cases = set()
     for path in paths:
@@ -127,7 +139,7 @@ def _read_verified(path, expected_sha256):
 
 
 def fixture(folder, binding, attempt=None):
-    data = json.loads(_read_safe_text(folder, folder / 'matrix.json'))
+    data = _load_json_strict(_read_safe_text(folder, folder / 'matrix.json'))
     expected_id = dict(source=binding['source'], exe=binding['exe'],
                        dll=binding['dll'], clip=CLIP_HASH, host=binding['host'].upper())
     actual_id = dict(data['identity'])
@@ -164,7 +176,7 @@ def fixture(folder, binding, attempt=None):
             check_tags([{int(k): v for k, v in t.items()} for t in row['tags']], mode)
         if mode in ('invalid', 'sampled'):
             require('source=sampled' in text and 'source=saved' not in text, 'wrong curve source')
-        profile_ok(json.loads(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
+        profile_ok(_load_json_strict(profile_raw.decode('utf-8')), arm == 'cuda', binding['source'], codec == 'lossless', max_ms=duration * 1000.0)
         require(len(row['hashes']) == 16 and all(HEX.fullmatch(h) for h in row['hashes']), 'files')
         dng_dir = folder / name / 'input'
         if dng_dir.exists() or dng_dir.is_symlink():
@@ -379,8 +391,8 @@ def _is_occupied_dir(folder):
 def check_modules(folder, binding, plan, row):
     # Called only after check_preview has limited scale and mode to the known grid.
     prefix = folder / f"preview-{row['scale']}-{row['mode']}"
-    modules = json.loads(_read_safe_text(folder, prefix.with_suffix('.modules.json'), encoding='utf-8-sig'))
-    gui = json.loads(_read_safe_text(folder, prefix.with_suffix('.receipt.json'), encoding='utf-8-sig'))
+    modules = _load_json_strict(_read_safe_text(folder, prefix.with_suffix('.modules.json'), encoding='utf-8-sig'))
+    gui = _load_json_strict(_read_safe_text(folder, prefix.with_suffix('.receipt.json'), encoding='utf-8-sig'))
     process = gui['process']
     app = gui['inputBindings']['executable']
     start, seen, end = (_parse_utc(s)
@@ -515,8 +527,8 @@ def check_modules(folder, binding, plan, row):
 def build_identity(plan, folder, archive):
     """Read the compiler and CUDA builder receipts independently of the run."""
     app, pair = folder / 'build-manifest.json', folder / 'recon-manifest.json'
-    build = json.loads(_read_safe_text(folder, app, encoding='utf-8-sig'))
-    cuda = json.loads(_read_safe_text(folder, pair, encoding='utf-8-sig'))
+    build = _load_json_strict(_read_safe_text(folder, app, encoding='utf-8-sig'))
+    cuda = _load_json_strict(_read_safe_text(folder, pair, encoding='utf-8-sig'))
     source = plan['source']
     describe = build.get('describe')
     require(re.fullmatch('[a-f0-9]{40}', source) and plan['host'] in HOSTS and
@@ -549,7 +561,7 @@ def build_identity(plan, folder, archive):
 
 
 def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
-    plan = json.loads(_read_safe_text(folder, folder / 'request.json'))
+    plan = _load_json_strict(_read_safe_text(folder, folder / 'request.json'))
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
     require(digest(dll.with_name('igpu_amaze_debayer_cuda.dll')) == binding['debayer'], 'staged debayer mismatch')
@@ -566,7 +578,7 @@ def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     require(stamp in read_no_reparse(exe, label='exe'), 'missing clean stamp')
     path = folder / 'binding.json'
     if path.exists():
-        require(json.loads(_read_safe_text(folder, path)) == binding, 'binding already exists with other evidence')
+        require(_load_json_strict(_read_safe_text(folder, path)) == binding, 'binding already exists with other evidence')
         return
     require(not (folder / 'result.json').exists(), 'late binding')
     _write_xb_pinned(path, (json.dumps(binding, indent=2) + '\n').encode('utf-8'), root=folder)
@@ -590,9 +602,9 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     _reject_reparse_point(vectors, vectors)
     folder, dll, harness, oracle, vectors = (p.resolve(strict=True)
                                              for p in (folder, dll, harness, oracle, vectors))
-    plan = json.loads(_read_safe_text(folder, folder / 'request.json'))
+    plan = _load_json_strict(_read_safe_text(folder, folder / 'request.json'))
     require(platform.node().lower() == plan['host'] in HOSTS, 'wrong mesh host')
-    binding = json.loads(_read_safe_text(folder, folder / 'binding.json'))
+    binding = _load_json_strict(_read_safe_text(folder, folder / 'binding.json'))
     identity = build_identity(plan, folder, binding['archive'])
     require('mesh' in plan['cases'] and all(binding[k] == v for k, v in identity.items()), 'mesh binding')
     vec_sha = vectors_digest(vectors)
@@ -654,7 +666,7 @@ def assess(plan, folder, read_only=False):
         if any(time.time() - marker.stat().st_mtime > 86400 for marker in folder.glob('GPU-BENCH-*.sent')):
             return 'reconcile', 'no terminal receipt after 24 hours'
         return 'pending', 'no terminal receipt'
-    result = json.loads(_read_safe_text(folder, terminal))
+    result = _load_json_strict(_read_safe_text(folder, terminal))
     require(_is_strict_int(result.get('attempt'))
             and all(result[k] == plan[k] for k in ('source', 'host', 'attempt', 'cases')), 'wrong request')
     status = result['status']
@@ -664,7 +676,7 @@ def assess(plan, folder, read_only=False):
     # Check the venue's termination record before choosing any retry or repair.
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
-        summary = json.loads(_read_safe_text(folder, baseline, encoding='utf-8-sig'))
+        summary = _load_json_strict(_read_safe_text(folder, baseline, encoding='utf-8-sig'))
         require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
                 summary['venue'].lower() == plan['host'], 'wrong venue baseline')
         if summary.get('sourceCommit') is not None:
@@ -746,7 +758,7 @@ def assess(plan, folder, read_only=False):
                 _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0, 'invalid baseline')
         if not summary['measuredRows']:
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
-    binding = json.loads(_read_safe_text(folder, folder / 'binding.json'))
+    binding = _load_json_strict(_read_safe_text(folder, folder / 'binding.json'))
     identity = build_identity(plan, folder, binding['archive'])
     require(all(binding[k] == v for k, v in identity.items()) and
             all(binding[k] == result[k] for k in ('exe', 'dll')),
@@ -758,7 +770,7 @@ def assess(plan, folder, read_only=False):
             data = _read_safe_bytes(folder, log_path)
             expected[name] = hashlib.sha256(data).hexdigest()
             check(data.decode('utf-8-sig').replace('\r\n', '\n'))
-        record = json.loads(_read_safe_text(folder, folder / 'mesh-run.json'))
+        record = _load_json_strict(_read_safe_text(folder, folder / 'mesh-run.json'))
         require(_is_strict_int(record.get('attempt')) and record == expected, 'mesh provenance mismatch')
     if 'export' in plan['cases']:
         fixture(folder, binding, attempt=plan['attempt'])
@@ -781,7 +793,7 @@ def assess(plan, folder, read_only=False):
                 require(plan['reference_sha256'] == digest(approved_ref), 'changed approved preview reference pin')
         _reject_reparse_point(folder, ref)
         ref_raw = _read_verified(ref, plan['reference_sha256'])
-        check_preview(result['preview'], json.loads(ref_raw.decode('utf-8-sig')))
+        check_preview(result['preview'], _load_json_strict(ref_raw.decode('utf-8-sig')))
         for row in result['preview']:
             check_modules(folder, binding, plan, row)
     require(status == 'measured', 'incomplete measurement')
@@ -883,7 +895,7 @@ def scan(state, repo, before, head):
         if plan['cases']:
             _reject_reparse_point(state, path)
             if path.exists():
-                previous = json.loads(_read_safe_text(state, path))
+                previous = _load_json_strict(_read_safe_text(state, path))
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
                 ref = state / 'approved' / host / 'preview-reference.json'
                 if 'preview' in previous.get('cases', []) and (ref.is_file() or ref.is_symlink()):
@@ -928,7 +940,7 @@ def check_bench_admission(request, expected_hash, card, state=None):
     _reject_reparse_point(state_root, request)
     data = _read_safe_bytes(state_root, request)
     require(hashlib.sha256(data).hexdigest() == expected_hash, 'bench request changed')
-    plan = json.loads(data)
+    plan = _load_json_strict(data)
     sha, host, attempt = plan['source'], plan['host'], plan['attempt']
     folder = request.parent
     require(request.name == 'request.json' and re.fullmatch('[0-9a-f]{40}', sha)
@@ -945,14 +957,14 @@ def check_bench_admission(request, expected_hash, card, state=None):
         _reject_reparse_point(state_root, current / 'result.json')
         _reject_reparse_point(state_root, current / 'venue-baseline.json')
         prior = dict(plan, attempt=ordinal)
-        require(json.loads(_read_safe_text(state_root, req_path)) == prior, 'bench plan changed')
+        require(_load_json_strict(_read_safe_text(state_root, req_path)) == prior, 'bench plan changed')
         if plan.get('reference_sha256'):
             _reject_reparse_point(state_root, ref_path)
             require(digest(ref_path) == plan['reference_sha256'],
                     'bench reference changed')
         expected = 'retry' if ordinal < attempt else 'pending'
         if assessment.exists() or assessment.is_symlink():
-            require(json.loads(_read_safe_text(state_root, assessment))['status'] == expected, 'bench assessment changed')
+            require(_load_json_strict(_read_safe_text(state_root, assessment))['status'] == expected, 'bench assessment changed')
         require(decision(prior, current, read_only=True)[0] == expected, 'bench history requires reconciliation')
 
 
@@ -964,7 +976,7 @@ def prepare_retry(folder, plan, state=None):
     following = dict(plan, attempt=plan['attempt'] + 1)
     queued = request.exists()
     if queued:
-        require(json.loads(_read_safe_text(state, request)) == following, 'different queued retry')
+        require(_load_json_strict(_read_safe_text(state, request)) == following, 'different queued retry')
     if plan.get('reference_sha256'):
         ref = folder / 'preview-reference.json'
         # Hash the exact bytes transferred. Do not reopen a mutable source.
@@ -991,7 +1003,7 @@ def work(state):
         except (OSError, ValueError):
             continue
         try:
-            plan = json.loads(_read_safe_text(state, path))
+            plan = _load_json_strict(_read_safe_text(state, path))
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
             require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3)
                     and folder == state / sha / host / str(attempt) and _valid_cases(plan.get('cases')), 'bad queue record')
