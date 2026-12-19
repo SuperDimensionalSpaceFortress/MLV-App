@@ -6534,6 +6534,285 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "the open is never resubmitted")
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
+    # ---------------------------------------------------------------- r3: adversary-2584b479.json A1, A2, A3, A4, A5, A7, A9
+    _TLB_FN_L = "function L([string]$Message) {"
+
+    def _tlb_r3_recorders(self) -> tuple[str, Path, Path]:
+        """Script-scope wrappers (defined after the module import, so they shadow it) that record each by-name result read (its start, the -TimeoutSec it was given and
+        its call site: `$jr = ` is the open's by-name loop, `$cr = ` the cancel reconciliation) and each sidecar read-back, then call the module's own function. A by-name
+        read of the open made while $script:tlbLateRead is set answers only 0.8 s after -DeadlineUtc (a read that started before the deadline and returned after it)."""
+        reads = self.tmp / f"r3-reads-{len(list(self.tmp.glob('r3-reads-*')))}.txt"
+        rbs = self.tmp / f"r3-readbacks-{len(list(self.tmp.glob('r3-readbacks-*')))}.txt"
+        wrap = ("function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId = '', [int]$TimeoutSec = 30) "
+                "$site = $(if ($MyInvocation.Line -match '\\$jr = ') { 'byname' } elseif ($MyInvocation.Line -match '\\$cr = ') { 'cleanup' } else { 'other' }); "
+                f"[IO.File]::AppendAllText('{psq(str(reads))}', \"$([DateTime]::UtcNow.ToString('o')) $TimeoutSec $site $JobId`n\"); "
+                "if ($script:tlbLateRead -and $site -ceq 'byname') { $script:tlbLateRead = $false; while ([DateTime]::UtcNow -lt $deadline.AddMilliseconds(800)) { [Threading.Thread]::Sleep(20) } }; "
+                "VenueChain\\Get-VenueJobResult -AgentShare $AgentShare -JobId $JobId -TimeoutSec $TimeoutSec }\n"
+                "function Test-VenueJobLivenessReadback { param([string]$AgentShare, [string]$JobId, [string]$NotAfterUtc = '', [string]$AgentScript = '', [int]$TimeoutSec = 30) "
+                f"[IO.File]::AppendAllText('{psq(str(rbs))}', \"$([DateTime]::UtcNow.ToString('o')) $TimeoutSec`n\"); "
+                "$p = @{ AgentShare = $AgentShare; JobId = $JobId; NotAfterUtc = $NotAfterUtc; TimeoutSec = $TimeoutSec }; if ($AgentScript) { $p.AgentScript = $AgentScript }; "
+                "VenueChain\\Test-VenueJobLivenessReadback @p }\n")
+        return wrap, reads, rbs
+
+    @staticmethod
+    def _r3_rows(path: Path) -> list[tuple[datetime, int, str]]:
+        rows = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        return [(datetime.fromisoformat(ln.split()[0][:26] + "+00:00"), int(ln.split()[1]), ln.split()[2] if len(ln.split()) > 2 else "") for ln in rows]
+
+    def _tlb_r3_run(self, line_like: str, until: str, *extra: str, then: str = "$null", more: tuple = (), specs: int = 1, **env: str) -> tuple[subprocess.CompletedProcess, datetime, Path, Path]:
+        """One run whose `line_like` append stalls until the PowerShell instant `until` (in L's scope: $deadline, $openLive, ...), runs `then`, and then fails; the r3
+        recorders are in. Returns (result, -DeadlineUtc, by-name reads file, read-backs file)."""
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45))
+        stall = (f"if ($Message -like '{psq(line_like)}') {{ while ([DateTime]::UtcNow -lt ({until})) {{ [Threading.Thread]::Sleep(20) }}; {then}; "
+                 "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        wrap, reads, rbs = self._tlb_r3_recorders()
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND, (self._TLB_FN_L, wrap + self._TLB_FN_L), *more)
+        args, e = self.batch_cmd(self.specs[:specs], "-DeadlineUtc", dl, *extra, **env)
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        return r, datetime.fromisoformat(dl.replace("Z", "+00:00")), reads, rbs
+
+    def test_transition_log_best_effort_r3_adv_a1_no_open_is_sent_on_a_sidecar_whose_renewals_failed_while_its_readback_line_stalled(self) -> None:
+        # adversary-2584b479.json A1: the sidecar reads back live, then a reader holds it without delete sharing (every keeper rename fails, so its aliveUntilUtc stops moving)
+        # and the BATCH_OPEN_LIVENESS_READBACK append stalls past that expiry and fails. The open was submitted on the stale read-back (the agent sees a lapsed sidecar: exit 125,
+        # OPEN_FAILED and a close). The dispatch predicate now asks the keeper's last written expiry: lapsed, nothing is sent (LIVENESS_UNAVAILABLE, exit 9).
+        hold = ("$script:tlbHold = [IO.File]::Open((Join-Path (Join-Path $AgentShare 'notafter') ($b.openJobId + '.json')), [IO.FileMode]::Open, [IO.FileAccess]::Read, "
+                "[IO.FileShare]::ReadWrite)")
+        until = "$(if (-not $script:tlbHold) { " + hold + " }; [DateTimeOffset]::Parse([string]$openLive.state.aliveUntilUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime.AddSeconds(1))"
+        r, _dl, _reads, _rbs = self._tlb_r3_run("BATCH_OPEN_LIVENESS_READBACK *", until, "-LivenessWindowSec", "5", "-LivenessRenewSec", "2")
+        self.assertIn(" BATCH_OPEN_LIVENESS_READBACK ", r.stdout, "the read-back line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertIn("live=True", r.stdout, "the read-back itself was live (the case under test)")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open may be sent on a sidecar the agent reads as lapsed")
+        self.assertEqual(r.returncode, 9, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "LIVENESS_UNAVAILABLE")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a2_the_open_s_um_run_waits_never_outlive_the_deadline_after_a_stalled_submit_line(self) -> None:
+        # adversary-2584b479.json A2: BATCH_OPEN_SUBMIT stalls to 10 s before -DeadlineUtc and fails. The open's -MaxQueueWaitSec / -MaxAdmissionWaitSec kept the 60 s floor, so
+        # um-run could hold the claim about 50 s past the deadline. The waits are cut to the whole seconds left AT the um-run call.
+        calls = self.tmp / "r3-a2-umrun-calls.txt"
+        call = "$o = @(& $UmRunScript -ScriptPath $f"
+        rec = f"[IO.File]::AppendAllText('{psq(str(calls))}', \"$JobId $WaitSec $([DateTime]::UtcNow.ToString('o'))`n\"); "
+        r, dl, _reads, _rbs = self._tlb_r3_run("BATCH_OPEN_SUBMIT *", "$deadline.AddSeconds(-10)", more=((call, rec + call),))
+        self.assertIn(" BATCH_OPEN_SUBMIT ", r.stdout, "the submit line was reached (the case under test)\n" + r.stdout + r.stderr)
+        rows = [ln.split() for ln in calls.read_text(encoding="utf-8").splitlines()] if calls.exists() else []
+        opens = [x for x in rows if x[0].startswith("lease-batch-open-")]
+        self.assertEqual(len(opens), 1, rows)
+        at = datetime.fromisoformat(opens[0][2][:26] + "+00:00")
+        self.assertLessEqual(at + timedelta(seconds=int(opens[0][1])), dl + timedelta(seconds=1), f"the open's um-run waits ({opens[0][1]} s at {at}) outlive -DeadlineUtc {dl}")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a3_a_by_name_open_result_that_answers_after_the_deadline_is_left_to_the_cancel_reconciliation(self) -> None:
+        # adversary-2584b479.json A3: BATCH_OPEN_STILL_WAITING stalls to 0.2 s before -DeadlineUtc and fails; the by-name read starts before it and answers FOUND 0.8 s after it.
+        # That late answer was taken as the open's receipt (RECEIPT_BY_NAME, then a lease used past the deadline). It belongs to the cancel reconciliation: the open stays
+        # UNRESOLVED, the batch ends DEADLINE, and the read is bounded by the time left (never the helper's 30 s).
+        r, dl, reads, _rbs = self._tlb_r3_run("BATCH_OPEN_STILL_WAITING *", "$deadline.AddMilliseconds(-200)", then="$script:tlbLateRead = $true", FAKE_OPEN_MODES="gatewait")
+        self.assertIn(" BATCH_OPEN_STILL_WAITING ", r.stdout, "the gate wait was reached (the case under test)\n" + r.stdout + r.stderr)
+        byname = [x for x in self._r3_rows(reads) if x[2] == "byname"]
+        self.assertEqual(len(byname), 1, byname)
+        self.assertLess(byname[0][0], dl, "the read started before the deadline (the case under test)")
+        self.assertLessEqual(byname[0][1], 1, f"the by-name read was given {byname[0][1]} s with under 1 s left before -DeadlineUtc")
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE", r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["openOutcome"], b["openLeaseWait"]), ("DEADLINE", "UNRESOLVED", "EXIT_75_WAIT"), b)
+        self.assertEqual([k for k in self.kinds() if k.startswith("LEG:")], [], "no leg may run on an open read after the deadline")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a7_and_a3_no_by_name_read_after_the_deadline_and_each_reconcile_read_fits_its_window(self) -> None:
+        # adversary-2584b479.json A7: the r2 row could not tell a skipped by-name read from one whose answer was dropped. The reads are now recorded at their call: none of the
+        # open's by-name loop starts at or after -DeadlineUtc. A3 (its cleanup sibling): each cancel-reconcile read is given at most what is left of -CancelReconcileSec
+        # (a 2 s window gave one read the helper's full 30 s).
+        r, dl, reads, _rbs = self._tlb_r3_run("BATCH_OPEN_STILL_WAITING *", "$deadline.AddSeconds(1)", "-CancelReconcileSec", "2", FAKE_OPEN_MODES="gatewait")
+        self.assertIn(" BATCH_OPEN_STILL_WAITING ", r.stdout, "the gate wait was reached (the case under test)\n" + r.stdout + r.stderr)
+        rows = self._r3_rows(reads)
+        self.assertEqual([x for x in rows if x[2] == "byname" and x[0] >= dl], [], "a by-name read of the open started past -DeadlineUtc")
+        cleanup = [x for x in rows if x[2] == "cleanup"]
+        self.assertGreaterEqual(len(cleanup), 1, "the open was reconciled by name (the case under test)")
+        self.assertEqual([x for x in cleanup if x[1] > 2], [], f"a reconcile read was given more than the 2 s window: {cleanup}")
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE", r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a3_no_sidecar_readback_starts_after_a_liveness_line_stalls_past_the_deadline(self) -> None:
+        # adversary-2584b479.json A3 sibling: the first sidecar write succeeds and BATCH_OPEN_LIVENESS stalls past -DeadlineUtc and fails. The read-back then started after the
+        # deadline (an unreadable answer there typed the stop LIVENESS_UNAVAILABLE). The deadline is asked first: no read-back, DEADLINE (exit 3), nothing sent.
+        r, _dl, _reads, rbs = self._tlb_r3_run("BATCH_OPEN_LIVENESS *", "$deadline.AddSeconds(1)")
+        self.assertIn(" BATCH_OPEN_LIVENESS ", r.stdout, "the liveness line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(self._r3_rows(rbs), [], "no sidecar read-back may start past -DeadlineUtc")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "nothing was sent")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a3_the_open_predicate_asks_the_deadline_before_any_share_or_run_dir_io(self) -> None:
+        # adversary-2584b479.json A3 sibling: Get-OpenDispatchRefusal asked Test-RunDirWrite (file system I/O that can stall) before it asked whether the open's notAfterUtc had
+        # passed. The clock ask comes first, and again after the I/O.
+        text = RUNNER.read_text(encoding="utf-8")
+        i = text.index("function Get-OpenDispatchRefusal(")
+        body = text[i:text.index("\nfunction ", i + 10)]
+        code = "\n".join(ln for ln in body.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("Get-OpenDeadlineRefusal $NotAfterUtc", code)
+        self.assertLess(code.index("Get-OpenDeadlineRefusal $NotAfterUtc"), code.index("Test-RunDirWrite"), "the deadline is asked before the first I/O")
+        self.assertEqual(code.count("Get-OpenDeadlineRefusal $NotAfterUtc"), 2, "and again after it")
+
+    def test_transition_log_best_effort_r3_adv_a4_a_probe_outside_a_thermal_wait_carries_the_batch_hard_cutoff(self) -> None:
+        # adversary-2584b479.json A4: a non-thermal probe passed no -HardCutoffUtc/-HardCutoffTs, so Wait-VenueQuiet's first-probe exemption could submit its job after
+        # -DeadlineUtc (a busy retry whose log line stalled to just before it). Every probe now carries the batch deadline as its hard cutoff, on both clocks.
+        rec = self.tmp / "r3-a4-qargs.txt"
+        cap = "$captured = @(& $pwshExe @qArgs *>&1"
+        runner = self._patched_runner(cap, f"[IO.File]::AppendAllText('{psq(str(rec))}', (($qArgs -join ' ') + \"`n\")); " + cap)
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=200))
+        args, e = self.batch_cmd(self.specs[:1], "-DeadlineUtc", dl)
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rows = rec.read_text(encoding="utf-8").splitlines() if rec.exists() else []
+        self.assertGreaterEqual(len(rows), 1, "a probe ran (the case under test)")
+        for row in rows:
+            m = re.search(r"-HardCutoffUtc (\S+)", row)
+            self.assertIsNotNone(m, "a probe outside a thermal wait was given no -HardCutoffUtc: " + row)
+            self.assertEqual(datetime.fromisoformat(m.group(1)[:26] + "+00:00").replace(microsecond=0), datetime.fromisoformat(dl.replace("Z", "+00:00")), row)
+            self.assertRegex(row, r"-HardCutoffTs [1-9]\d*", row)
+
+    def test_transition_log_best_effort_r3_adv_a5_a_leg_is_not_launched_on_a_fractional_room_under_its_budget(self) -> None:
+        # adversary-2584b479.json A5: at the leg's launch recheck the room was cast with [int], so 59.6 s of room read 60 and a 60 s leg launched with a 59 s bound. Floored, it
+        # is short: the leg goes to the next batch (LEASE_REMAINING_SHORT), and runs there.
+        anchor = "starts nothing (the leg goes to the next batch)\n"
+        stall = ("if (-not $script:tlbA5) { $script:tlbA5 = $true; while ((($leaseEnd - [DateTime]::UtcNow).TotalSeconds - $LeaseMarginSec) -gt ($legBudget - 0.4)) "
+                 "{ [Threading.Thread]::Sleep(5) } }\n")
+        runner = self._patched_runner(anchor, anchor + stall)
+        args, e = self.batch_cmd(self.specs[:1], FAKE_LEASE_REMAIN="75,2700")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        b1 = self.batches()[0]
+        self.assertEqual(b1["endReason"], "LEASE_REMAINING_SHORT", f"a leg launched on under its budget of room: {b1}\n{r.stdout}{r.stderr}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["ran"], 1)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r3_adv_a5_every_lease_room_read_is_floored_against_an_exact_oracle(self) -> None:
+        # adversary-2584b479.json A5 (FIX-ROUND-CLASS-SWEEP-1 item 4: a number-conversion defect gets a differential test): EVERY `$room... = ...($leaseEnd - UtcNow)... -
+        # $LeaseMarginSec` read in the runner is evaluated on generated rooms (whole seconds, one tick either side of them, halves, .6, and seeded random tick counts, for two
+        # margins) and compared with the exact oracle floor(Fraction(ticks, 10**7)) - margin. An [int] cast rounds 59.6 to 60 (and 60.5 to 60, 61.5 to 62).
+        from fractions import Fraction
+        import math
+        import random
+        text = RUNNER.read_text(encoding="utf-8")
+        reads = re.findall(r"(\$room\w*) = (\[int\][^\n]*?\(\$leaseEnd - \[DateTime\]::UtcNow\)[^\n]*?- \$LeaseMarginSec)", text)
+        self.assertGreaterEqual(len(reads), 7, reads)
+        rnd = random.Random(20261219)
+        ticks = sorted({w * 10**7 + f for w in (0, 1, 2, 59, 60, 61, 300) for f in (0, 1, 4_999_999, 5_000_000, 5_000_001, 6_000_000, 9_999_999)}
+                       | {rnd.randrange(0, 400 * 10**7) for _ in range(300)})
+        ps = ["$ErrorActionPreference = 'Stop'", "$now = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc)",
+              "$exprs = @(" + ", ".join("{ " + rhs.replace("[DateTime]::UtcNow", "$now") + " }" for _n, rhs in reads) + ")",
+              "$out = [Collections.Generic.List[string]]::new()",
+              "foreach ($LeaseMarginSec in 0, 7) { foreach ($t in @(" + ", ".join(str(t) for t in ticks) + ")) { $leaseEnd = $now.AddTicks([long]$t)",
+              "  $out.Add(\"$LeaseMarginSec $t \" + ((@($exprs | ForEach-Object { [string](& $_) })) -join ',')) } }",
+              "$out -join \"`n\""]
+        script = self.tmp / "room-oracle.ps1"
+        script.write_text("\n".join(ps) + "\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        bad = []
+        lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 2 * len(ticks))
+        for ln in lines:
+            m, t, vals = ln.split()
+            want = math.floor(Fraction(int(t), 10**7)) - int(m)
+            for (name, _rhs), got in zip(reads, vals.split(",")):
+                if int(got) != want:
+                    bad.append(f"{name} margin={m} room={Fraction(int(t), 10**7)}: {got} != {want}")
+        self.assertEqual(bad[:12], [], f"{len(bad)} room reads differ from floor(room) - margin")
+
+    def test_transition_log_best_effort_r3_timing_sweep_the_open_s_by_name_reads_and_its_reconcile_reads_stay_inside_their_bounds(self) -> None:
+        # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary-2584b479.json A3 (and its cleanup sibling): the runner's OWN text of the open's by-name loop and of the cancel
+        # reconciliation loop runs on a fake clock (`[DateTime]::UtcNow` and the Stopwatch -> fake seconds; a fake Get-VenueJobResult answers after `latency`, or gives up at
+        # the -TimeoutSec it was handed; Start-Sleep advances the clock). By-name: swept over the time left before -DeadlineUtc (0.2..30 s), the read latency (0..40 s, 0.5 s
+        # steps) and -ClaimPollSec (1, 5): no read starts at or after the deadline, none ends more than 1 s past it, and no answer that came at or after it is taken as the
+        # open's receipt. Reconcile: swept over -CancelReconcileSec (1..120), the latency (0..45 s) and -ClaimPollSec (1, 5, 30): the loop ends within the window plus 1 s.
+        text = RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def cut(start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, "the runner line moved: update this fixture: " + start)
+            i = text.index(start)
+            j = text.index(end, i)
+            self.assertLess(j - i, 6000, "the block grew past the loop it should end at: " + start)
+            return text[i:j + len(end)]
+        byname = cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $ClaimPollSec").replace("[DateTime]::UtcNow", "$script:now")
+        recon = cut("$tcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $cPoll", "Start-Sleep -Seconds $cPoll\n            }")
+        recon = recon.replace("[Diagnostics.Stopwatch]::GetTimestamp()", "$script:sec").replace("[double][Diagnostics.Stopwatch]::Frequency", "1.0")
+        ps = ["$ErrorActionPreference = 'Stop'",
+              "function Start-Sleep { param([double]$Seconds) $script:now = $script:now.AddSeconds($Seconds); $script:sec += $Seconds }",
+              "function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId, [int]$TimeoutSec = 30)",
+              "  if ($script:site -eq 'byname' -and $script:now -ge $deadline) { $bad.Add(\"byname dl=$dlSec lat=$($script:lat) poll=${ClaimPollSec}: a read started $(($script:now - $deadline).TotalSeconds) s past the deadline\") }",
+              "  $spent = [Math]::Min([double]$script:lat, [double]$TimeoutSec); $script:now = $script:now.AddSeconds($spent); $script:sec += $spent",
+              "  if ($script:site -eq 'byname' -and $script:now -gt $deadline.AddSeconds(1)) { $bad.Add(\"byname dl=$dlSec lat=$($script:lat) poll=${ClaimPollSec}: a read (timeout $TimeoutSec) ended $(($script:now - $deadline).TotalSeconds) s past the deadline\") }",
+              "  if ($script:lat -le $TimeoutSec -and $script:site -eq 'byname') { [pscustomobject]@{ state = 'FOUND'; result = [pscustomobject]@{ ok = 1 } } }",
+              "  elseif ($script:lat -le $TimeoutSec) { [pscustomobject]@{ state = 'ABSENT'; result = $null } } else { [pscustomobject]@{ state = 'UNKNOWN'; result = $null } } }",
+              "$t0 = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $found = 0",
+              "$AgentShare = 'x'; $b = @{ openJobId = 'lease-batch-open-x' }",
+              "$script:site = 'byname'",
+              "foreach ($ClaimPollSec in 1, 5) { foreach ($dlSec in 0.2, 0.5, 1, 1.5, 3, 10, 30) { for ($lat = 0.0; $lat -le 40; $lat += 0.5) {",
+              "  $script:now = $t0; $script:sec = 0.0; $script:lat = $lat; $deadline = $t0.AddSeconds($dlSec); $op = $null; $openResultTs = $null",
+              "  while ($true) {\n" + byname + "\n  }",
+              "  $points++",
+              "  if ($null -ne $op) { $found++; if ($script:now -ge $deadline) { $bad.Add(\"byname dl=$dlSec lat=$lat poll=${ClaimPollSec}: an answer at $(($script:now - $deadline).TotalSeconds) s past the deadline was taken as the receipt\") } }",
+              "} } }",
+              "$script:site = 'cleanup'",
+              "foreach ($ClaimPollSec in 1, 5, 30) { foreach ($CancelReconcileSec in 1, 2, 5, 30, 120) { for ($lat = 0.0; $lat -le 45; $lat += 0.5) {",
+              "  $script:now = $t0; $script:sec = 0.0; $script:lat = $lat; $deadline = $t0",
+              "  " + recon,
+              "  $points++",
+              "  if ($script:sec -gt $CancelReconcileSec + 1) { $bad.Add(\"cleanup window=$CancelReconcileSec lat=$lat poll=${ClaimPollSec}: the reconcile took $($script:sec) s\") }",
+              "} } }",
+              "[pscustomobject]@{ points = $points; found = $found; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 3"]
+        script = self.tmp / "timing-sweep-r3.ps1"
+        script.write_text("\n".join(ps) + "\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["points"], 2 * 7 * 81 + 3 * 5 * 91, got)
+        self.assertGreater(got["found"], 100, "the sweep must reach answers the loop takes (the case under test)")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r3_adv_a9_a_log_append_error_a_caller_default_would_silence_is_still_counted(self) -> None:
+        # adversary-2584b479.json A9: with $PSDefaultParameterValues['Add-Content:ErrorAction'] = 'SilentlyContinue' (a caller's default), a read-only batch.log at CLAIM_TAKEN
+        # failed its append as a non-terminating error that never reached the catch: uncounted, unsaid. Every runner content write passes -ErrorAction Stop itself.
+        defaults = "$PSDefaultParameterValues['Add-Content:ErrorAction'] = 'SilentlyContinue'; $PSDefaultParameterValues['Set-Content:ErrorAction'] = 'SilentlyContinue'\n"
+        ro = ("if ($script:tlbRo) { [IO.File]::SetAttributes($batchLog, [IO.FileAttributes]::Normal); $script:tlbRo = $false }; "
+              "if ($Message -like 'CLAIM_TAKEN*' -and [IO.File]::Exists($batchLog)) { [IO.File]::SetAttributes($batchLog, [IO.FileAttributes]::ReadOnly); $script:tlbRo = $true }; ")
+        runner = self._patched_runner(self._TLB_APPEND, ro + self._TLB_APPEND, (self._TLB_FN_L, defaults + self._TLB_FN_L))
+        args, e = self.batch_cmd(self.specs[:1])
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(" CLAIM_TAKEN batch=1 ", r.stdout, "the line still reaches stdout")
+        self.assertNotIn(" CLAIM_TAKEN batch=1 ", (self.run_dir / "batch.log").read_text(encoding="utf-8"), "the append was refused (the case under test)")
+        self.assertEqual(batch_result(r.stdout)["logWriteFailures"], 1, "the silenced failure was not counted")
+        self.assertIn("BATCH_LOG_FAILED", r.stderr)
+
+    def test_transition_log_best_effort_r3_adv_a9_sibling_a_quiet_out_write_error_a_caller_default_would_silence_is_still_said(self) -> None:
+        defaults = "$PSDefaultParameterValues['Set-Content:ErrorAction'] = 'SilentlyContinue'\n"
+        runner = self._patched_runner(self._TLB_FN_L, defaults + self._TLB_FN_L)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        (self.run_dir / "quiet-01-fx-a-cpu-A-b01-a1.out.txt").mkdir()
+        args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^\S+ QUIET_OUT_UNWRITABLE path=[^\r\n]*quiet-01-fx-a-cpu-A-b01-a1\.out\.txt reason=", "the silenced write failure was not said")
+
+    def test_transition_log_best_effort_r3_adv_a9_every_runner_content_write_passes_its_own_error_action(self) -> None:
+        # adversary-2584b479.json A9 (the class): every Add-Content / Set-Content the runner itself runs names -ErrorAction Stop, so no caller default can make it non-terminating
+        rows = [(n, ln) for n, ln in enumerate(RUNNER.read_text(encoding="utf-8").splitlines(), 1)
+                if re.search(r"\b(Add|Set)-Content\b", ln) and not ln.lstrip().startswith("#")]
+        self.assertGreaterEqual(len(rows), 4, rows)
+        missing = []
+        for n, ln in rows:
+            for m in re.finditer(r"\b(Add|Set)-Content\b[^;}]*", ln):
+                if "-ErrorAction Stop" not in m.group(0):
+                    missing.append(f"{n}: {m.group(0)[:120]}")
+        self.assertEqual(missing, [])
+
     def test_r7_adv_a2_a_leg_whose_process_cannot_be_created_stays_not_run(self) -> None:
         # adversary r7 A2: the in-flight marker was set before Process.Start, so a command line past Windows' 32767 characters (an unrestricted -SheetCopyDir) failed at
         # process creation and the leg that never started was recorded LEG_FAILED. A launch that throws a Win32Exception started nothing: the leg stays NOT_RUN.
