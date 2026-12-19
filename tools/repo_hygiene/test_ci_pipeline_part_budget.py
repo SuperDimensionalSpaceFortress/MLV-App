@@ -123,11 +123,11 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$end = [Math]::Min($offset + $testsPerShard, $testNames.Count)",
     "$window = @($testNames[$offset..($end - 1)])",
     "$windowIndex = [int]($offset / $testsPerShard)",
-    "$shared = @($window | Where-Object { $_ -notmatch $soloPattern })",
+    "$shared = @($window | Where-Object { $_ -cnotmatch $soloPattern })",
     "if ($shared.Count -gt 0) {",
     "$shards += @{ Name = (\"exact-{0:D2}\" -f $windowIndex); Filter = ($shared -join ':'); Index = $shards.Count }",
     "}",
-    "$solo = @($window | Where-Object { $_ -match $soloPattern })",
+    "$solo = @($window | Where-Object { $_ -cmatch $soloPattern })",
     "for ($i = 0; $i -lt $solo.Count; $i++) {",
     "$shards += @{ Name = (\"exact-{0:D2}-solo{1}\" -f $windowIndex, ($i + 1)); Filter = $solo[$i]; Index = $shards.Count }",
     "}",
@@ -181,46 +181,74 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"PIPELINE-PART-PLAN part={0}/{1} shards={2}/{3} tests={4}/{5} estimatedSeconds={6}\" -f $part, $partCount, $myShards.Count, $shards.Count, $myTestNames.Count, $testNames.Count, ($partLoad[$part - 1] / 1000))",
     "Write-Output (\"PIPELINE-PART-SHARDS part={0} {1}\" -f $part, (($myShards | ForEach-Object { $_.Name }) -join ','))",
     "Write-Output (\"PIPELINE-PART-TESTS part={0} {1}\" -f $part, ($myTestNames -join ','))",
-    "function Invoke-BoundedPipelineShard {",
-    "param(",
-    "[string]$Name,",
-    "[string[]]$Arguments,",
-    "[string]$OutputPath,",
+    # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): the bounded child runner; test_ci_bounded_child_wait.py drives it.
+    "function Start-BoundedPipelineChild {",
+    "param([string]$Name, [string[]]$Arguments, [string]$OutputPath)",
+    # r5: the runner's own lines are compacted (one statement per setting no longer) to make room in the step's 21000-character
+    # expression for the r5 drain clock (adversary r4 pass 2 A4) and the guarded process waits (A6).
+    "$psi = [Diagnostics.ProcessStartInfo]@{ FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path; WorkingDirectory = $env:GITHUB_WORKSPACE; UseShellExecute = $false; RedirectStandardOutput = $true; RedirectStandardError = $true }",
+    "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
+    # r3 (adversary r2 A4): a launch that throws closes the spools it already opened.
+    "$sinks = @()",
+    "try {",
+    "foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new(\"$OutputPath.$stream.txt\", 'Create', 'Write', 'Read', 1) }",
+    "$process = [Diagnostics.Process]::new()",
+    "$process.StartInfo = $psi",
+    # r4 it1 (adversary r4 pass 1 A2): the budget clock starts before the native launch, never after it.
+    "$clock = [Diagnostics.Stopwatch]::StartNew()",
+    "if (-not $process.Start()) { throw \"failed to start pipeline child $Name\" }",
+    "} catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }",
+    "[pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
+    "}",
+    "function Wait-BoundedPipelineChild {",
+    # r5 fix iteration 1 (adversary r5 pass 1 A1): test_repo_hygiene's process-bound guard reads the typed 240-second default
+    # on a line of its own, once per runner copy; the rest of the param block is one line.
+    "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]",
     "[int]$WaitMilliseconds = 240000",
     ")",
-    "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
-    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
-    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
-    "$psi.UseShellExecute = $false",
-    "$psi.RedirectStandardOutput = $true",
-    "$psi.RedirectStandardError = $true",
-    "foreach ($argument in $Arguments) {",
-    "[void]$psi.ArgumentList.Add($argument)",
-    "}",
-    "$process = [System.Diagnostics.Process]::new()",
-    "$process.StartInfo = $psi",
-    "if (-not $process.Start()) { throw \"failed to start pipeline shard $Name\" }",
-    "$stdoutTask = $process.StandardOutput.ReadToEndAsync()",
-    "$stderrTask = $process.StandardError.ReadToEndAsync()",
-    "$timedOut = -not $process.WaitForExit($WaitMilliseconds)",
-    "if ($timedOut) {",
-    "try { $process.Kill($true) } catch { }",
-    "}",
-    "$process.WaitForExit()",
-    "$stdout = $stdoutTask.GetAwaiter().GetResult()",
-    "$stderr = $stderrTask.GetAwaiter().GetResult()",
-    "$combined = $stdout + $stderr",
-    "Set-Content -Path $OutputPath -Value $combined -Encoding utf8",
-    "return [pscustomobject]@{",
-    "ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }",
-    "Output = $combined",
-    "TimedOut = $timedOut",
+    # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch on the monotonic launch Clock (no
+    # wall-clock ExitTime). A child is in time only when a wait that began by its deadline saw it exit AND the clock read after
+    # that wait is still within the deadline. Every exit wait comes before any kill; the job log has the timeout and the kill
+    # outcome (r3 pass 2 A6) before any child's grace, drain or read wait.
+    "$kids = @($Child)",
+    # r5 (adversary r4 pass 2 A6): an exit wait that throws is a wait that did not see the exit in time (killed, exit 124), and a
+    # post-kill wait that throws reads exitedAfterKill=False; neither ends the call before every child has its result.
+    "$late = @(foreach ($c in $kids) { try { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) } catch { $true } })",
+    "$i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; $kill = \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\"; Write-Host $kill }; $kill })",
+    "for ($i = 0; $i -lt $kids.Count; $i++) {",
+    "$Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''",
+    "if ($timedOut) { $note = \"$($kills[$i]) exitedAfterKill=$(try { $process.WaitForExit($GraceMilliseconds) } catch { $false })\" }",
+    # r5 (adversary r4 pass 2 A4, blocker): WaitAll's true is not enough. A pump that completed after the grace, seen by a paused
+    # thread, made WaitAll return true late; the drain counts only when the launch Clock read after WaitAll is within the grace.
+    "$drained = $false; $t = $Child.Clock.Elapsed; try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
+    "$drained = $drained -and ($Child.Clock.Elapsed - $t).TotalMilliseconds -le $GraceMilliseconds -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
+    "if (-not $drained) { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
+    # r3 (adversary r2 A2, r3 pass 1 A2/A4/A5): the job log gets the note at once; a runspace behind a bounded wait writes it to
+    # the child's file and the suite log, then reads the spools, stamping its own completion; what it read is kept.
+    "$note = $note.Trim(); if ($note) { Write-Host $note }",
+    "$box = [hashtable]::Synchronized(@{}); $watch = [Diagnostics.Stopwatch]::StartNew()",
+    # r4 it1 (adversary r4 pass 1 A6, r3 pass 3 A3): the runner writes only the child's own note file (the suite log has one
+    # writer, the caller). (A5) the reader gets the pumps and closes the spools once they have ended, within one grace.
+    "$reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $Box, $Watch, $Pumps, $Sinks, $Grace) if ($Note) { try { [IO.File]::AppendAllText($Path, \"$Note`n\") } catch { $Box.Note = \"note=unwritten($($_.Exception.GetBaseException().Message))\" } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open(\"$Path.$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box[\"$stream-fault\"] = \"$stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; try { $ended = [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) } catch { $ended = $_ }; if ($ended) { foreach ($sink in $Sinks) { $sink.Dispose() } } }).AddParameters(@($Child.OutputPath, $Child.Encoding, $note, $box, $watch, $Child.Pumps, $Child.Sinks, $GraceMilliseconds))",
+    "$pending = $reader.BeginInvoke()",
+    # r3 pass 2 A3: the caller waits only for what is left of the read deadline on the reader's own clock.
+    "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)",
+    "if ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $box.Failed = \"reader=failed($($_.Exception.GetBaseException().Message))\" } finally { $reader.Dispose() } }",
+    # r3 pass 1 A1 / pass 2 A4: the spools stay open (shared for reading only) until the read is over; never while it runs on.
+    "$closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0; $done = $box.Done",
+    "if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }",
+    # r3 (adversary r2 A1): an unwritten note, an unreadable spool or an unfinished or late read makes the result incomplete.
+    "$faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { \"spool=read-timeout(readMs=$ReadMilliseconds)\" } elseif ($done -gt $ReadMilliseconds) { \"spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)\" }) | Where-Object { $_ })",
+    "if ($faults.Count -ne 0) { $drained = $false; $note = \"$note $($faults -join ' ')\".Trim() }",
+    "$combined = \"$($box['stdout'])$($box['stderr'])\"",
+    "if ($note) { $combined += \"`n$note`n\" }",
+    "[pscustomobject]@{ Name = $Child.Name; ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
     "}",
     "}",
     "foreach ($shard in $myShards) {",
     "$shardOutput = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $shard.Name)",
     "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter)",
-    "$shardResult = Invoke-BoundedPipelineShard -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput",
+    "$shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput)",
     "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
     "Add-Content -Path $suiteOutput -Value $shardResult.Output",
     "Write-Output (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
@@ -228,6 +256,9 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$shardExit = $shardResult.ExitCode",
     "if ($shardResult.TimedOut) {",
     "throw \"pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)\"",
+    "}",
+    "if (-not $shardResult.Drained) {",
+    "throw \"pipeline_tests shard $($shard.Name) exited but its output is incomplete (output retained)\"",
     "}",
     "if ($shardExit -notin @(0, 1)) {",
     "throw \"pipeline_tests shard $($shard.Name) failed outside the expected-failure contract (exit $shardExit)\"",
@@ -252,17 +283,20 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$goldenProducerFilter = $goldenProducerTests -join ':'",
     "$goldenOutput = Join-Path $env:RUNNER_TEMP 'pipeline-tests-golden-producers.txt'",
     "$goldenActualOutput = Join-Path $env:RUNNER_TEMP 'pipeline-golden-actual.json'",
-    "$goldenResult = Invoke-BoundedPipelineShard -Name 'golden-producers' -Arguments @(",
+    "$goldenResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name 'golden-producers' -Arguments @(",
     "'--check-golden',",
     "'--hash-output', $goldenActualOutput,",
     "\"--gtest_filter=$goldenProducerFilter\"",
-    ") -OutputPath $goldenOutput",
+    ") -OutputPath $goldenOutput)",
     "Add-Content -Path $suiteOutput -Value (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
     "Add-Content -Path $suiteOutput -Value $goldenResult.Output",
     "Write-Output (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
     "Write-Output $goldenResult.Output",
     "if ($goldenResult.TimedOut) {",
     "throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'",
+    "}",
+    "if (-not $goldenResult.Drained) {",
+    "throw 'pipeline golden producer job exited but its output is incomplete (output retained)'",
     "}",
     "switch ($goldenResult.ExitCode) {",
     "0 { }",
@@ -281,44 +315,24 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output $powerDisclosure",
     "for ($batch = 1; $batch -le $stressBatchCount; $batch++) {",
     "$stressProcesses = @()",
+    "$batchFailures = @()",
     "for ($run = 1; $run -le $stressBatchSize; $run++) {",
     "$attempt = (($batch - 1) * $stressBatchSize) + $run",
     "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
-    "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
-    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
-    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
-    "$psi.UseShellExecute = $false",
-    "$psi.RedirectStandardOutput = $true",
-    "$psi.RedirectStandardError = $true",
-    "[void]$psi.ArgumentList.Add(\"--gtest_filter=$stressFilter\")",
-    "$process = [System.Diagnostics.Process]::new()",
-    "$process.StartInfo = $psi",
-    "if (-not $process.Start()) { throw \"failed to start stress repetition $name\" }",
-    "$stressProcesses += [pscustomobject]@{",
-    "Name = $name",
-    "Process = $process",
-    "Stdout = $process.StandardOutput.ReadToEndAsync()",
-    "Stderr = $process.StandardError.ReadToEndAsync()",
+    # Adversary r2 pass 2 A2: a launch that fails stops the batch's launches; the children already started are still waited on.
+    "try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name)) } catch { $batchFailures += \"$($name):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\"; break }",
     "}",
-    "}",
-    "$batchFailures = @()",
-    "foreach ($stress in $stressProcesses) {",
-    "$timedOut = -not $stress.Process.WaitForExit(240000)",
-    "if ($timedOut) {",
-    "try { $stress.Process.Kill($true) } catch { }",
-    "}",
-    "$stress.Process.WaitForExit()",
-    "$stressOutput = $stress.Stdout.GetAwaiter().GetResult() + $stress.Stderr.GetAwaiter().GetResult()",
-    "$stressExit = if ($timedOut) { 124 } else { $stress.Process.ExitCode }",
-    "$stressOutputPath = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $stress.Name)",
-    "Set-Content -Path $stressOutputPath -Value $stressOutput -Encoding utf8",
-    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    # r4 (A4, A2): the batch is judged in one call, and nothing before it writes a file (STRESS-ABORT carries a launch failure).
+    "foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses) {",
+    "$stressOutput = $stressResult.Output",
+    "$stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { \"$($stressResult.ExitCode)-undrained\" })",
+    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
     "Add-Content -Path $suiteOutput -Value $stressOutput",
-    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
     "Write-Output $stressOutput",
     "$stressAchievedAttempts++",
     "if ($stressExit -ne 0) {",
-    "$batchFailures += \"$($stress.Name):$stressExit\"",
+    "$batchFailures += \"$($stressResult.Name):$stressExit\"",
     "}",
     "}",
     "if ($batchFailures.Count -ne 0) {",
@@ -711,11 +725,17 @@ class PipelinePartBudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.load_weights_from_text(base.replace("[1, 2, 3]", "[1, 2, 9223372036854775808]") % (1400, 3000))
 
-    def test_the_solo_match_is_case_insensitive_like_powershell(self) -> None:
-        # adversary pass 2 A3: PowerShell -match ignores case, so does the mirror.
+    def test_the_solo_match_is_case_sensitive_like_the_executable(self) -> None:
+        # adversary pass 2 A3 had the mirror ignore case because the workflow's -match does. CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1
+        # pass 2 A2: the executable selects tests by exact case, so a spelling that differs only by case is a different test and
+        # must not be taken for a solo one; the workflow now uses -cmatch / -cnotmatch and the mirror follows it.
         pattern = _solo_pattern(self.part_job)
         shards = plan.build_shards(["lookassistfixturescene.A", "lookassistfixturescene.B"], 12, pattern)
+        self.assertEqual([shard.name for shard in shards], ["exact-00"])
+        shards = plan.build_shards(["LookAssistFixtureScene.A", "LookAssistFixtureScene.B"], 12, pattern)
         self.assertEqual([shard.name for shard in shards], ["exact-00-solo1", "exact-00-solo2"])
+        self.assertIn("-cmatch $soloPattern", self.part_job)
+        self.assertIn("-cnotmatch $soloPattern", self.part_job)
 
     def test_the_mirror_reproduces_the_window_cut(self) -> None:
         # Windows are consecutive slices of the sorted names; a solo test leaves its window's
@@ -743,6 +763,248 @@ class PipelinePartBudgetTests(unittest.TestCase):
                 self.assertEqual(len(owners), 1)
                 self.assertEqual(tuple(owners[0].tests), (name,))
                 self.assertIn("-solo", owners[0].name)
+
+    def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
+        # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
+        # Assist over the tiny dual-ISO fixture (9 renders together), so each runs alone and the six that only set levels stay shared.
+        look_assist = RAW_LEVELS_LOOK_ASSIST_SOLOS
+        for name in look_assist:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(tuple(owners[0].tests), (name,))
+                self.assertIn("-solo", owners[0].name)
+        # The tests that only set levels do not render, so they are not solo: they stay in shared shards.
+        for name in (
+            "RawLevelsPipeline.P7_NoRawLevelsValidateMeansNoMeasurement",
+            "RawLevelsPipeline.R10S7_AShortUncompressedExtentIsNotAMeasuredSample",
+            "RawLevelsPipeline.R17A12_RawFixOffAppliesTheOriginalPairUnclamped",
+            "RawLevelsPipeline.R2A11_RawFixOffAppliesTheHeaderLikeTheGui",
+            "RawLevelsPipeline.R5G6_AMixedReceiptPairFailsTheR3A9Contract",
+            "RawLevelsPipeline.R6A5_TheLiteralHeaderPairReachesTheRuntimeUnchanged",
+        ):
+            with self.subTest(shared=name):
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertNotIn("-solo", owners[0].name)
+
+    def test_a_later_raw_levels_test_that_shares_a_prefix_with_a_solo_one_stays_shared(self) -> None:
+        # Adversary pass 1 A1 (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1): the six Look Assist tests are solo by EXACT name. A
+        # prefix match (P5_, R13B1_ ...) would send a light test added later under the same prefix to a shard of its own.
+        # Adversary pass 2: the same holds for a longer name that starts with a solo one (the end anchor), and for a spelling that
+        # differs only by case (the executable selects by exact case, so it is another test).
+        # r2 (EXACT94-SOLO-GUARD-END-ANCHOR-ALL-SIX-1, three r1 seats): the longer name is fed for EACH of the six, not two.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), solo_pattern), [])
+        self.assertEqual(len(RAW_LEVELS_NEIGHBOURS), 4 + 3 * len(RAW_LEVELS_LOOK_ASSIST_SOLOS))
+        # A9: a solo alternative added for a first-letter case variant is caught by that neighbour.
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(case_alternative=name):
+                variant = name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:]
+                mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(variant, made_solo)
+
+    def test_dropping_the_end_anchor_of_any_one_solo_name_is_caught(self) -> None:
+        # The mutation the hardening exists for: the end anchor dropped on ONE of the six names (that name moved to its own
+        # alternative with no `$`) must turn the guard red, for each of the six in turn.
+        solo_pattern = _solo_pattern(self.part_job)
+        group = "^RawLevelsPipeline\\.(" + "|".join(name.split(".", 1)[1] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in RAW_LEVELS_LOOK_ASSIST_SOLOS if other != name]
+                mutated = solo_pattern.replace(group, "^RawLevelsPipeline\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\."), 1)
+                self.assertNotEqual(mutated, solo_pattern)
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(name + "_HeaderOnly", made_solo)
+
+    def test_no_one_letter_case_variant_of_a_solo_name_is_solo(self) -> None:
+        # Adversary r2 A9: the case neighbours covered the all-lower-case and first-letter spellings only, so a pattern that also
+        # admitted `...P5_HandSetLevelsSurviveReopenAndLookAssisT` passed. Every spelling that differs from one of the six in the
+        # case of ONE letter (class or test part) is another gtest name, and the solo pattern must admit none of them.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_one_letter_case_variants_made_solo(solo_pattern), [])
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            for position in (len(name) - 1, len(name) // 2, len("RawLevelsPipeline.")):
+                with self.subTest(case_alternative=name, position=position):
+                    variant = name[:position] + name[position].swapcase() + name[position + 1 :]
+                    mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
+                    self.assertEqual(_one_letter_case_variants_made_solo(mutated), [variant])
+
+    def test_the_solo_pattern_admits_no_raw_levels_name_but_the_six(self) -> None:
+        # r7 (adversary r7 pass 6c2618d7 A8; f6328e0a A5): the neighbour list above is a list of names a later card COULD add,
+        # so a rule shaped for a name not on it (`|AssistL$` for a later `...LookAssistL`) passed. The pattern's shape allows only
+        # literals, `\.`, groups, `|`, `^` and `$`, so every name it admits is spelled out here and checked instead: each
+        # alternative starts with `^`, and the only RawLevelsPipeline names it can admit are the six, each by its exact name.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern), [])
+        for added in (
+            "AssistL$", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssistL$", "^RawLevels", "^Raw",
+            "^RawLevelsPipeline\\.P5_", "(^RawLevelsPipeline\\.X$)", "", "^(Raw|Look)LevelsPipeline\\.", "Pipeline\\.P5_",
+            # r8 (adversary f6977241 A10): a case variant of the suite prefix, open or exact.
+            "^raWLevels", "^rawlevelspipeline\\.", "^RAWLEVELSPIPELINE\\.P5_HandSetLevelsSurviveReopenAndLookAssist$",
+        ):
+            with self.subTest(added=added):
+                self.assertNotEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + added), [], added)
+        for kept in ("^OtherClass\\.", "^RawLevelsPipelineX\\.", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssist$"):
+            with self.subTest(kept=kept):
+                self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + kept), [], kept)
+        # r7 pass 2 (adversary 74b9f100 A9): a pattern that spells too many names is refused, not expanded (30 groups of two
+        # would be 2**30 spellings).
+        blown = solo_pattern + "|^OtherClass\\." + "(A|B)" * 30 + "$"
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(blown), [])
+        # r10 (adversary bc764dfd A5): 600 nested groups around one spelling raised RecursionError; they are refused with a
+        # reason. 50 nested groups are still read (r10 pass 58314be1 A3), and 51 are refused.
+        deep = solo_pattern + "|" + "(" * 600 + "^OtherClass\\." + ")" * 600
+        self.assertEqual(_solo_alternatives_beyond_the_six(deep), ["the solo pattern nests groups deeper than 50"])
+        for groups, expected in ((1, []), (50, []), (51, ["the solo pattern nests groups deeper than 50"])):
+            with self.subTest(groups=groups):
+                nested = solo_pattern + "|" + "(" * groups + "^OtherClass\\." + ")" * groups
+                self.assertEqual(_solo_alternatives_beyond_the_six(nested), expected)
+        # One of the six dropped is caught too: the six are solo, each by its exact name.
+        dropped = solo_pattern.replace("P5_HandSetLevelsSurviveReopenAndLookAssist|", "", 1)
+        self.assertNotEqual(dropped, solo_pattern)
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(dropped), [])
+
+
+_SOLO_SPELLINGS_CAP = 10000
+# r10 (adversary bc764dfd A5): groups nested deeper than this are refused with a reason, before Python's recursion limit.
+_SOLO_GROUP_DEPTH_CAP = 50
+
+
+def _solo_spellings(pattern: str) -> list[str]:
+    """Every string the solo pattern spells, `^` and `$` kept as characters (its shape: literals, `\\.`, groups, `|`, `^`, `$`)."""
+    # The open groups around the alternation being read: the whole pattern is read at -1 + 1 = 0 (r10 pass 58314be1 A3: it
+    # started at 0, so the pattern itself took one level and 50 nested groups were refused).
+    depth = -1
+
+    def alternation(index: int) -> tuple[list[str], int]:
+        nonlocal depth
+        depth += 1
+        if depth > _SOLO_GROUP_DEPTH_CAP:
+            raise ValueError(f"the solo pattern nests groups deeper than {_SOLO_GROUP_DEPTH_CAP}")
+        try:
+            return alternatives(index)
+        finally:
+            depth -= 1
+
+    def alternatives(index: int) -> tuple[list[str], int]:
+        options, index = sequence(index)
+        while index < len(pattern) and pattern[index] == "|":
+            more, index = sequence(index + 1)
+            options += more
+            if len(options) > _SOLO_SPELLINGS_CAP:
+                raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
+        return options, index
+
+    def sequence(index: int) -> tuple[list[str], int]:
+        spelled = [""]
+        while index < len(pattern) and pattern[index] not in "|)":
+            if pattern[index] == "(":
+                inner, index = alternation(index + 1)
+                if index >= len(pattern) or pattern[index] != ")":
+                    raise ValueError("unbalanced group in the solo pattern")
+                index += 1
+                # r7 pass 2 (adversary 74b9f100 A9): refuse a pattern that spells too many names instead of expanding it.
+                if len(spelled) * len(inner) > _SOLO_SPELLINGS_CAP:
+                    raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
+                spelled = [head + tail for head in spelled for tail in inner]
+            elif pattern[index] == "\\":
+                spelled = [head + pattern[index + 1] for head in spelled]
+                index += 2
+            else:
+                spelled = [head + pattern[index] for head in spelled]
+                index += 1
+        return spelled, index
+
+    spelled, end = alternation(0)
+    if end != len(pattern):
+        raise ValueError("unbalanced group in the solo pattern")
+    return spelled
+
+
+def _solo_alternatives_beyond_the_six(pattern: str) -> list[str]:
+    """Why the solo pattern could admit a RawLevelsPipeline name other than the six, or miss one of them; [] if it cannot."""
+    reasons: list[str] = []
+    exact: set[str] = set()
+    try:
+        spellings = _solo_spellings(pattern)
+    except ValueError as error:
+        return [str(error)]
+    for spelling in spellings:
+        body = spelling.lstrip("^")
+        anchored = body != spelling
+        literal = body.rstrip("$")
+        whole = literal != body
+        if "^" in literal or "$" in literal:
+            continue  # an anchor inside a name never matches
+        if not anchored:
+            reasons.append(f"{spelling!r}: no ^, so it matches inside any name")
+        # r8 (adversary f6977241 A10): the suite prefix is compared without case, so `^raWLevels` (a case variant of the suite
+        # that a legal test name can carry) is read as a RawLevelsPipeline prefix too.
+        elif whole:
+            if literal.lower().startswith("rawlevelspipeline."):
+                exact.add(literal)
+                if literal not in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+                    reasons.append(f"{spelling!r}: a RawLevelsPipeline name that is not one of the six")
+        elif literal.lower().startswith("rawlevelspipeline.") or "rawlevelspipeline.".startswith(literal.lower()):
+            reasons.append(f"{spelling!r}: no $, so it admits every later RawLevelsPipeline name with this prefix")
+    missing = sorted(set(RAW_LEVELS_LOOK_ASSIST_SOLOS) - exact)
+    if missing:
+        reasons.append(f"not solo by exact name: {missing}")
+    return reasons
+
+
+def _one_letter_case_variants_made_solo(solo_pattern: str) -> list[str]:
+    """Each spelling of the six solo names with ONE letter's case swapped that `solo_pattern` matches (as `-cmatch` does)."""
+    solo = re.compile(solo_pattern)
+    return [
+        variant
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS
+        for position, char in enumerate(name)
+        if char.isalpha()
+        for variant in (name[:position] + char.swapcase() + name[position + 1 :],)
+        if solo.search(variant)
+    ]
+
+
+# The six Look Assist RawLevelsPipeline tests that run alone (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1).
+RAW_LEVELS_LOOK_ASSIST_SOLOS = (
+    "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
+    "RawLevelsPipeline.P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline",
+    "RawLevelsPipeline.R3A9_RawFixOffLookAssistLeavesTheHeaderLevels",
+    "RawLevelsPipeline.R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack",
+    "RawLevelsPipeline.R13B1_APartialVerdictOwnsOnlyTheDecidedLevel",
+    "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist",
+)
+# Names a later card could add that must stay shared: a shared prefix (adversary pass 1 A1), a longer name that starts with a
+# solo one, for every one of the six (the end anchor; pass 2, widened to all six in r2), and a case variant (pass 2).
+RAW_LEVELS_NEIGHBOURS = (
+    "RawLevelsPipeline.P5_HeaderOnly",
+    "RawLevelsPipeline.P6_HeaderOnly",
+    "RawLevelsPipeline.R3A9_HeaderOnly",
+    "RawLevelsPipeline.R13B1_HeaderOnly",
+    *(name + "_HeaderOnly" for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    *(name.lower() for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    # Adversary r2 pass 1 A9: the spelling that differs only in the test name's first letter (RawLevelsPipeline.p5_...).
+    *(name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+)
+
+
+def _raw_levels_neighbours_made_solo(test_names: list[str], tests_per_shard: int, solo_pattern: str) -> list[str]:
+    """The RAW_LEVELS_NEIGHBOURS that the plan, with these names added, would put in a shard of their own."""
+    names = sorted(set(test_names) | set(RAW_LEVELS_NEIGHBOURS))
+    shards = plan.build_shards(names, tests_per_shard, solo_pattern)
+    made_solo = []
+    for name in RAW_LEVELS_NEIGHBOURS:
+        owners = [shard for shard in shards if name in shard.tests]
+        assert len(owners) == 1, f"{name} is in {len(owners)} shards"
+        if "-solo" in owners[0].name:
+            made_solo.append(name)
+    return made_solo
 
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
@@ -808,7 +1070,7 @@ class PipelineStepBodyPinTests(unittest.TestCase):
             "          }"
         )
         cases = [
-            ("A1 second shard loop after the first", _insert_before(self.part_job, "# Part 2 owns", second_loop)),
+            ("A1 second shard loop after the first", _insert_before(self.part_job, "if ($part -eq 2) {", second_loop)),
             ("A1 second shard loop at the end of the step", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", second_loop)),
             ("A1 exit before the expected-failure check", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", "exit 0")),
             ("A2 if: limited to workflow_dispatch", self.part_job.replace(header, header + " && github.event_name == 'workflow_dispatch'", 1)),
@@ -974,7 +1236,22 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-PART_JOB_SHA256 = "bdb9dc3368bb021e166225a9f1017868f84ef662f9231f0f0ef55016c4f96682"
+# CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: re-pinned for the Display parity step's bounded runner (same filter, same
+# 900 s bound, no added work; sol B2), so the seeds are not re-measured.
+# r3: re-pinned for the same runner's r3 shape in the Display parity step (bounded spool read in its own runspace, note
+# before the read, incomplete on an unreadable spool, spools closed on a failed launch; adversary r2 A1-A4). Same filter,
+# same 900 s bound, a few milliseconds of added work per child, so the seeds are not re-measured.
+# r4: re-pinned for the runner's r4 shape in the Display parity step (monotonic verdict with no wall-clock ExitTime, batch
+# judging, a try per note write, the reader closing late spools; adversary r3 pass 3 A1-A5). The parity step passes one
+# child, so it does the same waits in the same order as r3; the seeds are not re-measured.
+# r4 fix iteration 1: re-pinned again for the parity copy (clock before Process.Start, the clock read again after the exit
+# wait, kills after every exit wait, no suite-log argument, the reader closing the spools once the pumps end; adversary r4
+# pass 1 A1, A2, A4-A6). Same filter, same 900 s bound, one child: the seeds are not re-measured.
+# r5: re-pinned for the parity copy's r5 shape (the drain judged by the launch Clock read after WaitAll, a throwing process
+# wait read as a timeout, the runner's own lines compacted; adversary r4 pass 2 A4, A6). Same filter, same 900 s bound, one
+# child, no added wait: the seeds are not re-measured. r5 fix iteration 1: re-pinned again, the typed 240-second default back
+# on a line of its own (adversary r5 pass 1 A1); text only.
+PART_JOB_SHA256 = "44a80dd14ab04afaf66454bd76d595701d1728ad6b50ef9636923b8eece9dfc6"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
