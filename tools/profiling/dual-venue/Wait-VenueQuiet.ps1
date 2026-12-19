@@ -146,6 +146,10 @@ param(
     [Parameter(ParameterSetName = 'Live')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
     [Parameter(ParameterSetName = 'Live', Mandatory = $true)][string]$WorkDir,
     [Parameter(ParameterSetName = 'Live')][string]$GateLog = '',
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): the encoding -GateLog already holds, read by the CALLER under its pin of the name (Invoke-VenueLeaseBatch.ps1,
+    # VenueLegSpecPreflight.psm1 Get-VenuePinnedLogEncoding), for the hard-cutoff appender, which never reads the file itself. Unset: UTF-8 with no mark, as before.
+    # ('' is a member of the set: an explicit empty value means the same as none.)
+    [Parameter(ParameterSetName = 'Live')][ValidateSet('', 'utf-16LE', 'utf-16BE', 'utf-32LE', 'utf-32BE')][string]$GateLogEncoding = '',
     [Parameter(ParameterSetName = 'Live')][string]$AgentShare = '',
     [Parameter(ParameterSetName = 'Live')][switch]$AllowShareOverride,
     [Parameter(ParameterSetName = 'Live')][int]$RecheckSec = 90,
@@ -273,13 +277,20 @@ function Write-Gate([string]$Line) {
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
 # that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
-# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r4: with a hard cutoff the gate log is appended in UTF-8 ([IO.File]::AppendAllText), whatever the file holds; Add-Content, without one, keeps
-# an existing file's encoding. That is a contract on the caller, not an encoding check: the only caller that passes -HardCutoffUtc/-HardCutoffTs is Invoke-VenueLeaseBatch.ps1,
-# and the -GateLog it passes is its own run output <RunDir>\gate.log (its output census, its name pin, created empty when absent), which only this script writes, Add-Content and
-# this appender alike, so it is UTF-8 from its first byte. r1-r3 read the file's mark to keep a UTF-16 log's encoding here; every form of that read (per line, once at startup,
-# waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log. A run dir
-# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing).
-$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r4: with a hard cutoff the gate log is appended by [IO.File]::AppendAllText; Add-Content, without one, keeps an existing file's encoding.
+# r1-r3 read the file's mark HERE to keep a UTF-16 log's encoding; every form of that read (per line, once at startup, waited for or queued behind) added I/O, latency or a stale
+# decision to this bounded path, so none is kept. r8 (sol r7 B1): a run dir REUSED with a gate.log another tool wrote in UTF-16 got UTF-8 lines, which a reader that honours the
+# mark (VenueChain.psm1 ConvertFrom-VenueGateLog) cannot see. The mark is now read by the caller, under its pin of the name and before the launch (the only hard-cutoff caller,
+# Invoke-VenueLeaseBatch.ps1), and handed here as -GateLogEncoding: the appender writes in it (no preamble; the file already has its mark), and without it in UTF-8 with no mark,
+# exactly as before. No read of the file is added here. A caller that cannot read the mark hands this script no gate log at all (it fails closed, typed, on its own stderr).
+# (Its own name: $script:GateLogEncoding IS the [string] parameter variable, whose type and set would refuse an Encoding object.)
+$script:GateLogTextEncoding = $(switch ($GateLogEncoding) {
+        'utf-16LE' { [Text.UnicodeEncoding]::new($false, $false) }
+        'utf-16BE' { [Text.UnicodeEncoding]::new($true, $false) }
+        'utf-32LE' { [Text.UTF32Encoding]::new($false, $false) }
+        'utf-32BE' { [Text.UTF32Encoding]::new($true, $false) }
+        default { $null } })
+$script:GateLogAppender = { param($path, $text) if ($args.Count -gt 0) { [IO.File]::AppendAllText($path, $text, $args[0]) } else { [IO.File]::AppendAllText($path, $text) } }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
 function Add-GateLogLineByHardCutoff([string]$Line) {
@@ -289,6 +300,7 @@ function Add-GateLogLineByHardCutoff([string]$Line) {
         $ps = $script:GateLogPs
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
         [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
+        if ($null -ne $script:GateLogTextEncoding) { [void]$ps.AddArgument($script:GateLogTextEncoding) }
         # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
         # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
         if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }

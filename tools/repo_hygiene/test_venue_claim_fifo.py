@@ -2167,8 +2167,10 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
         for token in ("GateLogMarkReader", "GateLogMarkH", "GateLogQueue", "Start-GateLogMarkRead", "GATELOG_NOT_UTF8", "CurrentEncoding"):
             self.assertNotIn(token, code, f"r4: {token} is back on the hard-cutoff gate-log path")
+        # r8 (sol r7 B1): the appender writes in the encoding the caller read under its pin (a third argument), else exactly the base's UTF-8 append; it reads nothing itself
         self.assertEqual([l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")],
-                         ["$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }"])
+                         ["$script:GateLogAppender = { param($path, $text) if ($args.Count -gt 0) { [IO.File]::AppendAllText($path, $text, $args[0]) } "
+                          "else { [IO.File]::AppendAllText($path, $text) } }"])
         fn = src[src.index("function Add-GateLogLineByHardCutoff"):]
         fn = fn[:fn.index("\n}\n") + 3]
         self.assertIn("[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)\n", fn, fn)
@@ -2193,6 +2195,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
             "$ps = $script:GateLogPs",
             "$ps.Commands.Clear(); $ps.Streams.Error.Clear()",
             "[void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)",
+            "if ($null -ne $script:GateLogTextEncoding) { [void]$ps.AddArgument($script:GateLogTextEncoding) }",
             "if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }",
             "$h = $ps.BeginInvoke()",
             "$leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))",
@@ -2208,9 +2211,11 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         # adversary-02232594.json A4: any spelling of the parameter in code counts (quoted in an argument list, or bare as in `& $quiet -HardCutoffUtc $c`), comment lines do not
         def code_of(p: Path) -> str:
             return "\n".join(l for l in p.read_text(encoding="utf-8", errors="replace").splitlines() if not l.lstrip().startswith("#"))
+        # r8 (opus key3 r7 H1, sol r7 hardening 1): and the bare NAME, so a splatted hashtable key (`$x = @{ HardCutoffUtc = $c }; & $quiet @x`) or a $PSDefaultParameterValues
+        # entry ('*:HardCutoffTs') counts as a caller too. A name built from string pieces at run time is not seen (successor TEST-HARDCUTOFF-CALLER-CENSUS-SPELLINGS-1).
         tools = QUIET.parents[2]
         callers = sorted(p.relative_to(tools).as_posix() for p in list(tools.rglob("*.ps1")) + list(tools.rglob("*.psm1"))
-                         if p.resolve() != QUIET.resolve() and re.search(r"(?i)-HardCutoff(?:Utc|Ts)\b", code_of(p)))
+                         if p.resolve() != QUIET.resolve() and re.search(r"(?i)HardCutoff(?:Utc|Ts)\b", code_of(p)))
         self.assertEqual(callers, ["profiling/dual-venue/Invoke-VenueLeaseBatch.ps1"], callers)
         batch = (QUIET.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertIn("'-GateLog', (Join-Path $RunDir 'gate.log'),", batch)
@@ -2280,6 +2285,134 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
                 self.assertEqual(lines[0], "PRIOR é line")
                 self.assertTrue(any(l.startswith("PROBE venue-quiet-probe-") for l in lines), lines)
                 self.assertEqual(read_states(log), ["QUIET"])
+
+    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1, opus key3 r7 H2): the r4 premise ("the batch's gate.log is UTF-8 from its first byte") does not hold for a REUSED run
+    # dir: the name pin opens an existing gate.log without truncating it, so a log another tool wrote with a UTF-16 mark took the probe's UTF-8 hard-cutoff lines, and the
+    # module's reader (which honours the mark) lost the new PROBE records. Sol's catalogue row, end to end through the batch's own Invoke-QuietProbe (lifted from its AST, with
+    # the real preflight module's pin and the real probe script beside a fake um-run): RunDir\gate.log seeded with a mark and one BUSY record, the batch's thermal re-probe with
+    # its hard cutoff answers QUIET. Every mark the reader honours must end with BOTH records, the seed intact and the file in one encoding; a UTF-8 (marked or not) or new log
+    # is handed over exactly as before (no -GateLogEncoding). RED on da3f5d80: the UTF-16 and UTF-32 cells read ["BUSY"] (the QUIET record is lost).
+    SEED_BUSY = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=90,90,90 mean=90.0% state=BUSY note=seed é\r\n"
+    BATCH_PROBE_PS = r"""
+param([string]$Batch, [string]$Preflight, [string]$Thermal, [string]$Chain, [string]$RunDir, [string]$QuietScript, [string]$Share, [string]$Pwsh, [string]$Stub)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Batch, [ref]$null, [ref]$null)
+Import-Module $Preflight -Force -DisableNameChecking
+Import-Module $Thermal -Force -DisableNameChecking
+foreach ($n in 'Get-ProbeLaunchVerdict', 'Get-IdleAllowanceSec', 'Get-ThermalElapsedSec', 'Invoke-QuietProbe') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+}
+if ($Stub -eq 'unreadable') { function Get-VenuePinnedLogEncoding { [pscustomobject]@{ state = 'UNREADABLE'; name = ''; reason = 'stub: the mark could not be read' } } }
+function Test-RunDirWrite { $true }; function Get-VenueClaimKeeperLoss { $null }; function L { }
+function ConvertFrom-VenueProbeHeatLine { [pscustomobject]@{ heat = 'unknown'; text = ''; thresholdsSource = $null; reason = $null } }
+function Invoke-ProbeChild { $global:seenArgs = @($args); & $Pwsh @args -AgentShare $Share -AllowShareOverride -GatePollSec 1 -ReadAttempts 1 -ReadBackoffSec 0 -ForeignFloorProbes 0 -MaxGateSec 60 }
+$pwshExe = 'Invoke-ProbeChild'; $Venue = 'bachelor'; $ThresholdPercent = 20; $RecheckSec = 1
+$claimKeeper = $null; $claim = [pscustomobject]@{ expiresUtc = [DateTime]::UtcNow.AddHours(1) }; $leaseEnd = [DateTime]::UtcNow.AddHours(2); $LeaseMarginSec = 60; $legBudget = 0
+$idleAnchorTs = $null; $probeIdleCap = 600; $ThermalWaitCapSec = 600; $ThermalDispatchGraceSec = 1; $ThermalPollSec = 1
+$deadline = [DateTime]::UtcNow.AddSeconds(150)
+$th = @{ firstHotUtc = [DateTime]::UtcNow; firstHotTs = [Diagnostics.Stopwatch]::GetTimestamp(); slowProbeSec = 0 }
+$global:seenArgs = @()
+$q = Invoke-QuietProbe 'leg' 'r8' 120 $th
+if ($script:QuietGatePin) { $script:QuietGatePin.Dispose(); $script:QuietGatePin = $null }
+Import-Module $Chain -Force -DisableNameChecking
+$recs = ConvertFrom-VenueGateLog -Path @((Join-Path $RunDir 'gate.log')) -Venue bachelor
+$states = @($recs | ForEach-Object { [string]$_.state })
+[ordered]@{ verdict = [string]$q.verdict; code = [string]$q.code; args = @($global:seenArgs | ForEach-Object { [string]$_ }); states = $states } | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def run_batch_probe(self, name: str, seed: bytes | None, stub: str = "") -> tuple[dict, Path, str]:
+        quiet, _root = self.fake_umrun_tree(f"r8-batch-{name}", [{"samples": [1, 1, 1]}])
+        share = self.case / f"share-r8-batch-{name}"
+        (share / "inbox").mkdir(parents=True)
+        (share / "running").mkdir()
+        # the probe binds -GateLog to its -WorkDir or a .claude-state directory; the batch's gate.log sits beside its quiet\ work dir, so the run dir is under .claude-state
+        run = self.case / ".claude-state" / f"run-r8-batch-{name}"
+        run.mkdir(parents=True)
+        if seed is not None:
+            (run / "gate.log").write_bytes(seed)
+        f = self.case / f"r8-batch-probe-{name}.ps1"
+        f.write_text(self.BATCH_PROBE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Batch", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Preflight", str(DV / "VenueLegSpecPreflight.psm1"), "-Thermal", str(DV / "VenueThermalGate.psm1"), "-Chain", str(MODULE), "-RunDir", str(run),
+                            "-QuietScript", str(quiet), "-Share", str(share), "-Pwsh", PWSH, "-Stub", stub], capture_output=True, text=True, timeout=240)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads([l for l in r.stdout.splitlines() if l.strip()][-1])
+        got["states"] = [got["states"]] if isinstance(got["states"], str) else list(got["states"] or [])
+        return got, run / "gate.log", r.stderr
+
+    def test_encoding_preserve_1_r8_sol_b1_a_reused_marked_gate_log_keeps_every_probe_record(self) -> None:
+        cells = (("utf-16-le", "utf-16-le", b"\xff\xfe", "utf-16LE"), ("utf-16-be", "utf-16-be", b"\xfe\xff", "utf-16BE"),
+                 ("utf-32-le", "utf-32-le", b"\xff\xfe\x00\x00", "utf-32LE"), ("utf-32-be", "utf-32-be", b"\x00\x00\xfe\xff", "utf-32BE"),
+                 ("utf-8-bom", "utf-8", b"\xef\xbb\xbf", None), ("utf-8-plain", "utf-8", b"", None))
+        for label, codec, bom, want_enc in cells:
+            with self.subTest(seed=label):
+                seed = bom + self.SEED_BUSY.encode(codec)
+                got, log, err = self.run_batch_probe(label, seed)
+                a = got["args"]
+                self.assertEqual(got["verdict"], "QUIET", f"{got} {err}")
+                self.assertIn("-HardCutoffUtc", a, f"the re-probe ran without the hard cutoff, so this is not B1's path: {a}")
+                self.assertIn("-GateLog", a, a)
+                raw = log.read_bytes()
+                self.assertTrue(raw.startswith(seed), raw[:80])
+                # sol's symptom first: the reader that honours the mark must see both records
+                self.assertEqual(got["states"], ["BUSY", "QUIET"], f"{label}: the quiet-rate history lost a probe record: {got['states']} {raw[:240]!r}")
+                try:
+                    lines = raw[len(bom):].decode(codec).splitlines()
+                except UnicodeDecodeError as e:
+                    self.fail(f"{label}: the reused gate log holds bytes of another encoding: {e} {raw[:200]!r}")
+                self.assertEqual(lines[0], self.SEED_BUSY.rstrip("\r\n"))
+                self.assertEqual(sum(1 for l in lines if l.startswith("PROBE venue-quiet-probe-")), 2, lines)
+                if want_enc:
+                    self.assertEqual(a[a.index("-GateLogEncoding") + 1] if "-GateLogEncoding" in a else None, want_enc, a)
+                else:
+                    self.assertNotIn("-GateLogEncoding", a, a)
+        with self.subTest(seed="absent"):
+            got, log, err = self.run_batch_probe("absent", None)
+            self.assertNotIn("-GateLogEncoding", got["args"], got)
+            self.assertFalse(log.read_bytes().startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")), log.read_bytes()[:8])
+            self.assertEqual(got["states"], ["QUIET"], f"{got} {err}")
+
+    # r8: the fail-closed branch. A mark the batch cannot read (or a code page no appender writes) is never guessed: the probe gets no gate log at all (it still runs and its
+    # verdict stands), the reason is typed on stderr (GATE_LOG_ENCODING_UNREADABLE), and the reused log is left byte for byte as it was, so no reader meets two encodings.
+    def test_encoding_preserve_1_r8_an_unreadable_mark_hands_the_probe_no_gate_log(self) -> None:
+        seed = b"\xff\xfe" + self.SEED_BUSY.encode("utf-16-le")
+        got, log, err = self.run_batch_probe("unreadable", seed, stub="unreadable")
+        self.assertEqual(got["verdict"], "QUIET", f"{got} {err}")
+        self.assertNotIn("-GateLog", got["args"], got)
+        self.assertNotIn("-GateLogEncoding", got["args"], got)
+        self.assertRegex(err, r"(?m)^GATE_LOG_ENCODING_UNREADABLE gate log not handed to the probe leg: stub: the mark could not be read", err)
+        self.assertEqual(log.read_bytes(), seed)
+        self.assertEqual(got["states"], ["BUSY"], got)
+
+    # r8: the module's read through the pin, cell by cell (StreamReader's detection, the one Add-Content and the reader use), and the pin still held after it (the name cannot be
+    # deleted while the probe runs). Every code page it can answer has a value the probe's -GateLogEncoding accepts.
+    def test_encoding_preserve_1_r8_the_pinned_mark_read_names_the_files_encoding(self) -> None:
+        cells = {"empty": b"", "plain": b"PRIOR\r\n", "utf-8-bom": b"\xef\xbb\xbfPRIOR\r\n", "utf-16-le": b"\xff\xfe" + "PRIOR\r\n".encode("utf-16-le"),
+                 "utf-16-be": b"\xfe\xff" + "PRIOR\r\n".encode("utf-16-be"), "utf-32-le": b"\xff\xfe\x00\x00" + "PRIOR\r\n".encode("utf-32-le"),
+                 "utf-32-be": b"\x00\x00\xfe\xff" + "PRIOR\r\n".encode("utf-32-be")}
+        want = {"empty": "UTF8:", "plain": "UTF8:", "utf-8-bom": "UTF8:", "utf-16-le": "FOREIGN:utf-16LE", "utf-16-be": "FOREIGN:utf-16BE",
+                "utf-32-le": "FOREIGN:utf-32LE", "utf-32-be": "FOREIGN:utf-32BE"}
+        d = self.case / "r8-mark-cells"
+        d.mkdir()
+        q = lambda s: str(s).replace("'", "''")
+        lines = [f"Import-Module '{q(DV / 'VenueLegSpecPreflight.psm1')}' -Force -DisableNameChecking", "$out = [ordered]@{}"]
+        for k, b in cells.items():
+            (d / f"{k}.log").write_bytes(b)
+            lines.append(f"$p = Lock-VenueChainOutputName -Path '{q(d / (k + '.log'))}'; $e = Get-VenuePinnedLogEncoding -Pin $p.pin -Path '{q(d / (k + '.log'))}'; "
+                         f"$del = try {{ [IO.File]::Delete('{q(d / (k + '.log'))}'); 'deleted' }} catch {{ 'held' }}; $p.pin.Dispose(); "
+                         f"$out['{k}'] = \"$($p.state)|$($e.state):$($e.name)|$del\"")
+        lines.append("$out | ConvertTo-Json -Compress")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got, {k: f"PINNED|{v}|held" for k, v in want.items()})
+        for k, b in cells.items():
+            self.assertEqual((d / f"{k}.log").read_bytes(), b, f"{k}: the mark read changed the file")
+        quiet = QUIET.read_text(encoding="utf-8")
+        self.assertIn("[ValidateSet('', 'utf-16LE', 'utf-16BE', 'utf-32LE', 'utf-32BE')][string]$GateLogEncoding = '',", quiet)
+        # (opus key3 r7 H1) the caller census below counts a splatted or default-valued spelling of the hard-cutoff names, not only the dashed one
+        self.assertRegex("$x = @{ HardCutoffUtc = $c; GateLog = $log }; & $quiet @x", r"(?i)HardCutoff(?:Utc|Ts)\b")
+        self.assertRegex("$PSDefaultParameterValues['*:HardCutoffTs'] = 1", r"(?i)HardCutoff(?:Utc|Ts)\b")
 
     def test_r6_adv_a3_no_wait_in_the_probe_script_reads_a_local_clock(self) -> None:
         # the class (A3's siblings :277, :278, :289, :306, :1628): outside the probe job's own text, the script reads no local clock (Get-Date, [DateTime]::Now, LocalDateTime,

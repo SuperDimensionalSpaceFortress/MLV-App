@@ -250,6 +250,25 @@ public static class VenueLegSpecNative {
             return sr.CurrentEncoding;
         }
     }
+    // VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): the code page an append to a PINNED name (PinChecked) must use, so a child that appends by name (the probe's
+    // hard-cutoff gate-log appender, which cannot read the mark itself on its bounded path) writes in the file's own encoding. The mark is read through a read handle re-opened
+    // from the PIN (ReOpenFile), so it is the pinned file, never whatever the name points at by now; the detection is AppendEncoding's (StreamReader's, the one Add-Content
+    // uses): 65001 for no mark, a UTF-8 mark or an empty file; 1200 / 1201 UTF-16 LE / BE; 12000 / 12001 UTF-32 LE / BE. 0 read (codePage set), 3 FAILED (error).
+    public static int PinnedAppendCodePage(SafeFileHandle pin, string path, out int codePage, out string error) {
+        codePage = 0; error = null;
+        try {
+            SafeFileHandle rh = ReOpenFile(pin, 0x80000000u, 7u, 0u);
+            if (rh.IsInvalid) { int code = Marshal.GetLastWin32Error(); rh.Dispose(); throw new Win32Exception(code, "cannot read the encoding of '" + path + "'"); }
+            using (FileStream rs = new FileStream(rh, FileAccess.Read, 1)) {
+                if (rs.Length == 0) { codePage = 65001; return 0; }
+                using (StreamReader sr = new StreamReader(rs, new UTF8Encoding(false), true)) {
+                    sr.Peek();
+                    codePage = sr.CurrentEncoding.CodePage;
+                }
+            }
+            return 0;
+        } catch (Exception e) { error = e.Message; return 3; }
+    }
     // r1 adversary pass 3 A4: a folder that exists but whose attributes cannot be read is an error (fail closed), never "absent" (Directory.Exists maps a denied lookup to false)
     // r6 (adversary pass 8 A7): the bound is checked INSIDE every census metadata query, so no call site (a regex match between the last check and the query) can start one after it
     static bool DirPresent(string d, Bound cutoff, string why) {
@@ -671,6 +690,25 @@ function Lock-VenueChainOutputName {
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
+function Get-VenuePinnedLogEncoding {
+    <#
+    .SYNOPSIS
+    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): the encoding a child's append to a name Lock-VenueChainOutputName PINNED must use, read through the pin (the pinned
+    file itself). Returns state UTF8 (no mark, a UTF-8 mark or an empty file: the child's own UTF-8 append is right) | FOREIGN (name: the encoding the child must append in,
+    utf-16LE | utf-16BE | utf-32LE | utf-32BE, Wait-VenueQuiet.ps1 -GateLogEncoding) | UNREADABLE (the mark could not be read, or names a code page no appender writes; reason):
+    the caller fails closed and hands the child no log, so a reader is never left with lines in two encodings.
+    #>
+    param([Parameter(Mandatory)][Microsoft.Win32.SafeHandles.SafeFileHandle]$Pin, [Parameter(Mandatory)][string]$Path)
+    Initialize-VenueLegSpecNative
+    $cp = 0; $e = $null
+    $rc = [VenueLegSpecNative]::PinnedAppendCodePage($Pin, [IO.Path]::GetFullPath($Path), [ref]$cp, [ref]$e)
+    if ($rc -ne 0) { return [pscustomobject]@{ state = 'UNREADABLE'; name = ''; reason = [string]$e } }
+    $name = $(switch ($cp) { 1200 { 'utf-16LE' } 1201 { 'utf-16BE' } 12000 { 'utf-32LE' } 12001 { 'utf-32BE' } default { '' } })
+    if ($cp -eq 65001) { return [pscustomobject]@{ state = 'UTF8'; name = ''; reason = '' } }
+    if ($name) { return [pscustomobject]@{ state = 'FOREIGN'; name = $name; reason = '' } }
+    [pscustomobject]@{ state = 'UNREADABLE'; name = ''; reason = "code page $cp has no gate-log appender" }
+}
+
 function Get-VenueLegDefaultStripDir {
     <#
     .SYNOPSIS
@@ -708,4 +746,4 @@ function Get-VenueLegDefaultStripDir {
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
 Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenuePinnedLogEncoding, Get-VenueLegDefaultStripDir
