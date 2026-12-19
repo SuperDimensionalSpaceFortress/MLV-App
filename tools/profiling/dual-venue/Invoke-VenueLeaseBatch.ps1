@@ -2811,6 +2811,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
         $b.openJobId = "lease-batch-open-$stamp-lb$token"
         $wait = [int][Math]::Max(60.0, [Math]::Min([double]$OpenAdmissionWaitSec, ($deadline - [DateTime]::UtcNow).TotalSeconds))
         L "BATCH_OPEN_SUBMIT batch=$batchNo token=$token job=$($b.openJobId) admissionWaitSec=$wait (the agent requests the lease; heavy-slot.py's cooldown is waited out there)"
+        # r2 pass 4 (adversary-a1e78283.json A7, A2): that line may have stalled (and no longer throws when it then fails). The open's predicate is asked again before the sidecar is
+        # written or its keeper started (a deadline that passed meanwhile sends nothing and leaves nothing on the share), and the admission wait is re-read so it only shrinks.
+        $script:openRefusal = Get-OpenDispatchRefusal $deadline.ToString('o'); if ($script:openRefusal) { throw "the open was refused before its sidecar: $($script:openRefusal.detail)" }
+        $wait = [int][Math]::Max(60.0, [Math]::Min([double]$wait, ($deadline - [DateTime]::UtcNow).TotalSeconds))
         $openSubmitUtc = [DateTime]::UtcNow; $openSubmitTs = [Diagnostics.Stopwatch]::GetTimestamp()
         # r4 (sol r3 B1): the open carries the batch deadline as notAfterUtc, so no lease is taken for it after the deadline, whether or not the agent answers
         # the cancel below. The close job carries none: it must still run after the deadline.
@@ -3076,7 +3080,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     L "RETRY_IN_LEASE leg=$($leg.name) batch=$batchNo reason=$($q.verdict) mean=$(Format-Mean $q.mean) roomSec=$room"
                     # r2 (adversary-2d1b5516.json A2): the lease room is read AGAIN after that log write (it may have stalled, and it no longer throws when it then fails), and the same
                     # room rule is asked on it: the busy sleep below is sized from this reading, never from the one taken before the write (which licensed a sleep past the lease's end)
-                    $roomNow = [int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
+                    # (r2 pass 4, adversary-a1e78283.json A6: floored, so a fractional room is never rounded up into a sleep past it)
+                    $roomNow = [int][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec
                     if (($roomNow - $legBudget) -lt $RecheckSec) {
                         $b.endReason = 'LEASE_REMAINING_SHORT'; $b.endDetail = "after a busy probe ($($q.verdict)) and its retry log line, roomSec=$roomNow - legBudgetSec=$legBudget < recheckSec=${RecheckSec}: leg $($leg.name) goes to the next batch"
                         break
@@ -3153,7 +3158,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                     # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r2 (adversary-2d1b5516.json A2 sibling): nor past the room the lease has left after the leg's budget, read now (the
                     # sleep was sized from $roomNow, read before the THERMAL_WAIT write); the loop top then ends the batch room-short instead of sleeping on a lease that is gone
-                    $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long](([int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec) - $legBudget)))
+                    $sleep = [int][Math]::Min([double]$sleep, [Math]::Max(0L, [long][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec - $legBudget))   # floored (pass 4 A6)
                     if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }
                     continue
                 }
@@ -3424,7 +3429,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)))
                     # r2 (adversary-2d1b5516.json A2 sibling): nor past the lease's room, read now. A cooldown the room cannot hold leaves no room for the next leg either (the loop top
                     # ends the batch room-short), so the cut never shortens a cooldown that a leg follows; it only stops a sleep on a lease that has ended
-                    $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long]([int](($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec)))
+                    $cdSec = [int][Math]::Min([double]$cdSec, [Math]::Max(0L, [long][Math]::Floor(($leaseEnd - [DateTime]::UtcNow).TotalSeconds) - $LeaseMarginSec))   # floored (pass 4 A6)
                     if ($cdSec -gt 0) { Start-Sleep -Seconds $cdSec }
                 }
             }
