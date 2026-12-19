@@ -514,6 +514,16 @@ $ljRcMode = Pick $env:FAKE_LEG_LJ92_RECEIPT $k 'same'
 $ljRcText = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "$v max=60.000 decodes=1000 decoders=4" } else { $v } }
 $ljRcMember = $(if ($ljRcMode -ceq 'absent' -or ($ljRcMode -ceq 'same' -and -not $ljRcV)) { '' } elseif ($ljRcMode -clike 'json:*') { '"lj92Prefetch":' + $ljRcMode.Substring(5) }
     elseif ($ljRcMode -ceq 'same') { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcV)) } else { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcMode)) })
+# r5 fix 1 (adversary-a88bc688.json A1): and, like the real leg's receipt, the identity it was written for: legId, subject (the spec bytes' sha256, the build manifest, the backend it
+# ran) and the declared venue. Only beside an lj92 member, so a receipt of a leg that prints no lj92 line stays byte-identical
+if ($ljRcMember) {
+    $ljSpec = Get-Content -LiteralPath $LegSpec -Raw | ConvertFrom-Json
+    $ljBackend = $(if ($Backend) { $Backend } else { [string]@($ljSpec.backends)[0] })
+    # (and its receiptId, the file name, as every real receipt carries one: two legs' receipts are never the same bytes)
+    $ljRcMember += ',"receiptId":"' + $id + '","legId":' + (ConvertTo-Json -Compress -InputObject ([string]$ljSpec.legId)) + ',"subject":{"legSpecSha256":"' + (Get-FileHash -LiteralPath $LegSpec -Algorithm SHA256).Hash.ToLowerInvariant() +
+        '","buildManifestSha256":' + (ConvertTo-Json -Compress -InputObject ([string]$BuildManifestSha256)) + ',"backend":' + (ConvertTo-Json -Compress -InputObject $ljBackend) + '},"venue":{"declared":' +
+        (ConvertTo-Json -Compress -InputObject ([string]$Venue)) + '}'
+}
 $rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value ('{' + $ljRcMember + '}')
 $edir = Join-Path (Join-Path (Split-Path -Parent $rroot) 'evidence') $id; New-Item -ItemType Directory -Force -Path $edir | Out-Null
 $pre = Pick $env:FAKE_LEG_PRELOADS $k '5'
@@ -542,6 +552,11 @@ if ($hlMode -eq 'expshape') { Set-Content -LiteralPath $rp -Value ('{"schema":"m
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the value the leg prints as DVE_LJ92_PREFETCH_MS on STDOUT (what the real leg reads from its bound run log; 'stderr:<v>' prints it on
 # STDERR instead, which the batch must ignore); absent prints no such line
 $lj = Pick $env:FAKE_LEG_LJ92 $k ''
+# r5 fix 1 (adversary-a88bc688.json A1, its input): FAKE_LEG_REPLAY per call = 1 prints the PREVIOUS call's DVE_RECEIPT_PATH, DVE_RECEIPT_SHA256 and DVE_LJ92_PREFETCH_MS lines instead of
+# its own (its job id and outcome stay its own; no receipt or evidence byte changes)
+$ljLast = Join-Path $share 'fake-leg-lj92-last.json'
+$replay = (Pick $env:FAKE_LEG_REPLAY $k '0') -eq '1'
+if ($replay) { $prev = Get-Content -LiteralPath $ljLast -Raw | ConvertFrom-Json; $lj = [string]$prev.lj }
 # ('dup:<v>' prints 1.000 and then <v>: two lines). r2 (adversary-66e6f9e7.json A2): a plain number <v> prints the real leg's whole line, `<v> max=60.000 decodes=1000 decoders=4`;
 # any other text (a whole line, `UNKNOWN`) is printed as it is
 $ljLine = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "DVE_LJ92_PREFETCH_MS=$v max=60.000 decodes=1000 decoders=4" } else { "DVE_LJ92_PREFETCH_MS=$v" } }
@@ -560,6 +575,7 @@ $legExit = [int](Pick $env:FAKE_LEG_EXIT $k '0'); if ($legExit -ne 0) { exit $le
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A4): FAKE_LEG_STDERR_OUTCOME per call = a second DVE_OUTCOME=<v> line on STDERR, after the stdout one ('none' prints nothing)
 $errOutcome = Pick $env:FAKE_LEG_STDERR_OUTCOME $k 'none'
 if ($errOutcome -cne 'none') { [Console]::Error.WriteLine("DVE_OUTCOME=$errOutcome") }
+if ($replay) { $rp = [string]$prev.rp } else { [ordered]@{ rp = $rp; lj = $lj } | ConvertTo-Json -Compress | Set-Content -LiteralPath $ljLast }
 "DVE_RECEIPT_PATH=$rp"
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (A5): like the real leg, the sha256 of the receipt bytes it wrote; FAKE_LEG_SWAP_RECEIPT per call = 1 then swaps in a
 # quiet receipt + result.json pair that binds itself (the adversary's input), which the batch must read unknown

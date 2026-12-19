@@ -988,13 +988,20 @@ class HostSlowLj92CovariateModuleTests(unittest.TestCase):
 
     def test_the_runner_wiring_reads_no_file_and_is_a_marker_only(self) -> None:
         # adversary-ae54ac49.json A1/A5/A6/A7: no read at all (nothing can hold the batch); the tag never assigns class, counted or outcome
+        # r5 (adversary-2ff6327f.json pass9-A3) and r5 fix 1 (adversary-a88bc688.json A1): the value the leg's receipt binds rides on the ONE host-load read of the verified receipt bytes
+        # (-WithReceiptLj92, with the leg's planned identity formed before it); item 12 itself still reads no file and names the receipt only by its published sha (one reading per receipt)
         src = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
-        start = src.index("$hsBackend = Get-LegRunBackend $leg")
+        start = src.index("# item 12 (BENCH-HOSTSLOW-LJ92-COVARIATE-1): the host-speed covariate")
         end = src.index("$b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row", start)
         block = src[start:end]
         self.assertLess(src.index("$counted = ($class -ceq 'QUIET_PRELOAD_OK')"), start)
-        for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "$receipt"):
+        for forbidden in ("$class =", "$counted =", "$outcome =", "$row['class']", "$row['counted']", "$row['outcome']", "Read-Venue", "Get-Content", "ReadAll", "Test-Path", "Get-VenueLegHostLoad"):
             self.assertNotIn(forbidden, block)
+        self.assertNotIn("$receipt", block.replace("$receiptSha", ""))
+        hl_call = "$hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92 -ReceiptLj92Subject $hsSubject"
+        self.assertEqual(src.count("Get-VenueLegHostLoad -ReceiptPath"), 1)
+        self.assertLess(src.index("$hsBackend = Get-LegRunBackend $leg"), src.index(hl_call))
+        self.assertLess(src.index(hl_call), start)
         self.assertIn("$hsStdoutLines = @(([string]$lp.stdout) -split '\\r\\n|\\r|\\n')", block)   # (r3 pass 6 A4: stdout alone, split on CRLF / CR / LF)
         # (r3: any spelling, a bare marker too, is a claim; r4, adversary-7474d496.json A3: through the one culture-free helper whose name boundary never folds U+212A)
         self.assertIn("$hsLines = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_LJ92_PREFETCH_MS')", block)
@@ -1567,7 +1574,8 @@ class HostSlowLj92CovariateR4Pass9Tests(unittest.TestCase):
             line = str(rng.randint(1, 50000))
             if i % 2 == 0:
                 tails.append(f" ({path}:{line})")
-                want.append(["99.000", 1, False, 27.43])
+                # (r5 fix 1, adversary-a88bc688.json A2: a path holds no `=`, so a `session=4` directory is counted whole: refused, never hidden)
+                want.append(["99.000", 1, False, 27.43] if "=" not in path else [None, None, True, None])
             else:
                 defect = rng.choice(["|", "?", "*", "<", ":", "ext", "noline"])
                 bad = path + " session=4"
@@ -1583,16 +1591,16 @@ class HostSlowLj92CovariateR4Pass9Tests(unittest.TestCase):
 
 @requires_windows_pwsh
 class HostSlowLj92CovariateR4Pass10Tests(unittest.TestCase):
-    """r4 pass 10 (adversary-9208e2fc.json A1-A3): the location's line is the writer's int, its path may carry the `\\\\?\\` prefix and holds balanced parentheses, and an overlap record whose
-    body cut dropped anything but a genuine location is unreadable whole."""
+    """r4 pass 10 (adversary-9208e2fc.json A1-A3): the location's line is the writer's int, its path may carry the `\\\\?\\` prefix (r5 fix 1: and any parenthesis, but no `=`), and an overlap
+    record whose body cut dropped anything but a genuine location is unreadable whole."""
 
     readers = staticmethod(HostSlowLj92CovariateR4Pass9Tests.readers)
     GOOD4 = ("playback_smoke.overlap_summary session=3 raw_prefetch_worker_lj92_ms_avg=27.430 raw_prefetch_worker_lj92_ms_max=60.000 raw_prefetch_worker_decodes=1000 "
              "raw_prefetch_decoders=4")
 
     def test_r4_p10_a1_its_input_a_line_past_the_writers_int_or_an_unbalanced_path_is_no_location(self) -> None:
-        # adversary-9208e2fc.json A1, its input verbatim (`:2147483648`, past QMessageLogContext::line's int), and its class: the same tail with an in-range line (`pending)` closes a
-        # parenthesis the path never opened)
+        # adversary-9208e2fc.json A1, its input verbatim (`:2147483648`, past QMessageLogContext::line's int), and its class: the same tail with an in-range line (r5 fix 1,
+        # adversary-a88bc688.json A2: refused for its `=`, a path holds none; the parenthesis `pending)` closes is legal in a path)
         logs = [R3_MARK + R3_SUM + self.GOOD4 + " diagnostic=transform (pending) session=4/MainWindow.cpp:2147483648)\n",
                 R3_MARK + R3_SUM + self.GOOD4 + " diagnostic=transform (pending) session=4/MainWindow.cpp:7)\n"]
         got = lj92_avgs([ps_str(l) for l in logs])
@@ -1615,10 +1623,11 @@ class HostSlowLj92CovariateR4Pass10Tests(unittest.TestCase):
         got = lj92_avgs([ps_str(log), ps_str(R3_MARK + R3_SUM + self.GOOD4 + " (C:/build/MainWindow.cpp:7)\n")])
         self.assertEqual([(g["ms"], g["why"]) for g in got], [(None, "overlap-summary-record-unreadable"), (27.43, "")], got)
 
-    def test_r4_p10_property_a_tail_is_a_location_iff_its_line_and_parentheses_are_the_writers(self) -> None:
-        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated line numbers around the int bound and generated parenthesis shapes, against the exact oracle (Python int and a
-        # depth count): a tail ` (<path>/session=4/MainWindow.cpp:<line>)` is a location (its session word is the path's, so every reader reads) iff 0 <= line <= 2**31 - 1 and the
-        # path's parentheses never close before they open and end balanced; otherwise `session=4` is a second word and every reader refuses
+    def test_r4_p10_property_a_tail_is_a_location_iff_its_line_is_the_writers(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated line numbers around the int bound and generated parenthesis shapes, against the exact oracle (Python int): a tail
+        # ` (<path>/session/MainWindow.cpp:<line>)` is a location (its session word is the path's, so every reader reads) iff 0 <= line <= 2**31 - 1, whatever parentheses the path holds
+        # (r5 fix 1, adversary-a88bc688.json A2: the r4 balance fact refused legal paths and is gone; the `session=4` directory this row used is now an `=`, counted whole: the
+        # R5Fix1 property covers that); otherwise `session` is a second word and every reader refuses
         rng = random.Random(20261218 + 10)
         cases = []
         for _ in range(16):
@@ -1627,15 +1636,10 @@ class HostSlowLj92CovariateR4Pass10Tests(unittest.TestCase):
             cases.append((line, parens))
 
         def genuine(line: int, parens: str) -> bool:
-            depth = 0
-            for ch in parens:
-                depth += 1 if ch == "(" else -1 if ch == ")" else 0
-                if depth < 0:
-                    return False
-            return 0 <= line <= 2 ** 31 - 1 and depth == 0
+            return 0 <= line <= 2 ** 31 - 1
 
         for line, parens in cases:
-            tail = f" (C:/b {parens}/session=4/MainWindow.cpp:{line})"
+            tail = f" (C:/b {parens}/session/MainWindow.cpp:{line})"
             with self.subTest(tail=tail):
                 self.assertEqual(self.readers(tail), ["99.000", 1, False, 27.43] if genuine(line, parens) else [None, None, True, None])
         self.assertTrue(any(genuine(*c) for c in cases) and not all(genuine(*c) for c in cases), "the generator must cover both outcomes")
@@ -1696,8 +1700,16 @@ R5_LINE = "27.430 max=60.000 decodes=1000 decoders=4"
 R5_QUIET_RESULT = ('{"schema":"mlvapp-gui-smoke-result.v2","hostLoad":{"before":{"collected":true},"after":{"collected":true},"state":"quiet","provisional":false,"reason":"quiet"}}')
 
 
-def r5_receipt(base: Path, members: str, *, result: bool = True) -> tuple[Path, str]:
-    """A receipt at <base>\\receipts\\CARD-1\\leg\\venue\\<id>.json binding a quiet result.json at <base>\\evidence\\<id>; `members` is raw JSON text put before evidence. Returns (path, sha256 HEX)."""
+# r5 fix 1 (adversary-a88bc688.json A1): the identity a receipt was written for (legId, subject.legSpecSha256 / buildManifestSha256 / backend, venue.declared), and the batch's planned one
+R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor"}
+R5_IDENT_JSON = ('"legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"}')
+R5_SUBJECT_PS = "@{ " + "; ".join(f"{k} = '{v}'" for k, v in R5_IDENT.items()) + " }"
+
+
+def r5_receipt(base: Path, members: str, *, result: bool = True, ident: str = R5_IDENT_JSON) -> tuple[Path, str]:
+    """A receipt at <base>\\receipts\\CARD-1\\leg\\venue\\<id>.json binding a quiet result.json at <base>\\evidence\\<id>; `members` is raw JSON text put before evidence (after the identity
+    members `ident`, R5_IDENT's by default). Returns (path, sha256 HEX)."""
+    members = ",".join(m for m in (ident, members) if m)
     import hashlib
     import uuid
     rid = str(uuid.uuid4())
@@ -1726,7 +1738,9 @@ class HostSlowLj92CovariateR5ModuleTests(unittest.TestCase):
         self._td.cleanup()
 
     def readings(self, calls: list[tuple[Path, str, str]]) -> list[dict]:
-        body = ", ".join(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 {ps_str(sha)} {extra})" for p, sha, extra in calls)
+        # (r5 fix 1: a bare `-WithReceiptLj92` is given the planned identity R5_IDENT, as the batch gives it the leg's)
+        body = ", ".join(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 {ps_str(sha)} "
+                         f"{extra + ' -ReceiptLj92Subject ' + R5_SUBJECT_PS if extra == '-WithReceiptLj92' else extra})" for p, sha, extra in calls)
         return module_json(VENUE_CHAIN, body)
 
     def test_r5_pass9_a3_only_a_plain_string_member_of_the_verified_receipt_bytes_is_the_reading(self) -> None:
@@ -1753,7 +1767,7 @@ class HostSlowLj92CovariateR5ModuleTests(unittest.TestCase):
                 "foreach ($step in @('0.05', '0.25', '1.0')) { foreach ($i in 0..20) { $d = [decimal]$i * [decimal]'0.25'; "
                 "& $vc { param($s, $t) $script:r5n = 0; $script:r5s = [double]$s; $script:r5t = $t; $script:VenueTestUtcNowScript = { $script:r5n++; $script:r5t.AddSeconds($script:r5n * $script:r5s) } } $step $t0; "
                 "$end = $t0.AddSeconds([double]$d); "
-                f"$h = Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReadTimeoutSec 20.0 -CallDeadlineUtc $end; "
+                f"$h = Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS} -ReadTimeoutSec 20.0 -CallDeadlineUtc $end; "
                 "$h = Limit-VenueHostLoadToDeadline -Standing $h -DeadlineUtc $end; $n = & $vc { $script:r5n }; & $vc { $script:VenueTestUtcNowScript = $null }; "
                 "[pscustomobject]@{ step = $step; d = $d.ToString([Globalization.CultureInfo]::InvariantCulture); n = $n; state = [string]$h.state; "
                 "lj = $(if ($h.PSObject.Properties['receiptLj92']) { $h.receiptLj92 } else { $null }) } } }")
@@ -1765,6 +1779,79 @@ class HostSlowLj92CovariateR5ModuleTests(unittest.TestCase):
                 self.assertEqual(g["lj"], R5_LINE, g)
                 self.assertGreater(Fraction(str(g["d"])) - g["n"] * Fraction(str(g["step"])), 0, g)   # the guard's last clock read (the n-th) was before the end
         self.assertTrue(any(g["lj"] is not None for g in got) and any(g["lj"] is None for g in got), "the sweep must cover both sides of the bound")
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR5Fix1Tests(unittest.TestCase):
+    """r5 fix 1 (adversary-a88bc688.json A1, A2): the receipt-bound reading is THIS leg's (its planned identity), and a Qt location path may hold any legal parenthesis but no `=`."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_r5_fix1_a1_a_receipt_written_for_another_identity_binds_no_reading(self) -> None:
+        # adversary-a88bc688.json A1: a genuine receipt replayed for a leg of another planned cell. Each identity member mismatched, absent or no plain string reads no value; a hex member
+        # in the other letter case is the same digest; a caller that names no identity gets none
+        good = R5_IDENT_JSON
+        cases = [("match", good, True), ("hex in upper case", good.replace("ab" * 32, "AB" * 32).replace("cd" * 32, "CD" * 32), True),
+                 ("legId", good.replace('"legId":"hs-cell"', '"legId":"hs-other"'), False), ("legId case", good.replace('"legId":"hs-cell"', '"legId":"HS-CELL"'), False),
+                 ("spec sha", good.replace("ab" * 32, "ef" * 32), False), ("build", good.replace("cd" * 32, "00" * 32), False),
+                 ("backend", good.replace('"backend":"cpu"', '"backend":"cuda"'), False), ("venue", good.replace('"declared":"bachelor"', '"declared":"ultra-magnus"'), False),
+                 ("no subject", '"legId":"hs-cell","venue":{"declared":"bachelor"}', False), ("no venue", good.replace(',"venue":{"declared":"bachelor"}', ""), False),
+                 ("legId not a string", good.replace('"legId":"hs-cell"', '"legId":["hs-cell"]'), False), ("backend null", good.replace('"backend":"cpu"', '"backend":null'), False)]
+        calls = []
+        for i, (_, ident, _) in enumerate(cases):
+            p, sha = r5_receipt(self.tmp / f"i{i}", '"lj92Prefetch":"' + R5_LINE + '"', ident=ident)
+            calls.append(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS}).receiptLj92")
+        p, sha = r5_receipt(self.tmp / "nosubj", '"lj92Prefetch":"' + R5_LINE + '"')
+        calls.append(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92).receiptLj92")
+        got = module_json(VENUE_CHAIN, ", ".join(f"[pscustomobject]@{{ v = {c} }}" for c in calls))
+        self.assertEqual([g["v"] for g in got], [R5_LINE if ok else None for _, _, ok in cases] + [None], list(zip([c[0] for c in cases] + ["no subject given"], got)))
+
+    def test_r5_fix1_a2_its_input_a_location_path_with_an_unclosed_parenthesis_names_no_identity_word(self) -> None:
+        # adversary-a88bc688.json A2, its inputs verbatim: `(C:/build (id/platform/qt/MainWindow.cpp:7)` on the first marker, `(C:/build (session/...)` on the summary, conform and pace
+        # records and `(C:/build (trial/...)` on the overlap record: each is a legal Windows path the writer emits verbatim (LogLineField.h:89), so each reads as with no location.
+        # RED on a88bc688: the r4 balance rule counted the path (session=null / unreadable, fields empty, conformActive null, overlap unreadable)
+        log = "playback_smoke.measured_session id=3 (C:/build (id/platform/qt/MainWindow.cpp:7)\nplayback_smoke.summary session=3 presented_fps=19.400"
+        got = module_json(DV_RUNNER, f"$(Get-DvSmokeSummaryFields -LogText {ps_str(log)} | ForEach-Object {{ [pscustomobject]@{{ s = $_.session; u = $_.sessionUnreadable; f = $_.fields['presented_fps'] }} }})")[0]
+        self.assertEqual((got["s"], got["u"], got["f"]), ("3", False, "19.400"), got)
+        self.assertEqual(HostSlowLj92CovariateR4Pass9Tests.readers(" (C:/build (session/platform/qt/MainWindow.cpp:7)"), ["99.000", 1, False, 27.43])
+        self.assertEqual(lj92_avgs([ps_str(R3_MARK + R3_SUM + R3_GOOD + " (C:/build (trial/platform/qt/MainWindow.cpp:7)\n")])[0]["ms"], 27.43)
+        # and a path whose parenthesis closes first (`C:/build x)/...`, the #726 ruling's other shape) is a location too
+        self.assertEqual(HostSlowLj92CovariateR4Pass9Tests.readers(" (C:/build x)/session/M.cpp:1)"), ["99.000", 1, False, 27.43])
+
+    def test_r5_fix1_a2_class_a_location_shaped_tail_holding_an_equals_sign_is_counted(self) -> None:
+        # the class the r4 balance rule stood for (adversary-9208e2fc.json A1): an unquoted body ` (` followed by `session=4/MainWindow.cpp:7)` is a legal path too, so a location is told
+        # from body text by the one thing a field needs and a source path the app builds from never holds: `=`. Such a tail is counted whole (`session=4` is a second word: refused)
+        for tail in (" diagnostic=transform (pending) session=4/MainWindow.cpp:7)", " diagnostic=transform (pending session=4/MainWindow.cpp:7)",
+                     " (C:/b=1/session/MainWindow.cpp:7)", " (C:/b (x/session=4/MainWindow.cpp:7)"):
+            with self.subTest(tail=tail):
+                self.assertEqual(HostSlowLj92CovariateR4Pass9Tests.readers(tail), [None, None, True, None])
+
+    def test_r5_fix1_a2_property_a_tail_is_a_location_iff_the_writers_grammar_holds_parentheses_free(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated paths (unclosed, early-closed, nested and balanced parentheses, a bare `session` directory, an `=`-bearing directory,
+        # drive / relative / extended-length roots) and line numbers around the int bound, against the exact oracle (Python int and a character scan): ` (<path>:<line>)` is a location
+        # (every reader reads, the path's `session` is no word) iff the path holds no `=` and no `<>"|?*`, no colon but the drive's, ends in a source extension, and 0 <= line <= 2**31 - 1
+        rng = random.Random(20261219 + 5)
+        cases = []
+        for _ in range(28):
+            parts = [rng.choice(["build", "(id", "x)", "a (b", "(c)", ")(", "session", "lane-1", "s=4", "session=4", "q|r"]) for _ in range(rng.randint(1, 3))]
+            root = rng.choice(["C:/", "D:\\", "", "../", "\\\\?\\C:\\"])
+            line = rng.choice([0, 7, 2 ** 31 - 1, 2 ** 31, rng.randint(1, 10 ** 5)])
+            cases.append((root + "/".join(parts) + "/session/MainWindow." + rng.choice(["cpp", "h", "txt"]), line))
+
+        def genuine(path: str, line: int) -> bool:
+            body = path[len("\\\\?\\"):] if path.startswith("\\\\?\\") else path
+            body = body[2:] if len(body) > 1 and body[1] == ":" and body[0].isalpha() else body
+            return (0 <= line <= 2 ** 31 - 1 and not any(c in body for c in '<>"|?*:=') and path.lower().rsplit(".", 1)[-1] in ("cpp", "h"))
+
+        for path, line in cases:
+            with self.subTest(path=path, line=line):
+                self.assertEqual(HostSlowLj92CovariateR4Pass9Tests.readers(f" ({path}:{line})"), ["99.000", 1, False, 27.43] if genuine(path, line) else [None, None, True, None])
+        self.assertTrue(any(genuine(*c) for c in cases) and not all(genuine(*c) for c in cases), "the generator must cover both outcomes")
 
 
 @requires_windows_pwsh
@@ -1803,6 +1890,38 @@ class HostSlowLj92CovariateR5RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, None, 0), (True, None, 0), (True, None, 0), (True, 31.91, 0)], b["legs"])
+
+    def two_cells(self) -> list[Path]:
+        # W and F: one legId, two workloads (rawPrefetchDecoders 1 vs 4), so two planned cells (adversary-8d8a7762.json A4's shape)
+        specs = []
+        for k in (1, 4):
+            p = self.tmp / f"hs5-k{k}.json"
+            p.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "hs-cell", "backends": ["cpu", "cuda"], "scaleFactor": 1,
+                                     "generatorArgs": {"swapInterval": 1, "rawPrefetchDecoders": k}}), encoding="utf-8")
+            specs.append(p)
+        return specs
+
+    def test_r5_fix1_a1_its_input_another_cells_receipt_replayed_is_no_reading(self) -> None:
+        # adversary-a88bc688.json A1, its input: plan W,F,F (all counted PASS, genuine 27.430, 31.910, 31.910); invocation 2 replays invocation 1's DVE_RECEIPT_PATH, DVE_RECEIPT_SHA256
+        # and DVE_LJ92_PREFETCH_MS lines, keeping its own job id and PASS. RED on a88bc688: W's 27.430 was pooled under F, so leg 3 read refN 1, median 27.430
+        w, f = self.two_cells()
+        r = self.run_batch([w, f, f], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_REPLAY="0,1,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"], l["hostSpeedRefMedianMs"]) for l in b["legs"]],
+                         [(True, 27.43, 0, None), (True, None, 0, None), (True, 31.91, 0, None)], b["legs"])
+        self.assertIn("receipt", b["legs"][1]["hostSpeedReason"], b["legs"][1])
+
+    def test_r5_fix1_a1_class_a_receipt_supplies_one_reading_per_run(self) -> None:
+        # the same replay inside ONE cell: the receipt is that cell's, but it already supplied leg 1's reading, so leg 2 reads none and leg 3 has one reference, not the same one twice.
+        # RED on a88bc688: 27.430 pooled twice (leg 3 refN 2)
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_REPLAY="0,1,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, None, 0), (True, 31.91, 1)], b["legs"])
+        self.assertIn("already", b["legs"][1]["hostSpeedReason"], b["legs"][1])
 
     def test_r5_control_a_receipt_bound_value_still_reads_and_seeds_the_reference(self) -> None:
         r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")

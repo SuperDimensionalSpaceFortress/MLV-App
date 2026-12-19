@@ -2238,8 +2238,13 @@ function Get-VenueLegHostLoad {
     # DVE_LJ92_PREFETCH_MS value Invoke-VenueLeg.ps1 wrote into the bytes it hashed, as receiptLj92 on every answer once those bytes are verified: the member's string, or $null when it is
     # absent, no plain string or not spelled exactly lj92Prefetch. An answer classified past the end, or a read that threw, carries $null; Limit-VenueHostLoadToDeadline's past-end
     # answer carries no member at all. Without the switch the answer's shape is unchanged.
+    # r5 fix 1 (adversary-a88bc688.json A1): and only when the receipt was written for THIS leg: -ReceiptLj92Subject names the caller's planned identity (legId, legSpecSha256,
+    # buildManifestSha256, backend, venue), and the receipt's legId, subject.legSpecSha256, subject.buildManifestSha256, subject.backend and venue.declared must each be a non-empty string
+    # equal to it (the two digests in either letter case, the rest ordinal). A missing, empty or other member, or no -ReceiptLj92Subject, is $null: another leg's genuine receipt replayed
+    # with its own line binds no value for this one.
     param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectResultJsonSha256, [AllowNull()][AllowEmptyString()][string]$PlannedLegType,
-        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc, [switch]$WithReceiptLj92)
+        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc, [switch]$WithReceiptLj92,
+        [AllowNull()][Collections.IDictionary]$ReceiptLj92Subject)
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A4): -CallDeadlineUtc is the caller's ABSOLUTE end (the chain's and the batch's -DeadlineUtc). The caller used to sample "what is left"
     # as a number and hand that over, so a caller paused between the sample and this call's own stopwatch read after its deadline. The end is judged HERE, at this call's start, on the wall clock: the
     # shared budget of the two reads is min(-ReadTimeoutSec, the seconds to that end), and under 1 s to it nothing is started (unknown, provisional, uncounted: the safe side). Absent: -ReadTimeoutSec alone.
@@ -2294,6 +2299,18 @@ function Get-VenueLegHostLoad {
         if ($withLj92) {
             $ljP = $rc.PSObject.Properties['lj92Prefetch']
             if ($null -ne $ljP -and [string]::Equals($ljP.Name, 'lj92Prefetch', [StringComparison]::Ordinal) -and $ljP.Value -is [string]) { $rcLj92 = [string]$ljP.Value }
+            # r5 fix 1 (A1): the receipt's own identity must be the caller's planned one, member by member
+            if ($null -ne $rcLj92) {
+                $rcSub = Get-VenueHlMember $rc 'subject'
+                $rcHave = [ordered]@{ legId = (Get-VenueHlMember $rc 'legId'); legSpecSha256 = (Get-VenueHlMember $rcSub 'legSpecSha256'); buildManifestSha256 = (Get-VenueHlMember $rcSub 'buildManifestSha256')
+                    backend = (Get-VenueHlMember $rcSub 'backend'); venue = (Get-VenueHlMember (Get-VenueHlMember $rc 'venue') 'declared') }
+                foreach ($idKey in @($rcHave.Keys)) {
+                    $idWant = $(if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains($idKey)) { $ReceiptLj92Subject[$idKey] } else { $null })
+                    $idGot = $rcHave[$idKey]
+                    $idCmp = $(if ($idKey -ceq 'legSpecSha256' -or $idKey -ceq 'buildManifestSha256') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal })
+                    if (-not ($idWant -is [string] -and $idWant.Length -gt 0 -and $idGot -is [string] -and [string]::Equals($idGot, $idWant, $idCmp))) { $rcLj92 = $null; break }
+                }
+            }
             $unknown | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92
         }
         if ($PSBoundParameters.ContainsKey('ExpectResultJsonSha256')) {

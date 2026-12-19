@@ -2349,6 +2349,8 @@ function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
 $results =[System.Collections.Generic.List[object]]::new()
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 (header item 12): the host-speed readings of this run's COUNTED legs that were not themselves tagged HOSTSLOW_PROVISIONAL, the reference pool of each later leg of the same cell
 $hostSpeedPool = [System.Collections.Generic.List[object]]::new()
+# r5 fix 1 (adversary-a88bc688.json A1 class): the receipts (their published sha256) that already supplied a reading in this run; a receipt supplies one at most
+$hostSpeedReceiptShas = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $batches = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
 $stopReason = $null
@@ -3374,7 +3376,15 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)
                 # (adversary-7efea617.json A4: each file read is bounded by 20 s or what is left before -DeadlineUtc, whichever is less; under 1 s left it is not started and the standing is unknown, uncounted)
                 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): the same verified receipt bytes also give the lj92 value the leg bound (receiptLj92, item 12 below)
-                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92
+                # r5 fix 1 (adversary-a88bc688.json A1): only when that receipt was written for THIS leg's planned identity (the cell's own parts: legId, the judged spec bytes' sha256, the
+                # build manifest, the backend it runs, the venue), so another leg's genuine receipt replayed with its own line binds nothing here. The identity is formed here, before the
+                # read, and item 12 forms the cell from the same values
+                $hsBackend = Get-LegRunBackend $leg
+                $hsLegId = Get-SpecLegId $leg
+                $hsSpecKey = Get-SpecDigestKey ([string]$leg.spec)
+                $hsSpecSha = $(if ($script:SpecBudgetSha256.ContainsKey($hsSpecKey)) { ([string]$script:SpecBudgetSha256[$hsSpecKey]).ToLowerInvariant() } else { '' })
+                $hsSubject = @{ legId = $hsLegId; legSpecSha256 = $hsSpecSha; buildManifestSha256 = [string]$leg.buildManifestSha256; backend = $hsBackend; venue = [string]$Venue }
+                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92 -ReceiptLj92Subject $hsSubject
                 # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
@@ -3405,11 +3415,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # receipt binds), and the cell is this batch's PLANNED identity of the leg (venue, the judged spec's legId, the backend it runs, its source commit and build manifest)
                 # r1 fix 2 (adversary-8d8a7762.json A4): the cell carries the sha256 of the judged spec BYTES too, so two specs that share a legId but not a workload (another display mode,
                 # another rawPrefetchDecoders) are two cells; no recorded sha is no cell (UNKNOWN)
-                $hsBackend = Get-LegRunBackend $leg
-                $hsLegId = Get-SpecLegId $leg
-                $hsSpecKey = Get-SpecDigestKey ([string]$leg.spec)
-                $hsSpecSha = $(if ($script:SpecBudgetSha256.ContainsKey($hsSpecKey)) { ([string]$script:SpecBudgetSha256[$hsSpecKey]).ToLowerInvariant() } else { '' })
-                $hsCell = $(if ($hsLegId -and $hsSpecSha) { '{0}|{1}|{2}|{3}|{4}|{5}' -f $Venue, $hsLegId, $hsSpecSha, $hsBackend, ([string]$leg.sourceCommit).ToLowerInvariant(), ([string]$leg.buildManifestSha256).ToLowerInvariant() } else { '' })
+                # ($hsBackend, $hsLegId and $hsSpecSha are the planned identity formed before the host-load read above, r5 fix 1)
+                $hsCell =$(if ($hsLegId -and $hsSpecSha) { '{0}|{1}|{2}|{3}|{4}|{5}' -f $Venue, $hsLegId, $hsSpecSha, $hsBackend, ([string]$leg.sourceCommit).ToLowerInvariant(), ([string]$leg.buildManifestSha256).ToLowerInvariant() } else { '' })
                 # r1 fix 2 (adversary-8d8a7762.json advisory A7): exactly ONE such line, or the reading is ambiguous (UNKNOWN), never last-wins; (A1 sibling) and only a PASS or FAIL leg is a measurement
                 # r3 (adversary-2a050564.json A2 class, the batch sibling): every stdout line that names the key in ANY spelling (any case, blanks before it or around `=`) is a claim, so a
                 # second claim in another spelling is ambiguous too; the one claim is read only in the canonical spelling
@@ -3440,10 +3447,15 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # r5 (adversary-2ff6327f.json pass9-A3): a value is read only when it is, ordinal-equal, the lj92Prefetch member of the receipt bytes DVE_RECEIPT_SHA256 names (read once
                     # above, with the host load, after Limit-VenueHostLoadToDeadline): a -LegScript forwarding a genuine receipt with another stdout value, a receipt binding no plain string, or a
                     # standing past the end is no reading and seeds no reference
+                    # r5 fix 1 (adversary-a88bc688.json A1 class): and one receipt supplies at most one reading per run, so a counted leg's receipt replayed by a later leg of the same cell is
+                    # never the same measurement pooled twice (the receipt's sha256, as the leg published it, in any letter case)
                     $hsBound = $(if ($null -ne $hl -and $hl.PSObject.Properties['receiptLj92'] -and $hl.receiptLj92 -is [string]) { [string]$hl.receiptLj92 } else { $null })
                     if ($null -eq $hsBound -or -not [string]::Equals($hsBound, $hsText, [StringComparison]::Ordinal)) {
                         $hsLine = $null
-                        $hsWhy = $(if ($null -eq $hsBound) { "the leg's receipt binds no lj92Prefetch value its DVE_LJ92_PREFETCH_MS line could be checked against" } else { "the leg's DVE_LJ92_PREFETCH_MS line is not the lj92Prefetch value its receipt binds" })
+                        $hsWhy = $(if ($null -eq $hsBound) { "the leg's receipt binds no lj92Prefetch value for this leg's planned identity its DVE_LJ92_PREFETCH_MS line could be checked against" } else { "the leg's DVE_LJ92_PREFETCH_MS line is not the lj92Prefetch value its receipt binds" })
+                    } elseif (-not $hostSpeedReceiptShas.Add(([string]$receiptSha).ToUpperInvariant())) {
+                        $hsLine = $null
+                        $hsWhy = "the leg's receipt already supplied a reading in this run"
                     }
                 }
                 if ($hsLine) {

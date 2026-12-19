@@ -3348,6 +3348,7 @@ function Get-DvRecordMentionText {
     one other ending, Get-DvLogRecordBody r5). A1: a genuine path with a nested ` (` contributes no identity word. A2: `(pending) session=4|x:7)` (a `|`) or `(pending) session=4
     (C:/build/MainWindow.cpp:7)` (a second colon) is no location, so it is counted whole. The location's own path (`C:/session/MainWindow.cpp:1`) is still no mention (the r12 controls).
     It may refuse; it never forges: it only ever counts more text than the body.
+    r5 fix 1 (adversary-a88bc688.json A2): any parenthesis Windows allows (`C:/build (id/...`, unclosed) is a path's, and a path holds no `=` (Test-DvGenuineLocation).
     #>
     param([AllowNull()][AllowEmptyString()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return $Line }
@@ -3360,27 +3361,27 @@ function Get-DvRecordMentionText {
 # an optional drive (`C:`), then path characters that are legal on Windows (no `<>"|?*`, no control character, no further colon), ending in a source file's extension, then the
 # line number (or `%2`, the pre-r5 writer's ending). Culture-free; only the extension is matched in any case.
 # r4 pass 10 (adversary-9208e2fc.json A2): and the optional extended-length prefix `\\?\` before the drive (its `?` is the prefix's own, not a path character)
-$script:DvGenuineLocation = [regex]::new('\A \((?<path>(?:\\\\\?\\)?(?:[A-Za-z]:)?[^<>"|?*:\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)):(?<line>0|[1-9][0-9]{0,9}|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+# r5 fix 1 (adversary-a88bc688.json A2): and no `=`. A path may hold ANY parenthesis Windows allows (an unclosed `C:/build (id/...` or an early-closed `C:/build x)/...`: the #726 ruling,
+# test_dual_venue_evidence.py:21611), so parentheses never tell a location from body text; `=` does: every record field needs one, and a source path the app is built from holds none.
+# A location-shaped tail with an `=` (`(pending) session=4/MainWindow.cpp:7)`) is counted whole, so a field in it is never hidden (the reader may refuse; it never forges)
+$script:DvGenuineLocation = [regex]::new('\A \((?<path>(?:\\\\\?\\)?(?:[A-Za-z]:)?[^<>"|?*:=\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)):(?<line>0|[1-9][0-9]{0,9}|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
 
 function Test-DvGenuineLocation {
     <#
     .SYNOPSIS
     BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 10 (adversary-9208e2fc.json A1, A2): is this discarded tail (Get-DvLogRecordDiscardedText) the whole text of ONE Qt location as the writer emits
-    it ($script:DvGenuineLocation)? Plus two facts the regex cannot hold: the line is the writer's `int` (QMessageLogContext::line, printed by QString::number), so at most 2147483647
-    (A1, its input `...session=4/MainWindow.cpp:2147483648)`); and the path's parentheses are balanced (never a `)` before its `(`, none left open), so a tail that opens with a body
-    value's own ` (` -- `(pending) session=4/MainWindow.cpp:7)` -- is no location (A1's class). A path with a nested balanced group (`C:/!build (id)/...`, `\\?\C:\!build (id)\...`) is.
+    it ($script:DvGenuineLocation)? Plus the fact the regex cannot hold: the line is the writer's `int` (QMessageLogContext::line, printed by QString::number), so at most 2147483647
+    (A1, its input `...session=4/MainWindow.cpp:2147483648)`).
+    r5 fix 1 (adversary-a88bc688.json A2): the r4 pass 10 balance fact is gone. Windows allows an unclosed or early-closed parenthesis in a directory name and the writer emits __FILE__
+    verbatim (LogLineField.h:89), so `C:/build (id/platform/qt/MainWindow.cpp` is a genuine path; the tail that opens with a body value's own ` (` -- `(pending) session=4/MainWindow.cpp:7)`
+    -- is told apart by its `=` instead ($script:DvGenuineLocation admits none in a path).
     #>
     param([AllowNull()][AllowEmptyString()][string]$Tail)
     if ([string]::IsNullOrEmpty($Tail)) { return $false }
     $m = $script:DvGenuineLocation.Match($Tail)
     if (-not $m.Success) { return $false }
     $ln = $m.Groups['line'].Value
-    if ($ln -cne '%2' -and ($ln.Length -gt 10 -or ($ln.Length -eq 10 -and [string]::CompareOrdinal($ln, '2147483647') -gt 0))) { return $false }
-    $depth = 0
-    foreach ($c in $m.Groups['path'].Value.ToCharArray()) {
-        if ($c -ceq [char]'(') { $depth++ } elseif ($c -ceq [char]')') { $depth--; if ($depth -lt 0) { return $false } }
-    }
-    $depth -eq 0
+    -not ($ln -cne '%2' -and ($ln.Length -gt 10 -or ($ln.Length -eq 10 -and [string]::CompareOrdinal($ln, '2147483647') -gt 0)))
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
