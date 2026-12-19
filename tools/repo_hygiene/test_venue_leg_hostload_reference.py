@@ -933,7 +933,11 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
         self.assertIn("{ $legReceiptSha = ''; $legReceipt = $null }", leg)
         runner = (dv / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         # MERGE-RESIDUE-1 r1 (adversary-55dcf49e.json A1): the planner takes the strict reader's answer; it no longer counts the literal text "legType":
-        self.assertIn("$specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText", runner)
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8/r9 (adversary pass 17 A4): still the strict reader's answer, called as the proved function object of the imported VenueChain.psm1
+        # (a caller's alias of the name outranks every function in command lookup), read from this module's function drive.
+        self.assertIn("$specPlannedLegType = & $script:DvPlannedLegTypeCommand -SpecText $specText", runner)
+        self.assertIn("$dvCmd = ${function:Get-VenuePlannedLegType}", runner)
+        self.assertIn("$script:DvPlannedLegTypeCommand = $dvCmd", runner)
         self.assertNotIn("$specLegTypeDeclarations", runner)
         gui = (ROOT / "tools" / "profiling" / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
         self.assertNotIn("$legEvidence = if (", gui)

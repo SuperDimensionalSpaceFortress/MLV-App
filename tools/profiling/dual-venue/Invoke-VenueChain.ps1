@@ -42,7 +42,7 @@
 #      cache (the chain stages and builds nothing); the venue's claim taken (one shot, never waited on) and, UNDER it before any work, still no live ticket (else YIELDED_TO_TICKET:
 #      released at once, so a waiter that queued meanwhile is served first); one quiet probe (-MaxWaitSec 0) QUIET or COOLDOWN_UNMET. Anything else is one typed
 #      `SUPPLEMENTARY_SKIPPED leg=<n> trigger=<t> reason=<R>` line (NO_SUPPLEMENTARY_CRITERIA, BACKEND_NOT_IN_SPEC, SPEC_UNREADABLE, SPEC_CHANGED_AFTER_PLAN, SPEC_READ_TIMEOUT, CHAIN_STOPPED, DEADLINE_NEAR, UM_BUSY, YIELDED_TO_TICKET, UM_NOT_QUIET,
-#      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
+#      UM_SHARE_UNREACHABLE, UM_SHARE_UNKNOWN, UM_REMOTE_JOB_UNRESOLVED, BUILD_NOT_STAGED, NOT_CENSUSED, SUPPLEMENTARY_ERROR) and the chain goes on. A run writes `LEG <n> SUPPLEMENTARY_RUN` then SUPPLEMENTARY_RAN | SUPPLEMENTARY_FAILED |
 #      SUPPLEMENTARY_TIMEOUT, each with `venue=ultra-magnus role=supplementary`, its own receipt (Invoke-VenueLeg) and leg-<n>-ultra-magnus-supplementary.out.txt. It is a bounded child
 #      (-SupplementaryMaxSec, 1800, and never past the chain deadline). A supplementary result lives ONLY in CHAIN_RESULT's `supplementary` list: it is never in `legs`, never in ran / failed /
 #      notRun, never moves exitCode, the streak rule or a verdict, and an exception in it is a typed skip, never a chain failure. The ultra-magnus build is hashed from ITS cache.
@@ -123,13 +123,149 @@ param(
     [string]$QuietScript = '',
     [string]$LegScript = ''
 )
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 16 A2 on cf9a7d16): dot-sourced, this script's scope IS its caller's, so the $PSDefaultParameterValues reset below
+# cleared the caller's own table, and under a caller's ReadOnly table it was a terminating variable-write error before the mode's typed result (as were the preference
+# assignments next). A dot-sourced run is refused here, before the script BODY assigns any variable, as Invoke-VenueStageChain.ps1 refuses one (no cmdlet, so no caller default
+# reaches it). Run in process with `&`, the script's scope is its own: an AllScope (or AllScope and ReadOnly) caller table is shadowed there and the caller's table is untouched
+# (PowerShell 7.6.11, test_venue_chain_runner.py r8 p16 A2 controls).
+# r9 (adversary pass 19 A2, the boundary this check cannot move): PowerShell's parameter binder runs BEFORE the first statement of the body, and dot-sourced it writes the
+# bound parameters and their defaults (-Venue, -Repeats 1, ...) into the caller's scope; a ReadOnly caller variable of a parameter's name fails inside that binding, so no
+# typed refusal can print for it. No in-script check can come earlier than the binder. The supported calls are `&` and `pwsh -File` (Invoke-VenueStageChain.ps1 documents
+# the same limit); the guard only keeps the body (the defaults-table reset, the preferences) off the caller's scope.
+if ([string]::Equals([string]$MyInvocation.InvocationName, '.', [StringComparison]::Ordinal)) {
+    [Console]::Error.WriteLine("CHAIN_USAGE DOT_SOURCED Invoke-VenueChain.ps1 was dot-sourced, so its variables would be its caller's (the caller's `$PSDefaultParameterValues would be cleared); run it with & or pwsh -File; no probe or claim is taken")
+    exit 2
+}
 $ErrorActionPreference = 'Stop'
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`, and with Stop it turns a
 # leg's or quiet probe's documented non-zero exit (a spec refusal, exit 6) into a terminating error before the typed result and the next leg. The raw launches below read
 # $LASTEXITCODE themselves, as Invoke-VenueLeg's matrix walk does.
 $PSNativeCommandUseErrorActionPreference = $false
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 on 91cbc8d2): `& Invoke-VenueChain.ps1` also inherits its caller's $PSDefaultParameterValues, and a caller's
+# 'Select-Object:Skip' = 1 emptied every `... | Select-Object -First 1` here (-Backend cpu was BAD_BACKEND; a quiet probe's verdict line read as none). This script's cmdlets
+# take no caller default: an empty table in the script scope shadows the caller's.
+# r3 (adversary pass 7 A2 on 3ed29590): the table also binds THIS script's parameters before its body runs ('Invoke-VenueChain.ps1:NoSupplementary' = $true), which no
+# reset can undo. A caller default that names one of its parameters is refused before anything runs (plain loops: no cmdlet reads the table here).
+# r3 (adversary pass 8 A1-A3 on 4b65f4f9): the parameter part is a WILDCARD ('*:NoSupp*'), the command part may be an ALIAS of this script ('VC:NoSupplementary'), and
+# a script-block default can set Disabled while it binds, so the refusal reads neither the command part nor Disabled: an entry whose parameter pattern matches any
+# parameter of this script, or an alias of one, is refused (fail closed). PowerShell's common parameters (-ErrorAction, -Verbose, ...) are not this script's to refuse.
+# r5 (adversary pass 9 A1 on f9f3ea3a): a script-block default runs WHILE the binder applies it, so it can empty the table it came from
+# ('Invoke-VenueChain.ps1:NoSupplementary' = { Clear-Variable -Name PSDefaultParameterValues -Scope Global; $true }) and the scan below then reads nothing although
+# -NoSupplementary is bound. The binder's OWN record of what it bound from defaults (BoundDefaultParameters of the parameter binder of THIS script's command processor,
+# proved by its Command being $PSCmdlet; names resolved from aliases) is read first, before any command runs: a name in it that is not a common parameter is refused, and a
+# record that cannot be read is refused too (fail closed: an unread record is never "no default").
+$dBound = $null
+try {
+    $dBf = [Reflection.BindingFlags]'Instance,NonPublic,Public'
+    $dCtx = [System.Management.Automation.EngineIntrinsics].GetField('_context', $dBf).GetValue($ExecutionContext)
+    $dProc = $dCtx.GetType().GetProperty('CurrentCommandProcessor', $dBf).GetValue($dCtx)
+    if ([object]::ReferenceEquals($dProc.GetType().GetProperty('Command', $dBf).GetValue($dProc), $PSCmdlet)) {
+        $dCtl = $dProc.GetType().GetProperty('CmdletParameterBinderController', $dBf).GetValue($dProc)
+        $dRaw = $dCtl.GetType().GetProperty('BoundDefaultParameters', $dBf).GetValue($dCtl)
+        if ($null -ne $dRaw) { $dBound = [string[]]@($dRaw) }
+    }
+} catch { $dBound = $null }
+if ($null -eq $dBound) {
+    [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT_UNVERIFIABLE the binder's record of the parameters bound from `$PSDefaultParameterValues could not be read on PowerShell $($PSVersionTable.PSVersion), so a caller default cannot be ruled out; no probe or claim is taken")
+    exit 2
+}
+$dBoundCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dBoundCommon.Add([string]$cp) }
+foreach ($dName in $dBound) {
+    if (-not $dBoundCommon.Contains($dName)) {
+        [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT a caller's `$PSDefaultParameterValues entry bound this script's -$dName (the binder's own record; the entry may have removed itself); pass it explicitly and remove the entry; no probe or claim is taken")
+        exit 2
+    }
+}
+# r5 (adversary pass 10 A1 on c3436b27): a permitted common parameter's default may REMOVE the table while it binds ({ Remove-Variable -Name PSDefaultParameterValues
+# -Scope Global; $false }), and under a caller's Set-StrictMode a reference to the removed variable throws before the mode body. The table is read through the session
+# state API (no cmdlet, no variable reference), so a removed table is no table.
+$dTable = $ExecutionContext.SessionState.PSVariable.GetValue('PSDefaultParameterValues')
+if ($null -ne $dTable) {
+    $dCommon = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($cp in @([System.Management.Automation.Cmdlet]::CommonParameters) + @([System.Management.Automation.Cmdlet]::OptionalCommonParameters)) { [void]$dCommon.Add([string]$cp) }
+    $dOwn = [System.Collections.Generic.List[string]]::new()
+    foreach ($pm in @($MyInvocation.MyCommand.Parameters.Values)) {
+        if ($dCommon.Contains([string]$pm.Name)) { continue }
+        $dOwn.Add([string]$pm.Name)
+        foreach ($pa in @($pm.Aliases)) { $dOwn.Add([string]$pa) }
+    }
+    # r4 (self-review of 8d97a666): PowerShell's key parser strips quotes (' " and the typographic ones) and the whitespace inside them from both parts, and a quoted
+    # command part may itself hold ':' ("'Invoke-VenueChain.ps[1:]':NoSupplementary" binds), so "*:'NoSupplementary'" and "*:' NS'" bound while a split at the first ':'
+    # kept the quotes and matched nothing. The parameter part is the text after SOME ':' of the key: every such remainder, trimmed of whitespace and of every quote kind
+    # at both ends, is a candidate, and one that matches (or is not a valid wildcard pattern) refuses. A superset of PowerShell's reading, so it fails closed.
+    # r7 (adversary pass 14 A1 on aa2f71e2): that superset also read candidates PowerShell never reads: "'Invoke-VenueChain.ps[1:[]':Verbose" (the binder sets only the
+    # common -Verbose) gave "[]':Verbose", an invalid wildcard counted as a match, so a valid caller default was refused. A key PowerShell's own key parser reads
+    # (System.Management.Automation.DefaultParameterDictionary.CheckKeyIsValid, the function the binder and the table use, on the key and on the key trimmed, as the
+    # binder trims it) has exactly the parameter part that parser returns. Only a key it cannot read, or a host without it, falls back to the superset, which fails closed.
+    $dTrim = [char[]]@([char]0x27, [char]0x22, [char]0x2018, [char]0x2019, [char]0x201A, [char]0x201B, [char]0x201C, [char]0x201D, [char]0x201E)
+    $dParse = $null
+    try { $dParse = [System.Management.Automation.DefaultParameterDictionary].GetMethod('CheckKeyIsValid', [Reflection.BindingFlags]'Static,NonPublic') } catch { $dParse = $null }
+    foreach ($dk in @($dTable.Keys)) {
+        $dKey = [string]$dk
+        $dCands = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $dParse) {
+            foreach ($dForm in @($dKey, $dKey.Trim())) {
+                $dArgs = [object[]]@($dForm, $null, $null)
+                $dOk = $false
+                try { $dOk = [bool]$dParse.Invoke($null, $dArgs) } catch { $dOk = $false }
+                if ($dOk -and $null -ne $dArgs[2]) { $dCands.Add([string]$dArgs[2]) }
+            }
+        }
+        if ($dCands.Count -eq 0) {
+            for ($dAt = $dKey.IndexOf([char]':'); $dAt -ge 0; $dAt = $dKey.IndexOf([char]':', $dAt + 1)) {
+                $dParam = $dKey.Substring($dAt + 1)
+                $dPrev = $null
+                while ($dPrev -cne $dParam) { $dPrev = $dParam; $dParam = $dParam.Trim().Trim($dTrim) }
+                $dCands.Add($dParam)
+            }
+        }
+        foreach ($dParam in $dCands) {
+            if ($dParam.Length -eq 0) { continue }
+            foreach ($pn in $dOwn) {
+                $dHit = $true
+                try { $dHit = ($pn -like $dParam) } catch { $dHit = $true }
+                if ($dHit) {
+                    [Console]::Error.WriteLine("CHAIN_USAGE CALLER_DEFAULT the caller's `$PSDefaultParameterValues entry '$dk' can set this script's -$pn; pass it explicitly and remove the entry; no probe or claim is taken")
+                    exit 2
+                }
+            }
+        }
+    }
+}
+$PSDefaultParameterValues = @{}
 $here = $PSScriptRoot
-Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
+# (r12 adversary pass 25 A2 on e05110b3: the module whose helper is proved below is imported from the SAME path the proof combines, never through Join-Path by name: a
+# caller's alias of it loaded a mirror, the proof refused it and every eligible offer read VENUE_HELPER_MISSING. r12 pass 26 A3 on 7979cc29: nor through Import-Module by
+# name, which a caller's alias answered the same way; it is a CmdletInfo object invoked as an object)
+$vcImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+& $vcImportModule ([IO.Path]::Combine($here, 'VenueChain.psm1')) -Force -DisableNameChecking
+# r14 (adversary pass 29 A1 on 2dc020a0): the parser the plan's legId and the output census read each planned text with, a cmdlet OBJECT (no command lookup, so no caller's
+# alias of ConvertFrom-Json answers the census while the proved offer helper and the child read the bytes themselves). Its type lives in an assembly pwsh loads lazily,
+# so the assembly is loaded by its name first (VenueChain.psm1 r12).
+$vcConvertFromJson = [System.Management.Automation.CmdletInfo]::new('ConvertFrom-Json', [System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility').GetType('Microsoft.PowerShell.Commands.ConvertFromJsonCommand', $true))
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r9 (adversary pass 19 A1 on 487a4515): the offer helper is the function object of THIS import (the loaded VenueChain module whose file is
+# the one just imported), read from that module's own function drive (functions only, never an alias), and every offer decision calls that object: a caller's global alias
+# of the name outranks every function in command lookup, so by name it answered the census and the launch separately (eligible, ineligible, eligible). $null when no such
+# function was brought (a sibling from another revision): each decision then throws VENUE_HELPER_MISSING, which the census reads as "never offered" (r10 pass 21 A2) and
+# the run-time offer as one typed SUPPLEMENTARY_ERROR skip. (The fixtures derive a runner's sibling modules from the import line above, venue_fixture_modules.py, which reads its [IO.Path]::Combine form too.)
+$suppSkipCommand = $null
+$suppRoomCommand = $null
+# (r12 adversary pass 24 A1/A2 on 5ac93861: the path is [IO.Path]::Combine and Get-Module is a CmdletInfo object invoked as an object, never a command name a caller can
+# alias: a qualified name such as 'Microsoft.PowerShell.Core\Get-Module' is aliasable too)
+$vcPath = [IO.Path]::Combine($here, 'VenueChain.psm1')
+$vcLoaded = & ([System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])) -Name VenueChain
+foreach ($vcM in @($vcLoaded)) {
+    if ($null -ne $vcM -and [string]::Equals([string]$vcM.Path, $vcPath, [StringComparison]::OrdinalIgnoreCase)) {
+        # (pass 20 A2 on 7748bfd4: the module's function drive falls through to the GLOBAL scope when the module has no such function, so a caller's global function of the
+        # name was captured from a sibling without the helper; only a function OF this module object is accepted)
+        $vcFn = & $vcM { ${function:Get-VenueSupplementarySpecSkip} }
+        if ($null -ne $vcFn -and [object]::ReferenceEquals($vcFn.Module, $vcM)) { $suppSkipCommand = $vcFn }
+        # (r12 pass 26 A4: the offer's admission-floor rule, the same proved-object read)
+        $vcFn = & $vcM { ${function:Test-VenueSupplementaryRoom} }
+        if ($null -ne $vcFn -and [object]::ReferenceEquals($vcFn.Module, $vcM)) { $suppRoomCommand = $vcFn }
+    }
+}
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueLeaseBatch.ps1 (bounded read, the leg's refusals, the output identity guard)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r2: the bounded supplementary child's warm-up (Invoke-VenueBoundedProcess, below), as the lease batch runner does: the job type's background
@@ -137,6 +273,18 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
 function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A2 on a08e84db): ValidateSet admits -Backend CPU but keeps the caller's spelling, which every leg child then wrote into its receipt
+# verbatim (subject.backend CPU), and the receipt validator compares backends ordinally (DualVenueRunner.psm1 LEG_SPEC_MISMATCH): a run that can never be valid evidence. The backend
+# is the set's own spelling from here on (the comparison the leg's -notin and the lease batch's Test-LegUnpacedCpu use), so CPU plans, runs and records exactly as cpu does.
+if ($Backend) {
+    # r3 (adversary pass 5 A3 on 91cbc8d2): a plain foreach, never a pipeline: `& Invoke-VenueChain.ps1` inherits its caller's $PSDefaultParameterValues, and a caller's
+    # 'Select-Object:Skip' = 1 made `... | Select-Object -First 1` return nothing, so -Backend cpu was refused as BAD_BACKEND
+    $canonBackend = $null
+    foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $Backend) { $canonBackend = $cb; break } }
+    if ($null -eq $canonBackend) { Stop-Usage "BAD_BACKEND -Backend '$Backend' is not one of cuda, cpu; no probe or claim is taken" }
+    $Backend = [string]$canonBackend
+}
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -242,6 +390,9 @@ function Get-PlanSpecText([byte[]]$Bytes) {
     # decoded BOM-detected, as File.ReadAllText does (the text the legId and the planned leg type are read from)
     try { $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$Bytes), [Text.Encoding]::UTF8, $true); try { $rdr.ReadToEnd() } finally { $rdr.Dispose() } } catch { '' }
 }
+# r14 (adversary pass 29 A1 sweep): the planned text the offer decision AND the census read is decoded by this script's function OBJECT, never by name (a caller's alias
+# of Get-PlanSpecText outranks the function and answered both with text the child never reads)
+$planSpecTextFn = ${function:Get-PlanSpecText}
 function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecText, [string]$LegBackend, [string]$PlannedSha) {
     # EFVLS r3 A8 / r1 A2: the refusals Invoke-VenueLeg throws before it generates or submits anything, judged on THESE bytes by the predicate the lease batch calls
     # (Get-VenueLegSpecRefusal), so a spec the leg refuses costs no probe, claim or queue place. The strict legType read is this plan's own (Get-VenuePlannedLegType).
@@ -264,6 +415,9 @@ if ($LegSet) {
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
     foreach ($e in $sp.plan) {
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 7 A1 on 3ed29590): the set planner selects cells with a culture-aware match, so a cell keeps the SPEC's spelling
+        # ("c" + U+00AD + "pu") under -Backend CPU and was offered, censused and launched under it. An explicit backend is the canonical one everywhere from here on.
+        if ($Backend) { $e = [pscustomobject]@{ seq = $e.seq; legId = $e.legId; specPath = $e.specPath; specSha256 = $e.specSha256; backend = $Backend } }
         # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, r1 A2, as the lease batch's -LegSet route): one bounded read of the entry's path; its bytes must be the ones the planner
         # judged (SPEC_CHANGED_AFTER_PREFLIGHT otherwise), and they must pass the leg's own refusals before any probe or claim. Their text is kept for the supplementary offer (A5).
         $eRead = Read-PlanSpec ([string]$e.specPath)
@@ -273,7 +427,7 @@ if ($LegSet) {
         if ($eRead.state -ceq 'OK') {
             $eSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$eRead.bytes)
             if ($eSha -cne [string]$e.specSha256) { Stop-Usage "SPEC_CHANGED_AFTER_PREFLIGHT '$($e.specPath)' cannot be run: the leg spec read as sha256 $eSha after the leg-set planner judged sha256 $($e.specSha256) (planned_sha256=$($e.specSha256)); no probe or claim is taken on bytes the planner did not judge" }
-            $eText = Get-PlanSpecText ([byte[]]$eRead.bytes)
+            $eText = & $planSpecTextFn ([byte[]]$eRead.bytes)
             Assert-PlanSpecRunnable ([string]$e.specPath) ([byte[]]$eRead.bytes) $eText ([string]$e.backend) ([string]$e.specSha256)
         } else { $planDeadlineHit = $true }
         $plan.Add([pscustomobject]@{ name = ('{0:00}-{1}-{2}' -f $e.seq, $e.legId, $e.backend); spec = $e.specPath; backend = $e.backend; specSha256 = [string]$e.specSha256
@@ -301,8 +455,8 @@ if ($LegSet) {
         $specBytes = [byte[]]::new(0)
         if ($specJudged) { $specBytes = [byte[]]$specRead.bytes }
         $specSha256 = $(if ($specJudged) { Get-VenueLegSpecSha256 -Bytes $specBytes } else { '' })
-        $specText = Get-PlanSpecText $specBytes
-        $legId = try { [string](($specText | ConvertFrom-Json).legId) } catch { '' }
+        $specText = & $planSpecTextFn $specBytes
+        $legId = try { [string]((& $vcConvertFromJson -InputObject $specText -NoEnumerate -ErrorAction Stop).legId) } catch { '' }   # (r14 pass 29 A1: the cmdlet object)
         if ($legId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$') { $legId = [IO.Path]::GetFileNameWithoutExtension($path) }
         $plannedType = Get-VenuePlannedLegType -SpecText $specText   # r6 (adversary-de8e3799.json A3): read at planning, before any leg runs
         # EFVLS r3 A8 / r1 A2: the leg's own refusals on these bytes, before CHAIN_START, a probe or a claim
@@ -332,6 +486,51 @@ function Resolve-ChainOutputFsPath([string]$Name, [string]$PathText) {
     $fs
 }
 
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r7 (adversary pass 15 A2 on 0c3164f1): the census below judged eligibility outside Invoke-Supplementary's catch, so an offer helper that
+# throws (VENUE_HELPER_MISSING: a sibling module from another revision) ended the chain before CHAIN_START, losing the Bachelor legs and the typed skip. The throw is now
+# kept and re-thrown by the run-time offer inside the catch, where it is one typed SUPPLEMENTARY_ERROR skip and the Bachelor legs run (r9; r10 below: never a census output).
+# r9 (adversary pass 19 A1 on 487a4515): each plan entry is judged ONCE, by the proved $suppSkipCommand, and the census ($suppPossible, the entry's venue alternation)
+# and the run-time offer (Invoke-SupplementaryCore) all read that one decision, so the claim, the output census and the launch can never disagree about one entry. The
+# decision is judged from the PLANNED bytes, so a second judgement could only differ by a helper that answers differently per call. A throw is kept and re-thrown by the
+# offer (a typed SUPPLEMENTARY_ERROR skip there).
+# r10 (adversary pass 21 A2 on 26c4724b): since r9 the run-time offer never judges a stored error again: it re-throws it, one FINAL SUPPLEMENTARY_ERROR skip, before
+# any ultra-magnus read, claim or probe. r7's "may be offered" therefore listed ultra-magnus outputs no run could write, and a judged spec at ultra-magnus's claim path
+# ended the chain LEG_SPEC_IS_CHAIN_OUTPUT before CHAIN_START. A stored error is now ineligible for the census, exactly as the launch treats it.
+# (pass 20 A1 on 7748bfd4): the decisions are computed HERE, once, inline, for every plan entry, and every consumer reads the table: a script function that served the
+# decision was itself called by name, and a caller's global alias of THAT name split the census again. No function call and no pipeline cmdlet sits between the table and
+# its readers ($suppDecision[<name>].eligible at the claim census and the venue alternation; .why / .err at the offer).
+# r10 (adversary pass 22 A3 on ee3ab711): the table is computed only when an offer can be made: a Bachelor chain with supplementary legs enabled ($suppEnabled,
+# set just below) whose plan the deadline did not cut short. Every entry was judged before, also each one the deadline left unread (its text '', the helper still importing the
+# membership module per entry) and under -NoSupplementary, where base judged none. No reader is reached without it: $suppAnyEligible walks the table's own entries,
+# the venue alternation reads an entry only under $suppPossible (true only with a judged eligible entry), the offer runs only under $suppEnabled (the same venue and
+# -NoSupplementary rule), and the deadline guard ends a cut-short plan before the first leg's offer.
+# $suppEnabled (header item 6: supplementary legs are offered only by a Bachelor chain without -NoSupplementary) is the ONE opt-out rule; it is set here, before the
+# table, so the table and every offer site read the same value.
+$suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
+$suppDecision = @{}
+# r12 (adversary pass 26 A4 on 7979cc29): nor when the deadline already leaves less than the offer's admission floor (Invoke-SupplementaryCore: DEADLINE_NEAR under 60 s).
+# Time only runs down, so no offer of this invocation can reach the ultra-magnus claim; the table stays empty and the census lists no ultra-magnus output, where a spec at
+# ultra-magnus's claim path was refused LEG_SPEC_IS_CHAIN_OUTPUT. The floor is the module's one rule (Test-VenueSupplementaryRoom), read as the proved object above; a
+# sibling without it judges as before (its decisions throw VENUE_HELPER_MISSING anyway).
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A3 on 28423e01): but a planning sample is no longer one of them. Since r14/r15 the census judges the floor at
+# its own answer time (a refusal or a timeout under the floor there is retried without ultra-magnus's outputs, so no spec at an output no offer can reach is refused),
+# and the planning sample only excluded entries before that: a clock stepped back after planning (59.9 s at planning, 61.7 s at the census answer) left an eligible
+# entry unjudged, so its held offer with 61.4 s left was one final NOT_CENSUSED skip. Every entry is judged at planning; the census answer time alone decides the floor.
+$suppJudge = ($suppEnabled -and -not $planDeadlineHit)
+foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
+    $sdD = @{ why = ''; err = $null; eligible = $true }
+    try {
+        if ($null -eq $suppSkipCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Get-VenueSupplementarySpecSkip of its own (a sibling from another revision?); no supplementary leg is offered" }
+        # r13 (adversary pass 27 A2 on acaa53cd): a sibling without the admission-floor rule (base VenueChain.psm1 exports the spec helper but not this one) read as room, so
+        # an entry was judged eligible under the floor and the census listed ultra-magnus's claim. Without the rule no entry is judged: the stored error is never offered.
+        if ($null -eq $suppRoomCommand) { throw "VENUE_HELPER_MISSING $vcPath exports no Test-VenueSupplementaryRoom of its own (a sibling from another revision?); no supplementary leg is offered" }
+        $sdD.why = [string](& $suppSkipCommand -SpecPath ([string]$sdE.spec) -Backend ([string]$sdE.backend) -SpecText ([string]$sdE.specText))
+    } catch { $sdD.err = $_ }
+    $sdD.eligible = ($null -eq $sdD.err -and -not $sdD.why)
+    $suppDecision[[string]$sdE.name] = $sdD
+}
+$suppCensusNote = 'the output census listed no ultra-magnus output: no entry could be offered there when it ran'   # (r15 pass 32 A5: the census's own account, read by NOT_CENSUSED)
+$suppPossible = $false   # (r13: read by every offer; set by the census below. r14: above $chainLogSafe, whose two lines are a mutation anchor of test_r3_adv_a1_...)
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
     $guardSpecs = [System.Collections.Generic.List[string]]::new()
@@ -343,13 +542,18 @@ if (-not $planDeadlineHit) {
     $ticketDirs = @($(if (-not [bool]$NoTicket) { Get-VenueTicketDir -Venue $Venue -ClaimDir $ClaimDir }))
     # r2 adversary A3: ultra-magnus's claim file is an output only when a planned leg can be offered there (its planned text has the supplementary block for its backend), and its
     # ticket folder never is (the supplementary path only READS ultra-magnus tickets; its claim request takes no ticket)
-    $suppPossible = ($Venue -ceq 'bachelor' -and -not [bool]$NoSupplementary -and @($plan | Where-Object { -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)) }).Count -gt 0)
-    if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
+    $suppAnyEligible = $false
+    $legAlts = [System.Collections.Generic.List[object]]::new()   # (r14 pass 29 A1/A2: each listed entry's ids, backend and decision; its venues are settled at the pass)
+    foreach ($sdV in $suppDecision.Values) { if ($sdV.eligible) { $suppAnyEligible = $true } }   # (r10 pass 22 A3: the judged entries; an unjudged plan has none)
+    # r13 (adversary pass 27 A3 on acaa53cd): the floor is judged again at the census ($suppPossible, sampled just before the identity pass below): the planning sample came
+    # before the decision work, so a census that ran with 59 s left still listed ultra-magnus's claim off a 60 s answer. An eligible entry the census leaves out is never
+    # launched (Invoke-SupplementaryCore: NOT_CENSUSED).
     # r1 adversary pass 3 A8: -SheetCopyDir is an output too: the look leg copies its contact sheet there with -Force as sheet-<legId>-<venue>-<backend>-<flavor>.png
     # r2 adversary pass 2 A1: each folder has its OWN names (a pattern never applies to another folder), and <RunDir>\chain.log is no output unless it IS -ChainLog (in -OutputFiles)
     # r2 adversary pass 2 A2: the sheet folder's names are the look sheet AND the visual strip (strip-<legId>-...png) of THIS plan's legs; a directory at such a name counts with
     # everything under it (the copy writes inside it)
-    $topDirs = @($RunDir); $topPatterns = @('^(gate\.log|quiet-.+\.out\.txt|leg-.+\.out\.txt)\z')
+    # (r16 pass 35 A1: the RunDir's names are built per pass below: $runNoUm, and $runWithUm with the eligible entries' own supplementary names)
+    $topDirs = @($RunDir)
     # r10 (adversary pass 13 A3): with no -SheetCopyDir the leg STILL copies its visual strip, with -Force, into <its receipt root>\..\sheets (Invoke-VenueLeg.ps1 $stripDir;
     # the chain passes no -ReceiptRoot, so the leg's default under its main checkout), a folder the census never listed. That folder (VenueLegSpecPreflight.psm1
     # Get-VenueLegDefaultStripDir, the leg's own rule) is listed now, for the strip names only: no look sheet is copied without -SheetCopyDir.
@@ -366,35 +570,118 @@ if (-not $planDeadlineHit) {
         # r7 (adversary pass 10 A3): Invoke-VenueLeg names the sheet and the strip by the spec's OWN legId ("$($spec.legId)"), which the plan name may have replaced (a legId the
         # chain's name rule refuses, such as _fx, plans under the file name), so both ids are this plan's outputs. A legId that is not one plain leaf (a separator, a drive colon,
         # '.' or '..') puts the copy outside this folder's listing, where no census can see it: that plan is refused.
-        $specLegIds = @($plan | ForEach-Object { $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }; if ($null -ne $j) { "$($j.legId)" } })
-        $badLeaf = @($specLegIds | Where-Object { $_ -match '[\\/:]' -or $_ -ceq '.' -or $_ -ceq '..' }) | Select-Object -First 1
-        if ($null -ne $badLeaf) { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$badLeaf' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($plan | ForEach-Object { [IO.Path]::GetFileName([string]$_.spec) } | Sort-Object -Unique) -join ', ')); no probe or claim is taken" }
+        # r14 (adversary pass 29 A1 on 2dc020a0): each entry's spec legId and backend are read from its planned text by the cmdlet OBJECT $vcConvertFromJson with -NoEnumerate
+        # (Invoke-VenueLeg.ps1 reads the spec with -NoEnumerate and runs its first listed backend), never ConvertFrom-Json by name: a caller's alias answered the census with
+        # backends ['cuda'] while the proved offer helper and the child read cpu, so the census listed sheet-<legId>-ultra-magnus-cuda-... and missed the cpu sheet the leg
+        # force-copies. Nor does the census run a pipeline cmdlet by name (ForEach-Object, Where-Object, Sort-Object, Select-Object): every walk below is a foreach loop.
+        $planLeaves = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($pe in $plan) { [void]$planLeaves.Add([IO.Path]::GetFileName([string]$pe.spec)) }
         # r6 (adversary pass 8 A4): `<legId>-.+` let a LONGER id that starts with a planned one (m16-...-s1-teampart-t20 for m16-...-s1) match, refusing a plan whose sheets
         # never take that name. The leaf is now the leg's exact layout: sheet-<legId>-<venue>-<backend>-<flavor>.png and strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png
         # (Invoke-VenueLeg.ps1), the venue being this chain's (or ultra-magnus when a supplementary leg is possible).
         # r8 (adversary pass 12 A1): the backend was `[^-]+`, so a -Backend cpu run refused a spec linked from sheet-<legId>-<venue>-cuda-...png, a name its leg never writes. Each plan
         # entry's ids (the plan's and the spec's own legId) now pair with THAT entry's backend as the leg resolves it (Invoke-VenueLeg.ps1: a blank -Backend is the spec's first listed
         # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
-        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
-        $legAlts = @($plan | ForEach-Object {
-            $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
-            $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
-            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }) } }
-        })
-        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        if ($legAlts.Count -gt 0) {
-            $topDirs += $sheetFs
-            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r1 (adversary A1 on a08e84db): ultra-magnus is a venue of an entry's names only when THAT entry can be offered there (the same
+        # Get-VenueSupplementarySpecSkip as $suppPossible); one eligible entry no longer lists ultra-magnus sheets and strips for every other entry, which never writes them.
+        # (r14 pass 29 A2: the venue of each entry's names is settled below, once the floor is sampled at the pass; here each entry keeps its ids, backend and decision)
+        foreach ($pe in $plan) {
+            $j = try { & $vcConvertFromJson -InputObject ([string]$pe.specText) -NoEnumerate -ErrorAction Stop } catch { $null }
+            $specLegId = $(if ($null -ne $j) { "$($j.legId)" } else { '' })
+            if ($specLegId -match '[\\/:]' -or $specLegId -ceq '.' -or $specLegId -ceq '..') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT the leg spec's legId '$specLegId' is not one plain file name, so its sheet or strip copy (sheet-<legId>-...png, strip-<legId>-...png) lands outside '$sheetFs' and cannot be told apart from a judged spec ($(@($planLeaves) -join ', ')); no probe or claim is taken" }
+            $ids = [System.Collections.Generic.List[string]]::new()
+            $idSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($id in @([string]$pe.legId, $specLegId)) { if ($id -and $idSeen.Add($id)) { $ids.Add([regex]::Escape($id)) } }
+            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$pe.backend)) { [string]$pe.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
+            $peD = $suppDecision[[string]$pe.name]
+            if ($ids.Count -gt 0) { $legAlts.Add([pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); eligible = ($null -ne $peD -and [bool]$peD.eligible) }) }
         }
     }
-    $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
-        -OutputTopPatterns $topPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
-        -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
+    # r14 (adversary pass 29 A2 on 2dc020a0, pass 28 A2 on 800dc433; pass 30 A1/A2 on 09e0cd2c): the floor is judged when the identity pass ANSWERS, never by a sample
+    # before it. A sample before output path discovery and the pass (r13) listed ultra-magnus's claim with 60.05 s left and the pass, answering with 59.8 s, ended the chain
+    # exit 2 on a spec there although every offer was DEADLINE_NEAR; a sample with a margin for the pass's bound (09e0cd2c) still let a caller pause slip past it (pass 30 A2)
+    # and left an offer with 85 s at the answer NOT_CENSUSED (pass 30 A1). So: the pass lists every eligible entry's ultra-magnus outputs ($umListed), and then
+    #   - it answers OK: an offer can be made iff the floor holds at the answer ($suppPossible = $roomAtAnswer);
+    #   - it refuses (or fails) while the floor holds at the answer: an offer can still claim or write there, so the refusal stands;
+    #   - it refuses, fails or times out with the floor gone at the answer: no offer can reach ultra-magnus, so the pass runs again WITHOUT the ultra-magnus outputs, and only that
+    #     pass's answer is the chain's (no offer is made: $suppPossible stays false, every offer is DEADLINE_NEAR or NOT_CENSUSED).
+    # (r13: the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
+    # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
+    $umListed = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand)
+    $og = $null; $gBound = 0.0
+    # r15 (adversary pass 32 A2 on 8033238f): a pass WITHOUT ultra-magnus's outputs (the retry under the floor, and the one pass of a chain that can make no offer) leaves
+    # out the RunDir names only a supplementary offer writes (leg-<name>-ultra-magnus-supplementary.out.txt, quiet-<name>-um-suppl-<trigger>.out.txt): the wildcards kept
+    # them, so a spec at such a name was refused by both passes (exit 2) although no offer could write there. It still lists every name the plan's own legs and probes
+    # write (leg-<name>.out.txt, quiet-<name>-pre-claim|under-claim.out.txt), so a plan name of that shape stays an output.
+    $ownRunNames = [System.Collections.Generic.List[string]]::new()
+    foreach ($pe in $plan) { $pn = [regex]::Escape([string]$pe.name); $ownRunNames.Add('leg-' + $pn + '\.out\.txt'); $ownRunNames.Add('quiet-' + $pn + '-(?:pre-claim|under-claim)\.out\.txt') }
+    $runBase = 'gate\.log|(?!(?:leg-.+-ultra-magnus-supplementary|quiet-.+-um-suppl-.+)\.out\.txt\z)(?:quiet-.+\.out\.txt|leg-.+\.out\.txt)' + $(if ($ownRunNames.Count -gt 0) { '|' + ($ownRunNames -join '|') } else { '' })
+    $runNoUm = '^(' + $runBase + ')\z'
+    # r16 (adversary pass 35 A1 on 28423e01): the pass WITH ultra-magnus's outputs kept the broad wildcards for every entry, so with one entry eligible a NOT-eligible
+    # entry's supplementary-only transcript (leg-02-nosupp-cpu-ultra-magnus-supplementary.out.txt) was an output too and a spec linked there ended the chain exit 2 with
+    # room left, although its offer is skipped before either name is written. That pass now lists the pass without ultra-magnus plus the exact supplementary names of
+    # the ELIGIBLE entries only: the offer's transcript (Invoke-SupplementaryCore $sOut) and its probe's (Invoke-QuietProbe <name> um-suppl-<trigger>, trigger held or
+    # after-leg), the same per-entry rule as the sheet and strip names.
+    $umRunNames = [System.Collections.Generic.List[string]]::new()
+    foreach ($pe in $plan) {
+        $peD = $suppDecision[[string]$pe.name]
+        if ($null -eq $peD -or -not [bool]$peD.eligible) { continue }
+        $pn = [regex]::Escape([string]$pe.name)
+        $umRunNames.Add('leg-' + $pn + '-ultra-magnus-supplementary\.out\.txt'); $umRunNames.Add('quiet-' + $pn + '-um-suppl-(?:held|after-leg)\.out\.txt')
+    }
+    $runWithUm = '^(' + $runBase + $(if ($umRunNames.Count -gt 0) { '|' + ($umRunNames -join '|') } else { '' }) + ')\z'
+    foreach ($withUm in $(if ($umListed) { @($true, $false) } else { @($false) })) {
+        $passFiles = @(@($chainLogFs) + $claimFiles + $(if ($withUm) { @(Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir) } else { @() }))
+        $passDirs = @($topDirs); $passPatterns = @($(if ($withUm) { $runWithUm } else { $runNoUm }))
+        if ($legAlts.Count -gt 0) {
+            $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
+            foreach ($la in $legAlts) {
+                $venueAlt = [regex]::Escape([string]$Venue) + $(if ($withUm -and $la.eligible) { '|' + [regex]::Escape('ultra-magnus') } else { '' })
+                $sheetParts.Add('(?:' + $la.ids + ')-(?:' + $venueAlt + ')-' + $la.be)
+                $stripParts.Add('(?:' + $la.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $la.be)
+            }
+            $sheetAlt = $sheetParts -join '|'; $stripAlt = $stripParts -join '|'
+            $passDirs += $sheetFs
+            $passPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        }
+        $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+        $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles $passFiles -OutputTopDirs $passDirs `
+            -OutputTopPatterns $passPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
+            -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
+        # r16 (adversary pass 36 A3 on 96066a55): the answer time is read through PSObject, never as a property: a census from a sibling preflight without one ({state,
+        # reason, specKeys}) under a caller's Set-StrictMode -Version Latest threw PropertyNotFoundStrict before CHAIN_START. None is no room (no offer), as before.
+        $ogAtP = $og.PSObject.Properties['answerUtc']; $ogAt = $(if ($null -ne $ogAtP -and $ogAtP.Value -is [DateTime]) { [DateTime]$ogAtP.Value } else { $null })
+        if (-not $withUm) { break }
+        # r16 (adversary pass 36 A1 on 96066a55): a TIMEOUT the chain deadline cut short (a deadline-limited bound, or an answer within 2 s of -DeadlineUtc) is the
+        # deadline's, as on base: no retry, and the fall-through below ends planning (exit 3). A retry after a wall clock corrected back answered OK and let the Bachelor
+        # probe start past the deadline.
+        if ($og.state -ceq 'TIMEOUT' -and ($gBound -lt 30.0 -or ($null -ne $ogAt -and ($deadline - $ogAt).TotalSeconds -le 2.0))) { break }
+        # r15 (adversary pass 32 A1 on 8033238f): the floor is judged at the pass's OWN answer time ($og.answerUtc, taken by the native pass when its wait returned), never
+        # by a wall-clock sample after the call returned: a clock step back there read 60.8 s for an answer given with 59.8 s (the retry was suppressed, exit 2), and a
+        # pause forward across the floor dropped a refusal returned while the floor held. An answer with no answer time is no room (fail closed: no offer is made).
+        $roomAtAnswer = ($null -ne $suppRoomCommand -and $ogAt -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $ogAt))
+        $answerRoomSec = $(if ($ogAt -is [DateTime]) { [string][long][Math]::Floor(($deadline - $ogAt).TotalSeconds) } else { 'UNKNOWN' })
+        if ($og.state -ceq 'OK') {
+            $suppPossible = $roomAtAnswer
+            if (-not $roomAtAnswer) { $suppCensusNote = "the output census listed ultra-magnus's outputs but answered OK under the admission floor (remainingSec=$answerRoomSec at its answer), so no offer is made" }
+            break
+        }
+        # (with room an offer can still write there: a refusal stands. r14 pass 31 A1 on 33d18883: a TIMEOUT under the floor is retried like a refusal, since an
+        # ultra-magnus output that never answered (its claim file's metadata stalled) is one no offer can reach. r15 (pass 34 A2 on 199609cb): a TIMEOUT is retried
+        # WHATEVER the room: its answer time comes from two clocks (the monotonic cap, the wall-clock end) that no sample reads at one instant, so the floor is never
+        # judged on it; the retry makes no offer ($suppPossible stays false), so no ultra-magnus output it left out is ever written.)
+        if ($roomAtAnswer -and $og.state -cne 'TIMEOUT') { break }
+        if ($roomAtAnswer) {
+            $suppCensusNote = "the output census answered TIMEOUT with ultra-magnus's outputs listed and ran again without them, so no offer is made"
+            Write-ChainDiag "SUPPLEMENTARY_CENSUS_TIMEOUT_RETRIED the output census answered TIMEOUT with ultra-magnus's outputs listed; no offer is made, so the census runs again without them"
+        } else {
+            $suppCensusNote = "the output census answered $($og.state) under the admission floor (remainingSec=$answerRoomSec at its answer) and ran again without ultra-magnus's outputs, so no offer is made"
+            Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
+        }
+    }
     if ($og.state -ceq 'TIMEOUT') {
-        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        # (r16 pass 36 A1: judged at the pass's own answer time when it has one, never a clock read after the pass, which a correction back moved off the deadline)
+        if ($gBound -lt 30.0 -or ($deadline - $(if ($null -ne $ogAt) { $ogAt } else { [DateTime]::UtcNow })).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
     } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
     else {
@@ -536,7 +823,7 @@ function Close-LegTicket([string]$LegName, [string]$Event, [string]$Why) {
 # streak), and Invoke-Supplementary never throws. The ultra-magnus probe waits at most $suppProbeAdmissionSec for admission (the Bachelor probes keep -ProbeAdmissionWaitSec), so the
 # longest a supplementary offer can hold the chain is that probe plus -SupplementaryMaxSec; the leg's own Bachelor ticket is told so (phase 'supplementary') and is not lost meanwhile.
 $suppVenue = 'ultra-magnus'
-$suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
+# ($suppEnabled is set above, before the offer decision table: r10 pass 22 A3)
 $suppResults = [System.Collections.Generic.List[object]]::new()
 $suppState = @{}               # leg name -> @{ done; nextUtc }: offered until a leg ran or a skip that cannot change (spec, build); a transient skip is not retried inside $suppRetrySec
 $suppRetrySec = 300
@@ -573,11 +860,25 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # second read whose bytes the child is not bound to; it reads no file, so it keeps its place in the order. After the stop and deadline checks, a bounded re-read (handed the
     # deadline itself) proves the path still holds the planned bytes: bytes swapped after planning are one typed final skip, before ultra-magnus is claimed or probed (the child
     # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
-    $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend -SpecText ([string]$Leg.specText)
-    if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
+    # r9 (adversary pass 19 A1, pass 20 A1): the one decision the census read for this entry, from the table, never a second call
+    $suppD = $suppDecision[[string]$Leg.name]
+    # r13 (adversary pass 27 A1 on d37fe89a): an entry the admission floor left unjudged ($suppRoom false at planning, r12 pass 26 A4) is no SUPPLEMENTARY_ERROR: it goes
+    # on to the stop and floor checks below as a judged entry does (DEADLINE_NEAR under the floor, as before r12). Only a judged plan missing an entry is a defect.
+    # (r16 pass 35 A3: every entry of a judged plan is judged, whatever the planning clock read)
+    if ($null -eq $suppD -and $suppJudge) { throw "SUPPLEMENTARY_DECISION_MISSING leg '$($Leg.name)' was not judged with the plan" }
+    if ($null -ne $suppD) {
+        if ($null -ne $suppD.err) { throw $suppD.err }
+        $why = $suppD.why
+        if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
+    }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
-    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec" $false; return }
+    # r13 (adversary pass 27 A3/A4 on acaa53cd): an entry the census did not list on ultra-magnus (unjudged at planning, or judged when the census found the floor reached)
+    # is never launched there: its claim and sheet names were not checked against the judged specs. Under the floor it is DEADLINE_NEAR (above); a wall clock that went BACK
+    # since then cannot make it censused, so with room again it is one final NOT_CENSUSED skip, never DEADLINE_NEAR with room left nor a claim the census did not list.
+    # (r15 pass 32 A5: the detail names what the census did, never one fixed reason: an entry unjudged at planning, or the census's own note)
+    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec ($(if ($null -eq $suppD) { 'this leg was not judged at planning, so the output census listed no ultra-magnus output for it' } else { $suppCensusNote }))" $true; return }
     $idle = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir
     if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "holder $($idle.holder) liveTickets=$($idle.liveTickets)" $false; return }
     $share = $SupplementaryAgentShare
@@ -602,7 +903,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
-        $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+        $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
         if ($sBound -lt 30.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded 30 s re-read' $false; return
     }
@@ -610,9 +911,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sNowSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$sRead.bytes)
     if ($sNowSha -cne [string]$Leg.specSha256) { Write-SuppSkip $Leg $Trigger 'SPEC_CHANGED_AFTER_PLAN' "planned_sha256=$($Leg.specSha256) read_sha256=$sNowSha" $true; return }
     # (r1 adversary pass 3 A7: the re-read spent part of the room; the launch room is judged again, and the claim's lifetime below uses this fresh value, never the one before the read)
-    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (after the leg spec's re-read)" $false; return }
-    $req = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -Purpose "$Purpose supplementary leg $($Leg.name)" -TtlSec ([Math]::Max(60, [Math]::Min($SupplementaryMaxSec, $remainSec) + $suppProbeStaleSec)) -ClaimDir $ClaimDir
+    $req = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -Purpose "$Purpose supplementary leg $($Leg.name)" -TtlSec ([Math]::Max([long]60, [Math]::Min([long]$SupplementaryMaxSec, $remainSec) + $suppProbeStaleSec)) -ClaimDir $ClaimDir
     foreach ($b in $req.broken) { L "CLAIM_STALE_BROKEN venue=$suppVenue reason=$($b.reason) ownerPid=$($b.claim.ownerPid) runDir=$($b.claim.runDir) expiresUtc=$($b.claim.expiresUtc)" }
     if (-not $req.granted) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "claim state=$($req.state)" $false; return }
     $t0s = [DateTime]::UtcNow
@@ -626,7 +927,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $sq = Invoke-QuietProbe $Leg.name "um-suppl-$Trigger" 0 $suppVenue $suppProbeAdmissionSec
         L "SUPPLEMENTARY_PROBE leg=$($Leg.name) venue=$suppVenue exit=$($sq.code) verdict=$($sq.verdict) mean=$(Format-Mean $sq.mean)$(if ($sq.reason) { " reason=$($sq.reason)" })"
         if ($sq.verdict -cnotin @('QUIET', 'COOLDOWN_UNMET')) { Write-SuppSkip $Leg $Trigger 'UM_NOT_QUIET' "verdict=$($sq.verdict) mean=$(Format-Mean $sq.mean)$(if ($sq.reason) { " reason=$($sq.reason)" })" $false; return }
-        $capSec = [Math]::Min($SupplementaryMaxSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
+        $capSec = [Math]::Min([long]$SupplementaryMaxSec, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))   # (r15 pass 33 A1: [long] both, so the [long] overload runs)
         if ($TestSupplementaryCapSec -gt 0) { $capSec = $TestSupplementaryCapSec }   # offline test seam only (header): production passes none
         if ($capSec -lt 60 -and $TestSupplementaryCapSec -eq 0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec after the probe" $false; return }
         $sOut = Join-Path $RunDir "leg-$($Leg.name)-ultra-magnus-supplementary.out.txt"

@@ -242,6 +242,39 @@ function Test-DvOrdinalIn {
     return $false
 }
 
+function Test-DvLegSpecBackend {
+    <#
+    .SYNOPSIS
+    Does the leg spec list this backend? The ONE membership rule a receipt is bound by: the receipt validator (LEG_SPEC_MISMATCH, Test-DvReceiptValid) and the chain's
+    supplementary offer (VenueChain.psm1 Get-VenueSupplementarySpecSkip) both call this function, so a leg is offered exactly when its receipt can bind. A member is an
+    element of the spec's `backends` whose [string] form is -ceq the backend: letter case counts, and the comparison is PowerShell's culture-aware one, so an ignorable
+    character (U+00AD, U+200D, NUL) is ignored there as it is in the leg's own -notin and the chain's ValidateSet. A spec with no `backends` property lists nothing.
+    #>
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A1 on 91cbc8d2): the offer had its own ordinal copy while the validator kept this rule, so a spec listing
+    # "c" + U+00AD + "pu" bound a cpu receipt but was never offered. This is the validator's former inline test, unchanged; a plain foreach (no pipeline cmdlet).
+    param($Spec, [AllowNull()][AllowEmptyString()][string]$Backend)
+    if ($null -eq $Spec -or $null -eq $Spec.PSObject.Properties['backends']) { return $false }
+    # r8 (adversary pass 16 A3 on cf9a7d16): `backends` is a JSON ARRAY (the schema). @() made the scalar "backends": "cpu" a one-member list, so the planner, the offer and
+    # the receipt binder all bound cpu to a spec the schema refuses. A value that is not an array lists nothing (Get-DvLegSpecShapeRefusal refuses the spec itself).
+    if ($Spec.backends -isnot [array]) { return $false }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r6 (adversary pass 13 A1 on 25daff76): a member is a backend only when it IS one string. [string] of a nested ["cpu"] read "cpu", so the
+    # planner and the offer admitted a spec the leg preflight refuses BAD_BACKEND (the schema's items are enum strings).
+    foreach ($e in @($Spec.backends)) { if ($e -is [string] -and $Backend -ceq $e) { return $true } }
+    return $false
+}
+# r8 (adversary pass 17 A4 on 40b35857): this module's own callers of the ONE membership rule (the planner's explicit selection, the receipt binder) call THIS function
+# object, never the name: a caller's alias of the name outranks every function in PowerShell's command lookup, module scope included.
+# r9: read from this module's function drive (functions only, this module's scope first), never through the session-state API ($ExecutionContext.InvokeCommand):
+# this file is a splice source, and the splice scan (attr3_publish_write_scan.ps1) reads any session-state API reference in it as a route that can rebind
+# $PSDefaultParameterValues or $PSScriptRoot, which left every Get-AttrCudaEmbeddedFunctionSource call here unproven.
+$script:DvLegSpecBackendCommand = ${function:Test-DvLegSpecBackend}
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 24 A1/A2 on 5ac93861): the cmdlets the set planner's sibling import runs are CmdletInfo objects built from their
+# implementing types and invoked as objects (& $obj), so no command lookup happens. r9 module-qualified them, but a qualified name is itself a command name a caller can
+# alias (an alias NAMED 'Microsoft.PowerShell.Core\Import-Module' outranks the cmdlet). The sibling path is [IO.Path]::Combine, never Join-Path by any name.
+$script:DvCmdletGetModule = [System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])
+$script:DvCmdletImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+$script:DvCmdletRemoveModule = [System.Management.Automation.CmdletInfo]::new('Remove-Module', [Microsoft.PowerShell.Commands.RemoveModuleCommand])
+
 function Get-DvProp {
     # A property of a hashtable OR an object, $null when absent (StrictMode-safe). `return ,` keeps an empty array an
     # empty array (it is unrolled once by the caller, so a scalar still arrives as a scalar).
@@ -2952,6 +2985,8 @@ function Get-DvLookAssistEvidence {
 # A LEG SET is a tracked list of committed leg specs that one run executes together. The set does not define legs: every cell is still an ordinary committed leg spec (so every receipt
 # is bound to a committed spec by its sha256, exactly as for a single leg), and the set only says which specs make up the matrix, and in what order a run walks them.
 $script:LegSetSchema = 'mlv-app/dual-venue-legset/v1'
+# r6 (adversary pass 12 A1): set once Get-DvLegSetPlan has imported VenueChain.psm1's Get-VenuePlannedLegType into this module's scope (initialised: Set-StrictMode Latest)
+$script:DvPlannedLegTypeImported = $false
 $script:LegSetsRelativeDir = 'tools/profiling/dual-venue/legsets'
 
 function Test-DvVisualTwinName {
@@ -3056,10 +3091,39 @@ function Get-DvLegSetPlan {
         # strict reader the chain, the baseline, the leg job and the batch judge by (Get-VenuePlannedLegType: one JSON walk, a repeated member anywhere in any spelling is 'unknown') said
         # unknown. The planned type is now that ONE function's answer for these bytes; every consumer of plannedLegType (Invoke-VenueChain, Invoke-VenueLeg, Invoke-VenueBaseline's
         # chain rows) takes it from this plan, so none can disagree with the strict reader.
-        if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
-            Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no
+        # command of that name": a caller's global function of the same name satisfied that test and answered for the strict reader. The module-scope import is what the
+        # name resolves to here (module scope is searched before global).
+        if (-not $script:DvPlannedLegTypeImported -or $null -eq $script:DvPlannedLegTypeCommand) {
+            # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
+            # r7 (adversary pass 14 A2 on aa2f71e2, the sibling of VenueChain.psm1's membership import): an import that RETURNS has not necessarily brought the helper (a
+            # VenueChain.psm1 without it imports silently). The flag is set only when the imported module exports it; otherwise the plan throws VENUE_HELPER_MISSING with the
+            # flag unset, and a module THIS import loaded is removed again so the next call reads the file afresh (never -Force: that removes the caller's own import too).
+            # r9: each module-carrying result (Get-Module, Import-Module -PassThru) is ASSIGNED to a variable and only then listed. This file is a splice source, and the
+            # splice scan reads a module result that flows on (a foreach source, an @(...) subexpression) as able to hand the session to any receiver, which makes every
+            # computed member in the file (`.$Backend`) unproven and every extractor call here unproven-binding.
+            $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
+            # (r12 pass 24 A1/A2: the cmdlet objects above and [IO.Path]::Combine; a caller's alias of Join-Path chose the file imported, and a qualified name is aliasable)
+            $dvBefore = & $script:DvCmdletGetModule -All
+            foreach ($dvM in @($dvBefore)) { [void]$dvLoaded.Add($dvM) }
+            $dvImported = & $script:DvCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop -PassThru
+            $dvMods = @($dvImported)
+            # (pass 15 A1 on 0c3164f1: a caller's -Prefix preload lists the exports under prefixed names, so the proof is the command this module's scope resolves: a
+            # function OF the imported module, never a caller's function of the same name)
+            # (r9: the module-scope function drive, never $ExecutionContext.InvokeCommand: see $script:DvLegSpecBackendCommand above; its .Module is the proof)
+            $dvCmd = ${function:Get-VenuePlannedLegType}
+            $dvHas = $false
+            if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
+            if (-not $dvHas) {
+                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { & $script:DvCmdletRemoveModule -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
+                throw "VENUE_HELPER_MISSING $([IO.Path]::Combine($PSScriptRoot, 'VenueChain.psm1')) exports no Get-VenuePlannedLegType (a sibling from another revision?); the planned leg type cannot be judged, so the set is not planned"
+            }
+            $script:DvPlannedLegTypeImported = $true
+            # r8 (adversary pass 17 A4 on 40b35857, sibling of VenueChain.psm1's membership import): the PROVED command is the one called; a caller's alias of the name
+            # outranks every function in PowerShell's command lookup, so a by-name call ran the alias while the proof read the module's function
+            $script:DvPlannedLegTypeCommand = $dvCmd
         }
-        $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText
+        $specPlannedLegType = & $script:DvPlannedLegTypeCommand -SpecText $specText
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A6, NARROWED): a spec the strict reader types 'unknown' (a repeated member in any spelling, not one JSON
         # object, unreadable) is refused here, typed. It used to be planned with plannedLegType 'unknown' beside a cellId and downstream branches (preflight, dispatch) made by the
         # last-wins object, so two readers disagreed about one leg: an ambiguous ProRes spec took the 'cpu-export-prores' cell and collided with an unambiguous one.
@@ -3075,7 +3139,39 @@ function Get-DvLegSetPlan {
         if ($null -ne $legTypeProp -and -not ($rawLegType -is [string] -and @($script:LegTypes | Where-Object { [string]::Equals([string]$_, $rawLegType, [StringComparison]::Ordinal) }).Count -eq 1)) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a legType that is not one string of the schema's enum ($($script:LegTypes -join ', ')); a spec whose legType is an array, an object or a look-alike spelling is never planned"
         }
+        # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 17 A3 on 40b35857): `backends` is a JSON array (the schema; Get-DvLegSpecShapeRefusal refuses anything else at
+        # the leg). The whole-set walk below reads it through @(), which made the scalar "backends": "cpu" a cpu cell, while the explicit selection (the receipt membership rule)
+        # dropped that spec silently and returned a plan without it. A spec whose backends is present and not an array is refused here, for the whole set, before either.
+        $backendsProp = $spec.PSObject.Properties['backends']
+        if ($null -ne $backendsProp -and $backendsProp.Value -isnot [array]) {
+            throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a backends that is not a JSON array of backend names ($(ConvertTo-Json -InputObject $backendsProp.Value -Compress -Depth 3)); such a spec is never planned"
+        }
         $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256; plannedLegType = $specPlannedLegType })
+    }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r5 (adversary pass 9 A2 on f9f3ea3a): with no backend the cells are made for the FIRST spelling of each backend across the specs (a
+    # case-insensitive -notin), so a spec listing ["CPU", "cpu"] made only a CPU cell, and the canonical cpu the chain and the lease batch pass found none (exit 2). An
+    # explicit backend is now its own one cell backend, and a spec has a cell for it exactly when it lists it by the receipt's membership rule (Test-DvLegSpecBackend), so
+    # the plan, the offer and the receipt validator agree on which specs list it.
+    # r6 (adversary pass 11 A1 on c51d89ee): the explicit backend is planned under its CANONICAL name. Invoke-VenueLeg and the lease batch pass their ValidateSet spelling
+    # ('c' + U+00AD + 'pu' and 'CPU' pass ValidateSet('cuda', 'cpu')), and a cell carrying it made the leg grade $spec.criteria.<role>.<that spelling> (no block) while the
+    # validator grades the backend the run derived. The selection maps to the one of cuda, cpu (the schema's enum) that -eq it, as ValidateSet and the chain's own
+    # canonicalisation do (a plain foreach: no pipeline cmdlet for a caller's defaults to reach); none is a typed refusal. Specs are then selected by the receipt membership
+    # rule on that name, and every cell, cellId and plan entry carries it.
+    $explicit = -not [string]::IsNullOrEmpty($Backend)
+    if ($explicit) {
+        $canonBackend = $null
+        foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $Backend) { $canonBackend = $cb; break } }
+        if ($null -eq $canonBackend) { throw "DVE_LEGSET_INVALID backend '$Backend' is not one of cuda, cpu" }
+        $Backend = [string]$canonBackend
+    }
+    # r6 (adversary pass 12 A2 on 8693e430): the WHOLE set is validated first, every backend's cells with unique ids, as base did before its backend filter. An explicit
+    # backend that built only its own cells planned a set whose other backend made one cell twice (cuda-fullscreen-s1 from two cuda specs under -Backend cpu).
+    $newCell = {
+        param($s, [string]$b)
+        $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
+        # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
+        $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
+        [pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType }
     }
     $backends = [System.Collections.Generic.List[string]]::new()
     foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } }
@@ -3084,15 +3180,25 @@ function Get-DvLegSetPlan {
     foreach ($b in $backends) {
         foreach ($s in $specs) {
             if ($b -notin @($s.spec.backends)) { continue }
-            $mode = $(if ($null -ne (Get-DvProp $s.spec 'displayMode')) { [string]$s.spec.displayMode } else { 'fullscreen' })
-            # EXPORT-VENUE-LEG-1: an export leg plays nothing and has no display mode; its cell is its format, so both formats of one clip are two cells
-            $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
-            if ($seen.ContainsKey($cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $cellId" }
-            $seen[$cellId] = $true
-            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType })
+            $cell = & $newCell $s $b
+            if ($seen.ContainsKey($cell.cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $($cell.cellId)" }
+            $seen[$cell.cellId] = $true
+            $cells.Add($cell)
         }
     }
-    $cellList = @($cells | Where-Object { [string]::IsNullOrEmpty($Backend) -or $_.backend -ceq $Backend })
+    if ($explicit) {
+        # the explicit backend's cells: the specs that list it by the receipt membership rule, each cell carrying the canonical name
+        $cells = [System.Collections.Generic.List[object]]::new()
+        $seen = @{}
+        foreach ($s in $specs) {
+            if (-not (& $script:DvLegSpecBackendCommand -Spec $s.spec -Backend $Backend)) { continue }
+            $cell = & $newCell $s $Backend
+            if ($seen.ContainsKey($cell.cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $($cell.cellId)" }
+            $seen[$cell.cellId] = $true
+            $cells.Add($cell)
+        }
+    }
+    $cellList = @($cells | Where-Object { -not $explicit -or $_.backend -ceq $Backend })
     if ($cellList.Count -eq 0) { throw "DVE_LEGSET_INVALID the set has no cell for backend '$Backend'" }
     $plan = [System.Collections.Generic.List[object]]::new()
     $seq = 0
@@ -3922,6 +4028,13 @@ function Get-DvLegSpecShapeRefusal {
             $shape = $(if ($null -eq $present.Value) { 'null' } elseif ($present.Value -is [array]) { 'an array' } else { "a $(Get-DvTypeName $present.Value)" })
             return "$container must be a single JSON object (it is $shape)"
         }
+    }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 16 A3 on cf9a7d16): `backends` is a JSON array of backend names (leg-spec.schema.json). Every reader wraps it
+    # in @() (the leg's default first backend and its -notin, the shared preflight, the lease batch's first backend, the planner), so "backends": "cpu" read as ["cpu"] and
+    # passed every check here. A present, non-null value that is not an array is refused here, for the leg and every preflight that calls this predicate.
+    $backendsProp = $Spec.PSObject.Properties['backends']
+    if ($null -ne $backendsProp -and $null -ne $backendsProp.Value -and $backendsProp.Value -isnot [array]) {
+        return "backends must be a JSON array of backend names (it is $(ConvertTo-Json -InputObject $backendsProp.Value -Compress -Depth 3))"
     }
     # DUAL-VENUE-RUNNER-BOOL-ARGS-STRICT-1: every generatorArgs switch is a JSON boolean (leg-spec.schema.json types each one boolean), refused here otherwise.
     # Invoke-VenueLeg reads most of them with a plain [bool] cast, which is true for ANY non-empty string: "disableLookAssist": "false" ran a Look-Assist-OFF leg,
@@ -7204,9 +7317,9 @@ function Test-DvReceiptValid {
                 try { $spec = $leg.text | ConvertFrom-Json -ErrorAction Stop } catch { $invalid.Add('LEG_SPEC_NOT_COMMITTED: the committed leg spec does not parse') }
                 if ($null -ne $spec) {
                     if ([string](Get-DvProp $spec 'legId') -cne $legId -or [string](Get-DvProp $spec 'card') -cne $card -or [string](Get-DvProp $spec 'clipId') -cne $clipId) { $invalid.Add('LEG_SPEC_MISMATCH: the committed leg spec is for another card, leg or clip than the receipt names') }
-                    $specBackends = @()
-                    if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }
-                    if ($backend -cnotin $specBackends) { $invalid.Add('LEG_SPEC_MISMATCH: the receipt backend is not one of the committed leg spec backends') }
+                    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A1 on 91cbc8d2): the ONE membership rule (Test-DvLegSpecBackend), which the chain's supplementary offer
+                    # calls too, so a leg is offered exactly when its receipt binds
+                    if (-not (& $script:DvLegSpecBackendCommand -Spec $spec -Backend $backend)) { $invalid.Add('LEG_SPEC_MISMATCH: the receipt backend is not one of the committed leg spec backends') }
                 }
             }
         }
@@ -9705,7 +9818,7 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+Export-ModuleMember -Function Test-DvOrdinalIn, Test-DvLegSpecBackend, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
