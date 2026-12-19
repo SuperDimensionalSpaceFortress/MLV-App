@@ -23,7 +23,7 @@ PSObject property access, which bind names case-insensitively (`Look.PairedSeekF
 refuse keys that differ only by case; spec_get does the same, and a case-duplicate key is flagged. (2) Window: the gate
 sums every part of a spanned clip (gui-smoke-length-gate.ps1:195-243, compared at :321/:335), so the window is bounded by
 KNOWN_CLIP_PLAYED_FRAMES (two-part M16-1457: 2859 frames = 47.70 s), not by the first part's 1667 header frames.
-(3) playSeconds: Invoke-VenueLeg.ps1:337-338 defaults it to 25 and runs [int] on it (half to even, a numeric string
+(3) playSeconds: Invoke-VenueLeg.ps1:339-340 defaults it to 25 and runs [int] on it (half to even, a numeric string
 converts), so the guard judges that integer; a value [int] cannot convert is flagged. (4) The inventory is files only.
 """
 
@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import shutil
 import tempfile
 import unicodedata
 import unittest
@@ -59,7 +60,7 @@ KNOWN_CLIP_PLAYED_FRAMES = {
     "M16-1457": 2859,   # test_playback_clip_length_gate.py:212 and :949
 }
 
-# Invoke-VenueLeg.ps1:337: a spec with no playSeconds plays 25 s.
+# Invoke-VenueLeg.ps1:339: a spec with no playSeconds plays 25 s.
 RUNNER_DEFAULT_PLAY_SECONDS = 25
 _INT32_MAX = 2**31 - 1
 
@@ -100,24 +101,66 @@ def start_offset_seconds(spec: dict) -> float:
     return 0.0
 
 
+class RunnerConversionUnknown(RuntimeError):
+    """pwsh, the one exact oracle of the runner's [int] of a string, is not on PATH or gave no readable answer: the string's window is not judged."""
+
+
+_RUNNER_INT_OF_STRING: dict[str, int | None] = {}
+
+
+def runner_int_of_string(text: str) -> int | None:
+    """r21 (adversary pass 17 A1): what Invoke-VenueLeg.ps1:340's `[int]$spec.playSeconds` gives for a string playSeconds, asked of pwsh itself after
+    ConvertFrom-Json, as the runner reads the spec. PowerShell's string conversion is no Python float(): '0x10', '0b10000' and '16l' are 16, '1kb' is 1024,
+    '' is 0, '1,6' is 16 under the host culture, and '1_0' throws. None when the runner's [int] throws; RunnerConversionUnknown when pwsh cannot answer."""
+    if text not in _RUNNER_INT_OF_STRING:
+        runner_ints_of_strings([text])
+    return _RUNNER_INT_OF_STRING[text]
+
+
+def runner_ints_of_strings(texts: list) -> None:
+    """Fill the runner_int_of_string answers for every text not yet known, from ONE pwsh process: each text is put in a spec as playSeconds, read with
+    ConvertFrom-Json and converted with [int], one answer line per text. Raises RunnerConversionUnknown (and records nothing) when pwsh is absent or
+    any answer is unreadable."""
+    todo = sorted({t for t in texts if t not in _RUNNER_INT_OF_STRING})
+    if not todo:
+        return
+    import base64
+    import shutil
+    import subprocess
+    pwsh = shutil.which("pwsh")
+    if pwsh is None:
+        raise RunnerConversionUnknown("pwsh is not on PATH, so the runner's [int] of a string playSeconds cannot be judged")
+    payload = " ".join(base64.b64encode(json.dumps({"playSeconds": t}).encode("utf-8")).decode("ascii") for t in todo)
+    script = ("foreach ($b64 in ('" + payload + "' -split ' ')) {\n"
+              "  try { $spec = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json\n"
+              "    'INT ' + [string][int]$spec.playSeconds } catch { 'THROW' } }\n")
+    proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8")
+    out = proc.stdout.splitlines()
+    if proc.returncode != 0 or len(out) != len(todo) or not all(line == "THROW" or re.fullmatch(r"INT -?[0-9]+", line) for line in out):
+        raise RunnerConversionUnknown(f"pwsh gave no readable [int] answers: rc={proc.returncode} lines={len(out)} of {len(todo)} "
+                                      f"tail={proc.stdout[-200:]!r} err={proc.stderr[-200:]!r}")
+    for text, line in zip(todo, out):
+        _RUNNER_INT_OF_STRING[text] = None if line == "THROW" else int(line[4:])
+
+
 def play_seconds_as_run(spec: dict) -> int | None:
-    """The whole seconds the runner plays: Invoke-VenueLeg.ps1:337-338 defaults to 25 and runs [int] on the value, which rounds half to even (Python's
-    round does too) and converts a numeric string. None when [int] cannot convert it (the runner throws)."""
+    """The whole seconds the runner plays: Invoke-VenueLeg.ps1:339-340 defaults to 25 when the key is absent and runs [int] on the value, which rounds half
+    to even (Python's round does too). A present null is [int]$null = 0, and a string is converted by pwsh itself (runner_int_of_string). None when [int]
+    cannot convert it (the runner throws). Raises RunnerConversionUnknown when a string cannot be judged."""
     raw = spec_get(spec, "playSeconds", RUNNER_DEFAULT_PLAY_SECONDS)
+    if raw is None:
+        return 0
     if isinstance(raw, bool):
         return int(raw)
     if isinstance(raw, str):
-        try:
-            raw = float(raw.strip())
-        except ValueError:
-            return None
+        return runner_int_of_string(raw)
     if isinstance(raw, int):
-        return raw if abs(raw) <= _INT32_MAX else None
+        return raw if -_INT32_MAX - 1 <= raw <= _INT32_MAX else None
     if isinstance(raw, float):
         if raw != raw or raw in (float("inf"), float("-inf")):
             return None
         value = round(raw)
-        return value if abs(value) <= _INT32_MAX else None
+        return value if -_INT32_MAX - 1 <= value <= _INT32_MAX else None
     return None
 
 
@@ -130,10 +173,12 @@ def window_overruns_clip(spec: dict) -> str | None:
         window = play_seconds_as_run(spec)
         if window is None:
             return (f"{_leg_name(spec)}: playSeconds={spec_get(spec, 'playSeconds')!r} is not a number the runner's [int] converts "
-                    f"(Invoke-VenueLeg.ps1:338 throws)")
+                    f"(Invoke-VenueLeg.ps1:340 throws)")
         remaining = clip_seconds(clip_id) - start_offset_seconds(spec)
     except AmbiguousKey as exc:
         return f"{_leg_name(spec)}: {exc}"
+    except RunnerConversionUnknown as exc:
+        return f"{_leg_name(spec)}: playSeconds={spec_get(spec, 'playSeconds')!r} not judged: {exc}"
     if window > remaining + 1e-9:
         return (f"{_leg_name(spec)}: playSeconds={window} exceeds the {remaining:.2f} s of {clip_id} "
                 f"({KNOWN_CLIP_PLAYED_FRAMES[clip_id]} frames at {KNOWN_CLIP_SOURCE[clip_id][1]} fps, every part); "
@@ -340,13 +385,16 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
                     self.assertEqual(window_overruns_clip(spec) is not None, expected, (clip, play, start))
 
     def test_a4_play_seconds_is_judged_as_the_runner_converts_it(self) -> None:
-        """Pass 3 A4: Invoke-VenueLeg.ps1:338 runs [int]$spec.playSeconds (half to even; a numeric string converts), so 16.5 plays 16 s and 17.5
-        plays 18 s; a value [int] cannot convert is flagged, never compared raw."""
+        """Pass 3 A4: Invoke-VenueLeg.ps1:340 runs [int]$spec.playSeconds (half to even; a numeric string converts), so 16.5 plays 16 s and 17.5
+        plays 18 s; a value [int] cannot convert is flagged, never compared raw. r21: a string is converted by pwsh itself (runner_int_of_string)."""
+        if shutil.which("pwsh") is None:
+            self.skipTest("pwsh is required: the runner's [int] of a string is judged by pwsh")
+        runner_ints_of_strings(["16", "17.5", "sixteen"])
         for raw, overrun in ((16.5, False), ("16", False), (16.4, False), (17.5, True), ("17.5", True), (16.6, True)):
             with self.subTest(raw=raw):
                 self.assertEqual(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}) is not None, overrun)
         self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "sixteen"}))
-        # an absent playSeconds is the runner's default (Invoke-VenueLeg.ps1:337, 25 s), which overruns 969-frame M16-1456 and fits M16-1243
+        # an absent playSeconds is the runner's default (Invoke-VenueLeg.ps1:339, 25 s), which overruns 969-frame M16-1456 and fits M16-1243
         self.assertIsNotNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456"}))
         self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1243"}))
 
@@ -399,6 +447,70 @@ class LegSpecReadAsTheRunnerReadsTests(unittest.TestCase):
         self.assertGreater(len(names), 100)
         self.assertEqual([n for n in names if not PLAIN_SPEC_NAME.match(Path(n).name)], [])
         self.assertEqual([p.relative_to(LEGS).as_posix() for p in leg_spec_files()], names, "every file is a spec the inventory lists")
+
+
+class PlaySecondsConvertsAsTheRunnerConvertsTests(unittest.TestCase):
+    """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r21 (adversary pass 17 A1): play_seconds_as_run modelled the runner's `[int]$spec.playSeconds`
+    (Invoke-VenueLeg.ps1:340) with Python's float(), so it called '0x10' unconvertible while the runner plays 16 s, and the same held for '0b10000',
+    '1kb', '1,6', '' and a present null (all convert in PowerShell). The oracle here is pwsh itself, reading the spec with ConvertFrom-Json and converting
+    it exactly as Invoke-VenueLeg.ps1:339-340 does."""
+
+    @staticmethod
+    def _pwsh_oracle(docs: list) -> list:
+        """The seconds Invoke-VenueLeg.ps1:339-340 plays for each spec (None when its [int] throws), from ONE pwsh process."""
+        import base64
+        import shutil
+        import subprocess
+        pwsh = shutil.which("pwsh")
+        if pwsh is None:
+            raise unittest.SkipTest("pwsh is required")
+        payload = base64.b64encode("\n".join(json.dumps(d) for d in docs).encode("utf-8")).decode("ascii")
+        script = ("$lines = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + payload + "')) -split \"`n\"\n"
+                  "foreach ($line in $lines) {\n"
+                  "  try { $spec = $line | ConvertFrom-Json; $playSeconds = 25\n"
+                  "    if ($null -ne $spec.PSObject.Properties['playSeconds']) { $playSeconds = [int]$spec.playSeconds }\n"
+                  "    'INT ' + [string]$playSeconds } catch { 'THROW' } }\n")
+        proc = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, encoding="utf-8")
+        out = proc.stdout.splitlines()
+        if proc.returncode != 0 or len(out) != len(docs):
+            raise AssertionError(f"pwsh oracle failed: rc={proc.returncode} lines={len(out)} docs={len(docs)} {proc.stderr[-400:]}")
+        return [None if line == "THROW" else int(line[4:]) for line in out]
+
+    def test_p17_a1_the_reported_inputs_play_what_the_runner_plays(self) -> None:
+        """'0x10' and '0b10000' are 16 in the runner, which fits 969-frame M16-1456 (16.17 s): the guard must not call them unconvertible."""
+        if shutil.which("pwsh") is None:
+            self.skipTest("pwsh is required")
+        runner_ints_of_strings(["0x10", "0b10000", "1_0", "0x11"])
+        for raw in ("0x10", "0b10000"):
+            with self.subTest(raw=raw):
+                self.assertEqual(play_seconds_as_run({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}), 16)
+                self.assertIsNone(window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": raw}))
+        # the sibling (:130): a value the runner really cannot convert is still flagged, and a converted one that overruns is flagged as an overrun
+        self.assertIn("[int]", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "1_0"}) or "")
+        self.assertIn("exceeds", window_overruns_clip({"legId": "x", "clipId": "M16-1456", "playSeconds": "0x11"}) or "")
+
+    def test_p17_a1_differential_against_the_runner_conversion(self) -> None:
+        """Property: for generated playSeconds values of every JSON type (and an absent key), play_seconds_as_run equals what pwsh's ConvertFrom-Json plus
+        [int] gives (Invoke-VenueLeg.ps1:339-340), None exactly when the runner throws."""
+        rng = random.Random(20261219)
+        values: list = [None, True, False, 0, 16, 17, -16, _INT32_MAX, _INT32_MAX + 1, -2**31, -2**31 - 1, 3_000_000_000,
+                        16.4, 16.5, 16.6, 17.5, -0.5, 0.5, 2147483647.4, 2147483647.5, -2147483648.5, -2147483648.6, 1e400, -1e400,
+                        [], [16], [16, 17], {}, {"a": 1},
+                        "", "  ", "16", " 16 ", "+16", "-16", "16.5", "17.5", "1e1", "1E1", "0x10", "0X10", "0b10000", "0xFFFFFFFF", "0x7FFFFFFF",
+                        "1kb", "1KB", "1mb", "1gb", "16l", "16n", "16d", "16u", "1,6", "1_0", "nan", "NaN", "Infinity", "-Infinity", "sixteen",
+                        "$16", "16s", " 16", "16　", "\t16\n", "0x", "0b", "--16", "1e", ".5", "5.", "0.5e1", "2026-01-01"]
+        for _ in range(60):
+            n = rng.randint(-40, 3000)
+            values.append(rng.choice((str(n), f"{n:#x}" if n >= 0 else str(n), f"{n:#b}" if n >= 0 else str(n), f" {n}", f"{n}.{rng.randint(0, 9)}",
+                                      f"{n}e0", f"{n}kb", f"{rng.random() * 40:.3f}")))
+            values.append(round(rng.uniform(-2, 40), rng.randint(0, 2)))
+        docs = [{"legId": "x", "clipId": "M16-1456", "playSeconds": v} for v in values] + [{"legId": "x", "clipId": "M16-1456"}]
+        expected = self._pwsh_oracle(docs)
+        runner_ints_of_strings([v for v in values if isinstance(v, str)])   # the guard's own path, one pwsh process for every string
+        mismatches = [(d.get("playSeconds", "<absent>"), play_seconds_as_run(d), e) for d, e in zip(docs, expected) if play_seconds_as_run(d) != e]
+        self.assertEqual(mismatches, [], "(value, guard, runner)")
+        self.assertGreaterEqual(len(docs), 150)
+        self.assertGreater(sum(e is None for e in expected), 10, "the oracle threw on almost nothing: the probe is broken")
 
 
 if __name__ == "__main__":
