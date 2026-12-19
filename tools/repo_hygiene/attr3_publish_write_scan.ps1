@@ -478,7 +478,7 @@ function Get-ViolationToken($Ast) {
     }
     if ($Ast -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and -not $Ast.Static) { return '.' + $Ast.Member.Extent.Text + '()' }
     if ($Ast -is [System.Management.Automation.Language.MemberExpressionAst]) {
-        if ($Ast.Static -and $Ast.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) { return $Ast.Expression.TypeName.FullName + '::' + $Ast.Member.Extent.Text }
+        if ($Ast.Static -and $Ast.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) { return (Get-TypeNameText $Ast.Expression.TypeName) + '::' + $Ast.Member.Extent.Text }
         return $Ast.Extent.Text
     }
     if ($Ast -is [System.Management.Automation.Language.AssignmentStatementAst]) { return $Ast.Left.Extent.Text }
@@ -592,6 +592,16 @@ function Test-RouteTailUnproven([string]$Leaf, [string[]]$Names) {
     return ($Leaf -eq '' -or $Leaf -match '[*?\[\]$(\\/]' -or (Test-ShadowedName $Leaf $Names))
 }
 
+function Get-TypeNameText($TypeName) {
+    # r19 (sol r18 pass 3 A1, A3): the name a type is matched by, WITHOUT its assembly. TypeName.FullName carries the assembly of an
+    # assembly-qualified spelling ([System.Char, System.Private.CoreLib] is 'System.Char,System.Private.CoreLib'; a Version= or
+    # Culture= suffix too), and PowerShell resolves that spelling to the same type (probed on 7.6: it casts 102 to 'f', ::Create
+    # returns a ScriptBlock, an assembly-qualified [ref] writes its variable), so every anchored type pattern and every type-name
+    # comparison reads this instead. TypeName.Name is the name without the assembly for a plain, array or generic type name.
+    if ($null -eq $TypeName) { return '' }
+    return [string]$TypeName.Name
+}
+
 function Get-UnwrappedOperand($Ast, [ref]$PassedCast, [switch]$KeepArray) {
     # The expression inside any parentheses, one-expression sub-expression or @( ), single-statement pipeline and [string] cast
     # around it; the node itself when it is none of those (or holds more than one statement). @('x') binds a string parameter as
@@ -613,7 +623,7 @@ function Get-UnwrappedOperand($Ast, [ref]$PassedCast, [switch]$KeepArray) {
             if ($Ast.Redirections.Count -gt 0) { break }
             $Ast = $Ast.Expression; continue
         }
-        if ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -ieq 'string') {
+        if ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $Ast.Type.TypeName) -ieq 'string') {
             if ($null -ne $PassedCast) { $PassedCast.Value = $true }
             $Ast = $Ast.Child; continue
         }
@@ -677,7 +687,7 @@ function Get-ConstantTypedUncached($Ast) {
     # r11 (sol r10 pass 12 A3): `[char]102L` (and 102u, 102s, 102ul, 0x66) is the character that number makes. r11 pass 13 A2: a '+'
     # with a char on its left concatenates like a string (`[char]65L + '-function.txt'` is 'A-function.txt', `[char]65 + 1` is 'A1'), so
     # its kind is 'string' and it folds like one (a char formats under -f as its one-character text).
-    elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Ast.Type.TypeName.FullName -match '(?i)^(System\.)?char$') {
+    elseif ($Ast -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $Ast.Type.TypeName) -match '(?i)^(System\.)?char$') {
         $number = Get-GroupedOperand $Ast.Child
         if ($number -is [System.Management.Automation.Language.ConstantExpressionAst] -and $number -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -and $null -ne $number.Value) {
             try { $typed = @{ value = [string][char]$number.Value; kind = 'string' } } catch { $typed = $null }
@@ -917,7 +927,7 @@ function Get-AssignmentConversionTypes($Left) {
     # The type names of every conversion wrapped around an assignment target, outermost first ([ValidateNotNull()] is not one).
     $types = [System.Collections.Generic.List[string]]::new()
     while ($Left -is [System.Management.Automation.Language.AttributedExpressionAst]) {
-        if ($Left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $types.Add($Left.Type.TypeName.FullName) }
+        if ($Left -is [System.Management.Automation.Language.ConvertExpressionAst]) { $types.Add((Get-TypeNameText $Left.Type.TypeName)) }
         $Left = $Left.Child
     }
     return $types.ToArray()
@@ -972,13 +982,13 @@ function Get-AssignedObjectOrigin($Assignment) {
         break
     }
     if ($node -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-        if ($literalTypes -notcontains $node.Type.TypeName.FullName) { return 'other' }
+        if ($literalTypes -notcontains (Get-TypeNameText $node.Type.TypeName)) { return 'other' }
         $node = $node.Child
     }
     if ($node -is [System.Management.Automation.Language.HashtableAst]) { return 'literal' }
     if ($node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Static -and
         $node.Member.Extent.Text -ceq 'new' -and $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-        return 'constructed:' + $node.Expression.TypeName.FullName
+        return 'constructed:' + (Get-TypeNameText $node.Expression.TypeName)
     }
     if ($node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ieq 'New-Object') {
         $typeArgs = Get-NamedArguments $node @('TypeName')
@@ -1091,7 +1101,7 @@ function Get-OtherBindings($Root, [string]$Name, [switch]$SkipVariableParameters
                 if ($bound.Count -gt 0) { $tags.Add('other') }
             }
         } elseif ($node -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-            if ($node.Type.TypeName.FullName -ieq 'ref' -and $node.Child -is [System.Management.Automation.Language.VariableExpressionAst] -and
+            if ((Get-TypeNameText $node.Type.TypeName) -ieq 'ref' -and $node.Child -is [System.Management.Automation.Language.VariableExpressionAst] -and
                 (Get-VariableName $node.Child).name -ieq $Name) { $tags.Add('other') }
         } elseif ($node -is [System.Management.Automation.Language.CommandAst] -and -not $SkipVariableParameters) {
             $elements = $node.CommandElements
@@ -1178,7 +1188,9 @@ function Get-AliasMapOwnSize($Map) {
     # The number of targets a tree's own share of an alias map holds (an overlay's own entries; every entry of a plain map).
     $own = if ($Map -is [hashtable]) { $Map } else { $Map.own }
     $size = 0
-    foreach ($targets in $own.Values) { $script:scanCost.aliasWork++; $size += $targets.Count }
+    # r19 (sol r18 pass 3 A2): through PSBase, as every map keyed by alias names (an alias named Values is a KEY, which PowerShell's
+    # member lookup on a hashtable answers before the property; r12 pass 1 A2 class).
+    foreach ($targets in $own.PSBase.Values) { $script:scanCost.aliasWork++; $size += $targets.Count }
     return $size
 }
 
@@ -1370,13 +1382,13 @@ function Get-BoundOperands($Command, [string]$Cmdlet, [switch]$AllSets) {
     $fitting = [System.Collections.Generic.List[object]]::new()
     foreach ($set in @($info.ParameterSets)) {
         $setNames = @($set.Parameters | ForEach-Object { $_.Name })
-        if (@(@($result.named.Keys) + @($switchesNamed) | Where-Object { $setNames -notcontains $_ }).Count -gt 0) { continue }
+        if (@(@($result.named.PSBase.Keys) + @($switchesNamed) | Where-Object { $setNames -notcontains $_ }).Count -gt 0) { continue }
         if ($null -eq $chosen -or $set.IsDefault) { $chosen = $set }
         if ($AllSets) {
             $setSlots = @($set.Parameters | Where-Object { $_.Position -ge 0 -and -not $result.named.ContainsKey($_.Name) } | Sort-Object Position)
             if ($positional.Count -le $setSlots.Count) {
                 $setNamed = @{}
-                foreach ($k in @($result.named.Keys)) { $setNamed[$k] = $result.named[$k] }
+                foreach ($k in @($result.named.PSBase.Keys)) { $setNamed[$k] = $result.named[$k] }
                 # r15 (POSITIONAL-NUMBER, sol r14 pass 3 A1 sibling): a positional value the slot's type or validation refuses means the
                 # binder cannot choose this set.
                 $slotsBind = $true
@@ -1617,13 +1629,15 @@ function Get-AliasDefinitions($Top, $InitialMap, $InitialWildcard, [switch]$TopL
         $base = if ($InitialMap -is [hashtable]) { $InitialMap } else { $InitialMap.base }
         $ownMap = @{}
         if ($InitialMap -isnot [hashtable]) {
-            foreach ($key in @($InitialMap.own.Keys)) { $script:scanCost.aliasWork += 1 + $InitialMap.own[$key].Count; $ownMap[$key] = New-AliasTargetSet $InitialMap.own[$key] }
+            # r19 (sol r18 pass 3 A2): the keys through PSBase. `Set-Alias Keys Get-Date` made .Keys the alias's own targets (get-date),
+            # and .Count of the missing own['get-date'] entry threw under strict mode before the JSON (r12 pass 1 A2 class).
+            foreach ($key in @($InitialMap.own.PSBase.Keys)) { $script:scanCost.aliasWork += 1 + $InitialMap.own[$key].Count; $ownMap[$key] = New-AliasTargetSet $InitialMap.own[$key] }
         }
         $map = [pscustomobject]@{ own = $ownMap; base = $base }
     }
     else {
         $map = @{}
-        foreach ($key in @($InitialMap.Keys)) { $script:scanCost.aliasWork++; $map[$key] = New-AliasTargetSet $InitialMap[$key] }
+        foreach ($key in @($InitialMap.PSBase.Keys)) { $script:scanCost.aliasWork++; $map[$key] = New-AliasTargetSet $InitialMap[$key] }
     }
     # r12 (sol r11 pass 14 A1, A2): every alias target is stored as the canonical command name it runs as (Get-BareCommandName, the name
     # Resolve-CommandNames compares), so 33 case spellings of get-date are one target, and the wildcard list holds each name once: n
@@ -1835,7 +1849,8 @@ function Get-AliasContext($Root, [switch]$Imported) {
         # r17 (sol r17 pass 2 A3 sibling): each distinct target is checked once (command names compare ignoring case), first-seen order.
         $targets = [System.Collections.Generic.List[string]]::new()
         $targetSeen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($list in $ownMap.Values) { foreach ($target in @($list)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
+        # r19 (sol r18 pass 3 A2 sibling): through PSBase; an alias named Values stood in for every target list, so the others went unchecked.
+        foreach ($list in $ownMap.PSBase.Values) { foreach ($target in @($list)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } } }
         foreach ($target in @($context.wildcard)) { if ($targetSeen.Add([string]$target)) { $targets.Add([string]$target) } }
         if ($context.map -isnot [hashtable]) {
             # r18 (sol r17 pass 3 A1): the unanswered imported targets are a fixed list for the run, and each one is re-checked in every
@@ -1875,7 +1890,7 @@ function Get-ImportedAliasesUnanswered {
     $moduleNames = Get-ModuleFunctionNameSet
     $unanswered = [System.Collections.Generic.List[string]]::new()
     $seenTargets = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($list in $script:importedAliases.map.Values) {
+    foreach ($list in $script:importedAliases.map.PSBase.Values) {
         foreach ($target in @($list)) {
             $script:scanCost.aliasWork++
             if (-not $seenTargets.Add([string]$target)) { continue }
@@ -2143,7 +2158,7 @@ function Test-TreeNamesSessionCarrier($Root) {
         $script:sessionCarrierTrees[$Root] = @($Root.FindAll({ param($x)
             ($x -is [System.Management.Automation.Language.VariableExpressionAst] -and $script:sessionRootVariables -icontains (Get-VariableName $x).name) -or
             ($x -is [System.Management.Automation.Language.CommandAst] -and (Test-SessionCarrierCommand $x) -and (Test-CarrierValueFlowsOn $x)) -or
-            (($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) -and $x.TypeName.FullName -match $script:sessionTreeTypePattern) }, $true)).Count -gt 0
+            (($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) -and (Get-TypeNameText $x.TypeName) -match $script:sessionTreeTypePattern) }, $true)).Count -gt 0
     }
     return $script:sessionCarrierTrees[$Root]
 }
@@ -2275,7 +2290,7 @@ function Get-SessionCarrierVariables($Root) {
                 $script:scanCost.sessionChainWork++
                 $direct = $false
                 if ($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) {
-                    $direct = $x.TypeName.FullName -match $script:sessionCarrierTypePattern
+                    $direct = (Get-TypeNameText $x.TypeName) -match $script:sessionCarrierTypePattern
                 }
                 elseif ($x -is [System.Management.Automation.Language.CommandAst]) {
                     $direct = @(Get-ResolvedCommandNames $x | Where-Object { $script:sessionCarrierCommands -contains $_ }).Count -gt 0
@@ -2557,7 +2572,7 @@ function Get-VariableRouteBinding($Root, [string]$Name, [switch]$SkipEscape, $No
             if ($script:sessionMemberNames -icontains $memberName) { return "the session-state API (.$memberName)" }
         }
         elseif ($n -is [System.Management.Automation.Language.TypeExpressionAst] -or $n -is [System.Management.Automation.Language.TypeConstraintAst]) {
-            if ($n.TypeName.FullName -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { return "the session-state API ([$($n.TypeName.FullName)])" }
+            if ((Get-TypeNameText $n.TypeName) -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { return "the session-state API ([$((Get-TypeNameText $n.TypeName))])" }
         }
     }
     # E3: an engine value that escapes its containment anywhere in this tree is a route this scan cannot follow (checked last, so every
@@ -3042,7 +3057,7 @@ function Get-FunctionAliasAttributes($Function) {
         $resolvedType = $null
         try { $resolvedType = $attribute.TypeName.GetReflectionAttributeType() } catch { $resolvedType = $null }
         $isAlias = ($null -ne $resolvedType -and $resolvedType.FullName -eq 'System.Management.Automation.AliasAttribute') -or
-                   ($attribute.TypeName.FullName -match '(?i)^((System\.)?Management\.Automation\.)?Alias(Attribute)?$')
+                   ((Get-TypeNameText $attribute.TypeName) -match '(?i)^((System\.)?Management\.Automation\.)?Alias(Attribute)?$')
         if (-not $isAlias) { continue }
         if (@($attribute.NamedArguments).Count -gt 0) { $results.Add(@{ name = ''; problem = 'an [Alias()] attribute with a named argument' }) }
         foreach ($argument in @($attribute.PositionalArguments)) {
@@ -3214,12 +3229,12 @@ function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
     # r11 (sol r10 pass 12 A3): a [char] cast of ANY numeric literal (102L, 102u, 102s, 102ul, not only an Int32) is its character
     # (Get-ConstantTyped reads it), a string inside one is already counted above, and any other value in a [char] or [char[]] cast is a
     # character the scan cannot read: it may be any letter, so the operand can spell the word (fails closed).
-    foreach ($c in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConvertExpressionAst] -and $x.Type.TypeName.FullName -match '(?i)^(System\.)?char(\[\])?$' }, $true))) {
+    foreach ($c in @($Operand.FindAll({ param($x) $x -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $x.Type.TypeName) -match '(?i)^(System\.)?char(\[\])?$' }, $true))) {
         $typed = Get-ConstantTyped $c
         if ($null -ne $typed) { [void]$letters.Append($typed.value); continue }
         $child = Get-GroupedOperand $c.Child
         if ($child -is [System.Management.Automation.Language.StringConstantExpressionAst]) { continue }
-        if ($c.Type.TypeName.FullName -notmatch '\[\]$') { return $true }
+        if ((Get-TypeNameText $c.Type.TypeName) -notmatch '\[\]$') { return $true }
         foreach ($k in @($c.Child.FindAll({ param($x) $x -isnot [System.Management.Automation.Language.ArrayLiteralAst] -and $x -isnot [System.Management.Automation.Language.ParenExpressionAst] -and
                                                    $x -isnot [System.Management.Automation.Language.PipelineAst] -and $x -isnot [System.Management.Automation.Language.CommandExpressionAst] -and
                                                    $x -isnot [System.Management.Automation.Language.ArrayExpressionAst] -and $x -isnot [System.Management.Automation.Language.StatementBlockAst] }, $true))) {
@@ -3233,7 +3248,7 @@ function Test-FragmentsCanSpell($Operand, [string[]]$Words) {
     foreach ($word in $Words) {
         $need = @{}
         foreach ($ch in $word.ToLowerInvariant().ToCharArray()) { $need[$ch] = 1 + [int]$need[$ch] }
-        if (@($need.Keys | Where-Object { [int]$have[$_] -lt $need[$_] }).Count -eq 0) { return $true }
+        if (@($need.PSBase.Keys | Where-Object { [int]$have[$_] -lt $need[$_] }).Count -eq 0) { return $true }
     }
     return $false
 }
@@ -3273,7 +3288,7 @@ function Get-OtherBindingIndex($Root) {
                 foreach ($v in @($left.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) { & $add (Get-VariableName $v).name 'other' }
             }
         }
-        elseif ($node.Type.TypeName.FullName -ieq 'ref' -and $node.Child -is [System.Management.Automation.Language.VariableExpressionAst]) { & $add (Get-VariableName $node.Child).name 'other' }
+        elseif ((Get-TypeNameText $node.Type.TypeName) -ieq 'ref' -and $node.Child -is [System.Management.Automation.Language.VariableExpressionAst]) { & $add (Get-VariableName $node.Child).name 'other' }
     }
     $script:otherBindingIndexes[$Root] = $index
     return $index
@@ -3450,7 +3465,7 @@ function Get-RouteCandidates($Root) {
             elseif ($script:sessionMemberNames -icontains $memberName) { $candidate = $true }
         }
         elseif ($n -is [System.Management.Automation.Language.TypeExpressionAst] -or $n -is [System.Management.Automation.Language.TypeConstraintAst]) {
-            if ($n.TypeName.FullName -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { $candidate = $true }
+            if ((Get-TypeNameText $n.TypeName) -match '(?i)(^|\.)(psvariable|SessionState|SessionStateProxy|PSVariableIntrinsics)$') { $candidate = $true }
         }
         if (-not $candidate) { continue }
         $census.order[$n] = $census.nodes.Count
@@ -3823,7 +3838,7 @@ function Get-ReducedTyped($Ast, $Root, $Visiting, $Deferred) {
                         # applied; any other type constraint leaves the variable without a value.
                         for ($target = $assignments[0].Left; $null -ne $result -and $target -is [System.Management.Automation.Language.AttributedExpressionAst]; $target = $target.Child) {
                             if ($target -isnot [System.Management.Automation.Language.ConvertExpressionAst]) { $result = $null; break }
-                            $typeName = $target.Type.TypeName.FullName
+                            $typeName = (Get-TypeNameText $target.Type.TypeName)
                             if ($typeName -match '(?i)^(System\.)?string$') { $result = @{ value = [string]$result.value; kind = 'string' } }
                             elseif ($typeName -match '(?i)^(System\.)?char$') {
                                 $asChar = $null
@@ -4108,14 +4123,14 @@ function Get-EngineRuntimeSite($Node, $Root) {
     # their operands, so `[scriptblock]({ 7 })` keeps the classification of `[scriptblock]{ 7 }`. Only grouping is looked through: a cast, a
     # list, a sub-expression or any command on the way is still not a literal.
     $castChild = if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst]) { Get-GroupedOperand $Node.Child } else { $null }
-    if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst] -and $Node.Type.TypeName.FullName -match $script:engineScriptBlockTypePattern -and
+    if ($Node -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $Node.Type.TypeName) -match $script:engineScriptBlockTypePattern -and
         $castChild -isnot [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
         # r18 (sol r17 pass 3 A3): n stacked conversions each walked down to the variable, up to the assignment and down the left-hand
         # chain again (n x n wrapper links before the typed-store memo); each chain end is now read from a per-node memo.
         $inner = Get-AttributedInner $Node
         $parent = Get-AttributedOuterParent $Node
         $isTarget = $parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and [object]::ReferenceEquals((Get-AssignmentTarget $parent.Left), $inner)
-        if (-not $isTarget) { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
+        if (-not $isTarget) { return "runtime code (a conversion to [$((Get-TypeNameText $Node.Type.TypeName))])" }
         # r5 (pass 7 A5): a typed target converts EVERY value later stored in it (`[scriptblock]$b = 'Write-Output 7'`, or a second plain
         # `$b = '...'`), so each assignment to that variable must store a script block literal with a plain '='.
         if ($inner -is [System.Management.Automation.Language.VariableExpressionAst]) {
@@ -4127,16 +4142,16 @@ function Get-EngineRuntimeSite($Node, $Root) {
             $typedMemo = $script:typedStoreMemo[$typedTop]
             $typedVerdict = $null
             if (-not $typedMemo.TryGetValue($typedName, [ref]$typedVerdict)) {
-                $typedVerdict = Get-TypedScriptBlockStoreProblem $typedTop $typedName ([string]$Node.Type.TypeName.FullName) ([string]$inner.Extent.Text)
+                $typedVerdict = Get-TypedScriptBlockStoreProblem $typedTop $typedName ([string](Get-TypeNameText $Node.Type.TypeName)) ([string]$inner.Extent.Text)
                 $typedMemo[$typedName] = $typedVerdict
             }
             if ($typedVerdict) { return $typedVerdict }
         }
-        else { return "runtime code (a conversion to [$($Node.Type.TypeName.FullName)])" }
+        else { return "runtime code (a conversion to [$((Get-TypeNameText $Node.Type.TypeName))])" }
     }
     if ($Node -is [System.Management.Automation.Language.BinaryExpressionAst] -and [string]$Node.Operator -eq 'As') {
         $typeOperand = Get-UnwrappedOperand $Node.Right
-        if ($typeOperand -isnot [System.Management.Automation.Language.TypeExpressionAst] -or $typeOperand.TypeName.FullName -match $script:engineScriptBlockTypePattern) {
+        if ($typeOperand -isnot [System.Management.Automation.Language.TypeExpressionAst] -or (Get-TypeNameText $typeOperand.TypeName) -match $script:engineScriptBlockTypePattern) {
             return 'runtime code (an -as conversion to a script block, or to a type the scan cannot read)'
         }
     }
@@ -4146,7 +4161,7 @@ function Get-EngineRuntimeSite($Node, $Root) {
         if ($null -eq $memberName) { return "runtime code (a method call $($Node.Member.Extent.Text)() by a name the scan cannot read)" }
         if ($Node.Static) {
             if ($Node.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-                if ($memberName -ieq 'Create' -and $Node.Expression.TypeName.FullName -match $script:engineScriptBlockTypePattern) { return "runtime code ([$($Node.Expression.TypeName.FullName)]::Create)" }
+                if ($memberName -ieq 'Create' -and (Get-TypeNameText $Node.Expression.TypeName) -match $script:engineScriptBlockTypePattern) { return "runtime code ([$((Get-TypeNameText $Node.Expression.TypeName))]::Create)" }
             }
             # A static ::Create on a type the scan cannot read (`$t = [scriptblock]; $t::Create($p)`) may be the script block factory.
             elseif ($memberName -ieq 'Create') { return "runtime code ($($Node.Expression.Extent.Text)::Create on a type the scan cannot read)" }
@@ -4247,7 +4262,7 @@ function Get-ModuleInertShape($Command, $Root) {
             if (@('', 'local') -notcontains (Get-VariableName $x).scope.ToLowerInvariant()) { return "the & operator on it with a script block that names $($x.Extent.Text)" }
             if ($x.Splatted) { return 'the & operator on it with a script block that splats' }
         }
-        elseif ($x -is [System.Management.Automation.Language.ConvertExpressionAst] -and $x.Type.TypeName.FullName -ieq 'ref') {
+        elseif ($x -is [System.Management.Automation.Language.ConvertExpressionAst] -and (Get-TypeNameText $x.Type.TypeName) -ieq 'ref') {
             return 'the & operator on it with a script block that takes a [ref]'
         }
         elseif ($x -is [System.Management.Automation.Language.MemberExpressionAst]) {
@@ -4504,7 +4519,7 @@ function Get-EngineFlowWalk($Start, $Root, [bool]$Read, $Memo, $Visited) {
         }
         if ($parent -is [System.Management.Automation.Language.NamedBlockAst]) { return 'the output of a function or script' }
         if ($parent -is [System.Management.Automation.Language.ConvertExpressionAst]) {
-            if (@('bool', 'void', 'System.Boolean', 'System.Void') -icontains $parent.Type.TypeName.FullName) { return '' }
+            if (@('bool', 'void', 'System.Boolean', 'System.Void') -icontains (Get-TypeNameText $parent.Type.TypeName)) { return '' }
             $node = $parent; continue
         }
         if ($parent -is [System.Management.Automation.Language.UnaryExpressionAst]) {
@@ -4933,7 +4948,7 @@ function Invoke-Scan([string]$Source, [string]$Text, [string[]]$ModuleFunctions,
         $memberName = $member.Member.Extent.Text
         if ($member.Static) {
             $typeText = if ($member.Expression -is [System.Management.Automation.Language.TypeExpressionAst]) {
-                $member.Expression.TypeName.FullName
+                (Get-TypeNameText $member.Expression.TypeName)
             } else {
                 '<non-type-expression>'
             }
@@ -5349,19 +5364,20 @@ $moduleFunctions = [string[]]@($moduleAsts.PSBase.Values | ForEach-Object { Get-
 # r10: the aliases the modules' top-level code defines, read together until nothing is added (adversary A1: an alias of Set-Alias
 # one module defines can define the alias another module uses), so a chain across modules is followed like one inside a file.
 for ($pass = 0; $pass -lt 8; $pass++) {
-    $before = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
+    # r19 (sol r18 pass 3 A2 sibling): the imported alias map is keyed by the modules' alias names, so it is read through PSBase too.
+    $before = @($script:importedAliases.map.PSBase.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
     foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) {
         # r10 (sol r9 pass 10 A2 sibling): read as an overlay and merged in place, so n modules of one alias each copy n entries in all,
         # not the whole imported map per module.
         $moduleAliases = Get-AliasDefinitions $moduleAsts[$moduleKey] $script:importedAliases.map @($script:importedAliases.wildcard) -TopLevelOnly -Overlay
-        foreach ($ownKey in @($moduleAliases.map.own.Keys)) {
+        foreach ($ownKey in @($moduleAliases.map.own.PSBase.Keys)) {
             if (-not $script:importedAliases.map.ContainsKey($ownKey)) { $script:importedAliases.map[$ownKey] = $moduleAliases.map.own[$ownKey]; continue }
             foreach ($ownTarget in $moduleAliases.map.own[$ownKey]) { [void]$script:importedAliases.map[$ownKey].Add($ownTarget) }
         }
         $script:importedAliases.wildcard = $moduleAliases.wildcard
         if ($moduleAliases.problem -and -not $script:importedAliases.problem) { $script:importedAliases.problem = "$($moduleAliases.problem) ($moduleKey)" }
     }
-    $after = @($script:importedAliases.map.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
+    $after = @($script:importedAliases.map.PSBase.Values | ForEach-Object { @($_).Count } | Measure-Object -Sum).Sum + $script:importedAliases.wildcard.Count
     if ($after -eq $before) { break }
     if ($pass -eq 7 -and -not $script:importedAliases.problem) { $script:importedAliases.problem = 'aliases of alias commands the scan stopped following after eight passes' }
 }
