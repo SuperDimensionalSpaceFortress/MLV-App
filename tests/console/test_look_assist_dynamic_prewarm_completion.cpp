@@ -1746,10 +1746,12 @@ namespace
 // pop_front of the dropped list freed a deque block between admit() and the snapshot free).
 std::atomic<bool> g_countDeletes( false );
 std::atomic<int> g_deletesCounted( 0 );
+std::atomic<int> g_newsCounted( 0 ); // r6 (pass on fc855405, A1): allocations, counted under the same arming
 } // namespace
 
 void *operator new( std::size_t n )
 {
+    if( g_countDeletes.load( std::memory_order_relaxed ) ) g_newsCounted.fetch_add( 1, std::memory_order_relaxed );
     void *p = std::malloc( n == 0 ? 1 : n );
     if( !p ) throw std::bad_alloc();
     return p;
@@ -1798,6 +1800,65 @@ TEST(LookAssistDynamic, PrewarmWorkerAdmittedSnapshotFreeHasNoAllocatorWorkBefor
     g_countDeletes = false;
     ASSERT_EQ( static_cast<size_t>( n ), seenBefore.size() );
     for( const int seen : seenBefore ) ASSERT_EQ( 0, seen );
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerDrainDoesNoAllocatorWorkAfterItsLastAdmittedUnit)
+{
+    // r6 (adversary pass on fc855405, A1): one ready result admitted at 5.990 ms, its install returning at 7.100 ms, the queue
+    // empty. The next iteration of drain built two std::deque locals (four MinGW allocations) and freed them at the empty exit,
+    // all after the deadline and without an admission. From the end of the last admitted unit to drain's return there is no
+    // operator new and no operator delete (kind 0, an install, armed when it returns). Kinds 1 and 2 (a dropped payload, a
+    // dropped snapshot) check that the one unit is the only admission.
+    for( int kind = 0; kind < 3; ++kind )
+    {
+        AsyncFakeQueue queue;
+        const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+        dynamic_prewarm::BuildJob job;
+        job.baseGen = 3;
+        job.epoch = kind == 1 ? 2 : 3; // kind 1: a finished result of another identity, dropped by the drain
+        job.tuple = distinctTuple( 1 );
+        if( kind == 2 )
+        {
+            job.epoch = 2; // a queued job of another identity: its snapshot is the unit
+            ASSERT_TRUE( queue.submit( job, std::make_shared<const AsyncFakeSource>(), false ) );
+        }
+        else
+        {
+            ASSERT_TRUE( queue.submit( job, source, false ) );
+            dynamic_prewarm::BuildJob taken;
+            AsyncFakeQueue::SourcePtr src;
+            ASSERT_TRUE( queue.take( taken, src ) );
+            queue.finish( 5, 1.0 );
+        }
+        int admits = 0;
+        const auto admit = [&admits]() {
+            ++admits;
+            g_countDeletes = false; // a later admission would end the window
+            return true;
+        };
+        const auto install = []( const dynamic_prewarm::BuildJob &, int && ) {};
+        // Arm at the end of the unit: the install returns, or the dropped unit's free ran (both happen after the unlock, and
+        // the only allocator calls after that point are the ones this test forbids).
+        g_newsCounted = 0;
+        g_deletesCounted = 0;
+        queue.drain( 3, 3,
+                     [&install]( const dynamic_prewarm::BuildJob &j, int &&p ) {
+                         install( j, std::move( p ) );
+                         g_newsCounted = 0;
+                         g_deletesCounted = 0;
+                         g_countDeletes = true;
+                     },
+                     admit, AsyncFakeQueue::LockMode::Try );
+        const bool armedAtEnd = g_countDeletes.load();
+        g_countDeletes = false;
+        ASSERT_EQ( 1, admits );
+        if( kind == 0 )
+        {
+            ASSERT_TRUE( armedAtEnd );
+            ASSERT_EQ( 0, g_newsCounted.load() );
+            ASSERT_EQ( 1, g_deletesCounted.load() ); // the installed unit's own result node, and nothing else
+        }
+    }
 }
 
 TEST(LookAssistDynamic, PrewarmWorkerClipFreeWaitsForTheBuildInFlight)
