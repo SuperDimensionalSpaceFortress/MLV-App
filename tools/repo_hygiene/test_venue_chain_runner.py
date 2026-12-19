@@ -1523,9 +1523,12 @@ class VenueChainRunnerTests(unittest.TestCase):
         # (VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 pass 35 A2 / pass 37 A1: Over() is OverAt's rule; the expiry stays sticky, now stamped once by Expire)
         self.assertRegex(bound, r"public bool Over\(\) \{ long ignored; return OverAt\(out ignored\); \}")
         self.assertRegex(bound, r"public bool OverAt\(out long nowTicks\) \{\s*if \(expired\) \{ nowTicks = DecidedTicks\(\); return true; \}")
-        # (r18 pass 39 A2: the stamp is the latest wall sample any thread of the bound read, set under the lock Wall() records it under, never lowered)
-        self.assertRegex(bound, r"long Wall\(\) \{ lock \(gate\) \{ long w = DateTime\.UtcNow\.Ticks; if \(w > latest\) \{ latest = w; \} return w; \} \}")
-        self.assertRegex(bound, r"void Expire\(long atTicks\) \{ lock \(gate\) \{ long s = Math\.Max\(atTicks, latest\); if \(s > decided\) \{ System\.Threading\.Interlocked\.Exchange\(ref decided, s\); \} expired = true; \} \}")
+        # (r18 pass 39 A2: the stamp is the latest wall sample any thread of the bound published, never lowered; pass 40 A2/A3: lock-free, and Wall() answers the
+        # highest published sample, so the bound's wall clock never runs backward)
+        self.assertNotIn("lock (", bound)
+        self.assertRegex(bound, r"while \(w > seen\) \{ long prior = System\.Threading\.Interlocked\.CompareExchange\(ref latest, w, seen\); if \(prior == seen\) \{ return w; \} seen = prior; \}\s*return seen;")
+        self.assertRegex(bound, r"long s = Math\.Max\(atTicks, System\.Threading\.Interlocked\.Read\(ref latest\)\);")
+        self.assertRegex(bound, r"while \(s > d\) \{ long prior = System\.Threading\.Interlocked\.CompareExchange\(ref decided, s, d\); if \(prior == d\) \{ break; \} d = prior; \}\s*expired = true;")
         self.assertEqual(bound.count("DateTime.UtcNow"), 1, "every wall sample of the bound is read through Wall()")
         self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\([^\n]*\); return false; \}")
 
@@ -5071,7 +5074,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         """The head's identity-pass source made into the shape an older revision compiled (CollectWithin with no answer time), written to the case dir."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         src = text[text.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n"):text.index("\n'@")]
-        stale = (src.replace(", out long answerTicks)", ")").replace("(notAfterTicks > 0 && answerTicks >= notAfterTicks)", "Past(notAfterTicks)")
+        # (r18 pass 40 A1: CollectWithin now hands its answer time on to CollectWithinFrom)
+        stale = (src.replace(", out long answerTicks)", ")").replace(", out error, out answerTicks);", ", out error);").replace("(notAfterTicks > 0 && answerTicks >= notAfterTicks)", "Past(notAfterTicks)")
                  .replace("cutoff.OverAt(out answerTicks)", "cutoff.Over()"))
         stale = re.sub(r"answerTicks = DateTime\.UtcNow\.Ticks; ?", "", stale)
         stale = re.sub(r"answerTicks = cutoff\.DecidedTicks\(\); ?", "", stale)   # (r16 pass 37 A1: the given-up wait's stamp)
@@ -5639,15 +5643,19 @@ $out | ConvertTo-Json -Compress -Depth 3
             a = text.index(fn)
             b = text.index("\nfunction ", a + 1)
             text = text[:a] + text[a:b].replace("[System.Diagnostics.Stopwatch]::StartNew()", "$global:p39Clock") + text[b:]
-        text = text.replace("$script:VenueCensusNative::CollectWithin(", "[P39Rec]::CollectWithin(").replace("$script:VenueCensusNative::ReadWithin(", "[P39Rec]::ReadWithin(")
+        text = text.replace("$script:VenueCensusNative::CollectWithinFrom(", "[P39Rec]::CollectWithinFrom(").replace("$script:VenueCensusNative::ReadWithinFrom(", "[P39Rec]::ReadWithinFrom(")
         pf = copy_with_siblings(pre, self.case / "p39-a1" / "dual-venue", text)
         rec = self.case / "p39-rec.cs"
-        rec.write_text("using System;\npublic static class P39Rec {\n    public static int LastMs = -1;\n"
-                       "    public static int CollectWithin(string[] a, string[] b, string[] c, string[] d, string[] e, int timeoutMs, long n, out string[] k, out string[] p, out string[] o, out string err, out long at) {\n"
-                       "        LastMs = timeoutMs; k = null; p = null; o = null; err = null; at = DateTime.UtcNow.Ticks; return 2; }\n"
-                       "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long n, out byte[] bytes, out string error, out string identity) {\n"
-                       "        LastMs = timeoutMs; bytes = null; error = null; identity = null; return 2; }\n"
-                       "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long n, out byte[] bytes, out string error) { string i; return ReadWithin(path, delayMs, timeoutMs, n, out bytes, out error, out i); }\n"
+        # (r18 pass 40 A1: the wrappers now hand the native call the CAP and their entry's monotonic origin, so a pause after the hand-over is counted too; the recorder
+        # keeps the cap, the origin and the timestamp at its own entry)
+        rec.write_text("using System;\npublic static class P39Rec {\n    public static int LastMs = -1; public static long Origin; public static long Entry;\n"
+                       "    static void Note(int timeoutMs, long origin) { LastMs = timeoutMs; Origin = origin; Entry = System.Diagnostics.Stopwatch.GetTimestamp(); }\n"
+                       "    public static int CollectWithinFrom(string[] a, string[] b, string[] c, string[] d, string[] e, int timeoutMs, long n, long origin, out string[] k, out string[] p, out string[] o, out string err, out long at) {\n"
+                       "        Note(timeoutMs, origin); k = null; p = null; o = null; err = null; at = DateTime.UtcNow.Ticks; return 2; }\n"
+                       "    public static int ReadWithinFrom(string path, int delayMs, int timeoutMs, long n, long origin, out byte[] bytes, out string error, out string identity) {\n"
+                       "        Note(timeoutMs, origin); bytes = null; error = null; identity = null; return 2; }\n"
+                       "    public static int ReadWithinFrom(string path, int delayMs, int timeoutMs, long n, long origin, out byte[] bytes, out string error) { string i; return ReadWithinFrom(path, delayMs, timeoutMs, n, origin, out bytes, out error, out i); }\n"
+                       "    public static int ReadWithin(string path, int delayMs, int timeoutMs, long n, out byte[] bytes, out string error) { LastMs = -2; bytes = null; error = null; return 2; }\n"
                        "}\n", encoding="utf-8")
         spec = self.case / "p39-spec.json"
         spec.write_text("{}", encoding="utf-8")
@@ -5665,10 +5673,13 @@ $out | ConvertTo-Json -Compress -Depth 3
                             ("read", f"$null = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30"),
                             ("batch", f"$null = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30")):
                 rows.append((w, e))
-                lines.append(f"$global:p39Clock = New-P39Clock {e}; [P39Rec]::LastMs = -1; {call}; \"{w} $([P39Rec]::LastMs)\"")
+                lines.append(f"$global:p39Clock = New-P39Clock {e}; [P39Rec]::LastMs = -1; $t0 = [Diagnostics.Stopwatch]::GetTimestamp(); {call}; "
+                             f"\"{w} $([P39Rec]::LastMs) $($t0 -le [P39Rec]::Origin -and [P39Rec]::Origin -le [P39Rec]::Entry)\"")
         got = self._pwsh_script("p39-a1-sweep.ps1", "\n".join(lines) + "\n", timeout=300)
         self.assertEqual(len(got), len(rows), got[-3:])
-        bad = [(w, e, g) for (w, e), g in zip(rows, got) if g != f"{w} {max(0, 30000 - e)}"]
+        # (r18 pass 40 A1: oracle: the native call gets the whole cap and an origin taken at the wrapper's entry, at or before its own entry; whatever the stopwatch the
+        # wrapper keeps for its own finalizer reads, the native pass counts from that origin)
+        bad = [(w, e, g) for (w, e), g in zip(rows, got) if g != f"{w} 30000 True"]
         self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
 
     def _p39_fake_bound(self) -> Path:
@@ -5677,23 +5688,42 @@ $out | ConvertTo-Json -Compress -Depth 3
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
         bound = bound.replace("sw.ElapsedMilliseconds", "P39Fake.NextMs()").replace("DateTime.UtcNow.Ticks", "P39Fake.NextWall()")
+        # (r18 pass 40 A2: the waiter no longer waits for a worker inside Wall(), so pass 39 A2's pause is placed where the adversary put it: the worker has OBSERVED its
+        # end sample (Wall() returned it) and pauses before it stamps (Expire); the waiter's own view right after it gives up is kept)
+        self.assertEqual(bound.count("if (capped || atEnd) { Expire(nowTicks);"), 1)
+        bound = bound.replace("if (capped || atEnd) { Expire(nowTicks);", "if (capped || atEnd) { P39Fake.Pause(); Expire(nowTicks);")
         src = ("using System;\nusing System.Threading;\n"
                "public static class P39Fake {\n"
                "    static long[] Ms = new long[] { 0 }; static int Mi; static long[] Wall = new long[] { 0 }; static int Wi;\n"
-               "    public static Action<int> OnWall;\n"
+               "    public static Action<int> OnWall; public static Action OnPause;\n"
                "    public static long NextMs() { int i = Interlocked.Increment(ref Mi) - 1; return Ms[Math.Min(i, Ms.Length - 1)]; }\n"
                "    public static long NextWall() { int i = Interlocked.Increment(ref Wi) - 1; long v = Wall[Math.Min(i, Wall.Length - 1)]; Action<int> h = OnWall; if (h != null) { h(i); } return v; }\n"
-               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; OnWall = null; }\n"
+               "    public static void Pause() { Action h = OnPause; OnPause = null; if (h != null) { h(); } }\n"
+               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; OnWall = null; OnPause = null; }\n"
                "}\n"
                "public static class P39Host {\n"
                "    static bool Past(long n) { return n > 0 && P39Fake.NextWall() >= n; }\n"
                + bound +
                "    public static string Race(long[] ms, long[] wall, int capMs, long notAfter) {\n"
-               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter); Thread waiter = null;\n"
-               "        P39Fake.OnWall = (i) => { if (i == 0) { waiter = new Thread(() => b.WaitFor(new System.Threading.Tasks.Task(() => { }))); waiter.Start(); waiter.Join(300); } };\n"
+               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter); Thread waiter = null; long seen = -1;\n"
+               "        P39Fake.OnPause = () => { waiter = new Thread(() => { b.WaitFor(new System.Threading.Tasks.Task(() => { })); seen = b.DecidedTicks(); }); waiter.Start(); waiter.Join(5000); };\n"
                "        long t; bool o = b.OverAt(out t);\n"
                "        if (waiter != null) { waiter.Join(5000); }\n"
-               "        return o + \" \" + b.DecidedTicks();\n"
+               "        return o + \" \" + b.DecidedTicks() + \" \" + seen;\n"
+               "    }\n"
+               "    // r18 pass 40 A2: the worker is held INSIDE its wall read (the hook runs in the fake clock) while a waiter whose bound is over gives up; the waiter must\n"
+               "    // finish on its own, within the hook, never wait for the held worker\n"
+               "    public static string Held(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter); bool done = false; bool gaveUp = false;\n"
+               "        P39Fake.OnWall = (i) => { if (i == 0) { Thread w = new Thread(() => { gaveUp = !b.WaitFor(new System.Threading.Tasks.Task(() => { })); }); w.Start(); done = w.Join(2000); } };\n"
+               "        long t; b.OverAt(out t);\n"
+               "        return done + \" \" + gaveUp;\n"
+               "    }\n"
+               "    // r18 pass 40 A3: an end one call published (LeftMs read it) is over for the next check, though the clock read back afterwards\n"
+               "    public static string Published(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter);\n"
+               "        b.LeftMs(); long t; bool o = b.OverAt(out t);\n"
+               "        return o + \" \" + t;\n"
                "    }\n"
                "}\n")
         p = self.case / "p39-fake-bound.cs"
@@ -5721,9 +5751,92 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(len(got), len(rows), got[-3:])
         bad = []
         for (m, w0, back, wm), g in zip(rows, got):
-            o, stamp = g.split(" ")
-            if o != "True" or int(stamp) < w0:
+            o, stamp, seen = g.split(" ")
+            # (r18: the waiter's own view, read right after it gave up, is never earlier than the end sample the worker observed either)
+            if o != "True" or int(stamp) < w0 or int(seen) < w0:
                 bad.append((m, w0 - n, back - n, wm, g))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def test_r18_p40_a1_the_native_pass_counts_its_cap_from_the_callers_origin(self) -> None:
+        """r18 (adversary pass 40 A1 on 795ed40d): handing the native call what was LEFT of the cap still let a pause between that hand-over and the native entry admit
+        work after the cap (a sample at +29.9 s, a 200 ms pause, a read started at +30.1 s). The native reads and the census now count the cap from an origin the
+        caller took at its own entry (ReadWithinFrom / CollectWithinFrom), so no work starts after the cap, however long the caller paused before the call.
+        TIMING SWEEP (origin set back e ms, no sleep): e in {0, 1, 1000, 29000, 30000, 30001, 31000, 45000} ms x {ReadWithinFrom, CollectWithinFrom}, cap 30000 ms,
+        no absolute end. Oracle: e >= 30000 -> TIMEOUT, and the census starts no step (its answer comes without keys); e <= 29000 -> OK (a one-file read and a
+        one-spec census finish within the 1 s left). Control: the origin 0 (now) is the plain call."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        spec = self.case / "p40-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        lines = [f"Import-Module '{pre}' -Force -DisableNameChecking", "$T = & (Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }",
+                 "$f = [Diagnostics.Stopwatch]::Frequency"]
+        rows = []
+        for e in (0, 1, 1000, 29000, 30000, 30001, 31000, 45000):
+            o = f"([Diagnostics.Stopwatch]::GetTimestamp() - [long]({e} * $f / 1000))"
+            rows.append(("read", e))
+            lines.append(f"$b = $null; $er = $null; $rc = $T::ReadWithinFrom('{spec}', 0, 30000, 0, {o}, [ref]$b, [ref]$er); \"read $rc\"")
+            rows.append(("census", e))
+            lines.append(f"$k = $null; $p = $null; $q = $null; $er = $null; $at = [long]0; "
+                         f"$rc = $T::CollectWithinFrom([string[]]@('{spec}'), [string[]]@(), [string[]]@(), [string[]]@(), [string[]]@(), 30000, 0, {o}, [ref]$k, [ref]$p, [ref]$q, [ref]$er, [ref]$at); "
+                         "\"census $rc $($null -eq $k)\"")
+        lines.append(f"$b = $null; $er = $null; \"control $($T::ReadWithinFrom('{spec}', 0, 30000, 0, 0, [ref]$b, [ref]$er))\"")
+        got = self._pwsh_script("p40-a1.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows) + 1, got[-3:])
+        bad = []
+        for (w, e), g in zip(rows, got):
+            if w == "read":
+                want = "read 2" if e >= 30000 else "read 0"
+            else:
+                want = "census 2 True" if e >= 30000 else "census 0 False"
+            if g != want:
+                bad.append((w, e, g, want))
+        self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+        self.assertEqual(got[-1], "control 0")
+
+    def test_r18_p40_a2_a_waiter_never_waits_for_a_worker_held_inside_its_clock_read(self) -> None:
+        """r18 (adversary pass 40 A2 on 795ed40d): Wall() read the clock under a lock, so a worker descheduled inside it (at +29.9 s, for 5 s) held the waiter, whose
+        bound was over, until +34.9 s. Wall() and Expire() are now lock-free. TIMING SWEEP (fake clocks; the worker is held inside its first wall read while the waiter
+        runs; no sleep beyond the 2 s join that detects a blocked waiter): the waiter's stopwatch {30000, 30001, 31000} ms x the absolute end {none, N} x the wall
+        samples N + {-90 s, -1 tick, 0}. Oracle: the waiter finishes within the hook and gives up (WaitFor false)."""
+        n = 638_000_000_000_000_000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p39_fake_bound()}'))"]
+        rows = []
+        for wm in (30000, 30001, 31000):
+            for end in (0, n):
+                for off in (-900_000_000, -1, 0):
+                    rows.append((wm, end, off))
+                    lines.append(f"[P39Host]::Held([long[]]@(29900, {wm}), [long[]]@({n + off}), 30000, {end})")
+        got = self._pwsh_script("p40-a2.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = [(r, g) for r, g in zip(rows, got) if g != "True True"]
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
+        self.assertNotIn("lock (", bound)
+
+    def test_r18_p40_a3_an_end_one_thread_published_is_over_for_every_later_check(self) -> None:
+        """r18 (adversary pass 40 A3 on 795ed40d): the waiter read the exact end (published as the latest sample) and paused before stamping; the clock was corrected
+        back and the worker's next check compared ITS raw sample, saw room and opened the file. Wall() now answers the highest sample the bound has published, so the
+        bound's wall clock never runs backward. TIMING SWEEP (fake clocks, no sleep): the stopwatch {0, 5000, 29999} ms x the published sample N + {0, +1 tick, +1 s}
+        x the later raw sample N - {90 s, 1 s, 1 tick}. Oracle: the check is over and its time is the published sample; control: a published sample 1 tick
+        BEFORE the end and a later raw one before it too is not over."""
+        n = 638_000_000_000_000_000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p39_fake_bound()}'))"]
+        rows = []
+        for m in (0, 5000, 29999):
+            for pub in (n, n + 1, n + 10_000_000):
+                for back in (n - 900_000_000, n - 10_000_000, n - 1):
+                    rows.append((m, pub, back))
+                    lines.append(f"[P39Host]::Published([long[]]@({m}), [long[]]@({pub}, {back}), 30000, {n})")
+            rows.append((m, n - 1, n - 2))
+            lines.append(f"[P39Host]::Published([long[]]@({m}), [long[]]@({n - 1}, {n - 2}), 30000, {n})")
+        got = self._pwsh_script("p40-a3.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (m, pub, back), g in zip(rows, got):
+            want = f"True {pub}" if pub >= n else "False"
+            have = g if pub >= n else g.split(" ")[0]
+            if have != want:
+                bad.append((m, pub - n, back - n, g, want))
         self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
 
     def test_r17_p39_a3_a_callers_import_module_default_never_empties_a_kept_module_object(self) -> None:
