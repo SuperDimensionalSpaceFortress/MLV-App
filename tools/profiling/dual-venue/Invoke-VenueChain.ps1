@@ -526,6 +526,7 @@ foreach ($sdE in $(if ($suppJudge) { $plan } else { @() })) {
     $sdD.eligible = ($null -eq $sdD.err -and -not $sdD.why)
     $suppDecision[[string]$sdE.name] = $sdD
 }
+$suppCensusNote = 'the output census listed no ultra-magnus output: no entry could be offered there when it ran'   # (r15 pass 32 A5: the census's own account, read by NOT_CENSUSED)
 $suppPossible = $false   # (r13: read by every offer; set by the census below. r14: above $chainLogSafe, whose two lines are a mutation anchor of test_r3_adv_a1_...)
 $chainLogSafe = $false
 if (-not $planDeadlineHit) {
@@ -604,9 +605,16 @@ if (-not $planDeadlineHit) {
     # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
     $umListed = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand)
     $og = $null; $gBound = 0.0
+    # r15 (adversary pass 32 A2 on 8033238f): a pass WITHOUT ultra-magnus's outputs (the retry under the floor, and the one pass of a chain that can make no offer) leaves
+    # out the RunDir names only a supplementary offer writes (leg-<name>-ultra-magnus-supplementary.out.txt, quiet-<name>-um-suppl-<trigger>.out.txt): the wildcards kept
+    # them, so a spec at such a name was refused by both passes (exit 2) although no offer could write there. It still lists every name the plan's own legs and probes
+    # write (leg-<name>.out.txt, quiet-<name>-pre-claim|under-claim.out.txt), so a plan name of that shape stays an output.
+    $ownRunNames = [System.Collections.Generic.List[string]]::new()
+    foreach ($pe in $plan) { $pn = [regex]::Escape([string]$pe.name); $ownRunNames.Add('leg-' + $pn + '\.out\.txt'); $ownRunNames.Add('quiet-' + $pn + '-(?:pre-claim|under-claim)\.out\.txt') }
+    $runNoUm = '^(gate\.log|(?!(?:leg-.+-ultra-magnus-supplementary|quiet-.+-um-suppl-.+)\.out\.txt\z)(?:quiet-.+\.out\.txt|leg-.+\.out\.txt)' + $(if ($ownRunNames.Count -gt 0) { '|' + ($ownRunNames -join '|') } else { '' }) + ')\z'
     foreach ($withUm in $(if ($umListed) { @($true, $false) } else { @($false) })) {
         $passFiles = @(@($chainLogFs) + $claimFiles + $(if ($withUm) { @(Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir) } else { @() }))
-        $passDirs = @($topDirs); $passPatterns = @($topPatterns)
+        $passDirs = @($topDirs); $passPatterns = @($(if ($withUm) { $topPatterns } else { $runNoUm }))
         if ($legAlts.Count -gt 0) {
             $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
             foreach ($la in $legAlts) {
@@ -623,15 +631,26 @@ if (-not $planDeadlineHit) {
             -OutputTopPatterns $passPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
             -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
         if (-not $withUm) { break }
-        $roomAtAnswer = ($null -ne $suppRoomCommand -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
-        if ($og.state -ceq 'OK') { $suppPossible = $roomAtAnswer; break }
+        # r15 (adversary pass 32 A1 on 8033238f): the floor is judged at the pass's OWN answer time ($og.answerUtc, taken by the native pass when its wait returned), never
+        # by a wall-clock sample after the call returned: a clock step back there read 60.8 s for an answer given with 59.8 s (the retry was suppressed, exit 2), and a
+        # pause forward across the floor dropped a refusal returned while the floor held. An answer with no answer time is no room (fail closed: no offer is made).
+        $roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))
+        $answerRoomSec = $(if ($og.answerUtc -is [DateTime]) { [string][int][Math]::Floor(($deadline - $og.answerUtc).TotalSeconds) } else { 'UNKNOWN' })
+        if ($og.state -ceq 'OK') {
+            $suppPossible = $roomAtAnswer
+            if (-not $roomAtAnswer) { $suppCensusNote = "the output census listed ultra-magnus's outputs but answered OK under the admission floor (remainingSec=$answerRoomSec at its answer), so no offer is made" }
+            break
+        }
         # (with room an offer can still write there: the refusal stands, and a timeout keeps its own handling below. r14 pass 31 A1 on 33d18883: a TIMEOUT under the
         # floor is retried like a refusal, since an ultra-magnus output that never answered (its claim file's metadata stalled) is one no offer can reach)
         if ($roomAtAnswer) { break }
+        $suppCensusNote = "the output census answered $($og.state) under the admission floor (remainingSec=$answerRoomSec at its answer) and ran again without ultra-magnus's outputs, so no offer is made"
         Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
     }
     if ($og.state -ceq 'TIMEOUT') {
-        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        # (r15 pass 32 A1 sibling: the deadline's timeout is judged at the pass's answer time too; a pass with none falls back to the clock now, as before)
+        $gAnswerUtc = $(if ($og.answerUtc -is [DateTime]) { $og.answerUtc } else { [DateTime]::UtcNow })
+        if ($gBound -lt 30.0 -or ($deadline - $gAnswerUtc).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
     } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
     else {
@@ -826,7 +845,8 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # r13 (adversary pass 27 A3/A4 on acaa53cd): an entry the census did not list on ultra-magnus (unjudged at planning, or judged when the census found the floor reached)
     # is never launched there: its claim and sheet names were not checked against the judged specs. Under the floor it is DEADLINE_NEAR (above); a wall clock that went BACK
     # since then cannot make it censused, so with room again it is one final NOT_CENSUSED skip, never DEADLINE_NEAR with room left nor a claim the census did not list.
-    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec (the output census ran under the admission floor, so it listed no ultra-magnus output for this leg)" $true; return }
+    # (r15 pass 32 A5: the detail names what the census did, never one fixed reason: an entry unjudged at planning, or the census's own note)
+    if ($null -eq $suppD -or -not $suppPossible) { Write-SuppSkip $Leg $Trigger 'NOT_CENSUSED' "remainingSec=$remainSec ($(if ($null -eq $suppD) { 'this leg was not judged at planning, which ran under the admission floor, so the output census listed no ultra-magnus output for it' } else { $suppCensusNote }))" $true; return }
     $idle = Get-VenueSupplementaryIdle -Venue $suppVenue -ClaimDir $ClaimDir
     if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "holder $($idle.holder) liveTickets=$($idle.liveTickets)" $false; return }
     $share = $SupplementaryAgentShare

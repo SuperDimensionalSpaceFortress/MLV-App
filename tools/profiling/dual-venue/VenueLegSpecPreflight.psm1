@@ -330,9 +330,11 @@ public static class VenueLegSpecNative {
     // (topPatterns[i] belongs to topDirs[i]; r2 adversary pass 2 A1: a pattern never applies to another dir), and of every file under each deep dir (recursively; a junction is
     // followed). A matching top-level entry that is a DIRECTORY is an output too (r2 adversary pass 2 A2: a copy aimed at an existing directory writes inside it), so every file
     // under it is identified. 0 OK, 1 FAILED (error: a name that exists but cannot be opened, a listing denied), 2 TIMEOUT.
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): answerTicks is the UTC time the pass gave its answer (taken when the wait returns, or at an
+    // early return), so a caller judges a deadline at the answer itself, never by a clock sample after the call returned (a step or a pause there moved the decision).
     public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
-                                    out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
-        specKeys = null; outPaths = null; outKeys = null; error = null;
+                                    out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error, out long answerTicks) {
+        specKeys = null; outPaths = null; outKeys = null; error = null; answerTicks = DateTime.UtcNow.Ticks;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         // r2 adversary A4 / pass 2 A5, A6: the same entry-fixed bound as ReadWithin (monotonic cap + absolute end); the worker checks it before EVERY metadata call, listing step
         // and identity read and after the pass, so it starts no new filesystem work after its bound and hands back no answer that came after it. r2 adversary A11: an omitted list
@@ -364,8 +366,8 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!cutoff.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        try { bool done = cutoff.WaitFor(t); answerTicks = DateTime.UtcNow.Ticks; if (!done) { return 2; } }
+        catch (AggregateException e) { answerTicks = DateTime.UtcNow.Ticks; if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
         if (cutoff.Over()) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
@@ -567,21 +569,24 @@ function Get-VenueChainOutputRefusal {
     #>
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): every answer carries answerUtc, the UTC time it was given (the native pass's own answer time;
+    # a path refused before the pass answers when it is refused), so the caller judges a deadline at the answer, never by a clock sample after this call returned.
     Initialize-VenueLegSpecNative
     $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
-    try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $files = [string[]]::new(0); $tops = [string[]]::new(0); $deeps = [string[]]::new(0)   # (r2 adversary A11: assigned inside the try, so an omitted list stays an empty array)
-    try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
-    $sk = $null; $op = $null; $ok = $null; $err = $null
+    $sk = $null; $op = $null; $ok = $null; $err = $null; $at = [long]0
     $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
-        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
-    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
-    if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
+        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
+    $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
+    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }
+    if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes"; answerUtc = $answerUtc } }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
     $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $specs.Count; $i++) { $names.Add($specs[$i]); $keys.Add([string]$sk[$i]) }
@@ -596,11 +601,11 @@ function Get-VenueChainOutputRefusal {
     for ($j = 0; $j -lt @($op).Count; $j++) {
         $i = 0
         if ($specByKey.TryGetValue([string]$ok[$j], [ref]$i)) {
-            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes" }
+            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes"; answerUtc = $answerUtc }
         }
     }
     # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
-    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique) }
+    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique); answerUtc = $answerUtc }
 }
 
 function Resolve-VenueFileSystemPath {
