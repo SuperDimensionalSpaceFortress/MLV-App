@@ -409,7 +409,9 @@ function L([string]$Message) {
     if ($script:RunOutputAliased) { [Console]::Error.WriteLine($line); return }
     # r7 (key3 opus r6, sol r6 B1/B2, Dot 16:48Z): every writer into -RunDir asks Test-RunDirWrite right before it writes; a refusal turns the suppression on and the line goes to stderr
     if (-not (Test-RunDirWrite $batchLog)) { [Console]::Error.WriteLine($line); return }
-    try { Add-Content -LiteralPath $batchLog -Value $line } catch { Register-LogFailure $_.Exception.Message; throw }   # r7 (adversary A1): every append failure is counted and said, whichever call site wrote the line
+    # r7 (adversary A1): every append failure is counted and said, whichever call site wrote the line. LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: and never rethrown: a log line
+    # (a transition, QUIET or progress line) is best effort, so a batch.log append failure never turns a healthy transition into BATCH_ERROR; receipts stay fail-closed
+    try { Add-Content -LiteralPath $batchLog -Value $line } catch { Register-LogFailure $_.Exception.Message }
     Write-Output $line
 }
 
