@@ -3668,6 +3668,29 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertNotIn("kind=unanswered", r.stdout, r.stdout)
                 self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
 
+    def test_r10_p16_a3_a_supplementary_deadline_skip_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r10 (adversary pass 16 A3 on 68fb6418, introduced; siblings :947 :974 :982 :1008 :1018 :1021 :1027 :1040 :1045): r3 made a supplementary transcript check the
+        deadline cut a DEADLINE_NEAR skip (it was a TRANSCRIPT_PATH_REFUSED skip, which turns the stdout fallback on), so a chain log that then stopped taking writes (a
+        reader holding it with FileShare.Read) threw at the final CHAIN_RESULT append: exit 1, no CHAIN_RESULT, while the primary leg had run. A supplementary DEADLINE_NEAR
+        skip now turns the fallback on too: the supplementary evidence stays supplementary and the primary exit (0) and CHAIN_RESULT stand. The deadline is moved to just
+        ahead of the supplementary leg's transcript check (test_tdr3_a3) and the final append fails (test_tdr2_p4_a3)."""
+        final = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        check = "        $sWhy = Get-TranscriptPathRefusal $sOut\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual((text.count(final), text.count(check)), (1, 1), "mutation anchors changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(final, final + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n")
+                                     .replace(check, "        $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n" + check), encoding="utf-8")
+        rd = self.case / "lane-r10-p16-a3"
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        self.assertEqual(r.returncode, 0, "old: exit 1, the final append threw past the run\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual(([l["status"] for l in res["legs"]], res["stopReason"]), (["RAN"], None), res)
+        self.assertEqual({(s["status"], s["reason"]) for s in res["supplementary"]}, {("SKIPPED", "DEADLINE_NEAR")}, res)
+        self.assertIn("injected: the chain log is held", r.stderr, "the lost chain log is reported, not silent")
+        self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
+
     def test_tdr2_p4_a3_a_supplementary_refusal_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
         """r2 pass 4 A3: a supplementary transcript refusal is no chain stop, so a chain log that failed at the final CHAIN_RESULT append threw: exit 1, no CHAIN_RESULT. Once
         any transcript refusal is seen, a failing chain log falls back to stdout. The failure is injected at that one append."""
