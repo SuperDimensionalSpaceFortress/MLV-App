@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -107,8 +108,11 @@ double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read
         carried = chain->carryMs;
         chain->carryMs = 0.0;
     }
+    // Only the read-back's own time is carried: a pause of the caller's between the end of the call and the start of the
+    // read-back is the scheduler's, not the probe's (pass-10 A2 on 80d82fd1).
+    const double readStart = chain != nullptr ? now() : 0.0;
     read();
-    if( chain != nullptr ) chain->carryMs = now() - end;
+    if( chain != nullptr ) chain->carryMs = now() - readStart;
     return ( end - start ) + carried;
 }
 
@@ -199,17 +203,27 @@ template <typename Lock, typename Unlock, typename Visit>
 bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
 {
     std::atomic<bool> held( false ), visitStarted( false ), visitDone( false ), released( false );
+    std::exception_ptr holderError;   // a lock() or unlock() that throws on the holder thread (pass-10 A9 on 80d82fd1)
     std::thread holder( [&]
     {
-        lock();
-        held = true;
-        while( !visitStarted ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-        const auto begin = std::chrono::steady_clock::now();
-        while( !visitDone &&
-               std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begin ).count() < capMs )
-            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-        released = true;
-        unlock();
+        try
+        {
+            lock();
+            held = true;
+            while( !visitStarted ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+            const auto begin = std::chrono::steady_clock::now();
+            while( !visitDone &&
+                   std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begin ).count() < capMs )
+                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+            released = true;
+            unlock();
+        }
+        catch( ... )
+        {
+            holderError = std::current_exception();
+            released = true;
+            held = true;
+        }
     } );
     struct JoinOnExit
     {
@@ -226,7 +240,11 @@ bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
     while( !held ) std::this_thread::yield();
     visitStarted = true;
     visit();
-    return !released;   // sampled at the earliest point after the visit; the guard then ends the hold and joins
+    const bool insideHold = !released;   // sampled at the earliest point after the visit
+    visitDone = true;
+    holder.join();
+    if( holderError ) std::rethrow_exception( holderError );
+    return insideHold;
 }
 
 // Polls idle() every sleep() until it holds; false once nowMs() has passed timeoutMs. The clock is read BEFORE each poll

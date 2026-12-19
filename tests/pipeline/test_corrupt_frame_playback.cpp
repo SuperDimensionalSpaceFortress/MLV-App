@@ -140,18 +140,20 @@ struct LiveR4Ops
             [&] { getMlvRawFrameDebayered( video, frame, out.data() ); },
             [&]
             {
+                // The whole read-back is one carried step (pass-9 A5 on 80d82fd1: the flag updates after it were work
+                // of the probe's that ran uncarried between two calls).
                 active = video->current_cached_frame_active != 0;
                 current = video->current_cached_frame;
                 probe.classify( out.data(), out.size() );
+                const bool picture = probe.picture;
+                lastPicture = picture;
+                lastRendered = active && current == frame && picture;
+                // Pass-5 A3 on 6f72c6e5: the sentinel also survives a copy out of a worker's cache slot, which carries
+                // a picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with a
+                // ZEROED output is a shortcut.
+                lastShortcut = active && current == kSentinel && probe.zeroed;
+                lastServed = picture && !( active && current == frame );
             } );
-        const bool picture = probe.picture;
-        lastPicture = picture;
-        lastRendered = active && current == frame && picture;
-        // Pass-5 A3 on 6f72c6e5: the sentinel also survives a copy out of a worker's cache slot, which carries a
-        // picture; the known-bad shortcut zeroes the output (video_mlv.c), so only a surviving sentinel with a ZEROED
-        // output is a shortcut.
-        lastShortcut = active && current == kSentinel && probe.zeroed;
-        lastServed = picture && !( active && current == frame );
         return ms;
     }
     bool lastVisitServedByCache() { return lastServed; }
@@ -1525,6 +1527,18 @@ TEST(CorruptFramePlayback, R4_ZA1p8_AHeldLockWitnessDoesNotDependOnTheVisitsDura
     ASSERT_TRUE( threw );
     ASSERT_TRUE( m.try_lock() );
     m.unlock();
+    // Pass-10 A9 on 80d82fd1: a lock() that throws on the holder thread reaches the caller (it escaped the thread and
+    // terminated the process).
+    bool lockThrew = false;
+    try
+    {
+        r4policy::visitWhileHeld( [&] { throw std::runtime_error( "lock failed" ); }, [&] {}, [&] {}, 250 );
+    }
+    catch( const std::runtime_error & )
+    {
+        lockThrew = true;
+    }
+    ASSERT_TRUE( lockThrew );
 }
 
 // Adversary pass-8 A3 on f39771c6 (pure, its input, then generated outputs against an exact oracle): a 6220800-word decoded
@@ -1729,6 +1743,72 @@ TEST(CorruptFramePlayback, R4_ZA2p9_APauseBetweenCallsIsNotChargedToTheNextVisit
         if( r4policy::runSpanTrial( span, 4, 7, 12, &r, &s ) != Outcome::Held ) ++mismatches;
     }
     std::fprintf( stderr, "R4 A2p9: %zu pauses, %d mismatches\n", pauses.size(), mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Adversary pass-10 A2 on 80d82fd1 (fake clock): a pause of the caller's AFTER the reader's call has returned and BEFORE the
+// read-back starts is the scheduler's, not the probe's. Frame 4's reader returns in 3 ms, the caller is paused P ms right
+// after that, the read-back scans for 1 ms, and already-BAD frame 5 takes 3 ms against the 241.7 ms two-render bound at
+// ref = 100 ms: only the read-back's own time is carried, so frame 5 reads about 5 ms for every P, swept 0..1000 ms and across
+// the bound (the carry measured from the end of the call charged P and refused every P over about 236 ms).
+TEST(CorruptFramePlayback, R4_ZA2p10_APauseBetweenTheCallAndTheReadBackIsNotCharged)
+{
+    using r4policy::Outcome;
+    const double kWordMs = 1.0 / 6220800.0;
+    const size_t n = 6220800;
+    const double ref = 100.0;
+    const double bound = 2.0 * ref + 41.7;
+    std::vector<uint16_t> frame( n, 0 );
+    std::vector<double> pauses;
+    for( int step = 0; step <= 40; ++step ) pauses.push_back( 25.0 * step );
+    for( double d : { -1.0, -0.2, -0.01, 0.01, 0.2, 1.0 } ) pauses.push_back( bound - 3.0 + d );
+    int mismatches = 0;
+    for( double pause : pauses )
+    {
+        double clock = 0.0;
+        int clockReads = 0;
+        bool injectHere = true;
+        r4policy::PictureProbe probe;
+        r4policy::VisitChain chain;
+        // reads in order: start, end of call, start of read-back, end of read-back; the pause lands on the third read
+        auto now = [&]
+        {
+            ++clockReads;
+            if( injectHere && clockReads == 3 ) clock += pause;
+            return clock;
+        };
+        auto plant = [&]
+        {
+            probe.plant( frame.data(), n );
+            clock += (double)probe.wordsPlanted * kWordMs;
+        };
+        auto readBack = [&]
+        {
+            probe.classify( frame.data(), n );
+            clock += (double)probe.wordsRead * kWordMs;
+        };
+        const double ms4 = r4policy::timedVisit( now, &chain, plant, [&]
+        {
+            std::fill( frame.begin(), frame.end(), (uint16_t)0 );
+            clock += 3.0;
+        }, readBack );
+        injectHere = false;
+        const double ms5 = r4policy::timedVisit( now, &chain, plant, [&]
+        {
+            std::fill( frame.begin(), frame.end(), (uint16_t)0 );
+            clock += 3.0;
+        }, readBack );
+        if( ms5 > 3.0 + 3.0 * (double)n * kWordMs + 1e-9 ) ++mismatches;
+        FakeR4Ops span;
+        span.clean = ref;
+        span.visits = { ref, ms4, ms5, 3.0, 3.0, ref };
+        span.damaged = { 4, 5, 6, 7 };
+        span.badBeforeVisits = true;
+        r4policy::Reference r;
+        r4policy::SpanSample s;
+        if( r4policy::runSpanTrial( span, 4, 7, 12, &r, &s ) != Outcome::Held ) ++mismatches;
+    }
+    std::fprintf( stderr, "R4 A2p10: %zu pauses, %d mismatches\n", pauses.size(), mismatches );
     ASSERT_EQ( 0, mismatches );
 }
 
