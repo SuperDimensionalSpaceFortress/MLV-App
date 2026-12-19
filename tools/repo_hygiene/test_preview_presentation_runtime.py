@@ -1598,6 +1598,155 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
         self.assertEqual(other, "ADMITTED")
 
+    # r18 (adversary 57fe0914 A4): the evidence file may not be a folder on the way to another path of the run (the
+    # writer creates it as a file, so an output below it can no longer be made), nor a name the loader opens as a part
+    # of a clip input (src/mlv/video_mlv.c: the last two characters replaced by 00, 01, ...). The rule is the pure
+    # preview_evidence::destinationRefusal (platform/qt/PreviewEvidenceDestination.h);
+    # tests/console/preview_evidence_destination_oracle.cpp runs it over generated keys and every verdict must equal
+    # _dest_oracle below. The keys are synthetic strings (nothing is opened); each clip-style one sits under
+    # tests/fixtures/clips.
+    _DEST_KINDS = ("SAME_FILE", "INSIDE_OUTPUT_DIR", "ANCESTOR_OF_FILE", "ANCESTOR_OF_DIR", "INPUT_PART_NAME")
+    _DEST_ROWS = (
+        # (evidence, files, dirs, inputs, verdict, index)
+        ("c:/scratch/new", [], ["c:/scratch/new/stills"], [], "ANCESTOR_OF_DIR", 0),   # the adversary's first input
+        ("c:/w/tests/fixtures/clips/a.m00", ["c:/w/tests/fixtures/clips/a.mlv"], [],
+         ["c:/w/tests/fixtures/clips/a.mlv"], "INPUT_PART_NAME", 0),                    # the adversary's chunk shape
+        ("c:/w/tests/fixtures/clips/a.m98", ["", "c:/w/tests/fixtures/clips/a.mlv"], [],
+         ["", "c:/w/tests/fixtures/clips/a.mlv"], "INPUT_PART_NAME", 1),
+        ("c:/w/tests/fixtures/clips/a.m0x", [], [], ["c:/w/tests/fixtures/clips/a.mlv"], "ADMITTED", -1),
+        ("c:/w/tests/fixtures/clips/b.m00", [], [], ["c:/w/tests/fixtures/clips/a.mlv"], "ADMITTED", -1),
+        ("c:/scratch/new", ["c:/scratch/new/shot.png"], [], [], "ANCESTOR_OF_FILE", 0),
+        ("c:/scratch/new", ["c:/scratch/new"], ["c:/scratch/new"], [], "SAME_FILE", 0),
+        ("c:/scratch/new/e.jsonl", [], ["c:/scratch/new"], [], "INSIDE_OUTPUT_DIR", 0),
+        ("c:/scratch/ne", [], ["c:/scratch/new/stills"], [], "ADMITTED", -1),   # a name prefix is not a folder
+        ("c:/scratch/newer", [], ["c:/scratch/new"], [], "ADMITTED", -1),
+        ("c:/scratch/e.jsonl", ["c:/scratch/shot.png"], ["c:/scratch/stills"], ["c:/w/tests/fixtures/clips/a.mlv"],
+         "ADMITTED", -1),
+    )
+
+    @staticmethod
+    def _dest_oracle(evidence: str, files: list[str], dirs: list[str], inputs: list[str]) -> tuple[str, int]:
+        def at_or_under(inner: str, outer: str) -> bool:
+            if outer.endswith("/"):
+                return inner.startswith(outer)
+            return inner == outer or inner.startswith(outer + "/")
+        checks = (("SAME_FILE", files, lambda o: o == evidence),
+                  ("INSIDE_OUTPUT_DIR", dirs, lambda o: at_or_under(evidence, o)),
+                  ("ANCESTOR_OF_FILE", files, lambda o: at_or_under(o, evidence)),
+                  ("ANCESTOR_OF_DIR", dirs, lambda o: at_or_under(o, evidence)),
+                  ("INPUT_PART_NAME", inputs,
+                   lambda o: len(o) >= 2 and re.fullmatch(re.escape(o[:-2]) + "[0-9][0-9]", evidence) is not None))
+        for name, paths, hit in checks:
+            for index, other in enumerate(paths):
+                if other and hit(other):
+                    return name, index
+        return "ADMITTED", -1
+
+    @staticmethod
+    def _dest_generated(seed: int = 1102, count: int = 20000) -> list[tuple[str, list[str], list[str], list[str]]]:
+        import random
+        rng = random.Random(seed)
+        segs = ("a", "ab", "a0", "new", "news", "stills", "a.m", "a.m00", "a.m0", "x9", "a.mx", "e.jsonl")
+
+        def path() -> str:
+            return "c:/" + "/".join(rng.choice(segs) for _ in range(rng.randrange(1, 5)))
+
+        def variant(base: str) -> str:
+            pick = rng.randrange(7)
+            parts = base.split("/")
+            if pick == 1 and len(parts) > 2:
+                return "/".join(parts[:rng.randrange(2, len(parts))])   # a folder on its way
+            if pick == 2:
+                return base + "/" + rng.choice(segs)                       # below it
+            if pick == 3:
+                return base[:-2] + f"{rng.randrange(100):02d}"             # a loader part name
+            if pick == 4:
+                return base[:-2] + rng.choice(("0x", "x0", "9", "000"))    # near misses of a part name
+            if pick == 5:
+                return base + rng.choice(("s", "0", "00"))                 # a name that only starts with it
+            if pick == 6:
+                return path()
+            return base
+        cases = []
+        for _ in range(count):
+            pool = [path() for _ in range(3)]
+
+            def some(n: int) -> list[str]:
+                return [rng.choice(pool + [""]) if rng.random() < 0.8 else path() for _ in range(rng.randrange(n + 1))]
+            files, dirs, inputs = some(4), some(3), some(2)
+            evidence = "c:/" if rng.random() < 0.01 else variant(rng.choice(pool))
+            cases.append((evidence, files, dirs, inputs))
+        return cases
+
+    def _dest_run(self, cases, *args: str) -> list[tuple[str, int]]:
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_destination_oracle.cpp"
+        text = "".join("\t".join((e, "|".join(f), "|".join(d), "|".join(i))) + "\n" for e, f, d, i in cases)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_destination_oracle.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe, *args], input=text, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        lines = run.stdout.splitlines()
+        self.assertEqual(lines[-1], f"CASES {len(cases)}")
+        return [(line.split()[1], int(line.split()[2])) for line in lines if line.startswith("VERDICT ")]
+
+    def test_r18_57fe0914_a4_the_adversary_inputs_are_refused_and_near_misses_admitted(self):
+        cases = [row[:4] for row in self._DEST_ROWS]
+        expected = [row[4:] for row in self._DEST_ROWS]
+        self.assertEqual([self._dest_oracle(*case) for case in cases], expected)   # the oracle reads the rows as written
+        self.assertEqual(self._dest_run(cases), expected)
+
+    def test_r18_57fe0914_a4_every_generated_case_matches_the_exact_oracle(self):
+        cases = self._dest_generated()
+        got = self._dest_run(cases)
+        want = [self._dest_oracle(*case) for case in cases]
+        bad = [(case, g, w) for case, g, w in zip(cases, got, want) if g != w]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(cases)} verdicts differ from the oracle")
+        for kind in self._DEST_KINDS + ("ADMITTED",):
+            self.assertGreaterEqual(sum(1 for v, _ in want if v == kind), 100, kind)   # every verdict is exercised
+
+    def test_r18_57fe0914_a4_the_rule_before_r18_admitted_both_adversary_inputs(self):
+        cases = [row[:4] for row in self._DEST_ROWS[:2]]
+        self.assertEqual(self._dest_run(cases, "--old"), [("ADMITTED", -1), ("ADMITTED", -1)])
+        generated = self._dest_generated(count=4000)
+        old = self._dest_run(generated, "--old")
+        missed = sum(1 for case, v in zip(generated, old)
+                     if v[0] == "ADMITTED" and self._dest_oracle(*case)[0] != "ADMITTED")
+        self.assertGreater(missed, 100)   # the sweep tells the two rules apart
+
+    def test_r18_57fe0914_a4_the_session_applies_the_rule_before_it_reserves(self):
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        rule = session.index("preview_evidence::destinationRefusal(")
+        self.assertLess(rule, session.index("preview_evidence::global().open( options.previewEvidencePath"))
+        self.assertLess(rule, session.index("preview_evidence::clipTokenForFile("))
+        self.assertIn("const QStringList clipInputs = { options.inputPath, options.stressSwitchInputPath };", session)
+        self.assertIn("evidenceKey.toStdString(), keys( sameFile ), keys( outputDirs ), keys( clipInputs ) );", session)
+        self.assertIn("out.push_back( path.isEmpty() ? std::string() : key( path ).toStdString() );", session)
+        self.assertIn("perfFieldLogEnabled() ? perfFieldLogPath() : QString() };", session)   # the sibling output
+        self.assertNotIn("( evidenceKey + QLatin1Char( '/' ) ).startsWith(", session)   # the rule lives in the header
+        for kind in ("SameFile", "InsideOutputDir", "AncestorOfFile", "AncestorOfDir", "InputPartName"):
+            self.assertIn(f"case preview_evidence::DestinationVerdict::{kind}:", session[rule:], kind)
+        self.assertIn('#include "PreviewEvidenceDestination.h"', self.MAIN)
+        pro = (ROOT / "platform" / "qt" / "MLVApp.pro").read_text(encoding="utf-8")
+        self.assertIn("PreviewEvidenceDestination.h", pro)
+
+    def test_r18_57fe0914_a4_the_runner_refuses_evidence_at_a_folder_on_the_way_to_its_outputs(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "new" / "result.json"
+            folder = self._runner_guard(str(out), str(Path(t) / "new"))
+            prefix = self._runner_guard(str(out), str(Path(t) / "ne"))
+            trace = self._runner_guard(str(Path(t) / "result.json"), str(Path(t) / "tr"),
+                                       trace=str(Path(t) / "tr" / "trace.jsonl"))
+        for got in (folder, trace):
+            self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
+        self.assertEqual(prefix, "ADMITTED")
+
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)
         if not exe or not Path(exe).is_file():

@@ -56,6 +56,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PreviewEvidenceStretch.h \
     $$REPO_ROOT/platform/qt/PreviewEvidenceIndexBinding.h \
     $$REPO_ROOT/platform/qt/PreviewEvidenceClipHeader.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceDestination.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInput.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInputForwarder.h \
     $$REPO_ROOT/platform/qt/ViewerDoubleClickPolicy.h \

@@ -1762,8 +1762,15 @@ public static class MlvSmokeDosDevice {
         $evidenceFull = & $resolvePreviewEvidencePath $evidenceAbsolute
         foreach ($owned in $runnerOwnedOutputs) {
             if ([string]::IsNullOrWhiteSpace([string]$owned)) { continue }
-            if ([string]::Equals($evidenceFull, (& $resolvePreviewEvidencePath ([string]$owned)), [StringComparison]::OrdinalIgnoreCase)) {
+            $ownedFull = & $resolvePreviewEvidencePath ([string]$owned)
+            if ([string]::Equals($evidenceFull, $ownedFull, [StringComparison]::OrdinalIgnoreCase)) {
                 throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is the runner's own output $owned"
+            }
+            # r18 (adversary 57fe0914 A4): the app creates the evidence path as a file, so a folder on the way to an
+            # output the runner writes later would make that output impossible
+            $evidenceFolder = $evidenceFull.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+            if ($ownedFull.StartsWith($evidenceFolder, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is a folder on the way to the runner's own output $owned"
             }
         }
     }

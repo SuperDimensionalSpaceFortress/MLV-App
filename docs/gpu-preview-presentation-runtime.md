@@ -47,7 +47,12 @@ ends and the thread's own stamp, taken when its read returned and before it publ
 
 The evidence file must be its own destination. A path equal to the screenshot, window screenshot, input,
 receipt or stress-switch input, or one inside the contact-sheet, seek or visual-capture directory, is refused
-with `OUTPUT_PATH_SHARED` before anything is reserved.
+with `OUTPUT_PATH_SHARED` before anything is reserved. So is a folder on the way to any of those paths, because
+the writer would create it as a file. So is a name the loader opens as a part of the input or stress-switch input:
+the input's name with its last two characters replaced by two digits. The rule is
+`preview_evidence::destinationRefusal` in `platform/qt/PreviewEvidenceDestination.h`.
+`tests/console/preview_evidence_destination_oracle.cpp` checks it against an exact oracle. The GUI smoke runner
+also refuses an evidence path that is a folder on the way to one of its own outputs.
 
 - **Session record.** Every value is derived inside the process. None comes from an argument.
   - `source` comes from the clean `MLVAPP_BUILDSTAMP_v1` stamp. A dirty or unknown stamp is written as it

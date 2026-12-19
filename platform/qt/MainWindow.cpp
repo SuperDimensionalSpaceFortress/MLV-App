@@ -1875,6 +1875,7 @@ static bool lookAssistProcessedFloorLiftedPostInvalidShouldFailClosed(
 #include "PreviewEvidenceStretch.h"        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A16)
 #include "PreviewEvidenceIndexBinding.h"   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A4)
 #include "PreviewEvidenceClipHeader.h"     // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r8 (pass-2 A4)
+#include "PreviewEvidenceDestination.h"    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r18 (57fe0914 A4)
 #include <QSysInfo>
 #include "FullscreenControlBar.h"   // PLAYER-FULLSCREEN-CONTROL-BAR-1
 #include "GpuWindowViewerInputForwarder.h"
@@ -11539,24 +11540,47 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
         // the stage-timing log (--stage-log, carried as MLVAPP_STAGE_TIMING_FILE to the append stream) is an output too
         const QStringList sameFile = { options.screenshotOutputPath, options.windowScreenshotOutputPath,
                                        options.inputPath, options.receiptPath, options.stressSwitchInputPath,
-                                       qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" ) };
-        for( const QString &other : sameFile )
-        {
-            if( !other.isEmpty() && key( other ) == evidenceKey )
-            {
-                *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is another input or output of the run: %1)" )
-                              .arg( other );
-                return false;
-            }
-        }
+                                       qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" ),
+                                       // r18 (57fe0914 A4 sibling): the opt-in performance field log this process appends
+                                       perfFieldLogEnabled() ? perfFieldLogPath() : QString() };
         const QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir };
-        for( const QString &dir : outputDirs )
+        // r18 (adversary 57fe0914 A4): a folder on the way to another path of the run is refused too (the writer would
+        // create it as a file, and the output below it could not be made), and so is a name the loader opens as a part
+        // of a clip input (video_mlv.c: the last two characters replaced by 00, 01, ...), which the reservation would
+        // add to the input set. The rule is preview_evidence::destinationRefusal (PreviewEvidenceDestination.h).
+        const QStringList clipInputs = { options.inputPath, options.stressSwitchInputPath };
+        auto keys = [&key]( const QStringList &paths ) {
+            std::vector<std::string> out;
+            for( const QString &path : paths )
+                out.push_back( path.isEmpty() ? std::string() : key( path ).toStdString() );
+            return out;
+        };
+        const preview_evidence::DestinationCheck check = preview_evidence::destinationRefusal(
+            evidenceKey.toStdString(), keys( sameFile ), keys( outputDirs ), keys( clipInputs ) );
+        switch( check.verdict )
         {
-            if( !dir.isEmpty() && ( evidenceKey + QLatin1Char( '/' ) ).startsWith( key( dir ) + QLatin1Char( '/' ) ) )
-            {
-                *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is inside the output directory %1)" ).arg( dir );
-                return false;
-            }
+        case preview_evidence::DestinationVerdict::Admitted:
+            break;
+        case preview_evidence::DestinationVerdict::SameFile:
+            *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is another input or output of the run: %1)" )
+                          .arg( sameFile.value( check.index ) );
+            return false;
+        case preview_evidence::DestinationVerdict::InsideOutputDir:
+            *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is inside the output directory %1)" )
+                          .arg( outputDirs.value( check.index ) );
+            return false;
+        case preview_evidence::DestinationVerdict::AncestorOfFile:
+            *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is a folder on the way to %1)" )
+                          .arg( sameFile.value( check.index ) );
+            return false;
+        case preview_evidence::DestinationVerdict::AncestorOfDir:
+            *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is a folder on the way to the output directory %1)" )
+                          .arg( outputDirs.value( check.index ) );
+            return false;
+        case preview_evidence::DestinationVerdict::InputPartName:
+            *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is a name the loader opens as a part of %1)" )
+                          .arg( clipInputs.value( check.index ) );
+            return false;
         }
     }
     QString tokenError;
