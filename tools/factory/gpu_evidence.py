@@ -428,13 +428,7 @@ def check_modules(folder, binding, plan, row):
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
     summary_obj = gui.get('log', {}).get('summary')
-    gpu_summary_obj = gui.get('log', {}).get('gpuSummary')
-    if isinstance(summary_obj, dict) and isinstance(gpu_summary_obj, dict):
-        s_sess = summary_obj.get('session')
-        g_sess = gpu_summary_obj.get('session')
-        if s_sess is not None or g_sess is not None:
-            require(s_sess is not None and g_sess is not None and s_sess == g_sess,
-                    f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
+    s_sess = summary_obj.get('session') if isinstance(summary_obj, dict) else None
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
         gui.get('log', {}).get('gpuSummary'),
@@ -490,6 +484,15 @@ def check_modules(folder, binding, plan, row):
             and _is_strict_int(modules.get('scale')) and modules['scale'] == row['scale'] and modules['mode'] == row['mode']
             and modules['exe'] == app['sha256'].lower() == binding['exe']
             and app['embeddedCommit'] == plan['source'] and _is_strict_int(app.get('dirty')) and app['dirty'] == 0, 'preview process mismatch')
+    log_gpu_summary = gui.get('log', {}).get('gpuSummary')
+    for candidate in gpu_summary_candidates:
+        g_sess = candidate.get('session')
+        if candidate is log_gpu_summary and isinstance(summary_obj, dict):
+            require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
+                    f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
+        elif g_sess is not None:
+            require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
+                    f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
     if 'display_hash' in row:
         require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
                 'missing preview screenshot path')
