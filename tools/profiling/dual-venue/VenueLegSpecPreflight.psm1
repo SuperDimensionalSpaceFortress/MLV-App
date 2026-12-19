@@ -44,8 +44,15 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
-        bytes = null; error = null; identity = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        bool deadlineCut;
+        return ReadWithinCut(path, delayMs, timeoutMs, notAfterTicks, out bytes, out error, out identity, out deadlineCut);
+    }
+    // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9 (pass 14 A1 class, the chain's Read-PlanSpec sibling): a TIMEOUT also says whether the ABSOLUTE end (notAfterTicks, the wall
+    // clock) was what ended it, from the clock reading that ended it (Bound.WallCut), so a caller never re-judges the cut by reading a wall clock that stepped back since.
+    public static int ReadWithinCut(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity, out bool deadlineCut) {
+        bytes = null; error = null; identity = null; deadlineCut = false;
+        bool pastAtEntry = Past(notAfterTicks);
+        if (timeoutMs <= 0 || pastAtEntry) { deadlineCut = pastAtEntry; return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
@@ -74,9 +81,9 @@ public static class VenueLegSpecNative {
                 return new object[] { ms.ToArray(), key };
             }
         });
-        try { if (!b.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (b.Over()) { return 2; }
+        try { if (!b.WaitFor(t)) { deadlineCut = b.WallCut; return 2; } }
+        catch (AggregateException e) { if (b.Over() || e.InnerException is TimeoutException) { deadlineCut = b.WallCut; return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (b.Over()) { deadlineCut = b.WallCut; return 2; }
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
     }
@@ -88,16 +95,25 @@ public static class VenueLegSpecNative {
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
+        // r9 (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1, pass 14 A1 class): STICKY as well. Set when a reading of the WALL clock found the absolute end passed (the deadline's cut),
+        // in the same reading that expired the bound, so the caller is told which end it was and never has to read a wall clock again to judge it.
+        volatile bool wallCut;
+        public bool WallCut { get { return wallCut; } }
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            if (Past(notAfter)) { wallCut = true; expired = true; return true; }
+            if (sw.ElapsedMilliseconds >= capMs) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
             long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            if (notAfter > 0) {
+                long wall = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
+                if (wall <= 0) { wallCut = true; }
+                left = Math.Min(left, wall);
+            }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -203,9 +219,35 @@ public static class VenueLegSpecNative {
     // renamed or replaced (each needs DELETE access, which the share mode refuses), so no spec can be linked there after the check and the child's write by name reaches this
     // checked file. 0 pinned (pin set; the caller disposes it), 1 refused (a spec, a link or a directory at the name; error names it), 3 FAILED (error).
     public static int PinChecked(string path, string[] specKeys, out SafeFileHandle pin, out string error) {
+        return PinCheckedBy(path, specKeys, long.MaxValue, long.MaxValue, out pin, out error);
+    }
+    // r4 (adversary r4 pass 6 A2): PinChecked with a grant. notAfterQpc (Stopwatch.GetTimestamp units) and notAfterUtcTicks end it. It is checked before the way is held,
+    // again immediately before the mutating OPEN_ALWAYS, and once more after it. Past either one the answer is 4 ('the grant ended'), with no file created when the end came
+    // before the open. A worker whose caller gave up therefore never creates the name after a slow folder lookup. Only an open that is itself in flight when the grant ends
+    // can still create the name; that window is one CreateFileW, and the answer is still 4.
+    public static int PinCheckedBy(string path, string[] specKeys, long notAfterQpc, long notAfterUtcTicks, out SafeFileHandle pin, out string error) {
         pin = null; error = null;
-        SafeFileHandle h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
+        string late = LateWhy(notAfterQpc, notAfterUtcTicks);
+        if (late != null) { error = "the grant ended before the pin" + late; return 4; }
+        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4: the open below CREATES an absent name (OPEN_ALWAYS). A name refused only AFTER it, for a link on the way, had therefore
+        // already left an empty file in the folder the link points at. The way is now checked first (HoldWay) and refused with nothing created.
+        // r4 (adversary r4 pass 6 A1): a check of the way and a later open by name are two steps, and an ancestor renamed and replaced by a junction between them sent the
+        // create elsewhere. HoldWay therefore HOLDS the name's folder (listing access, no delete sharing) BEFORE it checks the way, and keeps holding it across the open.
+        // While the folder is held it cannot be renamed or deleted, and neither can any folder above it (NTFS refuses either for a folder with an open handle under it), so
+        // the way checked is the way the open takes. The checks after the open stay, as a second line.
+        SafeFileHandle hold;
+        string way;
+        int hw = HoldWay(path, out hold, out way);
+        if (hw != 0) { error = way; return hw; }
+        SafeFileHandle h;
+        try {
+            late = LateWhy(notAfterQpc, notAfterUtcTicks);
+            if (late != null) { error = "the grant ended before the pin" + late; return 4; }
+            h = CreateFileW(path, 0x81u, 3u, IntPtr.Zero, 4u, 0x00200000u, IntPtr.Zero);
+        } finally { hold.Dispose(); }
         if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); error = new Win32Exception(code, "cannot pin '" + path + "'").Message; return 3; }
+        late = LateWhy(notAfterQpc, notAfterUtcTicks);
+        if (late != null) { h.Dispose(); error = "the pin answered after its grant ended" + late; return 4; }
         try {
             ByHandleFileInformation info;
             if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the identity of '" + path + "'"); }
@@ -229,6 +271,62 @@ public static class VenueLegSpecNative {
             pin = h;
             return 0;
         } catch (Exception e) { h.Dispose(); error = e.Message; return 3; }
+    }
+    // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9 (pass 14 A1): which end was seen, in ONE reading of each clock. null = in time; " (deadline)" = the UTC end (the caller's deadline
+    // less its reserve), which the answer then says, so a caller that reads its wall clock again later (stepped back) still sees the deadline's cut; "" = the monotonic grant.
+    static string LateWhy(long notAfterQpc, long notAfterUtcTicks) {
+        bool utc = DateTime.UtcNow.Ticks >= notAfterUtcTicks;
+        if (utc) { return " (deadline)"; }
+        return System.Diagnostics.Stopwatch.GetTimestamp() >= notAfterQpc ? "" : null;
+    }
+    // r4: HOLDS the folder of `path`, then judges the WAY to it, before anything at the name is opened or created. The folder is opened (FILE_LIST_DIRECTORY,
+    // share read+write and NOT delete, BACKUP_SEMANTICS), so while `hold` is open the folder and every folder above it cannot be renamed or deleted. The way is then
+    // refused when it is not plain: a junction or symbolic link among its folders, or a held folder whose final path is not its spelling (a substituted or mapped drive
+    // letter, or a link replaced by a plain folder after the open followed it). 0 = held (the caller disposes hold after its open), 1 = refused (error names it; nothing held),
+    // 3 = FAILED (error; nothing held). An unreadable folder fails closed.
+    public static int HoldWay(string path, out SafeFileHandle hold, out string error) {
+        hold = null; error = null;
+        string dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir)) { error = "'" + path + "' is not a file in a folder"; return 3; }
+        SafeFileHandle d = CreateFileW(dir, 0x1u, 3u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot hold the folder of '" + path + "'").Message; return 3; }
+        try {
+            string link = LinkOnTheWay(path);
+            if (link != null) { d.Dispose(); error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; return 1; }
+            string fin = FinalPath(d, dir);
+            string lex = LongPath(dir);
+            if (!string.Equals(fin.TrimEnd('\\'), lex.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { d.Dispose(); error = "'" + path + "' is reached through a link (a junction, symbolic link or substituted drive on its way: its folder's final path is '" + fin + "'), which a later write by name could follow elsewhere"; return 1; }
+            hold = d;
+            return 0;
+        } catch (Exception e) { d.Dispose(); error = e.Message; return 3; }
+    }
+    // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1): a transcript the chain (or the baseline) writes BY NAME was admitted UNPINNED when PinChecked refused a link on
+    // the way (a junctioned -RunDir), so a leaf replaced by a link after the kind check was opened through. The name is now pinned at its folder's FINAL path (every junction,
+    // symbolic link and substituted drive on the way resolved by the folder's own handle): PinChecked then finds no link on the way, the pin holds the leaf (it cannot be
+    // deleted, renamed or replaced while held, and a link AT the leaf is refused) and the folders above it (a folder with an open file under it cannot be renamed or deleted).
+    // The caller opens and writes pinnedPath, never the spelled name, so a junction re-pointed after the pin is never followed. 0 pinned, 1 refused, 3 FAILED (as PinChecked).
+    public static int PinFinal(string path, string[] specKeys, out SafeFileHandle pin, out string pinnedPath, out string error) {
+        return PinFinalBy(path, specKeys, long.MaxValue, long.MaxValue, out pin, out pinnedPath, out error);
+    }
+    // r4 (adversary r4 pass 6 A2): PinFinal with a grant (as PinCheckedBy). A folder lookup that answers after the grant creates nothing: 4.
+    public static int PinFinalBy(string path, string[] specKeys, long notAfterQpc, long notAfterUtcTicks, out SafeFileHandle pin, out string pinnedPath, out string error) {
+        pin = null; pinnedPath = null; error = null;
+        string full, dir, leaf;
+        try { full = Path.GetFullPath(path); dir = Path.GetDirectoryName(full); leaf = Path.GetFileName(full); } catch (Exception e) { error = e.Message; return 3; }
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(leaf)) { error = "'" + path + "' is not a file in a folder"; return 3; }
+        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r11 (adversary pass 18 A4): the grant is checked BEFORE the folder lookup too, so a worker first scheduled after its grant
+        // starts no native folder resolution (PinCheckedBy checks it again before the way is held)
+        string late0 = LateWhy(notAfterQpc, notAfterUtcTicks);
+        if (late0 != null) { error = "the grant ended before the folder lookup" + late0; return 4; }
+        string finalDir;
+        // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, BACKUP_SEMANTICS (a folder opens), links on the way FOLLOWED: the folder the name really lands in
+        SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
+        if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot open the folder of '" + path + "'").Message; return 3; }
+        try { finalDir = FinalPath(d, dir); } catch (Exception e) { error = e.Message; return 3; } finally { d.Dispose(); }
+        string target = Path.Combine(finalDir, leaf);
+        int rc = PinCheckedBy(target, specKeys, notAfterQpc, notAfterUtcTicks, out pin, out error);
+        if (rc == 0) { pinnedPath = target; }
+        return rc;
     }
     // writes text (UTF-8, no BOM) at the end of a stream OpenChecked returned; 0 written, 3 FAILED (error). The caller disposes the stream.
     public static int WriteOpen(FileStream fs, string text, out string error) {
@@ -332,8 +430,15 @@ public static class VenueLegSpecNative {
     // under it is identified. 0 OK, 1 FAILED (error: a name that exists but cannot be opened, a listing denied), 2 TIMEOUT.
     public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
                                     out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
-        specKeys = null; outPaths = null; outKeys = null; error = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        bool deadlineCut;
+        return CollectWithinCut(specs, files, topDirs, topPatterns, deepDirs, timeoutMs, notAfterTicks, out specKeys, out outPaths, out outKeys, out error, out deadlineCut);
+    }
+    // r9 (pass 14 A1 class, the chain's output-census sibling): as ReadWithinCut, a TIMEOUT says whether the absolute end was what ended it
+    public static int CollectWithinCut(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
+                                       out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error, out bool deadlineCut) {
+        specKeys = null; outPaths = null; outKeys = null; error = null; deadlineCut = false;
+        bool pastAtEntry = Past(notAfterTicks);
+        if (timeoutMs <= 0 || pastAtEntry) { deadlineCut = pastAtEntry; return 2; }
         // r2 adversary A4 / pass 2 A5, A6: the same entry-fixed bound as ReadWithin (monotonic cap + absolute end); the worker checks it before EVERY metadata call, listing step
         // and identity read and after the pass, so it starts no new filesystem work after its bound and hands back no answer that came after it. r2 adversary A11: an omitted list
         // is an empty one.
@@ -364,9 +469,9 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!cutoff.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (cutoff.Over()) { return 2; }
+        try { if (!cutoff.WaitFor(t)) { deadlineCut = cutoff.WallCut; return 2; } }
+        catch (AggregateException e) { if (cutoff.Over() || e.InnerException is TimeoutException) { deadlineCut = cutoff.WallCut; return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (cutoff.Over()) { deadlineCut = cutoff.WallCut; return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
@@ -411,10 +516,11 @@ function Read-VenueLegSpecBytesWithin {
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
-    $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    $id = $null; $dc = $false
+    $rc = [VenueLegSpecNative]::ReadWithinCut($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id, [ref]$dc)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
-    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
+    # deadlineCut (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9): a TIMEOUT the -NotAfterUtc end gave, as the native read saw it (never re-read from the wall clock afterwards)
+    [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; deadlineCut = [bool]($rc -eq 2 -and $dc) }
 }
 
 function Get-VenueLegSpecSha256 {
@@ -577,10 +683,11 @@ function Get-VenueChainOutputRefusal {
     try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
-    $sk = $null; $op = $null; $ok = $null; $err = $null
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
-        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
-    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
+    $sk = $null; $op = $null; $ok = $null; $err = $null; $dc = $false
+    $rc = [VenueLegSpecNative]::CollectWithinCut([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$dc)
+    # (r9: deadlineCut = the -NotAfterUtc end gave this TIMEOUT, as the native pass saw it; the caller keeps it, never re-reading a wall clock that may have stepped back)
+    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; deadlineCut = [bool]$dc; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
     $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()

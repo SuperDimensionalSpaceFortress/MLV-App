@@ -23,6 +23,7 @@ import os
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -658,14 +659,23 @@ class VenueChainRunnerTests(unittest.TestCase):
         log = rd / "chain.log"
         relink.write_text(
             f"$m = '{self.case / 'relinked.txt'}'\n"
-            f"if (-not (Test-Path -LiteralPath $m)) {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' | Out-Null; [IO.File]::WriteAllText($m, '1') }}\n"
+            f"if (-not (Test-Path -LiteralPath $m)) {{ $o = try {{ [IO.File]::Delete('{log}'); New-Item -ItemType HardLink -Path '{log}' -Target '{spec}' -ErrorAction Stop | Out-Null; 'LINKED' }} catch {{ 'BLOCKED ' + $_.Exception.Message }}; [IO.File]::WriteAllText($m, $o) }}\n"
             f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
         r = self.run_chain(rd, [spec], "-NoSupplementary", quiet=relink)
-        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never relinked chain.log")
+        self.assertTrue((self.case / "relinked.txt").exists(), "the fixture never tried to relink chain.log")
         self.assertEqual(spec.read_bytes(), before, "a chain-log append wrote into the judged spec through a link made after the guard\n" + r.stdout + r.stderr)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
         self.assertIn("CHAIN_RESULT=", r.stdout)
+        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (hosted CI on c799638d): -ChainLog is PINNED for the whole run now (Lock-TranscriptName: held without delete sharing), so the
+        # relink after the guard cannot happen at all: the name cannot be deleted or replaced. Either way the spec is untouched; when the relink did land (no pin: a non-Windows
+        # host) the identity-checked writer refuses it on the handle (LEG_SPEC_IS_CHAIN_OUTPUT), and when the pin held it the log is the chain's own and carries CHAIN_RESULT.
+        outcome = (self.case / "relinked.txt").read_text(encoding="utf-8")
+        if outcome.startswith("LINKED"):
+            self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+        else:
+            self.assertTrue(outcome.startswith("BLOCKED"), outcome)
+            self.assertEqual(os.stat(spec).st_nlink, 1, "the spec gained a hard link: chain.log was relinked under the pin")
+            self.assertIn("CHAIN_RESULT=", log.read_text(encoding="utf-8"), "the pinned chain log is the chain's own and ends with CHAIN_RESULT")
 
     # ---------------------------------------------------------------- r6 (Grok G4: base-parity regressions A9, A10)
     def test_r6_g4_a9_an_existing_chainlog_is_appended_in_its_own_encoding(self) -> None:
@@ -735,6 +745,753 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertFalse(self.claim_path.exists(), "a claim was left behind")
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
+
+    def test_r10_p16_a4_a_census_that_throws_after_a_decided_refusal_keeps_the_typed_stop(self) -> None:
+        """r10 (adversary pass 16 A4 on 68fb6418, sibling :1101): with a transcript refusal decided (a directory at a probe transcript name), the output census built its
+        inputs from -ClaimDir, and one on a PowerShell drive that does not exist THREW (DriveNotFound) past a catch that took only OperationCanceledException: no typed
+        stop, no CHAIN_RESULT. CHAIN_START made the same lookup. The decided TRANSCRIPT_PATH_REFUSED stop (exit 2), its LEG line and CHAIN_RESULT now stand, on stdout.
+        Control: with no refusal decided, the same -ClaimDir still ends the run as before (no leg, no CHAIN_RESULT claiming a refusal)."""
+        def args_with_claimdir(rd: Path) -> list[str]:
+            a = self.chain_args(rd, [self.specs[0]], "-NoSupplementary")
+            a[a.index("-ClaimDir") + 1] = "NoSuchVenueDrive:\\claims"
+            return a
+        rd = self.case / "r10-p16-a4"
+        (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+        r = subprocess.run(args_with_claimdir(rd), capture_output=True, text=True, timeout=300, env=self.env())
+        self.assert_transcript_refused(r, rd, "quiet-01-fx-a-spec-pre-claim.out.txt", 1)
+        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+        rc = self.case / "r10-p16-a4-control"
+        rc.mkdir(parents=True)
+        c = subprocess.run(args_with_claimdir(rc), capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertNotEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertNotIn("TRANSCRIPT_PATH_REFUSED", c.stdout, c.stdout + c.stderr)
+        self.assertEqual(self.leg_calls(), [], c.stdout + c.stderr)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10)
+    def assert_transcript_refused(self, r: subprocess.CompletedProcess, rd: Path, leaf: str, legs: int, kind: str = "directory") -> dict:
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("could not be written", r.stdout + r.stderr, "an unhandled throw, not the typed refusal")
+        res = chain_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["failed"], res["notRun"]), (2, "TRANSCRIPT_PATH_REFUSED", 0, 0, legs), res)
+        self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "TRANSCRIPT_PATH_REFUSED")] * legs, res)
+        self.assertTrue(all(leaf in l["reason"] and f"kind={kind}" in l["reason"] for l in res["legs"]), res)
+        # the CHAIN_STOP event and the LEG line both name the path (r1 adversary A15: the run-time stop too)
+        for tag in ("CHAIN_STOP", r"LEG \S+ NOT_RUN"):
+            self.assertTrue(any(re.search(tag + r" TRANSCRIPT_PATH_REFUSED path=.*" + re.escape(leaf) + f" kind={kind}", l) for l in r.stdout.splitlines()), r.stdout)
+        if kind == "directory":
+            self.assertTrue((rd / leaf).is_dir(), "the squatting directory was touched")
+        self.assertEqual(self.leg_calls(), [], "a leg child launched")
+        return res
+
+    def test_tdr1_a_transcript_name_that_is_a_directory_is_refused_before_any_probe_with_a_chain_result(self) -> None:
+        """PR #1000 pass-7 A10: an empty DIRECTORY at a transcript name passed the census (a matching directory is walked and cleared) and opening it then threw: no verdict,
+        no CHAIN_RESULT. Every transcript name the chain opens (both probe phases and the leg's own, of every planned leg) is judged before any probe, claim or leg: a name that
+        is anything but absent or a regular file is one typed TRANSCRIPT_PATH_REFUSED, every leg NOT_RUN, exit 2, and the CHAIN_RESULT line."""
+        for leaf in ("quiet-01-fx-a-spec-pre-claim.out.txt", "quiet-01-fx-a-spec-under-claim.out.txt", "leg-01-fx-a-spec.out.txt", "quiet-02-fx-b-spec-pre-claim.out.txt",
+                     "leg-02-fx-b-spec.out.txt", "gate.log"):   # (r1 adversary A1: gate.log, appended to by name by every probe, is the same class)
+            with self.subTest(leaf):
+                self.setUp()
+                rd = self.case / "lane-tdr1"
+                (rd / leaf).mkdir(parents=True)
+                r = self.run_chain(rd, self.specs[:2], "-NoSupplementary")
+                self.assert_transcript_refused(r, rd, leaf, 2)
+                self.assertEqual(self.quiet_calls(), [], "a quiet probe started before the transcript names were judged\n" + r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "a claim was left behind")
+                self.assertTrue(chain_result("\n".join(self.chain_log(rd))), "the chain log carries no CHAIN_RESULT")
+
+    def test_tdr1_sibling_a_chainlog_that_is_a_directory_is_the_same_typed_refusal_on_stdout(self) -> None:
+        """The sibling -ChainLog (default <RunDir>\\chain.log): a directory there threw at CHAIN_START's own append, exit 1 and no CHAIN_RESULT anywhere. It is the same refusal
+        before any probe, and the lines and CHAIN_RESULT go to stdout only."""
+        with self.subTest("directory"):
+            rd = self.case / "lane-tdr1-chainlog"
+            (rd / "chain.log").mkdir(parents=True)
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            self.assert_transcript_refused(r, rd, "chain.log", 1)
+            self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+            self.assertFalse(self.claim_path.exists())
+            self.assertEqual(list((rd / "chain.log").iterdir()), [], "something was written inside the squatting directory")
+        with self.subTest("directory-with-a-malformed-rate-table-log"):
+            # r1 adversary A6: -PreferQuietWindows read the gate logs before the refusal was published, and a malformed one (month 13) threw: no CHAIN_RESULT
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-rate"
+            (rd / "chain.log").mkdir(parents=True)
+            prior = self.case / "prior.log"
+            prior.write_text("PROBE venue-quiet-probe-20261317T120000000Z bachelor samples=5 mean=5% state=QUIET\n", encoding="utf-8")
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(prior))
+            self.assert_transcript_refused(r, rd, "chain.log", 1)
+        with self.subTest("read-only-chain-log-and-a-transcript-directory"):
+            # r1 pass 2 A3: a regular read-only chain.log is no refusal of its own, but its CHAIN_START append threw before the transcript refusal was published
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-ro"
+            (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+            log = rd / "chain.log"
+            log.write_text("", encoding="utf-8")
+            os.chmod(log, stat.S_IREAD)
+            try:
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            finally:
+                os.chmod(log, stat.S_IREAD | stat.S_IWRITE)
+            self.assert_transcript_refused(r, rd, "quiet-01-fx-a-spec-pre-claim.out.txt", 1)
+        with self.subTest("chain-log-named-like-a-refusal-prefix"):
+            # r1 pass 2 A7: the -ChainLog line was matched by prefix, so -RunDir '<log> kind=lab' with a gate.log directory switched off a valid -ChainLog '<log>'
+            self.setUp()
+            log = self.case / "run"
+            log.write_text("", encoding="utf-8")
+            rd = self.case / "run kind=lab"
+            (rd / "gate.log").mkdir(parents=True)
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-ChainLog", str(log))
+            self.assert_transcript_refused(r, rd, "gate.log", 1)
+            self.assertEqual(chain_result(log.read_text(encoding="utf-8"))["stopReason"], "TRANSCRIPT_PATH_REFUSED", "the valid chain log lost the run record")
+        with self.subTest("link-to-another-file"):
+            # r1 adversary A2: the header's rule is absent or a regular file; a -ChainLog link to a file that is no spec was exempted and appended through
+            self.setUp()
+            rd = self.case / "lane-tdr1-chainlog-link"
+            rd.mkdir(parents=True)
+            operator = rd / "operator.txt"
+            operator.write_text("keep", encoding="utf-8")
+            try:
+                os.symlink(operator, rd / "chain.log")
+            except OSError as e:
+                self.skipTest(f"this host cannot make a file symlink: {e}")
+            r = self.run_chain(rd, self.specs[:1], "-NoSupplementary")
+            self.assert_transcript_refused(r, rd, "chain.log", 1, kind="link")
+            self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the chain log was appended through the link")
+
+    def test_tdr1_a_transcript_directory_made_after_the_preflight_is_a_typed_stop_never_a_throw(self) -> None:
+        """The same class at run time: a directory (or a link, r1 adversary A4) made at the under-claim transcript name AFTER the preflight (here: by the pre-claim probe) is judged
+        before the open and the child, and a directory made at the leg's own transcript name is judged before the leg child (r1 adversary A8). Each is the typed
+        TRANSCRIPT_PATH_REFUSED stop (the claim released, exit 2, CHAIN_STOP, CHAIN_RESULT), never an unhandled throw, a write through the link or a leg that loses its transcript."""
+        cases = (("quiet-01-fx-a-spec-under-claim.out.txt", "directory", "under-claim"), ("quiet-01-fx-a-spec-under-claim.out.txt", "link", "under-claim"),
+                 ("leg-01-fx-a-spec.out.txt", "directory", "leg-launch"))
+        for leaf, kind, phase in cases:
+            with self.subTest(f"{leaf}:{kind}"):
+                self.setUp()
+                rd = self.case / "lane-tdr1-late"
+                rd.mkdir(parents=True)
+                operator = rd / "operator.txt"
+                operator.write_text("keep", encoding="utf-8")
+                make = (f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null" if kind == "directory" else
+                        f"if (-not (Test-Path -LiteralPath '{rd / leaf}')) {{ New-Item -ItemType SymbolicLink -Path '{rd / leaf}' -Target '{operator}' | Out-Null }}")
+                wrap = self.case / "late-dir-quiet.ps1"
+                wrap.write_text(f"{make}\n& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap)
+                if kind == "link" and not (rd / leaf).is_symlink():
+                    self.skipTest("this host cannot make a file symlink")
+                res = self.assert_transcript_refused(r, rd, leaf, 1, kind=kind)
+                self.assertEqual(res["legs"][0].get("phase"), phase, res)
+                self.assertEqual(len(self.quiet_calls()), 1 if phase == "under-claim" else 2, "a probe ran after the name was refused\n" + r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "the claim was not released")
+                self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the open truncated or wrote the link's target")
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 adversary pass 3, adversary-146ca49b.json)
+    def test_tdr2_a1_a_run_time_refusal_survives_a_chain_log_that_fails_at_its_event_line(self) -> None:
+        """r1 pass 3 A1: a run-time transcript refusal (a directory made at the under-claim transcript name after the preflight) set the stop state only AFTER its QUIET event
+        line, so a chain log that could not take that line threw: no CHAIN_STOP, no CHAIN_RESULT. The chain log's failure is injected at exactly that line (and every later one):
+        the typed stop, the claim release and CHAIN_RESULT still land, on stdout."""
+        anchor = "        $w = Write-VenueChainOutput -Path $script:chainLogFs -Text ($line + [Environment]::NewLine) -Append -SpecKeys $script:chainSpecKeys\n"
+        inject = anchor + ("        if ($Message -like 'QUIET leg=*TRANSCRIPT_PATH_REFUSED*') { $script:injectLogFail = $true }\n"
+                           "        if ($script:injectLogFail) { $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held by another process' } }\n")
+        runner = self.mutated_runner(anchor, inject, count=1)
+        rd = self.case / "lane-tdr2-a1"
+        rd.mkdir(parents=True)
+        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
+        wrap = self.case / "late-dir-quiet-a1.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner)
+        res = self.assert_transcript_refused(r, rd, leaf, 1)
+        self.assertEqual(res["legs"][0].get("phase"), "under-claim", res)
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
+    def test_tdr2_a3_a_transcript_directory_the_census_cannot_clear_is_still_the_typed_refusal(self) -> None:
+        """r1 pass 3 A3: the output census ran BEFORE the transcript kind preflight and walks a directory at a transcript name, so a directory it could not clear (here: one
+        holding the leg spec itself) ended in a LEG_SPEC_IS_CHAIN_OUTPUT usage refusal with no CHAIN_RESULT. The kind preflight runs first now: the typed TRANSCRIPT_PATH_REFUSED
+        stop, every leg NOT_RUN, CHAIN_RESULT on stdout, nothing written inside the directory and the spec untouched."""
+        rd = self.case / "lane-tdr2-a3"
+        leaf = "quiet-01-fx-a-spec-pre-claim.out.txt"
+        (rd / leaf).mkdir(parents=True)
+        spec = rd / leaf / self.specs[0].name
+        spec.write_bytes(self.specs[0].read_bytes())
+        before = spec.read_bytes()
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_transcript_refused(r, rd, leaf, 1)
+        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+        self.assertEqual(spec.read_bytes(), before, "the spec was written")
+        self.assertEqual(sorted(p.name for p in (rd / leaf).iterdir()), [spec.name], "something was written inside the transcript directory")
+
+    def test_tdr2_a5_a_plan_the_deadline_ended_reads_no_rate_table_and_keeps_its_chain_result(self) -> None:
+        """r1 pass 3 A5: a plan the deadline already ended (every leg NOT_RUN DEADLINE before any window is chosen) still read the -PreferQuietWindows gate logs, and a malformed
+        one (month 13) threw before CHAIN_START: exit 1, no CHAIN_RESULT. With a -ChainLog that is a directory too, the deadline's record is the fall-through: exit 3, stdout."""
+        for chain_log_dir in (False, True):
+            with self.subTest(chain_log_dir=chain_log_dir):
+                self.setUp()
+                rd = self.case / "lane-tdr2-a5"
+                rd.mkdir(parents=True)
+                if chain_log_dir:
+                    (rd / "chain.log").mkdir()
+                prior = self.case / "prior.log"
+                prior.write_text("PROBE venue-quiet-probe-20261317T120000000Z bachelor samples=5 mean=5% state=QUIET\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(prior), deadline_sec=-60)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [l["verdict"] for l in res["legs"]]), ("DEADLINE", ["DEADLINE"]), res)
+                self.assertEqual((self.quiet_calls(), self.leg_calls()), ([], []))
+
+    def test_tdr2_a2_a_link_put_at_the_leg_transcript_during_the_probe_is_never_written_through(self) -> None:
+        """r1 pass 3 A2: the run-time kind check and the transcript write were two steps, so a name made a link (to an operator file) after the check was written THROUGH: its
+        target truncated. The name is now pinned between the check and the open (the probe's) or the child and the write (the leg's), by Lock-TranscriptName, which opens the
+        name itself and refuses a link there. The link is injected exactly between the check and the next step; the typed stop follows and the operator file keeps its bytes."""
+        for leaf, anchor, phase in (("quiet-01-fx-a-spec-pre-claim.out.txt", "    $why = Get-TranscriptPathRefusal $out\n", "pre-claim"),
+                                    ("leg-01-fx-a-spec.out.txt", "            $legWhy = Get-TranscriptPathRefusal $out\n", "leg-launch")):
+            with self.subTest(phase):
+                self.setUp()
+                rd = self.case / "lane-tdr2-a2"
+                rd.mkdir(parents=True)
+                operator = rd / "operator.txt"
+                operator.write_text("keep", encoding="utf-8")
+                inject = anchor + f"    try {{ New-Item -ItemType SymbolicLink -Path $out -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n"
+                runner = self.mutated_runner(anchor, inject, count=1)
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                if not (rd / leaf).is_symlink():
+                    self.skipTest("this host cannot make a file symlink")
+                self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript was written through the link\n" + r.stdout + r.stderr)
+                res = self.assert_transcript_refused(r, rd, leaf, 1, kind="link")
+                self.assertEqual(res["legs"][0].get("phase"), phase, res)
+
+    def test_tdr2_p4_a1_a_junctioned_run_dir_whose_path_quotes_a_pin_message_runs_normally(self) -> None:
+        """r2 pass 4 A1: a pin that was not taken was classified by matching its message text, which quotes the caller's path, so a -RunDir junction under a folder named
+        '... is a directory' made every regular transcript a false kind=directory refusal. It is classified by the name's own kind now: the run is the base run."""
+        outer = self.case / "operator is a directory"
+        real = self.case / "real-run"
+        outer.mkdir(parents=True)
+        real.mkdir()
+        j = outer / "run"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        r = self.run_chain(j, self.specs[:1], "-NoSupplementary")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"], r.stdout)
+
+    def test_tdr2_p4_a8_a_census_usage_refusal_under_a_transcript_refusal_still_publishes_the_chain_result(self) -> None:
+        """r2 pass 4 A8: with a transcript refusal decided, a usage refusal INSIDE the output census (here a -SheetCopyDir that is only white space) exited with no
+        CHAIN_RESULT. It only keeps the chain log off now: the typed stop and CHAIN_RESULT publish on stdout."""
+        rd = self.case / "lane-tdr2-p4-a8"
+        leaf = "quiet-01-fx-a-spec-pre-claim.out.txt"
+        (rd / leaf).mkdir(parents=True)
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", "-SheetCopyDir", " ")
+        self.assert_transcript_refused(r, rd, leaf, 1)
+
+    def test_tdr2_p5_a5_a_claim_release_that_throws_never_costs_the_typed_under_claim_stop(self) -> None:
+        """r2 pass 5 A5: the under-claim transcript refusal is a typed stop, but the claim release in the leg's finally threw (a claim file it cannot delete), past the stop:
+        exit 1, no CHAIN_RESULT. Under a transcript stop the release is reported on its line (RELEASE_FAILED) and the typed stop and CHAIN_RESULT stand. The throwing release
+        is injected into the copied module."""
+        runner = self.mutated_runner("$legWhy = Get-TranscriptPathRefusal $out", "$legWhy = Get-TranscriptPathRefusal $out", count=1)
+        mod = runner.parent / "VenueChain.psm1"
+        anchor = "    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, anchor + "    throw 'injected: the claim file cannot be deleted'\n"), encoding="utf-8")
+        rd = self.case / "lane-tdr2-p5-a5"
+        rd.mkdir(parents=True)
+        leaf = "quiet-01-fx-a-spec-under-claim.out.txt"
+        wrap = self.case / "late-dir-quiet-p5.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), ("TRANSCRIPT_PATH_REFUSED", "TRANSCRIPT_PATH_REFUSED", "under-claim"), res)
+        self.assertIn("RELEASE_FAILED", r.stdout)
+
+    def test_r7_p11_a4_a_ticket_delete_that_throws_never_costs_the_typed_stop_or_the_chain_result(self) -> None:
+        """r7 (r6 pass 11 A4): under a transcript stop the leg-starting ticket close caught a delete that threw, but Close-LegTicket threw before it forgot the ticket, so the
+        final 'leg-given-up' close retried the same ticket outside any catch and threw past the typed stop: exit 1, no CHAIN_RESULT. The sibling: a ticket KEPT across a
+        GATE_BUSY under the claim, then a pre-claim transcript refusal, reached that unguarded final close with the ticket still held. The ticket is forgotten before its delete
+        now, and the final close is best effort under a transcript stop: exit 2, the typed stop and CHAIN_RESULT stand in both. The throwing delete is injected into the copied
+        module's Remove-VenueTicket (the ticket's DELETE denied)."""
+        runner = self.mutated_runner("$legWhy = Get-TranscriptPathRefusal $out", "$legWhy = Get-TranscriptPathRefusal $out", count=1)
+        mod = runner.parent / "VenueChain.psm1"
+        anchor = "    param([Parameter(Mandatory)]$Ticket)\n    $nonce = [string]$Ticket.nonce\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, anchor + "    throw 'injected: the ticket file cannot be deleted'\n"), encoding="utf-8")
+        cases = (
+            # (name, quiet modes, the leaf made a directory, the quiet call (0-based) whose wrapper makes it, the refusing phase)
+            ("under-claim", "QUIET", "quiet-01-fx-a-spec-under-claim.out.txt", 0, "under-claim"),
+            ("kept-then-pre-claim", "QUIET,BUSY,QUIET", "quiet-01-fx-a-spec-pre-claim.out.txt", 1, "pre-claim"),
+        )
+        for name, modes, leaf, at_call, phase in cases:
+            with self.subTest(name):
+                self.setUp()
+                rd = self.case / f"lane-r7-p11-a4-{name}"
+                rd.mkdir(parents=True)
+                count = rd / "fake-quiet-count.txt"
+                wrap = self.case / f"late-dir-quiet-r7-a4-{name}.ps1"
+                wrap.write_text(
+                    f"$n = $(if (Test-Path -LiteralPath '{count}') {{ [int](Get-Content -LiteralPath '{count}') }} else {{ 0 }})\n"
+                    f"if ($n -eq {at_call}) {{ Remove-Item -LiteralPath '{rd / leaf}' -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null }}\n"
+                    f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", quiet=wrap, runner=runner, env=self.env(FAKE_QUIET_MODES=modes))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                seen = r.stdout + r.stderr + ((rd / "chain.log").read_text(encoding="utf-8") if (rd / "chain.log").exists() else "")   # the events on stdout, stderr and the chain log
+                self.assertIn("TICKET_TAKEN", seen, "the case never held a ticket, so it proves nothing about the ticket's close")
+                if name == "kept-then-pre-claim":
+                    self.assertIn("TICKET_KEPT", seen, "the sibling needs the ticket KEPT across the GATE_BUSY under the claim, then the pre-claim refusal")
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (2, "TRANSCRIPT_PATH_REFUSED", "TRANSCRIPT_PATH_REFUSED", phase), res)
+                self.assertIn("injected: the ticket file cannot be deleted", r.stderr, "the failed close is reported, not silent")
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
+
+    def test_r7_p12_a2_a_deadline_cut_check_keeps_exit_3_and_the_chain_result_when_a_close_throws(self) -> None:
+        """r7 (adversary pass 12 on 220be86e, A2): the r7 A4 guard covered only a TRANSCRIPT_PATH_REFUSED stop. An under-claim transcript check the deadline cut is the typed
+        DEADLINE stop (exit 3), and its leg-starting ticket close, the leg's claim release and the final close still threw past it: exit 1, no CHAIN_RESULT. The cut check is
+        injected (the under-claim probe returns the DEADLINE answer a cut check returns), and so is a ticket delete or a claim release that throws."""
+        probe = "$re = Invoke-QuietProbe $leg.name 'under-claim' 0 -UnderClaim $claim"
+        cut = "$re = [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; reason = 'injected: the transcript check was cut by -DeadlineUtc'; foreignFloor = $false; foreignFloorLine = '' }"
+        throwers = (
+            ("ticket-delete", "    param([Parameter(Mandatory)]$Ticket)\n    $nonce = [string]$Ticket.nonce\n", "    throw 'injected: the ticket file cannot be deleted'\n"),
+            ("claim-release", "    param([Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Nonce, [string]$ClaimDir = '', [ValidateRange(1, 5)][int]$MaxAttempts = 5)\n", "    throw 'injected: the claim file cannot be deleted'\n"),
+        )
+        for name, anchor, throw in throwers:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(probe, cut, count=1)
+                mod = runner.parent / "VenueChain.psm1"
+                mtext = mod.read_text(encoding="utf-8")
+                self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+                mod.write_text(mtext.replace(anchor, anchor + throw), encoding="utf-8")
+                rd = self.case / f"lane-r7-p12-a2-{name}"
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (3, "DEADLINE", "DEADLINE", "under-claim"), res)
+                self.assertIn("injected:", r.stdout + r.stderr, "the failed close or release is reported, not silent")
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
+
+    def test_r8_p13_a1_a_chain_log_that_stops_taking_writes_after_a_deadline_stop_keeps_exit_3_and_the_chain_result(self) -> None:
+        """r8 (adversary pass 13 on 9dd86722, A1; the pass 12 A2 sibling): L and the final CHAIN_RESULT append fell back to stdout only under a transcript refusal, so a chain log
+        that stopped taking writes AFTER a DEADLINE stop was decided (an ordinary reader holding it with FileShare.Read) threw past the typed stop: exit 1, no CHAIN_RESULT.
+        The cut check is injected as in test_r7_p12_a2, and it also arms a marker that makes every later chain-log append fail, as the held log does."""
+        marker = self.case / "chain-log-held.marker"
+        probe = "$re = Invoke-QuietProbe $leg.name 'under-claim' 0 -UnderClaim $claim"
+        cut = ("$re = [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; reason = 'injected: the transcript check was cut by -DeadlineUtc'; foreignFloor = $false; foreignFloorLine = '' }; "
+               f"[IO.File]::WriteAllText('{marker}', 'held')")
+        runner = self.mutated_runner(probe, cut, count=1)
+        mod = runner.parent / "VenueLegSpecPreflight.psm1"
+        anchor = "    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, f"    if ($Append -and (Test-Path -LiteralPath '{marker}')) {{ return [pscustomobject]@{{ state = 'FAILED'; reason = 'injected: the chain log is held by a reader' }} }}\n" + anchor), encoding="utf-8")
+        rd = self.case / "lane-r8-p13-a1"
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+        self.assertEqual(r.returncode, 3, "old: the append failure threw past the DEADLINE stop\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (3, "DEADLINE", "DEADLINE", "under-claim"), res)
+        self.assertIn("injected: the chain log is held by a reader", r.stderr, "the lost chain log is reported, not silent")
+        self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-at-probe phase=under-claim", r.stdout, "the stop record must still reach stdout")
+        self.assertEqual(self.leg_calls(), [], "a leg child launched")
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
+    def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
+        """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
+        caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s
+        (0.5 s steps, so the bound crosses 0 and the 30 s cap), the answer's elapsed time from 0 to 40 s (1 s steps, crossing every bound), the caller's read instant from
+        before to after the deadline, answered or not."""
+        cases = []
+        for room10 in range(-50, 401, 5):
+            room = room10 / 10.0
+            bound = min(30.0, room - 2.0)
+            for elapsed in range(0, 41):
+                for read_lag in (0.0, 1.0, 5.0):
+                    for answered in (True, False):
+                        now_off = elapsed + read_lag   # the caller reads the answer this long after the bound was taken
+                        ok = bound > 0 and answered and elapsed <= bound and now_off < room
+                        want = "OK" if ok else ("DEADLINE" if (bound < 30.0 or now_off >= room) else "TIMEOUT")
+                        cases.append({"bound": bound, "answered": answered, "elapsed": float(elapsed), "nowOff": now_off, "room": room, "want": want})
+        cf = self.case / "kind-sweep.json"
+        cf.write_text(json.dumps(cases), encoding="utf-8")
+        out = pwsh_text(
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptKindAnswerState' }, $true); "
+            "if (-not $f) { throw 'Get-TranscriptKindAnswerState not in the runner' }; . ([scriptblock]::Create($f.Extent.Text)); "
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); "
+            f"$cases = [IO.File]::ReadAllText('{cf}') | ConvertFrom-Json; $bad = 0; $n = 0; "
+            "foreach ($c in $cases) { $n++; $got = Get-TranscriptKindAnswerState ([double]$c.bound) 30.0 ([bool]$c.answered) ([double]$c.elapsed) $t0.AddSeconds([double]$c.nowOff) $t0.AddSeconds([double]$c.room); "
+            "if ($got -cne [string]$c.want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH $($c | ConvertTo-Json -Compress) got=$got\") } } }; "
+            "\"points=$n bad=$bad\"")
+        self.assertIn(f"points={len(cases)} bad=0", out, out)
+        self.assertGreater(len(cases), 20000)
+
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 adversary pass 5, adversary-c2d38568.json A1-A3)
+    def test_tdr3_a1_a_junctioned_run_dir_is_pinned_at_its_final_path_so_a_leaf_link_is_never_written_through(self) -> None:
+        """r2 pass 5 A1: under a junctioned -RunDir the pin refused the link on the way and the leg transcript was admitted UNPINNED, so a leaf replaced by a link (to an
+        operator file) after the check was written THROUGH by name. The pin is taken at the folder's FINAL path now and the transcript is written there: the leaf cannot be
+        replaced while pinned, the run is the base run, and the operator file keeps its bytes. The replacement is injected right after the pin."""
+        probe = self.case / "symlink-probe"
+        try:
+            os.symlink(self.case / "nothing", probe)
+            probe.unlink()
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        real = self.case / "real-run"
+        real.mkdir(parents=True)
+        j = self.case / "run-junction"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        anchor = "            if (-not $legWhy) { $legPin = Lock-TranscriptName $out; $legWhy = $legPin.refusal }\n"
+        inject = anchor + (f"            try {{ Remove-Item -LiteralPath $out -Force -ErrorAction Stop }} catch {{ }}\n"
+                           f"            try {{ New-Item -ItemType SymbolicLink -Path $out -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n")
+        runner = self.mutated_runner(anchor, inject, count=1)
+        r = self.run_chain(j, self.specs[:1], "-NoSupplementary", runner=runner)
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the leg transcript was written through a link at its leaf\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"], r.stdout)
+        t = real / "leg-01-fx-a-spec.out.txt"
+        self.assertFalse(t.is_symlink(), "the leaf was replaced while it was pinned")
+        self.assertTrue(t.is_file() and t.stat().st_size > 0, "the leg transcript was not written at the pinned path")
+
+    def test_tdr3_a3_a_transcript_check_the_deadline_cut_is_the_deadline_stop_never_a_refusal(self) -> None:
+        """r2 pass 5 A3: a kind read or pin cut by -DeadlineUtc became kind=unanswered and the chain reported TRANSCRIPT_PATH_REFUSED (exit 2) instead of the deadline's stop
+        (exit 3). The deadline is moved to just ahead of each check (the startup chain-log pin, the pre-claim probe's check, the leg's check): each is the DEADLINE stop now,
+        every leg NOT_RUN DEADLINE, no leg child, and the claim released."""
+        cases = (("chain-log-pin", "            $script:chainLogPin = Lock-TranscriptName $chainLogFs\n", "            $deadline = [DateTime]::UtcNow.AddMilliseconds(500)\n", None),
+                 ("pre-claim-probe", "    $why = Get-TranscriptPathRefusal $out\n", "    $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n", "deadline-at-probe"),
+                 ("leg-launch", "            $legWhy = Get-TranscriptPathRefusal $out\n", "            $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n", "deadline-at-leg-launch"))
+        for name, anchor, move, reason in cases:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(anchor, move + anchor, count=1)
+                rd = self.case / f"lane-tdr3-a3-{name}"
+                rd.mkdir(parents=True)
+                r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertNotIn("TRANSCRIPT_PATH_REFUSED", r.stdout, r.stdout)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [l["verdict"] for l in res["legs"]]), ("DEADLINE", ["DEADLINE"]), res)
+                if reason:
+                    self.assertEqual(res["legs"][0].get("reason"), reason, res)
+                self.assertEqual(self.leg_calls(), [], "a leg child launched")
+                self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
+    def test_tdr3_a2_timing_sweep_the_sliced_wait_ends_within_one_slice_of_its_grant_or_the_deadline(self) -> None:
+        """r2 pass 5 A2 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the kind and pin waits were ONE WaitOne of a grant sampled before the wait, so a caller descheduled before it,
+        or a forward UTC step during it, waited past the deadline. The sliced wait (Wait-TranscriptAnswer over Get-TranscriptWaitSliceMs, the production loop with its clock and
+        wait as seams) is swept with a fake clock: grant 0.5-5 s, room before the deadline -1 to 8 s, the worker's answer at 0-8 s or never, a caller delay of 0, 0.3 or 6 s
+        before the wait, and no UTC step, +3 s at 0.5 s or +60 s at 2 s. Oracle: the end E is the first instant the grant or the room less its 2 s reserve runs out; an
+        answer before E (with the caller in time) is taken, none after E plus one 50 ms slice is, and the wait never runs more than one slice past E."""
+        sim = self.case / "slice-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptWaitSliceMs', 'Wait-TranscriptAnswer') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if (-not $f) { throw \"$n not in the runner\" }; . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0\n"
+            "foreach ($B in 0.5, 1.0, 3.0, 5.0) { foreach ($R in -1.0, 1.0, 2.5, 4.0, 6.0, 8.0) { foreach ($A in 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 1e9) {\n"
+            "foreach ($D in 0.0, 0.3, 6.0) { foreach ($sj in @(@(1e9, 0.0), @(0.5, 3.0), @(2.0, 60.0))) {\n"
+            "  $S = $sj[0]; $J = $sj[1]; $n++\n"
+            "  $st = @{ m = $D }\n"
+            "  $wall = { param($m) $m + $(if ($m -ge $S) { $J } else { 0.0 }) }.GetNewClosure()\n"
+            "  $waitSb = { param([int]$Ms) $dt = $Ms / 1000.0; if ($A -le $st.m + $dt) { $st.m = [Math]::Max($st.m, $A); return $true }; $st.m += $dt; $false }.GetNewClosure()\n"
+            "  $elSb = { $st.m }.GetNewClosure()\n"
+            "  $nowSb = { $t0.AddSeconds((& $wall $st.m)) }.GetNewClosure()\n"
+            "  $got = Wait-TranscriptAnswer $waitSb $elSb $nowSb $B $t0.AddSeconds($R)\n"
+            "  $E2 = $(if ($R - 2.0 -lt $S) { $R - 2.0 } elseif ($S + $J -ge $R - 2.0) { $S } else { $R - 2.0 - $J })\n"
+            "  $E = [Math]::Max(0.0, [Math]::Min($B, $E2))\n"
+            "  $why = ''\n"
+            "  if ($A -le $E - 0.06 -and $D -lt $E - 0.06 -and -not $got) { $why = 'an answer inside the grant was not taken' }\n"
+            "  if ($got -and $A -gt $E + 0.051) { $why = 'an answer after the end was taken' }\n"
+            "  if ($st.m -gt [Math]::Max($D, $E + 0.05) + 1e-6) { $why = \"the wait ran past the end (returned at $($st.m))\" }\n"
+            "  if ($why) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B R=$R A=$A D=$D S=$S J=$J E=$E got=$got m=$($st.m): $why\") } }\n"
+            "} } } } }\n"
+            "\"points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("points=2160 bad=0", r.stdout, r.stdout + r.stderr)
+
+    def test_tdr3_a2_a_worker_past_its_grant_starts_no_lookup_and_no_pin(self) -> None:
+        """r2 pass 5 A2: the kind worker checked only UTC between lookups and the pin worker had no check of its own before its mutating OPEN_ALWAYS, so a worker started late
+        (or still running after its caller gave up) spent time outside its grant and created the file. Both workers now check the grant by the monotonic clock and the
+        caller's stop flag first: past it, the kind worker reads nothing and the pin worker answers rc 4 and creates nothing. A fresh grant is the control."""
+        d = self.case / "tdr3-worker"
+        d.mkdir(parents=True)
+        (d / "a-dir").mkdir()
+        target = d / "pinned.txt"
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$sb = @{}; foreach ($v in 'transcriptKindScript', 'transcriptPinScript') { $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $v) }, $true); "
+            "if (-not $a) { throw \"$v not in the runner\" }; $sb[$v] = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')) }; "
+            "$freq = [Diagnostics.Stopwatch]::Frequency; $far = [DateTime]::UtcNow.AddHours(1).Ticks; "
+            "$past = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp() - 100 * $freq; bound = 1.0; stop = $false }); "
+            "$stopped = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $true }); "
+            "$fresh = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $false }); "
+            f"$k1 = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a-dir'}')) $far $past).Count; "
+            f"$k2 = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a-dir'}')) $far $fresh).Count; "
+            f"$p1 = (& $sb['transcriptPinScript'] '{target}' $far $past).rc; $e1 = Test-Path -LiteralPath '{target}'; "
+            f"$p2 = (& $sb['transcriptPinScript'] '{target}' $far $stopped).rc; $e2 = Test-Path -LiteralPath '{target}'; "
+            f"$p3 = & $sb['transcriptPinScript'] '{target}' $far $fresh; $e3 = Test-Path -LiteralPath '{target}'; if ($p3.pin) {{ $p3.pin.Dispose() }}; "
+            "\"k1=$k1 k2=$k2 p1=$p1 e1=$e1 p2=$p2 e2=$e2 p3=$($p3.rc) e3=$e3\"")
+        # (r5, pass 8 A3: the fresh grant's answer is its one refusal line plus the '#KIND_READ_COMPLETE' marker; the cut grant prints neither)
+        self.assertEqual(out.splitlines()[-1], "k1=0 k2=2 p1=4 e1=False p2=4 e2=False p3=0 e3=True", out)
+
+    def test_tdr5_p8_a3_a_kind_answer_without_its_completion_marker_is_never_an_empty_ok(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A3): the worker's grant clock (g.t0) and the caller's stopwatch start apart, so a caller suspended between them accepted the EMPTY
+        answer of a worker its grant had already cut (no name read) as OK: no refusal, and the preflight let a directory at gate.log through. The worker now ends a complete read
+        with '#KIND_READ_COMPLETE' and the caller reads an answer without it as unanswered (here the cap's TIMEOUT, which the callers refuse as kind=unanswered). The real
+        worker on an absent name is the control (OK, no line)."""
+        d = self.case / "tdr5-a3"
+        d.mkdir(parents=True)
+        (d / "gate.log").mkdir()
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$transcriptKindScript' }, $true); "
+            "$real = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) }; "
+            f"$cut = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'gate.log'}')) 30.0; "
+            "$transcriptKindScript = $real; "
+            f"$seen = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'gate.log'}')) 30.0; "
+            f"$ok = Get-TranscriptRefusalsWithin ([string[]]@('{d / 'absent.txt'}')) 30.0; "
+            "\"cut=$($cut.state)/$(@($cut.lines).Count) seen=$($seen.state)/$(@($seen.lines) -join '|') ok=$($ok.state)/$(@($ok.lines).Count)\"")
+        last = out.splitlines()[-1]
+        self.assertTrue(last.startswith("cut=TIMEOUT/0 "), "old: cut=OK/0, an unread name passed as checked\n" + out)
+        self.assertIn(f"seen=OK/path={d / 'gate.log'} kind=directory ", last, out)
+        self.assertTrue(last.endswith(" ok=OK/0"), out)
+
+    def test_r9_p14_a1_timing_sweep_a_deadline_cut_stays_the_deadline_after_the_clock_steps_back(self) -> None:
+        """r9 (adversary pass 14 A1 on 1a705406, = pass 11 A6): a wait that ended because the room before -DeadlineUtc (less its 2 s reserve) ran out was classified by
+        reading the wall clock AGAIN; a clock that stepped back in between made it the cap's TIMEOUT, then a kind=unanswered refusal (TRANSCRIPT_PATH_REFUSED, exit 2)
+        instead of DEADLINE (exit 3). TIMING-BOUND-SWEEP: the production wait (Wait-TranscriptAnswer, its clock and wait as seams) and the production classification
+        (Get-TranscriptCutStateAt) are swept with a fake clock: grants 1, 5 and 30 s (cap 30), room 2.5-70 s, no step, or a forward step of +3 s or +60 s at 0, 0.5, 2 or 5 s
+        that is undone (the clock steps BACK) before the caller classifies, and a worker that never answers. Oracle: when the stepped wall clock reaches the room's end
+        (deadline less 2 s) clearly before the grant ends, the answer is DEADLINE; when the grant ends clearly first it is the cap rule (DEADLINE for a grant under the cap
+        or 2 s or less of room left, else TIMEOUT)."""
+        sim = self.case / "r9-cut-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptWaitSliceMs', 'Wait-TranscriptAnswer', 'Get-TranscriptKindAnswerState', 'Get-TranscriptAnswerStateAt', 'Get-TranscriptCutStateAt') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if (-not $f) { \"points=0 bad=missing:$n\"; exit 0 }; . ([scriptblock]::Create($f.Extent.Text)) }\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 10, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0; $dl = 0; $to = 0\n"
+            "foreach ($B in 1.0, 5.0, 30.0) { foreach ($R in 2.5, 3.0, 4.0, 6.0, 10.0, 20.0, 31.0, 40.0, 50.0, 70.0) { foreach ($S in 0.0, 0.5, 2.0, 5.0, 1e9) { foreach ($J in 3.0, 60.0) {\n"
+            "  if ($S -ge 1e9 -and $J -gt 3.0) { continue }\n"
+            "  $n++; $st = @{ m = 0.0 }\n"
+            "  $waitSb = { param([int]$Ms) $st.m += $Ms / 1000.0; $false }.GetNewClosure()\n"
+            "  $elSb = { $st.m }.GetNewClosure()\n"
+            "  $nowSb = { $t0.AddSeconds($st.m + $(if ($st.m -ge $S) { $J } else { 0.0 })) }.GetNewClosure()\n"
+            "  $cut = @{ deadline = $false }\n"
+            "  $got = Wait-TranscriptAnswer $waitSb $elSb $nowSb $B $t0.AddSeconds($R) $cut\n"
+            "  $m = $st.m\n"
+            "  $state = Get-TranscriptCutStateAt $cut.deadline $B 30.0 ([bool]$got) $m $t0.AddSeconds($m) $t0.AddSeconds($R)\n"   # the clock stepped BACK before this read
+            "  $Ew = $(if ($S -ge $R - 2.0) { $R - 2.0 } elseif ($S + $J -ge $R - 2.0) { $S } else { $R - 2.0 - $J }); $Ew = [Math]::Max(0.0, $Ew)\n"
+            "  $exp = ''\n"
+            "  if ($Ew -lt $B - 0.06) { $exp = 'DEADLINE' } elseif ($Ew -gt $B + 0.06) { $exp = $(if ($B -lt 30.0 -or $R - $m -le 2.0) { 'DEADLINE' } else { 'TIMEOUT' }) }\n"
+            "  if ($exp -eq 'DEADLINE') { $dl++ } elseif ($exp) { $to++ }\n"
+            "  if ($exp -and $state -cne $exp) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B R=$R S=$S J=$J Ew=$Ew m=$m got=$got cut=$($cut.deadline) state=$state exp=$exp\") } }\n"
+            "} } } }\n"
+            "\"points=$n bad=$bad deadline=$dl timeout=$to\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\S+) deadline=(\d+) timeout=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", r.stdout + r.stderr)
+        self.assertGreater(int(m.group(1)), 150, r.stdout)
+        # both sides of the bound are exercised: deadline cuts the stepped-back clock would have read as TIMEOUT, and true cap timeouts
+        self.assertGreater(int(m.group(3)), 20, r.stdout)
+        self.assertGreater(int(m.group(4)), 5, r.stdout)
+
+    def test_r9_p14_a1_a_worker_cut_by_the_deadline_says_so_and_the_caller_keeps_it(self) -> None:
+        """r9 (adversary pass 14 A1, siblings :370 :511 :513 and the native pin): the kind worker cut by the deadline printed nothing and the pin worker answered rc 4 with
+        no cause, so the caller judged the cut by ITS wall clock; read after a step back, a full 30 s grant made it the cap's TIMEOUT (kind=unanswered, exit 2). The kind
+        worker now ends a deadline cut with '#KIND_READ_CUT_DEADLINE', the pin worker and the native pin name the deadline, and the callers keep DEADLINE with 10 minutes
+        of room on their own clock. Controls: a grant (monotonic) cut stays the cap's, and the native's monotonic end carries no deadline suffix."""
+        d = self.case / "r9-p14-a1"
+        d.mkdir(parents=True)
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*' -or $x.Name -eq 'Lock-TranscriptName') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$sb = @{}; foreach ($v in 'transcriptKindScript', 'transcriptPinScript') { $a = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq ('$' + $v) }, $true); "
+            "$sb[$v] = [scriptblock]::Create($a.Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}')) }; "
+            "$TranscriptDeadline = 'DEADLINE'; $freq = [Diagnostics.Stopwatch]::Frequency; $past = [DateTime]::UtcNow.AddSeconds(-1).Ticks; $far = [DateTime]::UtcNow.AddHours(1).Ticks; "
+            "$fresh = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 30.0; stop = $false }); "
+            "$spent = [hashtable]::Synchronized(@{ t0 = [Diagnostics.Stopwatch]::GetTimestamp() - 100 * $freq; bound = 1.0; stop = $false }); "
+            f"$kw = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a.txt'}')) $past $fresh) -join '|'; "
+            f"$kg = @(& $sb['transcriptKindScript'] ([string[]]@('{d / 'a.txt'}')) $far $spent).Count; "
+            f"$pw = (& $sb['transcriptPinScript'] '{d / 'p.txt'}' $past $fresh).cause; "
+            f"$pg = (& $sb['transcriptPinScript'] '{d / 'p.txt'}' $far $spent).cause; "
+            "$h = $null; $pp = $null; $e1 = $null; $e2 = $null; "
+            f"$n1 = [VenueLegSpecNative]::PinFinalBy('{d / 'n.txt'}', [string[]]@(), [long]::MaxValue, $past, [ref]$h, [ref]$pp, [ref]$e1); "
+            f"$n2 = [VenueLegSpecNative]::PinFinalBy('{d / 'n.txt'}', [string[]]@(), [long]0, [long]::MaxValue, [ref]$h, [ref]$pp, [ref]$e2); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$kc = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            f"$kr = Get-TranscriptPathRefusal '{d / 'a.txt'}'; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin (deadline)'; pin = $null; path = $null; cause = 'deadline' } }; "
+            f"$pc = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null; cause = 'grant' } }; "
+            f"$pgc = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "\"kw=$kw kg=$kg pw=$pw pg=$pg n1=${n1}:$($e1.EndsWith(' (deadline)')) n2=${n2}:$($e2.EndsWith(' (deadline)')) kc=$kc kr=$kr pc=$pc pgc=$($pgc -like '*kind=unanswered*')\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "kw=#KIND_READ_CUT_DEADLINE kg=0 pw=deadline pg=grant n1=4:True n2=4:False kc=DEADLINE kr=DEADLINE pc=DEADLINE pgc=True",
+                         "old: kw= (nothing), pw= (no cause), kc=TIMEOUT, kr=...kind=unanswered, pc=...kind=unanswered\n" + out)
+        self.assertFalse((d / "n.txt").exists(), "a pin past its grant created the name")
+
+    def test_r10_p16_a1_an_answer_judged_late_is_read_before_its_cause_is_judged(self) -> None:
+        """r10 (adversary pass 16 A1 on 68fb6418, = pass 15 A2; siblings :460 :474 :529): the kind reader judged an ANSWERED worker non-OK (its own clock read late, or a
+        forward step undone) and disposed it BEFORE reading the answer, so a worker's '#KIND_READ_CUT_DEADLINE' was dropped and the full 30 s grant made it the cap's
+        TIMEOUT (kind=unanswered, exit 2 instead of 3). And a worker that completed while its caller was descheduled past the grant (the wait loop's last slice computed 0
+        before it looked again) was abandoned unread, the kind reader's and the pin's alike (a completed rc 4 cause=deadline pin was kind=unanswered). Both now read the
+        worker first (EndInvoke, or IsCompleted on a wait that ran out) and keep the cause it names. Controls: a late answer with no deadline cause stays the cap's
+        (TIMEOUT / kind=unanswered), and a late rc 0 pin is released and refused as late, never admitted."""
+        d = self.case / "r10-p16-a1"
+        d.mkdir(parents=True)
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "foreach ($f in $ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and ($x.Name -like 'Get-Transcript*' -or $x.Name -like 'Wait-Transcript*' -or $x.Name -eq 'Lock-TranscriptName') }, $true)) { . ([scriptblock]::Create($f.Extent.Text)) }; "
+            "$TranscriptDeadline = 'DEADLINE'; $deadline = [DateTime]::UtcNow.AddMinutes(10); "
+            # (1) answered, judged non-OK by a clock read late (a step undone): the seam reads TIMEOUT unless the cause was SEEN
+            "function Get-TranscriptCutStateNow([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) { if ($DeadlineSeen) { 'DEADLINE' } else { 'TIMEOUT' } }; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$a1 = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_COMPLETE' }; "
+            f"$a1c = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            # (2) completed while the caller was descheduled: the wait reports no answer after the worker finished; the real clock rule (10 min of room, full grant) reads TIMEOUT
+            f"foreach ($f in $ast.FindAll({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptCutStateNow' }}, $true)) {{ . ([scriptblock]::Create($f.Extent.Text)) }}; "
+            "function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec, [hashtable]$Cut = $null) { [void]$Handle.AsyncWaitHandle.WaitOne(20000); $false }; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_CUT_DEADLINE' }; "
+            f"$a2 = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptKindScript = { param([string[]]$Paths, [long]$NotAfterTicks, [hashtable]$G) '#KIND_READ_COMPLETE' }; "
+            f"$a2c = (Get-TranscriptRefusalsWithin ([string[]]@('{d / 'a.txt'}')) 30.0).state; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin (deadline)'; pin = $null; path = $null; cause = 'deadline' } }; "
+            f"$p2 = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 4; reason = 'the grant ended before the pin'; pin = $null; path = $null; cause = 'grant' } }; "
+            f"$p2c = (Lock-TranscriptName '{d / 'b.txt'}').refusal; "
+            "$transcriptPinScript = { param([string]$P, [long]$NotAfterTicks, [hashtable]$G) [pscustomobject]@{ rc = 0; reason = ''; pin = [IO.File]::Open($P, 'OpenOrCreate', 'ReadWrite', 'None'); path = $P; cause = '' } }; "
+            f"$p0 = Lock-TranscriptName '{d / 'c.txt'}'; $p0closed = try {{ [IO.File]::Open('{d / 'c.txt'}', 'Open', 'ReadWrite', 'None').Dispose(); $true }} catch {{ $false }}; "
+            "\"a1=$a1 a1c=$a1c a2=$a2 a2c=$a2c p2=$p2 p2c=$($p2c -like '*kind=unanswered*') p0=$($p0.refusal -like '*kind=unanswered*'):$($null -eq $p0.pin):$p0closed\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "a1=DEADLINE a1c=TIMEOUT a2=DEADLINE a2c=TIMEOUT p2=DEADLINE p2c=True p0=True:True:True",
+                         "old: a1=TIMEOUT (disposed unread), a2=TIMEOUT and p2=...kind=unanswered (abandoned unread)\n" + out)
+
+    def test_r10_p16_a1_timing_sweep_the_worker_completion_instant_never_loses_its_cause(self) -> None:
+        """r10 (adversary pass 16 A1, TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): Get-TranscriptRefusalsWithin swept over every timing outcome of its wait, with the wait and the
+        clock as seams (no real sleep decides a point). Inputs: the instant the worker completes relative to the wait's end (within a slice = answered; after the last slice
+        but before the caller looks = completed unanswered; after the caller looked = still running), its answer ('#KIND_READ_COMPLETE', '#KIND_READ_CUT_DEADLINE', or
+        no marker), whether the wait itself ended on the deadline's room ($Cut.deadline), and what the caller's clock then reads (OK, TIMEOUT or DEADLINE; never OK for an
+        unanswered wait). Oracle: a cut SEEN (by the wait, or named by a completed worker) is DEADLINE; a still-running worker is the caller's reading; a completed late or
+        non-OK answer is the caller's reading; an answered OK is OK only with the completion marker, else the unanswered reading (TIMEOUT here)."""
+        sim = self.case / "r10-a1-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptRefusalsWithin' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+            # r11 (pass 18 A3): the abandoned branch reads the worker's own cause through Get-TranscriptAbandonedState (pure; a worker whose $G.cut is empty keeps the caller's reading)
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptAbandonedState' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); $n = 0; $bad = 0; $dl = 0\n"
+            "function Get-VenueLegSpecReadBoundSec { param($DeadlineUtc, $CapSec) 30.0 }\n"
+            "foreach ($timing in 'answered', 'completed-late', 'running') { foreach ($ans in 'COMPLETE', 'CUT', 'NONE') { foreach ($wcd in $false, $true) { foreach ($clock in 'OK', 'TIMEOUT', 'DEADLINE') {\n"
+            "  if ($timing -cne 'answered' -and $clock -ceq 'OK') { continue }\n"
+            "  $n++; $script:cfg = @{ timing = $timing; wcd = $wcd; clock = $clock }\n"
+            "  $line = @{ COMPLETE = '#KIND_READ_COMPLETE'; CUT = '#KIND_READ_CUT_DEADLINE'; NONE = 'path=x kind=directory' }[$ans]\n"
+            "  $script:transcriptKindScript = $(if ($timing -ceq 'running') { [scriptblock]::Create('param($Paths, $NotAfterTicks, $G) Start-Sleep -Seconds 30') } else { [scriptblock]::Create(\"param(`$Paths, `$NotAfterTicks, `$G) '$line'\") })\n"
+            "  function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec, [hashtable]$Cut = $null) {\n"
+            "    if ($script:cfg.timing -cne 'running') { [void]$Handle.AsyncWaitHandle.WaitOne(20000) }\n"
+            "    if ($script:cfg.wcd) { $Cut.deadline = $true }; $script:cfg.timing -ceq 'answered' }\n"
+            "  function Get-TranscriptCutStateNow([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) {\n"
+            "    if ($DeadlineSeen) { 'DEADLINE' } elseif (-not $Answered -and $script:cfg.clock -ceq 'OK') { 'TIMEOUT' } else { $script:cfg.clock } }\n"
+            "  $got = (Get-TranscriptRefusalsWithin ([string[]]@('x')) 30.0).state\n"
+            "  $exp = $(if ($wcd -or ($timing -cne 'running' -and $ans -ceq 'CUT')) { 'DEADLINE' } elseif ($timing -ceq 'running' -or $clock -cne 'OK') { $clock } elseif ($ans -ceq 'COMPLETE') { 'OK' } else { 'TIMEOUT' })\n"
+            "  if ($exp -ceq 'DEADLINE') { $dl++ }\n"
+            "  if ($got -cne $exp) { $bad++; if ($bad -le 6) { [Console]::Out.WriteLine(\"MISMATCH timing=$timing ans=$ans wcd=$wcd clock=$clock got=$got exp=$exp\") } }\n"
+            "} } } }\n"
+            "\"points=$n bad=$bad deadline=$dl\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\S+) deadline=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", r.stdout + r.stderr)
+        self.assertEqual(int(m.group(1)), 42, r.stdout)
+        self.assertGreater(int(m.group(3)), 20, r.stdout)
+
+    def test_r9_p14_a1_class_the_native_spec_read_and_census_name_a_deadline_cut(self) -> None:
+        """r9 (pass 14 A1 class, sibling sweep): the planning spec read (Read-PlanSpec), the supplementary re-read and the output census all ran on the native Bound with
+        -NotAfterUtc, whose TIMEOUT did not say which end ended it, so each caller judged the cut by reading the wall clock AGAIN: after a step back a full-cap read was the
+        usage refusal SPEC_READ_TIMEOUT (exit 2, or the supplementary SPEC_READ_TIMEOUT skip) instead of the deadline's fall-through (exit 3, DEADLINE_NEAR). The native read
+        and census now answer deadlineCut from the reading that cut them, and Read-PlanSpec keeps it with 10 minutes of room on its own clock. Controls: a cut by the
+        monotonic bound alone is not the deadline's, and a cap TIMEOUT stays SPEC_READ_TIMEOUT."""
+        d = self.case / "r9-class"
+        d.mkdir(parents=True)
+        spec = d / "spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        out = pwsh_text(
+            f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            "$past = [DateTime]::UtcNow.AddSeconds(-1); $soon = [DateTime]::UtcNow.AddMilliseconds(400); $far = [DateTime]::UtcNow.AddHours(1); "
+            f"$r1 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $past; "
+            f"$r2 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -DelayMs 3000 -NotAfterUtc $soon; "
+            f"$r3 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0.3 -DelayMs 3000 -NotAfterUtc $far; "
+            f"$r4 = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc $far; "
+            f"$c1 = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 30 -NotAfterUtc $past; "
+            f"$c2 = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -BoundSec 0 -NotAfterUtc $far; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Read-PlanSpec' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); $specReadCapSec = 120.0; $planDeadlineHit = $false; $TestSpecReadDelaySec = 0.0; "
+            "function Read-VenueLegSpecBytesWithin { [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null; identity = ''; deadlineCut = $script:cutNow } }; "
+            f"$script:cutNow = $true; $p1 = (Read-PlanSpec '{spec}').state; $script:cutNow = $false; $p2 = (Read-PlanSpec '{spec}').state; "
+            "\"r1=$($r1.state):$($r1.deadlineCut) r2=$($r2.state):$($r2.deadlineCut) r3=$($r3.state):$($r3.deadlineCut) r4=$($r4.state):$($r4.deadlineCut) "
+            "c1=$($c1.state):$($c1.deadlineCut) c2=$($c2.state):$($c2.deadlineCut) p1=$p1 p2=$p2\"")
+        last = out.splitlines()[-1]
+        self.assertEqual(last, "r1=TIMEOUT:True r2=TIMEOUT:True r3=TIMEOUT:False r4=OK:False c1=TIMEOUT:True c2=TIMEOUT:False p1=DEADLINE p2=TIMEOUT",
+                         "old: no deadlineCut on any answer (r1=TIMEOUT: ...), and p1=TIMEOUT (the usage refusal SPEC_READ_TIMEOUT)\n" + out)
+        # the supplementary re-read keeps a deadline cut as DEADLINE_NEAR under its full 30 s grant (static: its one TIMEOUT branch reads deadlineCut)
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertIn("if ($sBound -lt 30.0 -or [bool]$sRead.deadlineCut) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'", text)
+        self.assertIn("if ($gBound -lt 30.0 -or [bool]$og.deadlineCut -or", text)
+
+    def test_r9_p15_a1_property_the_canonical_word_is_the_one_validateset_matched(self) -> None:
+        """r9 (adversary pass 15 A1, blocker): ValidateSet admits a spelling by the invariant culture's ignore-case compare, which IGNORES U+00AD (soft hyphen) and similar
+        characters, while the r8 canonicalization compared ordinally: 'ultra-<U+00AD>magnus' ran as bachelor, 'Conti<U+00AD>nue' as Stop, and the baseline's
+        'ba<U+00AD>chelor' as ultra-magnus. Differential property test against an exact oracle, PowerShell's OWN ValidateSet: for generated spellings (every case
+        variant pattern plus U+00AD or U+200B inserted at every position) that a one-member ValidateSet admits, the runner's and the baseline's canonicalization lines
+        must yield that member."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        base = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        lines = [l for l in chain.splitlines() if l.startswith("$OnUnknown = $(if (") or l.startswith("$Venue = $(if (")]
+        blines = [l for l in base.splitlines() if l.startswith("$Venue = $(if (")]
+        self.assertEqual((len(lines), len(blines)), (2, 1), "canonicalization lines moved")
+        sim = self.case / "p15a1.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            "function Test-Member([string]$Word, [string]$Member) { $sb = [scriptblock]::Create(\"param([ValidateSet('$Member')][string]`$X) `$true\"); try { [bool](& $sb -X $Word) } catch { $false } }\n"
+            "function Get-Spellings([string]$W) {\n"
+            "  $out = [Collections.Generic.List[string]]::new(); $out.Add($W); $out.Add($W.ToUpperInvariant()); $out.Add(($W.ToCharArray() | ForEach-Object -Begin { $i = 0 } -Process { $i++; if ($i % 2) { [string]$_ } else { ([string]$_).ToUpperInvariant() } }) -join '')\n"
+            "  foreach ($ch in [char]0x00AD, [char]0x200B) { for ($k = 0; $k -le $W.Length; $k++) { $out.Add($W.Insert($k, [string]$ch)) } }\n"
+            "  $out }\n"
+            "$n = 0; $bad = 0\n"
+            "foreach ($case in @(@('ultra-magnus', 'bachelor', 'chain'), @('bachelor', 'ultra-magnus', 'chain'), @('bachelor', 'ultra-magnus', 'base'), @('ultra-magnus', 'bachelor', 'base'), @('Continue', 'Stop', 'unk'), @('Stop', 'Continue', 'unk'))) {\n"
+            "  foreach ($s in (Get-Spellings $case[0])) {\n"
+            "    $want = $(if (Test-Member $s $case[0]) { $case[0] } elseif (Test-Member $s $case[1]) { $case[1] } else { '' }); if (-not $want) { continue }\n"
+            "    $n++; $Venue = $s; $OnUnknown = $s\n"
+            "    if ($case[2] -eq 'unk') { " + lines[0] + " ; $got = $OnUnknown } elseif ($case[2] -eq 'chain') { " + lines[1] + " ; $got = $Venue } else { " + blines[0] + " ; $got = $Venue }\n"
+            "    if ($got -cne $want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH kind=$($case[2]) input=$([string]::Join(',', ($s.ToCharArray() | ForEach-Object { '{0:X4}' -f [int]$_ }))) got=$got want=$want\") } }\n"
+            "  } }\n"
+            "\"points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", "old (ordinal): 'ultra-<U+00AD>magnus' -> bachelor\n" + r.stdout)
+        self.assertGreater(int(m.group(1)), 100, r.stdout)
 
     def test_r6_pass8_a1_a_reader_holding_the_probe_transcript_never_loses_the_verdict(self) -> None:
         """adversary pass 8 A1 (introduced in r6 cf407b75): the transcript was opened before the probe, CLOSED, and opened again after it, so a reader that opened it with
@@ -1228,6 +1985,137 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         self.assertLess(text.index("string link = LinkOnTheWay(path);"), text.index("string fin = FinalPath(h, path);"), "the walk runs before the case-blind comparison")
 
+    def test_tdr4_a_pin_refused_for_a_link_on_the_way_creates_no_file_behind_the_link(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4 (r3 OPEN, probe_junction_pin.py): PinChecked opened the name with OPEN_ALWAYS and only THEN checked the way to it, so a
+        name refused for a junction on the way (Lock-VenueChainOutputName for gate.log under a junctioned -RunDir) had already CREATED an empty file in the folder the
+        junction points at. The way is now checked before the open: a junction on the way, and a folder whose final path is not its spelling (a substituted drive), are
+        refused with no file created. A plain name is still created and PINNED."""
+        base = self.case / "tdr4-way"
+        real = base / "real"
+        (real / "sub").mkdir(parents=True)
+        j = base / "j"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = (f"$a = Lock-VenueChainOutputName -Path '{j / 'sub' / 'gate.log'}'; if ($a.pin) {{ $a.pin.Dispose() }}; "
+                f"$ax = Test-Path -LiteralPath '{real / 'sub' / 'gate.log'}'; "
+                f"$b = Lock-VenueChainOutputName -Path '{real / 'sub' / 'plain.log'}'; if ($b.pin) {{ $b.pin.Dispose() }}; "
+                f"$bx = Test-Path -LiteralPath '{real / 'sub' / 'plain.log'}'; "
+                "ConvertTo-Json -Compress -InputObject @([string]$a.state, [string]$a.reason, $ax, [string]$b.state, $bx)")
+        got = self.preflight(body)
+        self.assertEqual(got[0], "REFUSED", got)
+        self.assertIn("reached through a link", got[1])
+        self.assertFalse(got[2], "a refused pin left a created file behind the junction")
+        self.assertEqual(got[3:], ["PINNED", True])
+        # a substituted drive has no reparse point of its own: the folder's final path differs from its spelling, and that is refused before the open too
+        free = next((f"{c}:" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\")), None)
+        if free is None:
+            self.skipTest("no free drive letter for subst")
+        sub = subprocess.run(["subst", free, str(real)], capture_output=True, text=True, timeout=60)
+        if sub.returncode != 0:
+            self.skipTest("subst unavailable: " + sub.stdout + sub.stderr)
+        try:
+            body = (f"$c = Lock-VenueChainOutputName -Path '{free}\\sub\\subst.log'; if ($c.pin) {{ $c.pin.Dispose() }}; "
+                    f"$cx = Test-Path -LiteralPath '{real / 'sub' / 'subst.log'}'; "
+                    "ConvertTo-Json -Compress -InputObject @([string]$c.state, [string]$c.reason, $cx)")
+            got = self.preflight(body)
+        finally:
+            subprocess.run(["subst", free, "/D"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(got[0], "REFUSED", got)
+        self.assertIn("reached through a link", got[1])
+        self.assertFalse(got[2], "a refused pin left a created file behind the substituted drive")
+
+    def test_tdr4_p6_a1_the_way_is_held_before_it_is_checked_and_across_the_create(self) -> None:
+        """adversary r4 pass 6 A1 (major, on the r4 fix): the way was checked and then the name opened BY NAME, two steps, so an ancestor renamed and replaced by a junction
+        between them sent the OPEN_ALWAYS elsewhere. HoldWay now holds the name's folder before it checks the way, and PinCheckedBy keeps that hold across its create. While it is
+        held, neither the folder nor its parent can be renamed (so no junction can take an ancestor's place); disposed, they can. A junction on the way is refused with nothing held."""
+        base = self.case / "tdr4-hold"
+        real = base / "real"
+        (real / "sub").mkdir(parents=True)
+        j = base / "j"
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        body = ("$h = $null; $e = $null; "
+                f"$rc = [VenueLegSpecNative]::HoldWay('{real / 'sub' / 'x.log'}', [ref]$h, [ref]$e); "
+                f"$p = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                f"$g = try {{ [IO.Directory]::Move('{real}', '{base / 'real-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                "if ($h) { $h.Dispose() }; "
+                f"$after = try {{ [IO.Directory]::Move('{real / 'sub'}', '{real / 'sub-moved'}'); 'moved' }} catch {{ 'held' }}; "
+                "$h2 = $null; $e2 = $null; "
+                f"$rc2 = [VenueLegSpecNative]::HoldWay('{j / 'sub-moved' / 'y.log'}', [ref]$h2, [ref]$e2); $held2 = [bool]$h2; if ($h2) {{ $h2.Dispose() }}; "
+                "ConvertTo-Json -Compress -InputObject @($rc, $p, $g, $after, $rc2, $held2, [string]$e2)")
+        got = self.preflight(body)
+        self.assertEqual(got[:6], [0, "held", "held", "moved", 1, False], got)
+        self.assertIn("reached through a link", got[6])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        pin = text[text.index("public static int PinCheckedBy("):]
+        self.assertLess(pin.index("HoldWay(path, out hold, out way)"), pin.index("h = CreateFileW(path, 0x81u"), "the way is held before the create")
+        self.assertLess(pin.index("h = CreateFileW(path, 0x81u"), pin.index("finally { hold.Dispose(); }"), "the hold is released only after the create")
+
+    def test_tdr4_p6_a2_a_native_pin_past_its_grant_creates_nothing(self) -> None:
+        """adversary r4 pass 6 A2 (major): the worker checked its grant before PinFinal, but a folder lookup inside PinFinal that answered after the caller gave up went on to the
+        mutating OPEN_ALWAYS and created the file. PinFinalBy carries the grant (a monotonic end and a UTC end) into the native call, which checks it again immediately before the
+        create: an ended grant (either clock) answers 4 with no file; an open grant pins and creates. Both workers (the chain's pin worker and the baseline copy) pass it."""
+        d = self.case / "tdr4-grant"
+        d.mkdir(parents=True)
+        body = ("$now =[Diagnostics.Stopwatch]::GetTimestamp(); $far = [Diagnostics.Stopwatch]::Frequency * 3600; "
+                "$r = @(); foreach ($c in @(@('qpc.txt', ($now - 1), [long]::MaxValue), @('utc.txt', ($now + $far), ([DateTime]::UtcNow.Ticks - 1)), @('fresh.txt', ($now + $far), [DateTime]::UtcNow.AddHours(1).Ticks))) { "
+                f"$t = Join-Path '{d}' $c[0]; $h = $null; $pp = $null; $e = $null; "
+                "$rc = [VenueLegSpecNative]::PinFinalBy($t, [string[]]@(), [long]$c[1], [long]$c[2], [ref]$h, [ref]$pp, [ref]$e); if ($h) { $h.Dispose() }; "
+                "$r += $rc; $r += (Test-Path -LiteralPath $t) }; "
+                "ConvertTo-Json -Compress -InputObject $r")
+        got = self.preflight(body)
+        self.assertEqual(got, [4, False, 4, False, 0, True])
+        chain = RUNNER.read_text(encoding="utf-8")
+        pin_script = chain[chain.index("$transcriptPinScript = {"):chain.index("function Lock-TranscriptName")]
+        self.assertIn("[VenueLegSpecNative]::PinFinalBy($P", pin_script)
+        self.assertNotIn("[VenueLegSpecNative]::PinFinal($P", pin_script)
+        baseline = (DV / "Invoke-VenueBaseline.ps1").read_text(encoding="utf-8")
+        self.assertIn("[VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd", baseline)
+        self.assertNotIn("[VenueLegSpecNative]::PinFinal($P", baseline)
+
+    def test_tdr4_p6_a6_timing_sweep_an_answer_read_inside_the_reserve_is_the_deadlines(self) -> None:
+        """adversary r4 pass 6 A6 (major): Get-TranscriptAnswerStateNow upgraded only TIMEOUT inside the 2 s reserve, so a worker that signalled inside its grant while a forward
+        UTC step left 1 s of room was admitted OK. TIMING-BOUND-SWEEP: the pure rule (Get-TranscriptAnswerStateAt) is swept over room -1..4 s in 0.125 s steps, grants
+        0.5/1/30 s against a 30 s cap, elapsed 0.025/0.5/29/31 s, answered or not. Oracle: OK iff answered, elapsed within a positive grant, and MORE than 2 s of room;
+        otherwise DEADLINE when the grant was under the cap or the room is 2 s or less, else TIMEOUT. The adversary's own input runs through the real-clock wrapper too."""
+        sim = self.case / "a6-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "foreach ($n in 'Get-TranscriptKindAnswerState', 'Get-TranscriptAnswerStateNow', 'Get-TranscriptAnswerStateAt') {\n"
+            "  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)\n"
+            "  if ($f) { . ([scriptblock]::Create($f.Extent.Text)) } }\n"
+            "$deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n"
+            "$live = Get-TranscriptAnswerStateNow 30.0 30.0 $true 0.025\n"
+            "$t0 = [datetime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $n = 0; $bad = 0\n"
+            "if (-not (Get-Command Get-TranscriptAnswerStateAt -ErrorAction Ignore)) { \"live=$live points=0 bad=missing\"; exit 0 }\n"
+            "foreach ($B in 0.5, 1.0, 30.0) { foreach ($El in 0.025, 0.5, 29.0, 31.0) { foreach ($Ans in $true, $false) { for ($k = -8; $k -le 32; $k++) {\n"
+            "  $R = $k * 0.125; $n++\n"
+            "  $got = Get-TranscriptAnswerStateAt $B 30.0 $Ans $El $t0 $t0.AddSeconds($R)\n"
+            "  $want = $(if ($Ans -and $B -gt 0 -and $El -le $B -and $R -gt 2.0) { 'OK' } elseif ($B -lt 30.0 -or $R -le 2.0) { 'DEADLINE' } else { 'TIMEOUT' })\n"
+            "  if ($got -cne $want) { $bad++; if ($bad -le 5) { [Console]::Out.WriteLine(\"MISMATCH B=$B El=$El Ans=$Ans R=$R got=$got want=$want\") } }\n"
+            "} } } }\n"
+            "\"live=$live points=$n bad=$bad\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live=DEADLINE points=984 bad=0", r.stdout, r.stdout + r.stderr)
+
+    def test_tdr4_p6_a7_a8_the_probe_rereads_the_deadline_after_its_pins_and_the_header_names_the_gate_log_rule(self) -> None:
+        """adversary r4 pass 6 A8 (major): the transcript checks and the gate pin run synchronously before the probe launch and nothing read the deadline after them, so a slow
+        share started the probe past -DeadlineUtc. The deadline is read again after the gate pin and before the launch (as the leg launch does after its pin), and past it
+        the verdict is DEADLINE deadline-at-probe with every pin released. A7 (major): the header promised a typed stop for EVERY listed name that turns non-file later, but
+        gate.log keeps the r10 rule (the probe runs with no gate log); the header now says so."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        gate = chain.index("$gatePin = Lock-VenueChainOutputName -Path $gateLog")
+        launch = chain.index("$probeOut = @(& $pwshExe @qArgs")
+        between = chain[gate:launch]
+        self.assertIn("if ([DateTime]::UtcNow -ge $deadline) {", between)
+        self.assertIn("reason = 'deadline-at-probe'", between)
+        self.assertIn("if ($gatePin.pin) { $gatePin.pin.Dispose() }", between)
+        header = chain[:chain.index("param(")]
+        self.assertIn("EXCEPT gate.log", header)
+        self.assertIn("that probe runs with NO gate log", header)
+
     def test_r13_pass_a3_a_relative_leg_script_is_resolved_from_the_powershell_location(self) -> None:
         """adversary r13 pass A3 (major, on the r13 A2 helper): a relative -LegScript is the script the child runs from the POWERSHELL location, but the helper resolved it
         with GetFullPath, against the process directory that Set-Location does not move, and so derived another checkout's strip folder. It now resolves it from the
@@ -1401,9 +2289,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        # (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9, pass 14 A1 class: the re-test also hands back which end it saw, deadlineCut = Bound.WallCut)
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ deadlineCut = b\.WallCut; return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
-        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ deadlineCut = cutoff\.WallCut; return 2; \}")
 
     def test_r4_p6_a5_the_wait_re_samples_the_wall_clock_every_slice(self) -> None:
         """adversary pass 6 A5 (a5eb9774): LeftMs sampled UTC ONCE before one full Task.Wait, so a wall-clock step across -NotAfterUtc left the caller waiting for the
@@ -1466,7 +2355,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r9, pass 14 A1 class: the wall end is tested first and marks WallCut, sticky like expired; the monotonic cap still expires it)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(Past\(notAfter\)\) \{ wallCut = true; expired = true; return true; \}\s*"
+                                r"if \(sw\.ElapsedMilliseconds >= capMs\) \{ expired = true; return true; \}")
+        self.assertIn("volatile bool wallCut;", bound)
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -1766,6 +2658,42 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual([c.split()[2] for c in self.leg_calls() if c.startswith("START")], ["fx-b.json"])
         self.assertTrue(any("LEG 01-fx-a-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=probe-failed phase=under-claim" in l for l in self.chain_log(rd)))
         self.assertFalse(self.claim_path.exists(), "the claim was not released after an under-claim UNKNOWN")
+
+    def test_r8_p12_a9_every_accepted_spelling_of_on_unknown_stop_stops_the_chain(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9): ValidateSet('Stop', 'Continue') accepts any case and keeps the caller's spelling, and both exit-6 sites compared
+        `-ceq 'Stop'`, so -OnUnknown stop set exit 6 with no stopReason and the next leg was probed and run. Every accepted spelling is the canonical word after binding."""
+        for n, (spelling, modes, phase) in enumerate((("stop", "UNKNOWN", "pre-claim"), ("STOP", "QUIET,UNKNOWN,QUIET,QUIET", "under-claim"), ("sToP", "QUIET,UNKNOWN,QUIET,QUIET", "under-claim"))):
+            with self.subTest(spelling=spelling, phase=phase):
+                self.leg_log.unlink(missing_ok=True)
+                rd = self.case / f"lane-A9-{n}-{phase}"   # (numbered: the fake probe counts per run dir, and STOP and sToP name ONE folder on a case-insensitive file system)
+                r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-OnUnknown", spelling, env=self.env(FAKE_QUIET_MODES=modes))
+                self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["notRun"]), (6, "VENUE_QUIET_UNKNOWN", 0, 2), "old: no stopReason, the next leg ran\n" + r.stdout)
+                self.assertEqual([c for c in self.leg_calls() if c.startswith("START")], [], "a leg ran after an unmeasured venue under -OnUnknown " + spelling)
+                self.assertTrue(any(f"LEG 01-fx-a-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=probe-failed phase={phase} (the venue was not measured; onUnknown=Stop)" in l for l in self.chain_log(rd)), self.chain_log(rd))
+                self.assertTrue(any("LEG 02-fx-b-spec NOT_RUN VENUE_QUIET_UNKNOWN reason=chain-stopped" in l for l in self.chain_log(rd)), self.chain_log(rd))
+        with self.subTest("continue-control"):
+            # control: a lowercase Continue still goes on to the next leg (the canonical word is Continue, not Stop)
+            self.leg_log.unlink(missing_ok=True)
+            rd = self.case / "lane-A9-continue"
+            r = self.run_chain(rd, [self.specs[0], self.specs[1]], "-OnUnknown", "continue", env=self.env(FAKE_QUIET_MODES="QUIET,UNKNOWN,QUIET,QUIET"))
+            self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+            res = chain_result(r.stdout)
+            self.assertEqual([(l["status"], l["verdict"]) for l in res["legs"]], [("NOT_RUN", "VENUE_QUIET_UNKNOWN"), ("RAN", "QUIET")])
+            self.assertIsNone(res["stopReason"])
+
+    def test_r8_p12_a9_sibling_a_venue_in_another_case_is_the_canonical_venue(self) -> None:
+        """r8 (pass 12 A9 sibling): ValidateSet('bachelor', 'ultra-magnus') accepts -Venue Bachelor and keeps that spelling, which the ordinal claim and ticket readers
+        (VenueChain.psm1 `[string]$claim.venue -cne $Venue`) never match. The venue is the canonical lower-case word after binding: the leg runs and the result names 'bachelor'."""
+        rd = self.case / "lane-A9-venue"
+        args = self.chain_args(rd, self.specs[:1], "-NoSupplementary")
+        args[args.index("-Venue") + 1] = "Bachelor"
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env(FAKE_QUIET_MODES="QUIET"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["venue"], res["ran"], res["stopReason"]), ("bachelor", 1, None), res)
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
 
     def test_unmeasured_shapes_other_than_exit6_are_not_run_either(self) -> None:
         for mode, reason in (("NOVERDICT", "exit0-without-verdict"), ("ODD", "undocumented-exit-9")):
@@ -2376,6 +3304,145 @@ class VenueChainRunnerTests(unittest.TestCase):
             out = pwsh_text(f"$t=$null; $e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('{f}', [ref]$t, [ref]$e); $e.Count")
             self.assertEqual(out, "0", f.name)
 
+    # ---------------------------------------------------------------- r6 (r5 pass 9 A1): a child is launched only under the chain's own live claim
+    # The kind reads and pins this card added run UNDER the claim and the chain renews none, so a short -ClaimTtlSec can expire while they run and another chain then
+    # takes the venue. The stand-in probe below plays that: on the under-claim call (MaxWaitSec 0) it replaces the claim file with another chain's LIVE claim (this test
+    # process, its real start time, a far expiry), which is what the claim file holds after a second chain broke the expired claim and took its own.
+    CLAIM_SWAP_QUIET = r"""
+param([string]$Venue, [string]$WorkDir, [string]$GateLog, [double]$ThresholdPercent = 20, [int]$MaxWaitSec = 1800, [int]$RecheckSec = 90, [int]$MaxAdmissionWaitSec = 0)
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+if ($env:FAKE_QUIET_LOG) { Add-Content -LiteralPath $env:FAKE_QUIET_LOG -Value ("{0} maxWait={1}" -f [DateTime]::UtcNow.Ticks, $MaxWaitSec) }
+if ($MaxWaitSec -eq 0 -and $env:FAKE_SWAP_CLAIM_TEXT) { [IO.File]::WriteAllText($env:FAKE_CLAIM_PATH, $env:FAKE_SWAP_CLAIM_TEXT) }
+"QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=1"; exit 0
+"""
+
+    def foreign_live_claim_text(self) -> str:
+        me = os.getpid()
+        return json.dumps({"schema": "mlv-app/venue-claim/v1", "venue": "bachelor", "ownerPid": me, "ownerCreatedUtc": process_start_iso(me), "host": os.environ.get("COMPUTERNAME", ""),
+                           "runDir": "C:\\elsewhere\\lane-SECOND-CHAIN", "purpose": "second chain", "claimedUtc": utc_iso(datetime.now(timezone.utc)),
+                           "expiresUtc": utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "nonce": "second-chain-nonce"})
+
+    def run_claim_swap_chain(self, swap: bool) -> tuple[subprocess.CompletedProcess, Path, str]:
+        quiet = self.case / "claim-swap-quiet.ps1"
+        quiet.write_text(self.CLAIM_SWAP_QUIET, encoding="utf-8")
+        foreign = self.foreign_live_claim_text() if swap else ""
+        rd = self.case / "run"
+        r = self.run_chain(rd, self.specs[:1], "-NoTicket", "-NoSupplementary", quiet=quiet, deadline_sec=40, env=self.env(FAKE_SWAP_CLAIM_TEXT=foreign))
+        return r, rd, foreign
+
+    def test_r6_p9_a1_a_claim_taken_over_during_the_under_claim_work_launches_no_leg(self) -> None:
+        r, rd, foreign = self.run_claim_swap_chain(swap=True)
+        starts = [c for c in self.leg_calls() if c.startswith("START")]
+        self.assertEqual(starts, [], "the leg was launched under another chain's claim:\n" + r.stdout + r.stderr)
+        log = "\n".join(self.chain_log(rd))
+        self.assertRegex(log, r"CLAIM_LOST leg=01-fx-a-spec phase=leg-launch reason=not-ours state=LIVE nonce=\S+ holderNonce=second-chain-nonce")
+        self.assertEqual(self.claim_path.read_text(encoding="utf-8"), foreign, "the second chain's live claim was touched")
+        res = chain_result(r.stdout)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)   # back in the line behind the second chain's claim until the deadline: NOT_RUN DEADLINE claim-held
+        self.assertEqual([l["status"] for l in res["legs"]], ["NOT_RUN"])
+
+    def test_r6_p9_a1_control_the_same_chain_with_its_claim_intact_runs_the_leg(self) -> None:
+        r, rd, _ = self.run_claim_swap_chain(swap=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len([c for c in self.leg_calls() if c.startswith("START")]), 1)
+        self.assertNotIn("CLAIM_LOST", "\n".join(self.chain_log(rd)))
+
+    # r6 pass 10 (adversary-02aa8416.json A1, A2, A3): the sweep drives Get-ChainClaimLoss on a fake clock that the claim read itself advances (a read that blocks), with the
+    # launch margin and -MinLeftSec, against a claim file that is this claim, another chain's live claim, nothing, or a half-written record in its being-written grace.
+    CLAIM_LOSS_SWEEP = r"""
+param([string]$Runner, [string]$Module, [string]$ClaimDir, [string]$Mutant = '')
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$src = [IO.File]::ReadAllText($Runner)
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$t, [ref]$e)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ChainClaimLoss' }, $true)
+if (-not $fn) { 'NO_FUNCTION'; exit 3 }
+$mm = [regex]::Match($src, '(?m)^\$script:ClaimLaunchMarginSec = ([0-9.]+)')
+if (-not $mm.Success) { 'NO_MARGIN'; exit 3 }
+$script:ClaimLaunchMarginSec = [double]$mm.Groups[1].Value
+$text = $fn.Extent.Text
+if ($Mutant) { $parts = $Mutant -split '=>', 2; if (-not $text.Contains($parts[0])) { "MUTANT_ANCHOR_MISSING $($parts[0])"; exit 4 }; $text = $text.Replace($parts[0], $parts[1]) }
+. ([scriptblock]::Create($text))
+# the fake clock: the claim read (the module's own Get-VenueClaim, judged at the instant it is handed) blocks $readDelayMs, which moves the clock on
+$script:fakeNow = [DateTime]::MinValue; $script:readDelayMs = 0
+function Get-VenueClaim { param([string]$Venue, [string]$ClaimDir, [DateTime]$NowUtc)
+    $r = VenueChain\Get-VenueClaim -Venue $Venue -ClaimDir $ClaimDir -NowUtc $NowUtc
+    $script:fakeNow = $script:fakeNow.AddMilliseconds($script:readDelayMs)
+    $r
+}
+$clock = { $script:fakeNow }
+New-Item -ItemType Directory -Force -Path $ClaimDir | Out-Null
+$path = Join-Path $ClaimDir 'bachelor.claim.json'
+$created = (Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')
+$margin = $script:ClaimLaunchMarginSec
+function Put([string]$Nonce, [DateTime]$Expires) {
+    $j = [ordered]@{ schema = 'mlv-app/venue-claim/v1'; venue = 'bachelor'; ownerPid = $PID; ownerCreatedUtc = $created; host = $env:COMPUTERNAME; runDir = 'x'; purpose = 'sweep'
+        claimedUtc = $Expires.AddHours(-1).ToString('o'); expiresUtc = $Expires.ToString('o'); nonce = $Nonce }
+    [IO.File]::WriteAllText($path, ($j | ConvertTo-Json -Compress))
+}
+$points = 0; $bad = 0
+foreach ($holder in 'ours', 'foreign', 'absent', 'grace', 'shortened') {   # shortened (pass 11 A3): this nonce, but the file's expiry was cut to 4 s before the cached one
+    foreach ($delayMs in 0, 500, 3000, 6000) {
+        foreach ($minLeft in 0.0, 3.0) {
+            for ($k = -40; $k -le 40; $k++) {   # the check's start instant swept across the expiry AND the margin boundary, 250 ms steps (-10 s .. +10 s)
+                $base = [DateTime]::UtcNow
+                $exp = $base.AddSeconds(15)   # near the real clock, so a half-written record (grace) is still inside its 30 s being-written grace at every point
+                $mine = [pscustomobject]@{ nonce = 'mine'; expiresUtc = $exp.ToString('o') }
+                switch ($holder) {
+                    'ours' { Put 'mine' $exp }
+                    'foreign' { Put 'other' $exp.AddHours(1) }
+                    'absent' { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+                    'grace' { [IO.File]::WriteAllText($path, '{"nonce":"mine"}') }
+                    'shortened' { Put 'mine' $exp.AddSeconds(-4) }
+                }
+                $fileExp = $(if ($holder -ceq 'shortened') { $exp.AddSeconds(-4) } else { $exp })
+                $start = $exp.AddMilliseconds(250 * $k); $end = $start.AddMilliseconds($delayMs)
+                $script:fakeNow = $start; $script:readDelayMs = $delayMs
+                $got = [string](Get-ChainClaimLoss $mine 'bachelor' $clock $minLeft)
+                $need = $minLeft + $margin
+                $want = $(if ($start -ge $exp) { 'reason=expired ' } elseif (($exp - $start).TotalSeconds -lt $need) { 'reason=expiring ' }
+                    elseif ($holder -cnotin @('ours', 'shortened') -or $start -ge $fileExp) { 'reason=not-ours ' }   # the file's claim is stale at the read instant: no longer LIVE
+                    elseif ($end -ge $fileExp) { 'reason=expired ' } elseif (($fileExp - $end).TotalSeconds -lt $need) { 'reason=expiring ' } else { '' })
+                $points++
+                $ok = $(if ($want) { $got.StartsWith($want) } else { $got -ceq '' })
+                if (-not $ok) { $bad++; "BAD holder=$holder delayMs=$delayMs minLeft=$minLeft k=$k got=[$got] want=[$want]" }
+            }
+        }
+    }
+}
+"points=$points bad=$bad"
+"""
+
+    def run_claim_loss_sweep(self, mutant: str, claims: Path) -> subprocess.CompletedProcess:
+        sweep = self.case / "claim-loss-sweep.ps1"
+        sweep.write_text(self.CLAIM_LOSS_SWEEP, encoding="utf-8")
+        return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sweep), "-Runner", str(RUNNER), "-Module", str(MODULE), "-ClaimDir", str(claims), "-Mutant", mutant],
+                              capture_output=True, text=True, timeout=300)
+
+    def test_r6_p9_a1_timing_sweep_a_claim_counts_as_held_only_before_its_expiry_and_only_with_its_nonce(self) -> None:
+        """TIMING-BOUND-SWEEP (r6, r5 pass 9 A1; pass 10 A1, A2, A3): the check's start instant is swept across the claim's expiry and across the launch-margin boundary
+        (-10 s .. +10 s, 250 ms steps) on a fake clock, times a blocking claim read of 0, 0.5, 3 and 6 s (the read moves the clock), times -MinLeftSec 0 and 3, against a claim
+        file that holds this claim, another chain's live claim, nothing, or a half-written record in its being-written grace. Held iff the claim has the margin plus
+        -MinLeftSec left both BEFORE and AFTER the read AND the file holds this whole claim. One mutant per guard is caught: the expiry comparison (-gt), the margin, the
+        clock read after the claim read, and the whole-claim requirement."""
+        r = self.run_claim_loss_sweep("", self.case / "claims-sweep")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("points=3240 bad=0", r.stdout, r.stdout + r.stderr)
+        mutants = {
+            "file expiry ignored": ("if ($fileExp -lt $exp) { $exp = $fileExp }=>", "BAD holder=shortened delayMs=0 minLeft=0 k=-35 "),
+            "expiry -gt": ("if ($At -ge $exp)=>if ($At -gt $exp)", "BAD holder=ours delayMs=0 minLeft=0 k=0 "),
+            "no margin": ("$need = [double]$MinLeftSec + $script:ClaimLaunchMarginSec=>$need = [double]$MinLeftSec", "BAD holder=ours delayMs=0 minLeft=0 k=-1 "),
+            "no read after": ("$why = & $timeLoss (& $clockNow)=>$why = ''", "BAD holder=ours delayMs=6000 minLeft=0 k=-40 "),
+            "grace counts": ("-or $null -ne $seen.reason =>", "BAD holder=grace delayMs=0 minLeft=0 k=-40 "),
+        }
+        for name, (mutant, needle) in mutants.items():
+            with self.subTest(mutant=name):
+                m = self.run_claim_loss_sweep(mutant, self.case / f"claims-sweep-{name.replace(' ', '-')}")
+                self.assertEqual(m.returncode, 0, m.stdout + m.stderr)
+                self.assertIn(needle, m.stdout, f"the sweep does not catch the {name} mutant:\n" + m.stdout[-3000:])
+                self.assertNotIn(" bad=0", m.stdout)
+
 
 # ---------------------------------------------------------------------------------------------------------------------------------------------------
 # VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1: a Bachelor chain also offers each leg on ultra-magnus as a SUPPLEMENTARY run. Offline like the class above: the
@@ -2388,7 +3455,9 @@ $runDir = Split-Path -Parent $WorkDir
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 if ($env:FAKE_QUIET_LOG) { Add-Content -LiteralPath $env:FAKE_QUIET_LOG -Value ("{0} venue={1} maxWait={2} adm={3}" -f [DateTime]::UtcNow.Ticks, $Venue, $MaxWaitSec, $MaxAdmissionWaitSec) }
 if ($Venue -eq 'ultra-magnus') { $mode = $(if ($env:FAKE_UM_QUIET_MODE) { $env:FAKE_UM_QUIET_MODE } else { 'QUIET' }) }
-else {
+# r6 (r5 pass 9 A1): FAKE_UM_SWAP_CLAIM_PATH/TEXT replace the ultra-magnus claim during its probe (another chain took the venue after this chain's claim was lost)
+if ($Venue -eq 'ultra-magnus' -and $env:FAKE_UM_SWAP_CLAIM_PATH) { [IO.File]::WriteAllText($env:FAKE_UM_SWAP_CLAIM_PATH, $env:FAKE_UM_SWAP_CLAIM_TEXT) }
+if ($Venue -ne 'ultra-magnus') {
     $countFile = Join-Path $runDir 'fake-quiet-count.txt'
     $n = $(if (Test-Path -LiteralPath $countFile) { [int](Get-Content -LiteralPath $countFile) } else { 0 })
     Set-Content -LiteralPath $countFile -Value ($n + 1)
@@ -2551,6 +3620,157 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
         self.assertFalse((self.claims / "bachelor.claim.json").exists())
 
+    # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10, the supplementary siblings)
+    def test_tdr1_a_supplementary_transcript_name_that_is_a_directory_is_refused_before_any_probe(self) -> None:
+        """The supplementary transcripts are the same class: the ultra-magnus probe's (quiet-<leg>-um-suppl-<trigger>.out.txt, opened before that probe as the Bachelor ones are)
+        and the supplementary leg's (leg-<leg>-ultra-magnus-supplementary.out.txt). A directory at either, for a leg that can be offered there, is refused with the plan: no probe on
+        either venue, no claim, no leg, every leg NOT_RUN TRANSCRIPT_PATH_REFUSED, exit 2 and CHAIN_RESULT. With -NoSupplementary those names are never opened and refuse nothing."""
+        for leaf in ("quiet-01-sp-a-spec-um-suppl-after-leg.out.txt", "quiet-01-sp-a-spec-um-suppl-held.out.txt", "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt"):
+            with self.subTest(leaf):
+                self.setUp()
+                rd = self.case / "lane-tdr1-supp"
+                (rd / leaf).mkdir(parents=True)
+                r = self.run_chain(rd, [self.specs[0]])
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                res = chain_result(r.stdout)
+                self.assertEqual((res["stopReason"], [(l["status"], l["verdict"]) for l in res["legs"]], res["supplementary"]),
+                                 ("TRANSCRIPT_PATH_REFUSED", [("NOT_RUN", "TRANSCRIPT_PATH_REFUSED")], []), res)
+                self.assertIn(leaf, res["legs"][0]["reason"])
+                self.assertEqual((self.quiet_calls(), self.starts()), ([], []), r.stdout + r.stderr)
+                self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+                self.assertFalse((self.claims / "bachelor.claim.json").exists())
+        with self.subTest("made-after-the-preflight"):
+            # the ultra-magnus probe's name turns into a directory after the preflight (made here during the Bachelor pre-claim probe): the offer's open fails before that
+            # probe, and that is one final typed TRANSCRIPT_PATH_REFUSED skip (never UM_NOT_QUIET); the Bachelor leg and the exit code are untouched
+            self.setUp()
+            rd = self.case / "lane-tdr1-supp-late"
+            leaf = "quiet-01-sp-a-spec-um-suppl-after-leg.out.txt"
+            wrap = self.case / "late-dir-quiet-v.ps1"
+            wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                            f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+            args = [str(wrap) if a == str(self.fake_quiet) else a for a in self.chain_args(rd, [self.specs[0]])]
+            r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            res = chain_result(r.stdout)
+            self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+            self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
+            self.assertIn(leaf, res["supplementary"][0]["detail"])
+            self.assertEqual([c for c in self.quiet_calls() if "venue=ultra-magnus" in c], [], "the ultra-magnus probe ran")
+            self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"])
+            self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
+        with self.subTest("-NoSupplementary"):
+            self.setUp()
+            rd = self.case / "lane-tdr1-nosupp"
+            (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
+            r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual([l["status"] for l in chain_result(r.stdout)["legs"]], ["RAN"])
+
+    def test_tdr2_a6_a_stalled_run_time_kind_read_never_holds_the_chain_nor_launches_the_supplementary_leg(self) -> None:
+        """r1 pass 3 A6: the run-time kind read of the supplementary leg's transcript name was synchronous, so a -RunDir share that stalled on it held the chain (past its
+        deadline) and the child was then launched with the cap read BEFORE the stall. The read is the bounded worker now (30 s cap), and a name whose kind did not answer is
+        one final typed skip (kind=unanswered), never a launch. The stall is injected (40 s) on that one name's run-time read only."""
+        anchor = '        if ($k) { "path=$p kind=$k" }\n'
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(anchor, "        if ($p -like '*-ultra-magnus-supplementary.out.txt' -and @($Paths).Count -eq 1) { [Threading.Thread]::Sleep(40000) }\n" + anchor),
+                                     encoding="utf-8")
+        rd = self.case / "lane-tdr2-a6"
+        t0 = time.monotonic()
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+        self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
+        self.assertIn("kind=unanswered", res["supplementary"][0]["detail"])
+        self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched after a kind read that never answered")
+        self.assertFalse((self.claims / "ultra-magnus.claim.json").exists(), "the ultra-magnus claim was left behind")
+        self.assertLess(took, 200, "the chain waited on the stalled read")
+
+    def test_tdr3_a3_a_supplementary_transcript_check_the_deadline_cut_is_deadline_near_never_a_final_refusal(self) -> None:
+        """r2 pass 5 A3 (supplementary callers): a supplementary transcript check (the ultra-magnus probe's, the supplementary leg's) cut by -DeadlineUtc was one FINAL
+        TRANSCRIPT_PATH_REFUSED skip (kind=unanswered), while every other deadline-limited step of the offer is DEADLINE_NEAR. The deadline is moved to just ahead of each
+        check: DEADLINE_NEAR now, and no supplementary leg launched."""
+        cases = (("probe", "    $why = Get-TranscriptPathRefusal $out\n", "    if ($Phase -like 'um-suppl-*') { $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500) }\n"),
+                 ("leg", "        $sWhy = Get-TranscriptPathRefusal $sOut\n", "        $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n"))
+        for name, anchor, move in cases:
+            with self.subTest(name):
+                self.setUp()
+                runner = self.mutated_runner(anchor, move + anchor, count=1)
+                rd = self.case / f"lane-tdr3-a3-supp-{name}"
+                r = self.run_chain(rd, [self.specs[0]], runner=runner)
+                res = chain_result(r.stdout)
+                self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+                self.assertTrue(res["supplementary"], res)
+                self.assertEqual({(s["status"], s["reason"]) for s in res["supplementary"]}, {("SKIPPED", "DEADLINE_NEAR")}, res)
+                self.assertNotIn("kind=unanswered", r.stdout, r.stdout)
+                self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
+
+    def test_r10_p16_a3_a_supplementary_deadline_skip_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r10 (adversary pass 16 A3 on 68fb6418, introduced; siblings :947 :974 :982 :1008 :1018 :1021 :1027 :1040 :1045): r3 made a supplementary transcript check the
+        deadline cut a DEADLINE_NEAR skip (it was a TRANSCRIPT_PATH_REFUSED skip, which turns the stdout fallback on), so a chain log that then stopped taking writes (a
+        reader holding it with FileShare.Read) threw at the final CHAIN_RESULT append: exit 1, no CHAIN_RESULT, while the primary leg had run. A supplementary DEADLINE_NEAR
+        skip now turns the fallback on too: the supplementary evidence stays supplementary and the primary exit (0) and CHAIN_RESULT stand. The deadline is moved to just
+        ahead of the supplementary leg's transcript check (test_tdr3_a3) and the final append fails (test_tdr2_p4_a3)."""
+        final = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        check = "        $sWhy = Get-TranscriptPathRefusal $sOut\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual((text.count(final), text.count(check)), (1, 1), "mutation anchors changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(final, final + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n")
+                                     .replace(check, "        $script:deadline = [DateTime]::UtcNow.AddMilliseconds(1500)\n" + check), encoding="utf-8")
+        rd = self.case / "lane-r10-p16-a3"
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        self.assertEqual(r.returncode, 0, "old: exit 1, the final append threw past the run\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual(([l["status"] for l in res["legs"]], res["stopReason"]), (["RAN"], None), res)
+        self.assertEqual({(s["status"], s["reason"]) for s in res["supplementary"]}, {("SKIPPED", "DEADLINE_NEAR")}, res)
+        self.assertIn("injected: the chain log is held", r.stderr, "the lost chain log is reported, not silent")
+        self.assertEqual([v for _l, v, _m in self.starts()], ["bachelor"], "the supplementary leg was launched")
+
+    def test_r10_p17_a3_any_supplementary_result_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r10 (adversary pass 17 A3 on a0482ad5, introduced): the stdout fallback was turned on by a DEADLINE_NEAR skip only, so any other supplementary result (a leg that
+        ran, a NO_SUPPLEMENTARY_CRITERIA skip) followed by a chain log that stopped taking writes threw at the final CHAIN_RESULT append: exit 1, no CHAIN_RESULT, while the
+        primary leg had run. From the first supplementary offer on, the fallback is on: exit 0 and CHAIN_RESULT stand."""
+        final = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(final), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(final, final + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n"), encoding="utf-8")
+        rd = self.case / "lane-r10-p17-a3"
+        r = self.run_chain(rd, [self.specs[0]], runner=d / RUNNER.name)
+        self.assertEqual(r.returncode, 0, "old: exit 1, the final append threw past the run\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual(([l["status"] for l in res["legs"]], res["stopReason"]), (["RAN"], None), res)
+        self.assertTrue(res["supplementary"], res)
+        self.assertIn("injected: the chain log is held", r.stderr, "the lost chain log is reported, not silent")
+
+    def test_tdr2_p4_a3_a_supplementary_refusal_survives_a_chain_log_that_fails_at_the_chain_result(self) -> None:
+        """r2 pass 4 A3: a supplementary transcript refusal is no chain stop, so a chain log that failed at the final CHAIN_RESULT append threw: exit 1, no CHAIN_RESULT. Once
+        any transcript refusal is seen, a failing chain log falls back to stdout. The failure is injected at that one append."""
+        anchor = "    $w = Write-VenueChainOutput -Path $chainLogFs -Text ($resultLine + [Environment]::NewLine) -Append -SpecKeys $chainSpecKeys\n"
+        d = Path(tempfile.mkdtemp(prefix="mut-", dir=self.case))
+        text = RUNNER.read_text(encoding="utf-8")
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        copy_with_siblings(RUNNER, d)
+        (d / RUNNER.name).write_text(text.replace(anchor, anchor + "    $w = [pscustomobject]@{ state = 'FAILED'; reason = 'injected: the chain log is held' }\n"), encoding="utf-8")
+        rd = self.case / "lane-tdr2-p4-a3"
+        leaf = "quiet-01-sp-a-spec-um-suppl-after-leg.out.txt"
+        wrap = self.case / "late-dir-quiet-p4.ps1"
+        wrap.write_text(f"New-Item -ItemType Directory -Force -Path '{rd / leaf}' | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.fake_quiet}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        args = [str(wrap) if a == str(self.fake_quiet) else a for a in self.chain_args(rd, [self.specs[0]], runner=d / RUNNER.name)]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"], res)
+        self.assertEqual([(s["status"], s["reason"]) for s in res["supplementary"]], [("SKIPPED", "TRANSCRIPT_PATH_REFUSED")], res)
+
     # ---------------------------------------------------------------- VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A4)
     def test_efvls_r3_a5_supplementary_eligibility_is_judged_from_the_planned_bytes(self) -> None:
         """EFVLS r3 A5: supplementary eligibility came from a SECOND read of the path while the child was bound to the planned hash. A spec planned with no supplementary
@@ -2618,6 +3838,23 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual((s[0]["status"], s[0]["reason"]), ("SKIPPED", "UM_NOT_QUIET"))
                 self.assertIn(reason_part, s[0]["detail"])
                 self.assertFalse((self.claims / "ultra-magnus.claim.json").exists())
+
+    def test_r6_p9_a1_an_ultra_magnus_claim_taken_over_during_its_probe_launches_no_supplementary_leg(self) -> None:
+        # r6 (r5 pass 9 A1, sibling :926): the supplementary leg is launched only under this chain's own live ultra-magnus claim
+        um_claim = self.claims / "ultra-magnus.claim.json"
+        foreign = json.dumps({"schema": "mlv-app/venue-claim/v1", "venue": "ultra-magnus", "ownerPid": os.getpid(), "ownerCreatedUtc": process_start_iso(os.getpid()),
+                              "host": os.environ.get("COMPUTERNAME", ""), "runDir": "C:\\elsewhere\\lane-UM-SECOND", "purpose": "second chain",
+                              "claimedUtc": utc_iso(datetime.now(timezone.utc)), "expiresUtc": utc_iso(datetime.now(timezone.utc) + timedelta(hours=1)), "nonce": "um-second-nonce"})
+        rd = self.case / "lane-UM-CLAIM-LOST"
+        r = self.run_chain(rd, self.specs[:1], env=self.env(FAKE_UM_SWAP_CLAIM_PATH=str(um_claim), FAKE_UM_SWAP_CLAIM_TEXT=foreign))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], "the supplementary leg was launched under another chain's ultra-magnus claim")
+        res = chain_result(r.stdout)
+        self.assertEqual([l["status"] for l in res["legs"]], ["RAN"])
+        s = res["supplementary"]
+        self.assertEqual([(x["status"], x["reason"]) for x in s], [("SKIPPED", "CLAIM_LOST")])
+        self.assertRegex(s[0]["detail"], r"^phase=leg-launch reason=not-ours state=LIVE nonce=\S+ holderNonce=um-second-nonce$")
+        self.assertEqual(um_claim.read_text(encoding="utf-8"), foreign, "the second chain's live ultra-magnus claim was touched")
 
     # ---------------------------------------------------------------- Dot 180e287f P2: a UM waiter that queues AFTER the idle check and BEFORE the claim
     IDLE_LINE = "    if (-not $idle.idle) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' \"holder $($idle.holder) liveTickets=$($idle.liveTickets)\" $false; return }\n"
@@ -3005,9 +4242,13 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     # AFTER the client timed out and BEFORE the identity was kept.
     def run_timeout_with_unwritable_output(self, name: str, **env_extra: str) -> tuple:
         rd = self.case / name
-        (rd / "leg-01-sp-a-spec-ultra-magnus-supplementary.out.txt").mkdir(parents=True)
-        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(**env_extra))
+        # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (hosted CI on c799638d): a directory squatting on the transcript name is now the plan preflight's typed refusal (before any probe,
+        # claim or leg), and the name is pinned across the child, so it can no longer make the write fail. The write failure after the timeout is injected at the transcript
+        # copy itself (it throws); the contract under test is unchanged: the unresolved-job guard is armed BEFORE that fallible step.
+        runner = self.mutated_runner("        try { Write-ChainFile $sOutPinned (", "        try { throw 'injected: the supplementary transcript write failed'; Write-ChainFile $sOutPinned (", 1)
+        r = self.run_chain(rd, self.specs, "-SupplementaryHeldSec", "0", "-TestSupplementaryCapSec", "3", env=self.hang_env(**env_extra), runner=runner)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("supplementary transcript write failed for 01-sp-a-spec: injected", r.stderr, "the injected write failure never happened")
         return rd, chain_result(r.stdout)["supplementary"], "\n".join(self.chain_log(rd))
 
     def test_v01_timeout_then_unwritable_output_keeps_the_job_identity_and_refuses_the_next_leg_until_finished(self) -> None:

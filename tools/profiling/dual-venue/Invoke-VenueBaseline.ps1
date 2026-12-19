@@ -27,7 +27,8 @@
 #
 # WALL-CLOCK BOUND (BASELINE_BOUND line, `wallClockBound` in BASELINE_RESULT). The chains, the fetch and the preflight reads are bounded by -MaxTotalSec (+ -KillGraceSec for the
 # chain). What runs AFTER the chain is NOT counted in -MaxTotalSec: the end hub-load sample (CIM + counter, a bounded child: -ProbeTimeoutSec) and each -ValidatorScript call (a bounded
-# child: -ProbeTimeoutSec) are bounded each, so the worst case past the cap is KillGraceSec + (1 + legs) x ProbeTimeoutSec; the in-process receipt read and validator
+# child: -ProbeTimeoutSec) are bounded each, and so is each chain transcript copy (a bounded worker, written after the LAST chain: -ProbeTimeoutSec, 30 s cap; VENUE-CHAIN-
+# TRANSCRIPT-DIR-REFUSE-1 r10), so the worst case past the cap is KillGraceSec + (1 + legs + backends) x ProbeTimeoutSec; the in-process receipt read and validator
 # (Test-DvReceiptValid over local files) and the trend append (60 s mutex wait) have no bound of their own. The run is therefore NOT promised to end by MaxTotalSec, only by MaxTotalSec
 # + KillGraceSec + that bookkeeping. A kill past the cap is an ATTEMPT until the pid is re-queried: killAttempted and terminationConfirmed are reported apart (confirmed = the pid is gone,
 # or is a process with another start time); an unconfirmed termination is named as such in the detail.
@@ -78,9 +79,14 @@ param(
     [string]$RepoRoot = ''
 )
 $ErrorActionPreference = 'Stop'
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A9 sibling): ValidateSet matches any case and keeps the caller's spelling; the chain call, the claim status read and the
+# ordinal receipt venue check below want the canonical word, so it is fixed here once
+# r9 (adversary pass 15 A1 sibling): chosen by ValidateSet's own compare (invariant culture, ignore case: U+00AD is ignorable), never an ordinal one
+$Venue = $(if ([cultureinfo]::InvariantCulture.CompareInfo.Compare([string]$Venue, 'bachelor', [Globalization.CompareOptions]::IgnoreCase) -eq 0) { 'bachelor' } else { 'ultra-magnus' })
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'VenueChain.psm1') -Force -DisableNameChecking
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking   # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2: Lock-VenueChainOutputName (the transcript copy's name pin)
 
 $StandardLegs = @('legs\m16-1243-look.json', 'legs\m16-1243-display-fullscreen-s1.json')
 $StandardBackends = @('cuda', 'cpu')
@@ -98,8 +104,12 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     # A refusal before any leg ran: one typed line, one result line, the exit code of the table above.
     $code = [int]$ExitCodes[$Reason]
     Out-Line "BASELINE_EXIT code=$code reason=$Reason detail=$Detail"
+    $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A7): the "one result line" of this refusal is on STDOUT too, as the run's own BASELINE_RESULT is, so a refusal whose
+    # baseline-result.json cannot be written (a directory at that name, a RunDir not made yet) still hands its caller the typed result. (r2 pass 5 A6: printed BEFORE the file
+    # is written, so storage that stalls the file write never delays the typed result on stdout.)
+    Out-Line ('BASELINE_RESULT=' + ($r | ConvertTo-Json -Compress -Depth 6))
     if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
-        $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
         try { [IO.File]::WriteAllText((Join-Path $script:RunDirResolved 'baseline-result.json'), ($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
     }
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
@@ -107,21 +117,57 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     exit $code
 }
 
-function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec) {
+function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [datetime]$NotAfterUtc = [datetime]::MaxValue, [hashtable]$Grant = $null) {
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r11 (adversary pass 18 A3, A4): -Grant is a synchronized hashtable the caller also hands the worker in $ArgList. It is stamped
+    # here immediately before the worker starts (t0 = Stopwatch timestamp, bound = $Sec), so the worker checks the MONOTONIC grant before every lookup (one whose caller
+    # was descheduled past the grant starts none); stop is set when the wait gives up; and the worker's own cause (cut = 'deadline'), written before it emits its
+    # '#DEADLINE', is read whether or not the worker completed (a worker paused between that marker and its completion was abandoned unread: USAGE kind=unanswered).
     # Run $Script on a worker thread and give up after $Sec seconds: a UNC path of a host that is down can block a Test-Path for minutes. A worker still stuck when we give
     # up is abandoned (BeginStop, no wait), never joined: the process exits soon after.
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A2 sibling): ONE WaitOne($Sec) slept through a UTC step and spent a caller's delay outside the grant. The wait is sliced
+    # (50 ms) and, before every slice, what is left of $Sec (monotonic, from the worker's start) and of the room before -NotAfterUtc (UTC, read again) is recomputed.
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    if ($null -ne $Grant) { $Grant.bound = [double]$Sec; $Grant.stop = $false; $Grant.t0 = [Diagnostics.Stopwatch]::GetTimestamp() }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
-    if (-not $async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($Sec))) {
+    $answered = $false
+    # r9 (the chain's pass 14 A1 / pass 11 A6, siblings :305/:315): deadlineCut = the wait ended on -NotAfterUtc, from the SAME clock reading that ended it, so a caller that
+    # reads the wall clock again later (stepped back) still sees the deadline's cut, never the cap's
+    $deadlineCut = $false
+    while ($true) {
+        $wallLeft = $(if ($NotAfterUtc -eq [datetime]::MaxValue) { [double]::MaxValue } else { ($NotAfterUtc - [DateTime]::UtcNow).TotalSeconds })
+        $left = [Math]::Min([double]($Sec - $sw.Elapsed.TotalSeconds), [double]$wallLeft)
+        # r10 (the chain's pass 17 A4, sibling :138): the slice is rounded DOWN; a room under 1 ms ends the wait (a 1 ms floor waited past the grant or -NotAfterUtc)
+        $sliceMs = [Math]::Min(50.0, [Math]::Floor($left * 1000.0))
+        if ($sliceMs -lt 1.0) { $deadlineCut = ($wallLeft * 1000.0 -lt 1.0); break }
+        if ($async.AsyncWaitHandle.WaitOne([int]$sliceMs)) { $answered = $true; break }
+    }
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when it came within $Sec by a clock started with the worker; a caller that woke
+    # past that (descheduled) finds a finished worker whose late answer is refused as the cap's, as an unanswered one is
+    # r10 (the chain's pass 16 A1, siblings :136/:143): a late answer is still refused (ok=false, timedOut), but its value is READ and handed back, so a worker that named
+    # the deadline's cut ('#DEADLINE') keeps it for the caller: it was disposed unread, and a full 30 s grant then read USAGE (kind=unanswered) instead of the cap's stop.
+    # A worker that completed after the wait's last slice (the caller descheduled) is read the same way, never abandoned unread.
+    $late = $false; $lateUtc = $false
+    if ($answered) {
+        $lateUtc = ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc)
+        $late = ($sw.Elapsed.TotalSeconds -gt $Sec -or $lateUtc)
+    } elseif ($async.IsCompleted) { $late = $true }
+    $workerCut = ($null -ne $Grant -and [string]$Grant.cut -ceq 'deadline')   # r11 (pass 18 A3): the worker's own cause, read whether or not it completed
+    if ($late) {
+        $lv = @(try { $ps.EndInvoke($async) } catch { } finally { $ps.Dispose() })
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($lateUtc -or $deadlineCut -or $workerCut); value = $(if ($lv.Count -gt 0) { $lv[0] } else { $null }); error = "answered after the $Sec s cap or -NotAfterUtc" }
+    }
+    if (-not $answered) {
+        if ($null -ne $Grant) { $Grant.stop = $true; $workerCut = ([string]$Grant.cut -ceq 'deadline') }   # (r11: stop first, then the cause the worker wrote before it)
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
-        return [pscustomobject]@{ ok = $false; timedOut = $true; value = $null; error = "no answer in $Sec s" }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($deadlineCut -or $workerCut); value = $null; error = "no answer in $Sec s" }
     }
-    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
-    catch { [pscustomobject]@{ ok = $false; timedOut = $false; value = $null; error = $_.Exception.Message } }
+    try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; deadlineCut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
+    catch { [pscustomobject]@{ ok = $false; timedOut = $false; deadlineCut = $false; value = $null; error = $_.Exception.Message } }
     finally { $ps.Dispose() }
 }
 
@@ -272,10 +318,48 @@ if ($WhatIf) {
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
 $script:RunDirResolved = $RunDir
+# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10, this script's sibling): each chain's transcript (<RunDir>\chain-<backend>.out.txt) is written AFTER that
+# chain ran, by a throwing WriteAllText, so a directory (or link or device) at that name lost every row and BASELINE_RESULT once the chain had run. It is refused here, before any
+# chain, hub-load sample or venue read (a -Fetch git child of the planning step above may already have run): absent or a regular file only. One made later costs only the copy.
+# r2 (r1 pass 3 A6 sibling): the kinds are read on the bounded worker (Invoke-Bounded: what is left before the deadline, 30 s cap), so a -RunDir share that stalls here never
+# holds the run unseen; a read that did not answer is the same typed refusal (kind=unanswered), never a guess.
+# (r2 pass 4 A7: the grant is the whole seconds LEFT before the deadline, 30 s cap, never a floor of 1 s: no room is the cap's own stop, and an answer read at or after the
+# deadline is too)
+$tkSec = [int][Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
+if ($tkSec -lt 1) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out before the chain transcript names were judged; no chain is started" }
+# r3 (r2 pass 5 A2 sibling): the wait ends at the deadline too (-NotAfterUtc, read again every slice), and the worker starts no lookup at or after it
+# r11 (adversary pass 18 A3, A4): the worker's grant (Invoke-Bounded -Grant): it starts no lookup past its MONOTONIC grant or once the wait gave up ('#GRANT': an
+# unanswered read, never an all-clear), and writes the deadline's cut into $G before it emits '#DEADLINE', so the cause survives a worker given up on before completing
+$tkGrant = [hashtable]::Synchronized(@{ t0 = [long]0; bound = [double]0; stop = $false; cut = '' })
+$tkRead = Invoke-Bounded {
+    param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks, [hashtable]$G)
+    @(foreach ($b in $Backends) {
+        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
+        if ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) { $G.cut = 'grant'; '#GRANT'; break }
+        # (r10, the chain's pass 17 A1 sibling :327: the last lookup's own end is sampled below the loop, so a lookup that returned past the deadline is the cut too)
+        $tp = Join-Path $Dir "chain-$b.out.txt"
+        $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
+        $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+        if ($tk) { "path=$tp kind=$tk" }
+    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE' }) -join "`n"
+} @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks, $tkGrant) $tkSec $deadline $tkGrant
+# r9 (the chain's pass 14 A1 siblings :308/:315/:318): a deadline cut SEEN by the worker ('#DEADLINE') or by the wait (deadlineCut) is the cap's stop, whatever the wall
+# clock reads now (one stepped back made it USAGE: a TRANSCRIPT_PATH_REFUSED path=<deadline>). pass 12 A5: a grant shorter than the 30 s cap was the room left before the
+# deadline (floored to whole seconds), so a wait that ran it out is the cap's stop too (BASELINE_CAP_EXCEEDED, exit 24), never a kind=unanswered USAGE refusal.
+$tkLines = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ })
+# r11 (pass 18 A4): a worker that stopped at its grant ('#GRANT') read only some names: it is an unanswered read (the cap's stop under a grant shorter than 30 s, else
+# kind=unanswered), never an empty all-clear
+$tkGrantCut = ($tkLines -ccontains '#GRANT')
+$tkCut = ([bool]$tkRead.deadlineCut -or ($tkLines -ccontains '#DEADLINE') -or ((((-not $tkRead.ok) -and [bool]$tkRead.timedOut) -or $tkGrantCut) -and $tkSec -lt 30))
+if ($tkCut -or [DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
+if ($tkGrantCut) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names were not all read within $tkSec s; no chain is started)" }
+if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
+$tkFirst = $tkLines | Select-Object -First 1
+if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
 $hubStart = Get-HubLoad
 Out-Line "BASELINE_START venue=$Venue sourceCommit=$commit runDir=$RunDir deadlineUtc=$($deadline.ToString('o')) hubLoadStart=$($hubStart | ConvertTo-Json -Compress)"
 
-$wallClockBound = "the chains and the fetch end by MaxTotalSec $MaxTotalSec s + KillGraceSec $KillGraceSec s; the end hub-load sample and each -ValidatorScript call are bounded children of ProbeTimeoutSec $ProbeTimeoutSec s each; the in-process receipt read + validator and the trend append (60 s mutex wait) are NOT counted in MaxTotalSec"
+$wallClockBound = "the chains and the fetch end by MaxTotalSec $MaxTotalSec s + KillGraceSec $KillGraceSec s; the end hub-load sample and each -ValidatorScript call are bounded children of ProbeTimeoutSec $ProbeTimeoutSec s each, and each chain transcript copy (written after the last chain) a bounded worker of the same grant (30 s cap); the in-process receipt read + validator and the trend append (60 s mutex wait) are NOT counted in MaxTotalSec"
 Out-Line "BASELINE_BOUND maxTotalSec=$MaxTotalSec killGraceSec=$KillGraceSec probeTimeoutSec=$ProbeTimeoutSec ($wallClockBound)"
 
 $status = Get-VenueClaimStatus -Venue $Venue -ClaimDir $ClaimDir
@@ -332,11 +416,56 @@ function Invoke-BoundedChain([string]$Backend) {
     if ($timedOut) { $kill = Stop-ProcessConfirmed $p $startedAt }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
-    [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (adversary A10): the operator's copy is best-effort; the result below is read from the captured stdout, so a name that became a
+    # directory (or a read-only file) after the preflight never costs this chain's rows, the earlier chain's rows or BASELINE_RESULT
+    # r2 (r1 pass 3 A2 sibling): the name is PINNED for the write (Lock-VenueChainOutputName: opened as itself, never followed, held without delete sharing), so a link put at
+    # chain-<backend>.out.txt during the chain is refused and never written through (its target keeps its bytes); a link on the way to it (a junctioned -RunDir) keeps the base write
+    # r2 pass 4 A1: a pin that is not taken is classified by the NAME's own kind (its attributes), never by its message text (which quotes the caller's path); a name still
+    # absent or a regular file (a link on the way, another handle sharing no read) keeps the base write. r2 pass 4 A5: the pin and the write run on the bounded worker
+    # (Invoke-Bounded, 30 s), so storage that stalls the copy never holds the result read below.
+    # r10 (adversary pass 15 A3, introduced): the copy ran HERE, on a fresh 30 s grant, before the next backend's chain started, and that chain's -DeadlineUtc is the run's one
+    # deadline: a stalled copy spent the next chain's budget (CPU skipped, BASELINE_CAP_EXCEEDED). The copy is now only recorded here and written after the LAST chain
+    # (Write-ChainTranscriptCopy), on a grant of -ProbeTimeoutSec (30 s cap), so no chain budget pays for it and the time past the cap it costs is in the bound above.
+    $tText = $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' })
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
-        kill = $kill; killAttempted = [bool]$kill; terminationConfirmed = $(if ($kill) { [bool]$kill.terminationConfirmed } else { $null }) }
+        kill = $kill; killAttempted = [bool]$kill; terminationConfirmed = $(if ($kill) { [bool]$kill.terminationConfirmed } else { $null }); transcriptText = $tText }
+}
+
+function Write-ChainTranscriptCopy([string]$Backend, [string]$tText) {
+    $tPath = Join-Path $RunDir "chain-$Backend.out.txt"
+    $copySec = [int][Math]::Min(30.0, [double]$ProbeTimeoutSec)
+    # r3 (r2 pass 5 A1 sibling): a name that was not pinned was written BY NAME (the base write), so a leaf replaced by a link between the kind check and the write was
+    # written through. The pin is taken at the folder's FINAL path (VenueLegSpecPreflight.psm1 PinFinal: a junctioned -RunDir is pinned too) and only the PINNED path is
+    # written; a name that cannot be pinned costs the copy (REFUSED, kind=unpinned when it is still absent or a regular file), never an unpinned write.
+    # r4 (adversary r4 pass 6 A2 sibling): the worker's native pin carries the copy's grant (taken here, before the worker starts, so it ends no later than Invoke-Bounded's
+    # own 30 s): a folder lookup that answers after the wait gave up creates nothing (rc 4, REFUSED, so it costs only the copy)
+    $copyQpcEnd = [Diagnostics.Stopwatch]::GetTimestamp() + $copySec * [Diagnostics.Stopwatch]::Frequency
+    $copyUtcEnd = [DateTime]::UtcNow.AddSeconds($copySec).Ticks
+    $tw = Invoke-Bounded {
+        param([string]$P, [string]$Text, [long]$QpcEnd, [long]$UtcEnd)
+        $h = $null; $pp = $null; $e = $null
+        $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)
+        try {
+            # r10 (adversary pass 17 A2): the native pin's last grant check is before its final-path metadata stage, so a pin can come back after the copy's grant ended;
+            # the write starts only inside that grant (monotonic and UTC), else the copy is refused and nothing is written
+            if ($rc -eq 0 -and ([Diagnostics.Stopwatch]::GetTimestamp() -ge $QpcEnd -or [DateTime]::UtcNow.Ticks -ge $UtcEnd)) { return "REFUSED path=$P kind=late (the pin answered after the copy's grant ended; nothing was written)" }
+            # r11 (adversary pass 18 A4, sibling :440): a pin that answered rc 4 (its grant ended), or any answer once the grant is over, starts no attribute lookup
+            if ($rc -ne 0 -and ($rc -eq 4 -or [Diagnostics.Stopwatch]::GetTimestamp() -ge $QpcEnd -or [DateTime]::UtcNow.Ticks -ge $UtcEnd)) { return "REFUSED path=$P kind=late (the copy's grant ended before its pin answered: $($e -replace '\s+', ' '); nothing was written)" }
+            if ($rc -ne 0 -or -not $pp) {
+                $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
+                $k = $(if ($null -eq $a) { '' } elseif ($a -is [string]) { $a } elseif ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
+                return "REFUSED path=$P kind=$(if ($k) { $k } else { 'unpinned' }) ($($e -replace '\s+', ' '))"
+            }
+            [IO.File]::WriteAllText($pp, $Text)
+            'WRITTEN'
+        } catch { "FAILED $($_.Exception.Message)" } finally { if ($h) { $h.Dispose() } }
+    } @($tPath, $tText, $copyQpcEnd, $copyUtcEnd) $copySec
+    if (-not $tw.ok -or [string]$tw.value -cne 'WRITTEN') {
+        $why = $(if ($tw.ok) { [string]$tw.value } else { [string]$tw.error })
+        try { [Console]::Error.WriteLine("chain transcript write failed for ${Backend}: $($why -replace '\s+', ' ')") } catch { }
+    }
 }
 
 function Get-RowFigures([string]$ReceiptPath, $Leg, [string]$Backend, [object]$PublishedSha = $null) {
@@ -516,7 +645,19 @@ foreach ($b in $StandardBackends) {
     if (-not $chainComplete) { if ($null -eq $typed) { $typed = @{ reason = 'CHAIN_FAILED'; detail = "the $b chain exit ($($c.exit)) and its CHAIN_RESULT (exitCode $resultExit) are not a documented, agreeing pair; its legs are recorded as EVIDENCE_INCOMPLETE" } }; break }
     switch ($c.exit) {
         0 { }
-        2 { if ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }; break }
+        2 {
+            # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5 (adversary pass 7 A8): exit 2 is also the chain's TRANSCRIPT_PATH_REFUSED stop. It keeps reason USAGE (as the baseline's own
+            # transcript refusal) but carries the chain's record and the refused name (its NOT_RUN row's reason), never 'refused its arguments (CHAIN_USAGE)'.
+            # r5 (pass 8 A7): the path comes only from a NOT_RUN refusal row. r5 (pass 8 A1): after an earlier backend's LEG_FAILED (the one typed cause that lets the next
+            # backend run) the first cause still decides the exit, and this chain's refusal and its path are added to that detail, never dropped.
+            if ($stop -ceq 'TRANSCRIPT_PATH_REFUSED') {
+                $tpr = @(@($c.result.legs) | Where-Object { $_ -and $_.PSObject.Properties['status'] -and [string]$_.status -ceq 'NOT_RUN' -and $_.PSObject.Properties['verdict'] -and [string]$_.verdict -ceq 'TRANSCRIPT_PATH_REFUSED' -and $_.PSObject.Properties['reason'] -and [string]$_.reason } | Select-Object -First 1)
+                $tprDetail = "TRANSCRIPT_PATH_REFUSED $(if ($tpr.Count -gt 0) { [string]$tpr[0].reason } else { 'path=unknown (the chain named no NOT_RUN refusal row)' }) (the $b chain refused a transcript name in its run folder; no leg was measured past it)"
+                if ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = $tprDetail } }
+                else { $typed.detail = "$($typed.detail); then $tprDetail" }
+            } elseif ($null -eq $typed) { $typed = @{ reason = 'USAGE'; detail = "the $b chain refused its arguments (CHAIN_USAGE)" } }
+            break
+        }
         3 {
             if ($null -eq $typed) {
                 if ($rows.Count -gt 0) { $typed = @{ reason = 'BASELINE_CAP_EXCEEDED'; detail = "the $b chain hit its deadline after $($rows.Count) leg(s) had run" } }
@@ -531,17 +672,24 @@ foreach ($b in $StandardBackends) {
     if ($null -ne $typed -and $typed.reason -cne 'LEG_FAILED') { break }
     if ($null -eq $c.result -and $null -eq $typed) { $typed = @{ reason = 'CHAIN_FAILED'; detail = "the $b chain printed no CHAIN_RESULT" }; break }
 }
+# r10 (adversary pass 15 A3): the operator's transcript copies, written after the LAST chain so no chain's budget pays for one (each a bounded worker of -ProbeTimeoutSec)
+foreach ($c in $chains) { Write-ChainTranscriptCopy ([string]$c.backend) ([string]$c.transcriptText) }
 
 # ------------------------------------------------------------------ 4. the trend rows ---------------------------------------------------------------------------
 $hubEnd = Get-HubLoad
 $load = [ordered]@{ host = $hubStart.host; start = [ordered]@{ utc = $hubStart.utc; commitGiB = $hubStart.commitGiB; cpuPercent = $hubStart.cpuPercent }; end = [ordered]@{ utc = $hubEnd.utc; commitGiB = $hubEnd.commitGiB; cpuPercent = $hubEnd.cpuPercent } }
+# r8 (pass 12 A4): rowsAppended is the number of rows the trend file took, set only after the append returned; a failed append leaves it 0
+$trendRowsAppended = 0
 if ($rows.Count -gt 0) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TrendFile) | Out-Null
     $text = ($rows | ForEach-Object { $_['hubLoad'] = $load; ($_ | ConvertTo-Json -Compress -Depth 8) }) -join "`n"
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text + "`n")
     # F: ONE write under a machine-wide named mutex, the file opened shared for read AND write: a second run appending to the same trend file waits its turn (no sharing violation,
     # no row lost, no line interleaved). The rows are first written to the run dir, so a lost mutex or a failed write still leaves them on disk.
-    [IO.File]::WriteAllBytes((Join-Path $RunDir 'baseline-rows.jsonl'), $bytes)
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r7 (r6 pass 11 A5): the run-dir copy is best effort: a write that fails (a directory at that name) is reported on stderr and never
+    # throws past the typed cause decided above (a LEG_FAILED, a chain's transcript refusal) before BASELINE_EXIT, BASELINE_RESULT and its exit code; the trend append goes on
+    $rowsCopy = Join-Path $RunDir 'baseline-rows.jsonl'
+    try { [IO.File]::WriteAllBytes($rowsCopy, $bytes) } catch { $rowsCopy = $null; try { [Console]::Error.WriteLine("baseline rows copy write failed for '$(Join-Path $RunDir 'baseline-rows.jsonl')': $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
     $mutexName = 'Global\MLV-VenueBaselineTrend-' + [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($TrendFile).ToLowerInvariant()))).Replace('-', '').Substring(0, 24)
     $trendMutex = [Threading.Mutex]::new($false, $mutexName)
     $held = $false
@@ -550,7 +698,13 @@ if ($rows.Count -gt 0) {
         if (-not $held) { throw 'the trend-file mutex was not won in 60 s' }
         $fs = [IO.File]::Open($TrendFile, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
         try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
-    } catch { if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message)); the rows are in $RunDir\baseline-rows.jsonl" } } }
+        $trendRowsAppended = $rows.Count
+    } catch {
+        $trendDetail = "the trend file '$TrendFile' was not appended ($($_.Exception.Message -replace '\s+', ' ')); $(if ($rowsCopy) { "the rows are in $RunDir\baseline-rows.jsonl" } else { 'the run-dir rows copy was not written either: no copy of the rows is on disk (see stderr)' })"
+        # r8 (pass 12 A4): an earlier typed cause (a LEG_FAILED) keeps the exit, and the failed append is named after it instead of being dropped
+        if ($null -eq $typed) { $typed = @{ reason = 'TREND_APPEND_FAILED'; detail = $trendDetail } }
+        else { $typed.detail = "$($typed.detail); then TREND_APPEND_FAILED $trendDetail" }
+    }
     finally { if ($held) { try { $trendMutex.ReleaseMutex() } catch { } }; $trendMutex.Dispose() }
 }
 # I3: a run in which no row carries a figure is never OK. It keeps exit 0 (the BASELINE-EXIT-NO-MEASUREMENT-1 behaviour) under its own token.
@@ -560,16 +714,18 @@ if ($rows.Count -gt 0) {
 $measuredRows = @($rows | Where-Object { $_.status -ceq 'RAN' -and $null -ne $_.fps -and (Test-DvHostLoadRowClean -Row $_) }).Count
 $reason = $(if ($typed) { $typed.reason } elseif ($measuredRows -eq 0) { 'NO_MEASUREMENT' } else { 'OK' })
 $code = [int]$ExitCodes[$reason]
-$noMeasurementDetail = "no row carries a figure ($($rows.Count) row(s) appended, 0 measured); this is NOT an OK run"
+$noMeasurementDetail = "no row carries a figure ($trendRowsAppended row(s) appended, 0 measured); this is NOT an OK run"
 $summary = [ordered]@{
     schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; sourceCommit = $commit; buildManifestSha256 = $manifest; runDir = $RunDir; trendFile = $TrendFile
     startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o'); maxTotalSec = $MaxTotalSec; exitCode = $code; reason = $reason
-    detail = $(if ($typed) { $typed.detail } elseif ($reason -ceq 'NO_MEASUREMENT') { $noMeasurementDetail } else { $null }); rowsAppended = $rows.Count; measuredRows = $measuredRows
+    detail = $(if ($typed) { $typed.detail } elseif ($reason -ceq 'NO_MEASUREMENT') { $noMeasurementDetail } else { $null }); rowsAppended = $trendRowsAppended; measuredRows = $measuredRows
     wallClockBound = $wallClockBound; hubLoad = $load
     chains = @($chains | ForEach-Object { [ordered]@{ backend = $_.backend; exit = $_.exit; timedOut = $_.timedOut; killAttempted = $_.killAttempted; terminationConfirmed = $_.terminationConfirmed
         stopReason = $_.result.stopReason; ran = $_.result.ran; failed = $_.result.failed; notRun = $_.result.notRun } })
 }
-[IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8))
+# r7 (r6 pass 11 A5): the result file is best effort as Stop-Baseline's is: a write that fails (a directory at that name) is reported on stderr, and the typed lines and the
+# exit code below still reach the caller (stdout is the run's own contract)
+try { [IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8)) } catch { try { [Console]::Error.WriteLine("baseline result file write failed for '$(Join-Path $RunDir 'baseline-result.json')': $($_.Exception.Message -replace '\s+', ' ')") } catch { } }
 Out-Line "BASELINE_EXIT code=$code reason=$reason rows=$($rows.Count)$(if ($typed) { " detail=$($typed.detail)" } elseif ($reason -ceq 'NO_MEASUREMENT') { " detail=$noMeasurementDetail" })"
 Out-Line ('BASELINE_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 8))
 Complete-VenueProcess -ExitCode $code
