@@ -1006,5 +1006,108 @@ class AdversaryR14Tests(unittest.TestCase):
                 self.assertNotIn("private", err)
 
 
+class AdversaryR15Tests(unittest.TestCase):
+    """GPU-PREVIEW-PRESENTATION-RUNTIME-1 r15: adversary 3f4185a1 A5-A13 (producer), each input as the finding gives it."""
+
+    cell_refused = AdversaryR14Tests.cell_refused
+    cli = AdversaryR14Tests.cli
+
+    # A5: an unreadable or over-long evidence file is one refusal in a rewritten partial matrix, never a traceback
+    # that leaves an older measured matrix standing at --out
+    def test_a5_an_unloadable_file_still_rewrites_the_matrix(self):
+        def huge_int(tmp, req, ev):
+            (ev / "zz-huge.jsonl").write_text('{"schema":"x","pid":' + "9" * 5000 + "}\n")
+
+        def unreadable(tmp, req, ev):
+            (ev / "zz-dir.jsonl").mkdir()  # listed by the glob, and read_bytes raises an OSError (as a sharing violation does)
+
+        for mutate in (huge_int, unreadable):
+            with self.subTest(case=mutate.__name__):
+                def with_old(tmp, req, ev, mutate=mutate):
+                    (tmp / "out").mkdir(exist_ok=True)
+                    (tmp / "out" / "preview-matrix.json").write_text('{"status":"measured","old":true}')
+                    mutate(tmp, req, ev)
+                rc, text, err = self.cli(good_world(), with_old)
+                self.assertEqual(rc, 1, err)
+                doc = json.loads(text)
+                self.assertEqual(doc["status"], "partial")
+                self.assertNotIn("old", doc)
+                self.assertTrue(any(r.get("session", "").startswith("zz-") for r in doc["refusals"]), doc["refusals"])
+
+    # A6: the pause row's playing lead-in obeys the per-presentation scale rule (8 for requested 2, no clamp reason)
+    def test_a6_the_pause_lead_in_obeys_the_scale_rule(self):
+        world = good_world()
+        presents(find(world, "main-s2.jsonl"), "pause")[0]["actual_scale"] = 8
+        self.cell_refused(world, 2, "pause")
+
+    # A7: a clip switch is an aba event only; a seek or pause phase that opens clip B is refused
+    def test_a7_a_clip_switch_outside_aba_is_refused(self):
+        def seek_switch(w):
+            m = find(w, "main-s2.jsonl")
+            i = next(i for i, e in enumerate(m.events) if e["kind"] == "seek")
+            target = m.events[i + 1]
+            m.events.insert(i + 1, {"kind": "clip_open", "token": B})
+            target["clip"] = B
+            target["digest"]["width"], target["digest"]["height"] = CLIPS["B"]["display_width"], CLIPS["B"]["display_height"]
+            j = next(k for k, e in enumerate(m.events) if k > i + 2 and e["kind"] == "seek")
+            m.events.insert(j, {"kind": "clip_open", "token": A})
+            renumber(m)
+            return 2, "seek"
+
+        def pause_switch(w):
+            m = find(w, "main-s2.jsonl")
+            i = next(i for i, e in enumerate(m.events) if e["kind"] == "pause")
+            m.events.insert(i + 1, {"kind": "clip_open", "token": B})
+            p = m.events[i + 2]
+            p["clip"] = B
+            p["digest"]["width"], p["digest"]["height"] = CLIPS["B"]["display_width"], CLIPS["B"]["display_height"]
+            j = next(k for k, e in enumerate(m.events) if e["kind"] == "phase" and e["phase"] == "aba")
+            m.events.insert(j, {"kind": "clip_open", "token": A})
+            renumber(m)
+            return 2, "pause"
+
+        for mutate in (seek_switch, pause_switch):
+            with self.subTest(case=mutate.__name__):
+                world = good_world()
+                scale, mode = mutate(world)
+                self.cell_refused(world, scale, mode)
+
+    # A8: the header's slots bind the records: a session that plays slot B's clip as A is refused
+    def test_a8_swapped_clip_tokens_are_refused(self):
+        world = good_world()
+        m = find(world, "main-s2.jsonl")
+        swap = {A: B, B: A}
+        for e in m.events:
+            if e["kind"] == "clip_open":
+                e["token"] = swap[e["token"]]
+            elif e["kind"] == "present":
+                e["clip"] = swap[e["clip"]]
+                info = CLIPS["A"] if e["clip"] == A else CLIPS["B"]
+                e["digest"]["width"], e["digest"]["height"] = info["display_width"], info["display_height"]
+                e["digest"]["sha256"] = pixels(e["clip"], e["frame"], e["actual_scale"])
+        rows, _ = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertFalse([r for r in rows if r["scale"] == 2 and r["mode"] != "no-readback"], rows)
+
+    # A10: a cpu-fallback reason is a reason, not blank space
+    def test_a10_a_blank_fallback_reason_is_refused(self):
+        for reason in (" ", "  ", " x"):
+            with self.subTest(reason=reason):
+                world = good_world()
+                for p in presents(find(world, "main-s2.jsonl"), "cold"):
+                    p["backend"], p["route"], p["reason"] = "cpu-fallback", "cpu", reason
+                self.cell_refused(world, 2, "cold")
+
+    # A13: a seek binds the serial before it and belongs to the seek phase
+    def test_a13_a_seek_outside_the_seek_phase_or_with_a_wrong_serial_is_refused(self):
+        world = good_world()
+        m = find(world, "main-s2.jsonl")
+        i = next(i for i, e in enumerate(m.events) if e["kind"] == "phase" and e["phase"] == "warm")
+        m.events.insert(i + 1, {"kind": "seek", "request_serial": -1, "target_frame": 4294967295})
+        renumber(m)
+        rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertNotIn((2, "warm"), {(r["scale"], r["mode"]) for r in rows})
+        self.assertTrue(refusals)
+
+
 if __name__ == "__main__":
     unittest.main()

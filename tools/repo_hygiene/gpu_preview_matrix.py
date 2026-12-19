@@ -361,6 +361,9 @@ def check_session_identity(session: dict, binding: dict, host: str, clips: dict)
     tokens = {c["token"] for c in clips.values()}
     for slot, token in head["clips"].items():
         refuse(token in tokens, "CROSS_CLIP", f"{name} clip slot {slot} token {token!r} is not a consented clip")
+        # r15 (adversary 3f4185a1 A8): a declared slot is the request's own slot, so A and B cannot trade places
+        refuse(slot in clips and clips[slot]["token"] == token, "CROSS_CLIP",
+               f"{name} clip slot {slot!r} does not declare the request's clip for that slot")
 
 
 def _phases(session: dict) -> list[dict]:
@@ -388,6 +391,18 @@ def _phases(session: dict) -> list[dict]:
             current = {"mode": ev["phase"], "start": ev, "events": [], "end": None, "clip_at_start": loaded}
             phases.append(current)
             continue
+        # r15 (adversary 3f4185a1 A7, A13): each control record belongs to its own phase. A clip switch happens before
+        # the first phase or inside aba, a seek inside seek, a pause inside pause; anywhere else it would put a frame
+        # of another clip or another position into a row whose own rules never look for it
+        mode_now = current["mode"] if current is not None else None
+        if kind == "clip_open":
+            refuse(mode_now in (None, "aba"), "CROSS_CLIP",
+                   f"{session['name']} switched clips inside the {mode_now} phase at seq {seq}")
+        if kind == "seek":
+            refuse(mode_now == "seek", "STALE_PRESENT", f"{session['name']} seek inside the {mode_now} phase at seq {seq}")
+        if kind == "pause":
+            refuse(mode_now == "pause", "STALE_PRESENT",
+                   f"{session['name']} pause inside the {mode_now} phase at seq {seq}")
         if kind == "clip_open":
             loaded = ev.get("token")
             refuse(loaded in session["head"]["clips"].values(), "CROSS_CLIP",
@@ -426,6 +441,9 @@ def _phases(session: dict) -> list[dict]:
     refuse(ended, "BAD_EVIDENCE", f"{session['name']} has no end record (truncated session)")
     for ph in phases:
         refuse(ph["end"] is not None, "BAD_EVIDENCE", f"{session['name']} phase {ph['mode']} never closed")
+    # r15 (adversary 3f4185a1 A8): the session plays the request's clip A; clip B only ever appears inside aba
+    refuse(not phases or phases[0]["clip_at_start"] == session["head"]["clips"].get("A"), "CROSS_CLIP",
+           f"{session['name']} does not start on its declared clip A")
     return phases
 
 
@@ -478,6 +496,18 @@ def _check_presentation(p: dict, scale: int, mode: str, clips_by_token: dict) ->
     reason = p.get("reason", "")
     refuse(isinstance(reason, str) and _REASON.fullmatch(reason) is not None, "BAD_REASON",
            f"{mode} s{scale} serial {p.get('serial')} reason is not a reason code")
+    # r15 (adversary 3f4185a1 A6, A10): the scale and reason rules hold per presentation, so a presentation a row is
+    # not made of (the pause lead-in) cannot carry an undeclared scale, and a fallback reason is never blank space
+    cuda, actual = backend == "cuda", p["actual_scale"]
+    if actual != scale:
+        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP,
+               "BAD_SCALE", f"{mode} s{scale} serial {p.get('serial')} presented at {actual} without the declared "
+               "CUDA clamp")
+    elif cuda:
+        refuse(reason == "", "BAD_REASON", f"{mode} s{scale} serial {p.get('serial')} CUDA presentation carries a reason")
+    if not cuda:
+        refuse(reason.strip() == reason and reason not in ("", DECLARED_CLAMP), "SILENT_FALLBACK",
+               f"{mode} s{scale} serial {p.get('serial')} cpu-fallback without its own reason")
     clip = clips_by_token.get(p.get("clip"))
     refuse(clip is not None, "CROSS_CLIP", f"serial {p.get('serial')} clip {p.get('clip')!r} is not consented")
     _check_digest(p, clip)
@@ -523,8 +553,8 @@ def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     elif cuda:
         refuse(reason == "", "BAD_REASON", f"{mode} s{scale} CUDA row carries reason {reason!r}")
     if not cuda:
-        refuse(isinstance(reason, str) and reason not in ("", DECLARED_CLAMP), "SILENT_FALLBACK",
-               f"{mode} s{scale} cpu-fallback without its own reason")
+        refuse(isinstance(reason, str) and reason.strip() == reason and reason not in ("", DECLARED_CLAMP),
+               "SILENT_FALLBACK", f"{mode} s{scale} cpu-fallback without its own reason")
     if mode == "no-readback":
         refuse(cuda, "SILENT_FALLBACK", f"no-readback s{scale} fell back to {backend}")
         refuse(all(p.get("route") == NO_READBACK_ROUTE for p in presents), "READBACK",
@@ -757,6 +787,12 @@ def run(args, footage_table=None) -> int:
             sessions.append(load_session(p))
         except Refusal as r:
             load_refusals.append(_refusal(r, session=p.name))
+        except (OSError, ValueError, RecursionError) as exc:
+            # r15 (adversary 3f4185a1 A5): a listed file that cannot be read (a sharing violation, a directory) or
+            # parsed (an integer past Python's digit limit, nesting past the recursion limit) is one refusal in the
+            # rewritten partial matrix; the exception text is not kept, since it can carry a path or an evidence value
+            load_refusals.append({"session": p.name, "code": "BAD_EVIDENCE",
+                                  "detail": f"BAD_EVIDENCE: {p.name} could not be loaded ({type(exc).__name__})"})
     rows, refusals = assemble(sessions, binding, host, clips)
     refusals = load_refusals + refusals
     complete = not refusals and len(rows) == len(SCALES) * len(MODES)
