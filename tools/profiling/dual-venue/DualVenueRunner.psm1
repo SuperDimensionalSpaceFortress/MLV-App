@@ -507,7 +507,9 @@ function Invoke-DvGit {
     # DV_GIT_TIMEOUT stderr, so the caller refuses typed instead of waiting out the CI job cap. git gets a closed stdin, no prompt and no pager.
     # A git that exits while a process it started still holds its stdout/stderr open is killed the same way and is exit -1 with a
     # DV_GIT_PIPE_STRAGGLER stderr: every bounded failure is exit -1 with a typed stderr, never git's exit code with partial bytes.
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs)
+    # -Environment: variables set for this one git after the removals below (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1 r13: GIT_ATTR_NOSYSTEM for the
+    # committed-attribute reads of Get-DvCommittedFile); a name the removals drop cannot be set back through it.
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string[]]$GitArgs, [hashtable]$Environment = @{})
     $psi = [System.Diagnostics.ProcessStartInfo]::new($script:DvGitExecutable)
     $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true; $psi.CreateNoWindow = $true
     $psi.Environment['GIT_TERMINAL_PROMPT'] = '0'; $psi.Environment['GIT_PAGER'] = 'cat'
@@ -525,6 +527,10 @@ function Invoke-DvGit {
     # (r4, adversary A4 on 7c66c004: in a partial clone a read of a blob the clone lacks made git FETCH it from the promisor remote and write it into the object store, so
     # a read-only reader wrote; git 2.44+ never lazy-fetches with this set, whatever the caller's environment says -- tools/coordination/lane-dirty-save.ps1:69 does the same)
     $psi.Environment['GIT_NO_LAZY_FETCH'] = '1'
+    foreach ($name in @($Environment.Keys)) {
+        if ([string]$name -match '^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|NAMESPACE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|NO_LAZY_FETCH)$' -or [string]$name -match '^GIT_(TRACE|REDIRECT_)') { continue }
+        $psi.Environment[[string]$name] = [string]$Environment[$name]
+    }
     foreach ($a in (@('--no-replace-objects', '-C', $RepoRoot) + $GitArgs)) { [void]$psi.ArgumentList.Add($a) }
     $limit = Get-DvGitTimeoutMilliseconds
     # A fresh tag per call, inherited by everything git starts: how Stop-DvGitCall finds those children on Linux once their parent is gone.
@@ -619,25 +625,108 @@ function Get-DvCommittedFile {
     The bytes of a tracked file AS COMMITTED at HEAD of $RepoRoot (git rev-parse HEAD:<path> + git cat-file blob), refused
     when the working copy differs from that blob. Returns [pscustomobject]@{ ok; reason; text; blobSha; headSha; lastCommit }.
     reason is a typed token: ADMISSION_SOURCE_NOT_COMMITTED (no HEAD, or the path is not in HEAD) or
-    ADMISSION_SOURCE_DIRTY (the working copy is not byte-identical to the committed blob, after git's own normalisation).
+    ADMISSION_SOURCE_DIRTY (the working copy is not byte-identical to the committed blob, after git's own normalisation, or that cannot be
+    proven from the attributes committed at that revision alone).
+    -Commit: the revision to read, resolved once by the caller (Resolve-DvAdmissionSources reads both sources at one HEAD); empty = HEAD, resolved once here.
     #>
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$RelativePath)
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$RelativePath, [string]$Commit = '')
     $bad = { param($token) [pscustomobject]@{ ok = $false; reason = $token; text = $null; blobSha = $null; headSha = $null; lastCommit = $null } }
-    $head = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')
+    # ONE REVISION FOR EVERY READ (r13, adversary r11 pass-2 A4 on 15fb5be1: the filter check and the hash each named HEAD, so a HEAD moved between them
+    # checked the filter under one commit's attributes and hashed under another's). HEAD is resolved once, and the blob, the attribute layers, the
+    # attribute verdicts, the hash and the last commit all name that commit id.
+    # A given -Commit must itself name a commit (r13, adversary r13 pass A5 on 2e553c1f: a tree id was read and returned as headSha).
+    if (-not [string]::IsNullOrEmpty($Commit) -and $Commit -cnotmatch '^[0-9a-f]{40}$') { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    $head = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', $(if ([string]::IsNullOrEmpty($Commit)) { 'HEAD^{commit}' } else { "$Commit^{commit}" }))
     if ($head.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $headSha = ([Text.Encoding]::ASCII.GetString($head.bytes)).Trim()
-    $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', "HEAD:$RelativePath")
+    if ($headSha -cnotmatch '^[0-9a-f]{40}$') { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    if (-not [string]::IsNullOrEmpty($Commit) -and -not [string]::Equals($headSha, $Commit, [StringComparison]::Ordinal)) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
+    $blob = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', "${headSha}:$RelativePath")
     if ($blob.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $blobSha = ([Text.Encoding]::ASCII.GetString($blob.bytes)).Trim()
     if ($blobSha -cnotmatch '^[0-9a-f]{40}$') { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
     $workFile = Join-Path $RepoRoot ($RelativePath -replace '/', '\')
     if (-not (Test-Path -LiteralPath $workFile -PathType Leaf)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
-    # hash-object applies the same clean filters git applies on commit, so an unchanged checkout hashes to the committed blob.
-    $work = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('hash-object', '--', $workFile)
+    # GIT'S OWN VERDICT UNDER THE COMMITTED ATTRIBUTES (REFERENCE-FRAME-OFF-JOB-AMBIENT-RECON-ENV-1 r11). The working copy is unchanged exactly when git,
+    # reading the attributes COMMITTED at HEAD (--attr-source=<that commit id>, r13) for this path (--path), hashes it to the committed blob: every conversion git applies on
+    # commit (text, eol, the legacy crlf spelling, core.autocrlf, working-tree-encoding, ident) is git's own, never a rule rebuilt here. Rounds r10 and r11
+    # rebuilt them by hand under a caller whose git reads no attributes (the reference-frame generator sets GIT_ATTR_SOURCE to the empty tree), and each
+    # pass found one more attribute: a CRLF checkout of `text eol=crlf` read as dirty (pass-21 A6), a CRLF edit of `-text` admitted (r10 A1; again under
+    # core.autocrlf=true, r10 pass-2 A1; again as `!text !eol -crlf`, r11 A1), git's own UTF-16LE checkout under working-tree-encoding read as dirty (r11 A2).
+    # The generator hides the attributes so that no filter driver a committed row names can run (adversary pass-11 A3); a filter is the one conversion
+    # that runs a command, so a path whose filter attribute is set (or cannot be read) is refused before hash-object runs, and none runs here.
+    # THE ATTRIBUTES ARE THE COMMITTED ONES ALONE (r13, adversary r11 pass-2 A2 and A3 on 15fb5be1). git ranks $GIT_COMMON_DIR/info/attributes ABOVE the
+    # committed rows (a local `text eol=lf -filter` there hid a committed filter and converted a CRLF edit), adds rows from core.attributesFile (or its XDG
+    # default) and the system file below them, and reads a committed .gitattributes blob the object store lacks as an absent layer (exit 0, `unspecified`;
+    # probe-attr-2 in the r13 run dir). So: every .gitattributes on the path's ancestry at $headSha must be a blob this repository holds (GIT_NO_LAZY_FETCH
+    # is set, so a missing one is a refusal, never a fetch); an info/attributes file with any row is refused; and the verdicts below name the global file
+    # /dev/null (command-level configuration, an empty file to git on every platform) and run with GIT_ATTR_NOSYSTEM.
+    # '.gitattributes', 'tools/.gitattributes', ... down to the file's own folder
+    $layers = [Collections.Generic.List[string]]::new()
+    $prefix = ''
+    foreach ($segment in @($RelativePath -split '/')) { $layers.Add($prefix + '.gitattributes'); $prefix += $segment + '/' }
+    $listed = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs (@('ls-tree', '-z', $headSha, '--') + $layers)
+    if ($listed.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $layerIds = [Collections.Generic.List[string]]::new()
+    foreach ($row in @([Text.Encoding]::UTF8.GetString($listed.bytes).Split([char]0) | Where-Object { $_.Length -gt 0 })) {
+        if ($row -cnotmatch '^100(644|755) blob (?<id>[0-9a-f]{40})\t') { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+        $layerIds.Add($Matches['id'])
+    }
+    # $true when every committed layer is a blob this repository holds. Checked BEFORE the attribute verdict and again AFTER the hash (r16, adversary r15
+    # pass A5 on 600d8ea2: a loose layer blob that disappeared after its check and before check-attr was read as an absent layer, so core.autocrlf hashed a
+    # CRLF edit of a `-text` source to its LF blob and the edit was admitted), so a layer missing at either check refuses. Boundary, as for info/attributes
+    # below: a blob removed and restored between the two checks, faster than the hash runs, is the repository's own object store changing under the reader.
+    $layersHeld = {
+        foreach ($layerId in $layerIds) {
+            if ((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-e', $layerId)).exitCode -ne 0) { return $false }
+        }
+        return $true
+    }
+    if (-not (& $layersHeld)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $infoPathRead = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--git-path', 'info/attributes')
+    if ($infoPathRead.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $infoPath = [Text.UTF8Encoding]::new($false).GetString($infoPathRead.bytes).TrimEnd("`r", "`n")
+    if ([string]::IsNullOrEmpty($infoPath)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    if (-not [IO.Path]::IsPathRooted($infoPath)) { $infoPath = Join-Path $RepoRoot $infoPath }
+    # $true when info/attributes is absent or holds no row. git skips a leading UTF-8 byte order mark and reads a line whose first non-blank character is
+    # '#' as a comment (r13, adversary r13 pass A4 on 2e553c1f: a BOM-led comment-only file was refused). It is read BEFORE the attribute verdict and again
+    # AFTER the hash (adversary r13 pass A1 on 2e553c1f: a row written between the two was read by the hash), so a row present at either read refuses.
+    # Boundary: a writer that adds a row and removes it again between the two reads, faster than the hash runs, is the repository's own git directory
+    # changing under the reader, the same class as its config (the generator's header: the repository itself, read as it is).
+    $infoHasNoRow = {
+        try {
+            if ([IO.Directory]::Exists($infoPath)) { return $false }
+            if (-not [IO.File]::Exists($infoPath)) { return $true }
+            $infoText = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($infoPath))
+            if ($infoText.Length -gt 0 -and $infoText[0] -eq [char]0xFEFF) { $infoText = $infoText.Substring(1) }
+            foreach ($infoLine in $infoText.Split("`n")) {
+                $infoRow = $infoLine.Trim()
+                if ($infoRow.Length -gt 0 -and -not $infoRow.StartsWith('#', [StringComparison]::Ordinal)) { return $false }
+            }
+            return $true
+        } catch { return $false }
+    }
+    if (-not (& $infoHasNoRow)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $attrArgs = @('-c', 'core.attributesFile=/dev/null', "--attr-source=$headSha")
+    $attrEnv = @{ GIT_ATTR_NOSYSTEM = '1' }
+    # NO FILTER ATTRIBUTE AT ALL (r13, adversary r11 pass-2 A1 on 15fb5be1: a committed literal `filter=unset` or `filter=unspecified` printed like git's
+    # own states in `check-attr filter`, so it passed and hash-object ran with that driver name). `check-attr -z --all` lists only attributes a row
+    # specifies, macros expanded, as NUL-separated <path> <attribute> <value> triples: any `filter` triple (a driver, a literal value, or -filter) is
+    # refused, and so is output that is not whole triples. No committed row of this repository names filter for an admission source.
+    $all = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs ($attrArgs + @('check-attr', '-z', '--all', '--', $RelativePath)) -Environment $attrEnv
+    if ($all.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    $fields = [Text.Encoding]::UTF8.GetString($all.bytes).Split([char]0)
+    if ($fields.Count % 3 -ne 1 -or $fields[$fields.Count - 1].Length -ne 0) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    for ($field = 0; $field + 2 -lt $fields.Count; $field += 3) {
+        if ([string]::Equals($fields[$field + 1], 'filter', [StringComparison]::Ordinal)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    }
+    $work = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs ($attrArgs + @('hash-object', "--path=$RelativePath", '--', $workFile)) -Environment $attrEnv
     if ($work.exitCode -ne 0 -or ([Text.Encoding]::ASCII.GetString($work.bytes)).Trim() -cne $blobSha) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    if (-not (& $infoHasNoRow)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
+    if (-not (& $layersHeld)) { return (& $bad 'ADMISSION_SOURCE_DIRTY') }
     $content = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', 'blob', $blobSha)
     if ($content.exitCode -ne 0) { return (& $bad 'ADMISSION_SOURCE_NOT_COMMITTED') }
-    $last = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('log', '-1', '--format=%H', 'HEAD', '--', $RelativePath)
+    $last = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('log', '-1', '--format=%H', $headSha, '--', $RelativePath)
     $text = [Text.UTF8Encoding]::new($false).GetString($content.bytes)
     if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
     [pscustomobject]@{ ok = $true; reason = $null; text = $text; blobSha = $blobSha; headSha = $headSha
@@ -768,13 +857,18 @@ function Resolve-DvAdmissionSources {
     if (-not [string]::IsNullOrWhiteSpace($ConsentPath) -or -not [string]::IsNullOrWhiteSpace($VenueTablePath)) {
         $res.reason = 'TEST_SEAM_IN_PRODUCTION'; return [pscustomobject]$res
     }
-    $table = Get-DvCommittedFile -RepoRoot $RepoRoot -RelativePath $script:VenueTableRelativePath
+    # BOTH SOURCES FROM ONE HEAD (r13, advisory r11 pass-2 A6 and r11 pass-1 A4, the A4 class: each read resolved HEAD for itself, so a checkout moved
+    # between them returned table A with headCommit B). HEAD is resolved once and both reads, and headCommit, name that commit.
+    $head = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD^{commit}')
+    $headSha = $(if ($head.exitCode -eq 0) { ([Text.Encoding]::ASCII.GetString($head.bytes)).Trim() } else { '' })
+    if ($headSha -cnotmatch '^[0-9a-f]{40}$') { $res.reason = 'ADMISSION_SOURCE_NOT_COMMITTED'; return [pscustomobject]$res }
+    $table = Get-DvCommittedFile -RepoRoot $RepoRoot -RelativePath $script:VenueTableRelativePath -Commit $headSha
     if (-not $table.ok) { $res.reason = $table.reason; return [pscustomobject]$res }
-    $consent = Get-DvCommittedFile -RepoRoot $RepoRoot -RelativePath $script:ConsentRelativePath
+    $consent = Get-DvCommittedFile -RepoRoot $RepoRoot -RelativePath $script:ConsentRelativePath -Commit $headSha
     if (-not $consent.ok) { $res.reason = $consent.reason; return [pscustomobject]$res }
     $res.tableText = $table.text; $res.consentText = $consent.text
     $res.venueTableBlobSha = $table.blobSha; $res.consentBlobSha = $consent.blobSha
-    $res.headCommit = $consent.headSha; $res.consentLastCommit = $consent.lastCommit
+    $res.headCommit = $headSha; $res.consentLastCommit = $consent.lastCommit
     $res.ok = $true
     [pscustomobject]$res
 }
