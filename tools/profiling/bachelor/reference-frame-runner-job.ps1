@@ -495,13 +495,22 @@ if (-not $referenceFrameIsChild) {
                 $childAst = [System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes), [ref]$childTokens, [ref]$childParseErrors)
                 if (@($childParseErrors).Count -ne 0) { throw 'request' }
                 $childWrites = [System.Collections.Generic.List[object]]::new()
+                $childDotSourced = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($childCall in @($childAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and
+                        $node.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true))) {
+                    $childCalled = $childCall.GetCommandName()
+                    if (-not [string]::IsNullOrEmpty($childCalled)) { [void]$childDotSourced.Add([regex]::Replace($childCalled, '^(?i:global|local|script|private):', '')) }
+                }
                 foreach ($childNode in @($childAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -or
                         $node -is [System.Management.Automation.Language.UnaryExpressionAst] -or $node -is [System.Management.Automation.Language.ForEachStatementAst] }, $true))) {
                     $childTargets = if ($childNode -is [System.Management.Automation.Language.AssignmentStatementAst]) { @($childNode.Left) }
                                     elseif ($childNode -is [System.Management.Automation.Language.ForEachStatementAst]) { @($childNode.Variable) }
                                     elseif (@('PlusPlus', 'MinusMinus', 'PostfixPlusPlus', 'PostfixMinusMinus') -ccontains [string]$childNode.TokenKind) { @($childNode.Child) }
                                     else { @() }
-                    $childTargets = [System.Collections.Generic.Queue[object]]::new([object[]]$childTargets)
+                    # a node with no target yields nothing at all (not an empty array), so the queue is filled one item at a time
+                    $childQueue = [System.Collections.Generic.Queue[object]]::new()
+                    foreach ($childPart in @($childTargets)) { if ($null -ne $childPart) { $childQueue.Enqueue($childPart) } }
+                    $childTargets = $childQueue
                     while ($childTargets.Count -gt 0) {
                         $childTarget = $childTargets.Dequeue()
                         $childInner = if ($childTarget -is [System.Management.Automation.Language.ArrayLiteralAst]) { @($childTarget.Elements) }
@@ -512,7 +521,20 @@ if (-not $referenceFrameIsChild) {
                                       else { $null }
                         if ($null -ne $childInner) { foreach ($childPart in $childInner) { $childTargets.Enqueue($childPart) }; continue }
                         if ($childTarget -is [System.Management.Automation.Language.VariableExpressionAst]) {
-                            $childWrites.Add([pscustomobject]@{ name = [regex]::Replace([string]$childTarget.VariablePath.UserPath, '^(?i:global|local|script|private|variable):', ''); node = $childNode })
+                            # only a write that reaches the job's own scope: one with a script: or global: prefix, or one whose nearest enclosing script block
+                            # is the job's top level, a script block literal (it can be dot-sourced) or a function the job dot-sources. A function's own local
+                            # (the genuine job's `$seconds = [math]::Max(...)` inside a helper) is not the job's $Seconds.
+                            $childReaches = $childTarget.VariablePath.IsScript -or $childTarget.VariablePath.IsGlobal
+                            if (-not $childReaches) {
+                                $childScope = $childNode.Parent
+                                while ($null -ne $childScope -and $childScope -isnot [System.Management.Automation.Language.ScriptBlockAst]) { $childScope = $childScope.Parent }
+                                $childReaches = $null -eq $childScope -or [object]::ReferenceEquals($childScope, $childAst) -or
+                                    $childScope.Parent -isnot [System.Management.Automation.Language.FunctionDefinitionAst] -or
+                                    $childDotSourced.Contains([regex]::Replace([string]$childScope.Parent.Name, '^(?i:global|local|script|private):', ''))
+                            }
+                            if ($childReaches) {
+                                $childWrites.Add([pscustomobject]@{ name = [regex]::Replace([string]$childTarget.VariablePath.UserPath, '^(?i:global|local|script|private|variable):', ''); node = $childNode })
+                            }
                         }
                     }
                 }
