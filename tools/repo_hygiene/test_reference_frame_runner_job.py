@@ -2820,25 +2820,21 @@ class GeneratorTests(_GeneratorCase):
                      # r14 (r13 adversary pass-2 A1 on b3b1a1c5; r14 pass A1 on ec0bd66e named this seam): the names the scrub removed are judged by the verified
                      # bundle's own guard in the job's process, and a refusal is the capture's, decided before anything launches
                      "        if ($scrubbedNames.Count -gt 0) {\n"
-                     "            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'\n",
-                     # r15 (r15 adversary pass A2 on eabe7234; A1, A2 on 600d8ea2): both of the capture's calls, read exactly as the capture reads them, and the
-                     # script's load output is not a guard record. r17 (r16 pass A2 on cf62b0fa; r17 pass A1, A2 on 6a36effd): the capture's own preamble, in a
-                     # child pwsh (the -ExtraEnv set first, the -Environment call handed the -ExtraEnv table, nothing of the gate in the job's scopes)
-                     "                '$ErrorActionPreference = ''Stop'''\n"
-                     # (r17 pass A1 on d03cff86: the capture's own four pre-guard variables, before its -ExtraEnv)
-                     "                '$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED = ''1'''\n"
-                     "                '$env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY = ''1'''\n"
-                     "                '$env:MLVAPP_INTERACTIVE_TRACE = ''1'''\n"
-                     "                ('$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = ''' + $captureOut.Replace(\"'\", \"''\") + '''')\n"
-                     "                ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')\n"
-                     "                'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'\n"
-                     "                ('$null = . ''' + $scrubGuardPath.Replace(\"'\", \"''\") + '''')\n"
-                     "                'foreach ($envGate in @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $ExtraEnv))) { if ($envGate.verdict -ne "
-                     "''OK'') { Write-Output (''CAPTURE: REFUSED - '' + $envGate.message); exit 44 } }'\n"
-                     "                'exit 0'\n            ) -join '; '\n"
-                     "            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $guardCommand 2>&1 | ForEach-Object { \"$_\" })\n"
+                     "            $judgeMarker = 'REFERENCE_FRAME_SCRUB_JUDGED_ACCEPTED'\n",
+                     # r15 (r15 adversary pass A2 on eabe7234; A1, A2 on 600d8ea2), r17 (r16 pass A2 on cf62b0fa; r17 pass A1, A2 on 6a36effd; A1 on d03cff86), r18
+                     # (r17 pass A1 on 204ef128): the judge is the bundled capture itself, run by the job's own capture command in a child pwsh and stopped by line
+                     # breakpoints after its guard statement (the lines are the generator's, test_the_judging_child_runs_the_bundled_capture_itself_and_stops_after_its_guard);
+                     # a Start-Process breakpoint keeps the judge from ever launching the app
+                     "            $judgeCommand = ('$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + ''' -Line (",
+                     ") -Action { [Console]::Out.WriteLine(''' +\n"
+                     "                $judgeMarker + '''); [Console]::Out.Flush(); [Environment]::Exit(0) }; $null = Set-PSBreakpoint -Command Start-Process -Action { ' +\n"
+                     "                '[Console]::Out.WriteLine(''REFERENCE_FRAME_SCRUB_JUDGE_REACHED_A_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) }; ' + $captureCommand +\n"
+                     "                '; if ($null -eq $LASTEXITCODE) { exit 232 }; exit $LASTEXITCODE')\n"
+                     "            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $judgeCommand 2>&1 | ForEach-Object { \"$_\" })\n"
                      "            $guardRc = $LASTEXITCODE\n"
-                     "            if ($guardRc -eq 44) { $captureRefusal = $guardOutput } elseif ($guardRc -ne 0) { throw \"SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')\" }\n        }\n",
+                     "            if ($guardRc -eq 44) {\n                $captureRefusal = $guardOutput\n"
+                     "            } elseif ($guardRc -ne 0 -or $guardOutput.Count -eq 0 -or $guardOutput[-1] -cne $judgeMarker) {\n"
+                     "                throw \"SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')\"\n            }\n        }\n",
                      "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
                      "    if ($null -ne $captureRefusal) {\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",

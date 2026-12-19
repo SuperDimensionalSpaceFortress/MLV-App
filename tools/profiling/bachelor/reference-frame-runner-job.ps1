@@ -23,7 +23,10 @@
 # So is a -ToolsCommit whose gui-smoke-length-gate.ps1 does not declare the guard the job calls in its own process (r15, adversary r14 pass A3 on ec0bd66e:
 # Test-GuiSmokeParentEnvironment, judging the inherited names the job scrubs, with an -Environment table): REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD,
 # rather than exit 227 at captureSetup on a venue, which lost the capture's own acceptance or exit 44. That includes a gate script whose dot-source fails
-# before the guard exists, or whose guard the no-argument call cannot bind (r16, adversary r15 pass A1 and A2 on 0387711e).
+# before the guard exists, or whose guard the no-argument call cannot bind (r16, adversary r15 pass A1 and A2 on 0387711e), or whose top level writes a name
+# the capture has bound when it dot-sources the gate (r18, adversary r17 pass A2 on 204ef128: `$Seconds = 'abc'` into the capture's [int]$Seconds).
+# An 'off' job judges the names it scrubs by running the bundled capture itself up to the statement after its guard (r18, below), so a -ToolsCommit
+# whose capture has no such statement on a line of its own is refused too: REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE.
 #
 # THE BUNDLE IS AN EXPLICIT, PINNED MANIFEST -- the pattern of attr3-stage-smoke-runner-job.ps1. The capture script is not
 # launchable alone: it dot-sources gui-smoke-length-gate.ps1 through $PSScriptRoot. The closure (below, $CaptureClosure) is a
@@ -1404,7 +1407,7 @@ function Test-ReferenceFrameGateLoadValue($Node, [System.Collections.Generic.Has
     }
     return $false
 }
-function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
+function Test-ReferenceFrameParentEnvironmentGuard([string]$Text, [string[]]$CaptureNames = @()) {
     $parseTokens = $null
     $parseErrors = $null
     $scriptAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
@@ -1432,6 +1435,10 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     if (@($knownNames | Where-Object { [string]::Equals($_, 'PID', [StringComparison]::OrdinalIgnoreCase) }).Count -ne 1) { return $false }
     $knownNames += @('args', 'input', 'this', '_', 'PSItem', 'MyInvocation', 'PSBoundParameters', 'PSScriptRoot', 'PSCommandPath', 'ExecutionContext', 'Error', 'Matches',
                      'LASTEXITCODE', 'PSCmdlet', 'foreach', 'switch', 'StackTrace', 'Event', 'EventArgs', 'EventSubscriber', 'Sender', 'PSDebugContext', 'PSSenderInfo')
+    # the capture dot-sources the gate into ITS scope, where its parameters ([int]$Seconds, a [ValidateRange()] $StartFrame) and the variables it set before
+    # the dot-source are bound, so a write a fresh runspace takes threw there (r18, adversary r17 pass A2 on 204ef128); each such name is known too
+    # (Get-ReferenceFrameCaptureBoundNames)
+    $knownNames += @($CaptureNames)
     $assignedNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($statement in @($scriptAst.EndBlock.Statements)) {
         if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst]) { continue }
@@ -1473,9 +1480,65 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text) {
     }
     return $true
 }
+# r18 (adversary r17 pass A2 on 204ef128): every variable name the capture script has bound when it dot-sources the gate: its script-level parameters
+# and each variable named in a top-level statement before the first one that dot-sources anything (all of them, when none does). Read by the parser,
+# never run; a scope prefix is dropped and a drive-qualified name ($env:X) is no variable of the scope. $null when the script does not parse.
+function Get-ReferenceFrameCaptureBoundNames([string]$Text) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $captureAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0) { return $null }
+    $language = 'System.Management.Automation.Language.'
+    $scopes = @(foreach ($block in @($captureAst.ParamBlock, $captureAst.DynamicParamBlock, $captureAst.BeginBlock, $captureAst.ProcessBlock)) { if ($null -ne $block) { $block } })
+    if ($null -ne $captureAst.EndBlock) {
+        foreach ($statement in @($captureAst.EndBlock.Statements)) {
+            if (@($statement.FindAll({ param($node) $node -is [type]"${language}CommandAst" -and $node.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true)).Count -ne 0) { break }
+            $scopes += $statement
+        }
+    }
+    $boundNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($scope in $scopes) {
+        foreach ($variable in @($scope.FindAll({ param($node) $node -is [type]"${language}VariableExpressionAst" }, $true))) {
+            if ($variable.VariablePath.IsDriveQualified) { continue }
+            [void]$boundNames.Add([regex]::Replace([string]$variable.VariablePath.UserPath, '^(?i:global|local|script|private|using):', ''))
+        }
+    }
+    return @($boundNames)
+}
+# r18 (adversary r17 pass A1 on 204ef128, and the d03cff86-A1 residual): an 'off' job judges the names it scrubs by running the bundled capture script
+# ITSELF, with the job's own capture command, stopped before the first top-level statement after the one that calls its guard (line breakpoints from that
+# statement's first line to the script's last line), so the guard runs in the capture's own scope, after the capture's own preamble, whatever that
+# preamble is. The lines are found here by the parser, never by running anything: every call of Test-GuiSmokeParentEnvironment in the script is in ONE
+# top-level statement of its end block (no begin / process / clean block, no function, so nothing calls the guard from elsewhere); the statement after
+# it exists, is no function definition, and starts on a line after the guard statement's last line (so no breakpoint line holds guard code). Returns
+# @(first, last), or $null when the capture's guard cannot be judged in place.
+function Get-ReferenceFrameCaptureJudgeLines([string]$Text) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $captureAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0 -or $null -eq $captureAst.EndBlock -or $null -ne $captureAst.BeginBlock -or $null -ne $captureAst.ProcessBlock) { return $null }
+    if ($null -ne $captureAst.PSObject.Properties['CleanBlock'] -and $null -ne $captureAst.CleanBlock) { return $null }
+    $isGuardCall = { param($node) $node -is [System.Management.Automation.Language.CommandAst] -and
+        [string]::Equals([regex]::Replace([string]$node.GetCommandName(), '^(?i:global|local|script|private):', ''), 'Test-GuiSmokeParentEnvironment', [StringComparison]::OrdinalIgnoreCase) }
+    $allCalls = @($captureAst.FindAll($isGuardCall, $true))
+    if ($allCalls.Count -eq 0) { return $null }
+    $statements = @($captureAst.EndBlock.Statements)
+    $holders = @(for ($index = 0; $index -lt $statements.Count; $index++) { if (@($statements[$index].FindAll($isGuardCall, $true)).Count -ne 0) { $index } })
+    if ($holders.Count -ne 1) { return $null }
+    $guardStatement = $statements[$holders[0]]
+    if ($guardStatement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or @($guardStatement.FindAll($isGuardCall, $true)).Count -ne $allCalls.Count -or
+        @($guardStatement.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)).Count -ne 0 -or
+        $holders[0] + 1 -ge $statements.Count) { return $null }
+    $nextStatement = $statements[$holders[0] + 1]
+    if ($nextStatement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or $nextStatement.Extent.StartLineNumber -le $guardStatement.Extent.EndLineNumber) { return $null }
+    return @($nextStatement.Extent.StartLineNumber, $captureAst.Extent.EndLineNumber)
+}
 
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
 $bundleLines = @()
+$entryText = $null
+$guardText = $null
+$captureJudgeLines = $null
 try {
     [void](New-Item -ItemType Directory -Path $bundleTemp -Force)
     foreach ($entry in $closure) {
@@ -1509,11 +1572,21 @@ try {
         }
         # the guard the job itself calls must be there, in a form its call binds to (r15, adversary r14 pass A3 on ec0bd66e; Test-ReferenceFrameParentEnvironmentGuard).
         # Only an 'off' job calls it (its scrub); an 'on' job's -ExtraEnv fragment never does, so its tooling is not held to it (r15, adversary r15 pass A4 on eabe7234).
+        # (judged after the loop, beside the capture script's text: r18, adversary r17 pass A2 on 204ef128)
         if ($entry.name -ceq 'gui-smoke-length-gate.ps1' -and $GpuPlaybackRecon -ceq 'off') {
             $guardText = [IO.StreamReader]::new([IO.MemoryStream]::new($entryBytes), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
-            if (-not (Test-ReferenceFrameParentEnvironmentGuard -Text $guardText)) { Stop-Refused 'REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD' }
         }
         $bundleLines += "    [pscustomobject]@{ name = $(ConvertTo-ReferenceFramePsLiteral $entry.name); sha256 = '$($entry.sha256)'; base64 = '$([Convert]::ToBase64String($entryBytes))' }"
+    }
+    # The gate is judged with the names the capture has bound when it dot-sources it (r18, adversary r17 pass A2 on 204ef128), and an 'off' job's capture
+    # must be one whose guard the job can judge in place, by running it up to the statement after its guard (r18, adversary r17 pass A1 on 204ef128).
+    if ($GpuPlaybackRecon -ceq 'off') {
+        $captureBoundNames = if ($null -ne $entryText) { Get-ReferenceFrameCaptureBoundNames -Text $entryText } else { $null }
+        if ($null -ne $guardText -and ($null -eq $captureBoundNames -or -not (Test-ReferenceFrameParentEnvironmentGuard -Text $guardText -CaptureNames $captureBoundNames))) {
+            Stop-Refused 'REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD'
+        }
+        $captureJudgeLines = if ($null -ne $entryText) { Get-ReferenceFrameCaptureJudgeLines -Text $entryText } else { $null }
+        if ($null -eq $captureJudgeLines) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE' }
     }
 } finally {
     if (Test-Path -LiteralPath $bundleTemp) { Remove-Item -LiteralPath $bundleTemp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1646,37 +1719,36 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # sets every -ExtraEnv key in its process BEFORE its calls, so an inherited MLVAPP_PLAYBACK_QUALITY_MODE=2 the profile's 1 replaces was refused here
         # and accepted there; (r17 A2) the capture's -Environment call is handed its -ExtraEnv table, never the scrubbed names, so a guard that refuses a
         # name in its table refused here only; (r17 A1) the gate's top level and the guard's body ran in this job's scopes, so `$script:StepLog = @()` in the
-        # gate replaced the job's step log and its refusal failed untyped. A child pwsh now runs, from the job's very -ExtraEnv text, what the capture runs
-        # before its first other step (capture-reference-frame.ps1: $ErrorActionPreference = 'Stop'; each -ExtraEnv key set in its environment; the gate
-        # dot-sourced; both calls read one element per call, `$envGate.verdict -ne 'OK'` refusing with "CAPTURE: REFUSED - <message>" and exit 44). Its
-        # exit code is the verdict: 0 accepts; 44 is the capture's refusal and the child's output is the capture's output; anything else is a setup failure
-        # (227), as a guard that threw was before. The gate's load output stays out of the calls, as in the capture (r15, adversary r15 pass A1 on 600d8ea2).
+        # gate replaced the job's step log and its refusal failed untyped. r17 then MIRRORED the capture's preamble in a child pwsh, and every part it did
+        # not mirror decided otherwise again (r17 pass A1 on d03cff86: four environment variables; r17 pass A1 on 204ef128: the capture's script scope, its
+        # bound [int]$Seconds and pre-gate variables, which a guard may read).
+        # THE JUDGE IS THE CAPTURE ITSELF (r18): a child pwsh runs the job's very capture command (the verified bundle's capture script, the job's arguments,
+        # its -ExtraEnv) with line breakpoints on every line from the capture's first top-level statement after the one that calls its guard to its last
+        # line (the generator found them in the bundled capture's AST, Get-ReferenceFrameCaptureJudgeLines), whose action prints a marker and exits 0 before
+        # that statement runs. So the guard runs in the capture's own process, scope and preamble, whatever that preamble is; and a Start-Process command
+        # breakpoint exits 231 should anything ever get past the line breakpoints, so the judge never launches the app. Its verdict: exit 0 with the marker
+        # as its last line accepts; 44 is the capture's refusal and the child's output is the capture's output; anything else is a setup failure (227).
         if ($scrubbedNames.Count -gt 0) {
-            $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
-            # (r17, adversary r17 pass A1 on d03cff86: the capture also sets four variables of its own before its guard, so a guard reading them decided
-            # otherwise in a child that lacked them; they are mirrored value for value, $OutDir being this job's capture folder, and a drift pin test ties
-            # this list to the capture script's own pre-guard statements)
-            $guardCommand = @(
-                '$ErrorActionPreference = ''Stop'''
-                '$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED = ''1'''
-                '$env:MLVAPP_PLAYBACK_SMOKE_TELEMETRY = ''1'''
-                '$env:MLVAPP_INTERACTIVE_TRACE = ''1'''
-                ('$env:MLVAPP_CRASH_FORENSICS_LOG_DIR = ''' + $captureOut.Replace("'", "''") + '''')
-                ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')
-                'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'
-                ('$null = . ''' + $scrubGuardPath.Replace("'", "''") + '''')
-                'foreach ($envGate in @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $ExtraEnv))) { if ($envGate.verdict -ne ''OK'') { Write-Output (''CAPTURE: REFUSED - '' + $envGate.message); exit 44 } }'
-                'exit 0'
-            ) -join '; '
-            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $guardCommand 2>&1 | ForEach-Object { "$_" })
+            $judgeMarker = 'REFERENCE_FRAME_SCRUB_JUDGED_ACCEPTED'
+            $judgeCommand = ('$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace("'", "''") + ''' -Line (__CAPTURE_JUDGE_LINES__) -Action { [Console]::Out.WriteLine(''' +
+                $judgeMarker + '''); [Console]::Out.Flush(); [Environment]::Exit(0) }; $null = Set-PSBreakpoint -Command Start-Process -Action { ' +
+                '[Console]::Out.WriteLine(''REFERENCE_FRAME_SCRUB_JUDGE_REACHED_A_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) }; ' + $captureCommand +
+                '; if ($null -eq $LASTEXITCODE) { exit 232 }; exit $LASTEXITCODE')
+            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $judgeCommand 2>&1 | ForEach-Object { "$_" })
             $guardRc = $LASTEXITCODE
-            if ($guardRc -eq 44) { $captureRefusal = $guardOutput } elseif ($guardRc -ne 0) { throw "SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')" }
+            if ($guardRc -eq 44) {
+                $captureRefusal = $guardOutput
+            } elseif ($guardRc -ne 0 -or $guardOutput.Count -eq 0 -or $guardOutput[-1] -cne $judgeMarker) {
+                throw "SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')"
+            }
         }
         # only now, after the judgement, are the inherited names removed
         foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
+# the judging child's stop lines, baked from the verified bundle's capture (an 'off' job only: the 'on' fragment below replaces this one)
+if ($null -ne $captureJudgeLines) { $captureExtraEnv = $captureExtraEnv.Replace('__CAPTURE_JUDGE_LINES__', "$($captureJudgeLines[0])..$($captureJudgeLines[1])") }
 if ($GpuPlaybackRecon -ceq 'on') {
     $reconResultEvidence = "`r`n    gpuReconEvidence = `$reconEvidence`r`n    captureStaging = `$captureStaging"
     # r4 (key blocker B1): the capture runs in a staging directory under the job's own work tree, never under the outbox, so a capture whose GPU recon was
