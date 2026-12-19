@@ -146,6 +146,14 @@ PY_PRIMITIVE = re.compile(r"\bos\.(?:remove|unlink|rename|replace)\(|\bshutil\.(
 # NO side file for a dual-venue leg (Invoke-VenueLeg.ps1 passes -ScriptPath/-JobId only). Everything below lives in the
 # venue AGENT SHARE's inbox/outbox (job scripts and claim metadata) or in the run's own output directory.
 ROUTE_DELETE_ALLOWED = {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A4, A5): the leg-set planner host loader takes the host's command copies back out of PowerShell's
+    # Function: drive (a session's function table, no file system); r12 lists them here (adversary e7b67917 A1: r11 added both without a row)
+    ("VenueLegSpecPreflight.psm1", "if ($null -ne $gSeen -and $null -ne $gSeen.Module -and $gSeen.Module -eq $gHostModule) { Microsoft.PowerShell.Management\\Remove-Item -LiteralPath ('Function:\\' + $gHostFn) -Force -ErrorAction Ignore } } } $HostModule"):
+        "Remove-VenueLegSetPlanHostRunnerCopies: removes, from the runner module's own scope, a FUNCTION the host loader copied there ('Function:\\' + one of the "
+        "planner's eight command names), only while it is still the removed host module's copy; the Function: provider names no file, so no owner footage.",
+    ("VenueLegSpecPreflight.psm1", "if ($null -ne $fnLeft -and $null -ne $fnLeft.Module -and $fnLeft.Module -eq $mod) { try { Remove-Item -LiteralPath ('Function:\\' + $fnName) -Force -ErrorAction Stop } catch { } }"):
+        "Import-VenueLegSetPlanHostWithin's rollback: removes a global FUNCTION a refused host publication defined ('Function:\\' + a command name), only while it is "
+        "still that host module's; the Function: provider names no file, so no owner footage.",
     ("DualVenueRunner.psm1", "Remove-Item -LiteralPath `$scratch -Force"):
         "the health-probe job text: removes the 4 MiB `dve-health-<guid>.bin` the probe itself wrote under the agent root one line earlier.",
     ("DualVenueRunner.psm1", "[IO.File]::Move([string]$seam['vanishPath'], $vanishTo, $false)"):
