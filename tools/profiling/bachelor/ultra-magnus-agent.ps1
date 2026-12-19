@@ -3585,11 +3585,14 @@ function Complete-HeavySlotCli {
     # r1 adversary pass 1 A1 and pass 2 A1: the elapsed time is compared in INTEGER Stopwatch ticks (Get-AgentMonotonicTicks, the same Stopwatch
     # reading Get-AgentMonotonicSec divides), never as a difference of two absolute doubles: those subtract to just under the bound (start tick
     # 327679999997 at 10 MHz: 29.999999999996 s, one poll late) and a rounding slack instead kills one tick early (start 2e15, one tick short).
+    # r2 (pass 3 A1): the tick helper is called through the function drive (& ${function:...}), never by its bare name: an alias outranks a
+    # function in command lookup, so a caller-scope `Set-Alias Get-AgentMonotonicTicks <a static clock>` hijacked both readings and the wait never
+    # reached its bound. The function drive ignores aliases and still resolves the function through the scope chain.
     try {
-        $waitStartTicks = Get-AgentMonotonicTicks
+        $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
         $waitBoundTicks = [long]$TimeoutSec * [long][System.Diagnostics.Stopwatch]::Frequency
         while (-not $Call.proc.WaitForExit(1000)) {
-            if (((Get-AgentMonotonicTicks) - $waitStartTicks) -ge $waitBoundTicks) {
+            if (((& ${function:Get-AgentMonotonicTicks}) - $waitStartTicks) -ge $waitBoundTicks) {
                 Stop-HeavySlotCli -Call $Call
                 return [pscustomobject]@{ done = $false; rc = $null; stdout = ""; stderr = ""; why = "did not return within $TimeoutSec s" }
             }
