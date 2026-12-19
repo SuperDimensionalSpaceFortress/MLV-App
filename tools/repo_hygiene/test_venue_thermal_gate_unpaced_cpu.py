@@ -2083,5 +2083,45 @@ class HostSlowLj92CovariateR6LegTests(tde.RunnerHarness, unittest.TestCase):
                 self.assertEqual(receipt.get("jobId"), jobs[-1], receipt)
 
 
+@requires_windows_pwsh
+class HostSlowLj92CovariateR7LocationPremiseTests(unittest.TestCase):
+    """r7 (DISTINGUISH adversary-e658ad7c.json A3): a venue run log carries NO Qt location, so refusing a location path that holds `=` (DualVenueRunner.psm1
+    $script:DvGenuineLocation) never turns a release-build reading unreadable. CrashForensics::writeLogLine appends LogLineField.h locationSuffix(ctx.file, ctx.line), which is
+    empty when ctx.file is null (tests/console/test_log_line_field.cpp), and Qt fills QMessageLogContext's file only in a debug build or under QT_MESSAGELOGCONTEXT. The venue
+    build is a release build (tools/build-release.ps1 compiles Makefile.Release). Measured: two Bachelor run logs (314 lines, 2026-12-08) end no line with a location.
+    These rows pin that premise, so a build change that brings locations into venue logs goes RED here and reopens A3 instead of hiding it."""
+
+    REPO = Path(__file__).resolve().parents[2]
+    # every build input a define could come from: qmake project files, CMake files and C/C++ sources and headers
+    BUILD_INPUT = re.compile(r"(?i)(\.(pro|pri|prf|cmake|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)|(^|/)CMakeLists\.txt)\Z")
+
+    def test_r7_no_build_input_asks_a_release_build_for_the_message_log_context(self) -> None:
+        # QT_MESSAGELOGCONTEXT is the one switch that makes a release build record ctx.file (so the writer would append a location). RED by mutation: one line
+        # `DEFINES += QT_MESSAGELOGCONTEXT` added to platform/qt/MLVApp.pro
+        tracked = subprocess.run(["git", "-C", str(self.REPO), "ls-files", "-z"], capture_output=True, check=True).stdout.decode("utf-8").split("\0")
+        inputs = [p for p in tracked if p and self.BUILD_INPUT.search(p)]
+        self.assertGreater(len(inputs), 100, "the build-input census found too few files to mean anything")
+        self.assertIn("platform/qt/MLVApp.pro", inputs)
+        hits = [p for p in inputs if (self.REPO / p).is_file() and b"QT_MESSAGELOGCONTEXT" in (self.REPO / p).read_bytes()]
+        self.assertEqual(hits, [], "a build input defines QT_MESSAGELOGCONTEXT: venue logs would carry Qt locations, and adversary-e658ad7c.json A3 is live again")
+
+    def test_r7_the_venue_build_compiles_the_release_makefile(self) -> None:
+        # a debug build records ctx.file. The venue build's make call names Makefile.Release, and no qmake project file switches the build to debug
+        build = (self.REPO / "tools" / "build-release.ps1").read_text(encoding="utf-8")
+        self.assertIn("@('-f', 'Makefile.Release', \"-j$Jobs\")", build)
+        self.assertNotRegex(build, r"(?i)Makefile\.Debug")
+        for pro in ("platform/qt/MLVApp.pro",):
+            text = (self.REPO / pro).read_text(encoding="utf-8", errors="replace")
+            self.assertEqual(re.findall(r"(?im)^\s*CONFIG\s*\+?=.*\bdebug\b.*$", text), [], pro)
+
+    def test_r7_a3_its_input_is_refused_and_the_release_log_reads(self) -> None:
+        # adversary-e658ad7c.json A3, its input: a location whose path holds `=` (`C:/build=fast/session/...`). The reader cannot tell it from body text with a
+        # second session word, so it refuses (never a reading, never a forged one). Controls: the same tail with no `=` reads, and the release log (no location) reads
+        readers = HostSlowLj92CovariateR4Pass9Tests.readers
+        self.assertEqual(readers(" (C:/build=fast/session/platform/qt/MainWindow.cpp:12404)"), [None, None, True, None])
+        self.assertEqual(readers(" (C:/build-fast/session/platform/qt/MainWindow.cpp:12404)"), ["99.000", 1, False, 27.43])
+        self.assertEqual(readers(""), ["99.000", 1, False, 27.43])
+
+
 if __name__ == "__main__":
     unittest.main()
