@@ -119,12 +119,17 @@ public static class VenueLegSpecNative {
         long decided;
         void Expire(long atTicks) { System.Threading.Interlocked.CompareExchange(ref decided, atTicks, 0L); expired = true; }
         public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : DateTime.UtcNow.Ticks; }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r17 (adversary pass 38 A1 on 13e3dc84): a wall sample that already reached the absolute end decides ALONE and is the stamp: the cap
+        // is re-tested only when neither the first cap test nor that sample is over (stopwatch 29999 then 30000 ms, wall 18:00:00Z then a clock corrected back to 17:58:30Z
+        // re-stamped the deadline-cut TIMEOUT 90 s early, and the chain retried it). A cap seen only by the re-test is stamped by the later of the two wall samples, so a
+        // stamp never moves back past a sample already read.
         public bool OverAt(out long nowTicks) {
             if (expired) { nowTicks = DecidedTicks(); return true; }
             bool capped = sw.ElapsedMilliseconds >= capMs;
             nowTicks = DateTime.UtcNow.Ticks;
-            if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }
-            if (capped || (notAfter > 0 && nowTicks >= notAfter)) { Expire(nowTicks); nowTicks = DecidedTicks(); return true; }
+            bool atEnd = (notAfter > 0 && nowTicks >= notAfter);
+            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, DateTime.UtcNow.Ticks); }
+            if (capped || atEnd) { Expire(nowTicks); nowTicks = DecidedTicks(); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
@@ -145,8 +150,8 @@ public static class VenueLegSpecNative {
             while (true) {
                 if (expired) { return false; }
                 long wall; int left = LeftMsAt(out wall);
-                // (r16 pass 37 A1: given up at the absolute end, the stamp is the wall sample that reached it; given up at the cap, a wall sample taken after)
-                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : DateTime.UtcNow.Ticks); return false; }
+                // (r16 pass 37 A1: given up at the absolute end, the stamp is the wall sample that reached it; given up at the cap, a wall sample taken after it, never earlier than the one LeftMsAt read: r17 pass 38 A1 sibling, a stamp never moves back past a sample already read, whichever bound gave the wait up)
+                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : Math.Max(wall, DateTime.UtcNow.Ticks)); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -650,6 +655,9 @@ function Get-VenueChainOutputRefusal {
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): every answer carries answerUtc, the UTC time it was given (the native pass's own answer time;
     # a path refused before the pass answers when it is refused), so the caller judges a deadline at the answer, never by a clock sample after this call returned.
     # r16 (adversary pass 35 A4 on 28423e01): the helpers are called through this module's function objects, and a census type that cannot be selected is a typed FAILED
+    # r17 (adversary pass 38 A2 on 13e3dc84): the census's relative bound is counted from THIS call's entry, on the monotonic clock, so an answer this wrapper gives after
+    # its keyed comparison is judged against -BoundSec as well as -NotAfterUtc ($given below)
+    $callClock = [System.Diagnostics.Stopwatch]::StartNew()
     try { & ${function:Initialize-VenueLegSpecNative} } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "the identity pass is unavailable ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $full ={ param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
@@ -665,19 +673,28 @@ function Get-VenueChainOutputRefusal {
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
     $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }
-    if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes"; answerUtc = $answerUtc } }
     # r16 (adversary pass 37 A2 on 55661dc9): an OK or a REFUSED is GIVEN when this wrapper returns it, after the keyed comparison below: a pause there (the native pass
     # answered with 60.05 s left, the comparison ended with 59.8 s) kept the earlier time, so the chain read room and let a supplementary-only refusal end it (exit 2).
     # Its time is the later of the native answer and a wall sample once the comparison is done (a clock stepped back in between never adds room), and an answer given
     # at or after -NotAfterUtc is TIMEOUT, as the native pass answers one.
+    # r17 (adversary pass 38 A2 on 13e3dc84): and an answer given at or after the RELATIVE bound ($ms, counted from this call's entry) is TIMEOUT too: a native answer at
+    # +29.9 s whose comparison ended at +30.1 s (end at +120 s) published REFUSED and the chain ended exit 2 where the TIMEOUT retry without ultra-magnus was owed. As in
+    # Bound.OverAt: the cap is tested first, then the one wall sample (an end it reached decides alone and is the time), then the cap again; a cap seen only by that
+    # re-test is timed by the later of two wall samples. The FAILED answer goes through the same finalizer, as the native pass turns a late fault into TIMEOUT.
     $endTicks = & ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc
     $given = {
         param($Answer)
+        $capped = $callClock.ElapsedMilliseconds -ge $ms
         $t2 = [DateTime]::UtcNow
-        if ($endTicks -gt 0 -and $t2.Ticks -ge $endTicks) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after the absolute end"; answerUtc = $t2 } }
-        if ($t2 -gt $Answer.answerUtc) { $Answer.answerUtc = $t2 }
+        $atEnd = ($endTicks -gt 0 -and $t2.Ticks -ge $endTicks)
+        if (-not $capped -and -not $atEnd -and $callClock.ElapsedMilliseconds -ge $ms) { $capped = $true; $t3 = [DateTime]::UtcNow; if ($t3 -gt $t2) { $t2 = $t3 } }
+        if ($atEnd) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after the absolute end"; answerUtc = $t2 } }
+        if ($t2 -lt $Answer.answerUtc) { $t2 = $Answer.answerUtc }
+        if ($capped) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after their $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s bound"; answerUtc = $t2 } }
+        $Answer.answerUtc = $t2
         $Answer
     }
+    if ($rc -eq 1) { return (& $given ([pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes"; answerUtc = $answerUtc })) }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
     $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $specs.Count; $i++) { $names.Add($specs[$i]); $keys.Add([string]$sk[$i]) }

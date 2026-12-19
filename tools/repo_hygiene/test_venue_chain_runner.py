@@ -282,6 +282,39 @@ class VenueFixtureModuleCopyTests(unittest.TestCase):
     def test_ci_b1_the_derived_sibling_set_names_the_raw_json_module(self) -> None:
         self.assertIn("VenueRawJson.psm1", [p.name for p in sibling_modules(MODULE)])
 
+    def test_r17_p38_a5_the_sibling_set_follows_every_import_form_the_modules_use(self) -> None:
+        """VENUE-CHAIN-SUPP-BACKEND-CASE-1 r17 (adversary pass 38 A5 on 13e3dc84): sibling_modules() missed the script-scoped CmdletInfo imports whose module object is
+        kept (`$dvMods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) ...`, VenueChain.psm1; `$dvImported = &
+        $script:DvCmdletImportModule (...)`, DualVenueRunner.psm1), so a standalone copy of either module lacked the other. Rows: the two real modules name each other;
+        and a generated-form differential: every statement prefix (none, `$x = `, `$x = @(`) x invoker (Import-Module, & $<name>ImportModule in no, script: and global:
+        scope) x path builder (Join-Path or [IO.Path]::Combine, $PSScriptRoot or $here) is found with its exact module name (oracle: the name written), and a
+        commented-out import, a text read of a .psm1 and an import of a module that is no sibling are not."""
+        self.assertIn("DualVenueRunner.psm1", [p.name for p in sibling_modules(MODULE)])
+        self.assertIn("VenueChain.psm1", [p.name for p in sibling_modules(DV / "DualVenueRunner.psm1")])
+        # (pass 38 A3's fix keeps the batch's preflight import object, `$venuePreflightModule = @(Import-Module (...) -PassThru)[0]`: a copy of the batch still carries it)
+        self.assertIn("VenueLegSpecPreflight.psm1", [p.name for p in sibling_modules(DV / "Invoke-VenueLeaseBatch.ps1")])
+        bad = []
+        with tempfile.TemporaryDirectory(prefix="p38-a5-") as tmp:
+            folder = Path(os.path.realpath(tmp))
+            k = 0
+            for prefix, close in (("", ""), ("$m = ", ""), ("$m = @(", ")")):
+                for invoker in ("Import-Module", "& $vcImportModule", "& $script:VenueCmdletImportModule", "& $global:DvCmdletImportModule"):
+                    for root in ("$PSScriptRoot", "$here"):
+                        for build in ("Join-Path {r} '{n}'", "[IO.Path]::Combine({r}, '{n}')"):
+                            k += 1
+                            name = f"Gen{k}.psm1"
+                            src = folder / f"src{k}.psm1"
+                            src.write_text("# a generated import form\n"
+                                           f"    {prefix}{invoker} ({build.format(r=root, n=name)}) -DisableNameChecking{close}\n"
+                                           f"# Import-Module (Join-Path $PSScriptRoot 'Commented{k}.psm1')\n"
+                                           f"$t = Get-Content (Join-Path $PSScriptRoot 'Text{k}.psm1')\n"
+                                           f"Import-Module (Join-Path $env:TEMP 'Elsewhere{k}.psm1')\n", encoding="utf-8")
+                            (folder / name).write_text("# leaf\n", encoding="utf-8")
+                            got = [p.name for p in sibling_modules(src)]
+                            if got != [name]:
+                                bad.append((prefix, invoker, root, build, got))
+        self.assertEqual(bad, [], f"{len(bad)} of {k} generated import forms disagree with the oracle")
+
     def test_ci_b1_a_scratch_copy_with_its_siblings_imports_and_resolves_them_from_the_scratch_dir(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ci-b1-") as tmp:
             # a dir of its own: copy_with_siblings also writes the neighbouring-folder modules beside it (..\bachelor)
@@ -4939,8 +4972,11 @@ $out | ConvertTo-Json -Compress -Depth 3
         # (pass 34 A2: the monotonic tests first, the one wall sample next, so a TIMEOUT is never timed before it was decided; r16 pass 35 A2: and the cap is tested
         # again after that wall sample, so no answer is taken after the cap)
         # (r16 pass 37 A1: an expiry already stamped answers its stamp first, so the cap test no longer reads the sticky flag)
+        # (r17 pass 38 A1: a wall sample that reached the end decides alone; the cap is re-tested only when neither is over, and its time never moves back past w1)
         self.assertIn("if (expired) { nowTicks = DecidedTicks(); return true; }\n            bool capped = sw.ElapsedMilliseconds >= capMs;\n            nowTicks = DateTime.UtcNow.Ticks;\n"
-                      "            if (!capped && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = DateTime.UtcNow.Ticks; }\n            if (capped || ", over_at)
+                      "            bool atEnd = (notAfter > 0 && nowTicks >= notAfter);\n"
+                      "            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, DateTime.UtcNow.Ticks); }\n"
+                      "            if (capped || atEnd) ", over_at)
         # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
         # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
         # time is rounded UP to whole ms, so it is never given up in the end's last sub-millisecond)
@@ -5167,7 +5203,8 @@ $out | ConvertTo-Json -Compress -Depth 3
             second = not first and m1 + p >= cap
             wall = end is not None and w1 >= end
             over = first or second or wall
-            t = w2 if (second and not first) else w1
+            # (r17 pass 38 A1: a wall sample that reached the end decides alone and is the stamp, so the re-test's later sample times a cap only when w1 is before the end)
+            t = w2 if (second and not first and not wall) else w1
             want = f"{over} {t} {over}"
             if g != want:
                 bad.append((m1, p, end, g, want))
@@ -5314,7 +5351,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         got = self._pwsh_script("p36-a2.ps1", script)
         self.assertEqual(got[-3:], ["MODULE OK ", "BATCH-UNSET FAILED STALE-TYPE", "BATCH-SET OK "])
         btext = batch.read_text(encoding="utf-8")
-        self.assertIn("$VenueSpecReadType = & @(Get-Module VenueLegSpecPreflight)[0] { $script:VenueCensusNative }", btext, "the script hands the body the selected type")
+        # (r17 pass 38 A3: the type is read from the module object the script's own Import-Module -PassThru returned, test_r17_p38_a3)
+        self.assertIn("$VenueSpecReadType = & $venuePreflightModule { $script:VenueCensusNative }", btext, "the script hands the body the selected type")
         self.assertIn("VenueSpecReadType = $VenueSpecReadType", btext, "the claim-guard worker is handed the selected type")
 
     def test_r16_p36_a3_a_census_answer_with_no_time_suppresses_the_offer_under_strict_mode(self) -> None:
@@ -5438,6 +5476,132 @@ $out | ConvertTo-Json -Compress -Depth 3
                   f"$r = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30; 'HIDDEN ' + $r.state + ' ' + $r.error\n")
         got = self._pwsh_script("p37-a3.ps1", script)
         self.assertEqual(got[-1:], ["HIDDEN OK "])
+
+    def test_r17_p38_a1_a_cap_seen_after_a_sample_at_the_end_keeps_the_ends_stamp_whatever_the_clock_reads_after(self) -> None:
+        """r17 (adversary pass 38 A1 on 13e3dc84): Bound.OverAt re-tested the cap after its wall sample even when that sample had ALREADY reached the absolute end, and
+        re-stamped the expiry with a second wall sample: a clock corrected back between the two (stopwatch 29999 then 30000 ms, wall 18:00:00Z then 17:58:30Z) timed the
+        deadline-cut TIMEOUT 90 s before the end, so the chain retried it and the retry could enter the Bachelor probe. A sample that reached the end decides alone and is
+        the stamp; a cap seen only by the re-test is stamped by the later of the two wall samples (a stamp never moves back past a sample already read).
+        TIMING SWEEP (fake clocks, no sleep): the module's Bound with its stopwatch and wall clock scripted, read twice (the second answer is the sticky stamp). The first
+        stopwatch reading m1 in {29900, 29975, 29999, 30000, 30001} ms x the pause p before the re-test in {0, 1, 25, 200} ms (m2 = m1 + p) x the first wall sample w1 at
+        the end N + {-1 s, -1 tick, 0, +1 tick} x the second wall sample w2 = w1 + {-90 s, -1 tick, 0, +1 tick, +1 s}. Oracle: m1 >= cap or w1 >= N -> over, stamped w1;
+        else m2 >= cap -> over, stamped max(w1, w2); else not over, timed w1."""
+        n = 638_000_000_000_000_000
+        cap = 30000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p37_fake_bound()}'))"]
+        rows = []
+        for m1 in (29900, 29975, 29999, 30000, 30001):
+            for p in (0, 1, 25, 200):
+                for o1 in (-10_000_000, -1, 0, 1):
+                    for d in (-900_000_000, -1, 0, 1, 10_000_000):
+                        w1, w2 = n + o1, n + o1 + d
+                        rows.append((m1, m1 + p, w1, w2))
+                        lines.append(f"[P37Host]::Sticky([long[]]@({m1}, {m1 + p}), [long[]]@({w1}, {w2}), {cap}, {n})")
+        got = self._pwsh_script("p38-a1-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (m1, m2, w1, w2), g in zip(rows, got):
+            if m1 >= cap or w1 >= n:
+                want, have = f"True {w1} True {w1}", g
+            elif m2 >= cap:
+                s = max(w1, w2)
+                want, have = f"True {s} True {s}", g
+            else:
+                want, have = f"False {w1}", " ".join(g.split(" ")[:2])
+            if have != want:
+                bad.append((m1, m2, w1 - n, w2 - n, g, want))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+        self.assertTrue(any(m1 < cap <= m2 and w1 >= n and w2 < n for m1, m2, w1, w2 in rows), "the sweep holds the adversary's input")
+
+    def _p38_given_module(self) -> Path:
+        """A copy of VenueLegSpecPreflight.psm1 (with its siblings) whose answer finalizer ($given in Get-VenueChainOutputRefusal) reads a scripted stopwatch and wall
+        clock (P38Fake), so the wrapper's own timing is swept without a sleep; the native pass still runs for real."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        text = pre.read_text(encoding="utf-8")
+        fs = text.index("function Get-VenueChainOutputRefusal {")
+        fe = text.index("function Resolve-VenueFileSystemPath {")
+        fn = text[fs:fe]
+        gs = fn.index("    $given = {")
+        ge = fn.index("\n    }\n", gs) + len("\n    }\n")
+        given = fn[gs:ge].replace("[DateTime]::UtcNow", "[DateTime]::new([P38Fake]::NextWall(), [DateTimeKind]::Utc)")
+        fn = (fn[:gs] + given + fn[ge:]).replace("$callClock.ElapsedMilliseconds", "[P38Fake]::NextMs()")
+        folder = self.case / "p38-given" / "dual-venue"
+        return copy_with_siblings(pre, folder, text[:fs] + fn + text[fe:])
+
+    def test_r17_p38_a2_a_census_answer_given_after_the_relative_cap_is_a_timeout(self) -> None:
+        """r17 (adversary pass 38 A2 on 13e3dc84): Get-VenueChainOutputRefusal re-tested an OK or a REFUSED it gives after its keyed comparison against the absolute end
+        only, never against the relative cap: with a 30 s census, a native answer at +29.9 s and the comparison done at +30.1 s (end at +120 s) published REFUSED, and
+        the chain ended exit 2 where the TIMEOUT retry without ultra-magnus was owed. The wrapper now carries a stopwatch from the call's entry: an answer it gives at or
+        after the cap is TIMEOUT (the cap tested before and again after its wall sample, as Bound.OverAt does), timed by the later wall sample.
+        TIMING SWEEP (fake stopwatch and wall clock in the finalizer, no sleep): the first stopwatch reading e1 in {29000, 29900, 29999, 30000, 30001, 31000} ms x the
+        pause p before the re-test in {0, 1, 100, 1000} ms (e2 = e1 + p) x the first wall sample w1 at the end + {-90 s, -1 tick, 0, +1 tick} x the second wall sample
+        w2 = w1 + {-90 s, 0, +1 s} x a REFUSED and an OK answer. Oracle: w1 >= end -> TIMEOUT at w1; e1 >= cap -> TIMEOUT at w1; e2 >= cap -> TIMEOUT at max(w1, w2);
+        else the answer itself at w1."""
+        pf = self._p38_given_module()
+        spec = self.case / "p38-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        end = 693_000_000_000_000_000   # (a UTC time decades ahead: the real native pass never reaches it)
+        fake = self.case / "p38-fake.cs"
+        fake.write_text("using System;\npublic static class P38Fake {\n"
+                        "    static long[] Ms = new long[] { 0 }; static int Mi; static long[] Wall = new long[] { 0 }; static int Wi;\n"
+                        "    public static long NextMs() { long v = Ms[Math.Min(Mi, Ms.Length - 1)]; Mi++; return v; }\n"
+                        "    public static long NextWall() { long v = Wall[Math.Min(Wi, Wall.Length - 1)]; Wi++; return v; }\n"
+                        "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; }\n}\n", encoding="utf-8")
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{fake}'))", f"Import-Module '{pf}' -Force -DisableNameChecking",
+                 f"$end = [DateTime]::new({end}, [DateTimeKind]::Utc)"]
+        rows = []
+        for refused in (True, False):
+            outputs = f" -OutputFiles @('{spec}')" if refused else ""
+            for e1 in (29000, 29900, 29999, 30000, 30001, 31000):
+                for p in (0, 1, 100, 1000):
+                    for o1 in (-900_000_000, -1, 0, 1):
+                        for d in (-900_000_000, 0, 10_000_000):
+                            w1, w2 = end + o1, end + o1 + d
+                            rows.append((refused, e1, e1 + p, w1, w2))
+                            lines.append(f"[P38Fake]::Set([long[]]@({e1}, {e1 + p}), [long[]]@({w1}, {w2})); $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}'){outputs} "
+                                         "-BoundSec 30 -NotAfterUtc $end; \"$($o.state) $($o.answerUtc.Ticks)\"")
+        got = self._pwsh_script("p38-a2-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (refused, e1, e2, w1, w2), g in zip(rows, got):
+            if w1 >= end or e1 >= 30000:
+                want = f"TIMEOUT {w1}"
+            elif e2 >= 30000:
+                want = f"TIMEOUT {max(w1, w2)}"
+            else:
+                want = f"{'REFUSED' if refused else 'OK'} {w1}"
+            if g != want:
+                bad.append((refused, e1, e2, w1 - end, w2 - end, g, want))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+        self.assertIn("[P38Fake]::NextMs()", pf.read_text(encoding="utf-8"), "the finalizer reads the call's stopwatch")
+        # (the FAILED answer goes through the same finalizer: a FAILED given after the cap is TIMEOUT, as the native pass answers one)
+        fn = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        fn = fn[fn.index("function Get-VenueChainOutputRefusal {"):fn.index("function Resolve-VenueFileSystemPath {")]
+        self.assertRegex(fn, r"if \(\$rc -eq 1\) \{ return \(& \$given ")
+
+    def test_r17_p38_a3_the_batch_takes_the_selected_type_from_its_own_preflight_import(self) -> None:
+        """r17 (adversary pass 38 A3 on 13e3dc84): the lease batch read the preflight module's selected native type through `Get-Module VenueLegSpecPreflight` BY NAME,
+        so an in-process caller's Get-Module wrapper that emits nothing for that name made the script stop (BadExpression) before its typed preflight. The type is now
+        read from the module object its own `Import-Module -PassThru` returned. Row: the script's import lines run in process with that wrapper defined: the type is the
+        module's selected census type; and no command of the script names the module by Get-Module."""
+        batch = DV / "Invoke-VenueLeaseBatch.ps1"
+        btext = batch.read_text(encoding="utf-8")
+        i = btext.index("Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1')")
+        a = btext.rindex("\n", 0, i) + 1
+        b = btext.index("\n", btext.index("$VenueSpecReadType = "))
+        part = self.case / "p38-a3-part.ps1"
+        part.write_text(btext[a:b] + "\n", encoding="utf-8")
+        script = ("function global:Get-Module { if (\"$args\" -match 'VenueLegSpecPreflight') { $global:p38n++; return }; Microsoft.PowerShell.Core\\Get-Module @args }\n"
+                  f"$global:p38n = 0; $here = '{DV}'\n"
+                  f"try {{ . '{part}' }} catch {{ 'THREW ' + ($_.Exception.Message -replace '\\s+', ' ') }}\n"
+                  "$want = & (Microsoft.PowerShell.Core\\Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }\n"
+                  "\"TYPE $($VenueSpecReadType -is [type]) $($null -ne $want -and [object]::ReferenceEquals($VenueSpecReadType, $want))\"\n")
+        got = self._pwsh_script("p38-a3.ps1", script)
+        self.assertEqual(got[-1:], ["TYPE True True"], got)
+        called = self._pwsh_script("p38-a3-ast.ps1", f"$t = $null; $e = $null; $a = [System.Management.Automation.Language.Parser]::ParseFile('{batch}', [ref]$t, [ref]$e)\n"
+                                   "foreach ($c in $a.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Get-Module' }, $true)) { $c.Extent.Text }\n")
+        self.assertTrue(called, "the parse found the script's Get-Module calls")
+        self.assertEqual([c for c in called if "VenueLegSpecPreflight" in c], [], "the script still names the preflight module by Get-Module")
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

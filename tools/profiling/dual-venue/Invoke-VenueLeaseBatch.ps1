@@ -293,9 +293,11 @@ Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking   # LEASE-BATCH-RECEIPT-ROOT-1: Test-DvUnderClaudeState, the leg's own receipt-root rule
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
-Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+$venuePreflightModule = @(Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking -PassThru)[0]
 # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2): the native type the module selected for its own source, which Read-SpecBytesWithin reads through
-$VenueSpecReadType = & @(Get-Module VenueLegSpecPreflight)[0] { $script:VenueCensusNative }
+# r17 (adversary pass 38 A3 on 13e3dc84): read from the module object THIS import returned, never through `Get-Module VenueLegSpecPreflight` by name, which an in-process
+# caller's Get-Module wrapper could answer with nothing (the script then stopped on a BadExpression before its typed preflight) or with another copy of the module
+$VenueSpecReadType = & $venuePreflightModule { $script:VenueCensusNative }
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
 # r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
