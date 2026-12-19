@@ -654,6 +654,27 @@ def _decoded(text: str) -> str:
     return _ESCAPE.sub(one, text)
 
 
+def _separated(text: str) -> str:
+    """The text with each backslash escape read as spaces.
+
+    r10 (adversary 6a816f2c A1): a one-character backslash escape writes a separator (YAML \\n \\t \\0 \\_ \\N \\L \\P, bash
+    $'\\cJ' and $'\\012'), so in `;\\nWait-Job` the name sat right after a letter and its boundary check did not see it. Here
+    the backslash and the character after it (or a `c` and its letter, or up to three octal digits) are blanked, whatever the
+    escape writes. Overlapping escapes are all blanked (`\\\\nWait` too): that only refuses more. A PowerShell backtick escape
+    is left alone: it writes a separator only inside a double-quoted string, which is data, and a backtick inside a name
+    (W`ait) must stay readable here when a backslash escape comes before it.
+    """
+    out = list(text)
+    for index, char in enumerate(text):
+        if char != "\\":
+            continue
+        rest = text[index + 1 : index + 4]
+        octal = len(rest) - len(rest.lstrip("01234567"))
+        span = 3 if rest[:1] == "c" else max(2, 1 + octal)
+        out[index : index + span] = " " * len(out[index : index + span])
+    return "".join(out)
+
+
 def _job_status(folded: str) -> str:
     """`needs.<job>.result` outside the '...' literals of each `${{ }}` expression, renamed so it is not read as Result."""
 
@@ -732,7 +753,8 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
             texts = [view]
             while len(texts) < 6 and _decoded(texts[-1]) != texts[-1]:
                 texts.append(_decoded(texts[-1]))
-            for text_view in texts:
+            # r10 (adversary 6a816f2c A1): and each of those with its escapes read as separators (_separated).
+            for text_view in texts + [_separated(each) for each in texts]:
                 for match in _BLOCKING.finditer(_job_status(_fold(text_view))):
                     if (number, match.group(0)) not in seen:
                         seen.add((number, match.group(0)))
@@ -1243,6 +1265,37 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(admitted=line):
                 self.assertEqual(blocking_names(f"steps:\n  - run: |\n      {line}\n"), [], line)
 
+    def test_r10_pass_6a816f2c_one_character_escapes_are_refused(self) -> None:
+        # r10 (adversary 6a816f2c A1, verbatim, and siblings): a one-character escape writes a separator, and the name after it
+        # sat right after a letter. Admitted 17 of 17 by 6a816f2c (red-r10-6a816f2c.txt).
+        windows = (plan.REPO_ROOT / ".github" / "workflows" / "Windows.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        verbatim = windows.rstrip("\n") + (
+            "\n  probe:\n    runs-on: windows-latest\n    steps:\n      - shell: pwsh\n"
+            '        run: "$job = Start-Job { Start-Sleep -Seconds 600 }\\nWait-Job $job"\n'
+        )
+        self.assertEqual(blocking_names(windows), [])
+        self.assertNotEqual(blocking_names(verbatim), [])
+        refused = {
+            "A1 tab Wait-Process": ";\\tWait-Process -Id $PID",
+            "A1 tab Stop-Job": ";\\tStop-Job $j",
+            "A1 tab Invoke-Expression": ";\\tInvoke-Expression $x",
+            "tab -Wait": "Start-Process pwsh\\t-Wait",
+            "a backtick inside the name after the escape": "x\\nW`ait-Job $j",
+            "bash \\cJ": "x\\cJWait-Job $j",
+            "bash octal": "x\\012Wait-Job $j",
+            "escaped backslash, then n": "x\\\\nWait-Job $j",
+        }
+        refused.update({f"YAML \\{letter}": "$j = 1;\\" + letter + "Wait-Job $j" for letter in "0abtnvfreN_LP"})
+        for label, body in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names('steps:\n  - shell: pwsh\n    run: "' + body + '"\n'), [], label)
+        self.assertNotEqual(blocking_names('steps:\n  - shell: bash\n    run: "sleep 600 &\\nwait"\n'), [])
+        # Outside a string PowerShell reads `n as the letter n (the command is nWait-Job); inside one it is data.
+        admitted = ('echo "line one\\nline two\\tthree"', "$d = 'C:\\temp\\new\\x'", "printf 'a\\nb\\n'", "$s = 1;`nWait-Job $j")
+        for line in admitted:
+            with self.subTest(admitted=line):
+                self.assertEqual(blocking_names(f"steps:\n  - run: |\n      {line}\n"), [], line)
+
     def test_every_generated_spelling_of_a_blocking_name_is_refused_where_it_is_written(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against an exact oracle. Each name in BLOCKING_NAMES (and Result,
         # and the -Wait switch) is spelled as PowerShell would still read it (random case, a backtick before a letter that is no
@@ -1289,6 +1342,8 @@ _NAME_SHAPES = (
     '$s = "x\n#"; $o.{}', "$s = 'x\n#'; $o.{}", "$s = \u201cx\n#\u201d; $o.{}", "($r).${{{{ 'needs.t.{}' }}}}",
     # r9 pass ccb45746 A1: a comment line or a word that ends in a backslash, then the name on the next line.
     "# x\\\n{}", "$d = C:\\temp\\\n{}",
+    # r10 pass 6a816f2c A1: a one-character backslash escape (YAML, bash) right before the name.
+    'run: "$a;\\n{}"', 'run: "x\\t{}"', 'run: "x\\_{}"', "x\\cJ{}",
 )
 _ESCAPE_LETTERS = set("0abefnrtuvx")
 
@@ -1383,6 +1438,87 @@ class GuardNameFoldOracleTests(unittest.TestCase):
             with self.subTest(code=f"U+{int(code):04X}"):
                 self.assertEqual(_fold(chr(int(code))), letter)
         # _fold may map more (Python upper-cases U+0131 to I and U+017F to S): that only refuses a look-alike as well.
+
+
+# r10 (adversary 6a816f2c A1; FIX-ROUND-CLASS-SWEEP-1 item 4): the oracle's own reading of a YAML double-quoted scalar, from
+# the YAML 1.2 escape table (spec 5.7), independent of the guard's views; PowerShell's parser then says what the run body calls.
+_YAML_ESCAPES = {
+    "0": "\x00", "a": "\x07", "b": "\x08", "t": "\t", "\t": "\t", "n": "\n", "v": "\x0b", "f": "\x0c", "r": "\r", "e": "\x1b",
+    " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": " ", "P": " ",
+}
+_YAML_HEX_ESCAPES = ("x0a", "x09", "x20", "x3b", "x0d", "u2028", "u0085", "U0000000a")
+
+
+def _yaml_double_quoted(body: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(body):
+        if body[index] != "\\":
+            out.append(body[index])
+            index += 1
+            continue
+        escape = body[index + 1]
+        if escape in _YAML_ESCAPES:
+            out.append(_YAML_ESCAPES[escape])
+            index += 2
+            continue
+        width = {"x": 2, "u": 4, "U": 8}[escape]
+        out.append(chr(int(body[index + 2 : index + 2 + width], 16)))
+        index += 2 + width
+    return "".join(out)
+
+
+_PARSE_ORACLE = r"""
+param([string]$In)
+$scripts = Get-Content -LiteralPath $In -Raw -Encoding utf8 | ConvertFrom-Json
+$out = foreach ($script in $scripts) {
+  $tokens = $null; $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$tokens, [ref]$errors)
+  $names = [System.Collections.Generic.List[string]]::new()
+  foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+    $name = $node.GetCommandName(); if ($name) { $names.Add($name) }
+  }
+  foreach ($node in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.MemberExpressionAst] }, $true)) {
+    if ($node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst]) { $names.Add($node.Member.Value) }
+  }
+  , @($names)
+}
+ConvertTo-Json -Compress -Depth 3 -InputObject @($out)
+"""
+
+
+class GuardEscapeOracleTests(unittest.TestCase):
+    """r10: differential, every YAML escape before a call against what PowerShell's parser reads in the decoded run body."""
+
+    @unittest.skipUnless(PWSH, "pwsh is needed as the oracle")
+    def test_every_call_the_decoded_run_body_makes_is_refused_in_the_raw_text(self) -> None:
+        escapes = list(_YAML_ESCAPES) + list(_YAML_HEX_ESCAPES)
+        targets = ("Wait-Job $j", "Wait-Process -Id $PID", "Stop-Job $j", "Invoke-Expression $x", "iex $x", "spps -Id 1", "[T]::WaitOne()")
+        prefixes = ("$j = 1;", "$j = 1", "x", "{ 1 }")
+        cases = [prefix + "\\" + escape + target for escape in escapes for target in targets for prefix in prefixes]
+        with tempfile.TemporaryDirectory() as tmp:
+            source, script = Path(tmp) / "bodies.json", Path(tmp) / "parse.ps1"
+            source.write_text(json.dumps([_yaml_double_quoted(body) for body in cases]), encoding="utf-8")
+            script.write_text(_PARSE_ORACLE, encoding="utf-8")
+            done = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
+                capture_output=True, text=True, encoding="utf-8", timeout=300, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        called = json.loads(done.stdout)
+        self.assertEqual(len(called), len(cases))
+        blocking = {name.upper() for name in BLOCKING_NAMES}
+        positives, admitted = 0, []
+        for body, names in zip(cases, called):
+            # A module-qualified or path-like command name (`\Wait-Job`) is read by its last part.
+            if not {str(name).rsplit("\\", 1)[-1].upper() for name in names} & blocking:
+                continue
+            positives += 1
+            if blocking_names('steps:\n  - shell: pwsh\n    run: "' + body + '"\n') == []:
+                admitted.append(body)
+        self.assertEqual(admitted, [])
+        # Not vacuous: at least every separator escape in front of each command after `;` is a call PowerShell makes.
+        self.assertGreaterEqual(positives, 300, positives)
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
