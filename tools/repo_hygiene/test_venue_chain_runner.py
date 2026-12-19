@@ -4672,7 +4672,7 @@ $out | ConvertTo-Json -Compress -Depth 3
         # (r14 pass 29 A2 / pass 30 A1-A2: the census's floor is judged when the identity pass answers; C pins that answer-time sample. r15 pass 32 A1: at the pass's own
         # answer time, $og.answerUtc. r16 pass 35 A3: the planning sample P is gone (every entry is judged at planning; test_r16_p35_a3 sweeps a shifted planning clock),
         # so the census answer alone decides: the oracle's "P and C" is C)
-        c_anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))"
+        c_anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $ogAt -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $ogAt))"
         spec_text = self.specs[0].read_text(encoding="utf-8")
         self.assertNotIn("$suppRoom = ", RUNNER.read_text(encoding="utf-8"))
         for i, (c, ahead, at_claim_path) in enumerate(itertools.product((True, False), (45, 600), (False, True))):
@@ -4770,9 +4770,9 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertIn("ultra-magnus", [v for _, v, _ in self.starts()], out)
         chain = RUNNER.read_text(encoding="utf-8")
         # (r15 pass 32 A1: the answer time is the pass's own, $og.answerUtc; the sweep hands that expression a fake answer time)
-        anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))"
+        anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $ogAt -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $ogAt))"
         self.assertEqual(chain.count(anchor), 1)
-        expr = anchor.replace("$og.answerUtc", "$fakeNow")
+        expr = anchor.replace("$ogAt", "$fakeNow")   # (r16 pass 36 A3: the answer time is read once into $ogAt, through PSObject)
         rs = sorted(set([Fraction(k, 4) for k in range(-20, 501)] + [Fraction(60 * 1000 + s, 1000) for s in (-50, -1, 0, 1, 50)]))
         lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking",
                  "$suppRoomCommand = & (Get-Module VenueChain) { ${function:Test-VenueSupplementaryRoom} }",
@@ -4887,9 +4887,15 @@ $out | ConvertTo-Json -Compress -Depth 3
             room = mode == "time" and r.__floor__() >= 60
             # (r15 pass 34 A2: a TIMEOUT is retried without ultra-magnus whatever the room: its time comes from two clocks, so the floor is never judged on it)
             want = f"U OK {room}" if st == "OK" else (f"U {st} False" if room and st != "TIMEOUT" else "U,B OK False")
+            # (r16 pass 36 A1: a TIMEOUT answered within 2 s of the deadline is the deadline's: no retry; the fall-through ends planning)
+            cut = st == "TIMEOUT" and mode == "time" and r <= 2
+            if cut:
+                want = "U TIMEOUT False"
             head, note = g.split("|", 1)
             if head != want:
                 bad.append((st, mode, float(r), float(d), head, want))
+            elif cut:
+                pass
             elif (not room or st == "TIMEOUT") and st != "OK" and not (st in note and "again without" in note):
                 bad.append((st, mode, float(r), float(d), "note", note))
             elif not room and st == "OK" and not ("answered OK" in note and "floor" in note):
@@ -4950,7 +4956,7 @@ $out | ConvertTo-Json -Compress -Depth 3
         when a plan name itself has such a shape. Rows (seam: the floor is gone at the with-ultra-magnus answer, so a refusal there is retried): the adversary's leg
         name and its quiet spelling (the Bachelor leg runs, the offer is NOT_CENSUSED, the spec is intact); controls refused in both passes (the plan leg's own
         transcript, and the pre-claim probe transcript of a legId 'q-um-suppl-z'); and -NoSupplementary with the adversary's name (no seam: one pass, the leg runs)."""
-        seam = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))"
+        seam = "$roomAtAnswer = ($null -ne $suppRoomCommand -and $ogAt -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $ogAt))"
         spec_text = self.specs[0].read_text(encoding="utf-8")
         q_text = json.dumps({**SUPP_SPEC_BASE, "legId": "q-um-suppl-z", "backends": ["cpu"], "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}})
         rows = (("leg-01-sp-a-cpu-ultra-magnus-supplementary.out.txt", spec_text, True, (), False),
@@ -5221,6 +5227,110 @@ $out | ConvertTo-Json -Compress -Depth 3
         for n in names:
             with self.subTest(by_name=n):
                 self.assertNotIn(n, called, f"{n} is still called by name")
+
+    def test_r16_p36_a1_a_census_timeout_the_deadline_cut_short_ends_planning_whatever_the_clock_reads_after(self) -> None:
+        """r16 (adversary pass 36 A1 on 96066a55): a with-ultra-magnus census pass that TIMED OUT because the chain deadline was reached was retried without ultra-magnus's
+        outputs, and a retry after the wall clock was corrected back answered OK, so the chain went on to the Bachelor probe; base ends planning there (exit 3). A
+        TIMEOUT the deadline cut short (a deadline-limited bound, or an answer within 2 s of -DeadlineUtc) is now the deadline's: no retry, and the fall-through judges
+        it at the answer time, never by a clock read after the pass.
+        TIMING SWEEP (fake clock, no sleep): the runner's census loop and its TIMEOUT fall-through, read from the runner and run with the pass stubbed (the with-ultra-magnus
+        answer TIMEOUT, the retry OK), over the remaining time at the TIMEOUT's answer r in {-1, 0, 1, 1.999, 2, 2.001, 3, 31, 59, 61, 90} s x the bound {30, 20} s x the
+        clock after the pass minus the answer clock d in {-90, 0, +5} s x a census with and without ultra-magnus's outputs listed. Oracle: cut = bound < 30 or r <= 2 ->
+        no retry, planning stopped (planDeadlineHit); otherwise with ultra-magnus listed -> the retry answers OK; without it -> SPEC_READ_TIMEOUT."""
+        chain = RUNNER.read_text(encoding="utf-8")
+        a, b = chain.index("    foreach ($withUm in "), chain.index("    } elseif ($og.state -cne 'OK') { Stop-Usage")
+        block = chain[a:b] + "    }\n"
+        stub = ("function Get-VenueChainOutputRefusal { param([string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), "
+                "[string[]]$OutputDeepDirs = @(), [double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @()) "
+                "$um = 0; foreach ($f in $OutputFiles) { if ([string]$f -like '*ultra-magnus.claim.json') { $um++ } }; $calls.Add($(if ($um) { 'U' } else { 'B' })); "
+                "[pscustomobject]@{ state = $states[$calls.Count - 1]; reason = 'stub'; specKeys = [string[]]@(); answerUtc = $answerAt } }")
+        lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking",
+                 "$suppRoomCommand = & (Get-Module VenueChain) { ${function:Test-VenueSupplementaryRoom} }",
+                 "$deadline = [datetime]::SpecifyKind([datetime]'2026-12-19T18:00:00', 'Utc')",
+                 "function Get-VenueClaimPath { param($Venue, $ClaimDir) \"C:\\p36\\claims\\$Venue.claim.json\" }",
+                 "function Get-VenueLegSpecReadBoundSec { param($DeadlineUtc, $CapSec) $gb }",
+                 "function Write-ChainDiag { param($m) }", "function Stop-Usage { param($m) $script:stopped = ($m -split ' ', 2)[0] }", stub,
+                 "$suppEnabled = $true; $chainLogFs = 'C:\\p36\\chain.log'; $ClaimDir = 'C:\\p36\\claims'; $Venue = 'bachelor'; $RunDir = 'C:\\p36\\run'",
+                 "$claimFiles = @('C:\\p36\\claims\\bachelor.claim.json'); $ticketDirs = @(); $guardSpecs = @('C:\\p36\\s.json'); $sheetFs = 'C:\\p36\\sheets'; $stripOnly = $true",
+                 "$topDirs = @($RunDir); $runNoUm = '^x\\z'; $runWithUm = '^y\\z'; $legAlts = [System.Collections.Generic.List[object]]::new()",
+                 "$plan = @([pscustomobject]@{ name = '01-sp-a-cpu'; spec = 'C:\\p36\\s.json'; specIdentity = 'k' })",
+                 "$blockSb = [scriptblock]::Create(" + "'" + block.replace("[DateTime]::UtcNow", "$decideNow").replace("'", "''") + "')"]
+        rs = (Fraction(-1), Fraction(0), Fraction(1), Fraction(1999, 1000), Fraction(2), Fraction(2001, 1000), Fraction(3), Fraction(31), Fraction(59), Fraction(61), Fraction(90))
+        rows = []
+        for um in (True, False):
+            for gb in (30, 20):
+                for r in rs:
+                    for d in (Fraction(-90), Fraction(0), Fraction(5)):
+                        rows.append((um, gb, r, d))
+                        lines.append(f"$umListed = ${str(um).lower()}; $gb = {gb}.0; $states = @('TIMEOUT', 'OK'); $answerAt = $deadline.AddTicks({-int(r * 10_000_000)}); "
+                                     f"$decideNow = $answerAt.AddTicks({int(d * 10_000_000)}); $calls = [System.Collections.Generic.List[string]]::new(); $planDeadlineHit = $false; "
+                                     "$stopped = ''; $suppPossible = $false; $og = $null; $suppCensusNote = 'INIT'; . $blockSb; \"$($calls -join ',') $($og.state) $planDeadlineHit [$stopped]\"")
+        got = self._pwsh_script("p36-a1-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = []
+        for (um, gb, r, d), g in zip(rows, got):
+            cut = gb < 30 or r <= 2
+            if um:
+                want = "U TIMEOUT True []" if cut else "U,B OK False []"
+            else:
+                want = "B TIMEOUT True []" if cut else "B TIMEOUT False [SPEC_READ_TIMEOUT]"
+            if g != want:
+                bad.append((um, gb, float(r), float(d), g, want))
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def test_r16_p36_a2_a_spec_read_runs_on_the_type_selected_for_this_source(self) -> None:
+        """r16 (adversary pass 36 A2 on 96066a55): the census ran on the type the module selected for its own source revision, but the spec reads
+        (Read-VenueLegSpecBytesWithin, and the lease batch's Read-SpecBytesWithin, whose body travels alone to the claim-guard worker) still called the process-wide
+        VenueLegSpecNative, which an older revision may have compiled (one without the cap re-test). A marker type stands in for that older type (its ReadWithin answers
+        FAILED 'STALE-TYPE'); in ONE process that compiled it first: the module's read answers OK; the lease batch body, handed the module's selected type the way the
+        script hands it ($VenueSpecReadType, a global in the worker), answers OK; with no type handed it keeps the process-wide type (control: STALE-TYPE)."""
+        pre = DV / "VenueLegSpecPreflight.psm1"
+        text = pre.read_text(encoding="utf-8")
+        src = text[text.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n"):text.index("\n'@")]
+        head = "        bytes = null; error = null; identity = null;\n        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }"
+        self.assertEqual(src.count(head), 1)
+        stale = self.case / "p36-stale.cs"
+        stale.write_text(src.replace(head, "        bytes = null; error = null; identity = null;\n        if (path != null) { error = \"STALE-TYPE\"; return 1; }\n"
+                                     "        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }"), encoding="utf-8")
+        spec = self.case / "p36-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        batch = DV / "Invoke-VenueLeaseBatch.ps1"
+        body = ("$t = $null; $e = $null; $a = [System.Management.Automation.Language.Parser]::ParseFile('" + str(batch) + "', [ref]$t, [ref]$e)\n"
+                "$fn = $a.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-SpecBytesWithin' }, $true)[0]\n"
+                ". ([scriptblock]::Create($fn.Extent.Text))\n")
+        script = (f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{stale}'))\nImport-Module '{pre}' -Force -DisableNameChecking\n" + body +
+                  f"$r = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; 'MODULE ' + $r.state + ' ' + $r.error\n"
+                  f"$r = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30; 'BATCH-UNSET ' + $r.state + ' ' + $r.error\n"
+                  "$global:VenueSpecReadType = & (Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }\n"
+                  f"$r = Read-SpecBytesWithin -Path '{spec}' -BoundSec 30; 'BATCH-SET ' + $r.state + ' ' + $r.error\n")
+        got = self._pwsh_script("p36-a2.ps1", script)
+        self.assertEqual(got[-3:], ["MODULE OK ", "BATCH-UNSET FAILED STALE-TYPE", "BATCH-SET OK "])
+        btext = batch.read_text(encoding="utf-8")
+        self.assertIn("$VenueSpecReadType = & @(Get-Module VenueLegSpecPreflight)[0] { $script:VenueCensusNative }", btext, "the script hands the body the selected type")
+        self.assertIn("VenueSpecReadType = $VenueSpecReadType", btext, "the claim-guard worker is handed the selected type")
+
+    def test_r16_p36_a3_a_census_answer_with_no_time_suppresses_the_offer_under_strict_mode(self) -> None:
+        """r16 (adversary pass 36 A3 on 96066a55): the chain read $og.answerUtc as a property, so under a caller's Set-StrictMode -Version Latest a census from a
+        preflight module that gives no answer time (an older revision's OK {state, reason, specKeys}) threw PropertyNotFoundStrict and ended the chain before
+        CHAIN_START. The answer time is now read through PSObject: none is no room, so the Bachelor leg runs and the offer is NOT_CENSUSED. Rows (in process, strict):
+        a sibling preflight with no answer time on any answer; control: the head's own preflight (the offer RAN)."""
+        for i, strip in enumerate((True, False)):
+            with self.subTest(no_answer_time=strip):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                runner = self.mutated_runner("$here = $PSScriptRoot", "$here = $PSScriptRoot", 1)
+                if strip:
+                    pf = runner.parent / "VenueLegSpecPreflight.psm1"
+                    pt = pf.read_text(encoding="utf-8")
+                    self.assertGreater(pt.count("; answerUtc = $answerUtc }"), 0)
+                    pf.write_text(pt.replace("; answerUtc = $answerUtc }", " }"), encoding="utf-8")
+                r = self._p20_inproc(runner, [self.specs[0]], "Set-StrictMode -Version Latest\n", "-Backend", "cpu", "-SupplementaryHeldSec", "0", rd=self.case / f"p36a3-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertIn("EXIT=0", r.stdout.splitlines(), out)
+                self.assertNotIn("PropertyNotFound", r.stdout + r.stderr, out)
+                sup = chain_result(r.stdout)["supplementary"]
+                self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")] if strip else [("RAN", None)], sup)
+                self.assertIn("bachelor", [v for _, v, _ in self.starts()], out)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

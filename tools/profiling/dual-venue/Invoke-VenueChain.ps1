@@ -648,12 +648,19 @@ if (-not $planDeadlineHit) {
         $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles $passFiles -OutputTopDirs $passDirs `
             -OutputTopPatterns $passPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
             -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
+        # r16 (adversary pass 36 A3 on 96066a55): the answer time is read through PSObject, never as a property: a census from a sibling preflight without one ({state,
+        # reason, specKeys}) under a caller's Set-StrictMode -Version Latest threw PropertyNotFoundStrict before CHAIN_START. None is no room (no offer), as before.
+        $ogAtP = $og.PSObject.Properties['answerUtc']; $ogAt = $(if ($null -ne $ogAtP -and $ogAtP.Value -is [DateTime]) { [DateTime]$ogAtP.Value } else { $null })
         if (-not $withUm) { break }
+        # r16 (adversary pass 36 A1 on 96066a55): a TIMEOUT the chain deadline cut short (a deadline-limited bound, or an answer within 2 s of -DeadlineUtc) is the
+        # deadline's, as on base: no retry, and the fall-through below ends planning (exit 3). A retry after a wall clock corrected back answered OK and let the Bachelor
+        # probe start past the deadline.
+        if ($og.state -ceq 'TIMEOUT' -and ($gBound -lt 30.0 -or ($null -ne $ogAt -and ($deadline - $ogAt).TotalSeconds -le 2.0))) { break }
         # r15 (adversary pass 32 A1 on 8033238f): the floor is judged at the pass's OWN answer time ($og.answerUtc, taken by the native pass when its wait returned), never
         # by a wall-clock sample after the call returned: a clock step back there read 60.8 s for an answer given with 59.8 s (the retry was suppressed, exit 2), and a
         # pause forward across the floor dropped a refusal returned while the floor held. An answer with no answer time is no room (fail closed: no offer is made).
-        $roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))
-        $answerRoomSec = $(if ($og.answerUtc -is [DateTime]) { [string][long][Math]::Floor(($deadline - $og.answerUtc).TotalSeconds) } else { 'UNKNOWN' })
+        $roomAtAnswer = ($null -ne $suppRoomCommand -and $ogAt -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $ogAt))
+        $answerRoomSec = $(if ($ogAt -is [DateTime]) { [string][long][Math]::Floor(($deadline - $ogAt).TotalSeconds) } else { 'UNKNOWN' })
         if ($og.state -ceq 'OK') {
             $suppPossible = $roomAtAnswer
             if (-not $roomAtAnswer) { $suppCensusNote = "the output census listed ultra-magnus's outputs but answered OK under the admission floor (remainingSec=$answerRoomSec at its answer), so no offer is made" }
@@ -673,7 +680,8 @@ if (-not $planDeadlineHit) {
         }
     }
     if ($og.state -ceq 'TIMEOUT') {
-        if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
+        # (r16 pass 36 A1: judged at the pass's own answer time when it has one, never a clock read after the pass, which a correction back moved off the deadline)
+        if ($gBound -lt 30.0 -or ($deadline - $(if ($null -ne $ogAt) { $ogAt } else { [DateTime]::UtcNow })).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }
     } elseif ($og.state -cne 'OK') { Stop-Usage "LEG_SPEC_IS_CHAIN_OUTPUT $($og.reason); no probe or claim is taken on it" }
     else {

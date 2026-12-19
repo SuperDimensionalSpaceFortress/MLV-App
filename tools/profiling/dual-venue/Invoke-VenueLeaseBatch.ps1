@@ -294,6 +294,8 @@ Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecki
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
 Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2): the native type the module selected for its own source, which Read-SpecBytesWithin reads through
+$VenueSpecReadType = & @(Get-Module VenueLegSpecPreflight)[0] { $script:VenueCensusNative }
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
 # r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -1103,7 +1105,8 @@ function Invoke-InputGuard {
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
-        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
+        VenueSpecReadType = $VenueSpecReadType }   # (r16 pass 36 A2: the selected native type, for Read-SpecBytesWithin in the worker)
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
@@ -1583,7 +1586,12 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2 on 96066a55): the read runs on the type the preflight module selected for its own source
+    # ($VenueSpecReadType: set after the module import below the header, and handed to the claim-guard worker as a global), never on a process-wide VenueLegSpecNative
+    # an older revision compiled; with none handed (a body lifted alone), the process-wide type, as before
+    $rt = Get-Variable -Name VenueSpecReadType -ValueOnly -ErrorAction Ignore
+    if (-not ($rt -is [type] -and $null -ne $rt.GetMethod('ReadWithin', [type[]]@([string], [int], [int], [long], [byte[]].MakeByRefType(), [string].MakeByRefType())))) { $rt = [VenueLegSpecNative] }
+    $rc = $rt::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 

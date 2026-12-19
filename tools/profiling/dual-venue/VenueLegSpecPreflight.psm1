@@ -478,7 +478,9 @@ function Read-VenueLegSpecBytesWithin {
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    # r16 (adversary pass 36 A2 on 96066a55): on the type selected for THIS source ($script:VenueCensusNative), as the census runs: the process-wide VenueLegSpecNative
+    # may be an older revision's (one whose Bound has no cap re-test)
+    $rc = $script:VenueCensusNative::ReadWithin($full, $DelayMs, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
@@ -699,7 +701,7 @@ function Write-VenueChainOutput {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    $rc = $script:VenueCensusNative::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
@@ -712,7 +714,7 @@ function Open-VenueChainOutput {
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $s = $null; $e = $null
-    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    $rc = $script:VenueCensusNative::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
 }
 
@@ -720,7 +722,8 @@ function Write-VenueChainOpenOutput {
     <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
     param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 36 A2 sibling: the selected type, as Open-VenueChainOutput opened the stream with)
+    $rc = $script:VenueCensusNative::WriteOpen($Stream, $Text, [ref]$e)
     [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
 }
 
@@ -737,7 +740,7 @@ function Lock-VenueChainOutputName {
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
     & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    $rc = $script:VenueCensusNative::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
