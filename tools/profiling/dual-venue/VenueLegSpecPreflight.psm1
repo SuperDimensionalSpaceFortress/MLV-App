@@ -205,6 +205,19 @@ public static class VenueLegSpecNative {
         // (r10 fix 1: and the timeline when Over answered, so a caller checks the answer against both ends as of that instant)
         return new long[] { over ? 1L : 0L, b.WallFirst ? 1L : 0L, armMs <= 0 ? -1L : armedAt + armMs, t };
     }
+    // r12 fix 1 OFFLINE SEAM (adversary f548f031 A2): the same scripted timeline as ProbeBound, answering the bound's first-end claim after one Over(): 0 none, 1 the
+    // wall end first, 2 the cap first, 3 no certain order (ReadWithinFrom's rc 3, 2 and 4). Touches no file; production never calls it.
+    public static int ProbeFirstEnd(long capMs, long wallEndMs, long[] pausesMs) {
+        long t = 0; int k = 0;
+        long freq = System.Diagnostics.Stopwatch.Frequency;
+        const long wallBase = 630000000000000000L;
+        long[] pauses = pausesMs ?? new long[0];
+        Func<long> next = () => { if (k < pauses.Length) { t += pauses[k]; } k++; return t; };
+        Bound b = new Bound(0L, capMs, wallEndMs > 0 ? wallBase + wallEndMs * TimeSpan.TicksPerMillisecond : 0L,
+            () => next() * freq / 1000L, () => wallBase + next() * TimeSpan.TicksPerMillisecond, ms => { next(); });
+        b.Over();
+        return b.FirstEnd;
+    }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {
         // VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r9 (adversary 851a3c12 A1): the cap is counted from a fixed Stopwatch TIMESTAMP (this bound's own construction, or the
@@ -262,6 +275,7 @@ public static class VenueLegSpecNative {
         // the whole bracket and so named an end still ahead); each retake is a fresh bracket, and the cap's end, reached as time goes on, ends the retakes at the latest.
         // (7ca9d1da A2) CapFirst is claimed, like WallFirst, only when the order is certain: the wall end placed as EARLY as the bracket allows is not before the cap's.
         public bool CapFirst { get { return System.Threading.Volatile.Read(ref firstEnd) == 2; } }
+        internal int FirstEnd { get { return System.Threading.Volatile.Read(ref firstEnd); } }
         double Look() {
             while (true) {
                 if (expired) { return 0; }
@@ -275,11 +289,17 @@ public static class VenueLegSpecNative {
                 bool wallAhead = wallRaw > width;
                 if (capLeft > 0 && !wallPast && !wallAhead) { continue; }
                 if (capLeft <= 0 || wallPast) {
-                    int claim = (wallPast && at + wallRaw < capMs) ? 1 : ((capLeft <= 0 && from + wallRaw >= capMs) ? 2 : 3);
+                    // (r12 fix 1, adversary f548f031 A2: a TIE claims NEITHER end: the cap is claimed only when the wall end placed as early as the bracket allows is
+                    // strictly AFTER the cap's end (r12's first cut claimed the cap at a tie), the wall, as before, only when placed as late as it allows it is strictly
+                    // before; a tie is 3, no certain order, which the loader's projection names DEADLINE, the tie rule)
+                    int claim = (wallPast && at + wallRaw < capMs) ? 1 : ((capLeft <= 0 && from + wallRaw > capMs) ? 2 : 3);
                     // (claimed BEFORE expired is set: a look that finds expired set returns at once, and the first end is already claimed by then)
                     System.Threading.Interlocked.CompareExchange(ref firstEnd, claim, 0);
                     expired = true; return 0;
                 }
+                // r12 fix 1 (adversary f548f031 A3): the latch is read AGAIN after the look's clock reads: a look paused before them, while another thread (the waiter)
+                // published expiry and the wall was stepped back, granted room and let the worker open the file after its caller had answered TIMEOUT
+                if (expired) { return 0; }
                 return Math.Min(capLeft, wallRaw - width);
             }
         }
@@ -618,12 +638,25 @@ function Read-VenueLegSpecBytesWithin {
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT', 'TIMEOUT', 'TIMEOUT')[$rc]; end = @('', '', 'TIMEOUT', 'DEADLINE', 'BOTH')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
 
+# r12 fix 1 (adversary f548f031 A1, A5): a Stopwatch's own start, read from its fields, and a clock built at a fixed start (the fields of .NET's Stopwatch; $null where
+# a runtime names them otherwise, and the bracket below is then the fallback)
+$script:VenueStopwatchElapsedField = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance')
+$script:VenueStopwatchStartField = [Diagnostics.Stopwatch].GetField('_startTimeStamp', [Reflection.BindingFlags]'NonPublic,Instance')
+$script:VenueStopwatchRunningField = [Diagnostics.Stopwatch].GetField('_isRunning', [Reflection.BindingFlags]'NonPublic,Instance')
+
 function ConvertTo-VenueClockStartTimestamp {
-    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A4): the Stopwatch TIMESTAMP at which a running -Clock started, read as a BRACKET: elapsed, timestamp,
-    # elapsed. The start is the timestamp less the bracket's LAST elapsed read, so it is never later than the clock's true start, and earlier by at most the bracket's
-    # width (the time between the two elapsed reads, the timestamp read inside it). The bracket is retaken while it is wider than 0.5 ms, at most 4 times (a count, no
-    # sleep), and the narrowest one is kept: a pause of 20 ms between two single reads no longer moves the start by 20 ms.
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A4): the Stopwatch TIMESTAMP at which a running -Clock started.
+    # r12 fix 1 (adversary f548f031 A1): EXACT, no clock read at all: a running Stopwatch keeps the timestamp of its last Start and the time it had run before it, so
+    # its start is the one less the other (read twice around the elapsed field: a clock restarted between the reads is not trusted). A pause anywhere in here moves
+    # nothing (the bracket's start was early by up to the width of its narrowest retake, 20 ms when every retake was paused 20 ms).
+    # Fallback, only where those fields are absent: a BRACKET (elapsed, timestamp, elapsed), retaken while wider than 0.5 ms, at most 4 times, the narrowest kept, the
+    # start being the timestamp less the LAST elapsed read (never later than the true start, earlier by at most the bracket).
     param([Parameter(Mandatory)][Diagnostics.Stopwatch]$Clock)
+    if ($null -ne $script:VenueStopwatchElapsedField -and $null -ne $script:VenueStopwatchStartField -and $Clock.IsRunning) {
+        $s1 = [long]$script:VenueStopwatchStartField.GetValue($Clock); $el = [long]$script:VenueStopwatchElapsedField.GetValue($Clock)
+        $s2 = [long]$script:VenueStopwatchStartField.GetValue($Clock)
+        if ($s1 -eq $s2 -and $Clock.IsRunning) { return [long]($s1 - $el) }
+    }
     $slackTicks = [double][Diagnostics.Stopwatch]::Frequency * 0.5 / 1000.0
     $bestWidth = [double]::PositiveInfinity; $bestStart = [long]0
     for ($try = 0; $try -lt 4 -and $bestWidth -gt $slackTicks; $try++) {
@@ -631,6 +664,18 @@ function ConvertTo-VenueClockStartTimestamp {
         if (($e2 - $e1) -lt $bestWidth) { $bestWidth = [double]($e2 - $e1); $bestStart = [long]($ts - $e2) }
     }
     $bestStart
+}
+
+function New-VenueFixedStartClock {
+    # r12 fix 1 (adversary f548f031 A5): a RUNNING Stopwatch whose start is -StartTimestamp exactly (Elapsed = now - that timestamp), held by the loader alone, so a
+    # caller that stops or restarts its own clock after the loader adopted it moves no end. $null where the Stopwatch fields are named otherwise.
+    param([Parameter(Mandatory)][long]$StartTimestamp)
+    if ($null -eq $script:VenueStopwatchElapsedField -or $null -eq $script:VenueStopwatchStartField -or $null -eq $script:VenueStopwatchRunningField) { return $null }
+    $sw = [Diagnostics.Stopwatch]::new()
+    $script:VenueStopwatchElapsedField.SetValue($sw, [long]0)
+    $script:VenueStopwatchStartField.SetValue($sw, [long]$StartTimestamp)
+    $script:VenueStopwatchRunningField.SetValue($sw, $true)
+    $sw
 }
 
 function Import-VenueLegSetPlanHostWithin {
@@ -654,7 +699,15 @@ function Import-VenueLegSetPlanHostWithin {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$CapSec, $NotAfterUtc = $null, [int]$DelayMs = 0, [Diagnostics.Stopwatch]$Clock = $null)
     $callerClock = $Clock   # (taken first: $Clock and $clock are ONE variable, PowerShell names are not case-sensitive)
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    if ($null -ne $callerClock -and $callerClock.IsRunning) { $clock = $callerClock }
+    # r12 fix 1 (adversary f548f031 A1, A5): the caller's clock is ADOPTED ONCE, here: its exact start, and from it a clock of the loader's own (New-VenueFixedStartClock)
+    # that the gate, the read and the plan all count on. r12's first cut re-derived the start at the read, after the gate's first look, from the caller's clock: a caller
+    # clock stopped in between was adopted again at a later start, and the read held past the gate's cap.
+    if ($null -ne $callerClock -and $callerClock.IsRunning) {
+        $clockStartTs = ConvertTo-VenueClockStartTimestamp -Clock $callerClock
+        $ownClock = New-VenueFixedStartClock -StartTimestamp $clockStartTs
+        $clock = $(if ($null -ne $ownClock) { $ownClock } else { $callerClock })
+    }
+    $clockStartTs = ConvertTo-VenueClockStartTimestamp -Clock $clock
     # r9 (adversary 851a3c12 A2, A8): the load is judged by the PLANNER's own gate (DualVenueRunner.psm1's New-DvLegSetPlanGate / Test-DvLegSetPlanGate), counted on this
     # loader's clock: one reserved end (the deadline less the 2 s reserve, read as the planner reads it: an Unspecified time is UTC), one cap, the bracketed entry sample
     # that places the end on this clock, the both-seen rule that names the end that ran out FIRST, and a sticky latch. r8's own look named the first end from one wall
@@ -681,7 +734,8 @@ function Import-VenueLegSetPlanHostWithin {
         # relative allowance and no wall projection of the cap (a wall clock step moved r8's projection, and a pause after sampling the allowance carried the open past the cap)
         # (r12, adversary bea4fc37 A4: the start comes from a BRACKET, ConvertTo-VenueClockStartTimestamp; r11's one timestamp and one elapsed read moved it as early as
         # any pause between them, 20 ms say, so the cap was counted that much early and named first although the wall end came first)
-        $readStartTs = ConvertTo-VenueClockStartTimestamp -Clock $clock
+        # (r12 fix 1, f548f031 A5: the start adopted ONCE at this loader's entry, never re-derived here)
+        $readStartTs = $clockStartTs
         $readCapMs = [long]$capMs
         $boundSec = $capMs / 1000.0
         $readEnd = $(if ([long]$gate['endTicks'] -gt 0) { [datetime]::new([long]$gate['endTicks'], [DateTimeKind]::Utc) } else { $null })

@@ -1840,7 +1840,8 @@ if ($legPlanMode) {
 } elseif ($LegSet) {
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6 sibling): this route's runner re-import is charged to the planner's cap, whose clock
     # ($legSetPlanClock, r12: started before the first import above) the host loader is handed (-Clock)
-    Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
+    # (r12 fix 1, adversary f548f031 A4 sibling: a cap the startup imports already spent starts no re-import; the loader answers its typed TIMEOUT at its first look)
+    if ($legSetPlanClock.Elapsed.TotalSeconds -lt 120.0) { Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force }
     # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, beside the runner and from its folder, before the planner's
     # gate exists; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner answers its
     # typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).

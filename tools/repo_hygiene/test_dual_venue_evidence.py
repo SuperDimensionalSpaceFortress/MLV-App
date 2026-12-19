@@ -9398,7 +9398,7 @@ exit 0
                   "foreach ($e in 30..0) { $ms = $e * 50; $c = [Diagnostics.Stopwatch]::new(); $f.SetValue($c, [long]($ms * [Diagnostics.Stopwatch]::Frequency / 1000)); $c.Start()\n"
                   "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
                   f"  $r = try {{ {self.R8_HOST_LOADER} -Path '{q(DV / 'DvLegSetPlanHost.psm1')}' -CapSec 1 -NotAfterUtc $null -DelayMs 0 -Clock $c }} catch {{ [pscustomobject]@{{ state = 'THREW ' + $_.Exception.Message; clock = $null }} }}\n"
-                  "  $rows += [ordered]@{ e = $ms; state = [string]$r.state; back = $sw.Elapsed.TotalMilliseconds; same = [object]::ReferenceEquals($r.clock, $c); installed = [bool](Get-Command Get-DvLegSetPlanHostPath -ErrorAction Ignore) } }\n"
+                  "  $rows += [ordered]@{ e = $ms; state = [string]$r.state; back = $sw.Elapsed.TotalMilliseconds; same = ($null -ne $r.clock -and [Math]::Abs($r.clock.Elapsed.TotalMilliseconds - $c.Elapsed.TotalMilliseconds) -lt 1.0); installed = [bool](Get-Command Get-DvLegSetPlanHostPath -ErrorAction Ignore) } }\n"
                   "ConvertTo-Json -Compress -Depth 3 -InputObject @($rows)")
         rows, out = self.run_r11_rows(script, timeout=300)
         self.assertEqual(len(rows), 31, out[-3000:])
@@ -9533,6 +9533,69 @@ exit 0
             elif r.get("state") not in ("LOADED", "TIMEOUT"):
                 bad.append(("in the band", r))
         self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} points wrong")
+
+    def test_legset_planner_r12b_a1_a5_the_callers_clock_is_adopted_once_exactly(self) -> None:
+        """RED on f548f0318 (adversary f548f031 A1: the start was a bracket estimate, early by up to its narrowest retake, 20 ms when every retake was paused, so the
+        native cap ran out 20 ms early and was named first ahead of a wall end 15 ms before the true cap; A5: the start was derived again at the read, from the caller's
+        clock, after the gate's first look, so a caller clock stopped in between moved the read's cap past the gate's). The start is now EXACT (the Stopwatch's own start,
+        no clock read: equal to the reference to the tick, at 0, 20, 980 and 5000 ms), and the loader adopts it ONCE into a clock of its own: the clock it hands back keeps
+        the caller's start and keeps running after the caller stops its own."""
+        q = lambda p: str(p).replace("'", "''")
+        script = (f"Import-Module '{q(DV / 'VenueLegSpecPreflight.psm1')}' -DisableNameChecking -Force\n"
+                  "$f = [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance')\n"
+                  "$fs = [Diagnostics.Stopwatch].GetField('_startTimeStamp', [Reflection.BindingFlags]'NonPublic,Instance')\n$rows = @()\n"
+                  "foreach ($e in 0, 20, 980, 5000) { $c = [Diagnostics.Stopwatch]::new(); $f.SetValue($c, [long]($e * [Diagnostics.Stopwatch]::Frequency / 1000)); $c.Start()\n"
+                  "  $s = & (Get-Module VenueLegSpecPreflight) { param($k) ConvertTo-VenueClockStartTimestamp -Clock $k } $c\n"
+                  "  $rows += [ordered]@{ kind = 'start'; e = $e; exact = ([long]$s -eq ([long]$fs.GetValue($c) - [long]$f.GetValue($c))) } }\n"
+                  "$c = [Diagnostics.Stopwatch]::new(); $f.SetValue($c, [long](100 * [Diagnostics.Stopwatch]::Frequency / 1000)); $c.Start()\n"
+                  "$start = [long]$fs.GetValue($c) - [long]$f.GetValue($c)\n"
+                  f"$r = {self.R8_HOST_LOADER} -Path '{q(DV / 'DvLegSetPlanHost.psm1')}' -CapSec 30 -NotAfterUtc $null -DelayMs 0 -Clock $c\n"
+                  "$c.Stop()\n"
+                  "$own = & (Get-Module VenueLegSpecPreflight) { param($k) ConvertTo-VenueClockStartTimestamp -Clock $k } $r.clock\n"
+                  "$rows += [ordered]@{ kind = 'adopt'; state = [string]$r.state; notCallers = -not [object]::ReferenceEquals($r.clock, $c); running = [bool]$r.clock.IsRunning; sameStart = ([long]$own -eq $start) }\n"
+                  "ConvertTo-Json -Compress -InputObject @($rows)")
+        rows, out = self.run_r11_rows(script, timeout=180)
+        self.assertEqual(len(rows), 5, out[-3000:])
+        for r in rows[:4]:
+            self.assertTrue(r.get("exact"), r)
+        self.assertEqual((rows[4].get("state"), rows[4].get("notCallers"), rows[4].get("running"), rows[4].get("sameStart")), ("LOADED", True, True, True), rows[4])
+
+    def test_legset_planner_r12b_a2_a3_a_tie_claims_no_end_and_a_look_rereads_the_latch(self) -> None:
+        """RED on f548f0318 (adversary f548f031 A2: at a tie, cap and wall end both at 1000 ms, the look at 1000 / wall exactly at its end / 1001 ms claimed the CAP
+        first, and the loader latched TIMEOUT before the deadline's tie rule could apply; A3: a look paused before its clock reads granted room after the waiter had
+        published expiry). On the scripted timeline (ProbeFirstEnd, no real waits): the tie claims neither end (3, no certain order, which the loader names DEADLINE),
+        a cap end strictly first is still claimed (2), a wall end strictly first still claimed (1). Structural: the look reads the latch again after its clock reads."""
+        cases = [(1000, 1000, [0, 0, 0, 1000, 0, 1], 3), (1000, 1100, [0, 0, 0, 1050, 0, 1], 2), (1000, 900, [0, 0, 0, 950, 0, 1], 1)]
+        script = (f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking -Force\n"
+                  "& (Get-Module VenueLegSpecPreflight) { Initialize-VenueLegSpecNative }\n"
+                  "$rows = @(" + ", ".join(f"[VenueLegSpecNative]::ProbeFirstEnd({c}, {w}, [long[]]@({', '.join(str(p) for p in ps)}))" for c, w, ps, _ in cases) + ")\n"
+                  "ConvertTo-Json -Compress -InputObject @($rows)")
+        rows, out = self.run_r11_rows(script, timeout=180)
+        self.assertEqual(rows, [e for _, _, _, e in cases], out[-3000:])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        look = text[text.index("double Look() {"):text.index("public bool Over()")]
+        self.assertRegex(look, r"if \(expired\) \{ return 0; \}\s*return Math\.Min\(capLeft, wallRaw - width\);")
+
+    def test_legset_planner_r12b_a4_a_spent_cap_starts_no_further_blocking_import(self) -> None:
+        """RED on f548f0318 (adversary f548f031 A4: the standalone wrapper's first import returned with the cap spent and the wrapper then started the loader module's
+        synchronous import anyway). The copy's planner clock reads 121 s at the set route (its elapsed SET by reflection, no wait) and the loader module's import is held
+        60 s if it ever starts: the set answers the typed DVE_LEGSET_READ_TIMEOUT at once, no plan, well inside the hold. The chain's and the batch's set-route runner
+        re-import are skipped the same way (structural)."""
+        clock = "$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()\n"
+        imp = "    try { Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking }\n"
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", clock, clock + "$legSetPlanClock.Stop(); [Diagnostics.Stopwatch].GetField('_elapsed', [Reflection.BindingFlags]'NonPublic,Instance').SetValue($legSetPlanClock, [long](121 * [Diagnostics.Stopwatch]::Frequency)); $legSetPlanClock.Start()\n"),
+                                  ("Invoke-VenueLeg.ps1", imp, "    Start-Sleep -Seconds 60\n" + imp)])
+        import time
+        t0 = time.monotonic()
+        proc = run_pwsh(["-File", str(dv / "Invoke-VenueLeg.ps1"), "-LegSet", "display-matrix", "-PlanOnly", "-Backend", "cpu"], timeout=180)
+        took = time.monotonic() - t0
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("DVE_LEGSET=", proc.stdout)
+        self.assertIn("DVE_LEGSET_READ_TIMEOUT ", proc.stderr + proc.stdout)
+        self.assertLess(took, 45.0, proc.stderr[-2000:])
+        for name in ("Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1"):
+            code = (DV / name).read_text(encoding="utf-8")
+            self.assertRegex(code, r"if \(\$legSetPlanClock\.Elapsed\.TotalSeconds -lt [^)]+\) \{ Import-Module \(Join-Path \$here 'DualVenueRunner\.psm1'\) -Force \}", name)
 
     def test_legset_planner_r12_a5_the_gate_names_deadline_for_a_wall_end_within_its_reads_staleness(self) -> None:
         """r12 (adversary bea4fc37 A5, DISTINGUISHED: the documented r5 tie rule, adversary f4231a8c A3 and cd134686 A2). The gate's wall read is at most the bracket
