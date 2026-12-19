@@ -1,6 +1,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 #include "../../platform/qt/FocusPixelMapManager.h"
+#include "../../platform/qt/ClipOpenAbortPolicy.h"
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -386,9 +387,17 @@ TEST(FpmDialogWiring, ClipManagerIsCancelledOnlyByRetireWhichClosesTheDialogFirs
     const QStringList retire = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::retireFpmRequest()")));
     const QStringList expected = {
         QStringLiteral("void MainWindow::retireFpmRequest()"), QStringLiteral("{"), QStringLiteral("++m_fpmRequestSerial;"),
-        QStringLiteral("closeFpmStatusDialog();"), QStringLiteral("if( !m_pFpmManager ) return;"),
+        QStringLiteral("closeFpmStatusDialog();"), QStringLiteral("if( m_pFpmPrompt ) m_pFpmPrompt->reject();"),
+        QStringLiteral("if( !m_pFpmManager ) return;"),
         QStringLiteral("m_pFpmManager->cancel();"), QStringLiteral("m_pFpmManager->disconnect( this );") };
     ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), retire.join(QLatin1Char('\n')).toStdString());
+
+    // Adversary 0d187240 A1: every clip free (rename, delete, export reopen, any open) retires the request first.
+    const QString freeBody = fpmFunctionBody(source, QStringLiteral("bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier("));
+    const int retireAt = freeBody.indexOf(QStringLiteral("retireFpmRequest();"));
+    ASSERT_TRUE(retireAt > 0);
+    ASSERT_TRUE(retireAt < freeBody.indexOf(QStringLiteral("freeMlvObject( m_pMlvObject );")));
+    ASSERT_TRUE(retireAt > freeBody.indexOf(QStringLiteral("if( !m_pMlvObject )")));
 
     // Adversary 3d9d3918 A1 / A3: a new clip request (also for a clip that needs no map) and a session clear retire
     // the request before anything else, and so does teardown.
@@ -429,7 +438,8 @@ TEST(FpmDialogWiring, EveryClipManagerDisconnectFollowsACloseOrANewTrackedDialog
         const QString prev = lines[i - 1];
         if (prev == QStringLiteral("m_pFpmManager->cancel();")) {
             ASSERT_EQ(std::string("if( !m_pFpmManager ) return;"), lines[i - 2].toStdString());
-            ASSERT_EQ(std::string("closeFpmStatusDialog();"), lines[i - 3].toStdString());
+            ASSERT_EQ(std::string("if( m_pFpmPrompt ) m_pFpmPrompt->reject();"), lines[i - 3].toStdString());
+            ASSERT_EQ(std::string("closeFpmStatusDialog();"), lines[i - 4].toStdString());
         } else {
             // The lambda that swaps the availability connection for the download one: the dialog it just opened
             // is the tracked one, and the replaced request's dialog was closed before it was created.
@@ -483,13 +493,30 @@ TEST(FpmDialogWiring, ClipFpmDialogIsTrackedAndClosedOnlyThroughTheHelper)
     // Adversary 3d9d3918 A4: the success reopen frees the clip, so it is deferred while anything holds it.
     const int reopenAt = lambda.indexOf(QStringLiteral("else showFileInEditor( SESSION_ACTIVE_CLIP_ROW );"));
     ASSERT_TRUE(reopenAt > 4);
-    ASSERT_EQ(std::string("if( clipHeld ) scheduleClipReopenRetry( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, 0 );"),
+    ASSERT_EQ(std::string("if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );"),
               lambda[reopenAt - 1].toStdString());
-    ASSERT_EQ(std::string("|| m_lookAssistPump.sessionOpen();"), lambda[reopenAt - 2].toStdString());
-    ASSERT_EQ(std::string("const bool clipHeld = m_exportInProgress || QApplication::activeModalWidget() != nullptr"),
-              lambda[reopenAt - 3].toStdString());
-    ASSERT_EQ(std::string("if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )"), lambda[reopenAt - 5].toStdString());
+    ASSERT_EQ(std::string("const bool clipHeld = fpmClipHeld();"), lambda[reopenAt - 2].toStdString());
+    ASSERT_EQ(std::string("if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )"), lambda[reopenAt - 4].toStdString());
     ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("showFileInEditor("))));
+    const QString held = fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmClipHeld("));
+    ASSERT_TRUE(held.contains(QStringLiteral(
+        "return m_exportInProgress || QApplication::activeModalWidget() != nullptr || m_lookAssistPump.sessionOpen();")));
+    // Adversary 0d187240 A3: the FPM reopen is never dropped for holding too long (deferrals stay 0, no cap); only a
+    // newer request, clip open or active row drops it.
+    const QString reopen = fpmFunctionBody(source, QStringLiteral("void MainWindow::scheduleFpmReopen("));
+    ASSERT_TRUE(reopen.contains(QStringLiteral("if( requestSerial != m_fpmRequestSerial ) return;")));
+    ASSERT_TRUE(reopen.contains(QStringLiteral(
+        "deferredClipReopenDecision( generation, m_clipOpenGeneration, fpmClipHeld(), row, SESSION_ACTIVE_CLIP_ROW, SESSION_CLIP_COUNT, 0 )")));
+    ASSERT_TRUE(reopen.contains(QStringLiteral("scheduleFpmReopen( row, generation, requestSerial );")));
+    ASSERT_FALSE(body.contains(QStringLiteral("scheduleClipReopenRetry")));
+
+    // Adversary 0d187240 A1/A2: the question and the failure message are tracked so retiring rejects them, and a
+    // stale request reports no failure.
+    ASSERT_TRUE(body.contains(QStringLiteral("m_pFpmPrompt = &msg;   // adversary 0d187240 A2")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_pFpmPrompt = &msg;")) < body.indexOf(QStringLiteral("msg.exec();")));
+    ASSERT_TRUE(body.contains(QStringLiteral("else if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_pFpmPrompt = &failed;")) < body.indexOf(QStringLiteral("failed.exec();")));
+    ASSERT_FALSE(body.contains(QStringLiteral("QMessageBox::critical(")));
 
     // A clip switch inside msg.exec() outdates the prompt: re-checked after exec, before any dialog is created.
     const int execAt = body.indexOf(QStringLiteral("msg.exec();"));
@@ -558,6 +585,112 @@ TEST(FpmAsync, InstallUpdatesSkipsAMapRemovedBeforeItsTurn)
     ASSERT_FALSE(ok);
     ASSERT_FALSE(QFileInfo::exists(secondPath));
     ASSERT_FALSE(fpm.isOperationInProgress());
+}
+
+// Adversary 0d187240 A4: an update still outdated when it was listed but already current (or gone) at its turn is
+// skipped, so a later outdated map is still installed, as updateAllMaps's per-file check at each turn did.
+TEST(FpmAsync, InstallUpdatesRechecksEachMapAtItsTurn)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedFpmCurrentDir cwd(dir.path());
+
+    const QStringList names = { QStringLiteral("80000331_1808x1189.fpm"), QStringLiteral("80000331_1808x1190.fpm"),
+                                QStringLiteral("80000331_1808x2241.fpm") };
+    for (const QString &name : names) {
+        QFile f(dir.filePath(name));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("old-map\n");
+    }
+    const QByteArray newBytes("new-map\n");
+    const QString newSha = QString::fromLatin1(gitBlobSha1(newBytes));
+    QStringList entries;
+    for (const QString &name : names) {
+        entries << QString(R"({"name":"%1","sha":"%2","download_url":"https://example.invalid/%1"})").arg(name, newSha);
+    }
+    const QByteArray catalog = (QStringLiteral("[") + entries.join(QLatin1Char(',')) + QStringLiteral("]")).toUtf8();
+
+    FpmFakeNetworkManager nam;
+    FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+    int calls = 0;
+    int installed = -1;
+    int expected = -1;
+    QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool) {
+        ++calls;
+        installed = inst;
+        expected = exp;
+    });
+
+    fpm.installUpdatesAsync();
+    nam.replies[0]->finishNow(true, catalog);
+    ASSERT_EQ(nam.replies.size(), 2);
+    ASSERT_TRUE(nam.replies[1]->url().toString().endsWith(names[0]));
+    {
+        // Another writer makes the second map current while the first download is in flight.
+        QFile f(dir.filePath(names[1]));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(newBytes);
+    }
+    nam.replies[1]->finishNow(true, newBytes);
+    ASSERT_EQ(nam.replies.size(), 3);   // the second map is skipped, the third is requested
+    ASSERT_TRUE(nam.replies[2]->url().toString().endsWith(names[2]));
+    nam.replies[2]->finishNow(true, newBytes);
+    ASSERT_EQ(calls, 1);
+    ASSERT_EQ(installed, 2);
+    ASSERT_EQ(expected, 3);
+}
+
+// Adversary 0d187240 A5: the update flow (check, confirmation, install) is guarded as a whole, so a second check
+// (startup timer, menu) cannot cancel a confirmed install through the shared manager.
+TEST(FpmDialogWiring, UpdateFlowIsGuardedFromCheckToInstallEnd)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = fpmFunctionBody(source, QStringLiteral("void MainWindow::checkFocusPixelUpdate()"));
+    ASSERT_FALSE(body.isEmpty());
+    const int guardAt = body.indexOf(QStringLiteral("if( m_fpmUpdateFlowActive || m_pFpmUpdateManager->isOperationInProgress() )"));
+    const int setAt = body.indexOf(QStringLiteral("m_fpmUpdateFlowActive = true;"));
+    ASSERT_TRUE(guardAt > 0);
+    ASSERT_TRUE(setAt > guardAt);
+    ASSERT_TRUE(setAt < body.indexOf(QStringLiteral("m_pFpmUpdateManager->checkUpdatesAsync();")));
+    // Cleared on every end of the flow: no update, declined, and the install's completion.
+    ASSERT_EQ(3, static_cast<int>(body.count(QStringLiteral("m_fpmUpdateFlowActive = false;"))));
+    const int installedAt = body.indexOf(QStringLiteral("&FocusPixelMapManager::updatesInstalled"));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("m_fpmUpdateFlowActive = false;"), installedAt) > installedAt);
+}
+
+// TIMING-BOUND SWEEP (adversary 0d187240 A3): scheduleFpmReopen polls every kClipReopenAbortRetryDelayMs with
+// deferrals pinned to 0. Swept over how many polls a holder keeps the clip (0..400 one by one, then 1000 and 10000,
+// i.e. 0 s to 5000 s): the reopen runs exactly at the first poll after the hold ends, never earlier and never dropped.
+// The capped schedule (deferrals counted, the iteration-1 route) drops every hold past kClipReopenAbortMaxDeferrals.
+// A newer clip open during the hold drops it at that poll. Fake clock: the poll index; no real sleep.
+TEST(FpmAsync, FpmReopenWaitsOutAnyHoldAndDropsOnlyWhenStale)
+{
+    QVector<int> holds;
+    for (int h = 0; h <= 400; ++h) holds.append(h);
+    holds << 1000 << 10000;
+    const int row = 2;
+    const int clipCount = 5;
+    for (int hold : holds) {
+        int ranAt = -1;
+        for (int poll = 0; poll <= hold + 1; ++poll) {
+            const DeferredClipReopen d = deferredClipReopenDecision(7, 7, poll < hold, row, row, clipCount, 0);
+            ASSERT_TRUE(d != DeferredClipReopen::Drop);
+            if (d == DeferredClipReopen::Run) { ranAt = poll; break; }
+        }
+        ASSERT_EQ(hold, ranAt);
+
+        // The capped route this replaces: deferrals grow with each poll and a long hold is dropped.
+        bool cappedDropped = false;
+        for (int poll = 0; poll <= hold; ++poll) {
+            const DeferredClipReopen d = deferredClipReopenDecision(7, 7, poll < hold, row, row, clipCount, poll);
+            if (d == DeferredClipReopen::Drop) { cappedDropped = true; break; }
+            if (d == DeferredClipReopen::Run) break;
+        }
+        ASSERT_EQ(hold > kClipReopenAbortMaxDeferrals, cappedDropped);
+    }
+    // Stale while held, or the active row moved: dropped at once.
+    ASSERT_TRUE(deferredClipReopenDecision(7, 8, true, row, row, clipCount, 0) == DeferredClipReopen::Drop);
+    ASSERT_TRUE(deferredClipReopenDecision(7, 7, true, row, row + 1, clipCount, 0) == DeferredClipReopen::Drop);
 }
 
 #include "test_focus_pixel_map_async.moc"

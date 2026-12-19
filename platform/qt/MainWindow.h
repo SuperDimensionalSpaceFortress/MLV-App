@@ -1221,6 +1221,10 @@ private:
     // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: the clip FPM download's progress dialog. cancel() emits no
     // downloadFinished, so m_pFpmManager is cancelled only by retireFpmRequest(), which closes this first.
     QPointer<QDialog> m_pFpmStatusDialog;
+    // The clip FPM question or failure message while it is open (adversary 0d187240 A2); retiring the request rejects it.
+    QPointer<QDialog> m_pFpmPrompt;
+    // A check, confirmation or install of FPM updates is under way (adversary 0d187240 A5); a second check waits for it.
+    bool m_fpmUpdateFlowActive = false;
     // Bumped by retireFpmRequest() (every clip request, session clear, teardown); an older continuation is stale.
     quint64 m_fpmRequestSerial = 0;
     bool m_lookAssistResizeHeld = false;
@@ -2814,6 +2818,8 @@ private:
     void focusPixelCheckAndInstallation( void );
     void closeFpmStatusDialog( void );
     void retireFpmRequest( void );
+    bool fpmClipHeld( void );
+    void scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial );
     bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );

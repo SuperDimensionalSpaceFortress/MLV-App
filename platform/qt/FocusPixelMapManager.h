@@ -77,7 +77,9 @@ private:
     QString baseDir( void ) const;
     QString getMapName( mlvObject_t *pMlvObject ) const;
     void advanceDownloadQueue( void );
-    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths = nullptr ) const;
+    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths = nullptr,
+                                        QList<QByteArray> *catalogShas = nullptr ) const;
+    static bool installedMapOutdated( const QString &path, const QByteArray &catalogSha );
 
     DownloadManager *manager;
     QTimer m_timeoutTimer;
@@ -93,6 +95,7 @@ private:
     QList<QUrl> m_pendingUrls;
     // InstallUpdates only: the installed map each pending URL replaces (one per URL, same order)
     QStringList m_pendingLocalPaths;
+    QList<QByteArray> m_pendingShas;
     int m_expectedCount = 0;
     int m_installedCount = 0;
 };

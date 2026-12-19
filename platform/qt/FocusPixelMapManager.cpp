@@ -74,6 +74,7 @@ void FocusPixelMapManager::resetOperation()
     m_targetCameraPrefix.clear();
     m_pendingUrls.clear();
     m_pendingLocalPaths.clear();
+    m_pendingShas.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
 }
@@ -134,6 +135,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_step = Step::FetchingCatalog;
     m_pendingUrls.clear();
     m_pendingLocalPaths.clear();
+    m_pendingShas.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
     ++m_generation;
@@ -304,7 +306,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
         if( m_mode == Mode::InstallUpdates )
         {
-            m_pendingUrls = collectOutdatedMapUrls( files, &m_pendingLocalPaths );
+            m_pendingUrls = collectOutdatedMapUrls( files, &m_pendingLocalPaths, &m_pendingShas );
             m_expectedCount = m_pendingUrls.size();
             if( m_pendingUrls.isEmpty() )
             {
@@ -332,9 +334,11 @@ void FocusPixelMapManager::advanceDownloadQueue()
     {
         const QUrl nextUrl = m_pendingUrls.takeFirst();
         const QString localPath = m_pendingLocalPaths.isEmpty() ? QString() : m_pendingLocalPaths.takeFirst();
-        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A5): an update replaces an installed map; one removed
-        // before its turn is skipped (not recreated, not counted), as the synchronous updateAllMaps did
-        if( m_mode == Mode::InstallUpdates && !QFileInfo( localPath ).isFile() )
+        const QByteArray catalogSha = m_pendingShas.isEmpty() ? QByteArray() : m_pendingShas.takeFirst();
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A5, 0d187240 A4): an update replaces an installed map
+        // that is still outdated at its turn, as the synchronous updateAllMaps checked it: one removed, unreadable or
+        // already current by then is skipped (not requested, recreated or counted)
+        if( m_mode == Mode::InstallUpdates && !installedMapOutdated( localPath, catalogSha ) )
         {
             continue;
         }
@@ -356,28 +360,35 @@ void FocusPixelMapManager::advanceDownloadQueue()
     }
 }
 
-QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths ) const
+// An installed map that opens and whose Git blob id differs from the catalog's (the updateAllMaps test).
+bool FocusPixelMapManager::installedMapOutdated( const QString &path, const QByteArray &catalogSha )
+{
+    QFile f( path );
+    if( path.isEmpty() || !f.open( QFile::ReadOnly ) ) return false;
+    QCryptographicHash hash( QCryptographicHash::Sha1 );
+    const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
+    hash.addData( header.data(), header.size() + 1 );
+    hash.addData( f.readAll() );
+    return hash.result().toHex() != catalogSha;
+}
+
+QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths,
+                                                          QList<QByteArray> *catalogShas ) const
 {
     QList<QUrl> urls;
     if( localPaths ) localPaths->clear();
+    if( catalogShas ) catalogShas->clear();
     for( const QJsonValue &entry : files )
     {
         const QJsonObject obj = entry.toObject();
         const QString fileName = obj.value( "name" ).toString();
         const QByteArray shaJson = obj.value( "sha" ).toString().toUtf8();
-        QFile f( QString( "%1/%2" ).arg( baseDir(), fileName ) );
-        if( f.open( QFile::ReadOnly ) )
+        const QString path = QString( "%1/%2" ).arg( baseDir(), fileName );
+        if( installedMapOutdated( path, shaJson ) )
         {
-            QCryptographicHash hash( QCryptographicHash::Sha1 );
-            const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
-            hash.addData( header.data(), header.size() + 1 );
-            hash.addData( f.readAll() );
-            const QByteArray shaFile = hash.result().toHex();
-            if( shaFile != shaJson )
-            {
-                urls.append( QUrl( obj.value( "download_url" ).toString() ) );
-                if( localPaths ) localPaths->append( f.fileName() );
-            }
+            urls.append( QUrl( obj.value( "download_url" ).toString() ) );
+            if( localPaths ) localPaths->append( path );
+            if( catalogShas ) catalogShas->append( shaJson );
         }
     }
     return urls;

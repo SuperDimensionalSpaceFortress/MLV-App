@@ -5497,6 +5497,9 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     const char *barrierReason = reason && *reason ? reason : "clip-lifecycle-free";
     const uint64_t generation = m_clipLifecycleBarrier.beginMutation();
 
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 0d187240 A1): every clip free (open, rename, delete, export reopen)
+    // retires the clip FPM request, so no prompt, dialog, download or failure message outlives its clip
+    retireFpmRequest();
     m_fileLoaded = false;
     m_dontDraw = true;
     clearPresentationForClipOpen( barrierReason );
@@ -46486,6 +46489,7 @@ void MainWindow::focusPixelCheckAndInstallation()
         QPushButton *allButton = msg.addButton(tr("All Maps"), QMessageBox::ActionRole);
         msg.addButton(tr("None"), QMessageBox::RejectRole);
         msg.setDefaultButton( singleButton );
+        m_pFpmPrompt = &msg;   // adversary 0d187240 A2: retiring the request rejects the open question
         msg.exec();
 
         const bool single = ( msg.clickedButton() == singleButton );
@@ -46516,17 +46520,19 @@ void MainWindow::focusPixelCheckAndInstallation()
                 {
                     // adversary 3d9d3918 A4: the reopen frees the clip; while something holds it (Export Current Frame,
                     // a batch export, any modal dialog, a Look Assist analysis) the deferred reopen waits for it
-                    const bool clipHeld = m_exportInProgress || QApplication::activeModalWidget() != nullptr
-                                       || m_lookAssistPump.sessionOpen();
-                    if( clipHeld ) scheduleClipReopenRetry( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, 0 );
+                    const bool clipHeld = fpmClipHeld();
+                    if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );
                     else showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
                 }
             }
-            else
+            else if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
             {
-                QMessageBox::critical( this, APPNAME, all
+                // adversary 0d187240 A1/A2: only the clip's own request reports, and retiring it rejects the message
+                QMessageBox failed( QMessageBox::Critical, APPNAME, all
                     ? tr( "Download and installation of focus pixel maps failed." )
-                    : tr( "Download and installation of focus pixel map failed." ) );
+                    : tr( "Download and installation of focus pixel map failed." ), QMessageBox::Ok, this );
+                m_pFpmPrompt = &failed;
+                failed.exec();
             }
         });
 
@@ -46552,9 +46558,38 @@ void MainWindow::retireFpmRequest()
 {
     ++m_fpmRequestSerial;
     closeFpmStatusDialog();
+    if( m_pFpmPrompt ) m_pFpmPrompt->reject();
     if( !m_pFpmManager ) return;
     m_pFpmManager->cancel();
     m_pFpmManager->disconnect( this );
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A4): something holds the loaded clip, so a reopen must wait
+bool MainWindow::fpmClipHeld( void )
+{
+    return m_exportInProgress || QApplication::activeModalWidget() != nullptr || m_lookAssistPump.sessionOpen();
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 0d187240 A3): the reopen that applies a freshly installed map waits for a
+//holder however long it holds the clip (no deferral cap, unlike scheduleClipReopenRetry); a newer clip open or request,
+//or another active row, drops it
+void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial )
+{
+    QTimer::singleShot( kClipReopenAbortRetryDelayMs, this, [this, row, generation, requestSerial]()
+    {
+        if( requestSerial != m_fpmRequestSerial ) return;
+        switch( deferredClipReopenDecision( generation, m_clipOpenGeneration, fpmClipHeld(), row, SESSION_ACTIVE_CLIP_ROW, SESSION_CLIP_COUNT, 0 ) )
+        {
+        case DeferredClipReopen::Postpone:
+            scheduleFpmReopen( row, generation, requestSerial );
+            return;
+        case DeferredClipReopen::Drop:
+            return;
+        case DeferredClipReopen::Run:
+            break;
+        }
+        showFileInEditor( row );
+    } );
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: a continuation still belongs to the loaded clip (no request, clip open or session
@@ -46572,19 +46607,24 @@ void MainWindow::checkFocusPixelUpdate()
     {
         m_pFpmUpdateManager = new FocusPixelMapManager( this );
     }
-    else if( m_pFpmUpdateManager->isOperationInProgress() )
+    // adversary 0d187240 A5: the manager is idle while the confirmation is open, so the flow (check, confirmation,
+    // install) is guarded as a whole; a second check never replaces a confirmed install
+    if( m_fpmUpdateFlowActive || m_pFpmUpdateManager->isOperationInProgress() )
     {
         return;
     }
+    m_fpmUpdateFlowActive = true;
 
     m_pFpmUpdateManager->disconnect( this );
     connect(m_pFpmUpdateManager, &FocusPixelMapManager::updateCheckFinished, this, [this](int updateFpm, bool success) {
         if( !success || updateFpm <= 0 )
         {
+            m_fpmUpdateFlowActive = false;
             return;
         }
         if( QMessageBox::Yes != QMessageBox::information( this, APPNAME, tr( "Update available for %1 focus pixel map(s).\nDownload and install?" ).arg( updateFpm ), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel ) )
         {
+            m_fpmUpdateFlowActive = false;
             return;
         }
         // adversary 3d9d3918 A2: Escape rejects the dialog and WA_DeleteOnClose deletes it before the install ends,
@@ -46596,6 +46636,7 @@ void MainWindow::checkFocusPixelUpdate()
         m_pFpmUpdateManager->disconnect( this );
         connect(m_pFpmUpdateManager, &FocusPixelMapManager::updatesInstalled, this, [this, status, updateFpm](int installed, int, bool ok) {
             if( status ) status->close();
+            m_fpmUpdateFlowActive = false;
             if( !ok || installed != updateFpm )
             {
                 QMessageBox::critical( this, APPNAME, tr( "Update of focus pixel maps failed." ) );

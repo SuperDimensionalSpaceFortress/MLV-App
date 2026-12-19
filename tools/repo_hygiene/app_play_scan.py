@@ -603,14 +603,14 @@ _EVENT_POST = re.compile(r"\b(postEvent|sendEvent|sendSpontaneousEvent|notify)\b
 # The event dispatches that exist today: MyApplication's event filter forwarding to the main window, and the two
 # Look Assist analysis holds, which re-post at landing a clone of an event the user or the OS already delivered
 # (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen). Neither makes up an event.
-# r3: the two local std::function callables NAMED notify are mentions too, pinned by file and count (reviewed: neither
-# dispatches a QEvent): FocusPixelMapManager.cpp's download-ready callback (parameter, capture, call) and
-# SyncDownloadWaiter.h's resolve callable (declaration, hand-off to connectReady).
+# r3: the local std::function callable NAMED notify is a mention too, pinned by file and count (reviewed: it does not
+# dispatch a QEvent): SyncDownloadWaiter.h's resolve callable (declaration, hand-off to connectReady).
+# PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 0d187240 A7): FocusPixelMapManager.cpp's download-ready callback went with
+# its SyncDownloadWaiter waits (PR #1140, signal-driven downloads), so its row (x3) is gone.
 PINNED_EVENT_SITES = {
     ("platform/qt/MyApplication.h", "sendEvent"): 1,
     ("platform/qt/LookAssistAnalysisPump.h", "postEvent"): 1,
     ("platform/qt/MainWindow.cpp", "postEvent"): 1,
-    ("platform/qt/FocusPixelMapManager.cpp", "notify"): 3,
     ("platform/qt/SyncDownloadWaiter.h", "notify"): 2,
     # PLAYER-FULLSCREEN-CONTROL-BAR-1 r3 (reviewed; key3 owes a look): FullscreenControlBarWidget::forwardWheelToView
     # hands a wheel the bar does not take (a gesture begun elsewhere) to the view's viewport: a QWheelEvent cloned from
