@@ -2242,6 +2242,8 @@ function Get-VenueLegHostLoad {
     # buildManifestSha256, backend, venue), and the receipt's legId, subject.legSpecSha256, subject.buildManifestSha256, subject.backend and venue.declared must each be a non-empty string
     # equal to it (the two digests in either letter case, the rest ordinal). A missing, empty or other member, or no -ReceiptLj92Subject, is $null: another leg's genuine receipt replayed
     # with its own line binds no value for this one.
+    # r6 (adversary-e658ad7c.json A1, A2): legSpecSha256 is the leg's own LF-normalized digest (Get-DvLegSpecSha256, as Invoke-VenueLeg.ps1 records it), and the identity carries jobId too:
+    # the receipt's top-level jobId must equal, ordinal, the job id the invocation printed, so a same-cell receipt of an earlier invocation is $null as well.
     param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectResultJsonSha256, [AllowNull()][AllowEmptyString()][string]$PlannedLegType,
         [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc, [switch]$WithReceiptLj92,
         [AllowNull()][Collections.IDictionary]$ReceiptLj92Subject)
@@ -2303,8 +2305,9 @@ function Get-VenueLegHostLoad {
             # r5 fix 1 (A1): the receipt's own identity must be the caller's planned one, member by member
             if ($null -ne $rcLj92) {
                 $rcSub = Get-VenueHlMember $rc 'subject'
+                # r6 (adversary-e658ad7c.json A2): and the job id the invocation printed (the receipt's jobId, ordinal), so a genuine receipt of an earlier invocation of the same cell binds nothing
                 $rcHave = [ordered]@{ legId = (Get-VenueHlMember $rc 'legId'); legSpecSha256 = (Get-VenueHlMember $rcSub 'legSpecSha256'); buildManifestSha256 = (Get-VenueHlMember $rcSub 'buildManifestSha256')
-                    backend = (Get-VenueHlMember $rcSub 'backend'); venue = (Get-VenueHlMember (Get-VenueHlMember $rc 'venue') 'declared') }
+                    backend = (Get-VenueHlMember $rcSub 'backend'); venue = (Get-VenueHlMember (Get-VenueHlMember $rc 'venue') 'declared'); jobId = (Get-VenueHlMember $rc 'jobId') }
                 foreach ($idKey in @($rcHave.Keys)) {
                     # r5 fix 2 (adversary-e658ad7c.json advisory A6): a plain assignment, never $( ), which unrolled a one-element array @('hs-cell') into the string it holds
                     $idWant = $null

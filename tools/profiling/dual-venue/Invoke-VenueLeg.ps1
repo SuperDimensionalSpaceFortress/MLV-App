@@ -96,6 +96,8 @@ $ErrorActionPreference = 'Stop'
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A3): set before ANY terminal can run. Complete-Receipt reads it, and every terminal before the evidence phase (the health
 # probe, a staging refusal, a RETRACTED or UNRESOLVED um-run) reaches Complete-Receipt first: unset, the read threw VariableIsUndefined under Set-StrictMode after the receipt write
 $script:lj92Reading = $null
+# r6 (adversary-e658ad7c.json A2): the job id this run submits (set where it is printed, DVE_JOB_ID), which Complete-Receipt binds as the receipt's jobId; $null on a terminal before it
+$jobStem = $null
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -406,6 +408,9 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
             '{0} max={1} decodes={2} decoders={3}' -f ([decimal]$lj92.ms).ToString($ic), ([decimal]$lj92.maxMs).ToString($ic), ([long]$lj92.decodes).ToString($ic), ([int]$lj92.decoders).ToString($ic)
         } else { 'UNKNOWN' })
     $receipt['lj92Prefetch'] = $lj92Text
+    # r6 (adversary-e658ad7c.json A2): and the job id this invocation printed (DVE_JOB_ID, with the lease batch's token in it), so the batch takes the value only from the receipt of the
+    # invocation that named that job: a genuine same-cell receipt of an EARLIER invocation (another batch run, another job) binds nothing for this one
+    $receipt['jobId'] = $jobStem
     try {
         $path = Write-DvReceipt -Receipt $receipt -ReceiptRoot $ReceiptRoot -RepoRoot $RepoRoot -OfflineTestMode:$OfflineTestMode -LegSpecBytes $specBytes
     } catch {

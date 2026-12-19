@@ -1702,8 +1702,10 @@ R5_QUIET_RESULT = ('{"schema":"mlvapp-gui-smoke-result.v2","hostLoad":{"before":
 
 
 # r5 fix 1 (adversary-a88bc688.json A1): the identity a receipt was written for (legId, subject.legSpecSha256 / buildManifestSha256 / backend, venue.declared), and the batch's planned one
-R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor"}
-R5_IDENT_JSON = ('"legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"}')
+# r6 (adversary-e658ad7c.json A2): and the job id the invocation printed (the receipt's jobId member), so a genuine receipt of another invocation of the same cell binds nothing
+R5_JOB = "dve-hs-cell-bachelor-cpu-20261219000000-lb0123456789ab"
+R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor", "jobId": R5_JOB}
+R5_IDENT_JSON = ('"legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"},"jobId":"' + R5_JOB + '"')
 R5_SUBJECT_PS = "@{ " + "; ".join(f"{k} = '{v}'" for k, v in R5_IDENT.items()) + " }"
 
 
@@ -1942,8 +1944,9 @@ class HostSlowLj92CovariateR5RunnerTests(unittest.TestCase):
     def test_r5_fix1_a1_class_a_receipt_supplies_one_reading_per_run(self) -> None:
         # the same replay inside ONE cell: the receipt is that cell's, but it already supplied leg 1's reading, so leg 2 reads none and leg 3 has one reference, not the same one twice.
         # RED on a88bc688: 27.430 pooled twice (leg 3 refN 2)
+        # r6 (adversary-e658ad7c.json A2): the receipt now binds its own job id, so the replaying call names leg 1's job too (FAKE_LEG_REPLAY=2), or the identity refuses it first
         r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
-                           FAKE_LEG_REPLAY="0,1,0")
+                           FAKE_LEG_REPLAY="0,2,0")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, None, 0), (True, 31.91, 1)], b["legs"])
@@ -1970,6 +1973,114 @@ class HostSlowLj92CovariateR5LegTests(tde.RunnerHarness, unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 [printed] = re.findall(r"(?m)^DVE_LJ92_PREFETCH_MS=(.*?)\r?$", proc.stdout)
                 self.assertEqual(receipt.get("lj92Prefetch"), printed, receipt)
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR6ModuleTests(unittest.TestCase):
+    """r6 (adversary-e658ad7c.json A2): the receipt-bound reading is bound to the invocation that printed its job id (the receipt's jobId member)."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_r6_a2_a_receipt_of_another_job_binds_no_reading(self) -> None:
+        # the receipt's jobId must be one non-empty plain string, ordinal-equal to the job id the caller names: another job (an earlier invocation of the same cell), a letter-case or
+        # trailing variant, an absent, null or array member, or a caller naming no job id or an empty one, reads no value. RED on 4f727ef9 (no job id was compared: every row read it)
+        other = R5_IDENT_JSON.replace(R5_JOB, R5_JOB.replace("20261219000000", "20261218235959"))
+        cases = [("match", R5_IDENT_JSON, R5_SUBJECT_PS, True),
+                 ("another job", other, R5_SUBJECT_PS, False),
+                 ("upper case", R5_IDENT_JSON.replace(R5_JOB, R5_JOB.upper()), R5_SUBJECT_PS, False),
+                 ("trailing blank", R5_IDENT_JSON.replace(R5_JOB, R5_JOB + " "), R5_SUBJECT_PS, False),
+                 ("absent", R5_IDENT_JSON.replace(',"jobId":"' + R5_JOB + '"', ""), R5_SUBJECT_PS, False),
+                 ("null", R5_IDENT_JSON.replace('"' + R5_JOB + '"', "null"), R5_SUBJECT_PS, False),
+                 ("array", R5_IDENT_JSON.replace('"' + R5_JOB + '"', '["' + R5_JOB + '"]'), R5_SUBJECT_PS, False),
+                 ("caller names none", R5_IDENT_JSON, R5_SUBJECT_PS.replace(f"; jobId = '{R5_JOB}'", ""), False),
+                 ("caller names empty", R5_IDENT_JSON, R5_SUBJECT_PS.replace(f"jobId = '{R5_JOB}'", "jobId = ''"), False)]
+        calls = []
+        for i, (_, ident, subj, _) in enumerate(cases):
+            p, sha = r5_receipt(self.tmp / f"j{i}", '"lj92Prefetch":"' + R5_LINE + '"', ident=ident)
+            calls.append(f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {subj}).receiptLj92 }}")
+        got = module_json(VENUE_CHAIN, ", ".join(calls))
+        self.assertEqual([g["v"] for g in got], [R5_LINE if ok else None for *_, ok in cases], list(zip([c[0] for c in cases], got)))
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR6RunnerTests(unittest.TestCase):
+    """r6 (adversary-e658ad7c.json A1, A2) through the lease batch: a CRLF spec copy keeps its genuine reading; another invocation's receipt is no reading."""
+
+    setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
+    _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case
+    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    batches = tvlb.VenueLeaseBatchRunnerTests.batches
+    events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
+    _mirror_with_bad_sidecar = tvlb.VenueLeaseBatchRunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+    leg_lines = HostSlowLj92CovariateRunnerTests.leg_lines
+    setUpClass = classmethod(HostSlowLj92CovariateRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(HostSlowLj92CovariateRunnerTests.tearDownClass.__func__)
+
+    def crlf_copies(self, specs: list[Path], eol: bytes = b"\r\n") -> list[Path]:
+        # the fixture specs are one line, so each copy is the same JSON written one member per line (indent 1) with `eol` line ends
+        out = []
+        for i, s in enumerate(specs):
+            p = self.tmp / f"eol{len(eol)}-{i}-{s.name}"
+            p.write_bytes(json.dumps(json.loads(s.read_text(encoding="utf-8")), indent=1).encode("utf-8").replace(b"\n", eol))
+            out.append(p)
+        return out
+
+    def test_r6_a1_its_input_a_crlf_spec_copy_keeps_its_genuine_reading(self) -> None:
+        # adversary-e658ad7c.json A1, its input: the leg records its spec's LF-normalized sha256 (Get-DvLegSpecSha256), the batch compared the RAW judged bytes' digest, so a CRLF spec copy lost
+        # every genuine reading and the next same-cell row its reference. RED on 4f727ef9: (True, None, 0) twice
+        specs = self.crlf_copies(self.cell[:2])
+        self.assertIn(b"\r\n", specs[0].read_bytes())
+        r = self.run_batch(specs, "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, 31.91, 1)], b["legs"])
+
+    def test_r6_a1_class_a_crlf_and_an_lf_copy_of_one_spec_are_one_cell(self) -> None:
+        # the cell carries the same normalized digest the identity checks, so the LF spec and its CRLF copy (one workload) pool together. RED on 4f727ef9: the CRLF leg read nothing
+        [lf] = self.crlf_copies(self.cell[:1], b"\n")
+        [crlf] = self.crlf_copies(self.cell[1:2])
+        self.assertIn(b"\r\n", crlf.read_bytes())
+        self.assertEqual(crlf.read_bytes().replace(b"\r\n", b"\n"), lf.read_bytes())
+        r = self.run_batch([lf, crlf],"-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, 31.91, 1)], b["legs"])
+
+    def test_r6_a2_its_input_another_invocations_receipt_is_new_to_the_run_and_still_no_reading(self) -> None:
+        # adversary-e658ad7c.json A2, its input: a genuine same-cell receipt that supplied NO reading in this run (leg 1 is INVALID: no measurement, so its sha is not in the run's set, as
+        # an earlier batch's receipt is not) forwarded by leg 2 with its own job id and PASS. RED on 4f727ef9: leg 2 recorded 27.430 and leg 3 took it as its sole reference
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="INVALID,PASS,PASS", FAKE_LEG_REPLAY="0,1,0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        rows = [(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(rows, [("INVALID", None, 0), ("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+        self.assertIn("receipt", b["legs"][1]["hostSpeedReason"], b["legs"][1])
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR6LegTests(tde.RunnerHarness, unittest.TestCase):
+    """r6 (adversary-e658ad7c.json A2): the real leg writes the job id it printed into the receipt it hashes (jobId)."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_r6_the_receipt_binds_the_printed_job_id(self) -> None:
+        for mode in ("retracted", None):
+            with self.subTest(mode=mode):
+                proc, receipt, _ = (self.run_leg("ultra-magnus", self.write_spec(), main_mode=mode) if mode else self.run_leg("ultra-magnus", self.write_spec()))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                jobs = [j for j in re.findall(r"(?m)^DVE_JOB_ID=(.*?)\r?$", proc.stdout) if not j.endswith("-health")]
+                self.assertTrue(jobs, proc.stdout)
+                self.assertEqual(receipt.get("jobId"), jobs[-1], receipt)
 
 
 if __name__ == "__main__":

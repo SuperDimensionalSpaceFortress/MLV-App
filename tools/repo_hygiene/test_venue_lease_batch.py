@@ -442,7 +442,11 @@ $leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} LEG {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $leaf, $LeaseBatch, $held)
 $jobId = "dve-$leaf-$Venue-cpu-2026102300000$k$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
-[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobId"); [Console]::Out.Flush()
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (adversary-e658ad7c.json A2 class): FAKE_LEG_REPLAY=2 for a call = it prints the PREVIOUS call's job id as its own too (and then that call's receipt
+# lines, as 1 does), so a receipt bound to the printed job id is replayed for a second invocation that names the same job
+$jobPrinted = $jobId
+if ((Pick $env:FAKE_LEG_REPLAY $k '0') -eq '2') { $jobPrinted = [string](Get-Content -LiteralPath (Join-Path $share 'fake-leg-lj92-last.json') -Raw | ConvertFrom-Json).job }
+[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobPrinted"); [Console]::Out.Flush()
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
 if ($legMode -eq 'exit3') { exit 3 }
@@ -520,7 +524,10 @@ if ($ljRcMember) {
     $ljSpec = Get-Content -LiteralPath $LegSpec -Raw | ConvertFrom-Json
     $ljBackend = $(if ($Backend) { $Backend } else { [string]@($ljSpec.backends)[0] })
     # (and its receiptId, the file name, as every real receipt carries one: two legs' receipts are never the same bytes)
-    $ljRcMember += ',"receiptId":"' + $id + '","legId":' + (ConvertTo-Json -Compress -InputObject ([string]$ljSpec.legId)) + ',"subject":{"legSpecSha256":"' + (Get-FileHash -LiteralPath $LegSpec -Algorithm SHA256).Hash.ToLowerInvariant() +
+    # r6 (adversary-e658ad7c.json A1): the spec digest is the real leg's (Get-DvLegSpecSha256: the bytes with every CRLF folded to LF), never the raw file's; A2: and the job id this call ran
+    $ljSpecLf = [Text.Encoding]::Latin1.GetBytes([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($LegSpec)).Replace("`r`n", "`n"))
+    $ljRcMember += ',"jobId":' + (ConvertTo-Json -Compress -InputObject ([string]$jobId))
+    $ljRcMember += ',"receiptId":"' + $id + '","legId":' + (ConvertTo-Json -Compress -InputObject ([string]$ljSpec.legId)) + ',"subject":{"legSpecSha256":"' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ljSpecLf)).ToLowerInvariant() +
         '","buildManifestSha256":' + (ConvertTo-Json -Compress -InputObject ([string]$BuildManifestSha256)) + ',"backend":' + (ConvertTo-Json -Compress -InputObject $ljBackend) + '},"venue":{"declared":' +
         (ConvertTo-Json -Compress -InputObject ([string]$Venue)) + '}'
 }
@@ -555,7 +562,7 @@ $lj = Pick $env:FAKE_LEG_LJ92 $k ''
 # r5 fix 1 (adversary-a88bc688.json A1, its input): FAKE_LEG_REPLAY per call = 1 prints the PREVIOUS call's DVE_RECEIPT_PATH, DVE_RECEIPT_SHA256 and DVE_LJ92_PREFETCH_MS lines instead of
 # its own (its job id and outcome stay its own; no receipt or evidence byte changes)
 $ljLast = Join-Path $share 'fake-leg-lj92-last.json'
-$replay = (Pick $env:FAKE_LEG_REPLAY $k '0') -eq '1'
+$replay = (Pick $env:FAKE_LEG_REPLAY $k '0') -in '1', '2'
 if ($replay) { $prev = Get-Content -LiteralPath $ljLast -Raw | ConvertFrom-Json; $lj = [string]$prev.lj }
 # ('dup:<v>' prints 1.000 and then <v>: two lines). r2 (adversary-66e6f9e7.json A2): a plain number <v> prints the real leg's whole line, `<v> max=60.000 decodes=1000 decoders=4`;
 # any other text (a whole line, `UNKNOWN`) is printed as it is
@@ -575,7 +582,7 @@ $legExit = [int](Pick $env:FAKE_LEG_EXIT $k '0'); if ($legExit -ne 0) { exit $le
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A4): FAKE_LEG_STDERR_OUTCOME per call = a second DVE_OUTCOME=<v> line on STDERR, after the stdout one ('none' prints nothing)
 $errOutcome = Pick $env:FAKE_LEG_STDERR_OUTCOME $k 'none'
 if ($errOutcome -cne 'none') { [Console]::Error.WriteLine("DVE_OUTCOME=$errOutcome") }
-if ($replay) { $rp = [string]$prev.rp } else { [ordered]@{ rp = $rp; lj = $lj } | ConvertTo-Json -Compress | Set-Content -LiteralPath $ljLast }
+if ($replay) { $rp = [string]$prev.rp } else { [ordered]@{ rp = $rp; lj = $lj; job = $jobId } | ConvertTo-Json -Compress | Set-Content -LiteralPath $ljLast }
 "DVE_RECEIPT_PATH=$rp"
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (A5): like the real leg, the sha256 of the receipt bytes it wrote; FAKE_LEG_SWAP_RECEIPT per call = 1 then swaps in a
 # quiet receipt + result.json pair that binds itself (the adversary's input), which the batch must read unknown

@@ -350,6 +350,9 @@ $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one bud
 $script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (adversary-e658ad7c.json A1): spec digest key -> the leg's OWN identity of the judged bytes (Get-DvLegSpecSha256: every CRLF folded to LF, lower-case hex),
+# the value Invoke-VenueLeg.ps1 records as subject.legSpecSha256; the host-speed identity and cell use it, never the raw SpecBudgetSha256 (a CRLF spec copy lost its genuine reading)
+$script:SpecLegSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
 $script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
 $script:SpecLegId = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-HOSTSLOW-LJ92-COVARIATE-1: spec digest key -> the legId those judged bytes carry (the host-speed cell)
@@ -1667,6 +1670,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$digestKey])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
     }
     $script:SpecBudgetSha256[$digestKey] = $judgedSha
+    $script:SpecLegSha256[$digestKey] = ([string](Get-DvLegSpecSha256 $specBytes)).ToLowerInvariant()   # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (A1): the same judged bytes, as the leg names them
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
     # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
     $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
@@ -2351,6 +2355,8 @@ $results =[System.Collections.Generic.List[object]]::new()
 $hostSpeedPool = [System.Collections.Generic.List[object]]::new()
 # r5 fix 1 (adversary-a88bc688.json A1 class): the receipts (their published sha256) that already supplied a reading in this run; a receipt supplies one at most
 $hostSpeedReceiptShas = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+# r6 (adversary-e658ad7c.json A2 class): and the job ids (as the leg printed them) that already supplied one; a job supplies one at most
+$hostSpeedJobIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $batches = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
 $stopReason = $null
@@ -3382,8 +3388,12 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $hsBackend = Get-LegRunBackend $leg
                 $hsLegId = Get-SpecLegId $leg
                 $hsSpecKey = Get-SpecDigestKey ([string]$leg.spec)
-                $hsSpecSha = $(if ($script:SpecBudgetSha256.ContainsKey($hsSpecKey)) { ([string]$script:SpecBudgetSha256[$hsSpecKey]).ToLowerInvariant() } else { '' })
-                $hsSubject = @{ legId = $hsLegId; legSpecSha256 = $hsSpecSha; buildManifestSha256 = [string]$leg.buildManifestSha256; backend = $hsBackend; venue = [string]$Venue }
+                # r6 (adversary-e658ad7c.json A1): the leg's own LF-normalized digest of the judged bytes (SpecLegSha256), the one its receipt records, never the raw one (a CRLF copy read nothing)
+                $hsSpecSha = $(if ($script:SpecLegSha256.ContainsKey($hsSpecKey)) { [string]$script:SpecLegSha256[$hsSpecKey] } else { '' })
+                # r6 (adversary-e658ad7c.json A2): and the job id THIS invocation printed, only when it carries this batch's lease token (the leg names its job ...-lb<token>), so a genuine
+                # same-cell receipt of an earlier invocation (another batch run, another job) binds no value here
+                $hsJobId = $(if ($legJobId -is [string] -and $token -and $legJobId.EndsWith("-lb$token", [StringComparison]::Ordinal)) { [string]$legJobId } else { '' })
+                $hsSubject = @{ legId = $hsLegId; legSpecSha256 = $hsSpecSha; buildManifestSha256 = [string]$leg.buildManifestSha256; backend = $hsBackend; venue = [string]$Venue; jobId = $hsJobId }
                 $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -WithReceiptLj92 -ReceiptLj92Subject $hsSubject -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
                 # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
@@ -3456,6 +3466,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     } elseif (-not $hostSpeedReceiptShas.Add(([string]$receiptSha).ToUpperInvariant())) {
                         $hsLine = $null
                         $hsWhy = "the leg's receipt already supplied a reading in this run"
+                    } elseif (-not $hostSpeedJobIds.Add($hsJobId)) {
+                        # r6 (A2 class): one job supplies one reading per run, whichever receipt bytes name it
+                        $hsLine = $null
+                        $hsWhy = "the leg's job already supplied a reading in this run"
                     }
                 }
                 if ($hsLine) {
