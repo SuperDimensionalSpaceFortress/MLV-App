@@ -6196,6 +6196,47 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 self.assertLessEqual(totals[1] / totals[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: reason characters {totals}")
                 self.assertLessEqual(totals[2] / totals[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: reason characters {totals}")
 
+    def test_r20b_a1_a_format_bound_reads_its_arguments_once(self) -> None:
+        """r20 adversary pass 2 A1 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): `& ('Get-Date' + n copies of '{0}' -f n empty
+        strings)`. Get-FormatLengthBound copied the whole argument list (`@($Arguments)`) twice per format item, n squared element
+        copies, uncounted. The list is now read once, and formatBoundWork counts each argument read and each format item. Sibling: the
+        same format as a -LiteralPath operand of Get-Item (Test-EngineDriveOperand's reduction)."""
+        def command(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = ("& ('Get-Date" + "{0}" * size + "' -f " + ", ".join(["''"] * size) + ")\n") if size else ""
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        def operand(run_dir, size):
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            body = ("$null = Get-Item -LiteralPath ('C:\\Windows" + "{0}" * size + "' -f " + ", ".join(["''"] * size) + ")\n") if size else ""
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+
+        self.assert_linear({"r20b-a1-format-command": (command, ("formatBoundWork",)),
+                            "r20b-a1-format-operand": (operand, ("formatBoundWork",))})
+
+    def test_r20b_a2_a_scan_that_throws_releases_its_input_holds(self) -> None:
+        """r20 adversary pass 2 A2 verbatim shape: the scanner dot-sourced in a try/catch with -ModulePath M.psm1 and an absent
+        -TemplateFile. The module was held (read sharing only) from its read, the missing template threw, and only the success path
+        released the holds, so the caught failure left M.psm1 locked against writers in the caller's session. Every hold is now released
+        when the scan ends, with or without a verdict. Control: the same scan with the template present also releases them."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r20b-a2-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "M.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            present = td / "T.ps1"
+            present.write_text("Get-Date\n", encoding="utf-8")
+            script = ("$out = [ordered]@{}\n"
+                      f"foreach ($row in @(@('absent', '{td / 'Absent.ps1'}'), @('present', '{present}'))) {{\n"
+                      f"  try {{ $null = . '{SCANNER}' -ModulePath '{module}' -TemplateFile $row[1]; $end = 'verdict' }} catch {{ $end = 'threw' }}\n"
+                      f"  try {{ $s = [IO.File]::Open('{module}', 'Open', 'ReadWrite', 'None'); $s.Dispose(); $lock = 'free' }} catch {{ $lock = 'held' }}\n"
+                      "  $out[$row[0]] = \"$end|$lock\"\n"
+                      "}\n"
+                      "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r20b-a2p-"))
+        self.assertEqual(got, {"absent": "threw|free", "present": "verdict|free"})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
