@@ -8043,6 +8043,10 @@ _CLAIM_CARRIERS_PINNED = (
     "tools/profiling/dual-venue/New-VenueFlavorPair.ps1",
     "tools/profiling/dual-venue/New-VenueSheetPair.ps1",
     "tools/profiling/dual-venue/leg-spec.schema.json",
+    # GPU-PREVIEW-MATRIX-PRODUCER-1 (shipped in PR #1102, GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3): the preview matrix
+    # producer refuses a clip that is not one of the two owner-consented ids and needs two different consented clips.
+    # Read: it describes its own per-clip consent gate and asserts no exclusivity claim (the needle below runs clean).
+    "tools/repo_hygiene/gpu_preview_matrix.py",
     "tools/repo_hygiene/test_attr3_footage_presence_job.py",
     "tools/repo_hygiene/test_dual_venue_evidence.py",
     "tools/repo_hygiene/test_mlv_never_authorized.py",

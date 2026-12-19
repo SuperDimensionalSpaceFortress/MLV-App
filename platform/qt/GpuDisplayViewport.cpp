@@ -6,6 +6,7 @@
  */
 
 #include "GpuDisplayViewport.h"
+#include "PreviewPresentationEvidence.h"
 #include "GpuDisplayWindow.h"
 #include "GpuFieldTelemetry.h"
 #include "LogLineField.h"
@@ -617,6 +618,7 @@ bool GpuDisplayViewport::readPresentedBayer16Texture(QGraphicsView *view,
     textureBytes->resize(static_cast<int>(byteCount));
     viewport->m_texture->bind(0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 A1
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
@@ -712,6 +714,7 @@ bool GpuDisplayViewport::readGpuReconSourceBayer16Texture(QGraphicsView *view,
     textureBytes->resize(static_cast<int>(byteCount));
     viewport->m_gpuReconSourceTexture->bind(0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r3 A1
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,

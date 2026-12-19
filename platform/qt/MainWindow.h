@@ -103,6 +103,7 @@ class MainWindow;
 }
 namespace visual_capture_source_difference {
 class SourceWriteGuard;
+class PreOpenWriteGuard;
 }
 
 class QAction;
@@ -260,6 +261,11 @@ public:
         // resolution always wins first. Empty means no preference (the pre-round-1c rule:
         // max physical pixels, then refresh, then primary).
         QString displayPreferSubstring;
+        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): default off (empty). A new JSONL file that receives this process's
+        // mlvapp.preview-presentation-evidence.v1 session; the measured Play is recorded as previewEvidencePhase
+        // ("cold" or "no-readback").
+        QString previewEvidencePath;
+        QString previewEvidencePhase = QStringLiteral("cold");
     };
 
     int runHeadlessPlaybackProfile(const PlaybackProfileOptions & options);
@@ -1392,6 +1398,24 @@ private:
     // may already have decoded. Taken only when m_holdClipSourceFromOpen (set at the visual-capture smoke entry); released on free.
     bool m_holdClipSourceFromOpen = false;
     std::shared_ptr<visual_capture_source_difference::SourceWriteGuard> m_clipOpenSourceGuard;
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary b9f92abc A18): the clip's files held from BEFORE the smoke's
+    // first open (SourcePreOpenGuard.h); recordClipOpenSourceStamp takes the open guard only over files it covers
+    // r6 (adversary 8b07f68d A1): it is held across every open of the smoke's openMlvSet (released after the set), and
+    // m_clipOpenSourceGuardPreOpenCovered says whether the CURRENT open guard was taken under it
+    std::shared_ptr<visual_capture_source_difference::PreOpenWriteGuard> m_clipPreOpenGuard;
+    bool m_clipOpenSourceGuardPreOpenCovered = false;
+    // r6 (adversary 8b07f68d A3): the clip object and lifecycle generation the evidence session registered as A
+    const void *m_previewEvidenceClipObject = nullptr;
+    quint64 m_previewEvidenceClipGeneration = 0;
+    // r7 (adversary 8b07f68d A4): the index-to-VIDF binding verdict taken when the measured phase was set up, and the
+    // clip lifecycle generation it was taken in; never checked reads as unbound
+    QString m_previewEvidenceIndexRefusal = QStringLiteral( "PREVIEW_EVIDENCE_INDEX_UNBOUND (the index was never checked)" );
+    quint64 m_previewEvidenceIndexCheckedGeneration = ~quint64( 0 );
+    // r7 pass 2 (adversary fc79fa4d A6): armed when the measured phase's display size is set; any stretch change after
+    // that (a combo change, or a presentation whose GUI stretch gives another size) is latched and publishes nothing,
+    // even if the stretch is restored before the end
+    bool m_previewEvidenceStretchArmed = false;
+    bool m_previewEvidenceStretchChanged = false;
     void recordClipOpenSourceStamp();
     QString m_phase3ClipPlaytimeFingerprint;
     qint64 m_phase3ClipPlaytimePendingMs = 0;
@@ -2398,6 +2422,16 @@ private:
     void noteContactSheetPresentedFrame( uint64_t displayFrame,
                                         const RenderFrameThread::ReadyFrame &readyFrame,
                                         const PresentationRequestContext &requestContext );
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1): one presentation's facts for the opt-in preview evidence writer
+    // (preview_evidence::global()); called from finishPresentedFrame only while that writer is open.
+    bool openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &options, QString *tokenA, QString *reason );
+    bool finishPreviewEvidenceSession();
+    // r2 (adversary 88dd8c7e A2): empty while the loaded clip's open guard is held and unchanged, else the typed reason
+    QString previewEvidenceSourceGuardRefusal() const;
+    void notePreviewEvidencePresentation( uint64_t displayFrame,
+                                          const RenderFrameThread::ReadyFrame &readyFrame,
+                                          const PresentationRequestContext &requestContext,
+                                          int gpuPlaybackPipelineStatus );
     // PLAYBACK-STARTUP-WAIT-PREWARM-1 identity capture: the presented viewport (GL framebuffer when the GPU window is
     // active, else the graphics view), and the after-stop writer of identity-pre-play.png / identity-first-present.png /
     // identity.json.

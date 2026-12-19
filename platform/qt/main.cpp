@@ -1644,6 +1644,20 @@ static int runGuiPlaybackSmoke(QApplication &app)
         QStringLiteral("file"));
     parser.addOption(stageLogOpt);
 
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1/D2): default off. See docs/gpu-preview-presentation-runtime.md.
+    const QCommandLineOption previewEvidenceOpt(
+        QStringLiteral("preview-evidence"),
+        QStringLiteral("Write this process's per-presentation evidence (mlvapp.preview-presentation-evidence.v1) to a NEW JSONL file. Off unless given."),
+        QStringLiteral("file"));
+    parser.addOption(previewEvidenceOpt);
+
+    const QCommandLineOption previewEvidencePhaseOpt(
+        QStringLiteral("preview-evidence-phase"),
+        QStringLiteral("The evidence phase the measured Play is recorded as: cold or no-readback."),
+        QStringLiteral("phase"),
+        QStringLiteral("cold"));
+    parser.addOption(previewEvidencePhaseOpt);
+
     parser.process(app);
 
     QTextStream out(stdout);
@@ -1971,6 +1985,32 @@ static int runGuiPlaybackSmoke(QApplication &app)
         }
         for (const int frame : seekFrames)
             options.contactSheetSeekFrames.append(frame);
+    }
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r6: these are argument checks, so they run before the on-disk seek-dir
+    // compare below, which test_contact_sheet_capture_wiring.cpp pins as the last refusal before the run.
+    if (parser.isSet(previewEvidencePhaseOpt) && !parser.isSet(previewEvidenceOpt))
+    {
+        err << "[GUI-SMOKE] ERROR: --preview-evidence-phase needs --preview-evidence.\n";
+        return 2;
+    }
+    if (parser.isSet(previewEvidenceOpt))
+    {
+        if (parser.value(previewEvidenceOpt).isEmpty())
+        {
+            err << "[GUI-SMOKE] ERROR: --preview-evidence needs a file path.\n";
+            return 2;
+        }
+        options.previewEvidencePath = QFileInfo(parser.value(previewEvidenceOpt)).absoluteFilePath();
+        options.previewEvidencePhase = parser.value(previewEvidencePhaseOpt);
+        // r7 pass 2 (adversary fc79fa4d A7): the phase value is an argument check too, so it is refused here, before
+        // the on-disk compare, with the session's own token (MainWindow::openPreviewEvidenceSession keeps its check)
+        if (options.previewEvidencePhase != QStringLiteral("cold")
+            && options.previewEvidencePhase != QStringLiteral("no-readback"))
+        {
+            err << "[GUI-SMOKE] ERROR: --preview-evidence-phase must be cold or no-readback: PHASE_UNSUPPORTED phase="
+                << options.previewEvidencePhase << "\n";
+            return 2;
+        }
     }
     // r3 (sol B1): a string is not an identity. A junction, symlink or subst alias of the in-pass directory
     // passes the string check above, so the directories are compared on disk. Only proven distinct, non-nested

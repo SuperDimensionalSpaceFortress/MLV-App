@@ -1566,6 +1566,9 @@ const QStringList & nonEmittingUnlockBodies()
     static const QStringList bodies = {
         QStringLiteral("llrpGpuPlaybackReconGetBackendInfo"),
         QStringLiteral("llrpGpuPlaybackReconGetBackendInfoWithin"),
+        // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17: same shape as ...Within (a try-lock, the deferred drain, the info
+        // fill), plus a caller check before the drain and a caller stamp after the fill; nothing captured or emitted.
+        QStringLiteral("llrpGpuPlaybackReconGetBackendInfoGated"),
         QStringLiteral("llrpInstallFakeGpuPlaybackReconBackendForTesting"),
         QStringLiteral("llrpFakeGpuBackendFailCreateForTesting"),
         QStringLiteral("llrpHoldGpuReconBackendMutexForTesting"),
@@ -2039,7 +2042,11 @@ QStringList backendAcquisitionsWithoutADrain(const QString & source)
             const int from = at + acquire.size();
             const int next = source.indexOf(unlock, from);
             const QString region = source.mid(from, (next < 0 ? source.size() : next) - from);
-            const int drainAt = region.indexOf(drain);
+            // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r19 (adversary bbb82791 A1): the preview-evidence read's gated drain is the
+            // drain of its acquisition (each release asked for right before it starts; a refusal leaves the rest queued)
+            int drainAt = region.indexOf(drain);
+            if (drainAt < 0)
+                drainAt = region.indexOf(QStringLiteral("llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)"));
             const QString ahead = drainAt < 0 ? region : region.left(drainAt);
             if (drainAt < 0 || ahead.contains(QStringLiteral("g->")) || ahead.contains(QStringLiteral("retained_outstanding"))
                 || ahead.contains(QStringLiteral("llrawproc_gpu_export_backend_")))
@@ -2102,6 +2109,7 @@ TEST(GpuDeviceLossBreaker, R7EveryBackendMutexAcquisitionRunsTheQueuedReleasesFi
     // Lock order: backend mutex, then the ring mutex. The ring helpers take only the ring mutex, and the drain lets
     // it go before it calls the backend.
     for (const char * entry : {"static void llrawproc_gpu_recon_drain_deferred_releases_locked(void)",
+                               "static int llrawproc_gpu_recon_drain_deferred_releases_gated_locked(",   // r19
                                "static int llrawproc_gpu_recon_queue_release(uint64_t token)",
                                "void llrpGpuPlaybackReconReleaseStats(llrpGpuReconReleaseStats_t * out, int reset_max_depth)\n{"})
     {

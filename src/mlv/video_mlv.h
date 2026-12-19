@@ -922,4 +922,9 @@ void get_area_average_downscale_raw_thumnail(mlvObject_t *video, int frame_index
 /* Fast subsampled RAW thumbnail (2x2 Bayer quad per downscaled cell, no full-res debayer) for brightness probing */
 void get_fast_subsampled_raw_thumbnail(mlvObject_t *video, int frame_index, int downscale_factor, unsigned char *out_buffer);
 
+/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (A4): the 32 on-disk bytes of the VIDF header at video index entry frameIndex's
+ * block_offset, read under main_file_mutex[chunk]. 0 on success; nonzero for NULL inputs, MCRAW / CinemaDNG-folder
+ * sources, an index out of range, a missing file, or a failed seek or read. */
+int getMlvVideoFrameHeaderBytes(mlvObject_t * video, uint64_t frameIndex, uint8_t header[32]);
+
 #endif
