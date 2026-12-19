@@ -604,6 +604,10 @@ if ($stop -ne 'none') {
     # r15 pass 31 (adversary-15247618.json A1, A2): FAKE_LEG_STOP_UTC publishes that raw stoppedUtc text; FAKE_LEG_HOLDER_PID the admission's holderPid (the wrapper pid)
     if ($env:FAKE_LEG_HOLDER_PID) { $res.admission['holderPid'] = [int]$env:FAKE_LEG_HOLDER_PID }
     if ($env:FAKE_LEG_STOP_EXIT) { $res.exitCode = [int]$env:FAKE_LEG_STOP_EXIT }
+    # r16 (adversary-282ba562.json A4): the result's own flags as Invoke-QueuedJob writes them beside a stop (all false); FAKE_LEG_STOP_FLAG=<name> sets that one true,
+    # <name>=absent leaves it out
+    foreach ($fl in 'timedOut', 'cancelled', 'queueExpired', 'orphaned', 'adopted') { $res[$fl] = $false }
+    if ($env:FAKE_LEG_STOP_FLAG -match '^(\w+)=absent$') { $res.Remove($Matches[1]) } elseif ($env:FAKE_LEG_STOP_FLAG) { $res[[string]$env:FAKE_LEG_STOP_FLAG] = $true }
 }
 # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-da922c67.json A4): FAKE_LEG_STOP_SHAPE=array publishes the leaseStop inside a one-element array; FAKE_LEG_LB_TOKEN puts
 # another token in the leg's leaseBatch (its lease id stays this batch's)
@@ -4723,6 +4727,182 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(self._r12_scan_classes(files), want)
         first = {k: v for k, v in rows.items() if k in ("a3_renew_label_x", "ok_a3_renew_own_label")}
         self.assertEqual(self._r6_classes(first), {"a3_renew_label_x": None, "ok_a3_renew_own_label": "LEASE_AGENT_ENDED"})
+
+    # ---------------------------------------------------------------- r16: adversary-282ba562.json (pass 32) A1-A6
+    R16_OWN = "lease-batch-open-20261218T120000Z-lb0123456789ab"
+
+    def _r16_ln(self, reason: object, why: object, drop: tuple[str, ...] = (), **kw: object) -> str:
+        # a line of today's agent for an OPENED batch, as Write-LeaseBatchReceipt writes every one: its opener (openedBy), the lease id Start-QuietLeaseRequest made for
+        # it ("<openedBy>.<12 lower-case hex>") and the lease's active holder (slot, held). <drop> names members the row removes
+        base = {"openedBy": self.R16_OWN, "leaseId": self.R16_OWN + ".111111111111", "slot": 1, "held": "1:4242"}
+        d = json.loads(self._r6_line(reason, why, **{**base, **kw}))
+        for k in drop:
+            d.pop(k, None)
+        return json.dumps(d)
+
+    def _r16_genuine(self) -> str:
+        return self._r16_ln("closed", "job=lease-batch-close-20261219T120500Z-lb0123456789ab", slot=1, held="1:123")
+
+    def test_foreign_job_admit_r16_adv32_a1_a_start_failure_names_the_agents_one_lease_label(self) -> None:
+        # adversary-282ba562.json A1 (siblings 2312, 2373, 2177, 4366): the reader took the start failure's expected label from the same unverified line, so label "x" beside
+        # "heavy-slot.py lease release --label x failed to start" (releaseRc) or the pre-launch renew's "--label x" passed. The agent's only lease label is the constant
+        # $script:QuietLeaseLabel = "quiet-lease mlv" (Start-QuietLeaseRequest; request, renew and release all name it), so a line whose label is another text is no writer's
+        # line and its start failure is never evidence: the genuine closed line after it answers. Controls: the agent's label.
+        tok = "0123456789ab"
+        oj = ("other-job", "job=render-fresh")
+        renew = "pre-launch holder-lost: pre-launch lease renew: heavy-slot.py lease renew --label {} failed to start: denied"
+        rel = "not-done (heavy-slot.py lease release --label {} failed to start: denied)"
+        rows = {
+            "a1_release_line_x": self._r16_ln(*oj, label="x", releaseRc=rel.format("x"), wrapperRc="still-running"),
+            "a1_renew_line_x": self._r16_ln("job-not-completed", renew.format("x"), label="x"),
+            "a1_release_line_x_legacy": self._r16_ln(*oj, legacy=True, label="x", releaseRc=rel.format("x"), wrapperRc="still-running"),
+            "a1_label_x_released": self._r16_ln(*oj, label="x"),
+            "a1_label_mlvx": self._r16_ln(*oj, label="quiet-lease mlvx", releaseRc=rel.format("quiet-lease mlvx"), wrapperRc="still-running"),
+            "ok_a1_release_agent_label": self._r16_ln(*oj, releaseRc=rel.format("quiet-lease mlv"), wrapperRc="still-running"),
+            "ok_a1_released": self._r16_ln(*oj),
+        }
+        files = {k: [v, self._r16_genuine()] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files, tok), {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in rows})
+        self.assertEqual(self._r6_classes({"a1_renew_line_x": rows["a1_renew_line_x"], "ok": self._r16_ln("job-not-completed", renew.format("quiet-lease mlv"))}),
+                         {"a1_renew_line_x": None, "ok": "LEASE_AGENT_ENDED"})
+        # the reader's label is the agent's, pinned equal to the agent's own constant
+        agent = (DV.parent / "bachelor" / "ultra-magnus-agent.ps1").read_text(encoding="utf-8")
+        am = re.search(r'^\$script:QuietLeaseLabel = "([^"]*)"$', agent, re.M)
+        rm = re.search(r"^\$script:AgentQuietLeaseLabel = '([^']*)'", RUNNER.read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(am)
+        self.assertIsNotNone(rm, "the reader names the agent's lease label as $script:AgentQuietLeaseLabel")
+        self.assertEqual(rm.group(1), am.group(1))
+
+    def test_foreign_job_admit_r16_adv32_a2_the_flag_refusal_names_the_holder_as_the_agents_int(self) -> None:
+        # adversary-282ba562.json A2 (siblings 2177, 3856, 4179, 4270, 4366): held keeps heavy-slot.py's digits ("1:04240": ConvertFrom-QuietLeaseActiveLine keeps the
+        # leading zeros), while Confirm-QuietLeaseHeldForLaunch prints the [int] slot and ownerPid ("slot 1, pid 4240"); the text comparison refused the writer's line.
+        # Differential (FIX-ROUND-CLASS-SWEEP-1 item 4): generated held spellings and why texts against the exact oracle: the why's slot and pid are [int] texts equal in value
+        # to held's two parts, the slot equals the line's slot, and the pid is at least 1
+        slots = ["1", "01", "001"]
+        pids = ["4240", "04240", "004240", "0"]
+        wslots = ["1", "01", "2"]
+        wpids = ["4240", "04240", "4241"]
+        rows: dict[str, str] = {}
+        want: dict[str, str | None] = {}
+        for hs in slots:
+            for hp in pids:
+                for ws in wslots:
+                    for wp in wpids:
+                        k = f"h{hs}_{hp}_w{ws}_{wp}"
+                        why = f"pre-launch holder-lost: pre-launch lease renew rc=1 did not return this lease's active flag (slot {ws}, pid {wp}): out=[] err=[]"
+                        rows[k] = self._r16_ln("job-not-completed", why, slot=1, held=f"{hs}:{hp}")
+                        ok = (str(int(ws)) == ws and str(int(wp)) == wp and int(ws) == int(hs) == 1 and int(wp) == int(hp) and int(hp) >= 1)
+                        want[k] = "LEASE_AGENT_ENDED" if ok else None
+        self.assertEqual(self._r6_classes(rows), want)
+        self.assertEqual(want["h1_04240_w1_4240"], "LEASE_AGENT_ENDED")   # the adversary's input is the writer's line
+
+    @staticmethod
+    def _r16_flag_refused(rc: int, out: str) -> bool:
+        # Confirm-QuietLeaseHeldForLaunch's own test of one renew result (ultra-magnus-agent.ps1): the last non-blank stdout line as JSON, then rc 0, state "active", the
+        # lease's label, pid and slot. True when the writer REFUSES (and so writes the flag refusal)
+        if rc != 0:
+            return True
+        lines = [ln for ln in re.split(r"\r?\n", out) if ln.strip()]
+        if not lines:
+            return True
+        try:
+            flag = json.loads(lines[-1])
+        except ValueError:
+            return True
+        if not isinstance(flag, dict):
+            return True
+        txt = lambda v: "" if v is None else (v if isinstance(v, str) else (str(v) if isinstance(v, int) and not isinstance(v, bool) else "\x00"))
+        return not (txt(flag.get("state")) == "active" and txt(flag.get("label")) == "quiet-lease mlv" and txt(flag.get("pid")) == "4240" and txt(flag.get("slot")) == "1")
+
+    def test_foreign_job_admit_r16_adv32_a3_a_flag_refusal_is_one_the_writers_renew_test_makes(self) -> None:
+        # adversary-282ba562.json A3 (siblings 2383, 2177, 4366): "rc=0 did not return this lease's active flag ... out=[{state active, the lease's label, pid and slot}]"
+        # was evidence, though the writer's own test passes on every field of that out, so it never writes the refusal. Differential (FIX-ROUND-CLASS-SWEEP-1 item 4):
+        # generated rc / stdout / stderr against the writer's test (_r16_flag_refused); a stdout holding "] err=[" splits more than one way, and the line is the writer's
+        # when ANY split is a refusal the writer makes
+        good = json.dumps({"state": "active", "label": "quiet-lease mlv", "pid": 4240, "slot": 1})
+        outs = {
+            "good": good, "pending": json.dumps({"state": "pending", "label": "quiet-lease mlv", "pid": 4240, "slot": 1}),
+            "label": json.dumps({"state": "active", "label": "quiet-lease mlvx", "pid": 4240, "slot": 1}),
+            "pid": json.dumps({"state": "active", "label": "quiet-lease mlv", "pid": 4241, "slot": 1}),
+            "slot": json.dumps({"state": "active", "label": "quiet-lease mlv", "pid": 4240, "slot": 2}),
+            "pidtext": json.dumps({"state": "active", "label": "quiet-lease mlv", "pid": "4240", "slot": "1"}),
+            "empty": "", "junk": "junk", "before": "noise\n" + good, "after": good + "\nnoise", "blanktail": good + "\n  \n",
+            "split": good + "] err=[x",
+        }
+        rows: dict[str, str] = {}
+        want: dict[str, str | None] = {}
+        for rc in (0, 1):
+            for on, out in outs.items():
+                for en, err in (("e0", ""), ("e1", "warn")):
+                    k = f"rc{rc}_{on}_{en}"
+                    tail = f"out=[{out}] err=[{err}]"
+                    why = f"pre-launch holder-lost: pre-launch lease renew rc={rc} did not return this lease's active flag (slot 1, pid 4240): {tail}"
+                    rows[k] = self._r16_ln("job-not-completed", why, slot=1, held="1:4240")
+                    splits = [i for i in range(len(tail)) if tail.startswith("] err=[", i)]
+                    refused = any(self._r16_flag_refused(rc, tail[5:i]) for i in splits)
+                    want[k] = "LEASE_AGENT_ENDED" if refused else None
+        self.assertEqual(self._r6_classes(rows), want)
+        self.assertIsNone(want["rc0_good_e0"])   # the adversary's input is no writer's refusal
+        self.assertEqual(want["rc1_good_e0"], "LEASE_AGENT_ENDED")
+        # and the refusal ahead of a genuine other-job line no longer hides it
+        oj = self._r16_ln("other-job", "job=render-fresh")
+        self.assertEqual(self._r12_scan_classes({"a3_input": [rows["rc0_good_e0"], oj], "ok_refusal": [rows["rc0_pending_e0"], oj]}),
+                         {"a3_input": "FOREIGN_JOB_IN_LEASE", "ok_refusal": "LEASE_AGENT_ENDED"})
+
+    def test_foreign_job_admit_r16_adv32_a4_a_leg_stop_never_sits_beside_a_cancel_or_timeout(self) -> None:
+        # adversary-282ba562.json A4 (siblings 4157, 4178, 4202, 4255): the agent publishes admission.leaseStop only on Invoke-QueuedJob's lease-bound branch, whose result
+        # carries timedOut, cancelled, queueExpired, orphaned and adopted all false. A stop beside cancelled=true or timedOut=true (or with one of them missing) is no stop
+        # the agent writes: this lease's receipt types the end. Control: the writer's stop keeps LEASE_DEMOTED.
+        cases = [("a4_cancelled", "cancelled", "FOREIGN_JOB_IN_LEASE"), ("a4_timed_out", "timedOut", "FOREIGN_JOB_IN_LEASE"),
+                 ("a4_cancelled_absent", "cancelled=absent", "FOREIGN_JOB_IN_LEASE"), ("ok_a4_writer", "", "LEASE_DEMOTED")]
+        for name, flag, want in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", FAKE_LEG_STOP_FLAG=flag)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
+    def test_foreign_job_admit_r16_adv32_a5_a_current_line_names_its_opener(self) -> None:
+        # adversary-282ba562.json A5 (siblings 2213, 2222, 3091, 4366): Write-LeaseBatchReceipt has written openedBy in every line since the receipt's first commit
+        # (14516205f), so a line of today's agent (the five published fields) with no openedBy member is no writer's line: deleting it skipped the opener and holder rules,
+        # and slot and held null with releaseRc "0" read as a confirmed release that lowered leaseEndUtc. The genuine closed line after it answers. Controls: the opener with
+        # its holder, and an agent that predates the published fields.
+        oj = ("other-job", "job=foreign-a")
+        rows = {
+            "a5_input": self._r16_ln(*oj, drop=("openedBy",), slot=None, held=None),
+            "a5_no_opener_with_holder": self._r16_ln(*oj, drop=("openedBy",)),
+            "ok_a5_opener_and_holder": self._r16_ln(*oj),
+            "ok_a5_legacy_no_opener": self._r16_ln(*oj, legacy=True, drop=("openedBy",), slot=None, held=None),
+        }
+        files = {k: [v, self._r16_genuine()] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in rows})
+
+    def test_foreign_job_admit_r16_adv32_a6_an_idle_line_is_judged_as_the_writer_writes_it(self) -> None:
+        # adversary-282ba562.json A6 (siblings 3043, 3860, 4200, 4253, 4272, 4285, 4366): the scan returned an idle line before any writer check, so "idle" with why
+        # "job=foreign-a", releaseRc "not-needed" beside "still-running" and held "1:0" hid the genuine other-job line after it (and an idle end with no leg feeds the
+        # churn stop). The agent writes idle only from Update-LeaseBatchHold, with why "no job for <[int] idle>s > <LeaseBatchIdleSec>s" (idle above the bound, the bound
+        # in its ValidateRange(10, 1800)) and the same stop fields, opener and holder as every other line. Controls: the writer's idle (301 > 300, and 300 > 300 after
+        # the [int] rounding), and a bare line of an agent that predates the receipt's fields (read as before this card).
+        nonsense = self._r16_ln("nonsense", "bad")
+        genuine = self._r16_ln("other-job", "job=foreign-a")
+        bad_stop = {"releaseRc": "not-needed", "wrapperRc": "still-running", "held": "1:0"}
+        tok = "0123456789ab"
+        rows = {
+            "a6_input": self._r16_ln("idle", "job=foreign-a", **bad_stop),
+            "a6_input_legacy": json.dumps({"token": tok, "leaseId": "L1", "endReason": "idle", "why": "job=foreign-a", "slot": 1, **bad_stop}),
+            "a6_why_only": self._r16_ln("idle", "job=foreign-a"),
+            "a6_under_bound": self._r16_ln("idle", "no job for 299s > 300s"),
+            "a6_bound_out_of_range": self._r16_ln("idle", "no job for 5s > 4s"),
+            "a6_padded": self._r16_ln("idle", "no job for 0301s > 300s"),
+            "a6_opener_x": self._r16_ln("idle", "no job for 301s > 300s", openedBy="x"),
+            "a6_no_opener": self._r16_ln("idle", "no job for 301s > 300s", drop=("openedBy",)),
+            "a6_schema_other": self._r16_ln("idle", "no job for 301s > 300s", schema="other.v1"),
+            "ok_a6_writer": self._r16_ln("idle", "no job for 301s > 300s"),
+            "ok_a6_rounded": self._r16_ln("idle", "no job for 300s > 300s"),
+            "ok_a6_legacy_bare": json.dumps({"token": tok, "leaseId": "L1", "endReason": "idle"}),
+        }
+        files = {k: [nonsense, v, genuine] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), {k: ("LEASE_IDLE_ENDED" if k.startswith("ok_") else "FOREIGN_JOB_IN_LEASE") for k in rows})
 
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
