@@ -14,6 +14,8 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
+import random
 import re
 import signal
 import stat
@@ -2263,15 +2265,17 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(parked.read_bytes(), b"old parked\n")
 
     def interrupted(self, out: Path, parked: Path, restore_failure: BaseException) -> tuple:
-        """The parked write stores the first 7 bytes of its text (a write cut off) then raises KeyboardInterrupt; the parked restore raises
-        restore_failure; the main restore succeeds. (raised exception, stderr)."""
+        """The parked write lands in full (r7 pass 9 A3: _put replaces the entry, so all of its bytes or none; a cut-off prefix is not a
+        state this run can leave) then raises KeyboardInterrupt; the parked restore raises restore_failure; the main restore succeeds.
+        (raised exception, stderr); self.parked_written holds the parked bytes this run wrote."""
         real, state = render_roadmap._put, {"parked": 0}
 
         def write_bytes(self_path, data):
             if self_path == parked:
                 state["parked"] += 1
                 if state["parked"] == 1:
-                    real(self_path, data[:7])
+                    real(self_path, data)
+                    self.parked_written = data
                     raise KeyboardInterrupt()
                 raise restore_failure
             return real(self_path, data)
@@ -2292,7 +2296,7 @@ class ParkedSplitTests(unittest.TestCase):
                 (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
                 old_main = out.read_bytes()
                 _exc, err = self.interrupted(out, parked, restore_failure)
-                self.assertEqual(parked.read_bytes(), b"# MLV-A")
+                self.assertEqual(parked.read_bytes(), self.parked_written)
                 self.assertEqual(out.read_bytes(), old_main, "main is restored after the second failure")
                 self.assertEqual(err.split("CHANGED ", 1)[1].strip(), str(parked))
 
@@ -2524,7 +2528,7 @@ class ParkedSplitTests(unittest.TestCase):
             if self_path == parked:
                 state["parked"] += 1
                 if state["parked"] == 1:
-                    real(self_path, data[:7])   # a write cut off
+                    real(self_path, data)   # (r7 pass 9 A3) the write lands in full: a replace leaves all of its bytes or none
                     raise KeyboardInterrupt()
                 signal.raise_signal(signal.SIGINT)   # the second Ctrl+C, during the first restore
             return real(self_path, data)
@@ -2552,9 +2556,10 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertTrue(actual.is_file())
         dest = re.search(r"Listed in \[[^\]]*\]\(([^)]*)\)", out.read_bytes().decode("utf-8")).group(1)
-        self.assertEqual(os.path.normcase(os.path.realpath(root / dest)), os.path.normcase(str(actual)), "the pointer leads to the file")
+        # (r7 pass 9 A1 sibling) compared as spelled, not case-folded: a fold would pass a link into a same-name folder of another case
+        self.assertEqual(os.path.realpath(root / dest), os.path.realpath(actual), "the pointer leads to the file")
         back = re.search(r"in the same run as \[[^\]]*\]\(([^)]*)\)", actual.read_bytes().decode("utf-8")).group(1)
-        self.assertEqual(os.path.normcase(os.path.realpath(actual.parent / back)), os.path.normcase(str(out)), "the link back leads to main")
+        self.assertEqual(os.path.realpath(actual.parent / back), os.path.realpath(out), "the link back leads to main")
         if os.name != "nt":
             self.assertEqual(dest, "other/parking.md")
         if os.name == "nt":
@@ -3116,6 +3121,110 @@ class ParkedSplitTests(unittest.TestCase):
             code, err = self.bare(out)
         self.assertEqual(code, 2, "a write still refuses to un-split a main file it cannot read")
         self.assertIn("no output file was changed", err)
+
+    def test_r7_pass9_a1_links_keep_the_case_of_each_folder(self) -> None:
+        """r6 pass 9 A1: ntpath.relpath compares folders case-insensitively, so with case-sensitive NTFS folders A and a the main file
+        A\\roadmap.md pointed at roadmap-parked.md beside itself instead of ../a/roadmap-parked.md, and a bare refresh then wrote
+        A\\roadmap-parked.md. _link compares the RESOLVED folders as spelled (realpath gives an existing folder its on-disk case); only the
+        drive is read without case. Plain strings: no case-sensitive folder is needed."""
+        root = Path(os.path.abspath(os.sep)) / "roadmap-review"
+        out, parked = root / "A" / "roadmap.md", root / "a" / "roadmap-parked.md"
+        self.assertEqual(render_roadmap._link(parked, out), "../a/roadmap-parked.md")
+        self.assertEqual(render_roadmap._link(out, parked), "../A/roadmap.md")
+        self.assertEqual(render_roadmap._link(root / "A" / "roadmap-parked.md", out), "roadmap-parked.md", "the control")
+        if os.name == "nt":   # a drive letter is one drive whatever its case
+            self.assertEqual(render_roadmap._link(Path("c:\\r\\p.md"), Path("C:\\r\\m.md")), "p.md")
+            with self.assertRaises(ValueError):
+                render_roadmap._link(Path("D:\\r\\p.md"), Path("C:\\r\\m.md"))
+
+    def test_r7_pass9_a1_the_link_matches_a_case_sensitive_oracle(self) -> None:
+        """r6 pass 9 A1, differential (FIX-ROUND-CLASS-SWEEP-1 item 4): over generated folder pairs whose names differ only in case,
+        _link equals posixpath.relpath on the same components (an exact, case-sensitive oracle), and following the link from the main
+        file's folder, component by component, lands on the target's components exactly."""
+        rng = random.Random(20261219)
+        root = Path(os.path.abspath(os.sep))
+        checked = 0
+        for _ in range(600):
+            t_parts = ["".join(rng.choice("aAbB") for _c in range(rng.randint(1, 2))) for _d in range(rng.randint(0, 3))]
+            f_parts = ["".join(rng.choice("aAbB") for _c in range(rng.randint(1, 2))) for _d in range(rng.randint(0, 3))]
+            target, from_file = root.joinpath(*t_parts, "p.md"), root.joinpath(*f_parts, "m.md")
+            oracle = posixpath.relpath("/" + "/".join(t_parts + ["p.md"]), "/" + "/".join(f_parts))
+            link = render_roadmap._link(target, from_file)
+            self.assertEqual(link, oracle, (t_parts, f_parts))
+            walked = list(f_parts)
+            for step in link.split("/"):
+                if step == "..":
+                    walked.pop()
+                else:
+                    walked.append(step)
+            self.assertEqual(walked, t_parts + ["p.md"], (t_parts, f_parts))
+            checked += 1
+        self.assertEqual(checked, 600)
+
+    def test_r7_pass9_a1_sibling_identity_does_not_fold_case(self) -> None:
+        """r6 pass 9 A1 sibling (_identity, :658-668): roadmap.md and ROADMAP.md in one case-sensitive folder are two files, and the
+        case fold read them as one. Identity is the resolved spelling; one file under two spellings is still one: realpath gives an
+        existing file its on-disk case, a hard link or an alias is caught by samefile, and two absent spellings that a case-insensitive
+        folder reads as one are caught when the first is written (the _Collision check in _write_held)."""
+        root = self.tmp_root()
+        self.assertNotEqual(render_roadmap._identity(root / "roadmap.md"), render_roadmap._identity(root / "ROADMAP.md"))
+        self.assertFalse(render_roadmap._same_file(root / "roadmap.md", root / "ROADMAP.md"), "two absent names: the write decides")
+        (root / "roadmap.md").write_bytes(b"x\n")
+        insensitive = os.path.exists(root / "ROADMAP.md")   # a case-insensitive folder (the default on Windows and macOS)
+        (root / "roadmap.md").unlink()
+        if not insensitive:
+            code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
+            self.assertEqual(code, 0, err)   # a case-sensitive folder: two files, written as a pair
+            return
+        (root / "roadmap.md").write_bytes(b"x\n")
+        self.assertTrue(render_roadmap._same_file(render_roadmap._resolve(root / "ROADMAP.md"), render_roadmap._resolve(root / "roadmap.md")))
+        code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--parked-out must name a different file than --out", err)
+        self.assertEqual((root / "roadmap.md").read_bytes(), b"x\n")
+        (root / "roadmap.md").unlink()
+        code, err = self.cli_again_code(root / "roadmap.md", root / "ROADMAP.md")
+        self.assertEqual(code, 2, err)   # both absent in a case-insensitive folder: the second write finds the first and rolls it back
+        self.assertIn("are one file", err)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
+
+    def editor_writes_main(self, out: Path, parked: Path, state: dict):
+        """_put seam: the main write lands; then, before the parked write fails, an editor (not a renderer) writes the first line of this
+        run's main bytes (b'# MLV-App product roadmap' and its line end) into the main file by name, a complete short file, and finishes
+        before the rollback reads it. state['editor'] holds the bytes the editor wrote."""
+        real = render_roadmap._put
+
+        def put(target, data):
+            if Path(target) == parked:
+                state["editor"] = out.read_bytes().split(b"\n", 1)[0] + b"\n"
+                self.assertTrue(out.read_bytes().startswith(state["editor"]), "a prefix of this run's main bytes")
+                out.write_bytes(state["editor"])
+                raise PermissionError("denied (test)")
+            return real(target, data)
+        return mock.patch.object(render_roadmap, "_put", put)
+
+    def test_r7_pass9_a3_an_editor_s_prefix_of_this_run_s_output_is_left_alone(self) -> None:
+        """r6 pass 9 A3: _this_run_wrote counted any prefix of this run's bytes as its own ('a write cut off'). Since r5 every write is a
+        temp file plus os.replace, so a file this run wrote holds all of its bytes or none: a prefix is another writer's complete file
+        (an editor that wrote b'# MLV-App product roadmap\\n'), and the rollback restored OLD-M over it, or deleted it when main was new,
+        and said no output file was changed. A file holding anything but exactly this run's bytes is left as is and named."""
+        for initial in (b"OLD-M\n", None):
+            with self.subTest(main_existed=initial is not None):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                if initial is not None:
+                    out.write_bytes(initial)
+                parked.write_bytes(b"OLD-P\n")
+                state = {}
+                with self.editor_writes_main(out, parked, state):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertTrue(state["editor"].startswith(b"# MLV-App product roadmap"))
+                self.assertEqual(out.read_bytes(), state["editor"], "the editor's file is neither restored over nor deleted")
+                self.assertEqual(parked.read_bytes(), b"OLD-P\n")
+                self.assertIn("left as another writer wrote them (not restored): %s" % out, err)
+        self.assertTrue(render_roadmap._this_run_wrote(out, out.read_bytes()), "exactly this run's bytes are this run's")
+        self.assertFalse(render_roadmap._this_run_wrote(out, out.read_bytes() + b"more"), "a prefix of them is not")
 
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()

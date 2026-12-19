@@ -649,16 +649,38 @@ def _resolve(path: Path) -> Path:
     return Path(text)
 
 
+def _parts(path: str) -> tuple:
+    """(drive read without case, the folder and file names as spelled) of a RESOLVED path. A drive letter or a UNC server and share is
+    one volume whatever its case; a name is not (r7 pass 9 A1: NTFS folders can be case-sensitive, and realpath already gives every
+    existing name its on-disk case, so two spellings of one existing folder are one string)."""
+    drive, rest = os.path.splitdrive(path)
+    if os.altsep:
+        rest = rest.replace(os.altsep, os.sep)
+    return os.path.normcase(drive), [name for name in rest.split(os.sep) if name]
+
+
 def _link(target: Path, from_file: Path) -> str:
     """The relative path from from_file's folder to target (forward slashes), both RESOLVED (_resolve; pass 4 A8: abspath folded
-    'hop/..' before the link 'hop' was followed, so the link named the wrong folder). ValueError when there is none (another volume)."""
-    return os.path.relpath(str(target), os.path.dirname(str(from_file))).replace(os.sep, "/")
+    'hop/..' before the link 'hop' was followed, so the link named the wrong folder). ValueError when there is none (another volume).
+    Names are compared as spelled (r7 pass 9 A1): os.path.relpath on Windows folds case, so with case-sensitive folders A and a it
+    linked A\\roadmap.md to roadmap-parked.md beside itself instead of ../a/roadmap-parked.md."""
+    t_drive, t_names = _parts(str(target))
+    f_drive, f_names = _parts(os.path.dirname(str(from_file)))
+    if t_drive != f_drive:
+        raise ValueError("path is on mount %r, start on mount %r" % (t_drive, f_drive))
+    common = 0
+    while common < min(len(t_names), len(f_names)) and t_names[common] == f_names[common]:
+        common += 1
+    return "/".join([".."] * (len(f_names) - common) + t_names[common:]) or "."
 
 
 def _identity(path: Path) -> str:
-    """The identity of a RESOLVED path (_resolve): case-folded on Windows. Two links to one ABSENT target resolve to the same string,
-    where os.path.samefile raises (r3 A3)."""
-    return os.path.normcase(str(path))
+    """The identity of a RESOLVED path (_resolve): its spelling, with only the drive read without case (r7 pass 9 A1 sibling: a case
+    fold read roadmap.md and ROADMAP.md in one case-sensitive folder as one file). realpath gives an existing file its on-disk case, so
+    two spellings of it are one string; two links to one ABSENT target resolve to the same string, where os.path.samefile raises (r3
+    A3). Two absent spellings that a case-insensitive folder reads as one are caught once the first is written (_write_held)."""
+    drive, rest = os.path.splitdrive(str(path))
+    return os.path.normcase(drive) + rest
 
 
 def _same_file(a: Path, b: Path) -> bool:
@@ -718,7 +740,7 @@ def _reserved(path: Path) -> bool:
 def _prefix_problem(resolved: Path) -> str:
     """'' unless the RESOLVED path still carries a Windows extended-length drive or UNC prefix (r3 pass 6 A4). _resolve drops it
     wherever the plain spelling names the same file, so one that stays means Win32 reads the name as another file (a '.' or ' ' at the
-    end of a name, a device name): no roadmap's name, and os.path.relpath would read the two forms as two volumes."""
+    end of a name, a device name): no roadmap's name, and _link would read the two forms as two volumes."""
     text = str(resolved)
     if text.startswith("\\\\?\\UNC\\") or (text.startswith("\\\\?\\") and text[5:6] == ":"):
         return "is a name Win32 reads as another file without its \\\\?\\ prefix (a '.' or ' ' at a name's end, or a device name)"
@@ -757,15 +779,17 @@ def _compare(target: Path, before: "bytes | None") -> str:
 
 
 def _this_run_wrote(target: Path, data: bytes) -> bool:
-    """True when `target` holds this run's bytes or a prefix of them (a write cut off; an open that truncated), or cannot be read; False
-    when it is absent or holds bytes this run did not write, which another writer put there (pass 4 A5): those are left as they are."""
+    """True when `target` holds exactly this run's bytes, or cannot be read; False when it is absent or holds any other bytes, which
+    another writer put there (pass 4 A5): those are left as they are. Every write is _put (a temp file, then os.replace), so a file this
+    run wrote holds all of its bytes or none; a prefix of them is another writer's complete file (r7 pass 9 A3: an editor's
+    b'# MLV-App product roadmap\\n' was restored over, or deleted when the main file was new)."""
     try:
         now = target.read_bytes()
     except FileNotFoundError:
         return False
     except OSError:
         return True
-    return data.startswith(now)
+    return now == data
 
 
 class _Collision(OSError):
@@ -1213,7 +1237,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("%s must name a regular file: %s cannot be resolved (%s)" % (flag, value, exc))
         if _name_problem(resolved):   # (pass 5 A6) a link with a plain name can resolve to a name with no link text
             ap.error("%s must name a plain file: %s resolves to %r, which %s" % (flag, value, str(resolved), _name_problem(resolved)))
-        if _prefix_problem(resolved):   # (r3 pass 6 A4) before relpath, which read the kept prefix as another volume
+        if _prefix_problem(resolved):   # (r3 pass 6 A4) before _link, which reads the kept prefix as another volume
             ap.error("%s must name a plain file: %r %s" % (flag, str(resolved), _prefix_problem(resolved)))
         if _target_problem(resolved):
             ap.error("%s must name a regular file: %s %s" % (flag, value, _target_problem(resolved)))
@@ -1246,7 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--parked-out must name a different file than --card-queue")
         try:
             links = (_link(parked_r, out_r), _link(out_r, parked_r))
-        except ValueError:   # (r2 A7) os.path.relpath across two volumes
+        except ValueError:   # (r2 A7) _link across two volumes
             ap.error("--out and --parked-out need a relative link between them (same volume): %s, %s" % (args.out, parked_out))
         main_text, parked_text = render_split(data, *links)
         files = [(args.out, out_r, main_text), (parked_out, parked_r, parked_text)]
