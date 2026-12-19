@@ -78,10 +78,10 @@ jobs:
     # 2026-11-29 the oracle parts started 1-84 min after the run did. The Windows hygiene jobs and
     # Batch Compile need this job instead, which starts when the route finishes (the moment the oracle
     # and GUI jobs are queued) and takes a few seconds, so those jobs are queued after them. It runs
-    # whatever the route's result is (`if: always()`): the hygiene jobs never depended on the route.
+    # in every route outcome (if: always()): the hygiene jobs never depended on the route.
     # A job's default success() condition looks at its whole upstream chain, so a failed or cancelled
     # route would skip every job behind this one even when this one succeeds. Each of them therefore
-    # runs on `!cancelled() && needs.windows-dispatch-order.result == 'success'`, which depends on
+    # runs when the run is not cancelled and windows-dispatch-order succeeded, which depends on
     # this job alone and still stops on a cancelled run (test_repo_hygiene pins it). If this job does
     # not succeed, the six hygiene jobs are skipped and their required aggregate fails, which is
     # closed. Batch Compile is itself a required check with no aggregate, and GitHub accepts a
@@ -817,22 +817,22 @@ jobs:
       # head older than it); tools/repo_hygiene/test_ci_bounded_child_wait.py keeps the copies identical and bounded.
       #
       # r3 (adversary r2 A1-A4, r3 pass 1 A1-A5): the job log gets any timeout or undrained note at once (Write-Host); then a
-      # runspace of its own, behind a bounded wait ($ReadMilliseconds), writes that note to the child's file (r4: the suite log
+      # runspace of its own, behind a bounded wait ($ReadMilliseconds), writes that note to the file of the child (r4: the suite log
       # is the caller's alone) and only then reads the spools, so no stalled write or read holds the step past its bound. The spools stay
       # open for writing (shared for reading only) until that read is over, so no other writer can truncate them first. Any
       # note that cannot be written, spool that cannot be read, or read that does not finish (or finishes) after the deadline
-      # by the reader's own clock makes the result incomplete (Drained=false, which every caller refuses), because the lost
+      # by the own clock of the reader makes the result incomplete (Drained=false, which every caller refuses), because the lost
       # text may hold the [FAIL] line an exit 1 is judged by; the text already read is still returned. Each child's 240 s runs
       # from its launch (Clock), so a stress child collected after another one does not get a fresh 240 s. A launch that throws
       # closes the spools it opened; a stress launch failure reaches the job log at its catch.
       # r4: the verdict uses the monotonic launch Clock only (never the wall-clock ExitTime): a child is in time only when a
       # wait that began by its own deadline saw it exit, so an exit first seen after the deadline is a timeout. A stress batch
-      # is judged in ONE call: each child's exit wait starts by its own deadline (children launch in order, so their deadlines
-      # do too) and each overdue child is killed as its wait ends, before any child's grace, drain or read wait. Nothing between
+      # is judged in ONE call: the exit wait of each child starts by its own deadline (children launch in order, so their deadlines
+      # do too) and each overdue child is killed as its wait ends, before the grace, drain or read wait of any child. Nothing between
       # a batch's first launch and that call writes a file (the suite log gets a launch failure from STRESS-ABORT).
       # r4 fix iteration 1: the clock starts before Process.Start, and the clock is read again after each exit wait (an exit
-      # is in time only when it was observed by the deadline). Every child's exit wait comes before any kill. The runner
-      # writes only the child's own note file; the suite log has one writer, the caller, which appends the result's Output
+      # is in time only when it was observed by the deadline). The exit wait of every child comes before any kill. The runner
+      # writes only the own note file of the child; the suite log has one writer, the caller, which appends the Output of the result
       # (it carries the note). The reader gets the pumps and closes the spools once they have ended (at most one grace after
       # its read), so spools are released whichever of caller, reader and pumps finishes last, and never under a live pump.
       #

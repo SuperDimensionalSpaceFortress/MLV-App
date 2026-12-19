@@ -604,8 +604,8 @@ BLOCKING_NAMES = (
     # Reads of a child's stream, or a read to the end or by line of any stream.
     "StandardOutput", "StandardError", "StandardInput", "ReadToEnd", "ReadToEndAsync", "ReadLine", "ReadLineAsync",
     "ReadBlock", "ReadBlockAsync",
-    # A kill outside the runner records nothing.
-    "Kill",
+    # A kill outside the runner records nothing (r9 pass dd7ab741 A4: and the cmdlets, aliases and tools that kill).
+    "Kill", "Stop-Process", "spps", "taskkill", "Stop-Job", "spjb", "pkill", "killall",
     # Code built or run at run time.
     "Invoke-Expression", "iex", "Invoke-Command", "icm", "Invoke", "InvokeScript", "InvokeReturnAsIs", "InvokeWithContext",
     "ScriptBlock", "NewScriptBlock", "AddScript", "AddCommand",
@@ -631,24 +631,51 @@ _BLOCKING = re.compile(
     # A switch that abbreviates -Wait (Start-Process, Receive-Job, Get-Job ... -Wai), other than the runner's -WaitMilliseconds.
     r"|(?<![A-Z0-9_$-])-WAI(?!TMILLISECONDS(?![A-Z0-9_-]))[A-Z0-9_]*"
 )
-# A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result.
+# A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result. r9 pass dd7ab741
+# A2: only when it is the expression's own reference; inside a '...' literal it is text GitHub writes into the script.
 _JOB_RESULT = re.compile(r"\$\{\{.*?\}\}")
 _NEEDS_RESULT = re.compile(r"(NEEDS\.[A-Z0-9_-]+\.)RESULT(?![A-Z0-9_-])")
 # Characters that end a line for YAML 1.1 or PowerShell, or make one YAML line two PowerShell lines.
 _HIDDEN_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85  ]")
+# r9 pass dd7ab741 A1: a quote on a `#` line can close a string opened on an earlier line, and what follows is code. Every quote
+# PowerShell accepts (it reads the typographic ones as ' and "), and the backtick (bash command substitution).
+_QUOTES = "'\"`‘’‚‛“”„"
+# r9 pass dd7ab741 A3: escapes that write a letter. PowerShell's `u{hex} in a double-quoted string; YAML's \xHH, \uHHHH and
+# \UHHHHHHHH in a double-quoted scalar.
+_ESCAPE = re.compile(r"`u\{([0-9A-Fa-f]{1,6})\}|\\x([0-9A-Fa-f]{2})|\\u([0-9A-Fa-f]{4})|\\U([0-9A-Fa-f]{8})")
+
+
+def _decoded(text: str) -> str:
+    def one(match: re.Match[str]) -> str:
+        code = int(next(group for group in match.groups() if group), 16)
+        return chr(code) if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else match.group(0)
+
+    return _ESCAPE.sub(one, text)
+
+
+def _job_status(folded: str) -> str:
+    """`needs.<job>.result` outside the '...' literals of each `${{ }}` expression, renamed so it is not read as Result."""
+
+    def expression(match: re.Match[str]) -> str:
+        parts = match.group(0).split("'")
+        return "'".join(_NEEDS_RESULT.sub(r"\1STATUS", part) if index % 2 == 0 else part for index, part in enumerate(parts))
+
+    return _JOB_RESULT.sub(expression, folded)
 
 
 def _comment_only(line: str) -> bool:
-    """True for a line that YAML and PowerShell can each read only as comment text.
+    """True for a line that YAML, PowerShell and bash can each read only as comment text or as the inside of a string.
 
-    It starts with `#`. YAML reads it as a comment, or as scalar text; PowerShell then reads it as a line comment, as text in a
-    block comment or a string. It is still scanned when it holds what could turn that text into code: `#>` (ends a block
-    comment), `$(` (runs inside a double-quoted string), `${{` (GitHub substitutes the expression first), a backslash (a YAML
-    double-quoted escape such as \\n), or a character that YAML 1.1 or PowerShell reads as a line break.
+    It starts with `#`. YAML reads it as a comment, or as scalar text; the shell then reads it as a line comment, as text in a
+    block comment or as the inside of a string opened earlier. It is still scanned when it holds what could turn that text
+    into code: a quote or a backtick (closes that string, or runs a command in bash), `#>` (ends a block comment), `$(` (runs
+    inside a double-quoted string), `${{` (GitHub substitutes the expression first), a backslash (a YAML double-quoted escape
+    such as \\n, or a line joined to the next), or a character that YAML 1.1 or PowerShell reads as a line break.
     """
     return (
         line.lstrip(" \t").startswith("#")
         and not any(mark in line for mark in ("#>", "$(", "${{", "\\"))
+        and not any(quote in line for quote in _QUOTES)
         and not _HIDDEN_BREAK.search(line)
     )
 
@@ -681,11 +708,24 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
     lines = text.replace("\r\n", "\n").split("\n")
     skipped = {i for first, last in (runner_spans(lines) if runner_allowed else []) for i in range(first, last + 1)}
     found: list[str] = []
-    for index, line in enumerate(lines):
-        if index in skipped or _comment_only(line):
+    index = 0
+    while index < len(lines):
+        first, line = index, lines[index]
+        # r9 pass dd7ab741 A3: a YAML double-quoted scalar joins a line that ends in a backslash to the next one with no space,
+        # so a name split across those lines is one name. Such lines are read joined (and are never comment-only).
+        while line.endswith("\\") and index + 1 < len(lines):
+            index += 1
+            line = line[:-1] + lines[index].lstrip(" \t")
+        index += 1
+        if (first in skipped and index - 1 in skipped) or (index - first == 1 and _comment_only(line)):
             continue
-        folded = _JOB_RESULT.sub(lambda m: _NEEDS_RESULT.sub(r"\1STATUS", m.group(0)), _fold(line))
-        found += [f"{index + 1}: {match.group(0)}" for match in _BLOCKING.finditer(folded)]
+        # The text as written and with its escapes decoded: a decoded escape can make a name, and can also break one up.
+        seen: set[str] = set()
+        for view in (line, _decoded(line)):
+            for match in _BLOCKING.finditer(_job_status(_fold(view))):
+                if match.group(0) not in seen:
+                    seen.add(match.group(0))
+                    found.append(f"{first + 1}: {match.group(0)}")
     return found
 
 
@@ -1105,6 +1145,39 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertNotEqual(blocking_names(text), [], label)
 
+    def test_r9_pass_dd7ab741_inputs_are_refused(self) -> None:
+        # r9 fix iteration 1 (adversary dd7ab741 A1-A4, verbatim, and siblings): each was admitted by dd7ab741
+        # (red-r9-it1-dd7ab741.txt, 13 of 13).
+        refused = {
+            # A1: a `#` line can hold the quote that closes a string opened on an earlier line; what follows is code.
+            "A1 double quote": '$s = "open\n#"; [Diagnostics.Process]::GetCurrentProcess().WaitForExit()',
+            "A1 single quote": "$s = 'open\n#'; [Diagnostics.Process]::GetCurrentProcess().WaitForExit()",
+            "A1 typographic quote": "$s = “open\n#”; [Diagnostics.Process]::GetCurrentProcess().WaitForExit()",
+            "A1 bash command substitution": 'echo "open\n# `wait`"',
+            # A2: a needs.<job>.result written inside a '...' literal is text in the script, not a job status.
+            "A2 quoted needs result": "$root = @{ needs = @{ t = [Threading.Tasks.TaskCompletionSource[int]]::new().Task } }\n($root).${{ 'needs.t.Result' }}",
+            # A3: escapes that write a letter, and a YAML line joined to the next.
+            "A3 PowerShell u escape": '$p = [Diagnostics.Process]::GetCurrentProcess()\n$p."W`u{0061}itForExit"()',
+            # A4: the cmdlets, aliases and tools that kill.
+            "A4 Stop-Process": "$p = Start-Process pwsh -ArgumentList '-NoProfile -Command Start-Sleep 60' -PassThru\nStop-Process -InputObject $p",
+            "A4 spps": "$p = Start-Process pwsh -PassThru\nspps -InputObject $p",
+            "A4 taskkill": "taskkill /F /PID $p.Id",
+            "A4 Stop-Job": "Stop-Job $j",
+        }
+        for label, body in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(_probe_workflow(body)), [], label)
+        yaml_escapes = {
+            "A3 YAML x escape": 'steps:\n  - shell: pwsh\n    run: "$p.W\\x61itForExit()"\n',
+            "A3 YAML u escape": 'steps:\n  - shell: pwsh\n    run: "$p.W\\u0061itForExit()"\n',
+            "A3 YAML escaped line break inside a name": 'steps:\n  - shell: pwsh\n    run: "$p.WaitFor\\\n      Exit()"\n',
+        }
+        for label, text in yaml_escapes.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(text), [], label)
+        self.assertEqual(blocking_names("x: ${{ needs.a.result == 'success' && needs.b-c.result }}\n"), [])
+        self.assertEqual(blocking_names("    # a comment that names the result, a wait and a kill, with no quote in it\n"), [])
+
     def test_r9_siblings_and_admitted_text(self) -> None:
         # Siblings of the class (a name the r8 reader did not model): escapes, look-alike letters and dashes, names reached
         # without a dot, and comment lines that are not only comment.
@@ -1158,18 +1231,27 @@ class BoundedWaitGuardTests(unittest.TestCase):
         names = [(name, _NAME_SHAPES) for name in BLOCKING_NAMES + ("Result",)]
         names += [(switch, ("Start-Process pwsh {}", "Receive-Job $j {}")) for switch in ("-Wai", "-Wait", "-Wait:$true")]
         checked = 0
+        admitted: list[str] = []
         for name, shapes in names:
-            for shape in shapes:
+            for shape in shapes + ("split",):
                 spelled = _spelling(rng, name)
-                insert = shape.format(spelled).split("\n")
-                start = rng.randrange(0, len(host) - 80)
-                at = rng.randrange(0, 80)
-                window = host[start : start + at] + [" " * rng.randrange(0, 12) + part for part in insert] + host[start + at : start + 80]
-                line = at + len(insert)
-                with self.subTest(name=name, shape=shape, spelled=spelled):
-                    refused = {int(hit.split(":")[0]) for hit in blocking_names("\n".join(window))}
-                    self.assertIn(line, refused, "\n".join(window[max(0, line - 2) : line + 1]))
+                if shape == "split":
+                    # r9 pass dd7ab741 A3: a YAML double-quoted line that ends in a backslash joins the next with no space.
+                    cut = rng.randrange(1, len(name))
+                    insert = ['run: "$p.' + name[:cut] + "\\", name[cut:] + '()"']
+                else:
+                    insert = shape.format(spelled).split("\n")
+                start = rng.randrange(0, len(host) - 30)
+                at = rng.randrange(0, 30)
+                window = host[start : start + at] + [" " * rng.randrange(0, 12) + part for part in insert] + host[start + at : start + 30]
+                first = at + 1
+                while first > 1 and window[first - 2].endswith("\\"):
+                    first -= 1
+                refused = {int(hit.split(":")[0]) for hit in blocking_names("\n".join(window))}
+                if not refused & set(range(first, at + len(insert) + 1)):
+                    admitted.append(f"{name} {shape!r}: " + " | ".join(window[first - 1 : at + len(insert)]))
                 checked += 1
+        self.assertEqual(admitted, [])
         self.assertGreaterEqual(checked, 500)
 
 
@@ -1178,6 +1260,8 @@ _NAME_SHAPES = (
     "$p.{}(1)", "$p.'{}'()", '$p."{}"()', "[T]::{}(1)", "{} -Job $j", "$a | % {}", "$a | ForEach-Object -MemberName {}",
     "$o.{}", "@{{ x = $o.{} }}", "#> {}", "# $($o.{})", "# x\n{}", "<# {} #>", "run: '{}'", "steps: [{{run: {}}}]",
     "- {}", "run:\n  '{}'", "env: {{P: &a '{}'}}",
+    # r9 pass dd7ab741 A1, A2: a `#` line that closes an earlier string, and a quoted needs result.
+    '$s = "x\n#"; $o.{}', "$s = 'x\n#'; $o.{}", "$s = “x\n#”; $o.{}", "($r).${{{{ 'needs.t.{}' }}}}",
 )
 _ESCAPE_LETTERS = set("0abefnrtuvx")
 
@@ -1192,6 +1276,9 @@ def _spelling(rng: random.Random, name: str) -> str:
                 char = "ı"
             if char.lower() not in _ESCAPE_LETTERS and rng.random() < 0.2:
                 char = "`" + char
+            elif char.isascii() and rng.random() < 0.1:
+                # r9 pass dd7ab741 A3: a letter written as an escape (PowerShell `u{}, YAML \x and \u).
+                char = rng.choice(("`u{{{:x}}}", "\\x{:02x}", "\\u{:04x}")).format(ord(char))
         elif char == "-" and rng.random() < 0.4:
             char = rng.choice("-–—―")
         out.append(char)
