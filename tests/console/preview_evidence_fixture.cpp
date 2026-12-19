@@ -358,7 +358,7 @@ int main(int argc, char **argv)
         const QString mode = a[3];
         if ( mode != QLatin1String("whole") && mode != QLatin1String("short-write") && mode != QLatin1String("abandon")
           && mode != QLatin1String("replaced") && mode != QLatin1String("replaced-after-check")
-          && mode != QLatin1String("replaced-in-gap") )
+          && mode != QLatin1String("replaced-in-gap") && mode != QLatin1String("staging-replaced-in-gap") )
             return 2;
         Writer w;
         SessionHeader h;
@@ -406,9 +406,29 @@ int main(int argc, char **argv)
             };
             if ( mode == QLatin1String("replaced-after-check") ) w.setAfterOwnershipCheckForTest(otherWriter);
             if ( mode == QLatin1String("replaced-in-gap") ) w.setAfterReservationMovedForTest(otherWriter);
+            // r17 (adversary 3f565770 A4): another writer swaps the session's TEMPORARY file for "{}\n" after its last
+            // byte and before it is published (every name in the folder with "publish" in it). It reports whether its
+            // bytes landed; they must never be published as a success.
+            bool stagingSwapped = false;
+            const QString folder = a[2];
+            if ( mode == QLatin1String("staging-replaced-in-gap") )
+                w.setAfterReservationMovedForTest([folder, &stagingSwapped]() {
+                    const QStringList names = QDir(folder).entryList(QDir::Files | QDir::Hidden | QDir::System);
+                    for ( const QString &name : names )
+                    {
+                        if ( !name.contains(QLatin1String("publish")) ) continue;
+                        const QString staged = QDir(folder).filePath(name);
+                        QFile::remove(staged);
+                        QFile other(staged);
+                        if ( other.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
+                            stagingSwapped = other.write("{}\n") == 3 || stagingSwapped;
+                    }
+                });
             ok = w.end();
             if ( mode == QLatin1String("replaced-after-check") || mode == QLatin1String("replaced-in-gap") )
                 std::printf("other_wrote=%d ", otherWrote ? 1 : 0);
+            if ( mode == QLatin1String("staging-replaced-in-gap") )
+                std::printf("staging_swapped=%d ", stagingSwapped ? 1 : 0);
         }
         std::printf("ok=%d error=%s\n", ok ? 1 : 0, qPrintable(w.lastError()));
         return 0;

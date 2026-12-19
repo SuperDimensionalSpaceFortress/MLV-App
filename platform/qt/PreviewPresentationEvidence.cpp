@@ -213,20 +213,45 @@ bool Writer::end()
     //      overwritten, and the session is refused;
     //   5. the held reservation is deleted by handle.
     // Any failure removes the temporary file; the name keeps the reservation or whatever another writer put there.
+    // r17 (adversary 3f565770 A4): only the reservation was held. The temporary file was closed after its last byte and
+    // then moved by name, so another writer could replace it in between and its bytes were published as a success. It is
+    // now created, written, flushed and renamed onto the name through ONE handle opened with NO sharing (GENERIC_WRITE |
+    // DELETE, share 0, CREATE_NEW): nobody can open, delete or rename over it while this run holds it, and the file renamed
+    // is the very file written. 57fe0914 A16 (C++ sibling): the side names are short and fixed-length in the same folder,
+    // never the destination name plus a suffix, so they do not outgrow a destination component that fits.
     {
-        const QString tmpPath = path + QStringLiteral(".publish-%1.tmp").arg(static_cast<qulonglong>(GetCurrentProcessId()));
-        const QString sidePath = path + QStringLiteral(".reservation-%1.old").arg(static_cast<qulonglong>(GetCurrentProcessId()));
+        const QString pid = QString::number(static_cast<qulonglong>(GetCurrentProcessId()));
+        const QDir folder = QFileInfo(path).absoluteDir();
+        const QString tmpPath = folder.filePath(QStringLiteral(".pe-%1.publish").arg(pid));
+        const QString sidePath = folder.filePath(QStringLiteral(".pe-%1.reserved").arg(pid));
         const auto wide = [](const QString &p) { return QDir::toNativeSeparators(QFileInfo(p).absoluteFilePath()).toStdWString(); };
+        // rename the file a handle holds (DELETE access) to `to`, never replacing a file already there
+        const auto renameHeld = [](HANDLE h, const std::wstring &to) {
+            std::vector<char> buf(sizeof(FILE_RENAME_INFO) + (to.size() + 1) * sizeof(wchar_t), 0);
+            FILE_RENAME_INFO *info = reinterpret_cast<FILE_RENAME_INFO *>(buf.data());
+            info->ReplaceIfExists = FALSE;
+            info->RootDirectory = nullptr;
+            info->FileNameLength = static_cast<DWORD>(to.size() * sizeof(wchar_t));
+            memcpy(info->FileName, to.c_str(), (to.size() + 1) * sizeof(wchar_t));
+            return SetFileInformationByHandle(h, FileRenameInfo, info, static_cast<DWORD>(buf.size())) != 0;
+        };
+        // delete the file a handle holds, and close the handle
+        const auto discardHeld = [](HANDLE h) {
+            FILE_DISPOSITION_INFO dispose;
+            dispose.DeleteFile = TRUE;
+            SetFileInformationByHandle(h, FileDispositionInfo, &dispose, sizeof(dispose));
+            CloseHandle(h);
+        };
+        const HANDLE tmp = CreateFileW(wide(tmpPath).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
         bool written = false;
+        if ( tmp != INVALID_HANDLE_VALUE )
         {
-            QFile tmp(tmpPath);
-            if ( tmp.open(QIODevice::WriteOnly | QIODevice::NewOnly) )
-            {
-                const QByteArray out = m_writeLimitForTest >= 0 ? all.left(static_cast<int>(m_writeLimitForTest)) : all;
-                written = tmp.write(out) == all.size() && tmp.flush();   // a prefix is a failure
-                tmp.close();
-                if ( !written ) QFile::remove(tmpPath);
-            }
+            const QByteArray out = m_writeLimitForTest >= 0 ? all.left(static_cast<int>(m_writeLimitForTest)) : all;
+            DWORD wrote = 0;
+            written = WriteFile(tmp, out.constData(), static_cast<DWORD>(out.size()), &wrote, nullptr) != 0
+                   && wrote == static_cast<DWORD>(all.size()) && FlushFileBuffers(tmp) != 0;   // a prefix is a failure
+            if ( !written ) discardHeld(tmp);
         }
         if ( !written )
         {
@@ -246,38 +271,29 @@ bool Writer::end()
         if ( !owned )
         {
             if ( held != INVALID_HANDLE_VALUE ) CloseHandle(held);
-            QFile::remove(tmpPath);
+            discardHeld(tmp);
             m_error = QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED");
             return false;
         }
         if ( m_afterOwnershipCheckForTest ) m_afterOwnershipCheckForTest();
-        const std::wstring sideW = wide(sidePath);
-        std::vector<char> renameBuf(sizeof(FILE_RENAME_INFO) + (sideW.size() + 1) * sizeof(wchar_t), 0);
-        FILE_RENAME_INFO *rename = reinterpret_cast<FILE_RENAME_INFO *>(renameBuf.data());
-        rename->ReplaceIfExists = FALSE;
-        rename->RootDirectory = nullptr;
-        rename->FileNameLength = static_cast<DWORD>(sideW.size() * sizeof(wchar_t));
-        memcpy(rename->FileName, sideW.c_str(), (sideW.size() + 1) * sizeof(wchar_t));
-        if ( !SetFileInformationByHandle(held, FileRenameInfo, rename, static_cast<DWORD>(renameBuf.size())) )
+        if ( !renameHeld(held, wide(sidePath)) )
         {
             CloseHandle(held);   // still the empty reservation under its own name
-            QFile::remove(tmpPath);
+            discardHeld(tmp);
             m_error = QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
             return false;
         }
         if ( m_afterReservationMovedForTest ) m_afterReservationMovedForTest();
-        const std::wstring tmpW = wide(tmpPath);
-        const bool published = MoveFileExW(tmpW.c_str(), nameW.c_str(), MOVEFILE_WRITE_THROUGH) != 0;   // no replace
-        FILE_DISPOSITION_INFO dispose;
-        dispose.DeleteFile = TRUE;
-        SetFileInformationByHandle(held, FileDispositionInfo, &dispose, sizeof(dispose));   // the moved-off reservation
-        CloseHandle(held);
+        // the held temporary file itself goes to the name, without replace: a file someone put there since is kept
+        const bool published = renameHeld(tmp, nameW);
+        discardHeld(held);   // the moved-off reservation
         if ( !published )
         {
-            QFile::remove(tmpPath);
+            discardHeld(tmp);
             m_error = QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED");
             return false;
         }
+        CloseHandle(tmp);
         return m_error.isEmpty();
     }
 #else

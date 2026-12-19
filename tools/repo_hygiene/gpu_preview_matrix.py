@@ -812,15 +812,27 @@ def run(args, footage_table=None) -> int:
     # r13 pass 1 (adversary 9d02f706 A9): staged under a name this run alone created (mkstemp: O_EXCL, unique), never
     # out.with_suffix(".tmp"), which concurrent runs, outputs differing only in suffix, and an output ending in .tmp shared
     # r14 (adversary 57fe0914 A16): a short fixed prefix, so the staging name never outgrows a destination that fits
+    payload = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
     fd, staged = tempfile.mkstemp(prefix=".gpm-", suffix=".staging", dir=str(out.parent))
     tmp = Path(staged)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(doc, indent=2) + "\n")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
         os.replace(tmp, out)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    # r17 (adversary 3f565770 A4, producer sibling): the staging name is checked by nobody between the close and the
+    # rename, so another writer could swap its bytes in and the run would report success for them. The published file is
+    # read back and must be byte-for-byte the matrix this run wrote; anything else is refused (exit 1). It is not deleted:
+    # this run cannot prove whose it is.
+    try:
+        published = out.read_bytes()
+    except OSError:
+        published = None
+    if published != payload:
+        print("REFUSED PUBLISH_REPLACED: the file at --out is not the matrix this run wrote", file=sys.stderr)
+        return 1
     for r in refusals:
         print("REFUSED " + r["detail"], file=sys.stderr)
     print(f"preview matrix: {len(rows)}/24 rows proven, status={doc['status']}")

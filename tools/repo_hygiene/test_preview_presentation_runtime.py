@@ -1664,6 +1664,50 @@ class PublishTests(unittest.TestCase):
     def test_r6_a6_a_file_put_at_the_name_while_the_reservation_is_moved_off_is_never_overwritten(self):
         self._assert_publication_replaces_only_its_reservation("replaced-in-gap")
 
+    # r17 (adversary 3f565770 A4): the same rule read off the source, so it holds where no fixture is built. The temporary
+    # file was a QFile closed after its last byte and then moved by name (MoveFileExW), which left it open to a swap. It is
+    # now one handle with no sharing from creation (CREATE_NEW) through the write, the flush and the rename onto the name,
+    # and it is closed only after publication. 57fe0914 A16 (C++ sibling): no side name is the destination plus a suffix.
+    def test_r17_a4_the_temporary_file_is_held_unshared_from_creation_to_publication(self):
+        src = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.cpp").read_text(encoding="utf-8")
+        end = _function_body(src, "bool Writer::end(")
+        win = end[end.index("#ifdef Q_OS_WIN"):end.index("#else")]
+        create = win.index("const HANDLE tmp = CreateFileW(wide(tmpPath).c_str(), GENERIC_WRITE | DELETE, 0, nullptr, "
+                           "CREATE_NEW,")
+        write = win.index("WriteFile(tmp, out.constData(),")
+        flush = win.index("FlushFileBuffers(tmp)")
+        check = win.index("handleIdentity(info) == m_reservationIdentity")
+        publish = win.index("const bool published = renameHeld(tmp, nameW);")
+        close = win.index("CloseHandle(tmp);")
+        self.assertLess(create, write)
+        self.assertLess(write, flush)
+        self.assertLess(flush, check)
+        self.assertLess(check, publish)
+        self.assertLess(publish, close)
+        self.assertEqual(win.count("CloseHandle(tmp);"), 1)
+        self.assertIn("info->ReplaceIfExists = FALSE;", win)
+        for gone in ("MoveFileExW(", "QFile tmp(", "QFile::remove(tmpPath)", "path + QStringLiteral("):
+            self.assertNotIn(gone, win)
+        self.assertIn('QStringLiteral(".pe-%1.publish")', win)
+        self.assertIn('QStringLiteral(".pe-%1.reserved")', win)
+
+    # r17 (adversary 3f565770 A4): another writer swaps the session's temporary file for "{}\n" after its last byte and
+    # before publication. Either the swap cannot land (the temporary file is held with no sharing) and the session is
+    # published whole, or it lands and nothing is published as a success. Never "{}" under the name with ok=1.
+    def test_r17_a4_a_swapped_temporary_file_is_never_published_as_success(self):
+        exe = os.environ.get(FIXTURE_ENV)
+        if not exe or not Path(exe).is_file():
+            self.skipTest(f"SKIP no preview_evidence_fixture: set {FIXTURE_ENV}")
+        with tempfile.TemporaryDirectory() as t:
+            out = subprocess.run([exe, "--publish-check", t, "staging-replaced-in-gap"], check=True,
+                                 capture_output=True, text=True, timeout=60).stdout.strip()
+            final = (Path(t) / "s.jsonl").read_bytes() if (Path(t) / "s.jsonl").exists() else None
+        if out.endswith("ok=1 error="):
+            self.assertEqual(out, "staging_swapped=0 ok=1 error=")
+            self.assertTrue(final.startswith(b'{"'), final[:40])
+        else:
+            self.assertNotEqual(final, b"{}\n", out)
+
     def test_an_abandoned_session_leaves_the_empty_reservation_with_its_reason(self):
         out, files = self.publish("abandon")
         self.assertEqual(out, "ok=0 error=PREVIEW_EVIDENCE_SOURCE_CHANGED (fixture)")

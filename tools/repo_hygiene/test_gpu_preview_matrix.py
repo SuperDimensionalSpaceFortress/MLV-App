@@ -977,6 +977,32 @@ class AdversaryR14Tests(unittest.TestCase):
         for kw in seen:
             self.assertLessEqual(len(kw.get("prefix", "")) + len(kw.get("suffix", "")) + 8, 32, kw)
 
+    # r17 (adversary 3f565770 A4, producer sibling gpu_preview_matrix.py:812/814): another writer replaces the returned
+    # staging file after this run closed it and before os.replace. Its bytes ({}) must never be published as a success:
+    # the run checks the published bytes against the matrix it wrote and refuses (exit 1) with nothing of its own claimed.
+    def test_r17_a4_a_replaced_staging_file_is_never_published_as_success(self):
+        from unittest import mock
+        real_replace = os.replace
+        swapped = []
+
+        def swap_then_replace(src, dst, *a, **kw):
+            if str(src).endswith(".staging") and not swapped:
+                Path(src).write_text("{}\n")
+                swapped.append(str(src))
+            return real_replace(src, dst, *a, **kw)
+        with mock.patch.object(gpm.os, "replace", swap_then_replace):
+            rc, text, err = self.cli(good_world())
+        self.assertTrue(swapped)
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSED PUBLISH_REPLACED", err)
+        self.assertEqual(text, "{}\n")   # the other writer's file is left as it is (not provably this run's to delete)
+
+    # r17 control: an untouched staging file is published whole and the run succeeds
+    def test_r17_a4_control_an_untouched_staging_file_is_published(self):
+        rc, text, err = self.cli(good_world())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(text)["status"], "measured")
+
     # A17: assemble's own contract refuses a session with no end and a wrong-shaped field (no exception)
     def test_a17_assemble_refuses_truncated_and_wrong_shaped_sessions(self):
         world = good_world()
