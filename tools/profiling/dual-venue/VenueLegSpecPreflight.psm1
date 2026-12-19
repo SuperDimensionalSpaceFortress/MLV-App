@@ -1053,7 +1053,7 @@ function Get-VenueGeneratorContractSet {
     # stepped BACK while the caller was suspended past it (or while a read, a parse or a lift ran past it) would otherwise turn a deadline-bound room that had run out into
     # fresh room, so a failed read was GENERATOR_UNREADABLE (chain exit 2) and a late healthy one was kept, past the caller's deadline. A room that has NOT run out is
     # re-judged as before (the caller's end is a wall-clock end by contract, read against the wall clock each time: a step back lengthens it, a step forward shortens it).
-    $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false; stopDl = $false }
+    $granted = @{ elEnd = [double]::PositiveInfinity; byDl = $false; stop = $null }
     $room = {
         $ts = [Diagnostics.Stopwatch]::GetTimestamp()
         $el0 = $(if ($null -ne $clk) { [double](& $clk.elapsedSec) - $m0 } else { $sw.Elapsed.TotalSeconds })
@@ -1087,12 +1087,17 @@ function Get-VenueGeneratorContractSet {
         # r13 (adversary 46688500 A4): ...unless THIS judgement's wall readings put the deadline's end at or before the granted end (a forward step seen while the cap
         # was still live): the deadline then passed first, and the stop is the deadline's (a tie is the wall's, as the reader's label)
         # r14 (adversary 0c79a53d A3): that evidence is $dlUp (never earlier than the true end), not the granting mapping $dlEnd
-        if ($elLate -ge $granted.elEnd) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl -or ($dlUp -le $granted.elEnd) } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
+        $wasGranted = ($elLate -ge $granted.elEnd)   # r14 (9984f5f0 A1): the room ran out of an EARLIER grant (else this judgement grants it)
+        if ($wasGranted) { $end = $granted.elEnd; $byDl = [bool]$granted.byDl -or ($dlUp -le $granted.elEnd) } else { $end = [Math]::Min($capEnd, $dlEnd); $granted.elEnd = $end; $granted.byDl = $byDl }
         $left = $end - $elLate
-        # r14 (adversary 0c79a53d A4): a stop this room labelled the deadline's STAYS the deadline's for the rest of the load (as the reader's latch): a liveness
-        # callback (ConvertTo-VenueGeneratorContract -Live) answers only true or false, so the deadline it saw would otherwise be relabelled the cap's by the next
-        # room check after a wall clock stepped back
-        if ($left -le 0) { if ($granted.stopDl) { $byDl = $true } elseif ($byDl) { $granted.stopDl = $true } }
+        # r14 (adversary 9984f5f0 A1): a room spent at the very judgement that granted it is labelled on evidence, not on the granting mapping (which a pause
+        # between $el0 and the wall reading moved early by the whole pause): the deadline's when the cap had not passed at the late reading (only the deadline's
+        # granted end can have stopped it) or $dlUp puts the deadline at or before the cap (a tie is the wall's)
+        if ($left -le 0 -and -not $wasGranted) { $byDl = ($elLate -lt $capEnd) -or ($dlUp -le $capEnd) }
+        # r14 (adversary 0c79a53d A4, 9984f5f0 A2): the FIRST stop this room labels keeps its label for the rest of the load, either way (as the reader's latch): a
+        # liveness callback (ConvertTo-VenueGeneratorContract -Live) answers only true or false, so the deadline it saw would otherwise be relabelled the cap's by
+        # the next room check after a wall clock stepped back, and a cap stop it saw the deadline's after a wall clock stepped forward
+        if ($left -le 0) { if ($null -ne $granted.stop) { $byDl = [bool]$granted.stop } else { $granted.stop = [bool]$byDl } }
         # the read's monotonic end, from the timestamp taken before $el0 (so never later than the room)
         $monoEnd = $(if ($left -le 0) { [long]1 } else { $ts + [long][Math]::Floor([Math]::Min(3600.0, $end - $el0) * [Diagnostics.Stopwatch]::Frequency) })
         if ($MonoEndTimestamp -gt 0 -and $monoEnd -gt $MonoEndTimestamp) { $monoEnd = $MonoEndTimestamp }
