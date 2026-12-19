@@ -2326,6 +2326,11 @@ function Get-VenueLegHostLoad {
                 $rcOutcome = $null
                 if ($null -ne $rcOutP -and [string]::Equals($rcOutP.Name, 'outcome', [StringComparison]::Ordinal)) { $rcOutcome = $rcOutP.Value }
                 if (-not ($rcOutcome -is [string] -and ([string]::Equals($rcOutcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($rcOutcome, 'FAIL', [StringComparison]::Ordinal)))) { $rcLj92 = $null }
+                # r7 (adversary-acdca376.json A3): and it is the outcome the caller saw the leg print (the subject's `outcome`, one plain string, ordinal): a FAIL receipt behind a printed
+                # PASS (or the reverse) is two outcomes for one reading, so neither binds it; a caller naming no outcome binds nothing
+                $outWant = $null
+                if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains('outcome')) { $outWant = $ReceiptLj92Subject['outcome'] }
+                if (-not ($outWant -is [string] -and $rcOutcome -is [string] -and [string]::Equals($rcOutcome, $outWant, [StringComparison]::Ordinal))) { $rcLj92 = $null }
             }
             $unknown | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92
         }

@@ -1704,7 +1704,8 @@ R5_QUIET_RESULT = ('{"schema":"mlvapp-gui-smoke-result.v2","hostLoad":{"before":
 # r5 fix 1 (adversary-a88bc688.json A1): the identity a receipt was written for (legId, subject.legSpecSha256 / buildManifestSha256 / backend, venue.declared), and the batch's planned one
 # r6 (adversary-e658ad7c.json A2): and the job id the invocation printed (the receipt's jobId member), so a genuine receipt of another invocation of the same cell binds nothing
 R5_JOB = "dve-hs-cell-bachelor-cpu-20261219000000-lb0123456789ab"
-R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor", "jobId": R5_JOB}
+R5_IDENT = {"legId": "hs-cell", "legSpecSha256": "ab" * 32, "buildManifestSha256": "cd" * 32, "backend": "cpu", "venue": "bachelor", "jobId": R5_JOB,
+            "outcome": "PASS"}  # r7 pass 2 (adversary-acdca376.json A3): the caller names the outcome the leg printed
 # r7 (adversary-117c2e92.json A4): and the receipt's own outcome, a measured PASS (the only receipts Invoke-VenueLeg writes a number in are PASS or FAIL ones)
 R5_IDENT_JSON = ('"outcome":"PASS","legId":"hs-cell","subject":{"legSpecSha256":"' + "ab" * 32 + '","buildManifestSha256":"' + "cd" * 32 + '","backend":"cpu"},"venue":{"declared":"bachelor"},"jobId":"' + R5_JOB + '"')
 R5_SUBJECT_PS = "@{ " + "; ".join(f"{k} = '{v}'" for k, v in R5_IDENT.items()) + " }"
@@ -2196,14 +2197,23 @@ class HostSlowLj92CovariateR7ModuleTests(unittest.TestCase):
     def test_r7_a4_a_receipt_whose_own_outcome_is_no_measurement_binds_no_reading(self) -> None:
         # adversary-117c2e92.json A4: a receipt that binds the line and the identity but whose own outcome is not PASS/FAIL (INVALID, UNRESOLVED, absent, null, an array, another case, a
         # member spelled `Outcome`) reads no value, whatever the leg printed. RED on 117c2e92: every row read the line
+        # r7 pass 2 (adversary-acdca376.json A3): and the receipt's outcome must be the one the caller saw printed (the subject's `outcome`): a FAIL receipt behind a printed PASS, the
+        # reverse, and a caller naming no outcome read nothing; a FAIL receipt behind a printed FAIL reads
         base = R5_IDENT_JSON.replace('"outcome":"PASS",', "")
-        cases = [("PASS", '"outcome":"PASS",' + base, True), ("FAIL", '"outcome":"FAIL",' + base, True), ("INVALID", '"outcome":"INVALID",' + base, False),
-                 ("UNRESOLVED", '"outcome":"UNRESOLVED",' + base, False), ("absent", base, False), ("null", '"outcome":null,' + base, False),
-                 ("array", '"outcome":["PASS"],' + base, False), ("lower", '"outcome":"pass",' + base, False), ("Outcome member", '"Outcome":"PASS",' + base, False)]
+        subj_fail = R5_SUBJECT_PS.replace("outcome = 'PASS'", "outcome = 'FAIL'")
+        subj_none = R5_SUBJECT_PS.replace("; outcome = 'PASS'", "")
+        self.assertNotEqual(subj_fail, R5_SUBJECT_PS)
+        self.assertNotEqual(subj_none, R5_SUBJECT_PS)
+        cases = [("PASS", '"outcome":"PASS",' + base, R5_SUBJECT_PS, True), ("FAIL printed FAIL", '"outcome":"FAIL",' + base, subj_fail, True),
+                 ("FAIL printed PASS", '"outcome":"FAIL",' + base, R5_SUBJECT_PS, False), ("PASS printed FAIL", '"outcome":"PASS",' + base, subj_fail, False),
+                 ("caller names none", '"outcome":"PASS",' + base, subj_none, False), ("INVALID", '"outcome":"INVALID",' + base, R5_SUBJECT_PS, False),
+                 ("UNRESOLVED", '"outcome":"UNRESOLVED",' + base, R5_SUBJECT_PS, False), ("absent", base, R5_SUBJECT_PS, False), ("null", '"outcome":null,' + base, R5_SUBJECT_PS, False),
+                 ("array", '"outcome":["PASS"],' + base, R5_SUBJECT_PS, False), ("lower", '"outcome":"pass",' + base, R5_SUBJECT_PS, False),
+                 ("Outcome member", '"Outcome":"PASS",' + base, R5_SUBJECT_PS, False)]
         calls = []
-        for i, (_, ident, _) in enumerate(cases):
+        for i, (_, ident, subj, _) in enumerate(cases):
             p, sha = r5_receipt(self.tmp / f"o{i}", '"lj92Prefetch":"' + R5_LINE + '"', ident=ident)
-            calls.append(f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {R5_SUBJECT_PS}).receiptLj92 }}")
+            calls.append(f"[pscustomobject]@{{ v = (Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReceiptLj92Subject {subj}).receiptLj92 }}")
         got = module_json(VENUE_CHAIN, ", ".join(calls))
         self.assertEqual([g["v"] for g in got], [R5_LINE if ok else None for *_, ok in cases], list(zip([c[0] for c in cases], got)))
 
@@ -2245,6 +2255,49 @@ class HostSlowLj92CovariateR7RunnerTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         [b] = self.batches()
         self.assertEqual([(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+
+    def test_r7_p2_a1_its_input_a_second_stdout_job_id_binds_no_earlier_receipt(self) -> None:
+        # adversary-acdca376.json A1, its input: the A2 fixture above with leg 1's job id printed on STDOUT after leg 2's own. RED on acdca376: the last stdout id (leg 1's) bound leg 1's
+        # unused receipt, so leg 2 recorded 27.430 and leg 3 saw refN=1. Two playback ids on stdout name no one job: no reading
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="INVALID,PASS,PASS", FAKE_LEG_REPLAY="0,1,0", FAKE_LEG_STDOUT_JOB="0,1,0", FAKE_LEG_RECEIPT_OUTCOME='json:"PASS",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        rows = [(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(rows, [("INVALID", None, 0), ("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+
+    def test_r7_p2_a3_its_input_a_fail_receipt_behind_a_printed_pass_is_no_reading(self) -> None:
+        # adversary-acdca376.json A3, its input: FAKE_LEG_OUTCOMES=PASS,PASS with the first receipt's own outcome FAIL. RED on acdca376: leg 1 recorded 27.430 and leg 2 took it as its
+        # reference. Control: the second leg (receipt and stdout both PASS) reads
+        r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="PASS,PASS", FAKE_LEG_RECEIPT_OUTCOME='json:"FAIL",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR7Pass2ModuleTests(unittest.TestCase):
+    """r7 pass 2 (adversary-acdca376.json A5, A2): the env exemption holds in the start record only; the batch's job set ignores letter case."""
+
+    def test_r7_p2_a5_its_input_an_env_field_in_an_overlap_record_is_counted_whole(self) -> None:
+        # adversary-acdca376.json A5, its input verbatim: an overlap record with `env_playback_scope_interval_ms=session=4` (no such field is written there). RED on acdca376: 27.430.
+        # Siblings: the summary, conform and pace readers refuse it too; the start record (control) keeps the exemption
+        tail = " env_playback_scope_interval_ms=session=4"
+        log = ("playback_smoke.measured_session id=3\nplayback_smoke.overlap_summary session=3 raw_prefetch_decoders=4 raw_prefetch_worker_decodes=1000 "
+               "raw_prefetch_worker_lj92_ms_avg=27.430 raw_prefetch_worker_lj92_ms_max=60.000" + tail + "\n")
+        self.assertIsNone(lj92_avgs([ps_str(log)])[0]["ms"])
+        self.assertEqual(HostSlowLj92CovariateR4Pass9Tests.readers(tail), [None, None, True, None])
+        got = r7_start_reads(["env_playback_scope_interval_ms=session=4"])
+        self.assertEqual([(g["u"], g["w"]) for g in got], [(False, "8")], got)
+
+    def test_r7_p2_a2_the_batch_job_set_ignores_letter_case(self) -> None:
+        # adversary-acdca376.json A2: `dve-x` and `DVE-x` resolve to one <jobId>.result.json on the Windows share, so the once-per-job set compares ignoring case. RED on acdca376: Ordinal
+        text = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        decl = re.findall(r"(?m)^\$hostSpeedJobIds = (.*)$", text)
+        self.assertEqual(decl, ["[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)"], decl)
+        got = ps_json("$s = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); [bool[]]@($s.Add('dve-a-lb0123456789ab'), $s.Add('DVE-a-lb0123456789ab'))")
+        self.assertEqual(got, [True, False])
 
 
 @requires_windows_pwsh

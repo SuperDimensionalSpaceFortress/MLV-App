@@ -3184,7 +3184,8 @@ function Get-DvSmokeSessionLineRead {
         # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A1 sibling DualVenueRunner.psm1:3138): a record that names the word session more than once (`session=3 session=4`)
         # is not unambiguously the measured session's, so it is UNREADABLE whole the same way (Test-DvRecordNamesSessionOnce)
         # r4 (adversary-7474d496.json A2): counted on the record's RAW line (Get-DvRecordMentionText), never on the cut body alone
-        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or -not (Test-DvRecordNamesSessionOnce $foundMentionText)) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
+        # r7 (adversary-117c2e92.json A1; pass 2 A5): the start record is the one that echoes the environment, so only there an env value is set aside
+        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or -not (Test-DvRecordNamesSessionOnce $foundMentionText -EnvFieldsEchoed:([string]::Equals($Marker, 'start', [StringComparison]::Ordinal)))) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
         foreach ($k in $seen.Keys) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
     @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
@@ -9931,9 +9932,12 @@ function Test-DvRecordNamesSessionOnce {
     # (`env_<name>=<value>`, LogLineField.h envFieldValue: every space maps to `_`, so the value ends at the next space), and an inherited MLVAPP_PLAYBACK_SCOPE_INTERVAL_MS=session
     # made a genuine start record name `session` twice. Only a lower-case `env_` key that starts a field is such a field; its value is dropped before the count, its key is kept, and
     # any other spelling (ENV_, a key glued to text before it) is counted whole as before
-    param([AllowNull()][AllowEmptyString()][string]$Record)
+    # r7 pass 2 (adversary-acdca376.json A5): ONLY in a record the app echoes its environment in (playback_smoke.start, MainWindow.cpp:34895-34905; the caller says so with
+    # -EnvFieldsEchoed): no other record carries an env field, so an `env_x=session=4` in an overlap, summary, conform or pace record is counted whole and refused
+    param([AllowNull()][AllowEmptyString()][string]$Record, [switch]$EnvFieldsEchoed)
     if ([string]::IsNullOrEmpty($Record)) { return $false }
-    $countText = [regex]::Replace([regex]::Replace($Record, $script:DvRecordStart, ''), '(?<![^ ])(?<k>env_[A-Za-z0-9_]+)=[^ ]*', '${k}=')
+    $countText = [regex]::Replace($Record, $script:DvRecordStart, '')
+    if ($EnvFieldsEchoed) { $countText = [regex]::Replace($countText, '(?<![^ ])(?<k>env_[A-Za-z0-9_]+)=[^ ]*', '${k}=') }
     [regex]::Matches($countText, '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
 }
 
