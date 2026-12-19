@@ -712,14 +712,16 @@ def _comment_only(line: str, previous: str = "") -> bool:
     scalar YAML strips those blanks and folds the line break to a space, which the escape takes: `x` #; Wait-Event` is the
     argument `x #`, then a Wait-Event statement. PowerShell also reads a backtick and a line break inside an argument as part
     of it, so a literal block's `x`<LF>#; Wait-Event` calls Wait-Event too, as does a flow scalar with one empty line between
-    (folded to that line break). GuardFoldedCommentOracleTests checks this against PowerShell's parser.
+    (folded to that line break). GuardFoldedCommentOracleTests checks this against PowerShell's parser. r11 pass f5de02bc A1:
+    `previous` is read as written and in each decoding (_decodings), since a YAML escape (\\x60, \\u0060, \\x5c) can write
+    that last character.
     """
     return (
         line.lstrip(" \t").startswith("#")
         and not any(mark in line for mark in ("#>", "$(", "${{", "\\", "&", "|"))
         and not any(quote in line for quote in _QUOTES)
         and not _HIDDEN_BREAK.search(line)
-        and not previous.rstrip().endswith(("`", "\\"))
+        and not any(text.rstrip().endswith(("`", "\\")) for text in _decodings(previous))
     )
 
 
@@ -1360,6 +1362,15 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "literal block": "steps:\n  - shell: pwsh\n    run: |\n      Write-Output x`\n      #; Wait-Job $j\n",
             "an empty line after the backtick": flow("'", "Write-Output x`", "", "#; Wait-Event"),
             "a blank line after the backtick": flow('"', "Write-Output x`", "   ", "#; Wait-Event"),
+            # r11 pass f5de02bc A1 (verbatim, and siblings): a YAML escape writes the last character. Admitted 7 of 7 by
+            # f5de02bc (red-r11-it1-f5de02bc.txt).
+            "it1 A1 verbatim": '- shell: pwsh\n  run: "Write-Output x\\x60\n    #; Wait-Event\n    "',
+            "it1 \\u0060": flow('"', "Write-Output x\\u0060", "#; Wait-Job $j"),
+            "it1 \\U00000060": flow('"', "Write-Output x\\U00000060", "#; Stop-Job $j"),
+            "it1 \\x60 then trailing blanks": flow('"', "Write-Output x\\x60   ", "#; Wait-Event"),
+            "it1 \\x5c then x60, decoded twice": flow('"', "Write-Output x\\x5cx60", "#; Wait-Event"),
+            "it1 \\x60, then an empty line": flow('"', "Write-Output x\\x60", "", "#; Wait-Event"),
+            "it1 bash: \\x5c writes the backslash": flow('"', "echo x\\x5c", "#; pkill sleep", shell="bash"),
         }
         for label, text in refused.items():
             with self.subTest(label):
@@ -1423,6 +1434,8 @@ _NAME_SHAPES = (
     'run: "$a;\\n{}"', 'run: "x\\t{}"', 'run: "x\\_{}"', "x\\cJ{}",
     # r11 pass 7f4c72f3 A1: a `#` line folded onto a line that ends in an escape (and its trailing blanks).
     "run: 'x`\n#; {}", "run: 'x` \n#;{}", "echo x\\ \n#; {}", "#| {}",
+    # r11 pass f5de02bc A1: a YAML escape writes that backtick.
+    'run: "x\\x60\n#; {}', 'run: "x\\u0060\n\n#;{}',
 )
 _ESCAPE_LETTERS = set("0abefnrtuvx")
 
@@ -1629,8 +1642,10 @@ class GuardFoldedCommentOracleTests(unittest.TestCase):
     def test_every_call_the_folded_run_body_makes_is_refused_in_the_raw_text(self) -> None:
         targets = ("Wait-Job $j", "Stop-Job $j", "iex $x", "[T]::WaitOne()")
         prefixes = ("Write-Output x", "$j = 1")
-        endings = ("", "`", "` ", "`\t", "``", " ")
-        middles: tuple[tuple[str, ...], ...] = ((), ("",), ("  ",), ("#a`",), ("#a",))
+        # r11 pass f5de02bc A1: and YAML escapes that write the backtick (decoded by the oracle in a double-quoted scalar;
+        # literal text in a single-quoted one).
+        endings = ("", "`", "` ", "`\t", "``", " ", "\\x60", "\\u0060 ", "\\U00000060", "\\x60\\x60")
+        middles: tuple[tuple[str, ...], ...] = ((), ("",), ("#a`",), ("#a",))
         comments = ("#; {}", "# {}", "#{}", "#;{}", "#|{}")
         cases = [
             (quote, [prefix + ending, *middle, comment.format(target), ""])
@@ -1643,7 +1658,10 @@ class GuardFoldedCommentOracleTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             source, script = Path(tmp) / "bodies.json", Path(tmp) / "parse.ps1"
-            source.write_text(json.dumps([_yaml_flow_folded(lines) for _quote, lines in cases]), encoding="utf-8")
+            # Folded first (only unescaped blanks are stripped), then a double-quoted scalar's escapes decoded (spec 5.7).
+            bodies = [_yaml_flow_folded(lines) for _quote, lines in cases]
+            bodies = [_yaml_double_quoted(body) if quote == '"' else body for (quote, _lines), body in zip(cases, bodies)]
+            source.write_text(json.dumps(bodies), encoding="utf-8")
             script.write_text(_PARSE_ORACLE, encoding="utf-8")
             done = subprocess.run(
                 [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
@@ -1663,11 +1681,11 @@ class GuardFoldedCommentOracleTests(unittest.TestCase):
             if blocking_names(text) == []:
                 admitted.append(repr(lines))
         self.assertEqual(admitted, [])
-        # Not vacuous both ways (2400 cases; 576 calls and 1824 comments measured): the escape endings make calls, and the
+        # Not vacuous both ways (3200 cases; 648 calls and 2552 comments measured): the escape endings make calls, and the
         # plain endings, an escaped backtick and two line breaks leave comments.
-        self.assertEqual(len(cases), 2400)
-        self.assertGreaterEqual(positives, 500, positives)
-        self.assertGreaterEqual(negatives, 1600, negatives)
+        self.assertEqual(len(cases), 3200)
+        self.assertGreaterEqual(positives, 600, positives)
+        self.assertGreaterEqual(negatives, 2000, negatives)
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
