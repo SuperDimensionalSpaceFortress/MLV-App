@@ -635,7 +635,9 @@ _BLOCKING = re.compile(
 # A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result. r9 pass dd7ab741
 # A2: only when it is the expression's own reference; inside a '...' literal it is text GitHub writes into the script.
 # r11 pass 3294e417 A5: the index form `needs['<job>'].result` too, and an expression written over several lines.
-_JOB_RESULT = re.compile(r"\$\{\{.*?\}\}", re.S)
+# r12 pass 3a163ba0 A1: a '...' literal is passed over whole (a `''` inside it is two literals back to back), so a `}}` in one
+# does not end the expression; an expression whose literal is never closed is not matched, and its references stay refused.
+_JOB_RESULT = re.compile(r"\$\{\{(?:'[^']*'|[^'])*?\}\}", re.S)
 # r12 (adversary fbf9f53e A3): the status read by index too (`needs['<job>']['result']`, `needs.<job>['result']`), the object
 # filter `needs.*.result` (contains(needs.*.result, 'failure')), and blanks inside a bracket. group(1) is the job reference,
 # group(2) the property; an index must be closed. (The index without its quotes is how _unquoted's view writes it; the view as
@@ -735,6 +737,22 @@ class _BraceCap(Exception):
     pass
 
 
+_INT64 = 2**63
+
+
+def _bash_integer(text: str) -> int | None:
+    """A sequence end or step as bash's legal_number reads it, or None past Int64 (bash then reads the group as text).
+
+    r12 pass 3a163ba0 A2: the digits are counted before any conversion, so no spelling (4301 nines, 4400 leading zeros)
+    reaches Python's int() limit.
+    """
+    digits = text.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    value = -int(digits) if text.startswith("-") else int(digits)
+    return value if -_INT64 <= value < _INT64 else None
+
+
 def _sequence(inner: str) -> list[str] | None:
     """The words of a sequence expression's inside (`a..e`, `1..10..3`), or None when it is not one."""
     integers = _INTEGER_SEQUENCE.fullmatch(inner)
@@ -742,21 +760,30 @@ def _sequence(inner: str) -> list[str] | None:
     match = integers or characters
     if match is None:
         return None
-    step = abs(int(match.group(3))) if match.group(3) else 1
-    step = step or 1
+    step = _bash_integer(match.group(3)) if match.group(3) else 1
+    # bash cannot take the absolute value of the Int64 minimum, and reads that group as text.
+    if step is None or step == -_INT64:
+        return None
+    step = abs(step) or 1
     if integers:
-        first, last = int(match.group(1)), int(match.group(2))
-        if abs(last - first) // step + 1 > _BRACE_WORDS:
-            raise _BraceCap
-        # bash pads every word to the wider end when either end is written with a leading zero.
-        padded = any(len(end.lstrip("+-")) > 1 and end.lstrip("+-").startswith("0") for end in match.group(1, 2))
-        width = max(len(end.lstrip("+")) for end in match.group(1, 2)) if padded else 0
-        values = range(first, last + (1 if last >= first else -1), step if last >= first else -step)
-        return [f"{value:0{width}d}" if width else str(value) for value in values]
-    first, last = ord(match.group(1)), ord(match.group(2))
+        first, last = _bash_integer(match.group(1)), _bash_integer(match.group(2))
+        if first is None or last is None:
+            return None
+    else:
+        first, last = ord(match.group(1)), ord(match.group(2))
+    # A group whose end minus start overflows Int64 is text to bash (GuardBraceExpansionOracleTests checks these bounds against
+    # bash). A larger count is refused below, never read as text.
+    if not -_INT64 <= last - first < _INT64:
+        return None
     if abs(last - first) // step + 1 > _BRACE_WORDS:
         raise _BraceCap
-    return [chr(value) for value in range(first, last + (1 if last >= first else -1), step if last >= first else -step)]
+    values = range(first, last + (1 if last >= first else -1), step if last >= first else -step)
+    if characters:
+        return [chr(value) for value in values]
+    # bash pads every word to the wider end when either end is written with a leading zero.
+    padded = any(len(end.lstrip("+-")) > 1 and end.lstrip("+-").startswith("0") for end in match.group(1, 2))
+    width = max(len(end.lstrip("+")) for end in match.group(1, 2)) if padded else 0
+    return [f"{value:0{width}d}" if width else str(value) for value in values]
 
 
 # Groups nested deeper than this are refused as unread (BRACE_UNREAD) rather than read by a deeper recursion.
@@ -950,9 +977,11 @@ def _job_status(folded: str) -> str:
 def _job_statuses_across_lines(text: str) -> str:
     """r11 (adversary 3294e417 A5): the same for an expression over several lines, in the raw text (same length, same lines).
 
-    Only a reference with no _NOT_A_CONTEXT character right before it is renamed (see there).
+    Only a reference with no _NOT_A_CONTEXT character right before it is renamed (see there). r12 pass 3a163ba0 A1: a one-line
+    expression is renamed here too, as _job_status renames it in the view as written, because the view with its quotes removed
+    (_unquoted) no longer shows where a literal holding `}}` ends.
     """
-    return _JOB_RESULT.sub(lambda match: _renamed(match.group(0), bounded=True) if "\n" in match.group(0) else match.group(0), text)
+    return _JOB_RESULT.sub(lambda match: _renamed(match.group(0), bounded="\n" in match.group(0)), text)
 
 
 def _comment_only(line: str, previous: str = "") -> bool:
@@ -1725,6 +1754,44 @@ class BoundedWaitGuardTests(unittest.TestCase):
         # The status is renamed, not the line skipped: a blocking name after it on the same line is still refused.
         self.assertEqual(blocking_names(one.format("needs['t']['result'].Wait")), ["1: WAIT"])
 
+    def test_r12_pass_3a163ba0_a_literal_holding_braces_and_a_long_sequence_number(self) -> None:
+        # r12 fix iteration 1 (adversary 3a163ba0 A1, A2, verbatim, and siblings). red-r12-it1-v2-3a163ba0.txt: 13 of 16 wrong
+        # on 3a163ba0 (five of them a ValueError out of int()), 0 after.
+        one = "if: ${{{{ {} }}}}\n"
+
+        def bash(body: str) -> str:
+            return "steps:\n  - shell: bash\n    run: |\n      " + body + "\n"
+
+        nines = "9" * 4301
+        admitted = {
+            # A1: a `}}` inside a '...' literal does not end the expression, as written or with its quotes removed.
+            "A1 verbatim": "if: ${{ contains('tag }}', needs['build']['result']) }}\n",
+            "A1 folded": "if: >-\n  ${{\n    contains('tag }}', needs['build']['result'])\n  }}\n",
+            "a doubled quote and }} in a literal": one.format("contains('it''s }}', needs.a.result)"),
+            "two literals with }}": one.format("format('{0}}}', 'x}}') != needs.b.result"),
+            "an env value": "env:\n  S: ${{ format('}}{0}', needs.a.result) }}\n",
+            # A2: bash reads a group whose end or step is past Int64 as text (bash-overflow-r12.txt), and no spelling reaches
+            # Python's 4300-digit int() limit.
+            "A2 verbatim, a long end": bash("echo item-{" + nines + "..1}"),
+            "A2 a long step": bash("echo item-{1..2.." + nines + "}"),
+            "A2 a long letter step": bash("echo item-{a..b.." + nines + "}"),
+            "past Int64 by one": bash("echo item-{1..9223372036854775808}"),
+            "4400 leading zeros": bash("echo item-{" + "0" * 4400 + "1..2}"),
+            "a long sequence group is text": bash("w{" + nines + "..1}ait"),
+        }
+        for label, text in admitted.items():
+            with self.subTest(admitted=label):
+                self.assertEqual(blocking_names(text), [], label)
+        refused = {
+            "a literal that holds the status": "steps:\n  - run: |\n      ($r).${{ 'x }} needs.t.Result' }}\n",
+            "a status after an unclosed literal": "steps:\n  - run: |\n      ($r).${{ 'x }} $o.Result\n",
+            "a name beside a long end": bash("w{a,}it item-{" + nines + "..1}"),
+            "a name after a long sequence group": bash("item-{" + nines + "..1}{w,}ait"),
+        }
+        for label, text in refused.items():
+            with self.subTest(refused=label):
+                self.assertNotEqual(blocking_names(text), [], label)
+
     def test_every_generated_job_status_reference_is_admitted_and_its_shell_spellings_refused(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4 (r12, adversary fbf9f53e A3): generated inputs against an oracle built from GitHub's
         # expression grammar. A reference `needs <job> <property>` (each by member or by index, any case, blanks inside a
@@ -1734,7 +1801,11 @@ class BoundedWaitGuardTests(unittest.TestCase):
         # (An index without quotes is no GitHub syntax; it is the form _unquoted's view writes, read by the tests above.)
         jobs = (".build", ".Build_2", "['build']", "[ 'deploy-x' ]", ".*")
         properties = (".result", ".Result", "['result']", "[ 'RESULT' ]")
-        contexts = ("{} == 'success'", "contains({}, 'failure')", "!cancelled() && {} != 'skipped'", "{}")
+        # r12 pass 3a163ba0 A1: and a literal holding `}}` (and a doubled quote) before or after the reference.
+        contexts = (
+            "{} == 'success'", "contains({}, 'failure')", "!cancelled() && {} != 'skipped'", "{}",
+            "contains('tag }}}}', {})", "format('{{0}}}}', 'it''s }}}}') != {}",
+        )
         layouts = (
             "if: ${{{{ {} }}}}\n",
             "if: ${{{{{}}}}}\n",
@@ -2219,6 +2290,30 @@ class GuardBraceExpansionOracleTests(unittest.TestCase):
                 admitted.append(f"{word!r} -> {words[:6]}")
         self.assertEqual(admitted, [])
         self.assertGreater(positives, 5 * len(BLOCKING_NAMES))
+
+    def test_every_sequence_number_at_the_bounds_expands_as_bash_expands_it(self) -> None:
+        # r12 pass 3a163ba0 A2: ends and steps around Int64 and past Python's 4300-digit int() limit. bash reads a group whose
+        # number does not fit Int64 as text; ours must give exactly bash's words, never raise.
+        top, bottom = 2**63 - 1, -(2**63)
+        numbers = [
+            str(top), str(top + 1), str(bottom), str(bottom - 1), "9" * 19, "9" * 20, "9" * 4300, "9" * 4301,
+            "0" * 4400 + "1", "-" + "0" * 4400 + "2", "+3", "-0", "007",
+        ]
+        words = []
+        for number in numbers:
+            words += [f"w{{1..{number}..{top}}}x", f"w{{{number}..{number}}}x", f"w{{1..2..{number}}}x", f"w{{a..b..{number}}}x"]
+        words += [f"w{{{top}..{top - 2}}}x", f"w{{{bottom}..{bottom + 2}}}x", f"w{{{bottom + 3}..0..{top}}}x"]
+        # (A count in the billions is not fed: bash tries to build it. Ours refuses any group past _BRACE_WORDS words.)
+        expected = _bash_words(words)
+        wrong = []
+        for word, bash in zip(words, expected):
+            try:
+                ours = [each for each in (_bash_quote_removal(w) for w in _brace_words(word)) if each]
+            except _BraceCap:
+                ours = ["<cap>"]
+            if ours != bash:
+                wrong.append(f"{word[:60]!r}: bash={[w[:40] for w in bash[:4]]} ours={[w[:40] for w in ours[:4]]}")
+        self.assertEqual(wrong, [])
 
     def test_a_word_past_the_bounds_is_refused_as_unread(self) -> None:
         # Past _BRACE_WORDS words, or groups nested past _BRACE_DEPTH, the line is refused, not skipped.
