@@ -151,6 +151,8 @@ def write_fake_native_git(folder: Path, sha: str) -> None:
         "echo %*| find \"rev-parse\" >nul\r\n"
         f"if not errorlevel 1 (echo {sha}& exit /b 0)\r\n"
         "echo %*| find \"describe\" >nul\r\n"
+        "if not errorlevel 1 if defined DESCRIBE_RC exit /b %DESCRIBE_RC%\r\n"
+        "echo %*| find \"describe\" >nul\r\n"
         f"if not errorlevel 1 (echo {sha}& exit /b 0)\r\n"
         "if defined STATUS_OUT echo %STATUS_OUT%\r\n"
         "exit /b %STATUS_RC%\r\n", encoding="ascii")
@@ -295,18 +297,50 @@ class ProfilePlatform(unittest.TestCase):
                 "$SourceRoot = 'C:\\nowhere'\n"
                 "$AllowDirty = [bool][int]$env:ALLOW_DIRTY\n"
                 + block + "\n'dirty=' + $dirty\n'describe=' + $describe\nexit 0\n", encoding="utf-8")
-            for rc, out, allow, want_rc, want_dirty in (
-                    ("128", "", "0", 5, None), ("128", "", "1", 0, "True"),
-                    ("0", "", "0", 0, "False"), ("0", " M x.txt", "0", 5, None), ("0", " M x.txt", "1", 0, "True")):
-                with self.subTest(status_rc=rc, out=out, allow_dirty=allow):
+            # adversary 0c125ea4 A5: a describe that ALSO fails never preempts the typed exit 5.
+            for rc, out, allow, want_rc, want_dirty, describe_rc in (
+                    ("128", "", "0", 5, None, ""), ("128", "", "1", 0, "True", ""), ("128", "", "0", 5, None, "128"),
+                    ("0", "", "0", 0, "False", ""), ("0", " M x.txt", "0", 5, None, ""), ("0", " M x.txt", "1", 0, "True", "")):
+                with self.subTest(status_rc=rc, out=out, allow_dirty=allow, describe_rc=describe_rc):
+                    env = dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, ALLOW_DIRTY=allow, FAKE_GIT_DIR=tmp)
+                    env.pop("DESCRIBE_RC", None)
+                    if describe_rc:
+                        env["DESCRIBE_RC"] = describe_rc
                     proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-                                          capture_output=True, text=True, timeout=60,
-                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, ALLOW_DIRTY=allow,
-                                                   FAKE_GIT_DIR=tmp))
+                                          capture_output=True, text=True, timeout=60, env=env)
                     self.assertEqual(proc.returncode, want_rc, proc.stdout + proc.stderr)
                     if want_dirty is not None:
                         self.assertIn(f"dirty={want_dirty}", proc.stdout)
                         self.assertIn("describe=" + "a" * 40 + ("-dirty" if want_dirty == "True" else ""), proc.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "drive-root lock key")
+    def test_lock_key_of_a_package_under_a_drive_root_is_absolute(self):
+        """adversary 0c125ea4 A1: C:\\<new tag> keys its lock under C:\\, never under the current directory."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        start = build.index('Add-Type -TypeDefinition @"\n', build.index("function Enter-BuildPackageLock"))
+        start = build.index("\n", start) + 1
+        src = build[start:build.index('\n"@', start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "k.cs").write_text(src, encoding="utf-8")
+            script = Path(tmp) / "key.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:K_CS))\n"
+                "[IO.Directory]::SetCurrentDirectory($env:K_CWD); Set-Location -LiteralPath $env:K_CWD\n"
+                "$t = $false\n"
+                "$d = [Diagnostics.Stopwatch]::GetTimestamp() + 20 * [Diagnostics.Stopwatch]::Frequency\n"
+                "$p = [MLVBuildReleaseFinalPath]::PrepareLockTarget($env:K_DEST, $d, [ref]$t)\n"
+                "'LOCK=' + $p[0]\n", encoding="utf-8")
+            drive = Path(tmp).anchor  # e.g. C:\
+            dest = drive + "mlv-r1-a1-" + Path(tmp).name + "-absent"
+            self.assertFalse(Path(dest).exists())
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+                                  capture_output=True, text=True, timeout=60,
+                                  env=dict(os.environ, K_CS=str(Path(tmp) / "k.cs"), K_DEST=dest, K_CWD=tmp))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lock = [l for l in proc.stdout.splitlines() if l.startswith("LOCK=")][0][5:]
+            self.assertEqual(os.path.dirname(lock).rstrip("\\").lower() + "\\", drive.lower(), lock)
+            self.assertFalse(Path(dest).exists())
     @unittest.skipUnless(os.name == "nt", "Windows publication handles")
     def test_manifest_refuses_late_plugin_removal_or_rewrite(self):
         with tempfile.TemporaryDirectory() as tmp:

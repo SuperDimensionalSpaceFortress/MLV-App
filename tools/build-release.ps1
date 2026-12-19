@@ -45,14 +45,16 @@ $porcelain = @(& git -C $SourceRoot status --porcelain)
 $statusRc = $LASTEXITCODE
 if ($statusRc -ne 0) { $porcelain = @("?? the git status call failed (exit $statusRc): dirty state unknown") }
 $dirty = [bool](@($porcelain | Where-Object { $_ }).Count -gt 0)
-$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head | Out-String).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $describe) { throw "git describe failed (exit $LASTEXITCODE)" }
-$describe += $(if ($dirty) { '-dirty' } else { '' })
+# adversary 0c125ea4 A5: the dirty refusal runs BEFORE describe, so a failing describe can never
+# preempt the typed exit 5 for a dirty or dirty-unknown tree.
 if ($dirty -and -not $AllowDirty) {
     Write-Host "ABORT: working tree is dirty (use -AllowDirty to build a -dirty artifact):" -ForegroundColor Red
     $porcelain | ForEach-Object { Write-Host "  $_" }
     exit 5
 }
+$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $describe) { throw "git describe failed (exit $LASTEXITCODE)" }
+$describe += $(if ($dirty) { '-dirty' } else { '' })
 $tag = $head.Substring(0,12) + $(if ($dirty) { '-dirty' } else { '' })
 # adversary A8 (r1): the scratch build dir is per process, so two concurrent releases of one tag
 # (separate -OutRoot) never delete each other's finished app or oracle.
@@ -150,6 +152,17 @@ $stampDirtyOk = ($stampDirty -eq [int]$dirty)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
 elseif (-not $stampDirtyOk) { Write-Host "FAIL: provenance stamp dirty=$stampDirty != release dirty=$([int]$dirty)" -ForegroundColor Red }
+# adversary 0c125ea4 A4: a dirty-bit mismatch (app) and any oracle stamp mismatch fail closed HERE,
+# before the package lock, the prior-manifest retirement or any copy into the package.
+if ($stamp.Success -and $shaOk -and -not $stampDirtyOk) { exit 6 }
+if ($builtOracleExe) {
+    $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
+    $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
+    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
+        Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        exit 6
+    }
+}
 
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
@@ -180,13 +193,18 @@ public static class MLVBuildReleaseFinalPath {
     public static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle, IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle, uint dwDesiredAccess, bool bInheritHandle, uint dwOptions);
     [DllImport("kernel32.dll", SetLastError=true)]
     public static extern bool CancelSynchronousIo(IntPtr hThread);
-    public static string Resolve(string path) {
+    public static string Resolve(string path) { return Resolve(path, null); }
+    // adversary 0c125ea4 A3: a bounded caller passes its expired() so no new handle query starts
+    // after the deadline (a null return sends PrepareLockTarget down its expiry-checked fallback).
+    public static string Resolve(string path, Func<bool> expired) {
         IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (h == IntPtr.Zero || h == new IntPtr(-1)) return null;
         try {
+            if (expired != null && expired()) return null;
             var sb = new StringBuilder(1024);
             uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
             if (n > sb.Capacity) {
+                if (expired != null && expired()) return null;
                 sb = new StringBuilder((int)n);
                 n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, 0);
             }
@@ -248,8 +266,9 @@ public static class MLVBuildReleaseFinalPath {
         th.Start();
         // adversary A2 (r1): the wait is re-derived from the absolute deadline right before Join, so a
         // caller descheduled after the first sample never waits a full fresh budget past the deadline.
+        // adversary 0c125ea4 A2: the wait is FLOORED (never rounded up past the deadline).
         remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
-        waitMs = remTicks <= 0 ? 0 : (int)Math.Max(1L, Math.Min((long)int.MaxValue, (remTicks * 1000L + System.Diagnostics.Stopwatch.Frequency - 1L) / System.Diagnostics.Stopwatch.Frequency));
+        waitMs = remTicks <= 0 ? 0 : (int)Math.Min((long)int.MaxValue, remTicks * 1000L / System.Diagnostics.Stopwatch.Frequency);
         if (!th.Join(waitMs)) {
             if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
                 timedOut = true;
@@ -267,10 +286,16 @@ public static class MLVBuildReleaseFinalPath {
             }
             return System.Threading.Volatile.Read(ref result);
         }
+        // adversary 0c125ea4 A2: the deadline is authoritative after a completed Join too. A worker that
+        // finished (result, null or exception) past the deadline is a timeout: its result is disposed and
+        // its exception is dropped, so a late failure reaches the caller's typed timeout route.
+        if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks) {
+            timedOut = true;
+            var late = result as IDisposable;
+            if (late != null) { try { late.Dispose(); } catch {} }
+            return null;
+        }
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
-        // A worker that started (or finished) past the deadline returns no result; report that as the
-        // timeout it is, so a null result never reads as timedOut=false.
-        if (result == null && System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks) timedOut = true;
         return result;
     }
     public static string[] PrepareLockTarget(string rawFull, long deadlineTicks, out bool timedOut) {
@@ -298,7 +323,8 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 if (exists) {
                     if (expired()) return null;
-                    string fin = Resolve(cur);
+                    string fin = Resolve(cur, expired);
+                    if (expired()) return null;
                     if (!string.IsNullOrEmpty(fin)) {
                         cur = fin.TrimEnd('\\', '/');
                     } else {
@@ -316,6 +342,9 @@ public static class MLVBuildReleaseFinalPath {
                     }
                 }
             }
+            // adversary 0c125ea4 A1: a resolved drive root trimmed to "C:" is drive-RELATIVE; restore its
+            // separator so a not-yet-existing package under C:\ keys the same lock as an existing one.
+            if (!string.IsNullOrEmpty(cur) && cur.Length == 2 && char.IsLetter(cur[0]) && cur[1] == ':') cur += "\\";
             foreach (string part in suffix) cur = Path.Combine(cur, part);
             string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
             if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
