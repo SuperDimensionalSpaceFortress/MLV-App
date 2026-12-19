@@ -1887,7 +1887,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # adversary-3e8ec199.json A3: Stop-QuietLease's wrapper still running (wrapperRc still-running, releaseRc 1): the batch still ends (the agent no longer holds it for this
         # batch), but the lease's end is not moved, the detail and the line say the release is unconfirmed, and the close job is sent
         # adversary-3bfddea5.json A8: a wrapperRc that is no whole Int32 exit code ("0" plus a newline, 2147483648) confirms nothing either
-        for wrc in ("still-running", "0\n", "2147483648"):
+        # r14 pass 28 (adversary-587b9786.json A1): such a wrapperRc is no text Stop-QuietLease writes, so that line is now no evidence at all (it neither ends the batch
+        # nor moves the end): test_foreign_job_admit_r14_adv28_a1_each_stop_field_is_a_value_stop_quiet_lease_writes. The writer's own unconfirmed release stays here
+        for wrc in ("still-running",):
             with self.subTest(wrapperRc=wrc):
                 self.setUp()
                 r = self.run_batch(self.specs[:1], **{**self.FJ_R1, "FAKE_AE_ENDED": "", "FAKE_AE_RELEASE_RC": "1", "FAKE_AE_WRAPPER_RC": wrc})
@@ -3529,7 +3531,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 g = got[k]
                 # r14 (adversary-54846d56.json A2): releaseRc and wrapperRc come from ONE Stop-QuietLease result, both strings or both null, so a numeric releaseRc
                 # and a releaseRc absent beside wrapperRc "0" are no writer's line at all (Test-AgentReceiptStopFieldsPaired): no evidence, the end never moves
-                if k in ("release_number", "release_absent"):
+                # r14 pass 28 (adversary-587b9786.json A1): nor a releaseRc Stop-QuietLease never writes ("0 ", "000": its rc is an Int32's own text)
+                if k in ("release_number", "release_absent", "release_padded", "release_000"):
                     self.assertIsNone(g, f"{k}: no writer pairs these stop fields")
                     continue
                 self.assertIsNotNone(g, f"{k}: the line is evidence of an agent end")

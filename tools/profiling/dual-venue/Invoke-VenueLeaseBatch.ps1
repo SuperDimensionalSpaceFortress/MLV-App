@@ -2418,6 +2418,12 @@ function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
         $rr = Get-JsonRawStringMember $Line 'releaseRc'
         $wr = Get-JsonRawStringMember $Line 'wrapperRc'
         if ($null -eq $rr -or $null -eq $wr) { return $false }
+        # r14 pass 28 (adversary-587b9786.json A1): and each one a text Stop-QuietLease writes: wrapperRc the [string] of the wrapper's Int32 ExitCode or "still-running";
+        # releaseRc "not-needed", the [string] of the release call's Int32 exit code (Receive-HeavySlotCli's $p.ExitCode), or "not-done (<why>)". "" beside "" is neither
+        $wrOk = [string]::Equals($wr, 'still-running', [StringComparison]::Ordinal) -or ($wr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wr 'int'))
+        $rrOk = [string]::Equals($rr, 'not-needed', [StringComparison]::Ordinal) -or $rr -cmatch '\Anot-done \([\s\S]*\)\z' -or
+            ($rr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $rr 'int'))
+        if (-not $wrOk -or -not $rrOk) { return $false }
         if ([string]::Equals($rr, 'not-needed', [StringComparison]::Ordinal) -and -not ($wr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wr 'int'))) { return $false }
     }
     $true
