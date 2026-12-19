@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +58,8 @@ class Pass17Tests(unittest.TestCase):
             "\"late=$late ok=$ok\"")
         self.assertIn("late=#KIND_READ_CUT_DEADLINE ok=#KIND_READ_COMPLETE", out, "old: late=#KIND_READ_COMPLETE\n" + out)
 
+    # r10 (adversary pass 18 A2): the copy worker's pin is the Windows-only kernel32 native (VenueLegSpecPreflight.psm1), so this test runs only on Windows
+    @unittest.skipIf(sys.platform != "win32", "the native pin is Windows-only")
     def test_a2_a_copy_whose_pin_answers_after_its_grant_writes_nothing(self) -> None:
         text = BASELINE.read_text(encoding="utf-8")
         pin = "$rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)"
