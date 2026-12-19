@@ -757,12 +757,25 @@ def _is_queue(target: Path, queue: "Path | None") -> bool:
         return False
 
 
+def _remove(name: "str | Path") -> None:
+    """Unlink `name`, a file this run made, clearing its read-only bit first (r5 opus DC-07): Windows refuses to delete a read-only file
+    (DeleteFileW, ERROR_ACCESS_DENIED), and this run makes read-only files itself: _put copies a read-only output's mode onto its temp
+    file, and gives a new file 0o666 & ~umask. A missing file raises FileNotFoundError, as os.unlink does."""
+    try:
+        os.chmod(name, stat.S_IMODE(os.stat(name).st_mode) | stat.S_IWRITE)
+    except OSError:
+        pass   # the unlink below reports the real failure
+    os.unlink(name)
+
+
 def _put(target: Path, data: bytes) -> None:
     """Make `target` hold exactly `data` by replacing the directory ENTRY, never by writing through the file the name points at (r4 pass 7
     A1): `data` goes to a new temp file created exclusively (mkstemp: O_CREAT|O_EXCL) in target's own folder, is fsynced, and os.replace
     swaps the name. A check of the name followed by an open of the name always leaves a window; a rename has none to exploit, because
     whatever inode the old name reached (a hard link to the --card-queue file made a moment ago, say) is not written. The temp file is
-    removed on every failure path. The old file's permission bits are kept (a new file gets the process's default)."""
+    removed on every failure path, its read-only bit cleared first (r5 opus DC-07: a read-only output on Windows fails the replace, exit
+    2 with the old bytes, and its read-only temp used to be left behind). The old file's permission bits are kept (a new file gets the
+    process's default)."""
     try:
         mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -785,7 +798,7 @@ def _put(target: Path, data: bytes) -> None:
         os.replace(name, target)
     except BaseException:
         try:
-            os.unlink(name)
+            _remove(name)   # (DC-07) the temp may carry a read-only output's mode
         except OSError:
             pass
         raise
@@ -859,7 +872,7 @@ def _write_held(files: list, deferred: list, queue: "Path | None" = None) -> Non
                 if _compare(target, before) != "same":
                     if before is None:
                         try:
-                            target.unlink()
+                            _remove(target)   # (DC-07) this run's new file: read-only when the umask drops the write bit
                         except FileNotFoundError:
                             pass
                     else:

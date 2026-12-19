@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2834,6 +2835,94 @@ class ParkedSplitTests(unittest.TestCase):
                 self.assertEqual(code, 2, err)
                 self.assertEqual((out.read_bytes(), parked.read_bytes()), before)
                 self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
+
+    def read_only(self, *paths: Path) -> None:
+        """Give each file the read-only bit (FILE_ATTRIBUTE_READONLY on Windows) and clear it again at cleanup."""
+        for path in paths:
+            os.chmod(path, stat.S_IREAD)
+            self.addCleanup(lambda p=path: os.path.exists(p) and os.chmod(p, stat.S_IREAD | stat.S_IWRITE))
+
+    def test_r6_dc07_a_read_only_output_fails_closed_and_leaves_no_temp_file(self) -> None:
+        """Catalogue row DC-07 (opus r5 blocker): a read-only output under the temp + os.replace writer. _put copies the output's mode
+        onto its temp file, so on Windows the temp is read-only too; os.replace onto the read-only name fails (ERROR_ACCESS_DENIED), and
+        the cleanup's unlink of the read-only temp failed as well and was swallowed, leaving a `.render_roadmap-*.tmp` beside the output on
+        every run. Expected: exit 2, the old bytes, no temp file left, for the main write (read-only --out), for the write after it (a
+        read-only --parked-out, so the main file is written and then restored) and for the single file. No write is mocked: the
+        read-only bit is real. (POSIX renames over a read-only name, so there the write lands and only the no-temp clause applies.)"""
+        for case in ("main", "parked", "single"):
+            with self.subTest(case=case):
+                code, out, parked, err = self.run_main(self.board(150))
+                self.assertEqual(code, 0, err)
+                (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+                names = ["q.json", "roadmap-parked.md", "roadmap.md"]
+                if case == "single":   # a single file, not a split main (whose pointer a bare --out follows)
+                    parked.unlink()
+                    out.unlink()
+                    (out.parent / "q.json").write_text(json.dumps(self.board(150)), encoding="utf-8")
+                    code, err = self.bare(out)
+                    self.assertEqual(code, 0, err)
+                    (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+                    names.remove("roadmap-parked.md")
+                files = [out] if case == "single" else [out, parked]
+                before = [p.read_bytes() for p in files]
+                self.read_only(parked if case == "parked" else out)
+                code, err = self.bare(out) if case == "single" else self.cli_again_code(out, parked)
+                self.assertEqual(sorted(p.name for p in out.parent.iterdir()), names, "no temp file left")
+                if os.name == "nt":
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("no output file was changed", err)
+                    self.assertEqual([p.read_bytes() for p in files], before)
+                else:
+                    self.assertEqual(code, 0, err)
+
+    def test_r6_dc07_a_restore_onto_a_read_only_name_leaves_no_temp_file(self) -> None:
+        """DC-07 at the rollback's restore (_put of the old bytes): the parked write fails on a real read-only file, and the main file,
+        already written, is made read-only before its restore (a seam on _this_run_wrote, which runs just before the restore; _put and
+        os.replace are not mocked). The restore cannot replace a read-only name on Windows, so the message names the main file CHANGED,
+        and its temp file is removed, not left behind."""
+        if os.name != "nt":
+            self.skipTest("Windows: os.replace onto a read-only name fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
+        self.read_only(parked)
+        real, state = render_roadmap._this_run_wrote, {"fired": False}
+
+        def checked(target, data):
+            if Path(target) == out and not state["fired"]:
+                state["fired"] = True
+                self.read_only(out)
+            return real(target, data)
+        with mock.patch.object(render_roadmap, "_this_run_wrote", checked):
+            code, err = self.cli_again_code(out, parked)
+        self.assertTrue(state["fired"], "the restore of the main file was reached")
+        self.assertEqual(code, 2, err)
+        self.assertIn("CHANGED %s" % out, err)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"], "no temp file left")
+
+    def test_r6_dc07_sibling_the_rollback_removes_a_new_file_it_made_read_only(self) -> None:
+        """DC-07 sibling (the rollback's other cleanup): a main file that did not exist is removed when the parked write fails. _put
+        gives a new file 0o666 & ~umask, so under a umask that drops the write bit the file this run created is read-only, and on Windows
+        the rollback's unlink of it failed (swallowed): the run said CHANGED and left a main file that no render paired. Expected: exit 2,
+        no output file changed, the main file absent again and no temp file left."""
+        if os.name != "nt":
+            self.skipTest("Windows: unlinking a read-only file fails only there")
+        code, out, parked, err = self.run_main(self.board(150))
+        self.assertEqual(code, 0, err)
+        out.unlink()
+        parked_before = parked.read_bytes()
+        self.read_only(parked)
+        umask = os.umask(0o222)
+        try:
+            code, err = self.cli_again_code(out, parked)
+        finally:
+            os.umask(umask)
+        self.addCleanup(lambda: out.exists() and os.chmod(out, stat.S_IREAD | stat.S_IWRITE))
+        self.assertEqual(code, 2, err)
+        self.assertIn("no output file was changed", err)
+        self.assertFalse(out.exists(), "the main file this run created is removed")
+        self.assertEqual(parked.read_bytes(), parked_before)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["q.json", "roadmap-parked.md"], "no temp file left")
 
     def test_r3_advisory_a12_a_boolean_priority_is_refused(self) -> None:
         root = self.tmp_root()
