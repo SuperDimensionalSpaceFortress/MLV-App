@@ -196,7 +196,9 @@ public static class MLVBuildReleaseFinalPath {
             IntPtr dup = IntPtr.Zero;
             try {
                 IntPtr proc = GetCurrentProcess();
-                DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2);
+                if (!DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2) || dup == IntPtr.Zero) {
+                    throw new InvalidOperationException("DuplicateHandle failed for bounded lock worker thread.");
+                }
                 threadHandle = dup;
                 handleReady.Set();
                 Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || DateTime.UtcNow >= deadlineUtc;
