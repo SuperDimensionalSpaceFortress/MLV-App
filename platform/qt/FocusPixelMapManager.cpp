@@ -75,6 +75,7 @@ void FocusPixelMapManager::resetOperation()
     m_pendingUrls.clear();
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
+    m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
 }
@@ -136,6 +137,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_pendingUrls.clear();
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
+    m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
     ++m_generation;
@@ -306,9 +308,10 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
         if( m_mode == Mode::InstallUpdates )
         {
-            m_pendingUrls = collectOutdatedMapUrls( files, &m_pendingLocalPaths, &m_pendingShas );
-            m_expectedCount = m_pendingUrls.size();
-            if( m_pendingUrls.isEmpty() )
+            // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A3): the whole catalog is queued in order and each
+            // installed map is checked at its turn, as updateAllMaps did; one current now can be outdated by then
+            m_expectedCount = queueInstalledMapUpdates( files );
+            if( m_expectedCount == 0 )
             {
                 resetOperation();
                 emit updatesInstalled( 0, 0, true );
@@ -335,12 +338,15 @@ void FocusPixelMapManager::advanceDownloadQueue()
         const QUrl nextUrl = m_pendingUrls.takeFirst();
         const QString localPath = m_pendingLocalPaths.isEmpty() ? QString() : m_pendingLocalPaths.takeFirst();
         const QByteArray catalogSha = m_pendingShas.isEmpty() ? QByteArray() : m_pendingShas.takeFirst();
-        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A5, 0d187240 A4): an update replaces an installed map
-        // that is still outdated at its turn, as the synchronous updateAllMaps checked it: one removed, unreadable or
-        // already current by then is skipped (not requested, recreated or counted)
-        if( m_mode == Mode::InstallUpdates && !installedMapOutdated( localPath, catalogSha ) )
+        const bool counted = m_pendingCounted.isEmpty() ? true : m_pendingCounted.takeFirst();
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A5, 0d187240 A4, d081645f A3): an update replaces an
+        // installed map that is outdated at its turn, as the synchronous updateAllMaps checked it: one removed, unreadable
+        // or current by then is skipped (not requested, recreated or counted as installed), and one that was current at
+        // listing but is outdated by its turn is requested and counted as expected too
+        if( m_mode == Mode::InstallUpdates )
         {
-            continue;
+            if( !installedMapOutdated( localPath, catalogSha ) ) continue;
+            if( !counted ) ++m_expectedCount;
         }
         startDownloadUrl( nextUrl );
         return;
@@ -372,26 +378,44 @@ bool FocusPixelMapManager::installedMapOutdated( const QString &path, const QByt
     return hash.result().toHex() != catalogSha;
 }
 
-QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths,
-                                                          QList<QByteArray> *catalogShas ) const
+QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &files ) const
 {
     QList<QUrl> urls;
-    if( localPaths ) localPaths->clear();
-    if( catalogShas ) catalogShas->clear();
     for( const QJsonValue &entry : files )
     {
         const QJsonObject obj = entry.toObject();
-        const QString fileName = obj.value( "name" ).toString();
-        const QByteArray shaJson = obj.value( "sha" ).toString().toUtf8();
-        const QString path = QString( "%1/%2" ).arg( baseDir(), fileName );
-        if( installedMapOutdated( path, shaJson ) )
+        const QString path = QString( "%1/%2" ).arg( baseDir(), obj.value( "name" ).toString() );
+        if( installedMapOutdated( path, obj.value( "sha" ).toString().toUtf8() ) )
         {
             urls.append( QUrl( obj.value( "download_url" ).toString() ) );
-            if( localPaths ) localPaths->append( path );
-            if( catalogShas ) catalogShas->append( shaJson );
         }
     }
     return urls;
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A3): every catalog entry in catalog order, each with the
+// installed map it would replace, its catalog blob id and whether it is outdated now; returns how many are outdated now
+// (the expected count, raised at a turn that finds a map outdated only by then).
+int FocusPixelMapManager::queueInstalledMapUpdates( const QJsonArray &files )
+{
+    m_pendingUrls.clear();
+    m_pendingLocalPaths.clear();
+    m_pendingShas.clear();
+    m_pendingCounted.clear();
+    int outdatedNow = 0;
+    for( const QJsonValue &entry : files )
+    {
+        const QJsonObject obj = entry.toObject();
+        const QString path = QString( "%1/%2" ).arg( baseDir(), obj.value( "name" ).toString() );
+        const QByteArray shaJson = obj.value( "sha" ).toString().toUtf8();
+        const bool outdated = installedMapOutdated( path, shaJson );
+        if( outdated ) ++outdatedNow;
+        m_pendingUrls.append( QUrl( obj.value( "download_url" ).toString() ) );
+        m_pendingLocalPaths.append( path );
+        m_pendingShas.append( shaJson );
+        m_pendingCounted.append( outdated );
+    }
+    return outdatedNow;
 }
 
 QJsonArray FocusPixelMapManager::parseMapList( bool *ok ) const

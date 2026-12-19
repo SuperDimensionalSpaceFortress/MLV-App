@@ -2820,6 +2820,9 @@ private:
     void retireFpmRequest( void );
     bool fpmClipHeld( void );
     void scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial );
+    void runFpmReopen( int row, quint64 requestSerial );
+    bool fpmRequestPending( void ) const;
+    bool fpmRequestBlocksExport( void );
     bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );

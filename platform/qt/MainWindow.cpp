@@ -28632,6 +28632,9 @@ void MainWindow::on_actionExport_triggered()
     //Stop playback if active
     ui->actionPlay->setChecked( false );
     applyEffectiveDualIsoPlaybackSettings();
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): the first export job's open would retire the loaded
+    // clip's open focus pixel map decision and render it without the map
+    if( fpmRequestBlocksExport() ) return;
 
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
@@ -28807,6 +28810,9 @@ void MainWindow::on_actionExport_triggered()
         //for all selected
         for( int i = 0; i < selectedClips.size(); i++ )
         {
+            // adversary d081645f A1: a never-loaded clip this preparation opened has an open focus pixel map
+            // decision; opening the next clip would retire it, so no further clip is opened
+            if( fpmRequestPending() ) break;
             bool skipFile = false;
 
             //Do nothing for hidden clips
@@ -28833,6 +28839,16 @@ void MainWindow::on_actionExport_triggered()
             //Get receipt into queue
             if( !skipFile && !addClipToExportQueue( row, fileName ) ) refusedClips.append( GET_CLIP( row )->getName() );
         }
+    }
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): a clip the preparation opened has an open focus pixel
+    // map decision; exporting now would retire it and render the clip without the map, so nothing is queued or started
+    if( fpmRequestBlocksExport() )
+    {
+        qDeleteAll( m_exportQueue );
+        m_exportQueue.clear();
+        m_exportPendingDynamicTrims.clear();
+        m_pStatusDialog->close();
+        return;
     }
     // r4 (Dot B3): a clip the queue refused is named, and an empty queue never reaches first() below.
     if( !refusedClips.isEmpty() )
@@ -28878,6 +28894,9 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         QMessageBox::information( this, tr( "Export" ), tr( "The selected clip is not loaded yet. Select it again, then export the frame." ) );
         return;
     }
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): the frame would be rendered from the clip without the
+    // focus pixel map its open decision may still install
+    if( fpmRequestBlocksExport() ) return;
     SingleFrameExportDialog *exportDialog = new SingleFrameExportDialog( this,
                                                                          m_pMlvObject,
                                                                          ACTIVE_RECEIPT->fileName(),
@@ -46522,7 +46541,7 @@ void MainWindow::focusPixelCheckAndInstallation()
                     // a batch export, any modal dialog, a Look Assist analysis) the deferred reopen waits for it
                     const bool clipHeld = fpmClipHeld();
                     if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );
-                    else showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
+                    else runFpmReopen( SESSION_ACTIVE_CLIP_ROW, requestSerial );
                 }
             }
             else if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
@@ -46588,8 +46607,35 @@ void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quin
         case DeferredClipReopen::Run:
             break;
         }
-        showFileInEditor( row );
+        runFpmReopen( row, requestSerial );
     } );
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A2): the reopen that applies a freshly installed map. A busy
+//playback-prep task can refuse it before any side effect (kClipOpenAbortedPrepBusy: the clip with the old map stays
+//loaded, the request and clip open are unchanged), and the generic retry does not run for a retained same-row clip, so
+//the request-bound reopen is scheduled again. Any other failure ends it (after a free the generic retry reopens the clip).
+void MainWindow::runFpmReopen( int row, quint64 requestSerial )
+{
+    const int openResult = showFileInEditor( row );
+    if( clipOpenAbortKeptRetainedClip( openResult ) ) scheduleFpmReopen( row, m_clipOpenGeneration, requestSerial );
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): the loaded clip's FPM decision is still open (availability
+//check or map download in flight, its question or failure message open, its progress dialog shown)
+bool MainWindow::fpmRequestPending( void ) const
+{
+    return ( m_pFpmManager && m_pFpmManager->isOperationInProgress() ) || m_pFpmPrompt || m_pFpmStatusDialog;
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): an export opens (and so retires) clips; one whose map
+//decision is still open would be rendered without the map the user is about to install, so the export waits for it
+bool MainWindow::fpmRequestBlocksExport( void )
+{
+    if( !fpmRequestPending() ) return false;
+    QMessageBox::information( this, tr( "Export" ),
+                              tr( "The focus pixel map check for the loaded clip has not finished yet. Export again once it has." ) );
+    return true;
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: a continuation still belongs to the loaded clip (no request, clip open or session

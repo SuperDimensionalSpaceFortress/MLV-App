@@ -77,8 +77,8 @@ private:
     QString baseDir( void ) const;
     QString getMapName( mlvObject_t *pMlvObject ) const;
     void advanceDownloadQueue( void );
-    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files, QStringList *localPaths = nullptr,
-                                        QList<QByteArray> *catalogShas = nullptr ) const;
+    QList<QUrl> collectOutdatedMapUrls( const QJsonArray &files ) const;
+    int queueInstalledMapUpdates( const QJsonArray &files );
     static bool installedMapOutdated( const QString &path, const QByteArray &catalogSha );
 
     DownloadManager *manager;
@@ -93,9 +93,11 @@ private:
     QString m_targetExactName;
     QString m_targetCameraPrefix;
     QList<QUrl> m_pendingUrls;
-    // InstallUpdates only: the installed map each pending URL replaces (one per URL, same order)
+    // InstallUpdates only (one per URL, same order): the installed map each pending URL replaces, its catalog blob id and
+    // whether it was outdated at listing (already in m_expectedCount)
     QStringList m_pendingLocalPaths;
     QList<QByteArray> m_pendingShas;
+    QList<bool> m_pendingCounted;
     int m_expectedCount = 0;
     int m_installedCount = 0;
 };
