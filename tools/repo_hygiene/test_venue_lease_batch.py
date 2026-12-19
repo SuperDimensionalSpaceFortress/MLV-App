@@ -4375,6 +4375,172 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                            "endedUtc": "2026-12-15T07:06:00.0000000Z", "heldSec": 301, "jobsRun": 1})
         self.assertEqual(self._r6_classes({"idle": idle}), {"idle": "LEASE_IDLE_ENDED"})
 
+    # ---------------------------------------------------------------- r14: adversary-54846d56.json (pass 27) A1, A2
+    def _r14_agent_binds_under_defaults(self, name: str, rows: dict[str, tuple[str, str]]) -> dict[str, bool]:
+        # each (value, defaults) through the agent's OWN -<name> parameter declaration, bound under en-US while the CALLER's $PSDefaultParameterValues is <defaults> (a
+        # PowerShell hashtable literal): True when the agent can run with the value, False when binding refuses it
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        lf = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)) / "rows.json"
+        lf.write_text(json.dumps({k: {"value": v[0], "defaults": v[1]} for k, v in rows.items()}), encoding="ascii")
+        script = (
+            f"{ps_parse_source(agent)}\n"
+            f"$pa = @($ast.ParamBlock.Parameters | Where-Object {{ $_.Name.VariablePath.UserPath -eq '{name}' }})\n"
+            "if ($pa.Count -ne 1) { throw 'no such agent parameter' }\n"
+            "$f = [scriptblock]::Create('param(' + $pa[0].Extent.Text + ') $true')\n"
+            f"$rows = [IO.File]::ReadAllText('{psq(lf)}') | ConvertFrom-Json; $out = [ordered]@{{}}\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::new('en-US')\n"
+            "foreach ($p in $rows.PSObject.Properties) {\n"
+            "  $d = & ([scriptblock]::Create([string]$p.Value.defaults))\n"
+            f"  $sp = @{{ '{name}' = [string]$p.Value.value }}; $ok = $true\n"
+            "  $global:PSDefaultParameterValues = $d\n"
+            "  try { $null = & $f @sp } catch { $ok = $false }\n"
+            "  $global:PSDefaultParameterValues = @{}\n"
+            "  $out[$p.Name] = $ok }\n"
+            "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::InvariantCulture\n"
+            "$out | ConvertTo-Json -Compress\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=300)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        got = json.loads(out.stdout)
+        self.assertEqual(sorted(got), sorted(rows), out.stderr)
+        return got
+
+    R14_CALLER_DEFAULTS = {
+        "none": "@{}",
+        "skip": "@{ 'Select-Object:Skip' = 1000 }",
+        "first0": "@{ 'Select-Object:First' = 0 }",
+        "last0": "@{ 'Select-Object:Last' = 0 }",
+        "where_input": "@{ 'Where-Object:InputObject' = 'zzz' }",
+        "any_skip": "@{ '*:Skip' = 1000 }",
+    }
+
+    def test_foreign_job_admit_r14_adv27_a1_a_callers_parameter_defaults_never_reach_the_stage_validator(self) -> None:
+        # adversary-54846d56.json A1: the agent's -GateStageJobPattern validator runs at BINDING, before the script empties $PSDefaultParameterValues, so a caller's
+        # 'Select-Object:Skip' = 1000 emptied the near-miss corpus ($near | Select-Object -Unique) and the agent bound '^attr3-stage-fixture-Tiny_dual_iso-<sha12>\z', a
+        # pattern its validator refuses with no defaults. Each receipt then published a pattern the reader's replay (its own defaults empty) refuses, so the genuine
+        # other-job line was discarded. The validator calls no cmdlet now, so no caller default reaches it. Controls: the default and a narrowed pattern bind under each.
+        tok = "0123456789ab"
+        _exempt, stage = agent_default_patterns()
+        rows: dict[str, tuple[str, str]] = {}
+        for d, lit in self.R14_CALLER_DEFAULTS.items():
+            rows[f"a1_{d}_tiny"] = (f"^attr3-stage-fixture-Tiny_dual_iso-{tok}\\z", lit)
+            rows[f"a1_{d}_huge"] = (f"^attr3-stage-fixture-(tiny|huge)_dual_iso-{tok}\\z", lit)
+            rows[f"ok_{d}_default"] = (stage, lit)
+            rows[f"ok_{d}_narrowed"] = (f"^attr3-stage-fixture-tiny_dual_iso-{tok}\\z", lit)
+        got = self._r14_agent_binds_under_defaults("GateStageJobPattern", rows)
+        self.assertEqual(got, {k: k.startswith("ok_") for k in rows})
+
+    def test_foreign_job_admit_r14_adv27_a1_sibling_a_callers_parameter_defaults_never_reach_the_long_label_validator(self) -> None:
+        # A1's class, the sibling ValidateScript on -GateLongJobPattern: its probes ran through Where-Object, so a caller's 'Where-Object:InputObject' default bound '.'
+        # (every id long: the short label unreachable) and 'stage' (build and soak lose the long label). Refused under every caller default now; the default binds.
+        rows: dict[str, tuple[str, str]] = {}
+        for d, lit in self.R14_CALLER_DEFAULTS.items():
+            rows[f"a1_{d}_every"] = (".", lit)
+            rows[f"a1_{d}_narrowed"] = ("stage", lit)
+            rows[f"ok_{d}_default"] = ("(^|[-_.])(stage|build|soak)([-_.]|$)", lit)
+            rows[f"ok_{d}_widened"] = ("(^|[-_.])(stage|build|soak|bench)([-_.]|$)", lit)
+        got = self._r14_agent_binds_under_defaults("GateLongJobPattern", rows)
+        self.assertEqual(got, {k: k.startswith("ok_") for k in rows})
+
+    def test_foreign_job_admit_r14_adv27_a1_no_agent_binding_validator_calls_a_command(self) -> None:
+        # the class, pinned on the agent's text: a ValidateScript runs before the script body empties $PSDefaultParameterValues, so none of them calls a command by name
+        # (a cmdlet or a function: either takes the caller's defaults). The reader's copy of the stage validator is the agent's verbatim (the r12 pin), so it holds there too.
+        agent = DV.parent / "bachelor" / "ultra-magnus-agent.ps1"
+        script = (
+            f"{ps_parse_source(agent)}\n"
+            "$n = 0; $calls = @(foreach ($p in $ast.ParamBlock.Parameters) { foreach ($a in $p.Attributes) { if ($a.TypeName.Name -ceq 'ValidateScript') { $n++\n"
+            "  foreach ($c in $a.PositionalArguments[0].ScriptBlock.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] }, $true)) {\n"
+            "    $cn = $c.GetCommandName(); if ($cn) { $p.Name.VariablePath.UserPath + ':' + $cn } } } } })\n"
+            "ConvertTo-Json -Compress -InputObject ([ordered]@{ validators = $n; calls = $calls })\n"
+        )
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout), {"validators": 4, "calls": []})
+
+    def test_foreign_job_admit_r14_adv27_a2_a_contradictory_line_never_hides_the_genuine_one(self) -> None:
+        # adversary-54846d56.json A2: the agent publishes slot and held from ONE active object (ConvertFrom-QuietLeaseActiveLine refuses a held= slot that is not slot=),
+        # and Stop-QuietLease answers releaseRc "not-needed" only when the wrapper had ALREADY exited, so its wrapperRc is then that exit code, never "still-running". A
+        # line slot=1 held=0:123, or not-needed beside still-running, is no writer's line; it typed FOREIGN_JOB_IN_LEASE ahead of the genuine closed line (first usable
+        # line wins), and the slot variant also shortened the lease. Refused now, so the genuine line after it answers. Control: a consistent first line still answers.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        close = f"job=lease-batch-close-20261218T070500Z-lb{tok}"
+        genuine_legacy = ln("closed", close, legacy=True, slot=1, held="1:123")
+        genuine = ln("closed", close, slot=1, held="1:123")
+        files = {
+            "a2_input_slot": [ln("other-job", "job=render-fresh", legacy=True, slot=1, held="0:123"), genuine_legacy],
+            "a2_input_rc": [ln("other-job", "job=render-fresh", legacy=True, slot=1, held="1:123", releaseRc="not-needed", wrapperRc="still-running"), genuine_legacy],
+            "a2_input_slot_published": [ln("other-job", "job=render-fresh", slot=1, held="0:123"), genuine],
+            "a2_input_rc_published": [ln("other-job", "job=render-fresh", slot=1, held="1:123", releaseRc="not-needed", wrapperRc="still-running"), genuine],
+            "ok_a2_consistent_first": [ln("other-job", "job=render-fresh", legacy=True, slot=1, held="1:123"), genuine_legacy],
+        }
+        self.assertEqual(self._r12_scan_classes(files), {k: ("FOREIGN_JOB_IN_LEASE" if k.startswith("ok_") else "LEASE_AGENT_ENDED") for k in files})
+
+    def test_foreign_job_admit_r14_adv27_a2_every_reason_refuses_stop_fields_the_writer_cannot_pair(self) -> None:
+        # A2's class: the check is general, before the reason dispatch (siblings 2307-2380: closed, mode-*, close-queued, lease-ended, demoted, remaining-short,
+        # job-stopped-*, superseded, job-not-completed, agent-exit). held is "<slot>:<owner pid>" as heavy-slot.py printed it (digits, each an Int32, the slot part equal in
+        # value to slot, the agent's [int]); both come from one active object, so both are null or neither. releaseRc and wrapperRc both come from one Stop-QuietLease
+        # result (both null, or both strings), and "not-needed" carries the exited wrapper's Int32 exit code text.
+        tok = "0123456789ab"
+        ln = self._r6_line
+        stop = "the agent is stopping"
+        oj = ("other-job", "job=render-fresh")
+        rows = {
+            "a2_agent_exit_slot_mismatch": (ln("agent-exit", stop, slot=2, held="1:5"), None),
+            "a2_demoted_slot_mismatch": (ln("demoted", "131s between successful renews > 120s", slot=1, held="2:5"), None),
+            "a2_closed_slot_mismatch": (ln("closed", f"job=lease-batch-close-20261218T070500Z-lb{tok}", slot=1, held="2:5"), None),
+            "a2_superseded_rc": (ln("superseded", f"job=leg-lb{tok} took a fresh lease", releaseRc="not-needed", wrapperRc="still-running"), None),
+            "a2_slot_without_held": (ln(*oj, slot=1), None),
+            "a2_held_without_slot": (ln(*oj, held="1:5"), None),
+            "a2_slot_null_held": (ln(*oj, slot=None, held="1:5"), None),
+            "a2_held_null_slot": (ln(*oj, slot=1, held=None), None),
+            "a2_held_not_a_pair": (ln(*oj, slot=1, held="1-5"), None),
+            "a2_held_signed": (ln(*oj, slot=1, held="+1:5"), None),
+            "a2_held_pid_overflow": (ln(*oj, slot=1, held="1:2147483648"), None),
+            "a2_held_slot_overflow": (ln(*oj, slot=1, held="4294967297:5"), None),
+            "a2_held_array": (ln(*oj, slot=1, held=["1:5"]), None),
+            "a2_slot_string": (ln(*oj, slot="1", held="1:5"), None),
+            "a2_slot_fraction": (ln(*oj, slot=1.0, held="1:5"), None),
+            "a2_slot_negative": (ln(*oj, slot=-1, held="1:5"), None),
+            "a2_rc_not_needed_still_running": (ln(*oj, releaseRc="not-needed", wrapperRc="still-running"), None),
+            "a2_rc_not_needed_no_wrapper": (ln(*oj, releaseRc="not-needed", wrapperRc=None), None),
+            "a2_rc_not_needed_padded": (ln(*oj, releaseRc="not-needed", wrapperRc="000"), None),
+            "a2_rc_release_without_wrapper": (ln(*oj, releaseRc="0", wrapperRc=None), None),
+            "a2_rc_wrapper_without_release": (ln(*oj, releaseRc=None, wrapperRc="0"), None),
+            "ok_a2_slot_held": (ln(*oj, slot=1, held="1:5"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_slot_held_padded": (ln(*oj, slot=1, held="01:5"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_slot_held_null": (ln(*oj, slot=None, held=None), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_agent_exit_slot": (ln("agent-exit", stop, slot=3, held="3:9"), "LEASE_AGENT_ENDED"),
+            "ok_a2_not_needed_exit_code": (ln(*oj, releaseRc="not-needed", wrapperRc="-1"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_release_still_running": (ln(*oj, releaseRc="0", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_release_not_done": (ln(*oj, releaseRc="not-done (timeout)", wrapperRc="still-running"), "FOREIGN_JOB_IN_LEASE"),
+            "ok_a2_no_stop": (ln(*oj, releaseRc=None, wrapperRc=None), "FOREIGN_JOB_IN_LEASE"),
+        }
+        self.assertEqual(self._r6_classes({k: v[0] for k, v in rows.items()}), {k: v[1] for k, v in rows.items()})
+
+    def test_foreign_job_admit_r14_adv27_a2_the_slot_held_rule_matches_an_exact_oracle(self) -> None:
+        # differential (FIX-ROUND-CLASS-SWEEP-1 item 4: A2 reads two numbers from text): generated slot / held pairs against a Python oracle of the writer
+        # (ConvertFrom-QuietLeaseActiveLine: held "<d+>:<d+>", each part an Int32 in value, leading zeros kept; slot the [int] of the first part)
+        import random
+        rnd = random.Random(27)
+        def oracle(slot: object, held: object) -> bool:
+            if slot is None and held is None:
+                return True
+            if not isinstance(slot, int) or isinstance(slot, bool) or not isinstance(held, str):
+                return False
+            m = re.fullmatch(r"([0-9]+):([0-9]+)", held)
+            return bool(m) and int(m.group(1)) <= 2 ** 31 - 1 and int(m.group(2)) <= 2 ** 31 - 1 and int(m.group(1)) == slot
+        parts = ["0", "1", "2", "7", "01", "007", "10", "2147483647", "2147483648", "99999999999", "-1", "+1", "1 ", "", "a", "1.0"]
+        cases: dict[str, tuple[object, object]] = {}
+        for i in range(60):
+            s = rnd.choice([0, 1, 2, 7, 10, 2147483647, -1, None, "1"])
+            h = rnd.choice([None, f"{rnd.choice(parts)}:{rnd.choice(parts)}", rnd.choice(parts)])
+            cases[f"c{i:02d}"] = (s, h)
+        rows = {k: ln for k, ln in ((k, self._r6_line("other-job", "job=render-fresh", slot=v[0], held=v[1])) for k, v in cases.items())}
+        got = self._r6_classes(rows)
+        want = {k: ("FOREIGN_JOB_IN_LEASE" if oracle(*v) else None) for k, v in cases.items()}
+        self.assertEqual(got, want, cases)
+
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
         # on the corrected clock (07:10 for a return at 07:05:01). The worker's wall clock is replaced (in its own script text) by one that steps back 5 minutes in the
