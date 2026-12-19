@@ -5986,7 +5986,10 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             got = json.loads(self.run_probe(script, "attr3-r19p1-a1p-"))
         self.assertEqual(got, {"text": "Get-Date\n", "write": "refused", "rename": "refused", "after": "written"})
         text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-        self.assertIn("$verdict | ConvertTo-Json -Depth 6\nClose-ScannedInputs\n", text)
+        # r20 pass 2 A2: the holds are released in the finally that closes the scan, after the verdict and on every path without one
+        # (test_r20b_a2).
+        self.assertIn("$verdict | ConvertTo-Json -Depth 6\n} finally {\n", text)
+        self.assertRegex(text, r"\} finally \{\n(?:    #[^\n]*\n)*    Close-ScannedInputs\n\}\n")
         # r19 pass 2 A1: the module keeps Read-ModuleFile's own handle (no gap between the read and the hold).
         self.assertIn("Register-HeldInput $physical $moduleFile.held $moduleFile.bytes $moduleFile.bytesSha256\n", text)
 

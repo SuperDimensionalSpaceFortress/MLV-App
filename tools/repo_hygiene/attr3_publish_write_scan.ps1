@@ -263,6 +263,8 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # r11 (sol r10 pass 11 A11, pass 12 A5, A6): aliasWork also counts each name an alias resolution dequeues;
                                # literalWork: AST nodes a literal-only test or a literal text summary visits.
                                literalWork = 0L
+                               # r20 (adversary pass 2 A1): arguments and format items Get-FormatLengthBound reads.
+                               formatBoundWork = 0L
                                # r11 pass 13 A4: assignments a [scriptblock]-typed store check reads.
                                typedStoreWork = 0L
                                # r12 (sol r11 pass 13 A3): sibling entries read to find a node's position among its siblings.
@@ -3956,10 +3958,16 @@ function Get-FormatLengthBound([string]$Format, $Arguments) {
     if ($Format -match '(?![0-9])\p{Nd}') { return [long]::MaxValue }
     try {
         $bound = [long]$Format.Length
+        # r20 (adversary pass 2 A1): the argument list is read ONCE. `@($Arguments)` in the loop copied the whole list twice per format
+        # item, so n items over n arguments moved 2n^2 elements, uncounted; formatBoundWork counts each argument and each item read.
+        $argumentList = [object[]]@($Arguments)
+        $counted = $null -ne $script:scanCost -and $script:scanCost.Contains('formatBoundWork')
+        if ($counted) { $script:scanCost.formatBoundWork += $argumentList.Count }
         foreach ($m in [regex]::Matches($Format, '\{([0-9]+)\s*(?:,\s*(-?[0-9]+)\s*)?(?::([^}]*))?\}')) {
+            if ($counted) { $script:scanCost.formatBoundWork++ }
             $index = 0
-            if (-not [int]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$index) -or $index -ge @($Arguments).Count) { continue }
-            $argument = @($Arguments)[$index]
+            if (-not [int]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::None, [cultureinfo]::InvariantCulture, [ref]$index) -or $index -ge $argumentList.Count) { continue }
+            $argument = $argumentList[$index]
             $width = [long]([string]$argument.value).Length
             if ($m.Groups[3].Success) {
                 foreach ($digits in [regex]::Matches($m.Groups[3].Value, '[0-9]+')) {
@@ -5580,6 +5588,11 @@ function Register-CallPathBinding([string]$Spelling, $Physical) {
     elseif (-not [string]::Equals($first, [string]$Physical, [StringComparison]::Ordinal)) { throw "the -ModulePath '$Spelling' opened '$first' and then '$Physical' during the scan, so the call's module is not one file" }
 }
 
+# r20 (adversary pass 2 A2): every hold is taken from here on (the module reads below, then each generator, template and splice
+# source), and every one is released when the scan ends, with its verdict or without one: a missing template, an unreadable input or a
+# failed end check threw past the one Close-ScannedInputs after the verdict, and a caller that dot-sourced the scan and caught the error
+# kept the earlier modules locked against writers. The finally at the end of the file closes them on every path.
+try {
 foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
     # r10 (sol r9 pass 10 A1): a module is the FILE: a second spelling of one already read (A.psm1 and a.psm1 on a case-insensitive
@@ -6228,4 +6241,7 @@ Assert-ModuleBytesUnchanged $modulePhysicalPaths
 $verdict = [ordered]@{ templates = @($scanned); violations = @($violations); spliced = @($spliced); splicedViolations = @($splicedViolations) }
 if ($CostCounters) { $verdict.costCounters = $script:scanCost }
 $verdict | ConvertTo-Json -Depth 6
-Close-ScannedInputs
+} finally {
+    # r20 (adversary pass 2 A2): with or without a verdict (the try opens before the module reads).
+    Close-ScannedInputs
+}
