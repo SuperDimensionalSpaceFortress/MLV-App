@@ -138,7 +138,7 @@ elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != H
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
     $budgetMs = 600000
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $deadlineTicks = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Round($budgetMs * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
     $full = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)).TrimEnd('\', '/')
     if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
         Add-Type -TypeDefinition @"
@@ -181,11 +181,11 @@ public static class MLVBuildReleaseFinalPath {
             return s;
         } finally { CloseHandle(h); }
     }
-    private static T RunBoundedIo<T>(int timeoutMs, out bool timedOut, Func<Func<bool>, T> work) where T : class {
+    private static T RunBoundedIo<T>(long deadlineTicks, out bool timedOut, Func<Func<bool>, T> work) where T : class {
         timedOut = false;
-        int waitMs = Math.Max(1, timeoutMs);
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        if (sw.ElapsedMilliseconds >= waitMs) { timedOut = true; return null; }
+        long remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+        if (remTicks <= 0) { timedOut = true; return null; }
+        int waitMs = (int)Math.Max(1L, Math.Min((long)int.MaxValue, (remTicks * 1000L + System.Diagnostics.Stopwatch.Frequency - 1L) / System.Diagnostics.Stopwatch.Frequency));
         int state = 0; // 0=running, 1=worker_committed, 2=caller_timed_out
         T result = null;
         Exception error = null;
@@ -201,11 +201,11 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 threadHandle = dup;
                 handleReady.Set();
-                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || sw.ElapsedMilliseconds >= waitMs;
+                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks;
                 if (!expired()) {
                     T r = work(expired);
                     result = r;
-                    if (sw.ElapsedMilliseconds >= waitMs || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
+                    if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks || System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
                         result = null;
                         var disp = r as IDisposable;
                         if (disp != null) { try { disp.Dispose(); } catch {} }
@@ -234,35 +234,47 @@ public static class MLVBuildReleaseFinalPath {
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         return result;
     }
-    public static string[] PrepareLockTarget(string rawFull, int timeoutMs, out bool timedOut) {
-        return RunBoundedIo(timeoutMs, out timedOut, expired => {
+    public static string[] PrepareLockTarget(string rawFull, long deadlineTicks, out bool timedOut) {
+        return RunBoundedIo(deadlineTicks, out timedOut, expired => {
             if (expired()) return null;
             var suffix = new List<string>();
             string cur = rawFull;
-            while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
+            while (!string.IsNullOrEmpty(cur)) {
+                if (expired()) return null;
+                if (Directory.Exists(cur)) break;
+                if (expired()) return null;
+                if (File.Exists(cur)) break;
                 if (expired()) return null;
                 string parent = Path.GetDirectoryName(cur);
                 if (string.IsNullOrEmpty(parent) || parent == cur) break;
                 suffix.Insert(0, Path.GetFileName(cur));
                 cur = parent;
             }
-            if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
+            if (!string.IsNullOrEmpty(cur)) {
                 if (expired()) return null;
-                string fin = Resolve(cur);
-                if (!string.IsNullOrEmpty(fin)) {
-                    cur = fin.TrimEnd('\\', '/');
-                } else {
-                    string root = Path.GetPathRoot(cur);
-                    string rel = cur.Substring(root.Length);
-                    string resolved = root;
-                    foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
-                        if (expired()) return null;
-                        string cand = Path.Combine(resolved, seg);
-                        var info = new DirectoryInfo(cand);
-                        var target = info.ResolveLinkTarget(true);
-                        resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                bool exists = Directory.Exists(cur);
+                if (!exists) {
+                    if (expired()) return null;
+                    exists = File.Exists(cur);
+                }
+                if (exists) {
+                    if (expired()) return null;
+                    string fin = Resolve(cur);
+                    if (!string.IsNullOrEmpty(fin)) {
+                        cur = fin.TrimEnd('\\', '/');
+                    } else {
+                        string root = Path.GetPathRoot(cur);
+                        string rel = cur.Substring(root.Length);
+                        string resolved = root;
+                        foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                            if (expired()) return null;
+                            string cand = Path.Combine(resolved, seg);
+                            var info = new DirectoryInfo(cand);
+                            var target = info.ResolveLinkTarget(true);
+                            resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                        }
+                        cur = resolved;
                     }
-                    cur = resolved;
                 }
             }
             foreach (string part in suffix) cur = Path.Combine(cur, part);
@@ -281,8 +293,8 @@ public static class MLVBuildReleaseFinalPath {
             return new[] { lockPath, destHash };
         });
     }
-    public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
-        return RunBoundedIo(timeoutMs, out timedOut, expired => {
+    public static FileStream TryOpenLockFile(string path, long deadlineTicks, out bool timedOut) {
+        return RunBoundedIo(deadlineTicks, out timedOut, expired => {
             if (expired()) return null;
             return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         });
@@ -294,39 +306,37 @@ public static class MLVBuildReleaseFinalPath {
     $lockStream = $null
     $held = $false
     $prepTimedOut = $false
-    $remPrep = [int]($budgetMs - $sw.ElapsedMilliseconds)
-    if ($remPrep -le 0) {
+    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
         return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
     }
-    $prep = [MLVBuildReleaseFinalPath]::PrepareLockTarget($full, $remPrep, [ref]$prepTimedOut)
-    if ($prepTimedOut -or $null -eq $prep -or ($sw.ElapsedMilliseconds -ge $budgetMs)) {
+    $prep = [MLVBuildReleaseFinalPath]::PrepareLockTarget($full, $deadlineTicks, [ref]$prepTimedOut)
+    if ($prepTimedOut -or $null -eq $prep -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
         return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
     }
     $lockPath = $prep[0]
     $destHash = $prep[1]
     while ($true) {
-        $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
-        if ($remMs -le 0) { break }
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) { break }
         $timedOut = $false
         $candidate = $null
         try {
-            $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $remMs, [ref]$timedOut)
+            $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
         } catch [System.Management.Automation.MethodInvocationException] {
             if ($_.Exception.InnerException -is [IO.IOException]) {
-                $remAfter = [int]($budgetMs - $sw.ElapsedMilliseconds)
+                $remAfter = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
                 if ($remAfter -le 0) { break }
                 Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
                 continue
             }
             throw $_.Exception.InnerException
         } catch [IO.IOException] {
-            $remAfter = [int]($budgetMs - $sw.ElapsedMilliseconds)
+            $remAfter = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
             if ($remAfter -le 0) { break }
             Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
             continue
         }
         if ($timedOut -or $null -eq $candidate) { break }
-        if ($sw.ElapsedMilliseconds -ge $budgetMs) {
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
             try { $candidate.Dispose() } catch {}
             break
         }
@@ -337,16 +347,16 @@ public static class MLVBuildReleaseFinalPath {
     if ($held) {
         try {
             $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
-            $remMs = [int]($budgetMs - $sw.ElapsedMilliseconds)
+            $remMs = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
             if ($remMs -le 0) {
                 $held = $false
             } else {
                 try {
-                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ($sw.ElapsedMilliseconds -ge $budgetMs)) {
+                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
                         $held = $false
                     }
                 } catch [System.Threading.AbandonedMutexException] {
-                    if ($sw.ElapsedMilliseconds -ge $budgetMs) {
+                    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                         try { $mutex.ReleaseMutex() } catch {}
                         $held = $false
                     }
@@ -354,11 +364,11 @@ public static class MLVBuildReleaseFinalPath {
             }
         } catch [System.UnauthorizedAccessException] {
             $mutex = $null
-            if ($sw.ElapsedMilliseconds -ge $budgetMs) {
+            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                 $held = $false
             }
         }
-        if ($held -and ($sw.ElapsedMilliseconds -ge $budgetMs)) {
+        if ($held -and ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
             if ($null -ne $mutex) {
                 try { $mutex.ReleaseMutex() } catch {}
             }

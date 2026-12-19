@@ -2015,3 +2015,16 @@ Add-Content "$PSScriptRoot/calls" $Id
                  mock.patch.object(sys, 'argv', ['gpu_fixture.py', '--exe', str(fake_exe_dir / 'MLVApp.exe'), '--source', SHA, '--out', str(root / 'fx_out'), '--clip', str(clip_path)]):
                 with self.assertRaisesRegex(ValueError, 'projected disk floor'):
                     gpu_fixture.main()
+
+            # sol r68 Blocker 2: negative measuredRows must refuse as invalid baseline (never authorize retry)
+            neg_dir = root / 'neg_measured_rows'
+            neg_dir.mkdir()
+            (neg_dir / 'result.json').write_text(json.dumps(dict(
+                source=SHA, host='ultra-magnus', attempt=1, cases=['preview'],
+                status='measured', running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+            (neg_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                measuredRows=-1, chains=[dict(terminationConfirmed=True)])), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                gate.assess(dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), neg_dir)

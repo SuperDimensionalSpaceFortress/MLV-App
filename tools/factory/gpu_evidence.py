@@ -700,7 +700,7 @@ def assess(plan, folder, read_only=False):
                 return 'reconcile', 'stale venue baseline timestamp'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
-        if 'measuredRows' in summary and not _is_strict_int(summary.get('measuredRows')):
+        if 'measuredRows' in summary and (not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
             require(False, 'invalid baseline')
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
