@@ -592,30 +592,42 @@ if (-not $planDeadlineHit) {
             if ($ids.Count -gt 0) { $legAlts.Add([pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }); eligible = ($null -ne $peD -and [bool]$peD.eligible) }) }
         }
     }
-    $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
-    # r14 (adversary pass 29 A2 on 2dc020a0, pass 28 A2 on 800dc433): the census's floor sample was taken BEFORE output path discovery and the identity pass, so a sample
-    # with 60.05 s left listed ultra-magnus's claim, the pass began with 59.8 s left, found the judged spec there and ended the chain exit 2, although every offer after the
-    # census was DEADLINE_NEAR. It is now taken HERE, the last step before the pass, and judged at now + the pass's bound + 2 s (the reserve the bound keeps): an ultra-magnus
-    # output is listed only when an offer still clears the floor when the pass answers. (A wall clock is no help: the floor is the module's one rule, judged at that instant.)
+    # r14 (adversary pass 29 A2 on 2dc020a0, pass 28 A2 on 800dc433; pass 30 A1/A2 on 09e0cd2c): the floor is judged when the identity pass ANSWERS, never by a sample
+    # before it. A sample before output path discovery and the pass (r13) listed ultra-magnus's claim with 60.05 s left and the pass, answering with 59.8 s, ended the chain
+    # exit 2 on a spec there although every offer was DEADLINE_NEAR; a sample with a margin for the pass's bound (09e0cd2c) still let a caller pause slip past it (pass 30 A2)
+    # and left an offer with 85 s at the answer NOT_CENSUSED (pass 30 A1). So: the pass lists every eligible entry's ultra-magnus outputs ($umListed), and then
+    #   - it answers OK: an offer can be made iff the floor holds at the answer ($suppPossible = $roomAtAnswer);
+    #   - it refuses (or fails) while the floor holds at the answer: an offer can still claim or write there, so the refusal stands;
+    #   - it refuses (or fails) with the floor gone at the answer: no offer can reach ultra-magnus, so the pass runs again WITHOUT the ultra-magnus outputs, and only that
+    #     pass's answer is the chain's (no offer is made: $suppPossible stays false, every offer is DEADLINE_NEAR or NOT_CENSUSED).
     # (r13: the census reads the ONE opt-out rule, $suppEnabled (r10), never a second spelling of it: with NOT_CENSUSED gating every launch, a census that judged the
     # opt-out by its own expression was a second rule the offer sites now depend on, so test_mutation_opt_out_ignored_runs_ultra_magnus_anyway went RED on 800dc433)
-    $suppPossible = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand -and
-        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $gBound) + 2.0))))
-    if ($suppPossible) { $claimFiles += Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir }
-    if ($legAlts.Count -gt 0) {
-        $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
-        foreach ($la in $legAlts) {
-            $venueAlt = [regex]::Escape([string]$Venue) + $(if ($suppPossible -and $la.eligible) { '|' + [regex]::Escape('ultra-magnus') } else { '' })
-            $sheetParts.Add('(?:' + $la.ids + ')-(?:' + $venueAlt + ')-' + $la.be)
-            $stripParts.Add('(?:' + $la.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $la.be)
+    $umListed = ($suppEnabled -and $suppAnyEligible -and $null -ne $suppRoomCommand)
+    $og = $null; $gBound = 0.0
+    foreach ($withUm in $(if ($umListed) { @($true, $false) } else { @($false) })) {
+        $passFiles = @(@($chainLogFs) + $claimFiles + $(if ($withUm) { @(Get-VenueClaimPath -Venue 'ultra-magnus' -ClaimDir $ClaimDir) } else { @() }))
+        $passDirs = @($topDirs); $passPatterns = @($topPatterns)
+        if ($legAlts.Count -gt 0) {
+            $sheetParts = [System.Collections.Generic.List[string]]::new(); $stripParts = [System.Collections.Generic.List[string]]::new()
+            foreach ($la in $legAlts) {
+                $venueAlt = [regex]::Escape([string]$Venue) + $(if ($withUm -and $la.eligible) { '|' + [regex]::Escape('ultra-magnus') } else { '' })
+                $sheetParts.Add('(?:' + $la.ids + ')-(?:' + $venueAlt + ')-' + $la.be)
+                $stripParts.Add('(?:' + $la.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $la.be)
+            }
+            $sheetAlt = $sheetParts -join '|'; $stripAlt = $stripParts -join '|'
+            $passDirs += $sheetFs
+            $passPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
         }
-        $sheetAlt = $sheetParts -join '|'; $stripAlt = $stripParts -join '|'
-        $topDirs += $sheetFs
-        $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+        $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
+        $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles $passFiles -OutputTopDirs $passDirs `
+            -OutputTopPatterns $passPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
+            -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
+        if (-not $withUm) { break }
+        $roomAtAnswer = ($null -ne $suppRoomCommand -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))
+        if ($og.state -ceq 'OK') { $suppPossible = $roomAtAnswer; break }
+        if ($og.state -ceq 'TIMEOUT' -or $roomAtAnswer) { break }   # (a timeout keeps its own handling below; with room an offer can still write there: the refusal stands)
+        Write-ChainDiag "SUPPLEMENTARY_CENSUS_FLOOR_PASSED the output census answered $($og.state) with ultra-magnus's outputs listed and under the offer's 60 s floor; no offer can reach ultra-magnus, so the census runs again without them"
     }
-    $og = Get-VenueChainOutputRefusal -SpecPaths @($guardSpecs) -OutputFiles (@($chainLogFs) + $claimFiles) -OutputTopDirs $topDirs `
-        -OutputTopPatterns $topPatterns -OutputDeepDirs (@((Join-Path $RunDir 'quiet')) + $ticketDirs) -BoundSec $gBound -NotAfterUtc $deadline `
-        -JudgedKeys @($plan | ForEach-Object { [string]$_.specIdentity }) -JudgedPaths @($plan | ForEach-Object { [string]$_.spec })   # r4 pass 7 A4: compared in the pass
     if ($og.state -ceq 'TIMEOUT') {
         if ($gBound -lt 30.0 -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { $planDeadlineHit = $true }   # the deadline's: the fall-through (exit 3), -ChainLog untouched
         else { Stop-Usage "SPEC_READ_TIMEOUT the leg specs cannot be told apart from the chain's outputs: $($og.reason); no probe or claim is taken" }

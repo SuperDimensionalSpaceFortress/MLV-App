@@ -4668,8 +4668,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         deadline (45 s ahead: the offer's own floor excludes it; 600 s: it does not) and the spec's path (ordinary, or <ClaimDir>\\ultra-magnus.claim.json). Oracle: the claim
         path is a chain output iff P and C; the offer is DEADLINE_NEAR at 45 s, RAN at 600 s iff P and C, else NOT_CENSUSED; ultra-magnus starts only on RAN."""
         p_anchor = "$suppRoom = ($null -eq $suppRoomCommand -or [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
-        c_anchor = ("-and $null -ne $suppRoomCommand -and\n        [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc "
-                    "([DateTime]::UtcNow.AddSeconds([Math]::Max(0.0, $gBound) + 2.0))))")   # (r14 pass 29 A2: the census sample, judged at the pass's answer)
+        # (r14 pass 29 A2 / pass 30 A1-A2: the census's floor is judged when the identity pass answers; C pins that answer-time sample)
+        c_anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
         spec_text = self.specs[0].read_text(encoding="utf-8")
         for i, (p, c, ahead, at_claim_path) in enumerate(itertools.product((True, False), (True, False), (45, 600), (False, True))):
             with self.subTest(plan_room=p, census_room=c, deadline_ahead=ahead, at_claim=at_claim_path):
@@ -4678,7 +4678,7 @@ $out | ConvertTo-Json -Compress -Depth 3
                 runner = self.mutated_runner(p_anchor, f"$suppRoom = ${str(p).lower()}", 1)
                 text = runner.read_text(encoding="utf-8")
                 self.assertEqual(text.count(c_anchor), 1)
-                runner.write_text(text.replace(c_anchor, f"-and $null -ne $suppRoomCommand -and\n        ${str(c).lower()})"), encoding="utf-8")
+                runner.write_text(text.replace(c_anchor, f"$roomAtAnswer = ${str(c).lower()}"), encoding="utf-8")
                 self.claims.mkdir(parents=True, exist_ok=True)
                 spec = self.claims / "ultra-magnus.claim.json" if at_claim_path else self.specs[0]
                 if at_claim_path:
@@ -4745,76 +4745,69 @@ $out | ConvertTo-Json -Compress -Depth 3
                 with self.subTest(site=name, by_name=cmd):
                     self.assertNotIn(cmd, code)
 
-    def test_r14_p29_a2_the_census_floor_holds_when_the_identity_pass_answers(self) -> None:
-        """r14 (adversary pass 29 A2 on 2dc020a0; pass 28 A2 on 800dc433): the census sampled the offer's admission floor BEFORE output path discovery and the file
-        identity pass, so a sample with 60.05 s left listed ultra-magnus's claim, the pass began with 59.8 s left, found the judged spec at that path and ended the chain
-        exit 2, although every offer after the census was DEADLINE_NEAR. The sample is now taken after the pass's bound ($gBound) is known, right before the pass, and
-        judged at now + max(0, $gBound) + 2 s: an ultra-magnus output is listed only when an offer still clears the floor when the pass answers (it is bounded by $gBound,
-        plus the 2 s reserve the bound already keeps).
-        (1) TIMING SWEEP (fake clock, never a sleep): the chain's own census expression, read from the runner and never re-typed, with its clock replaced by a fixed
-        instant, over remaining time r at the sample from -5 s to 125 s in 0.25 s steps (plus the points either side of 60, 62 and 92 s) x the pass bound g in
-        {-5, 0, 0.25, 1, 2, 10, 29.75, 30} s. Oracle (fractions.Fraction): listed == floor(r - max(0, g) - 2) >= 60, and so for every pass duration d in [0, max(0, g) + 2]
-        in 0.25 s steps a listed output has floor(r - d) >= 60 (SAFETY), and r >= 60 + max(0, g) + 2 is always listed (LIVENESS).
-        (2) The chain: the eligible spec at <ClaimDir>\\ultra-magnus.claim.json with -DeadlineUtc 80 s ahead (r < 92 at the census, so not listed: the Bachelor leg runs
-        and the offer is one final NOT_CENSUSED skip, the spec intact) and 600 s ahead (control: listed, exit 2 LEG_SPEC_IS_CHAIN_OUTPUT)."""
+    def test_r14_p29_a2_p30_the_census_judges_the_floor_when_the_identity_pass_answers(self) -> None:
+        """r14 (adversary pass 29 A2 on 2dc020a0, pass 28 A2 on 800dc433; pass 30 A1/A2 on 09e0cd2c). r13 sampled the offer's admission floor BEFORE output path
+        discovery and the identity pass: a 60.05 s sample listed ultra-magnus's claim, the pass answered with 59.8 s and ended the chain exit 2 on a spec there, although
+        every offer was DEADLINE_NEAR. 09e0cd2c judged that sample at now + the pass's bound + 2 s, which a caller pause still slipped past (pass 30 A2: a 29.5 s answer
+        with 59.5 s left, exit 2) and which left an eligible offer with 85 s at the answer NOT_CENSUSED (pass 30 A1). The floor is now judged when the pass ANSWERS: the
+        pass lists every eligible entry's ultra-magnus outputs; OK means an offer iff the floor holds then; a refusal with the floor holding stands; a refusal with the
+        floor gone runs the pass again without the ultra-magnus outputs (no offer is made).
+        (1) TIMING SWEEP (fake clock, never a sleep): the chain's own answer-time expression, read from the runner and never re-typed, with its clock replaced by a fixed
+        instant, over remaining time r from -5 s to 125 s in 0.25 s steps plus the points either side of 60 s; oracle (fractions.Fraction): floor(r) >= 60 (the run-time
+        offer's own rule). Its place: after the pass's call, before the decision, with no margin.
+        (2) The decision, the answer-time sample pinned (seam) x where the judged spec sits (ultra-magnus's claim path: a supplementary-only collision; Bachelor's claim
+        path: a collision of the chain's own): ultra-magnus's is refused iff the floor holds (otherwise the Bachelor leg runs, the offer is NOT_CENSUSED, the census says
+        why, the spec is intact); Bachelor's is always refused.
+        (3) The adversary's pass 30 A1 input on the real clock: an ordinary eligible spec with -DeadlineUtc 90 s ahead (under 09e0cd2c's 92 s margin at the census): RAN."""
+        r = subprocess.run(self.chain_args(self.case / "lane-P30-A1", [self.specs[0]], "-Backend", "cpu", "-SupplementaryHeldSec", "0", deadline_sec=90),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+        out = r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual(r.returncode, 0, out)
+        sup = chain_result(r.stdout)["supplementary"]
+        self.assertEqual([s["status"] for s in sup], ["RAN"], sup)
+        self.assertIn("ultra-magnus", [v for _, v, _ in self.starts()], out)
         chain = RUNNER.read_text(encoding="utf-8")
-        start = chain.index("    $suppPossible = ($suppEnabled")
-        expr = chain[start:chain.index("\n", chain.index("[bool](& $suppRoomCommand", start))].strip()
-        self.assertEqual(expr.count("[DateTime]::UtcNow"), 1, expr)
-        expr = expr.replace("[DateTime]::UtcNow", "$fakeNow")
-        rs = sorted(set([Fraction(k, 4) for k in range(-20, 501)] + [Fraction(n * 1000 + s, 1000) for n in (60, 62, 92) for s in (-50, -1, 0, 1, 50)]))
-        gs = [Fraction(-5), Fraction(0), Fraction(1, 4), Fraction(1), Fraction(2), Fraction(10), Fraction(119, 4), Fraction(30)]
+        anchor = "$roomAtAnswer = ($null -ne $suppRoomCommand -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc ([DateTime]::UtcNow)))"
+        self.assertEqual(chain.count(anchor), 1)
+        expr = anchor.replace("[DateTime]::UtcNow", "$fakeNow")
+        rs = sorted(set([Fraction(k, 4) for k in range(-20, 501)] + [Fraction(60 * 1000 + s, 1000) for s in (-50, -1, 0, 1, 50)]))
         lines = [f"Import-Module '{MODULE}' -Force -DisableNameChecking",
                  "$suppRoomCommand = & (Get-Module VenueChain) { ${function:Test-VenueSupplementaryRoom} }",
-                 "$suppEnabled = $true; $suppAnyEligible = $true",
                  "$deadline = [datetime]::SpecifyKind([datetime]'2026-12-18T12:00:00', 'Utc')"]
-        points = []
-        for g in gs:
-            for r in rs:
-                ticks = r * 10_000_000
-                self.assertEqual(ticks.denominator, 1)
-                points.append((r, g))
-                lines.append(f"$gBound = [double]{float(g)!r}; $fakeNow = $deadline.AddTicks({-int(ticks)}); {expr}; [string]$suppPossible")
-        got = self._pwsh_script("p29a2-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
-        self.assertEqual(len(got), len(points))
-        bad = []
-        for (r, g), listed in zip(points, got):
-            gp = max(Fraction(0), g)
-            want = (r - gp - 2).__floor__() >= 60
-            if listed != str(want):
-                bad.append(("oracle", float(r), float(g), listed))
-            if listed == "True":
-                d = Fraction(0)
-                while d <= gp + 2:
-                    if (r - d).__floor__() < 60:
-                        bad.append(("safety", float(r), float(g), float(d)))
-                        break
-                    d += Fraction(1, 4)
-            if r >= 60 + gp + 2 and listed != "True":
-                bad.append(("liveness", float(r), float(g), listed))
-        self.assertEqual(bad[:20], [], f"{len(bad)} of {len(points)} points")
-        self.assertTrue(any(v == "True" for v in got) and any(v == "False" for v in got))
-        self.assertLess(chain.index("    $gBound = Get-VenueLegSpecReadBoundSec "), start, "the census sample follows the pass bound")
-        self.assertLess(start, chain.index("    $og = Get-VenueChainOutputRefusal "), "the census sample precedes the pass")
+        for r in rs:
+            ticks = r * 10_000_000
+            self.assertEqual(ticks.denominator, 1)
+            lines.append(f"$fakeNow = $deadline.AddTicks({-int(ticks)}); {expr}; [string]$roomAtAnswer")
+        got = self._pwsh_script("p30-sweep.ps1", "\n".join(lines) + "\n", timeout=600)
+        want = [str(r.__floor__() >= 60) for r in rs]
+        self.assertEqual([(float(r), g) for r, g, w in zip(rs, got, want) if g != w], [], f"of {len(rs)} points")
+        self.assertTrue("True" in got and "False" in got)
+        loop = chain[chain.index("    foreach ($withUm in "):chain.index("    if ($og.state -ceq 'TIMEOUT') {")]
+        self.assertLess(loop.index("$og = Get-VenueChainOutputRefusal "), loop.index(anchor), "the floor is sampled after the pass answers")
+        self.assertLess(loop.index(anchor), loop.index("if ($og.state -ceq 'OK') { $suppPossible = $roomAtAnswer; break }"))
+        self.assertNotIn("AddSeconds", loop)
         spec_text = self.specs[0].read_text(encoding="utf-8")
-        for i, (ahead, listed) in enumerate(((80, False), (600, True))):
-            with self.subTest(deadline_ahead=ahead):
-                for f in (self.leg_log, self.quiet_log):
+        for i, (room, place) in enumerate(itertools.product((True, False), ("ultra-magnus", "bachelor"))):
+            with self.subTest(room_at_answer=room, spec_at_claim_of=place):
+                for f in (self.leg_log, self.quiet_log, self.claims / "ultra-magnus.claim.json", self.claims / "bachelor.claim.json"):
                     f.unlink(missing_ok=True)
+                runner = self.mutated_runner(anchor, f"$roomAtAnswer = ${str(room).lower()}", 1)
                 self.claims.mkdir(parents=True, exist_ok=True)
-                spec = self.claims / "ultra-magnus.claim.json"
+                spec = self.claims / f"{place}.claim.json"
                 spec.write_text(spec_text, encoding="utf-8")
-                args = self.chain_args(self.case / f"lane-P29A2-{i}", [spec], "-Backend", "cpu", "-SupplementaryHeldSec", "0", deadline_sec=ahead)
+                args = self.chain_args(self.case / f"lane-P30-{i}", [spec], "-Backend", "cpu", "-SupplementaryHeldSec", "0", runner=runner, deadline_sec=600)
                 r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
                 out = r.stdout[-3000:] + r.stderr[-3000:]
-                self.assertEqual("LEG_SPEC_IS_CHAIN_OUTPUT" in (r.stdout + r.stderr), listed, out)
-                self.assertEqual(spec.read_text(encoding="utf-8"), spec_text, "the judged spec at the ultra-magnus claim path was replaced or deleted")
+                refused = room or place == "bachelor"
+                self.assertEqual("LEG_SPEC_IS_CHAIN_OUTPUT" in (r.stdout + r.stderr), refused, out)
+                self.assertEqual(spec.read_text(encoding="utf-8"), spec_text, "the judged spec at a claim path was replaced or deleted")
                 spec.unlink()
-                if listed:
+                if refused:
                     self.assertEqual(r.returncode, 2, out)
                     self.assertEqual(self.starts(), [], out)
                     continue
                 self.assertEqual(r.returncode, 0, out)
+                self.assertIn("SUPPLEMENTARY_CENSUS_FLOOR_PASSED", r.stderr, out)
                 self.assertEqual([v for _, v, _ in self.starts()], ["bachelor"], out)
                 sup = chain_result(r.stdout)["supplementary"]
                 self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
