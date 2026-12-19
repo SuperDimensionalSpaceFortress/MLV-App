@@ -874,24 +874,24 @@ function ConvertFrom-VenueGateLog {
     $t = $null
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        $lines = $null; $whole = $false; $enc = $null
+        $lines = $null; $enc = $null
         if ($null -eq $t) {
-            # r11 (adversary-014fc339.json A1): the reader type is had once per call, at the first log there is, OUTSIDE the read's catch: a type that cannot be had is no
-            # read failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). A reader that cannot be built reads no log, so
-            # the call ends with a terminating error whatever the error preference.
+            # r11 (adversary-014fc339.json A1): the reader type is had once per call, at the first log there is, apart from the read: a type that cannot be had is no read
+            # failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). A reader that cannot be built reads no log, so the
+            # call ends with a terminating error whatever the error preference.
             try { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }
         }
-        try {
-            # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
-            # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
-            # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
-            # the base). A failed read has released its handle before the catch routes the error. The encoding is the one that same reader decoded the lines in, so it
-            # belongs to the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
-            # r11: $t, the reader type, was had above, outside this catch (adversary-014fc339.json A1).
-            $lines = $t::ReadAllLines($p, [ref]$enc)
-            $whole = $true
-        } catch { $PSCmdlet.WriteError($_) }
-        if (-not $whole) { continue }
+        # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
+        # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
+        # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
+        # the base). A failed read has released its handle before its error is routed. The encoding is the one that same reader decoded the lines in, so it belongs to
+        # the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
+        # r11 fix 1 (adversary-88a8d7e5.json A1): the read is a bare statement, as the base's [IO.File]::ReadAllLines was, with no catch of this reader's own, so a failed
+        # read is routed exactly as the base's: under SilentlyContinue the log is skipped and the next one read; inside a caller's try/catch it reaches that catch; under
+        # Stop it throws. (r9's catch + WriteError turned it non-terminating, so a caller's catch never saw it.) A failed read leaves $lines $null (a read file gives an
+        # array, empty for an empty file), so a log counts only once read to its end.
+        $lines = $t::ReadAllLines($p, [ref]$enc)
+        if ($null -eq $lines) { continue }
         if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
         foreach ($line in $lines) {
             $m = $rx.Match($line)

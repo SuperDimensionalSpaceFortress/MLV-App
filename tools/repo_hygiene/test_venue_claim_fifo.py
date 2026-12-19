@@ -2608,10 +2608,12 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
         # adversary-5aa8b691.json A1: that one native call is the base's ReadAllLines itself (no byte-array bound such as ReadAllBytes' Array.MaxLength), built in C#
         # so it can also hand back the encoding its reader decoded in.
         # r11 (adversary-014fc339.json A1): the reader type is had once per call, before the try and outside the read's catch; a type that cannot be had ends the call.
-        body = code[code.index("try {\n$lines = $t::ReadAllLines"):code.index("} catch { $PSCmdlet.WriteError($_) }")].splitlines()
-        self.assertEqual(body, ["try {", "$lines = $t::ReadAllLines($p, [ref]$enc)", "$whole = $true"])
-        self.assertIn("if ($null -eq $t) {\ntry { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }\n}\ntry {\n$lines = $t::ReadAllLines", code)
-        self.assertIn("} catch { $PSCmdlet.WriteError($_) }\nif (-not $whole) { continue }", code)
+        # r11 fix 1 (adversary-88a8d7e5.json A1): the read is a bare statement with no catch of the reader's own, as the base's ReadAllLines, so a failed read is routed as
+        # the base's was (a caller's try/catch sees it); a failed read leaves $lines $null and the log is skipped.
+        self.assertIn("$lines = $null; $enc = $null\nif ($null -eq $t) {\ntry { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }\n}\n"
+                      "$lines = $t::ReadAllLines($p, [ref]$enc)\nif ($null -eq $lines) { continue }\n", code)
+        self.assertNotIn("WriteError", code)
+        self.assertEqual(code.count("try {"), 1, "r11: the reader's only try is the type lookup's")
         at = mod.index("$script:GateLogReaderSource = @'")
         src = re.sub(r"\s+", " ", mod[at:mod.index("\n'@\n", at)])
         for piece in ("public static string[] ReadAllLines(string path, out System.Text.Encoding encoding)",
@@ -2643,7 +2645,7 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
             "throw \"the gate log reader type $($script:GateLogReaderTypeName) did not load\"",
             "}"])
         # a log read part way counts for nothing
-        self.assertLess(code.index("if (-not $whole) { continue }"), code.index("$m = $rx.Match($line)"))
+        self.assertLess(code.index("if ($null -eq $lines) { continue }"), code.index("$m = $rx.Match($line)"))
         self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
         for token in ("[IO.File]::", "ReadAllBytes", "MemoryStream", "ReadLine(", "while (", "ReadLines(", "ReadToEnd", "FileStream", "]::Open(", "OpenRead", "FileInfo",
                       ".Length", "$(", "GetString(", "IndexOf(", "Latin1",
@@ -2743,6 +2745,7 @@ foreach ($k in $cases.Keys) {
     if ($cases[$k][2]) { $lk = [IO.FileStream]::new($global:r10Log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $lk.Lock(8192, 1000000) }
     $bps = @(Set-PSBreakpoint -Script $Module -Line ($first..$last) -Action { $global:r10Stmts++; if (-not (& $global:r10WriteOpen $global:r10Log)) { $global:r10Held.Add([int]$_.Line) } })
     try { $ids = @(ConvertFrom-VenueGateLog -Path @($global:r10Log) -Venue bachelor -ErrorAction SilentlyContinue | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+    catch { $ids = @() }   # r11 fix 1: a failed read reaches a caller's catch, as the base's did (the locked log)
     finally { $bps | Remove-PSBreakpoint; if ($null -ne $lk) { $lk.Unlock(8192, 1000000); $lk.Dispose() } }
     $out[$k] = [ordered]@{ held = @($global:r10Held | Sort-Object -Unique); stmts = $global:r10Stmts; ids = $ids }
 }
@@ -2947,9 +2950,13 @@ $good = Join-Path $Dir 'a5-good.log'
 [IO.File]::WriteAllText($good, $rec.Replace('20261201T010203004Z', '20261204T010203004Z') + "`r`n")
 $lk = [IO.FileStream]::new($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
 $lk.Lock(8192, 1000000)
+# r11 fix 1 (adversary-88a8d7e5.json A1): routed as the base's bare ReadAllLines. Called bare (outside any try: inside a try, even one with only a finally, the base's
+# failure propagates) under SilentlyContinue, the failed log is skipped and the next one read; inside a caller's try/catch the failure reaches that catch (RED on
+# 88a8d7e5: the reader's own catch + WriteError returned the partial history instead).
+$out.a5silent = @(ConvertFrom-VenueGateLog -Path @($locked, $good) -Venue bachelor -ErrorAction SilentlyContinue | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId })
 try {
-    try { $out.a5silent = @(ConvertFrom-VenueGateLog -Path @($locked, $good) -Venue bachelor -ErrorAction SilentlyContinue | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
-    catch { $out.a5silent = 'THREW ' + $_.Exception.Message }
+    try { $out.a5trycatch = @(ConvertFrom-VenueGateLog -Path @($locked, $good) -Venue bachelor -ErrorAction SilentlyContinue | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+    catch { $out.a5trycatch = 'THREW' }
     try { [void](ConvertFrom-VenueGateLog -Path @($locked, $good) -Venue bachelor -ErrorAction Stop); $out.a5stop = 'RETURNED' } catch { $out.a5stop = 'THREW' }
 } finally { $lk.Unlock(8192, 1000000); $lk.Dispose() }
 # A3
@@ -2979,6 +2986,7 @@ $out | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii
         with self.subTest(a="A5"):
             self.assertEqual(got["a5silent"], ["venue-quiet-probe-20261204T010203004Z"], f"a log that failed part way left records in the history: {got['a5silent']}")
             self.assertEqual(got["a5stop"], "THREW")
+            self.assertEqual(got["a5trycatch"], "THREW", f"a failed read inside a caller's try/catch did not reach that catch (the base's routing): {got['a5trycatch']}")
         with self.subTest(a="A3"):
             self.assertEqual(got["a3"], ["QUIET"], got)
             self.assertEqual(self.pairs(got["a3foreign"]), [("utf-16", got["a3path"])], got)
