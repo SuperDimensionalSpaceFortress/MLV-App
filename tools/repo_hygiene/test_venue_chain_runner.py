@@ -46,6 +46,8 @@ MANIFEST = "b" * 64
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8): the chain runs the leg's own spec predicate before CHAIN_START, so a fixture spec is one Invoke-VenueLeg accepts
 # (schema, card, legId, backends, the scaleFactor every committed spec carries) -- the shape the lease batch fixtures already use.
 VALID_SPEC = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx", "backends": ["cuda", "cpu"], "scaleFactor": 1}
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: VALID_SPEC is a SPEED leg (no legType), which copies a strip and never a sheet; a sheet name is an output of a LOOK leg only
+LOOK_SPEC = {**VALID_SPEC, "legType": "look", "look": {"lookFlavor": "cinematic", "contactSheetFrames": 4}}
 SUPP_SPEC_BASE = {"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "backends": ["cpu"], "scaleFactor": 1}
 
 # r4 (adversary pass 6 A1): the job generators whose own parameter ranges the shared preflight must match, and the numeric generatorArgs members
@@ -849,15 +851,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         cases = {   # (the refused rows first: they assert that no probe ran in this case yet)
             # (r8, pass 12 A1: the leg's backend here is cuda, VALID_SPEC's first listed one, since no -Backend is passed; a cpu name is no output of this run)
             "own-sheet": ("sheet-fx-p8a4-bachelor-cuda-cinematic.png", True),
-            "own-strip": ("strip-fx-p8a4-bachelor-cuda-a669e33e-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-a669e33e-20261204121530.png", True),
+            "own-strip": ("strip-fx-p8a4-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p8a4-pre-2-bachelor-cuda-aaaaaaaa-20261204121530.png", True),
             "longer-id-sheet": ("sheet-fx-p8a4-teampart-t20-bachelor-cuda-cinematic.png", False),
-            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "longer-id-strip": ("strip-fx-p8a4-teampart-t20-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"spec-p8a4-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p8a4"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if leaf.startswith("sheet-") else VALID_SPEC), "legId": "fx-p8a4"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p8a4-{label}"
                 sheets.mkdir()
                 os.link(spec, sheets / leaf)
@@ -894,13 +896,13 @@ class VenueChainRunnerTests(unittest.TestCase):
         a legId that is not one plain leaf (a separator) is refused, since its copy would land outside the listed folder."""
         cases = {
             "underscore-sheet": ("_fx-r7a3", "sheet-_fx-r7a3-bachelor-cuda-cinematic.png"),   # (r8: cuda, the blank -Backend's first listed backend)
-            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cuda-a669e33e-20261204121530.png"),
+            "underscore-strip": ("_fx-r7a3", "strip-_fx-r7a3-bachelor-cuda-aaaaaaaa-20261204121530.png"),
             "separator": ("fx-r7a3\\sub", None),
         }
         for label, (leg_id, leaf) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"safe-r7a3-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": leg_id}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if label.endswith("-sheet") else VALID_SPEC), "legId": leg_id}), encoding="utf-8")
                 sheets = self.case / f"sheets-r7a3-{label}"
                 sheets.mkdir()
                 if leaf:
@@ -917,16 +919,16 @@ class VenueChainRunnerTests(unittest.TestCase):
         as NTFS names do)."""
         cases = {   # label: (extra args, leaf, refused) -- VALID_SPEC lists backends cuda, cpu, so a blank -Backend runs cuda
             "cpu-run-own-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", True),
-            "cpu-run-own-strip-upper": (("-Backend", "cpu"), "STRIP-FX-P12A1-BACHELOR-CPU-a669e33e-20261204121530.PNG", True),
+            "cpu-run-own-strip-upper": (("-Backend", "cpu"), "STRIP-FX-P12A1-BACHELOR-CPU-aaaaaaaa-20261204121530.PNG", True),
             "blank-run-first-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", True),
             "cpu-run-cuda-sheet": (("-Backend", "cpu"), "sheet-fx-p12a1-bachelor-cuda-cinematic.png", False),
-            "cpu-run-cuda-strip": (("-Backend", "cpu"), "strip-fx-p12a1-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "cpu-run-cuda-strip": (("-Backend", "cpu"), "strip-fx-p12a1-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
             "blank-run-second-backend-sheet": ((), "sheet-fx-p12a1-bachelor-cpu-cinematic.png", False),
         }
         for label, (extra, leaf, refused) in cases.items():
             with self.subTest(label):
                 spec = self.case / f"spec-p12a1-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-p12a1"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(LOOK_SPEC if leaf.lower().startswith("sheet-") else VALID_SPEC), "legId": "fx-p12a1"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p12a1-{label}"
                 sheets.mkdir()
                 os.link(spec, sheets / leaf)
@@ -1011,10 +1013,10 @@ class VenueChainRunnerTests(unittest.TestCase):
         sheets = repo / ".claude-state" / "dual-venue" / "sheets"
         sheets.mkdir(parents=True)
         cases = {   # label: (leaf, refused) -- -Backend cpu, so a cpu strip is this run's output
-            "own-strip": ("strip-fx-p13a3-bachelor-cpu-a669e33e-20261204121530.png", True),
-            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-a669e33e-20261204121530.png", True),
+            "own-strip": ("strip-fx-p13a3-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
+            "own-pre-strip": ("strip-fx-p13a3-pre-1-bachelor-cpu-aaaaaaaa-20261204121530.png", True),
             "look-sheet-not-copied-without-sheetcopydir": ("sheet-fx-p13a3-bachelor-cpu-cinematic.png", False),
-            "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-a669e33e-20261204121530.png", False),
+            "other-backend-strip": ("strip-fx-p13a3-bachelor-cuda-aaaaaaaa-20261204121530.png", False),
         }
         for label, (leaf, refused) in cases.items():
             with self.subTest(label):
@@ -1099,7 +1101,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spelled_sheets = leg_dir.parent.parent.parent / ".claude-state" / "dual-venue" / "sheets"
         target_sheets.mkdir()
         spelled_sheets.mkdir()
-        leaf = "strip-fx-r11b2-bachelor-cpu-a669e33e-20261204121530.png"
+        leaf = "strip-fx-r11b2-bachelor-cpu-aaaaaaaa-20261204121530.png"
         for label, folder, refused in (("beside-the-target", target_sheets, True), ("spelled-folder-the-leg-never-writes", spelled_sheets, False)):
             with self.subTest(label):
                 for d in (target_sheets, spelled_sheets):
@@ -1385,7 +1387,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         the read and before every identity read, and the wait is what is left before it."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
+        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks, clock, clockEndSec);", read)   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8: and the caller's monotonic window)
         self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
         self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1439,7 +1441,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10: the source is handed to Get-VenueNativeTypeOfSource, which compiles it under a name only it takes)
+        native = re.sub(r"//[^\n]*", "", text[text.index("Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1456,7 +1459,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'"):text.index("'@")])   # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10)
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
@@ -1466,7 +1469,8 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8: and the caller's monotonic window, ClockPast)
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\) \|\| ClockPast\(callerClock, callerEndSec\)\) \{ expired = true; return true; \}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -1573,11 +1577,11 @@ class VenueChainRunnerTests(unittest.TestCase):
         for label in ("strip-name", "directory-at-sheet-name"):
             with self.subTest(label):
                 spec = self.case / f"spec-p2a2-{label}.json"
-                spec.write_text(json.dumps({**VALID_SPEC, "legId": f"fx-p2a2-{label}"}), encoding="utf-8")
+                spec.write_text(json.dumps({**(VALID_SPEC if label == "strip-name" else LOOK_SPEC), "legId": f"fx-p2a2-{label}"}), encoding="utf-8")
                 sheets = self.case / f"sheets-p2a2-{label}"
                 sheets.mkdir()
                 if label == "strip-name":
-                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cuda-a669e33e-20261204121530.png")   # (r8: the blank -Backend runs cuda)
+                    os.link(spec, sheets / f"strip-fx-p2a2-{label}-bachelor-cuda-aaaaaaaa-20261204121530.png")   # (r8: the blank -Backend runs cuda)
                 else:
                     d = sheets / f"sheet-fx-p2a2-{label}-bachelor-cuda-cinematic.png"
                     d.mkdir()
@@ -1630,7 +1634,7 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_r1_adv3_a8_a_sheet_copy_destination_that_is_the_spec_is_refused(self) -> None:
         """r1 adversary pass 3 A8: -SheetCopyDir was left out of the identity census, so a sheet destination the look leg copies over with -Force could be the spec."""
         spec = self.case / "spec-a8.json"
-        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-a8"}), encoding="utf-8")
+        spec.write_text(json.dumps({**LOOK_SPEC, "legId": "fx-a8"}), encoding="utf-8")
         sheets = self.case / "sheets"
         sheets.mkdir()
         os.link(spec, sheets / "sheet-fx-a8-bachelor-cuda-cinematic.png")   # (r8: the blank -Backend runs cuda, VALID_SPEC's first listed backend)
@@ -1639,6 +1643,148 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, [spec], "-NoSupplementary", "-SheetCopyDir", str(sheets))
         self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_IS_CHAIN_OUTPUT", spec)
         self.assertEqual(spec.read_bytes(), before)
+
+    def test_vcsse1_a_sheet_or_strip_name_no_planned_leg_can_write_is_not_refused(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): the census took sheet-<legId>-... for EVERY planned leg and the flavor as `.+`, though Invoke-VenueLeg
+        copies the sheet only on a look leg (its own flavor) and the strip only when the leg's visual capture is requested. A spec hard-linked under a name no planned leg can
+        write is not refused (fail-closed over-refusal); the names the legs do write stay refused (test_r1_adv3_a8..., test_r2_p2_a2..., test_r6_pass8_a4...)."""
+        strip_leaf = "strip-{}-bachelor-cuda-aaaaaaaa-20261204121530.png"
+        opt_out = {**VALID_SPEC, "visualCapture": False, "visualCaptureOptOutReason": "fixture: no window captures"}
+        cases = {   # label: ([(spec dict, legId)], leaf linked to the FIRST spec)
+            "speed-leg-sheet-name": ([(VALID_SPEC, "fx-e1")], "sheet-fx-e1-bachelor-cuda-cinematic.png"),
+            "look-leg-strip-name": ([(LOOK_SPEC, "fx-e2")], strip_leaf.format("fx-e2")),
+            "opted-out-speed-leg-strip-name": ([(opt_out, "fx-e3")], strip_leaf.format("fx-e3")),
+            "look-leg-other-flavor": ([(LOOK_SPEC, "fx-e4")], "sheet-fx-e4-bachelor-cuda-classic.png"),
+            # legId taken WHOLE: the sheet of a leg fx-e5-bachelor-cuda is no name of leg fx-e5 (the old `-.+` flavor took it)
+            "look-leg-longer-id-sheet": ([(LOOK_SPEC, "fx-e5")], "sheet-fx-e5-bachelor-cuda-bachelor-cuda-cinematic.png"),
+            # two planned legs fx-e6 (look) and fx-e6-extra (speed): the sheet name of fx-e6-extra is neither's (fx-e6 does not claim it, fx-e6-extra writes no sheet)
+            "two-leg-prefix-collision": ([(LOOK_SPEC, "fx-e6"), (VALID_SPEC, "fx-e6-extra")], "sheet-fx-e6-extra-bachelor-cuda-cinematic.png"),
+        }
+        for label, (legs, leaf) in cases.items():
+            with self.subTest(label):
+                specs = []
+                for i, (base, leg_id) in enumerate(legs):
+                    spec = self.case / f"spec-vcsse1-{label}-{i}.json"
+                    spec.write_text(json.dumps({**base, "legId": leg_id}), encoding="utf-8")
+                    specs.append(spec)
+                sheets = self.case / f"sheets-vcsse1-{label}"
+                sheets.mkdir()
+                os.link(specs[0], sheets / leaf)
+                rd = self.case / f"lane-vcsse1-{label}"
+                r = self.run_chain(rd, specs, "-NoSupplementary", "-SheetCopyDir", str(sheets))
+                self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_vcsse1_the_leaf_rule_fails_closed_and_follows_the_legs_own_names(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: Get-VenueSheetStripLeafPattern on its own: an unreadable spec keeps the broad pattern (refuse, never widen), an export leg and
+        an opted-out speed leg write nothing, a legType the leg would refuse counts as able to write both, and an entry's own venues replace -Venues."""
+        def pat(entries: list, sheet: bool = True, venues: str = "@('bachelor')") -> str:
+            legs = ", ".join("[pscustomobject]@{ specText = '" + t.replace("'", "''") + "'; backend = '" + b + "'" + (f"; venues = @('{v}')" if v else "") + " }" for t, b, v in entries)
+            res = self.preflight(f"@{{ p = [string](Get-VenueSheetStripLeafPattern -Legs @({legs}) -Venues {venues}{' -SheetCopy' if sheet else ''}) }} | ConvertTo-Json -Compress")
+            return res["p"]
+        speed, look = json.dumps(VALID_SPEC), json.dumps(LOOK_SPEC)
+        self.assertEqual(pat([("not json", "", "")]), r"^(sheet|strip)-.+\.png\z")
+        self.assertEqual(pat([("not json", "", "")], sheet=False), r"^strip-.+\.png\z")
+        self.assertEqual(pat([(speed, "", ""), ("", "", "")]), r"^(sheet|strip)-.+\.png\z", "one unread entry keeps the broad pattern for the folder")
+        self.assertEqual(pat([(json.dumps({**VALID_SPEC, "legType": "export"}), "", "")]), "")
+        self.assertEqual(pat([(json.dumps({**VALID_SPEC, "visualCapture": False, "visualCaptureOptOutReason": "x"}), "", "")]), "")
+        self.assertEqual(pat([(look, "", "")], sheet=False), "", "a look leg copies no strip, and no sheet without -SheetCopyDir")
+        def hits(p: str, leaf: str) -> bool:   # (.NET \z is Python's \Z)
+            return bool(re.match(p.replace(r"\z", r"\Z"), leaf, re.I))
+        odd = pat([(json.dumps({**VALID_SPEC, "legType": ["look"]}), "cpu", "")])
+        for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"):
+            self.assertTrue(hits(odd, leaf), leaf)
+        own = pat([(speed, "cpu", "ultra-magnus")])
+        self.assertTrue(hits(own, "strip-fx-ultra-magnus-cpu-aaaaaaaa-20261204121530.png"))
+        self.assertFalse(hits(own, "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"))
+        # r1 adversary A5: a legType the leg refuses (null, another case) counts as able to write both; an opt-out with no reason (refused) still counts for the strip
+        for odd_spec in ({**VALID_SPEC, "legType": None}, {**VALID_SPEC, "legType": "Look"}):
+            p = pat([(json.dumps(odd_spec), "cpu", "")])
+            for leaf in ("sheet-fx-bachelor-cpu-any.png", "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"):
+                self.assertTrue(hits(p, leaf), (odd_spec["legType"], leaf))
+        p = pat([(json.dumps({**VALID_SPEC, "visualCapture": False}), "cpu", "")])
+        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"), p)
+        # r1 adversary pass 2 A3: the strip carries THIS leg's commit (first 8) and a real yyyyMMddHHmmss stamp; pass 2 A5: a reason with no opt-out keeps the strip names
+        res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @([pscustomobject]@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; commit = '" + "a" * 40 + "' }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
+        self.assertTrue(hits(res["p"], "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), res)
+        # (r2 adversary A2: the stamp is any text, as the host culture's calendar formats it; only another commit is no name of this leg)
+        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-00000000-20261218121530.png"), res)
+        p = pat([(json.dumps({**LOOK_SPEC, "visualCapture": True, "visualCaptureOptOutReason": "fixture"}), "cpu", "")], sheet=False)
+        self.assertTrue(hits(p, "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"), p)
+        # r1 adversary A6: a hashtable row's own venues replace -Venues too
+        res = self.preflight("@{ p = [string](Get-VenueSheetStripLeafPattern -Legs @(@{ specText = '" + speed.replace("'", "''") + "'; backend = 'cpu'; venues = @('ultra-magnus') }) -Venues @('bachelor')) } | ConvertTo-Json -Compress")
+        self.assertTrue(hits(res["p"], "strip-fx-ultra-magnus-cpu-aaaaaaaa-20261204121530.png"), res)
+        self.assertFalse(hits(res["p"], "strip-fx-bachelor-cpu-aaaaaaaa-20261204121530.png"), res)
+
+    def _vcsse1_strip_pattern(self, spec: dict) -> str:
+        legs = "[pscustomobject]@{ specText = '" + json.dumps(spec).replace("'", "''") + "'; backend = 'cpu'; commit = '" + "a" * 40 + "' }"
+        return self.preflight(f"@{{ p = [string](Get-VenueSheetStripLeafPattern -Legs @({legs}) -Venues @('bachelor')) }} | ConvertTo-Json -Compress")["p"]
+
+    def test_vcsse1_r2_a2_every_stamp_the_leg_can_format_is_in_the_census(self) -> None:
+        """The strip stamp is the leg's [DateTime]::UtcNow.ToString('yyyyMMddHHmmss') in the HOST culture (Invoke-VenueLeg.ps1). r2 adversary A2 (blocker): a Gregorian-only
+        rule missed ar-SA (Um Al-Qura) and th-TH (Buddhist) stamps, and a Hebrew-calendar host writes Hebrew letters. (1) every stamp .NET formats over 2020..2040, every
+        5 h 7 min, in seven calendars, matches; (2) differential over generated stamps (digits of any script, any date, letters): each matches exactly when the name before it
+        is this leg's (its legId, venue, backend and commit8), never another commit's or a longer legId's."""
+        import random
+        pat = self._vcsse1_strip_pattern(VALID_SPEC)
+        p = re.compile(pat.replace(r"\z", r"\Z"), re.I)
+        body = ("$rx = [regex]::new('" + pat.replace("'", "''") + "', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)\n"
+                "$cals = @(@('en-US', $null), @('ar-SA', $null), @('th-TH', $null), @('fa-IR', $null), @('he-IL', [Globalization.HebrewCalendar]::new()), "
+                "@('ja-JP', [Globalization.JapaneseCalendar]::new()), @('ar-SA', [Globalization.HijriCalendar]::new()))\n"
+                "$bad = [Collections.Generic.List[string]]::new(); $n = 0\n"
+                "foreach ($c in $cals) { $ci = [Globalization.CultureInfo]::GetCultureInfo($c[0]).Clone(); if ($c[1]) { $ci.DateTimeFormat.Calendar = $c[1] }\n"
+                "  for ($t = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $t -lt [DateTime]::new(2041, 1, 1); $t = $t.AddMinutes(307)) { $n++\n"
+                "    $s = $t.ToString('yyyyMMddHHmmss', $ci); if (-not $rx.IsMatch('strip-fx-bachelor-cpu-aaaaaaaa-' + $s + '.png')) { if ($bad.Count -lt 10) { $bad.Add(\"$($c[0]) $s\") } } } }\n"
+                "@{ n = $n; bad = @($bad) } | ConvertTo-Json -Compress")
+        got = self.preflight(body)
+        self.assertGreater(got["n"], 200000)
+        self.assertEqual(got["bad"], [], "a stamp the leg can write is missing from the census")
+
+        rng = random.Random(20261218)
+        stamps = ["20260231121530", "00000229121530", "202٦1204121530", "14490229121530", "25710229121530", "תשפד000000"]
+        for _ in range(3000):
+            stamps.append("".join(rng.choice("0123456789٠٦๑１דת'\"-ab") for _ in range(rng.randrange(1, 20))))
+        prefixes = {"strip-fx-bachelor-cpu-aaaaaaaa-": True, "strip-fx-pre-3-bachelor-cpu-aaaaaaaa-": True, "strip-fx-bachelor-cpu-bbbbbbbb-": False,
+                    "strip-fx-extra-bachelor-cpu-aaaaaaaa-": False, "strip-fx-bachelor-cuda-aaaaaaaa-": False, "strip-fx-ultra-magnus-cpu-aaaaaaaa-": False}
+        # (r2 pass 5 A1: a stamp never holds a '-', so a longer legId's tail is never read as this leg's stamp)
+        wrong = [(pre, s) for pre, own in prefixes.items() for s in stamps if bool(p.match(f"{pre}{s}.png")) != (own and "-" not in s)]
+        self.assertEqual(wrong[:20], [], f"{len(wrong)} names disagree with the oracle")
+
+    def test_vcsse1_r2_p5_a1_no_culture_writes_a_hyphen_in_the_stamp(self) -> None:
+        """r2 pass 5 A1 (introduced): with the stamp '.+', leg fx-a claimed strip-fx-a-bachelor-cpu-aaaaaaaa-bachelor-cpu-aaaaaaaa-<stamp>.png, a LONGER legId's name. The stamp
+        is '[^-]+' now: every culture .NET knows, under every optional calendar it offers, formats yyyyMMddHHmmss with no '-' (formatted here every 997 h over 2020..2044)."""
+        pat = self._vcsse1_strip_pattern(VALID_SPEC)
+        body = ("$rx = [regex]::new('" + pat.replace("'", "''") + "', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)\n"
+                "$bad = [Collections.Generic.List[string]]::new(); $n = 0\n"
+                "foreach ($c in [Globalization.CultureInfo]::GetCultures([Globalization.CultureTypes]::AllCultures)) { foreach ($cal in @($c.OptionalCalendars)) { $ci = $c.Clone()\n"
+                "  try { $ci.DateTimeFormat.Calendar = $cal } catch { continue }\n"
+                "  for ($t = [DateTime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $t -lt [DateTime]::new(2045, 1, 1); $t = $t.AddHours(997)) { $n++; $s = $t.ToString('yyyyMMddHHmmss', $ci)\n"
+                "    if ($s.Contains('-') -or -not $rx.IsMatch('strip-fx-bachelor-cpu-aaaaaaaa-' + $s + '.png')) { if ($bad.Count -lt 10) { $bad.Add(\"$($c.Name) $($cal.GetType().Name) $s\") } } } } }\n"
+                "@{ n = $n; bad = @($bad) } | ConvertTo-Json -Compress")
+        got = self.preflight(body)
+        self.assertGreater(got["n"], 50000)
+        self.assertEqual(got["bad"], [])
+        self.assertFalse(re.match(pat.replace(r"\z", r"\Z"), "strip-fx-bachelor-cpu-aaaaaaaa-bachelor-cpu-aaaaaaaa-20261218121530.png", re.I), "a longer legId's strip")
+
+    def test_vcsse1_r2_a3_a5_any_pre_n_stays_claimed_and_an_export_spec_with_a_visual_field_is_conservative(self) -> None:
+        """r2 adversary A3 (blocker): the leg copies every self-heal\\pre-<n> folder present in its artifacts share, and a reused job publication folder can hold a prior
+        run's, so pre-<n> is claimed for ANY spec (r1 adversary pass 3 A4 DISTINGUISHED). r1 pass 3 A5: an export spec carrying a visual-capture field (refused by the leg) keeps
+        the conservative names."""
+        def hits(p: str, leaf: str) -> bool:
+            return bool(p) and bool(re.match(p.replace(r"\z", r"\Z"), leaf, re.I))
+        plain = "strip-fx-bachelor-cpu-aaaaaaaa-20261218121530.png"
+        p = self._vcsse1_strip_pattern(VALID_SPEC)
+        for n in (1, 2, 7, 42):
+            self.assertTrue(hits(p, f"strip-fx-pre-{n}-bachelor-cpu-aaaaaaaa-20261218121530.png"), (n, p))
+        self.assertTrue(hits(p, plain), p)
+        p = self._vcsse1_strip_pattern({**VALID_SPEC, "legType": "export", "visualCapture": True})
+        self.assertTrue(hits(p, plain), p)
+        self.assertEqual(self._vcsse1_strip_pattern({**VALID_SPEC, "legType": "export"}), "")
+
+    def test_vcsse1_the_chain_and_the_batch_build_the_census_from_one_rule(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: one predicate (VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern) names the sheet/strip outputs for both runners."""
+        self.assertIn("Get-VenueSheetStripLeafPattern", RUNNER.read_text(encoding="utf-8"))
+        self.assertIn("Get-VenueSheetStripLeafPattern", (RUNNER.parent / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8"))
 
     def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
         """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed
@@ -2472,6 +2618,27 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.staged_sha = hashlib.sha256(staged.read_bytes()).hexdigest()
         self.empty_share = self.case / "um-share-empty"  # NOT staged
         (self.empty_share / "cache").mkdir(parents=True)
+
+    def test_vcsse1_adv_a1_an_entry_that_cannot_be_offered_names_no_ultra_magnus_strip(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r1 adversary A1 (introduced on the rewritten census call): ultra-magnus was a venue of EVERY entry's sheet/strip names once ANY
+        entry could be offered there. Entry B (no supplementary block, never offered) hard-linked under its own ultra-magnus strip name was refused; it is not B's output. The
+        offered entry A's own ultra-magnus strip name stays refused (control)."""
+        a = self.case / "vcsse1-a1-a.json"
+        a.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "fx-a", "criteria": {"acceptance": {"cpu": []}, "supplementary": {"cpu": []}}}), encoding="utf-8")
+        for label, linked, refused in (("unoffered-entry", "fx-b", False), ("offered-entry-control", "fx-a", True)):
+            with self.subTest(label):
+                b = self.case / f"vcsse1-a1-b-{label}.json"
+                b.write_text(json.dumps({**SUPP_SPEC_BASE, "legId": "fx-b", "criteria": {"acceptance": {"cpu": []}}}), encoding="utf-8")
+                sheets = self.case / f"sheets-vcsse1-a1-{label}"
+                sheets.mkdir()
+                os.link(b if linked == "fx-b" else a, sheets / f"strip-{linked}-ultra-magnus-cpu-aaaaaaaa-20261204121530.png")
+                rd = self.case / f"lane-vcsse1-a1-{label}"
+                r = self.run_chain(rd, [a, b], "-Backend", "cpu", "-SheetCopyDir", str(sheets))
+                if refused:
+                    self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                    self.assertIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr)
+                else:
+                    self.assertNotIn("LEG_SPEC_IS_CHAIN_OUTPUT", r.stderr, r.stdout + r.stderr)
 
     # ---------------------------------------------------------------- helpers
     def env(self, **extra: str) -> dict:
