@@ -694,8 +694,9 @@ class AppWiringContractTests(unittest.TestCase):
 
     def test_c_a7_destinations_are_compared_where_they_resolve_and_the_runner_refuses_its_own(self):   # e5edc7ad A7
         session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
-        self.assertIn("info.canonicalFilePath()", session)
-        self.assertIn("QFileInfo( info.absolutePath() ).canonicalFilePath()", session)
+        # r18 pass 1 (bbb82791 A2): resolved through the longest existing prefix (PreviewEvidenceDestination.h)
+        self.assertIn("QFileInfo( QString::fromStdString( path ) ).canonicalFilePath().toStdString();", session)
+        self.assertIn("preview_evidence::destinationResolvedPath( absoluteOf( path ), canonicalOf )", session)
         self.assertIn('qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" )', session)
         runner = (ROOT / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
         check = runner.index("PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED")
@@ -1726,8 +1727,10 @@ class AppWiringContractTests(unittest.TestCase):
         self.assertLess(rule, session.index("preview_evidence::global().open( options.previewEvidencePath"))
         self.assertLess(rule, session.index("preview_evidence::clipTokenForFile("))
         self.assertIn("const QStringList clipInputs = { options.inputPath, options.stressSwitchInputPath };", session)
-        self.assertIn("evidenceKey.toStdString(), keys( sameFile ), keys( outputDirs ), keys( clipInputs ) );", session)
-        self.assertIn("out.push_back( path.isEmpty() ? std::string() : key( path ).toStdString() );", session)
+        self.assertIn("evidenceKey.toStdString(), fileKeys, keys( outputDirs, key ), keys( clipInputs, loaderKey ) );",
+                      session)
+        self.assertIn("out.push_back( path.isEmpty() ? std::string() : keyOf( path ).toStdString() );", session)
+        self.assertIn("std::vector<std::string> fileKeys = keys( sameFile, key );", session)
         self.assertIn("perfFieldLogEnabled() ? perfFieldLogPath() : QString() };", session)   # the sibling output
         self.assertNotIn("( evidenceKey + QLatin1Char( '/' ) ).startsWith(", session)   # the rule lives in the header
         for kind in ("SameFile", "InsideOutputDir", "AncestorOfFile", "AncestorOfDir", "InputPartName"):
@@ -1746,6 +1749,141 @@ class AppWiringContractTests(unittest.TestCase):
         for got in (folder, trace):
             self.assertTrue(got.startswith("REFUSED PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED"), got)
         self.assertEqual(prefix, "ADMITTED")
+
+    # r18 pass 1 (adversary bbb82791 A2, A3): the keys. A path is resolved through its LONGEST EXISTING PREFIX (an alias
+    # folder on the way of a missing tail is still the same place), and a clip input is keyed as the loader names its
+    # parts: its folder resolved, its own name as written (a linked input's parts sit beside the link, not the target).
+    # The driver's --resolve mode runs preview_evidence::destinationResolvedPath / destinationLoaderPath over a fake
+    # file system (path=real pairs; a path exists iff it is listed) and _dest_resolve_oracle is the exact oracle.
+    @staticmethod
+    def _dest_resolve_oracle(absolute: str, fs: dict[str, str]) -> tuple[str, str]:
+        def resolved(p: str) -> str:
+            parts = p.split("/")
+            for cut in range(len(parts), 0, -1):
+                head = "/".join(parts[:cut])
+                head = head + "/" if head.endswith(":") else head
+                if head in fs:
+                    rest = parts[cut:]
+                    return fs[head] if not rest else fs[head].rstrip("/") + "/" + "/".join(rest)
+            return p
+        folder, name = absolute.rsplit("/", 1)
+        folder = folder + "/" if folder.endswith(":") else folder
+        return resolved(absolute), resolved(folder).rstrip("/") + "/" + name
+
+    @staticmethod
+    def _dest_fake_fs(rng) -> dict[str, str]:
+        fs = {"c:/": "c:/"}
+        real = ["c:/r", "c:/r/a", "c:/r/a/b", "c:/r/new", "c:/q", "c:/q/x"]
+        real = [p for p in real if rng.random() < 0.8 or p.count("/") == 1]
+        for p in real:
+            if p.rsplit("/", 1)[0] in fs or p.count("/") == 1:
+                fs[p] = p
+        for alias, target in (("c:/al", "c:/r"), ("c:/r/ln", "c:/q"), ("c:/q/x/up", "c:/r/a")):
+            if target in fs and alias.rsplit("/", 1)[0] in fs and rng.random() < 0.7:
+                for p in [k for k in fs if k == target or k.startswith(target + "/")]:
+                    fs[alias + p[len(target):]] = fs[p]
+        return fs
+
+    def _dest_resolve_run(self, rows, *mode: str) -> list[str]:
+        import shutil
+        compiler = shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+        if not compiler:
+            self.skipTest("SKIP no C++ compiler on PATH")
+        source = ROOT / "tests" / "console" / "preview_evidence_destination_oracle.cpp"
+        text = "".join("\t".join(row) + "\n" for row in rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "preview_evidence_destination_oracle.exe")
+            build = subprocess.run([compiler, "-std=c++17", "-O0", "-o", exe, str(source)],
+                                   capture_output=True, text=True, timeout=300)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([exe, *mode], input=text, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return [line for line in run.stdout.splitlines() if not line.startswith("CASES ")]
+
+    def test_r18_bbb82791_a2_a3_every_resolved_key_matches_the_exact_oracle(self):
+        import random
+        rng = random.Random(1102)
+        segs = ("r", "a", "b", "new", "al", "ln", "up", "q", "x", "missing", "stills")
+        rows, want = [], []
+        for _ in range(6000):
+            fs = self._dest_fake_fs(rng)
+            base = rng.choice([k for k in fs if k != "c:/"] + ["c:"])   # an existing path (alias or real), or the root
+            absolute = "/".join([base] + [rng.choice(segs) for _ in range(rng.randrange(0 if base != "c:" else 1, 3))])
+            rows.append((absolute, "|".join(f"{k}={v}" for k, v in fs.items())))
+            want.append("RESOLVED " + "\t".join(self._dest_resolve_oracle(absolute, fs)))
+        got = self._dest_resolve_run(rows, "--resolve")
+        bad = [(row[0], g, w) for row, g, w in zip(rows, got, want) if g != w]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} keys differ from the oracle")
+        self.assertGreater(sum(1 for (a, _), w in zip(rows, want) if w.split()[1] != a), 1000)   # aliases resolved
+
+    # each scenario: evidence, files, dirs, inputs (all as given) and the fake file system; the driver keys them the
+    # way MainWindow does (--case-fs) or the way bbb82791 did (--old-keys: canonical if it exists, else the canonical
+    # parent plus the name, else as written; the input by its canonical self)
+    _DEST_FS_SCENARIOS = (
+        # A2: the contact-sheet directory reached through an alias, below a folder that does not exist yet
+        (("c:/review/real/new", "", "c:/review/alias/new/stills", "",
+          "c:/=c:/|c:/review=c:/review|c:/review/real=c:/review/real|c:/review/alias=c:/review/real"),
+         "VERDICT ANCESTOR_OF_DIR 0"),
+        # A3: a linked input; the loader opens its parts beside the link, under the name as written
+        (("c:/w/tests/fixtures/clips/inputs/scene.m00", "", "", "c:/w/tests/fixtures/clips/inputs/scene.mlv",
+          "c:/=c:/|c:/w=c:/w|c:/w/tests=c:/w/tests|c:/w/tests/fixtures=c:/w/tests/fixtures"
+          "|c:/w/tests/fixtures/clips=c:/w/tests/fixtures/clips"
+          "|c:/w/tests/fixtures/clips/inputs=c:/w/tests/fixtures/clips/inputs"
+          "|c:/w/tests/fixtures/clips/library=c:/w/tests/fixtures/clips/library"
+          "|c:/w/tests/fixtures/clips/inputs/scene.mlv=c:/w/tests/fixtures/clips/library/original.mlv"),
+         "VERDICT INPUT_PART_NAME 0"),
+    )
+
+    def test_r18_bbb82791_a2_a3_an_alias_ancestor_and_a_linked_inputs_part_are_refused(self):
+        rows = [scenario for scenario, _ in self._DEST_FS_SCENARIOS]
+        self.assertEqual(self._dest_resolve_run(rows, "--case-fs"), [want for _, want in self._DEST_FS_SCENARIOS])
+        # the keys as bbb82791 made them admit both
+        self.assertEqual(self._dest_resolve_run(rows, "--old-keys"), ["VERDICT ADMITTED -1"] * len(rows))
+
+    def test_r18_bbb82791_a2_a3_the_session_keys_through_the_header(self):
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        self.assertIn("preview_evidence::destinationResolvedPath(", session)
+        self.assertIn("preview_evidence::destinationLoaderPath(", session)
+        self.assertIn("QFileInfo( QString::fromStdString( path ) ).canonicalFilePath().toStdString();", session)
+        self.assertIn("preview_evidence::destinationLoaderPath( absoluteOf( path ), canonicalOf )", session)
+        self.assertIn("for( const std::string &sidecar : keys( sidecars, loaderKey ) ) fileKeys.push_back( sidecar );",
+                      session)
+        self.assertIn("fileKeys, keys( outputDirs, key ), keys( clipInputs, loaderKey ) );", session)
+
+    # r18 pass 1 (adversary bbb82791 A4): the env-gated diagnostic dumps are output directories of the run too, and so
+    # is the loader's .MAPP sidecar of each clip input (src/mlv/video_mlv.c load_mapp/save_mapp: the name from its last
+    # '.' replaced by .MAPP), which the loader reads and may write. They are refused like every other output.
+    def test_r18_bbb82791_a4_diagnostic_dumps_and_the_mapp_sidecar_are_outputs(self):
+        session = _function_body(self.MAIN, "bool MainWindow::openPreviewEvidenceSession(")
+        rule = session.index("preview_evidence::destinationRefusal(")
+        for env in ("MLVAPP_WINDOW_READBACK_DIR", "MLVAPP_FRAME_GRAB_DIR", "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR",
+                    "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR"):
+            self.assertIn(f'diagnosticDir( "{env}" )', session[:rule], env)
+        self.assertIn("preview_evidence::destinationMappSidecar(", session[:rule])
+        rows = [("c:/w/tests/fixtures/clips/a.mlv",), ("c:/w/tests/fixtures/clips/x.y/a.mlv",), ("c:/d.x/noext",),
+                ("c:/w/tests/fixtures/clips/a.b.mlv",)]
+        want = ["MAPP " + (p[:p.rfind(".")] + ".MAPP") for (p,) in rows]
+        self.assertEqual(self._dest_resolve_run(rows, "--mapp"), want)
+        loader = (ROOT / "src" / "mlv" / "video_mlv.c").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("char * dot = strrchr(mapp_filename, '.');", loader)
+        self.assertIn('memcpy(dot, ".MAPP\\0", 6);', loader)
+
+    # r18 pass 1 (adversary bbb82791 A6): the final rename of the held temporary file can fail with the name still vacant
+    # (ERROR_ACCESS_DENIED after the reservation was moved aside). Only a file now under the name is a replacement; any
+    # other failure puts the empty reservation back under its own name and reports a write failure, so the destination
+    # is never left absent and the code is not RESERVATION_REPLACED.
+    def test_r18_bbb82791_a6_a_failed_publish_on_a_vacant_name_restores_the_reservation(self):
+        writer = (ROOT / "platform" / "qt" / "PreviewPresentationEvidence.cpp").read_text(encoding="utf-8")
+        end = _function_body(writer, "bool Writer::end(")
+        publish = end.index("const bool published = renameHeld(tmp, nameW);")
+        branch = end[publish:end.index("CloseHandle(tmp);\n        return m_error.isEmpty();", publish)]
+        why = branch.index("const DWORD why = GetLastError();")
+        self.assertIn("const bool taken = why == ERROR_ALREADY_EXISTS || why == ERROR_FILE_EXISTS;", branch)
+        restore = branch.index("if ( taken || !renameHeld(held, nameW) ) discardHeld(held);")
+        self.assertLess(why, restore)
+        self.assertIn('m_error = taken ? QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED")', branch)
+        self.assertIn(': QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");', branch)
+        self.assertLess(branch.index("if ( !published )"), branch.index("discardHeld(held);   // the moved-off reservation"))
 
     def test_a5_loaded_block_token_equals_the_producers_token(self):
         exe = os.environ.get(FIXTURE_ENV)

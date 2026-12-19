@@ -11521,20 +11521,28 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
     {
         // r2 continuation (adversary e5edc7ad A7): compared by where the path really resolves, so a junction or symlink
         // alias of the same directory is the same destination (an existing path or parent is resolved to its target)
-        auto key = []( const QString &path ) {
-            const QFileInfo info( path );
-            QString clean = QDir::cleanPath( info.absoluteFilePath() );
-            if( info.exists() && !info.canonicalFilePath().isEmpty() ) clean = info.canonicalFilePath();
-            else
-            {
-                const QString parent = QFileInfo( info.absolutePath() ).canonicalFilePath();
-                if( !parent.isEmpty() ) clean = QDir::cleanPath( parent + QLatin1Char( '/' ) + info.fileName() );
-            }
+        // r18 pass 1 (adversary bbb82791 A2): resolved through the LONGEST EXISTING PREFIX, so an alias folder on the way
+        // of a missing tail is the same place too (preview_evidence::destinationResolvedPath). A3: a clip input is keyed
+        // as the loader names its parts, its folder resolved and its own name as written (destinationLoaderPath).
+        auto canonicalOf = []( const std::string &path ) {
+            return QFileInfo( QString::fromStdString( path ) ).canonicalFilePath().toStdString();
+        };
+        auto absoluteOf = []( const QString &path ) {
+            return QDir::cleanPath( QFileInfo( path ).absoluteFilePath() ).toStdString();
+        };
+        auto fold = []( const std::string &path ) {
+            const QString clean = QString::fromStdString( path );
 #ifdef Q_OS_WIN
             return clean.toLower();
 #else
             return clean;
 #endif
+        };
+        auto key = [&]( const QString &path ) {
+            return fold( preview_evidence::destinationResolvedPath( absoluteOf( path ), canonicalOf ) );
+        };
+        auto loaderKey = [&]( const QString &path ) {
+            return fold( preview_evidence::destinationLoaderPath( absoluteOf( path ), canonicalOf ) );
         };
         const QString evidenceKey = key( options.previewEvidencePath );
         // the stage-timing log (--stage-log, carried as MLVAPP_STAGE_TIMING_FILE to the append stream) is an output too
@@ -11543,27 +11551,42 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
                                        qEnvironmentVariable( "MLVAPP_STAGE_TIMING_FILE" ),
                                        // r18 (57fe0914 A4 sibling): the opt-in performance field log this process appends
                                        perfFieldLogEnabled() ? perfFieldLogPath() : QString() };
-        const QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir };
+        // r18 pass 1 (adversary bbb82791 A4): the env-gated diagnostic dumps write directories of their own
+        auto diagnosticDir = []( const char *name ) { return qEnvironmentVariable( name ).trimmed(); };
+        const QStringList outputDirs = { options.contactSheetDir, options.contactSheetSeekDir, options.visualCaptureDir,
+                                         diagnosticDir( "MLVAPP_WINDOW_READBACK_DIR" ),
+                                         diagnosticDir( "MLVAPP_FRAME_GRAB_DIR" ),
+                                         diagnosticDir( "MLVAPP_PLAYBACK_WARM_REUSE_MISS_DUMP_DIR" ),
+                                         diagnosticDir( "MLVAPP_GPU_PLAYBACK_RECON_DUMP_LIVE_VECTOR_DIR" ) };
         // r18 (adversary 57fe0914 A4): a folder on the way to another path of the run is refused too (the writer would
         // create it as a file, and the output below it could not be made), and so is a name the loader opens as a part
         // of a clip input (video_mlv.c: the last two characters replaced by 00, 01, ...), which the reservation would
         // add to the input set. The rule is preview_evidence::destinationRefusal (PreviewEvidenceDestination.h).
         const QStringList clipInputs = { options.inputPath, options.stressSwitchInputPath };
-        auto keys = [&key]( const QStringList &paths ) {
+        auto keys = []( const QStringList &paths, const auto &keyOf ) {
             std::vector<std::string> out;
             for( const QString &path : paths )
-                out.push_back( path.isEmpty() ? std::string() : key( path ).toStdString() );
+                out.push_back( path.isEmpty() ? std::string() : keyOf( path ).toStdString() );
             return out;
         };
+        // r18 pass 1 (adversary bbb82791 A4): the loader's .MAPP sidecar of each clip input is a file it reads and may
+        // write, named from the path it was given (video_mlv.c load_mapp / save_mapp)
+        QStringList sidecars;
+        for( const QString &input : clipInputs )
+            sidecars << ( input.isEmpty() ? QString() : QString::fromStdString(
+                              preview_evidence::destinationMappSidecar( absoluteOf( input ) ) ) );
+        std::vector<std::string> fileKeys = keys( sameFile, key );
+        for( const std::string &sidecar : keys( sidecars, loaderKey ) ) fileKeys.push_back( sidecar );
+        const QStringList fileNames = sameFile + sidecars;
         const preview_evidence::DestinationCheck check = preview_evidence::destinationRefusal(
-            evidenceKey.toStdString(), keys( sameFile ), keys( outputDirs ), keys( clipInputs ) );
+            evidenceKey.toStdString(), fileKeys, keys( outputDirs, key ), keys( clipInputs, loaderKey ) );
         switch( check.verdict )
         {
         case preview_evidence::DestinationVerdict::Admitted:
             break;
         case preview_evidence::DestinationVerdict::SameFile:
             *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is another input or output of the run: %1)" )
-                          .arg( sameFile.value( check.index ) );
+                          .arg( fileNames.value( check.index ) );
             return false;
         case preview_evidence::DestinationVerdict::InsideOutputDir:
             *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is inside the output directory %1)" )
@@ -11571,7 +11594,7 @@ bool MainWindow::openPreviewEvidenceSession( const GuiPlaybackSmokeOptions &opti
             return false;
         case preview_evidence::DestinationVerdict::AncestorOfFile:
             *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is a folder on the way to %1)" )
-                          .arg( sameFile.value( check.index ) );
+                          .arg( fileNames.value( check.index ) );
             return false;
         case preview_evidence::DestinationVerdict::AncestorOfDir:
             *reason = QStringLiteral( "OUTPUT_PATH_SHARED (the evidence file is a folder on the way to the output directory %1)" )

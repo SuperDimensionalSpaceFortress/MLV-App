@@ -83,6 +83,55 @@ inline DestinationCheck destinationRefusal( const std::string &evidence, const s
     return DestinationCheck();
 }
 
+// r18 pass 1 (adversary bbb82791 A2): a path resolved where it really is through its LONGEST EXISTING PREFIX, the missing
+// rest appended as written. absolute is '/'-separated with no trailing '/' (a drive root is X:/); canonicalOf(p) is the
+// resolved form of p, or empty when p does not exist. Resolving only the path or its parent left an alias folder on
+// the way of a missing tail unresolved (C:/alias/new/stills with new absent).
+template <typename CanonicalOf>
+inline std::string destinationResolvedPath( const std::string &absolute, CanonicalOf canonicalOf )
+{
+    std::string probe = absolute;
+    std::string rest;
+    for( ;; )
+    {
+        const std::string real = canonicalOf( probe );
+        if( !real.empty() )
+        {
+            if( rest.empty() ) return real;
+            return real.back() == '/' ? real + rest.substr( 1 ) : real + rest;
+        }
+        if( !probe.empty() && probe.back() == '/' ) return absolute;   // a root that does not exist
+        const std::size_t slash = probe.find_last_of( '/' );
+        if( slash == std::string::npos || slash == 0 ) return absolute;
+        rest = probe.substr( slash ) + rest;
+        probe = probe.substr( 0, slash );
+        if( probe.back() == ':' ) probe += '/';   // X: is the drive root X:/
+    }
+}
+
+// r18 pass 1 (adversary bbb82791 A3): a clip input keyed as the loader names its parts (video_mlv.c builds them from the
+// path it was given): its folder resolved, its own name as written. A linked input's parts sit beside the link.
+template <typename CanonicalOf>
+inline std::string destinationLoaderPath( const std::string &absolute, CanonicalOf canonicalOf )
+{
+    const std::size_t slash = absolute.find_last_of( '/' );
+    if( slash == std::string::npos ) return absolute;
+    std::string folder = absolute.substr( 0, slash );
+    if( folder.empty() || folder.back() == ':' ) folder += '/';
+    const std::string resolved = destinationResolvedPath( folder, canonicalOf );
+    const std::string name = absolute.substr( slash + 1 );
+    return resolved.back() == '/' ? resolved + name : resolved + '/' + name;
+}
+
+// r18 pass 1 (adversary bbb82791 A4): the loader's .MAPP sidecar of a clip input (video_mlv.c load_mapp / save_mapp:
+// strrchr(path, '.') replaced by ".MAPP"), which the loader reads and may write. Empty when the path has no '.'.
+inline std::string destinationMappSidecar( const std::string &path )
+{
+    const std::size_t dot = path.find_last_of( '.' );
+    if( dot == std::string::npos ) return std::string();
+    return path.substr( 0, dot ) + ".MAPP";
+}
+
 } // namespace preview_evidence
 
 #endif // PREVIEW_EVIDENCE_DESTINATION_H

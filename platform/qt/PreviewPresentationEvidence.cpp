@@ -286,13 +286,21 @@ bool Writer::end()
         if ( m_afterReservationMovedForTest ) m_afterReservationMovedForTest();
         // the held temporary file itself goes to the name, without replace: a file someone put there since is kept
         const bool published = renameHeld(tmp, nameW);
-        discardHeld(held);   // the moved-off reservation
         if ( !published )
         {
+            // r18 pass 1 (adversary bbb82791 A6): only a file now under the name is a replacement. Any other failure (the
+            // name still vacant, e.g. ERROR_ACCESS_DENIED) puts the empty reservation back under its own name, so the
+            // destination is never left absent, and reports a write failure.
+            const DWORD why = GetLastError();
+            const bool taken = why == ERROR_ALREADY_EXISTS || why == ERROR_FILE_EXISTS;
+            if ( taken || !renameHeld(held, nameW) ) discardHeld(held);
+            else CloseHandle(held);
             discardHeld(tmp);
-            m_error = QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED");
+            m_error = taken ? QStringLiteral("PREVIEW_EVIDENCE_RESERVATION_REPLACED")
+                            : QStringLiteral("PREVIEW_EVIDENCE_WRITE_FAILED");
             return false;
         }
+        discardHeld(held);   // the moved-off reservation
         CloseHandle(tmp);
         return m_error.isEmpty();
     }
