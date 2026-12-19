@@ -6,9 +6,10 @@ job cap, losing the typed timeout (exit 124) and the shard's output. The golden 
 and the Display parity step had the same shape.
 
 Two layers pin the fix:
-- a static guard over every `run:` body of every workflow: no wait without a bound (WaitForExit(), Task.Wait(),
-  Task.WaitAll with no timeout, GetAwaiter().GetResult(), a synchronous ReadToEnd of a child's stream), and in a body that
-  kills a child, every Kill sits in a try whose catch records the exception (no empty catch anywhere in such a body);
+- static: the two runner functions are the only workflow text that waits on or kills a child. Both copies hash to
+  RUNNER_SHA256, and unbounded_waits reads that pinned text (and every mutation of it) for a wait without a bound or a Kill
+  whose failure is not recorded. r9: every other byte of every workflow file is read as raw text, and a closed list of
+  blocking, killing and code-running names (BLOCKING_NAMES) is refused wherever it is written (blocking_names);
 - behaviour: the two runner functions are taken verbatim out of tests.yml and driven by pwsh against stub children (a
   real pwsh child; a Process wrapper whose Kill throws) and against a fake clock that sweeps every timing input of the
   wait across its bound.
@@ -16,8 +17,10 @@ Two layers pin the fix:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -521,7 +524,11 @@ def _strip_comment(line: str) -> str:
 
 
 def unbounded_waits(body: str) -> list[str]:
-    """`<line n>: <reason>` for each wait with no bound, and each swallowed Kill failure, in one `run:` body."""
+    """`<line n>: <reason>` for each wait with no bound, and each swallowed Kill failure, in one `run:` body.
+
+    r9: a reader of the pinned runner and its mutations, not a judge of arbitrary PowerShell (passes 19-22 found spellings it
+    does not model). Workflow text other than the pinned runner is judged by blocking_names.
+    """
     found: list[str] = []
     kills = bool(_KILL.search(body))
     # r8 (adversary f6977241 A6, A7): a trailing comment is not code (`Wait-Job -Job $j # -Timeout 1` has no timeout, and a
@@ -573,19 +580,113 @@ def unbounded_waits(body: str) -> list[str]:
     return found
 
 
-def _run_bodies(text: str) -> list[tuple[int, str]]:
-    return [(line, value) for line, key, value in budget._workflow_nodes(text) if key == "run"]
+# r9 (adversary ad2f5e85 A4-A10): passes 19-22 each found 6-10 more spellings that unbounded_waits admitted. It reads arbitrary
+# PowerShell with regexes and asks whether a timeout is a bound, so every unread spelling (a shadowing parameter, a comment, a
+# cast, a hex literal, a property, a YAML scalar style) admitted a wait. The guard over workflow text now asks a question
+# that can be answered exactly:
+# - the bounded runner (Start-/Wait-BoundedPipelineChild) is the one place a workflow waits on or kills a child. Its two copies
+#   in tests.yml must hash to RUNNER_SHA256; EXPECTED_STEP_BODY also pins the pipeline copy line by line, and the parity copy
+#   must equal it. unbounded_waits reads that pinned text and its mutations only;
+# - every other byte of every workflow file is read as raw text (no YAML and no PowerShell reading, so no comment, anchor,
+#   alias, scalar style, value or parameter can change what is read), and a closed list of names that block, kill or run
+#   code built at run time is refused wherever it appears, whatever its arguments. A line that both YAML and PowerShell can
+#   only read as a comment is the one exception (see _comment_only).
+# Scope: a name as it is written in the file, compared the way PowerShell compares names (backtick escapes dropped,
+# OrdinalIgnoreCase, any dash). A name assembled at run time ('Wait' + 'ForExit') is outside it, like a native command or
+# Start-Sleep, which can already hold any step; the job's timeout-minutes bounds those.
+# The dedented runner_block text. A change to the runner is a change to this pin, made with the behaviour tests below.
+RUNNER_SHA256 = "d2dc342f593fbf43579bbb42403c8f1b1a1a10324f4514309250ebac1221abc9"
+BLOCKING_NAMES = (
+    # Waits on a process, task, handle, thread, runspace or job.
+    "WaitForExit", "WaitForExitAsync", "WaitOne", "WaitAll", "WaitAny", "Wait", "WaitAsync", "SignalAndWait", "SpinUntil",
+    "EndInvoke", "GetResult", "GetAwaiter", "Join", "Thread",
+    "Wait-Job", "wjb", "Wait-Process", "Wait-Event", "Wait-Debugger", "Read-Host", "ReadKey",
+    # Reads of a child's stream, or a read to the end or by line of any stream.
+    "StandardOutput", "StandardError", "StandardInput", "ReadToEnd", "ReadToEndAsync", "ReadLine", "ReadLineAsync",
+    "ReadBlock", "ReadBlockAsync",
+    # A kill outside the runner records nothing.
+    "Kill",
+    # Code built or run at run time.
+    "Invoke-Expression", "iex", "Invoke-Command", "icm", "Invoke", "InvokeScript", "InvokeReturnAsIs", "InvokeWithContext",
+    "ScriptBlock", "NewScriptBlock", "AddScript", "AddCommand",
+)
+_DASHES = str.maketrans({"–": "-", "—": "-", "―": "-"})
 
 
-# r8 pass 2 (adversary 39457f73 A8): `run: *body` takes its body from an anchor defined under another key, and the workflow
-# reader skips an alias value, so that body was never scanned. A workflow that reuses YAML (an anchor, an alias or a merge
-# key on a YAML line) is refused instead of read.
-_YAML_REUSE = re.compile(r"^\s*(?:-\s+)?(?:(?:[\w.-]+|\"[^\"]*\"|'[^']*')\s*:\s+)?(?:[&*][\w-]+|<<\s*:)")
+def _fold(text: str) -> str:
+    """Text as PowerShell compares names: backtick escapes dropped, any dash read as `-`, each character upper-cased.
+
+    A character whose upper case is more than one character (ß) is kept as it is: OrdinalIgnoreCase compares one character with
+    one character. GuardNameFoldOracleTests checks against .NET's own OrdinalIgnoreCase that every character it equates with a
+    letter folds to that letter. Python also folds a few look-alikes .NET keeps apart (U+0131 to I): those are refused too.
+    """
+    return "".join(c if len(c.upper()) != 1 else c.upper() for c in text.replace("`", "").translate(_DASHES))
 
 
-def _yaml_reuse(text: str) -> list[str]:
-    """`<line n>: <line>` for each line that defines or uses a YAML anchor, an alias or a merge key."""
-    return [f"{number}: {line.strip()}" for number, line in enumerate(text.split("\n"), start=1) if _YAML_REUSE.match(line)]
+_BLOCKING = re.compile(
+    r"(?<![A-Z0-9_$-])(?:" + "|".join(re.escape(_fold(name)) for name in sorted(BLOCKING_NAMES, key=len, reverse=True)) + r")(?![A-Z0-9_-])"
+    # Result is also an English word: `echo "route result: $X"` is text. A `Result:` is no member access, call or argument a
+    # cmdlet could read as the property (PowerShell has no `.Result:`), so that one spelling is the only one not refused.
+    r"|(?<![A-Z0-9_$-])RESULT(?![A-Z0-9_-])(?!:(?!:))"
+    # A switch that abbreviates -Wait (Start-Process, Receive-Job, Get-Job ... -Wai), other than the runner's -WaitMilliseconds.
+    r"|(?<![A-Z0-9_$-])-WAI(?!TMILLISECONDS(?![A-Z0-9_-]))[A-Z0-9_]*"
+)
+# A GitHub expression's `needs.<job>.result` is a job status (success, failure, ...), never a Task's Result.
+_JOB_RESULT = re.compile(r"\$\{\{.*?\}\}")
+_NEEDS_RESULT = re.compile(r"(NEEDS\.[A-Z0-9_-]+\.)RESULT(?![A-Z0-9_-])")
+# Characters that end a line for YAML 1.1 or PowerShell, or make one YAML line two PowerShell lines.
+_HIDDEN_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85  ]")
+
+
+def _comment_only(line: str) -> bool:
+    """True for a line that YAML and PowerShell can each read only as comment text.
+
+    It starts with `#`. YAML reads it as a comment, or as scalar text; PowerShell then reads it as a line comment, as text in a
+    block comment or a string. It is still scanned when it holds what could turn that text into code: `#>` (ends a block
+    comment), `$(` (runs inside a double-quoted string), `${{` (GitHub substitutes the expression first), a backslash (a YAML
+    double-quoted escape such as \\n), or a character that YAML 1.1 or PowerShell reads as a line break.
+    """
+    return (
+        line.lstrip(" \t").startswith("#")
+        and not any(mark in line for mark in ("#>", "$(", "${{", "\\"))
+        and not _HIDDEN_BREAK.search(line)
+    )
+
+
+def runner_spans(lines: list[str]) -> list[tuple[int, int]]:
+    """(first, last) line indexes of each copy of the runner whose dedented text hashes to RUNNER_SHA256."""
+    spans: list[tuple[int, int]] = []
+    for start, line in enumerate(lines):
+        if line.strip() != RUNNER_START:
+            continue
+        waits = [i for i in range(start + 1, len(lines)) if lines[i].strip() == RUNNER_WAIT]
+        if not waits:
+            continue
+        indent = lines[waits[0]][: len(lines[waits[0]]) - len(lines[waits[0]].lstrip(" "))]
+        end = next((i for i in range(waits[0] + 1, len(lines)) if lines[i] == indent + "}"), None)
+        if end is None:
+            continue
+        text = textwrap.dedent("\n".join(lines[start : end + 1])) + "\n"
+        if hashlib.sha256(text.encode("utf-8")).hexdigest() == RUNNER_SHA256:
+            spans.append((start, end))
+    return spans
+
+
+def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
+    """`<line n>: <name>` for each blocking, killing or code-running name in a workflow's raw text.
+
+    With runner_allowed, the lines of each copy of the pinned runner are not read (the runner is judged by unbounded_waits and
+    the behaviour tests). Nothing else is skipped but a line that can only be a comment.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    skipped = {i for first, last in (runner_spans(lines) if runner_allowed else []) for i in range(first, last + 1)}
+    found: list[str] = []
+    for index, line in enumerate(lines):
+        if index in skipped or _comment_only(line):
+            continue
+        folded = _JOB_RESULT.sub(lambda m: _NEEDS_RESULT.sub(r"\1STATUS", m.group(0)), _fold(line))
+        found += [f"{index + 1}: {match.group(0)}" for match in _BLOCKING.finditer(folded)]
+    return found
 
 
 def _workflows() -> list[Path]:
@@ -622,16 +723,29 @@ def runner_block(step_lines: list[str]) -> str:
 class BoundedWaitGuardTests(unittest.TestCase):
     """Static: no workflow `run:` body waits without a bound or swallows a Kill failure."""
 
-    def test_no_workflow_run_body_waits_without_a_bound(self) -> None:
+    def test_no_workflow_names_a_blocking_primitive_outside_the_pinned_runner(self) -> None:
+        # r9: the raw text of every workflow file, outside the two pinned runner copies in tests.yml.
         workflows = _workflows()
         self.assertIn(plan.WORKFLOW_PATH.resolve(), [path.resolve() for path in workflows])
         for path in workflows:
-            text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-            with self.subTest(workflow=path.name, yaml_reuse=True):
-                self.assertEqual(_yaml_reuse(text), [], f"{path.name}: a YAML anchor or alias hides a run body from the guard")
-            for line, body in _run_bodies(text):
-                with self.subTest(workflow=path.name, run_line=line):
-                    self.assertEqual(unbounded_waits(body), [], f"{path.name} run: body at line {line}")
+            with self.subTest(workflow=path.name):
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(blocking_names(text, runner_allowed=path.resolve() == plan.WORKFLOW_PATH.resolve()), [], path.name)
+
+    def test_the_runner_copies_hash_to_the_pinned_runner(self) -> None:
+        # r9: the runner is the one text the guard does not read as raw names, so it is pinned: both copies, by hash.
+        part_job = _part_job()
+        block = runner_block(_pipeline_step(part_job))
+        self.assertEqual(hashlib.sha256(block.encode("utf-8")).hexdigest(), RUNNER_SHA256)
+        self.assertEqual(unbounded_waits(block), [])
+        lines = plan.WORKFLOW_PATH.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+        self.assertEqual(len(runner_spans(lines)), 2, "the pipeline step and the Display parity step")
+        # One changed byte in a copy, and that copy is read as raw text again (and refused for the names it holds).
+        changed = "\n".join(lines).replace("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit($GraceMilliseconds )", 1)
+        self.assertEqual(len(runner_spans(changed.split("\n"))), 1)
+        self.assertNotEqual(blocking_names(changed, runner_allowed=True), [])
+        # Outside tests.yml no copy is skipped.
+        self.assertNotEqual(blocking_names("\n".join(lines)), [])
 
     def test_the_pipeline_and_parity_steps_kill_through_the_bounded_runner(self) -> None:
         part_job = _part_job()
@@ -960,13 +1074,14 @@ class BoundedWaitGuardTests(unittest.TestCase):
         for body in admitted:
             with self.subTest(admitted=body):
                 self.assertEqual(unbounded_waits(body + "\n"), [], body)
-        # r8 pass 2 (adversary 39457f73 A8): a run body taken from a YAML anchor is refused, not skipped.
+        # r8 pass 2 (adversary 39457f73 A8): a run body taken from a YAML anchor is refused, not skipped. r9: the raw-text
+        # guard reads the anchor's text where it is written.
         aliased = (
             "name: Fixture\non: workflow_dispatch\nenv:\n  BODY: &body |\n    $h = [Threading.ManualResetEvent]::new($false)\n"
             "    $h.WaitOne()\njobs:\n  sample:\n    runs-on: windows-latest\n    steps:\n      - shell: pwsh\n        run: *body\n"
         )
-        self.assertEqual(_yaml_reuse(aliased), ["4: BODY: &body |", "12: run: *body"])
-        self.assertEqual(_yaml_reuse("steps:\n  - run: |\n      & $env:QMAKE_EXE -v\n      Get-ChildItem -Include *.dll, *.exe\n"), [])
+        self.assertEqual(blocking_names(aliased), ["6: WAITONE"])
+        self.assertEqual(blocking_names("steps:\n  - run: |\n      & $env:QMAKE_EXE -v\n      Get-ChildItem -Include *.dll, *.exe\n"), [])
 
     def test_end_invoke_is_bounded_only_by_its_own_handle(self) -> None:
         # r7 (adversary r6 f6328e0a A4): an EndInvoke after a WaitOne on ANOTHER invocation's handle waits without a bound.
@@ -983,6 +1098,176 @@ class BoundedWaitGuardTests(unittest.TestCase):
         self.assertIn("1: a Kill whose failure is not recorded", unbounded_waits(unused))
         written = 'try { $p.Kill($true) } catch { $kill = "kill failed: $($_.Exception.Message)" }; Write-Host $kill\n'
         self.assertEqual(unbounded_waits(written), [])
+
+    def test_r9_adversary_inputs_are_refused_as_workflow_text(self) -> None:
+        # r9 (adversary ad2f5e85 A4-A10), verbatim: every one was admitted by the r8 guard (red-r9-ad2f5e85.txt, 12 of 12).
+        for label, text in R9_ADVERSARY_WORKFLOWS.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(text), [], label)
+
+    def test_r9_siblings_and_admitted_text(self) -> None:
+        # Siblings of the class (a name the r8 reader did not model): escapes, look-alike letters and dashes, names reached
+        # without a dot, and comment lines that are not only comment.
+        refused = {
+            "backtick inside a name": "$p.Wait`ForExit()",
+            "backtick inside a cmdlet": "W`ait-Job $j",
+            "dotless i (a look-alike PowerShell does not equate; refused all the same)": "$p.WaıtForExit()",
+            "en dash in a cmdlet": "Wait–Job $j",
+            "en dash switch": "Start-Process pwsh –Wai",
+            "switch with a value": "Start-Process pwsh -Wait:$true",
+            "splatted Wait key": "$s = @{ Wait = $true }; Start-Process pwsh @s",
+            "ForEach-Object by name": "$procs | % WaitForExit",
+            "MemberName Result": "$tasks | ForEach-Object -MemberName Result",
+            "ExpandProperty Result": "$tasks | Select-Object -ExpandProperty Result",
+            "module-qualified": "Microsoft.PowerShell.Core\\Wait-Job $j",
+            "a comment line that ends a block comment": "#> $p.WaitForExit()",
+            "a comment line with a subexpression": "# $($p.WaitForExit())",
+            "a comment line with a YAML escape": 'run: "x\n  # \\n$p.WaitForExit()"',
+            "a comment line with a GitHub expression": "# ${{ format('{0}', 'x') }} WaitForExit",
+            "a comment line with a carriage return": "# x\r$p.WaitForExit()",
+            "a comment line with a line separator": "# x $p.WaitForExit()",
+            "bash wait": "sleep 600 & wait",
+            "Result in a GitHub expression on another context": "x: ${{ steps.a.outputs.Result }}",
+            "Result of a PowerShell variable named needs": "$needs.x.Result",
+            "thread join": "[Threading.Thread]::new({ }).Join()",
+            "runspace script from text": "[powershell]::Create().AddScript($text).Invoke()",
+        }
+        for label, line in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(f"steps:\n  - run: |\n      {line}\n"), [], label)
+        admitted = (
+            "# the drain counts only when WaitAll itself returned true",
+            "if: ${{ needs.protected-check-route.result != 'success' }}",
+            'echo "ubuntu shard matrix result: $SHARDS_RESULT"',
+            "$parityResult = Wait-BoundedPipelineChild -Child $c -WaitMilliseconds 900000",
+            "Start-Sleep -Seconds (5 * $attempt)",
+            "$kills = 1; $waited = $true; $joined = 'a' -join 'b'; Join-Path $a $b",
+        )
+        for line in admitted:
+            with self.subTest(admitted=line):
+                self.assertEqual(blocking_names(f"steps:\n  - run: |\n      {line}\n"), [], line)
+
+    def test_every_generated_spelling_of_a_blocking_name_is_refused_where_it_is_written(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against an exact oracle. Each name in BLOCKING_NAMES (and Result,
+        # and the -Wait switch) is spelled as PowerShell would still read it (random case, a backtick before a letter that is no
+        # escape, any dash; plus the dotless-i look-alike, which must be refused too), wrapped in a call, member, argument, YAML
+        # or comment-like shape, and inserted at a random line of a window of the real tests.yml. Oracle: the line it was
+        # inserted on is among the lines refused.
+        rng = random.Random(20261219)
+        host = plan.WORKFLOW_PATH.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+        names = [(name, _NAME_SHAPES) for name in BLOCKING_NAMES + ("Result",)]
+        names += [(switch, ("Start-Process pwsh {}", "Receive-Job $j {}")) for switch in ("-Wai", "-Wait", "-Wait:$true")]
+        checked = 0
+        for name, shapes in names:
+            for shape in shapes:
+                spelled = _spelling(rng, name)
+                insert = shape.format(spelled).split("\n")
+                start = rng.randrange(0, len(host) - 80)
+                at = rng.randrange(0, 80)
+                window = host[start : start + at] + [" " * rng.randrange(0, 12) + part for part in insert] + host[start + at : start + 80]
+                line = at + len(insert)
+                with self.subTest(name=name, shape=shape, spelled=spelled):
+                    refused = {int(hit.split(":")[0]) for hit in blocking_names("\n".join(window))}
+                    self.assertIn(line, refused, "\n".join(window[max(0, line - 2) : line + 1]))
+                checked += 1
+        self.assertGreaterEqual(checked, 500)
+
+
+# Each shape puts the name ({}) on its last line.
+_NAME_SHAPES = (
+    "$p.{}(1)", "$p.'{}'()", '$p."{}"()', "[T]::{}(1)", "{} -Job $j", "$a | % {}", "$a | ForEach-Object -MemberName {}",
+    "$o.{}", "@{{ x = $o.{} }}", "#> {}", "# $($o.{})", "# x\n{}", "<# {} #>", "run: '{}'", "steps: [{{run: {}}}]",
+    "- {}", "run:\n  '{}'", "env: {{P: &a '{}'}}",
+)
+_ESCAPE_LETTERS = set("0abefnrtuvx")
+
+
+def _spelling(rng: random.Random, name: str) -> str:
+    """One spelling PowerShell reads as `name`: random case, dotless i, a backtick before a non-escape letter, any dash."""
+    out = []
+    for char in name:
+        if char.isalpha():
+            char = char.upper() if rng.random() < 0.5 else char.lower()
+            if char in "iI" and rng.random() < 0.25:
+                char = "ı"
+            if char.lower() not in _ESCAPE_LETTERS and rng.random() < 0.2:
+                char = "`" + char
+        elif char == "-" and rng.random() < 0.4:
+            char = rng.choice("-–—―")
+        out.append(char)
+    return "".join(out)
+
+
+def _probe_workflow(body: str) -> str:
+    return (
+        "name: Probe\non: workflow_dispatch\njobs:\n  probe:\n    runs-on: windows-latest\n    steps:\n"
+        "      - shell: pwsh\n        run: |\n" + textwrap.indent(body.rstrip("\n") + "\n", "          ")
+    )
+
+
+# r9: adversary ad2f5e85 A4-A10, verbatim.
+R9_ADVERSARY_WORKFLOWS = {
+    "A4 param(${ms}) shadowing": _probe_workflow("$ms = 0; function Show-Probe { param(${ms}) $p.WaitForExit($ms) }; Show-Probe (-1)"),
+    "A4 Tee-Object -Variable": _probe_workflow("$ms = 0\n-1 | Tee-Object -Variable ('m' + 's') | Out-Null\n$p.WaitForExit($ms)"),
+    "A5 block comment hides an assignment": _probe_workflow("cmd.exe /d /c exit -1\n<#\n$LASTEXITCODE = 0\n#>\n$p.WaitForExit($LASTEXITCODE)"),
+    "A6 -as [string]": _probe_workflow("$e = [int]10 -as [string]\n$t = 9\nif ($e -le $t -and $p.WaitForExit([int]($t - $e))) { }"),
+    "A7 Wait-Event 0xffffffff": _probe_workflow("Wait-Event -Timeout 0xffffffff"),
+    "A7 Wait-Job 0xffffffff": _probe_workflow("Wait-Job -Job $j -Timeout 0xffffffff"),
+    "A7 Start-Process -Wai": _probe_workflow("Start-Process -FilePath pwsh -ArgumentList '-NoProfile -Command \"Start-Sleep 600\"' -Wai"),
+    "A8 Task.Result": _probe_workflow("$work = [Threading.Tasks.TaskCompletionSource[int]]::new()\n$work.Task.Result"),
+    "A9 kept as a length": _probe_workflow('try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; Write-Host "$($kill.Length)"'),
+    "A9 Clear-Variable": _probe_workflow('try { $p.Kill($true) } catch { $kill = "failed $($_.Exception.Message)" }; Clear-Variable kill; Write-Host $kill'),
+    "A10 body on the line after run:": (
+        "name: Proof\non: workflow_dispatch\njobs:\n  proof:\n    runs-on: windows-latest\n    steps:\n      - shell: pwsh\n        run:\n"
+        "          '[Diagnostics.Process]::GetCurrentProcess().WaitForExit()'\n"
+    ),
+    "A10 flow-style anchor": (
+        "name: Proof\non: workflow_dispatch\nenv: {PROBE: &slow '[Diagnostics.Process]::GetCurrentProcess().WaitForExit()'}\njobs:\n"
+        "  proof:\n    runs-on: windows-latest\n    steps: [{shell: pwsh, run: *slow}]\n"
+    ),
+}
+
+
+# r9: _fold claims to compare names the way PowerShell does (OrdinalIgnoreCase). .NET is the oracle: every character that
+# OrdinalIgnoreCase equates with an ASCII letter must fold to that letter, or a look-alike spelling of a name goes unread.
+_FOLD_ORACLE = r"""
+$found = [System.Collections.Generic.List[string]]::new()
+$comparer = [StringComparer]::OrdinalIgnoreCase
+# Equal strings have equal hashes (the comparer's contract), so a hash match is the candidate and Equals decides.
+$byHash = @{}
+foreach ($letter in [char[]]'ABCDEFGHIJKLMNOPQRSTUVWXYZ') { $byHash[$comparer.GetHashCode([string]$letter)] = [string]$letter }
+for ($code = 0; $code -le 0xFFFF; $code++) {
+  if ($code -ge 0xD800 -and $code -le 0xDFFF) { continue }
+  $text = [string][char]$code
+  $letter = $byHash[$comparer.GetHashCode($text)]
+  if ($null -ne $letter -and $comparer.Equals($text, $letter)) { $found.Add("$code=$letter") }
+}
+'checked=' + (0x10000 - 0x800) + ';' + ($found -join ',')
+"""
+
+
+class GuardNameFoldOracleTests(unittest.TestCase):
+    """r9: the raw-text guard's name fold matches .NET's OrdinalIgnoreCase, which PowerShell uses for member and command names."""
+
+    @unittest.skipUnless(PWSH, "pwsh is needed as the oracle")
+    def test_every_character_powershell_equates_with_a_letter_folds_to_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fold.ps1"
+            script.write_text(_FOLD_ORACLE, encoding="utf-8")
+            done = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)],
+                capture_output=True, text=True, timeout=300, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        checked, _, listed = done.stdout.strip().partition(";")
+        self.assertEqual(checked, "checked=63488")
+        pairs = [item.split("=") for item in listed.split(",") if item]
+        # The 52 ASCII letters at least (the oracle is not vacuous); .NET 8 equates no other character with one.
+        self.assertGreaterEqual(len(pairs), 52)
+        for code, letter in pairs:
+            with self.subTest(code=f"U+{int(code):04X}"):
+                self.assertEqual(_fold(chr(int(code))), letter)
+        # _fold may map more (Python upper-cases U+0131 to I and U+017F to S): that only refuses a look-alike as well.
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
