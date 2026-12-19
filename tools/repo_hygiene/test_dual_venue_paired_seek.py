@@ -2488,6 +2488,49 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertEqual(by[case]["status"], "INVALID", by[case])
         self.assertNotIn("PAIRED_SEEK_", by["control-null"]["reasons"], "a null look on an export receipt is no paired block")
 
+    @requires_windows_pwsh
+    def test_r19_p14_a3_receipt_text_the_strict_reader_cannot_read_never_supplies_a_matrix_rate(self) -> None:
+        """r19 (adversary pass 14 A3): a receipt text holding a lone surrogate escape ("\\ud800") parses under System.Text.Json, so the paired-seek text facts
+        read it as readable and the matrix reader counted 24.0 fps, while the validator types the same text DISPLAY_PATH_TEXT_UNREADABLE. The paired-seek facts
+        now apply the same strict readability check (Test-DvJsonTextReadable), so such a text is never a measured cell. Control: the text without it counts."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p14-a3-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            head = json.dumps({"outcome": "PASS", "receiptId": "r", "legId": "m16-1456-grade-corpus-look-seek", "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}})[:-1]
+            rows = {"lone-surrogate-in-look": head + ', "look": {"pairedSeek": null, "note": "\\ud800"}}',
+                    "lone-surrogate-at-root": head + ', "note": "\\udfff", "look": {"pairedSeek": null}}',
+                    "control-pair": head + ', "look": {"pairedSeek": null, "note": "\\ud83d\\ude00"}}',
+                    "control-plain": head + ', "look": {"pairedSeek": null, "note": "x"}}'}
+            cases_path = Path(tmp) / "p14a3.json"
+            cases_path.write_text(json.dumps(rows), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P14 | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1456-grade-corpus-look-seek' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "$rows = foreach ($k in $all.Keys) { $t = [string]$all[$k]; $rc = $t | ConvertFrom-Json -AsHashtable\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl -ReceiptText $t\n"
+                "  $v = Test-DvReceiptValid -Receipt $rc -AllowOfflineTestMode -ReceiptText $t\n"
+                "  [ordered]@{ case = $k; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note; reasons = (@($v.reasons) -join ' | ') } }\n"
+                "[ordered]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P14=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {r["case"]: r for r in got["rows"]}
+        for case in ("lone-surrogate-in-look", "lone-surrogate-at-root"):
+            with self.subTest(case=case):
+                self.assertIn("DISPLAY_PATH_TEXT_UNREADABLE", by[case]["reasons"], f"{case}: the validator's strict reader refuses this text")
+                self.assertIsNone(by[case]["presentedFps"], f"{case}: a text the strict reader cannot read never supplies a matrix rate")
+                self.assertFalse(by[case]["measured"], by[case])
+        for case in ("control-pair", "control-plain"):
+            with self.subTest(control=case):
+                self.assertNotIn("DISPLAY_PATH_TEXT_UNREADABLE", by[case]["reasons"], by[case])
+                self.assertEqual(by[case]["presentedFps"], 24.0, by[case]["note"])
+                self.assertTrue(by[case]["measured"], by[case])
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and

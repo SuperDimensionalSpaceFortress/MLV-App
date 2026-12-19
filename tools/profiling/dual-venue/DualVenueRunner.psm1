@@ -9386,6 +9386,9 @@ function Get-DvReceiptTextPairedSeekFacts {
             }
         }
         $facts.parsed = $true; $facts.duplicate = $duplicate
+        # r19 (adversary pass 14 A3): the SAME strict readability check the display-path facts apply (a lone surrogate escape parses here but is no text the
+        # strict reader can read), so a text the validator types DISPLAY_PATH_TEXT_UNREADABLE never supplies a matrix rate either
+        $facts.unreadable = -not (Test-DvJsonTextReadable -Element $root)
     } catch { $facts.parsed = $false; $facts.unreadable = $true }
     finally { $doc.Dispose() }
     $facts
