@@ -26,7 +26,8 @@
 # before the guard exists, or whose guard the no-argument call cannot bind (r16, adversary r15 pass A1 and A2 on 0387711e), or whose top level writes a name
 # the capture has bound when it dot-sources the gate (r18, adversary r17 pass A2 on 204ef128: `$Seconds = 'abc'` into the capture's [int]$Seconds).
 # An 'off' job judges the names it scrubs by running the bundled capture itself up to the statement after its guard (r18, below), so a -ToolsCommit
-# whose capture has no such statement on a line of its own is refused too: REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE.
+# whose capture has no such statement on a line of its own is refused too: REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE. So is one whose guard
+# statement shares its first line with the statement before it (r19: the guard statement's lines hand the guard the inherited values).
 #
 # THE BUNDLE IS AN EXPLICIT, PINNED MANIFEST -- the pattern of attr3-stage-smoke-runner-job.ps1. The capture script is not
 # launchable alone: it dot-sources gui-smoke-length-gate.ps1 through $PSScriptRoot. The closure (below, $CaptureClosure) is a
@@ -1502,32 +1503,15 @@ function Get-ReferenceFrameCaptureBoundNames([string]$Text) {
     # (the unary comma keeps an empty list a list: returned bare, it would reach the caller as $null, the unparsable case)
     return , @($boundNames)
 }
-# r18 (adversary r18 pass A1 on 9bf0733a): the MLVAPP_* names the capture script writes BY NAME anywhere ($env:MLVAPP_X = ..., or a string 'env:MLVAPP_X'
-# such as Set-Item env:MLVAPP_X), which the in-capture scrub keeps even when the capture wrote the value it inherited. Read by the parser, never run.
-function Get-ReferenceFrameCaptureEnvWrites([string]$Text) {
-    $parseTokens = $null
-    $parseErrors = $null
-    $captureAst = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
-    if (@($parseErrors).Count -ne 0) { return $null }
-    $written = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($assignment in @($captureAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] }, $true))) {
-        if ([string]::Equals([string]$assignment.Left.VariablePath.DriveName, 'env', [StringComparison]::OrdinalIgnoreCase)) {
-            $writtenName = ([string]$assignment.Left.VariablePath.UserPath).Substring(4)
-            if ($writtenName -cmatch '^(?i:MLVAPP_)[A-Za-z0-9_]+\z') { [void]$written.Add($writtenName) }
-        }
-    }
-    foreach ($spelled in @($captureAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true))) {
-        if ([string]$spelled.Value -cmatch '^(?i:env:)((?i:MLVAPP_)[A-Za-z0-9_]+)\z') { [void]$written.Add($Matches[1]) }
-    }
-    return , @($written)
-}
 # r18 (adversary r17 pass A1 on 204ef128, and the d03cff86-A1 residual): an 'off' job judges the names it scrubs by running the bundled capture script
 # ITSELF, with the job's own capture command, stopped before the first top-level statement after the one that calls its guard (line breakpoints from that
 # statement's first line to the script's last line), so the guard runs in the capture's own scope, after the capture's own preamble, whatever that
 # preamble is. The lines are found here by the parser, never by running anything: every call of Test-GuiSmokeParentEnvironment in the script is in ONE
 # top-level statement of its end block (no begin / process / clean block, no function, so nothing calls the guard from elsewhere); the statement after
-# it exists, is no function definition, and starts on a line after the guard statement's last line (so no breakpoint line holds guard code). Returns
-# @(first, last), or $null when the capture's guard cannot be judged in place.
+# it exists, is no function definition, and starts on a line after the guard statement's last line (so no breakpoint line holds guard code).
+# r19 (adversary r19 pass A1, A2, A3 on d83e92e5): the guard statement's own lines carry a breakpoint too (it hands the guard the inherited values), so
+# the statement before it, if any, ends on a line before the guard statement's first line. Returns @(guard first, guard last, after-guard first, last),
+# or $null when the capture's guard cannot be judged in place.
 function Get-ReferenceFrameCaptureJudgeLines([string]$Text) {
     $parseTokens = $null
     $parseErrors = $null
@@ -1547,7 +1531,8 @@ function Get-ReferenceFrameCaptureJudgeLines([string]$Text) {
         $holders[0] + 1 -ge $statements.Count) { return $null }
     $nextStatement = $statements[$holders[0] + 1]
     if ($nextStatement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or $nextStatement.Extent.StartLineNumber -le $guardStatement.Extent.EndLineNumber) { return $null }
-    return @($nextStatement.Extent.StartLineNumber, $captureAst.Extent.EndLineNumber)
+    if ($holders[0] -gt 0 -and $statements[$holders[0] - 1].Extent.EndLineNumber -ge $guardStatement.Extent.StartLineNumber) { return $null }
+    return @($guardStatement.Extent.StartLineNumber, $guardStatement.Extent.EndLineNumber, $nextStatement.Extent.StartLineNumber, $captureAst.Extent.EndLineNumber)
 }
 
 $bundleTemp = Join-Path ([IO.Path]::GetTempPath()) "refframe-bundle-$([Guid]::NewGuid().ToString('N'))"
@@ -1555,7 +1540,6 @@ $bundleLines = @()
 $entryText = $null
 $guardText = $null
 $captureJudgeLines = $null
-$captureEnvWrites = $null
 try {
     [void](New-Item -ItemType Directory -Path $bundleTemp -Force)
     foreach ($entry in $closure) {
@@ -1603,8 +1587,7 @@ try {
             Stop-Refused 'REFERENCE_FRAME_GATE_SCRIPT_PREDATES_PARENT_ENVIRONMENT_GUARD'
         }
         $captureJudgeLines = if ($null -ne $entryText) { Get-ReferenceFrameCaptureJudgeLines -Text $entryText } else { $null }
-        $captureEnvWrites = if ($null -ne $entryText) { Get-ReferenceFrameCaptureEnvWrites -Text $entryText } else { $null }
-        if ($null -eq $captureJudgeLines -or $null -eq $captureEnvWrites) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE' }
+        if ($null -eq $captureJudgeLines) { Stop-Refused 'REFERENCE_FRAME_CAPTURE_SCRIPT_GUARD_NOT_JUDGEABLE' }
     }
 } finally {
     if (Test-Path -LiteralPath $bundleTemp) { Remove-Item -LiteralPath $bundleTemp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1724,27 +1707,40 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         # adversary r13 pass-2 A1 on b3b1a1c5), so a scrub before the capture lost those refusals; every way this job then judged them apart from the capture
         # decided otherwise somewhere (r14-r17: in this job's process and scopes, then in a child mirroring the capture's preamble, which lacked its script scope,
         # r17 pass A1 on 204ef128; r18 pass A1, A2 on 9bf0733a: a child running the capture's prefix ran its side effects twice and turned its own pre-guard
-        # exits into 227). So the capture runs ONCE, inheriting the names: its guard judges them in its own process, scope and preamble, and every exit it
-        # takes is its own. Line breakpoints on every line from its first top-level statement after the one that calls its guard to its last line (found in
-        # the verified bundle's capture by the generator, Get-ReferenceFrameCaptureJudgeLines) run the scrub once, in the capture's process, before that
-        # statement: each MLVAPP_* name the capture inherited is removed unless it is the CI-fixture guard, a key of this job's hashtable, a name the capture
-        # itself writes by name (Get-ReferenceFrameCaptureEnvWrites), or one whose value the capture changed. A Start-Process command breakpoint exits 231 if
-        # the app were ever started before the scrub ran. No inherited name or value is written into any command line (r14 pass on da9ee82f: A2, A3).
-        $scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE') + @(foreach ($pair in $extraEnvPairs) { ($pair -split ' = ', 2)[0] }) + @(__CAPTURE_ENV_WRITES__)
-        $captureCommand = ('$global:ReferenceFrameScrubInherited = @{}; foreach ($n in @([Environment]::GetEnvironmentVariables().Keys)) { ' +
-            'if (([string]$n).StartsWith(''MLVAPP_'', [StringComparison]::OrdinalIgnoreCase)) { $global:ReferenceFrameScrubInherited[[string]$n] = [string][Environment]::GetEnvironmentVariable([string]$n) } }; ' +
-            '$global:ReferenceFrameScrubKeep = @(' + (@($scrubKeep | ForEach-Object { "'$_'" }) -join ', ') + '); ' +
+        # exits into 227). So the capture runs ONCE: its guard judges the inherited names in its own process, scope and preamble, and every exit it takes is
+        # its own. WHAT THE CAPTURE WROTE IS SEEN, NEVER GUESSED (r19, adversary r19 pass A1, A2, A3 on d83e92e5: r18 kept the names the generator read the
+        # capture as writing by name, so a mere read of 'env:MLVAPP_X' kept the inherited X, a literal setter the scan missed was removed when it wrote the
+        # inherited value, and a Start-Process breakpoint refused a version probe before the guard, 231). Before the capture runs, its command gives every
+        # inherited MLVAPP_* name but the CI-fixture guard and the two switches this job set above a per-run random placeholder in place of its value, so
+        # nothing the capture runs or starts before its guard holds an inherited value. Line breakpoints on the guard statement's own lines (found in the
+        # verified bundle's capture by the generator, Get-ReferenceFrameCaptureJudgeLines) put the inherited value back, once, for every name still holding
+        # its placeholder: one the capture wrote (whatever the API or the value) or removed is left as the capture left it, so the guard judges what it
+        # would have judged on the inherited environment. Line breakpoints on every line from the first top-level statement after the guard statement to
+        # the last line then remove, once, each name put back whose value the guard statement left unchanged. A Start-Process command breakpoint exits 231
+        # only between the two, while inherited values are in the capture's environment. No inherited name or value is written into any command line (r14
+        # pass on da9ee82f: A2, A3).
+        $scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE', 'MLVAPP_GPU_PLAYBACK_RECON', 'MLVAPP_GPU_EXPORT')
+        $captureCommand = ('$global:ReferenceFrameScrubKeep = @(' + (@($scrubKeep | ForEach-Object { "'$_'" }) -join ', ') + '); ' +
+            '$global:ReferenceFrameScrubInherited = @{}; $global:ReferenceFrameScrubPlaceholder = @{}; $global:ReferenceFrameScrubRestored = @(); ' +
+            'foreach ($n in @([Environment]::GetEnvironmentVariables().Keys)) { if (([string]$n).StartsWith(''MLVAPP_'', [StringComparison]::OrdinalIgnoreCase) -and ' +
+            '-not ($global:ReferenceFrameScrubKeep -contains [string]$n)) { $global:ReferenceFrameScrubInherited[[string]$n] = [string][Environment]::GetEnvironmentVariable([string]$n); ' +
+            '$global:ReferenceFrameScrubPlaceholder[[string]$n] = ''REFERENCE_FRAME_INHERITED_'' + [Guid]::NewGuid().ToString(''N''); ' +
+            '[Environment]::SetEnvironmentVariable([string]$n, $global:ReferenceFrameScrubPlaceholder[[string]$n]) } }; ' +
+            '$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace("'", "''") + ''' -Line (__CAPTURE_GUARD_LINES__) -Action { if ($null -eq $global:ReferenceFrameScrubGuardStarted) { ' +
+            '$global:ReferenceFrameScrubGuardStarted = $true; foreach ($n in @($global:ReferenceFrameScrubInherited.Keys)) { ' +
+            'if ([string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubPlaceholder[$n], [StringComparison]::Ordinal)) { ' +
+            '[Environment]::SetEnvironmentVariable($n, $global:ReferenceFrameScrubInherited[$n]); $global:ReferenceFrameScrubRestored += $n } } } }; ' +
             '$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace("'", "''") + ''' -Line (__CAPTURE_JUDGE_LINES__) -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +
-            '$global:ReferenceFrameScrubDone = $true; foreach ($n in @($global:ReferenceFrameScrubInherited.Keys)) { if ($global:ReferenceFrameScrubKeep -contains $n -or ' +
-            '-not [string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubInherited[$n], [StringComparison]::Ordinal)) { continue }; ' +
-            '[Environment]::SetEnvironmentVariable($n, [NullString]::Value) } } }; ' +
-            '$null = Set-PSBreakpoint -Command Start-Process -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +
+            '$global:ReferenceFrameScrubDone = $true; foreach ($n in @($global:ReferenceFrameScrubRestored)) { ' +
+            'if ([string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubInherited[$n], [StringComparison]::Ordinal)) { ' +
+            '[Environment]::SetEnvironmentVariable($n, [NullString]::Value) } } } }; ' +
+            '$null = Set-PSBreakpoint -Command Start-Process -Action { if ($null -ne $global:ReferenceFrameScrubGuardStarted -and $null -eq $global:ReferenceFrameScrubDone) { ' +
             '[Console]::Out.WriteLine(''CAPTURE: REFUSED - REFERENCE_FRAME_SCRUB_NOT_DONE_BEFORE_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) } }; ' + $captureCommand)
 '@.TrimEnd()
-# the capture's scrub lines and the names it writes itself, baked from the verified bundle's capture (an 'off' job only: the 'on' fragment below replaces this one)
+# the capture's guard-statement lines and its after-guard lines, baked from the verified bundle's capture (an 'off' job only: the 'on' fragment below replaces this one)
 if ($null -ne $captureJudgeLines) {
-    $captureExtraEnv = $captureExtraEnv.Replace('__CAPTURE_JUDGE_LINES__', "$($captureJudgeLines[0])..$($captureJudgeLines[1])")
-    $captureExtraEnv = $captureExtraEnv.Replace('__CAPTURE_ENV_WRITES__', (@($captureEnvWrites | ForEach-Object { "'$_'" }) -join ', '))
+    $captureExtraEnv = $captureExtraEnv.Replace('__CAPTURE_GUARD_LINES__', "$($captureJudgeLines[0])..$($captureJudgeLines[1])")
+    $captureExtraEnv = $captureExtraEnv.Replace('__CAPTURE_JUDGE_LINES__', "$($captureJudgeLines[2])..$($captureJudgeLines[3])")
 }
 if ($GpuPlaybackRecon -ceq 'on') {
     $reconResultEvidence = "`r`n    gpuReconEvidence = `$reconEvidence`r`n    captureStaging = `$captureStaging"

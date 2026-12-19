@@ -2825,8 +2825,9 @@ class GeneratorTests(_GeneratorCase):
         explicit_off = self.generate_job("recon-off", "-GpuPlaybackRecon", "off")
         self.assertEqual(default, explicit_off, "an explicit 'off' is not the default job")
         self.assertIn("$GpuPlaybackRecon = 'off'", default)
-        # r3 (adversary A5 on cc0944cb): the off value twice, in the -ExtraEnv request and in the job's own process environment, and nothing else
-        self.assertEqual(re.findall(r"MLVAPP_GPU_PLAYBACK_RECON\w*", default), ["MLVAPP_GPU_PLAYBACK_RECON"] * 2, "an 'off' job emits recon text beyond the off value")
+        # r3 (adversary A5 on cc0944cb): the off value twice, in the -ExtraEnv request and in the job's own process environment, and (r19) the scrub's keep
+        # list names the switch the job set in its own process once more; nothing else
+        self.assertEqual(re.findall(r"MLVAPP_GPU_PLAYBACK_RECON\w*", default), ["MLVAPP_GPU_PLAYBACK_RECON"] * 3, "an 'off' job emits recon text beyond the off value")
         for on_only in ("$GpuPlaybackRecon = 'on'", "$reconEvidence", "capture-staging", "$reconDllLiteral"):
             self.assertNotIn(on_only, default)
         self.assertIn("MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'", self.capture_block(default))
@@ -2848,19 +2849,28 @@ class GeneratorTests(_GeneratorCase):
                      # r4 (adversary A1 on ecf8ffd5): every other inherited MLVAPP_* variable is removed before the app starts. r14-r17 (r13 pass-2 A1 on b3b1a1c5 and
                      # its successors), r18 (r17 pass A1 on 204ef128; r18 pass A1, A2 on 9bf0733a): the capture runs ONCE, inheriting the names, so its own guard
                      # judges them in its own scope and every exit is its own; the scrub runs inside it, once, at line breakpoints after its guard statement (the
-                     # lines are the generator's, test_the_off_capture_scrubs_inside_itself_right_after_its_guard), keeping the CI-fixture guard, this job's hashtable
-                     # keys, the names the capture writes by name, and any value the capture changed; a Start-Process breakpoint refuses a launch before the scrub
-                     "        $scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE') + @(foreach ($pair in $extraEnvPairs) { ($pair -split ' = ', 2)[0] }) + @(",
-                     "        $captureCommand = ('$global:ReferenceFrameScrubInherited = @{}; foreach ($n in @([Environment]::GetEnvironmentVariables().Keys)) { ' +\n"
-                     "            'if (([string]$n).StartsWith(''MLVAPP_'', [StringComparison]::OrdinalIgnoreCase)) { $global:ReferenceFrameScrubInherited[[string]$n] = "
-                     "[string][Environment]::GetEnvironmentVariable([string]$n) } }; ' +\n"
-                     "            '$global:ReferenceFrameScrubKeep = @(' + (@($scrubKeep | ForEach-Object { \"'$_'\" }) -join ', ') + '); ' +\n"
+                     # lines are the generator's, test_the_off_capture_scrubs_inside_itself_right_after_its_guard). r19 (r19 pass A1, A2, A3 on d83e92e5): what the
+                     # capture wrote is SEEN, never guessed: every inherited name but the CI-fixture guard and the two switches this job set holds a placeholder
+                     # until the guard statement, which gets the inherited value back for each name the capture left alone; after it each one put back and
+                     # unchanged is removed; the Start-Process breakpoint refuses only between the two
+                     "        $scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE', 'MLVAPP_GPU_PLAYBACK_RECON', 'MLVAPP_GPU_EXPORT')\n"
+                     "        $captureCommand = ('$global:ReferenceFrameScrubKeep = @(' + (@($scrubKeep | ForEach-Object { \"'$_'\" }) -join ', ') + '); ' +\n"
+                     "            '$global:ReferenceFrameScrubInherited = @{}; $global:ReferenceFrameScrubPlaceholder = @{}; $global:ReferenceFrameScrubRestored = @(); ' +\n"
+                     "            'foreach ($n in @([Environment]::GetEnvironmentVariables().Keys)) { if (([string]$n).StartsWith(''MLVAPP_'', [StringComparison]::OrdinalIgnoreCase) -and ' +\n"
+                     "            '-not ($global:ReferenceFrameScrubKeep -contains [string]$n)) { $global:ReferenceFrameScrubInherited[[string]$n] = "
+                     "[string][Environment]::GetEnvironmentVariable([string]$n); ' +\n"
+                     "            '$global:ReferenceFrameScrubPlaceholder[[string]$n] = ''REFERENCE_FRAME_INHERITED_'' + [Guid]::NewGuid().ToString(''N''); ' +\n"
+                     "            '[Environment]::SetEnvironmentVariable([string]$n, $global:ReferenceFrameScrubPlaceholder[[string]$n]) } }; ' +\n"
                      "            '$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + ''' -Line (",
+                     ") -Action { if ($null -eq $global:ReferenceFrameScrubGuardStarted) { ' +\n"
+                     "            '$global:ReferenceFrameScrubGuardStarted = $true; foreach ($n in @($global:ReferenceFrameScrubInherited.Keys)) { ' +\n"
+                     "            'if ([string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubPlaceholder[$n], [StringComparison]::Ordinal)) { ' +\n"
+                     "            '[Environment]::SetEnvironmentVariable($n, $global:ReferenceFrameScrubInherited[$n]); $global:ReferenceFrameScrubRestored += $n } } } }; ' +\n",
                      ") -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +\n"
-                     "            '$global:ReferenceFrameScrubDone = $true; foreach ($n in @($global:ReferenceFrameScrubInherited.Keys)) { if ($global:ReferenceFrameScrubKeep -contains $n -or ' +\n"
-                     "            '-not [string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubInherited[$n], [StringComparison]::Ordinal)) { continue }; ' +\n"
-                     "            '[Environment]::SetEnvironmentVariable($n, [NullString]::Value) } } }; ' +\n"
-                     "            '$null = Set-PSBreakpoint -Command Start-Process -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +\n"
+                     "            '$global:ReferenceFrameScrubDone = $true; foreach ($n in @($global:ReferenceFrameScrubRestored)) { ' +\n"
+                     "            'if ([string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubInherited[$n], [StringComparison]::Ordinal)) { ' +\n"
+                     "            '[Environment]::SetEnvironmentVariable($n, [NullString]::Value) } } } }; ' +\n"
+                     "            '$null = Set-PSBreakpoint -Command Start-Process -Action { if ($null -ne $global:ReferenceFrameScrubGuardStarted -and $null -eq $global:ReferenceFrameScrubDone) { ' +\n"
                      "            '[Console]::Out.WriteLine(''CAPTURE: REFUSED - REFERENCE_FRAME_SCRUB_NOT_DONE_BEFORE_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) } }; ' + $captureCommand)\n"
                      "        # FAIL CLOSED",
                      "    $captureOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $captureCommand 2>&1 | ForEach-Object { \"$_\" })\n"
@@ -3971,21 +3981,22 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         # again, so (A1) a capture that creates a file CreateNew in its -OutDir before its guard failed its second run, and (A2) a capture's own exit before
         # its guard (41 here; 3 and 17 are the committed ones) became 227 captureSetup, losing its code and output. The capture now runs ONCE, with the
         # inherited names, and scrubs them in its own process right after its guard; its outcome is the job's. Control: the same pre-guard rule not met.
+        # (r19, r19 pass A1, A2, A3 on d83e92e5: before its guard the capture sees that an inherited name is there, never its value, so the rule reads
+        # whether MLVAPP_TEST_LABEL was inherited, and the control inherits another name.)
         out_dir_line = "New-Item -ItemType Directory -Force -Path $OutDir | Out-Null"
         stop_line = "$ErrorActionPreference = 'Stop'"
+        rule = "; if ($null -ne $env:MLVAPP_TEST_LABEL) { Write-Output 'CAPTURE: REFUSED - PRE_GUARD_REFUSAL'; exit 41 }"
         cases = (("a1-9bf0733a-create-new-before-the-guard", out_dir_line,
-                  out_dir_line + "; [IO.File]::Open((Join-Path $OutDir 'capture-metadata.ready'), [IO.FileMode]::CreateNew).Dispose()", "sample", 0),
-                 ("a2-9bf0733a-pre-guard-exit", stop_line,
-                  stop_line + "; if ($env:MLVAPP_TEST_LABEL -ceq 'sample') { Write-Output 'CAPTURE: REFUSED - PRE_GUARD_REFUSAL'; exit 41 }", "sample", 41),
-                 ("control-a2-pre-guard-rule-not-met", stop_line,
-                  stop_line + "; if ($env:MLVAPP_TEST_LABEL -ceq 'sample') { Write-Output 'CAPTURE: REFUSED - PRE_GUARD_REFUSAL'; exit 41 }", "idle", 0))
-        for label, anchor, replacement, value, expected in cases:
+                  out_dir_line + "; [IO.File]::Open((Join-Path $OutDir 'capture-metadata.ready'), [IO.FileMode]::CreateNew).Dispose()", {"MLVAPP_TEST_LABEL": "sample"}, 0),
+                 ("a2-9bf0733a-pre-guard-exit", stop_line, stop_line + rule, {"MLVAPP_TEST_LABEL": "sample"}, 41),
+                 ("control-a2-pre-guard-rule-not-met", stop_line, stop_line + rule, {"MLVAPP_TEST_OTHER": "sample"}, 0))
+        for label, anchor, replacement, inherited, expected in cases:
             with self.subTest(label=label):
                 self.agent = self.tmp / f"agent-once-{label}"
                 (self.agent / "cache").mkdir(parents=True)
                 (self.tmp / "stand-in-app" / "app-args.json").unlink(missing_ok=True)
                 ran, pub, _part, _sha, args_file, _marker = self.run_stand_in_capture(f"once-{label}", more_edits=(self.capture_swap_entry(anchor, replacement),),
-                                                                                      inherited_env={"MLVAPP_TEST_LABEL": value})
+                                                                                      inherited_env=inherited)
                 captured = pub / "capture-stdout.txt"
                 said = captured.read_text(encoding="utf-8-sig") if captured.exists() else "<no capture-stdout.txt>"
                 self.assertEqual(ran.returncode, expected, f"adversary r18 on 9bf0733a ({label}): " + ran.stdout + ran.stderr + said)
@@ -4261,25 +4272,31 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         # preamble, so whatever else the capture had in scope at its guard was missing there; a child running the capture's prefix then ran its side effects
         # twice and turned its pre-guard exits into 227. The capture now runs once, inheriting the names, and scrubs them in its own process under line
         # breakpoints on every line from the first top-level statement after the one holding its guard calls to the script's last line; a Start-Process
-        # command breakpoint refuses a launch before the scrub. The baked lines are the committed capture's own, read here from its AST the same way; the
-        # names the capture writes by name are kept; no judging child and no mirrored preamble is left.
+        # command breakpoint refuses a launch before the scrub. The baked lines are the committed capture's own, read here from its AST the same way; no
+        # judging child and no mirrored preamble is left. r19 (r19 pass A1, A2, A3 on d83e92e5): the guard statement's own lines are baked too (they hand
+        # the guard the inherited values), and no static list of names the capture writes is kept: what the capture wrote is seen, not guessed.
         capture_path = ROOT / "tools" / "profiling" / "capture-reference-frame.ps1"
         command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(capture_path)) + ", [ref]$null, [ref]$null); "
                    "$s = @($ast.EndBlock.Statements); for ($i = 0; $i -lt $s.Count; $i++) { "
-                   "if ($s[$i].Extent.Text -match 'Test-GuiSmokeParentEnvironment') { Write-Output ('LINES ' + $s[$i + 1].Extent.StartLineNumber + ' ' + $ast.Extent.EndLineNumber); break } }")
+                   "if ($s[$i].Extent.Text -match 'Test-GuiSmokeParentEnvironment') { Write-Output ('LINES ' + $s[$i].Extent.StartLineNumber + ' ' + $s[$i].Extent.EndLineNumber + ' ' + "
+                   "$s[$i + 1].Extent.StartLineNumber + ' ' + $ast.Extent.EndLineNumber); break } }")
         proc = _run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        first, last = (int(v) for v in next(line for line in proc.stdout.splitlines() if line.startswith("LINES ")).split()[1:3])
-        self.assertTrue(capture_path.read_text(encoding="utf-8").splitlines()[first - 1].startswith("$capturedLength = "), "the first stop line is not the statement after the guard")
+        guard_first, guard_last, first, last = (int(v) for v in next(line for line in proc.stdout.splitlines() if line.startswith("LINES ")).split()[1:5])
+        lines = capture_path.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines[first - 1].startswith("$capturedLength = "), "the first stop line is not the statement after the guard")
+        self.assertTrue(lines[guard_first - 1].startswith("foreach ($envGate in "), "the first guard line is not the guard statement")
         block = GeneratorTests.capture_block(self.emitted())
+        self.assertIn(f"-Line ({guard_first}..{guard_last})", block, "the inherited values are not handed back on the committed capture's guard statement")
         self.assertIn(f"-Line ({first}..{last})", block, "the judging child does not stop at the committed capture's first statement after its guard")
         self.assertIn("Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + '''", block)
         self.assertIn("Set-PSBreakpoint -Command Start-Process", block)
         self.assertIn("' + $captureCommand)", block, "the scrub does not wrap the job's own capture command")
-        for name in ("MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "MLVAPP_PLAYBACK_SMOKE_TELEMETRY", "MLVAPP_INTERACTIVE_TRACE", "MLVAPP_CRASH_FORENSICS_LOG_DIR", "MLVAPP_RUN_NONCE"):
-            self.assertIn(f"'{name}'", block, f"the scrub does not keep {name}, which the capture writes by name")
-        for gone in ("$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "$scrubGuardPath", "'$ExtraEnv = @{ '", "$judgeCommand", "$captureRefusal", "$scrubbedNames"):
-            self.assertNotIn(gone, block, f"the off job still judges apart from the capture ({gone})")
+        self.assertIn("$scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE', 'MLVAPP_GPU_PLAYBACK_RECON', 'MLVAPP_GPU_EXPORT')\n", block)
+        for gone in ("$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "$scrubGuardPath", "'$ExtraEnv = @{ '", "$judgeCommand", "$captureRefusal", "$scrubbedNames",
+                     "'MLVAPP_RUN_NONCE'", "__CAPTURE_"):
+            self.assertNotIn(gone, block, f"the off job still judges apart from the capture, or keeps a guessed name ({gone})")
+        self.assertNotIn("Get-ReferenceFrameCaptureEnvWrites", GENERATOR.read_text(encoding="utf-8"), "the static write scan is still in the generator")
 
     def test_the_judgement_runs_in_the_captures_own_script_scope(self) -> None:
         # r18, adversary r17 pass A1 on 204ef128, its own input and its class: the capture binds [int]$Seconds = 30 (and its other parameters, and its
