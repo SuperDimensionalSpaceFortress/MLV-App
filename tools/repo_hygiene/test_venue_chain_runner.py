@@ -1396,6 +1396,8 @@ class VenueChainRunnerTests(unittest.TestCase):
             f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n"
             f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
             "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptRefusalsWithin' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+            # r11 (pass 18 A3): the abandoned branch reads the worker's own cause through Get-TranscriptAbandonedState (pure; a worker whose $G.cut is empty keeps the caller's reading)
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptAbandonedState' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
             "$deadline = [DateTime]::UtcNow.AddMinutes(10); $n = 0; $bad = 0; $dl = 0\n"
             "function Get-VenueLegSpecReadBoundSec { param($DeadlineUtc, $CapSec) 30.0 }\n"
             "foreach ($timing in 'answered', 'completed-late', 'running') { foreach ($ans in 'COMPLETE', 'CUT', 'NONE') { foreach ($wcd in $false, $true) { foreach ($clock in 'OK', 'TIMEOUT', 'DEADLINE') {\n"

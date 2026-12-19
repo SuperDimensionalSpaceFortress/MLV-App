@@ -314,6 +314,10 @@ public static class VenueLegSpecNative {
         string full, dir, leaf;
         try { full = Path.GetFullPath(path); dir = Path.GetDirectoryName(full); leaf = Path.GetFileName(full); } catch (Exception e) { error = e.Message; return 3; }
         if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(leaf)) { error = "'" + path + "' is not a file in a folder"; return 3; }
+        // VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r11 (adversary pass 18 A4): the grant is checked BEFORE the folder lookup too, so a worker first scheduled after its grant
+        // starts no native folder resolution (PinCheckedBy checks it again before the way is held)
+        string late0 = LateWhy(notAfterQpc, notAfterUtcTicks);
+        if (late0 != null) { error = "the grant ended before the folder lookup" + late0; return 4; }
         string finalDir;
         // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, BACKUP_SEMANTICS (a folder opens), links on the way FOLLOWED: the folder the name really lands in
         SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);

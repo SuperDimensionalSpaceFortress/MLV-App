@@ -117,7 +117,11 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     exit $code
 }
 
-function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [datetime]$NotAfterUtc = [datetime]::MaxValue) {
+function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [datetime]$NotAfterUtc = [datetime]::MaxValue, [hashtable]$Grant = $null) {
+    # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r11 (adversary pass 18 A3, A4): -Grant is a synchronized hashtable the caller also hands the worker in $ArgList. It is stamped
+    # here immediately before the worker starts (t0 = Stopwatch timestamp, bound = $Sec), so the worker checks the MONOTONIC grant before every lookup (one whose caller
+    # was descheduled past the grant starts none); stop is set when the wait gives up; and the worker's own cause (cut = 'deadline'), written before it emits its
+    # '#DEADLINE', is read whether or not the worker completed (a worker paused between that marker and its completion was abandoned unread: USAGE kind=unanswered).
     # Run $Script on a worker thread and give up after $Sec seconds: a UNC path of a host that is down can block a Test-Path for minutes. A worker still stuck when we give
     # up is abandoned (BeginStop, no wait), never joined: the process exits soon after.
     # VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A2 sibling): ONE WaitOne($Sec) slept through a UTC step and spent a caller's delay outside the grant. The wait is sliced
@@ -125,6 +129,7 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [da
     $ps = [powershell]::Create()
     [void]$ps.AddScript($Script.ToString())
     foreach ($a in $ArgList) { [void]$ps.AddArgument($a) }
+    if ($null -ne $Grant) { $Grant.bound = [double]$Sec; $Grant.stop = $false; $Grant.t0 = [Diagnostics.Stopwatch]::GetTimestamp() }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $async = $ps.BeginInvoke()
     $answered = $false
@@ -149,15 +154,17 @@ function Invoke-Bounded([scriptblock]$Script, [object[]]$ArgList, [int]$Sec, [da
         $lateUtc = ($NotAfterUtc -ne [datetime]::MaxValue -and [DateTime]::UtcNow -ge $NotAfterUtc)
         $late = ($sw.Elapsed.TotalSeconds -gt $Sec -or $lateUtc)
     } elseif ($async.IsCompleted) { $late = $true }
+    $workerCut = ($null -ne $Grant -and [string]$Grant.cut -ceq 'deadline')   # r11 (pass 18 A3): the worker's own cause, read whether or not it completed
     if ($late) {
         $lv = @(try { $ps.EndInvoke($async) } catch { } finally { $ps.Dispose() })
-        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($lateUtc -or $deadlineCut); value = $(if ($lv.Count -gt 0) { $lv[0] } else { $null }); error = "answered after the $Sec s cap or -NotAfterUtc" }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($lateUtc -or $deadlineCut -or $workerCut); value = $(if ($lv.Count -gt 0) { $lv[0] } else { $null }); error = "answered after the $Sec s cap or -NotAfterUtc" }
     }
     if (-not $answered) {
+        if ($null -ne $Grant) { $Grant.stop = $true; $workerCut = ([string]$Grant.cut -ceq 'deadline') }   # (r11: stop first, then the cause the worker wrote before it)
         try { [void]$ps.BeginStop($null, $null) } catch { }
         # r2 (A2 sibling): counted, so Complete-VenueProcess ends the process at exit instead of waiting for this worker
         & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
-        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = $deadlineCut; value = $null; error = "no answer in $Sec s" }
+        return [pscustomobject]@{ ok = $false; timedOut = $true; deadlineCut = ($deadlineCut -or $workerCut); value = $null; error = "no answer in $Sec s" }
     }
     try { $v = @($ps.EndInvoke($async)); [pscustomobject]@{ ok = $true; timedOut = $false; deadlineCut = $false; value = $(if ($v.Count -gt 0) { $v[0] } else { $null }); error = $null } }
     catch { [pscustomobject]@{ ok = $false; timedOut = $false; deadlineCut = $false; value = $null; error = $_.Exception.Message } }
@@ -321,23 +328,31 @@ $script:RunDirResolved = $RunDir
 $tkSec = [int][Math]::Min(30.0, [Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
 if ($tkSec -lt 1) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out before the chain transcript names were judged; no chain is started" }
 # r3 (r2 pass 5 A2 sibling): the wait ends at the deadline too (-NotAfterUtc, read again every slice), and the worker starts no lookup at or after it
+# r11 (adversary pass 18 A3, A4): the worker's grant (Invoke-Bounded -Grant): it starts no lookup past its MONOTONIC grant or once the wait gave up ('#GRANT': an
+# unanswered read, never an all-clear), and writes the deadline's cut into $G before it emits '#DEADLINE', so the cause survives a worker given up on before completing
+$tkGrant = [hashtable]::Synchronized(@{ t0 = [long]0; bound = [double]0; stop = $false; cut = '' })
 $tkRead = Invoke-Bounded {
-    param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks)
+    param([string]$Dir, [string[]]$Backends, [long]$NotAfterTicks, [hashtable]$G)
     @(foreach ($b in $Backends) {
-        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
+        if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
+        if ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) { $G.cut = 'grant'; '#GRANT'; break }
         # (r10, the chain's pass 17 A1 sibling :327: the last lookup's own end is sampled below the loop, so a lookup that returned past the deadline is the cut too)
         $tp = Join-Path $Dir "chain-$b.out.txt"
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
-    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { '#DEADLINE' }) -join "`n"
-} @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks) $tkSec $deadline
+    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE' }) -join "`n"
+} @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks, $tkGrant) $tkSec $deadline $tkGrant
 # r9 (the chain's pass 14 A1 siblings :308/:315/:318): a deadline cut SEEN by the worker ('#DEADLINE') or by the wait (deadlineCut) is the cap's stop, whatever the wall
 # clock reads now (one stepped back made it USAGE: a TRANSCRIPT_PATH_REFUSED path=<deadline>). pass 12 A5: a grant shorter than the 30 s cap was the room left before the
 # deadline (floored to whole seconds), so a wait that ran it out is the cap's stop too (BASELINE_CAP_EXCEEDED, exit 24), never a kind=unanswered USAGE refusal.
 $tkLines = @(([string]$tkRead.value) -split "`n" | Where-Object { $_ })
-$tkCut = ([bool]$tkRead.deadlineCut -or ($tkLines -ccontains '#DEADLINE') -or (-not $tkRead.ok -and [bool]$tkRead.timedOut -and $tkSec -lt 30))
+# r11 (pass 18 A4): a worker that stopped at its grant ('#GRANT') read only some names: it is an unanswered read (the cap's stop under a grant shorter than 30 s, else
+# kind=unanswered), never an empty all-clear
+$tkGrantCut = ($tkLines -ccontains '#GRANT')
+$tkCut = ([bool]$tkRead.deadlineCut -or ($tkLines -ccontains '#DEADLINE') -or ((((-not $tkRead.ok) -and [bool]$tkRead.timedOut) -or $tkGrantCut) -and $tkSec -lt 30))
 if ($tkCut -or [DateTime]::UtcNow -ge $deadline) { Stop-Baseline 'BASELINE_CAP_EXCEEDED' "-MaxTotalSec ran out while the chain transcript names were judged; no chain is started" }
+if ($tkGrantCut) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names were not all read within $tkSec s; no chain is started)" }
 if (-not $tkRead.ok) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED path=$RunDir kind=unanswered (the chain transcript names did not answer within $tkSec s: $($tkRead.error -replace '\s+', ' '); no chain is started)" }
 $tkFirst = $tkLines | Select-Object -First 1
 if ($tkFirst) { Stop-Baseline 'USAGE' "TRANSCRIPT_PATH_REFUSED $tkFirst (a chain transcript name in -RunDir is not a regular file; no chain is started)" }
@@ -436,6 +451,8 @@ function Write-ChainTranscriptCopy([string]$Backend, [string]$tText) {
             # r10 (adversary pass 17 A2): the native pin's last grant check is before its final-path metadata stage, so a pin can come back after the copy's grant ended;
             # the write starts only inside that grant (monotonic and UTC), else the copy is refused and nothing is written
             if ($rc -eq 0 -and ([Diagnostics.Stopwatch]::GetTimestamp() -ge $QpcEnd -or [DateTime]::UtcNow.Ticks -ge $UtcEnd)) { return "REFUSED path=$P kind=late (the pin answered after the copy's grant ended; nothing was written)" }
+            # r11 (adversary pass 18 A4, sibling :440): a pin that answered rc 4 (its grant ended), or any answer once the grant is over, starts no attribute lookup
+            if ($rc -ne 0 -and ($rc -eq 4 -or [Diagnostics.Stopwatch]::GetTimestamp() -ge $QpcEnd -or [DateTime]::UtcNow.Ticks -ge $UtcEnd)) { return "REFUSED path=$P kind=late (the copy's grant ended before its pin answered: $($e -replace '\s+', ' '); nothing was written)" }
             if ($rc -ne 0 -or -not $pp) {
                 $a = try { [IO.File]::GetAttributes($P) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
                 $k = $(if ($null -eq $a) { '' } elseif ($a -is [string]) { $a } elseif ($a -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($a -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($a -band [IO.FileAttributes]::Device) { 'device' } else { '' })
