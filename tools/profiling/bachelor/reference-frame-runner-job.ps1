@@ -1627,49 +1627,42 @@ $extraEnvPairs = @("MLVAPP_GPU_PLAYBACK_RECON = '0'", "MLVAPP_GPU_EXPORT = '0'")
         foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
             if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, 'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {
                 # the REAL inherited value, read before it is removed (r15, adversary r14 pass A2 on d9749c9e: a pinned guard that judges a value, not only a
-                # name, was handed '' and said OK); it stays in this process, in the table the guard is handed, and reaches no command line or file
+                # name, was handed '' and said OK); it stays in this process until the judgement below, whose process inherits it, and reaches no command
+                # line or file
                 $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)
             }
         }
-        $captureOverrides = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)
         # The capture REFUSES some inherited names (exit 44, its parent-environment guard: an MLVAPP_AUTOPLAY_* hook, MLVAPP_PLAY_PACE_MODE, a range-changing
         # variable; r14, adversary r13 pass-2 A1 on b3b1a1c5), and the scrub above removed them before the capture could see them, so a request the capture
-        # refuses ran. The names the scrub removed are judged here, in this process, by the VERIFIED bundle's own guard (the Test-GuiSmokeParentEnvironment the
-        # capture runs, from the same bytes, dot-sourced into a child scope), and a refusal is the capture's: its line, exit 44, and nothing launched. No
-        # scrubbed name or value is written into any command line (r14 pass on da9ee82f: 500 long names overflowed it, A2; a U+2019 name broke its parse, A3).
+        # refuses ran. So while the inherited names are STILL in this process, the VERIFIED bundle's own guard judges them as the capture would, and a
+        # refusal is the capture's: its output, exit 44, and nothing launched. No scrubbed name or value is written into any command line (r14 pass on
+        # da9ee82f: 500 long names overflowed it, A2; a U+2019 name broke its parse, A3): the judging process inherits them.
+        # THE JUDGEMENT IS THE CAPTURE'S OWN PREAMBLE, IN A PROCESS OF ITS OWN (r17, adversary r16 pass A2 on cf62b0fa; r17 pass A1 and A2 on 6a36effd).
+        # The guard was dot-sourced into this job, and judged its own table, so the job decided otherwise than the capture three ways: (r16 A2) the capture
+        # sets every -ExtraEnv key in its process BEFORE its calls, so an inherited MLVAPP_PLAYBACK_QUALITY_MODE=2 the profile's 1 replaces was refused here
+        # and accepted there; (r17 A2) the capture's -Environment call is handed its -ExtraEnv table, never the scrubbed names, so a guard that refuses a
+        # name in its table refused here only; (r17 A1) the gate's top level and the guard's body ran in this job's scopes, so `$script:StepLog = @()` in the
+        # gate replaced the job's step log and its refusal failed untyped. A child pwsh now runs, from the job's very -ExtraEnv text, what the capture runs
+        # before its first other step (capture-reference-frame.ps1: $ErrorActionPreference = 'Stop'; each -ExtraEnv key set in its environment; the gate
+        # dot-sourced; both calls read one element per call, `$envGate.verdict -ne 'OK'` refusing with "CAPTURE: REFUSED - <message>" and exit 44). Its
+        # exit code is the verdict: 0 accepts; 44 is the capture's refusal and the child's output is the capture's output; anything else is a setup failure
+        # (227), as a guard that threw was before. The gate's load output stays out of the calls, as in the capture (r15, adversary r15 pass A1 on 600d8ea2).
         if ($scrubbedNames.Count -gt 0) {
             $scrubGuardPath = Join-Path $BundleDir 'gui-smoke-length-gate.ps1'
-            # the guard's output is read EXACTLY as the capture reads its own calls (capture-reference-frame.ps1: one element per call, `$envGate.verdict -ne 'OK'`
-            # refuses, the line is "CAPTURE: REFUSED - $($envGate.message)"): r15, adversary r15 pass A2 on eabe7234, a guard that wrote a refusal and then an
-            # OK record was refused by the capture and admitted here, where only the last record was read. Both of the capture's calls are made, while the
-            # inherited names are STILL in this process (r15, adversary r15 pass A2 on 600d8ea2: a guard that judges the process environment only when it is
-            # called with no table refused the capture's no-argument call and passed this one): the no-argument call, then the -Environment call with the
-            # names and their values. The script's own output while it loads is not a guard record, as in the capture, where the dot-source line stands outside
-            # its calls (r15, adversary r15 pass A1 on 600d8ea2).
-            # THE VALUES THE CAPTURE WOULD JUDGE (r17, adversary r16 pass A2 on cf62b0fa): the capture sets every -ExtraEnv key in its own process BEFORE its
-            # two calls (capture-reference-frame.ps1: Set-Item env: for each key, then the guard), so an inherited name this job's -ExtraEnv also sets is
-            # never judged at its inherited value there: an inherited MLVAPP_PLAYBACK_QUALITY_MODE=2 the profile's 1 replaces was refused here (44) and accepted
-            # by the capture. Each such name is judged at the value the job hands the capture, in both calls: in the table, and in this process for the
-            # no-argument call. The values are read back from the very pairs the -ExtraEnv above is built from, so the two cannot differ.
-            foreach ($extraEnvPair in $extraEnvPairs) {
-                $overrideMatch = [regex]::Match([string]$extraEnvPair, "(?s)^([^ ]+) = '(.*)'\z")
-                if (-not $overrideMatch.Success) { $captureRefusal = 'CAPTURE: REFUSED - EXTRA_ENV_UNREADABLE'; break }
-                $captureOverrides[$overrideMatch.Groups[1].Value] = $overrideMatch.Groups[2].Value.Replace("''", "'")
-            }
-            foreach ($overrideName in @($captureOverrides.Keys)) {
-                if ($scrubbedNames.ContainsKey($overrideName)) { $scrubbedNames[$overrideName] = [string]$captureOverrides[$overrideName] }
-                [Environment]::SetEnvironmentVariable([string]$overrideName, [string]$captureOverrides[$overrideName])
-            }
-            # (an unreadable pair is already a refusal above; a guard refusal can only replace it with another)
-            $envGates = & { $null = . $scrubGuardPath; , @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $scrubbedNames)) }
-            foreach ($envGate in $envGates) {
-                if ($envGate.verdict -ne 'OK') { $captureRefusal = "CAPTURE: REFUSED - $($envGate.message)"; break }
-            }
+            $guardCommand = @(
+                '$ErrorActionPreference = ''Stop'''
+                ('$ExtraEnv = @{ ' + ($extraEnvPairs -join '; ') + ' }')
+                'foreach ($k in $ExtraEnv.Keys) { Set-Item -Path (''env:'' + $k) -Value ([string]$ExtraEnv[$k]) }'
+                ('$null = . ''' + $scrubGuardPath.Replace("'", "''") + '''')
+                'foreach ($envGate in @((Test-GuiSmokeParentEnvironment), (Test-GuiSmokeParentEnvironment -Environment $ExtraEnv))) { if ($envGate.verdict -ne ''OK'') { Write-Output (''CAPTURE: REFUSED - '' + $envGate.message); exit 44 } }'
+                'exit 0'
+            ) -join '; '
+            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $guardCommand 2>&1 | ForEach-Object { "$_" })
+            $guardRc = $LASTEXITCODE
+            if ($guardRc -eq 44) { $captureRefusal = $guardOutput } elseif ($guardRc -ne 0) { throw "SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')" }
         }
         # only now, after the judgement, are the inherited names removed
         foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }
-        # and the -ExtraEnv values set for the judgement only (r17): the job's process carries none of them past it (the two switches are set again below)
-        foreach ($overrideName in @($captureOverrides.Keys)) { [Environment]::SetEnvironmentVariable([string]$overrideName, [NullString]::Value) }
         $env:MLVAPP_GPU_PLAYBACK_RECON = '0'
         $env:MLVAPP_GPU_EXPORT = '0'
 '@.TrimEnd()
