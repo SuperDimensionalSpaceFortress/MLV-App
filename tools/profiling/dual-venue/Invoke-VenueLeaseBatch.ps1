@@ -1982,17 +1982,6 @@ function Invoke-QuietProbe([string]$Name, [string]$Phase, [int]$MaxWaitSec, $The
     } elseif ($gatePin.state -ceq 'PINNED') {
         $script:QuietGatePin = $gatePin.pin
         if (-not (Test-RunDirWrite (Join-Path $RunDir 'gate.log'))) { return [pscustomobject]@{ verdict = 'WRITE_REFUSED'; code = 'none'; mean = $null; reason = 'WRITE_REFUSED'; foreignFloor = $false; heat = 'unknown'; heatText = 'no probe' } }
-        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): the pin fixes WHICH file the probe appends to, not its encoding. A run dir reused with a gate.log another tool wrote
-        # in UTF-16 took the probe's UTF-8 hard-cutoff lines, and a reader that honours the mark (VenueChain.psm1 ConvertFrom-VenueGateLog) lost the new PROBE records from the
-        # quiet-rate history. The mark is read HERE, through the pin (the pinned file itself), before the launch-time claim, lease and deadline asks below (a read that stalls on
-        # a share only spends room they ask again), never on the probe's bounded path: a UTF-16 / UTF-32 log is handed to the probe with -GateLogEncoding, so every line keeps the
-        # file's encoding. A mark that cannot be read fails closed: typed GATE_LOG_ENCODING_UNREADABLE on stderr and no gate log for this probe (the file is left as it is).
-        $gateEnc = $(if (Get-Command Get-VenuePinnedLogEncoding -ErrorAction Ignore) { Get-VenuePinnedLogEncoding -Pin $gatePin.pin -Path (Join-Path $RunDir 'gate.log') } else { [pscustomobject]@{ state = 'UTF8'; name = ''; reason = '' } })
-        if ($gateEnc.state -ceq 'FOREIGN') { $qArgs += @('-GateLogEncoding', $gateEnc.name) }
-        elseif ($gateEnc.state -cne 'UTF8') {
-            [Console]::Error.WriteLine("GATE_LOG_ENCODING_UNREADABLE gate log not handed to the probe ${Name}: $($gateEnc.reason -replace '\s+', ' ')")
-            $gi = [Array]::IndexOf($qArgs, '-GateLog'); $qArgs = @($qArgs[0..($gi - 1)] + $qArgs[($gi + 2)..($qArgs.Count - 1)])
-        }
     }
     # r8 (adversary-f52a32d6.json A1): the instant the wait's END is counted from (-WaitUntilUtc below) is read FIRST, before every cut of the wait (the idle allowance and
     # the lease room in Get-ProbeLaunchVerdict, the thermal cap below). Each cut then reads its own clock later, so a stall anywhere between here and the dispatch only shortens

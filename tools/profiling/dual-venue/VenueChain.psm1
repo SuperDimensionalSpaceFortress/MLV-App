@@ -809,6 +809,55 @@ function Release-VenueClaim {
     }
 }
 
+function Read-VenueGateLogProbeLines {
+    <#
+    .SYNOPSIS
+    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): every line of a gate log's bytes that starts with 'PROBE venue-quiet-probe-', in file order, WHATEVER encoding each
+    line was written in. A gate log can hold lines in more than one encoding: Wait-VenueQuiet.ps1 appends with Add-Content (which keeps an existing file's mark) and, under a hard
+    cutoff, in UTF-8 with no mark, so a run dir reused with a gate.log another tool wrote with a UTF-16 mark ends up mixed. Read whole in the file's own encoding
+    ([IO.File]::ReadAllLines), the UTF-8 lines in a UTF-16 file decoded as other characters and their PROBE records were lost from the quiet-rate history. Every writer
+    is left as it is (r1-r3 and the r8 first pass showed that any read of the mark before an append adds I/O, a stale decision or a refusal to the bounded probe path);
+    the READER finds each record in the encoding it was written in instead.
+    How: the marker 'PROBE venue-quiet-probe-' is searched for in each encoding a writer can produce (UTF-8, UTF-16 LE/BE, UTF-32 LE/BE: Add-Content keeps any of the marks
+    StreamReader detects), at EVERY byte offset (an odd-length UTF-8 line before a UTF-16 one shifts it), by an ordinal search over the bytes read as Latin-1 (one char per
+    byte). A hit counts only at a line start: offset 0, just after a byte-order mark at the file's start, or after a line break in any of those encodings (0x0A or 0x0D
+    followed by at most three 0x00 bytes). The line is decoded from there in the hit's encoding up to its first CR or LF (at most 2048 bytes: the record the caller parses is
+    its first hundred or so characters). A file in one encoding yields the PROBE lines ReadAllLines gave (it breaks lines at CR, LF and CRLF too); a UTF-16 LE line can also
+    be seen as UTF-16 BE one byte earlier (or UTF-32 LE as BE three bytes earlier), which decodes to the same record, and the caller counts a job id once.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    if ($Bytes.Length -eq 0) { return }
+    $latin = [Text.Encoding]::Latin1.GetString($Bytes)
+    $encs = @([Text.UTF8Encoding]::new($false), [Text.UnicodeEncoding]::new($false, $false), [Text.UnicodeEncoding]::new($true, $false), [Text.UTF32Encoding]::new($false, $false), [Text.UTF32Encoding]::new($true, $false))
+    $boms = @([byte[]](0xEF, 0xBB, 0xBF), [byte[]](0xFF, 0xFE), [byte[]](0xFE, 0xFF), [byte[]](0xFF, 0xFE, 0x00, 0x00), [byte[]](0x00, 0x00, 0xFE, 0xFF))
+    $hits = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in $encs) {
+        $mark = [Text.Encoding]::Latin1.GetString($e.GetBytes('PROBE venue-quiet-probe-'))
+        $i = $latin.IndexOf($mark, [StringComparison]::Ordinal)
+        while ($i -ge 0) {
+            $atStart = ($i -eq 0)
+            if (-not $atStart) {
+                foreach ($b in $boms) {
+                    if ($b.Length -eq $i) { $same = $true; for ($k = 0; $k -lt $i; $k++) { if ($Bytes[$k] -ne $b[$k]) { $same = $false; break } }; if ($same) { $atStart = $true; break } }
+                }
+            }
+            if (-not $atStart) {
+                $j = $i - 1; $z = 0
+                while ($j -ge 0 -and $Bytes[$j] -eq 0 -and $z -lt 3) { $j--; $z++ }
+                $atStart = ($j -ge 0 -and ($Bytes[$j] -eq 0x0A -or $Bytes[$j] -eq 0x0D))
+            }
+            if ($atStart) {
+                $text = $e.GetString($Bytes, $i, [Math]::Min($Bytes.Length - $i, 2048))
+                $nl = $text.IndexOfAny([char[]]@([char]10, [char]13))
+                if ($nl -ge 0) { $text = $text.Substring(0, $nl) }
+                $hits.Add([pscustomobject]@{ at = $i; ord = $hits.Count; line = $text })
+            }
+            $i = $latin.IndexOf($mark, $i + 1, [StringComparison]::Ordinal)
+        }
+    }
+    foreach ($h in @($hits | Sort-Object -Property at, ord)) { $h.line }
+}
+
 function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
@@ -820,7 +869,7 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadAllLines($p)) {
+        foreach ($line in (Read-VenueGateLogProbeLines -Bytes ([IO.File]::ReadAllBytes($p)))) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value
