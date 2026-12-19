@@ -916,7 +916,21 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     # (pass 2 A4; r2 A2, A3: the zone root stays, and a link's target vanishes only with its entry)
                     # (r5 pass 2, adversary 9b86919c A1 sibling: listed only while it is still the folder identified above, the link's target or the owned folder)
                     $tk = $(if ($lk.Count -gt 0) { [string]$lk[0].id } elseif ($z.ownedIds.ContainsKey([string]$d)) { [string]$z.ownedIds[[string]$d] } else { '' })
-                    $walk = New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) -TopKey $tk
+                    # r9 (adversary f5bb12b8 A1): in a zone whose leaf names are owned folders (leafDirsDeep), the inspected folder may have been renamed to another owned name
+                    # (sheet-review-x.png -> sheet-REVIEW-x.png in a case-sensitive folder) before the held root view above, which accepted it there by its identity. It is that
+                    # same folder, so it is walked at the name the SAME root view lists its identity under, never looked for at its old spelling (nothing there, its identity still
+                    # on the volume: "moved away"). Renamed to a name that is no owned name, it is out of the zone's names: still moved away (below).
+                    if ($deepZone -and $lk.Count -eq 0 -and $tk -and $rootView.PSObject.Properties['subIds'] -and $null -ne $rootView.subIds) {
+                        $atName = ''
+                        if (-not ($rootView.subIds.TryGetValue([string]$d, [ref]$atName) -and $atName -ceq $tk)) {
+                            foreach ($e in $rootView.subIds.GetEnumerator()) {
+                                if ($e.Value -cne $tk) { continue }
+                                $en = [string]$e.Key
+                                if (@($z.leaf | Where-Object { [regex]::IsMatch($en, $_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant) }).Count -gt 0) { $dp = Join-Path $z.root $en; break }
+                            }
+                        }
+                    }
+                    $walk =New-ListedScope -Keep $zoneAt -Top $dp -MayVanish ($lk.Count -eq 0) -Entry $(if ($lk.Count -gt 0) { $lk[0].entry } else { '' }) -TopKey $tk
                     # (r3, adversary 7bec4817 A2-A4: each file's scope is the one its listing gave it, naming every folder it was listed from by identity)
                     if (Test-Path -LiteralPath $dp -PathType Container) { foreach ($c in @(Get-ListedChildItem -LiteralPath $dp -File -Recurse -Scope $walk)) { $scan.Add([pscustomobject]@{ item = $c; scope = $c.listedScope }) } }
                     elseif ($lk.Count -eq 0 -and $tk -and (Test-AnchorStillOnVolume (New-ListedAnchor -Name $dp -Key $tk))) { throw "the owned folder '$dp' was moved away after it was listed" }   # (r7 A1 sibling)
@@ -1173,11 +1187,27 @@ function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switc
         if ($Key -and $k -cne $Key) { throw "the folder '$Path' is no longer the folder whose identity was read" }
         # r8 (adversary 8677c365 A3): each subfolder's identity off this held handle, read BEFORE the names below, so every subfolder those names list has the identity it
         # was listed with (one created between the two reads has none: its caller reads it)
-        $subIds = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
         $gci = @{ LiteralPath = $p; Force = $true; ErrorAction = 'Stop' }
         if ($File) { $gci.File = $true }
         if ($Directory) { $gci.Directory = $true }
-        $items = @(Get-ChildItem @gci)
+        # r9 (adversary f5bb12b8 A2): the names come from a second enumeration, so a subfolder replaced (or one that appeared and vanished) between the two was paired with
+        # an identity that is not its own. The ids are read again AFTER the names, and every subfolder the names list (a directory entry that is no reparse point, the
+        # entries SubfolderIds reads) must carry the SAME identity in both reads, so the identity is the very entry the names returned. A folder whose subfolders changed
+        # in between is listed again (it is held: only its entries can change), at most 3 times; one that never holds still throws (fail closed: OUTPUT_ZONE_UNRESOLVED).
+        $items = $null; $subIds = $null
+        for ($try = 1; $null -eq $items; $try++) {
+            $before = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
+            $got = @(Get-ChildItem @gci)
+            $after = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
+            $stable = $true
+            foreach ($c in $got) {
+                if (-not $c.PSIsContainer -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $kb = ''; $ka = ''
+                if (-not ($before.TryGetValue([string]$c.Name, [ref]$kb) -and $after.TryGetValue([string]$c.Name, [ref]$ka) -and $kb -ceq $ka)) { $stable = $false; break }
+            }
+            if ($stable) { $items = $got; $subIds = $after }
+            elseif ($try -ge 3) { throw "the folder '$Path' kept changing while it was listed ($try listings): its subfolders cannot be paired with their identities" }
+        }
     } finally { $h.Dispose() }
     [pscustomobject]@{ key = $k; phys = $p; items = $items; subIds = $subIds }
 }

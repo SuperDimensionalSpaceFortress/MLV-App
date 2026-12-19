@@ -13061,6 +13061,118 @@ public static class VenueLeaseBatchFinalPath {
                 self.assertFalse(sub.exists())
                 self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a subfolder deleted after its parent's held listing was refused: {got}")
 
+    # ---- r9 (adversary f5bb12b8 A1, A2)
+
+    def _r9_case_renamed_sheet(self, alias: bool) -> dict:
+        # a case-sensitive -SheetCopyDir holding the inspected owned folder sheet-review-...png; right before the hard-link scan's root view (the 2nd sheets listing) it is
+        # renamed through rename-tmp to sheet-REVIEW-...png. alias: a second name of the input inside it.
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        made = subprocess.run(["fsutil", "file", "setCaseSensitiveInfo", str(sheets), "enable"], capture_output=True, text=True, timeout=60)
+        if made.returncode != 0:
+            self.skipTest(f"no per-directory case sensitivity on this host: {made.stdout} {made.stderr}")
+        owned = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        owned.mkdir()
+        if alias:
+            os.link(self.spec, owned / "alias.png")
+        tmp = sheets / "rename-tmp"
+        upper = sheets / "sheet-REVIEW-bachelor-cpu-baseline.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $script:caseRenamed = $false; $hlR9 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 2) {{ [IO.Directory]::Move('{psq(owned)}', '{psq(tmp)}'); [IO.Directory]::Move('{psq(tmp)}', '{psq(upper)}'); $script:caseRenamed = $true }} }}\n"
+               "    & $hlR9 @PSBoundParameters }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member caseRenamed $script:caseRenamed\n")
+        self.assertTrue(got["caseRenamed"], got)
+        self.assertEqual(sorted(p.name for p in sheets.iterdir()), ["sheet-REVIEW-bachelor-cpu-baseline.png"])
+        return got
+
+    def test_r9_a1_an_inspected_sheet_folder_renamed_by_case_in_a_case_sensitive_folder_is_walked_at_its_new_name(self) -> None:
+        # r9 (adversary f5bb12b8 A1): in a case-sensitive -SheetCopyDir the root view accepted the renamed folder by its identity (r8 A2), but the owned-folder pass still
+        # looked for it at its old spelling only, found nothing there and its identity still on the volume, and threw "moved away": OUTPUT_ZONE_UNRESOLVED for an input
+        # outside every zone. The folder is found by its identity in the same held root view and walked at its new name: clear. RED on f5bb12b8.
+        self._assert_skipped(self._r9_case_renamed_sheet(alias=False))
+
+    def test_r9_a1_the_renamed_sheet_folder_is_walked_so_an_alias_in_it_is_still_found(self) -> None:
+        # the same rename with a hard link of the input inside the folder: walked at its new name, the alias is found (a hard link, not an unresolved output). RED on f5bb12b8.
+        got = self._r9_case_renamed_sheet(alias=True)
+        self.assertFalse(got["unresolved"], f"the renamed sheet folder was not walked: {got}")
+        self.assertIn("hard link", got["why"], got)
+        self.assertIn("sheet-REVIEW-bachelor-cpu-baseline.png", got["why"], got)
+
+    def _r9_swap_pre(self, swaps: int, delete_after: bool, appear_only: bool = False) -> str:
+        # Get-ChildItem of run\quiet, inside quiet's held listing (after its native subfolder enumeration, before the names): on each of the first `swaps` listings, quiet\sub (A)
+        # is moved out to retired-<n> and an empty quiet\sub (B) is made; appear_only: no sub before, an empty one appears. delete_after: B is deleted once the names are read.
+        sub = self.run_dir / "quiet" / "sub"
+        retired = self.case / "retired"
+        return ("$script:swaps = 0; $gciR9 = ${function:Get-ChildItem}\n"
+                "function Get-ChildItem { [CmdletBinding()] param([string]$LiteralPath, [switch]$Force, [switch]$Recurse, [switch]$File, [switch]$Directory)\n"
+                f"    $hit = ($LiteralPath.TrimEnd('\\') -like '*\\run\\quiet') -and $script:swaps -lt {swaps}\n"
+                "    if ($hit) { $script:swaps++\n"
+                f"        if (-not ${'true' if appear_only else 'false'}) {{ [IO.Directory]::Move('{psq(sub)}', '{psq(retired)}-' + $script:swaps) }}\n"
+                f"        $null = [IO.Directory]::CreateDirectory('{psq(sub)}') }}\n"
+                "    $r = & $gciR9 @PSBoundParameters\n"
+                f"    if ($hit -and ${'true' if delete_after else 'false'}) {{ [IO.Directory]::Delete('{psq(sub)}', $true) }}\n"
+                "    $r }\n")
+
+    def test_r9_a2_a_subfolder_replaced_before_the_names_and_deleted_after_them_is_gone(self) -> None:
+        # r9 (adversary f5bb12b8 A2): quiet's native enumeration reads sub as A; A is moved to retired and an empty sub (B) made before Get-ChildItem; B is deleted after it.
+        # The name was paired with A's identity, so B's failed descent read as "renamed away" (A is still on the volume): OUTPUT_ZONE_UNRESOLVED in both guards. The ids are
+        # read before AND after the names, and a listing whose subfolders changed in between is taken again: B deleted names nothing. RED on f5bb12b8.
+        for kind in ("scan", "dest"):
+            with self.subTest(guard=kind):
+                sub = self.run_dir / "quiet" / "sub"
+                if not sub.exists():
+                    sub.mkdir()
+                    (sub / "deep.txt").write_text("d", encoding="utf-8")
+                for old in self.case.glob("retired-*"):
+                    shutil.rmtree(old)
+                pre = self._r9_swap_pre(1, delete_after=True)
+                post = "$out | Add-Member swaps $script:swaps\n"
+                got = (self._run("identity", None, pre=pre, post=post) if kind == "scan" else
+                       self._run("identity", None, pre=pre, post=post, dest=self.run_dir / "quiet", directory=True))
+                self.assertEqual(got["swaps"], 1, got)
+                self.assertFalse(sub.exists())
+                self.assertTrue((self.case / "retired-1" / "deep.txt").exists())
+                self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a replaced-then-deleted subfolder was refused: {got}")
+
+    def test_r9_a2_variant_a_subfolder_absent_at_the_enumeration_that_appears_and_is_deleted_is_gone(self) -> None:
+        # the variant: no sub at the native enumeration; one appears for Get-ChildItem and is deleted after it. Its fallback identity read was outside the vanished-name
+        # handling (not found threw): OUTPUT_ZONE_UNRESOLVED. RED on f5bb12b8.
+        shutil.rmtree(self.run_dir / "quiet" / "sub")
+        for kind in ("scan", "dest"):
+            with self.subTest(guard=kind):
+                pre = self._r9_swap_pre(1, delete_after=True, appear_only=True)
+                post = "$out | Add-Member swaps $script:swaps\n"
+                got = (self._run("identity", None, pre=pre, post=post) if kind == "scan" else
+                       self._run("identity", None, pre=pre, post=post, dest=self.run_dir / "quiet", directory=True))
+                self.assertEqual(got["swaps"], 1, got)
+                self.assertFalse((self.run_dir / "quiet" / "sub").exists())
+                self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a subfolder that appeared and vanished within the listing was refused: {got}")
+
+    def test_r9_a2_listing_retry_budget_sweep(self) -> None:
+        # TIMING-BOUND sweep of the one budget this fix adds (the held listing is taken at most 3 times): the subfolder is swapped on each of the first k listings of quiet,
+        # k = 0..5 across the bound. k < 3: a later listing is stable, B (kept) is walked as itself, clear. k >= 3: every listing changed, the folder never held still:
+        # OUTPUT_ZONE_UNRESOLVED (fail closed), and quiet is listed exactly 3 times. Deterministic: the swap is a seam on the listing itself, no sleep.
+        sub = self.run_dir / "quiet" / "sub"
+        for k in range(0, 6):
+            with self.subTest(swaps=k):
+                if sub.exists():
+                    shutil.rmtree(sub)
+                sub.mkdir()
+                (sub / "deep.txt").write_text("d", encoding="utf-8")
+                for old in self.case.glob("retired-*"):
+                    shutil.rmtree(old)
+                pre = self._r9_swap_pre(k, delete_after=False)
+                got = self._run("identity", None, pre=pre, post="$out | Add-Member swaps $script:swaps\n")
+                if k < 3:
+                    self.assertEqual(got["swaps"], k, got)
+                    self._assert_skipped(got)
+                else:
+                    self.assertEqual(got["swaps"], 3, f"the held listing is taken at most 3 times: {got}")
+                    self._assert_unresolved(got)
+                    self.assertIn("kept changing", got["why"], got)
+
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 
     def test_contrast_dangling_runner_owned_link_still_refuses(self) -> None:
