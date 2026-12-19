@@ -262,6 +262,9 @@ if ($LegSet) {
     # stopReason DEADLINE), as an expired -DeadlineUtc always did; every other planner refusal is still a usage refusal (exit 2)
     $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline }
     catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { $planDeadlineHit = $true; $legSetDeadlineWhy = [string]$_.Exception.Message; $null } else { Stop-Usage $_.Exception.Message } }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A4 sibling): a plan RECEIVED at or past -DeadlineUtc is the deadline's too, however complete: unplanned, and
+    # the plan falls through to the deadline guard (exit 3), never read or judged further
+    if ($null -ne $sp -and $deadline -is [datetime] -and [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true; $legSetDeadlineWhy = "DVE_LEGSET_DEADLINE the leg-set plan for '$LegSet' answered at or past the run's deadline; nothing was planned"; $sp = $null }
     # r6 (adversary-de8e3799.json A3): the planned leg type is read HERE, at planning, before any leg runs; a spec replaced later never grants an exemption
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): no second read of the path. The type is the planner's own (Get-DvLegSetPlan judged it from the
     # bytes it hashed), and the planner's raw sha256 goes to the child as -ExpectSpecSha256, so the leg runs the planned bytes or refuses DVE_LEG_SPEC_CHANGED

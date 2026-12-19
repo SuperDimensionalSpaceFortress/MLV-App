@@ -3165,8 +3165,11 @@ function Get-DvLegSetPlan {
     }
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 15 A2): the plan itself is answered only before the end: decoding, validation and expansion after the last read
     # ran past it, and a complete plan came back late (the batch then refused its shape read as usage, exit 2). A plan finished at or past the end is DVE_LEGSET_DEADLINE.
+    # r9 (adversary pass 16 A4): the answer is BUILT first and the end checked after it, so a pause between the check and the construction can no longer publish a plan
+    # built past the end; the callers (the batch's -LegSet route, the chain) check the end once more on the answer they receive
+    $setPlan = [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
     & $planDeadline 'the plan it built'
-    [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
+    $setPlan
 }
 
 function Get-DvSmokeSessionLineFields {

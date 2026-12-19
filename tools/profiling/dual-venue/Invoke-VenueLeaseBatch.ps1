@@ -913,16 +913,26 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
     # r7 (pass 12 A5): and the UTC read is BRACKETED by two reads of the budget's clock, so a pause on either side of it is measured: the absolute end is judged on the UTC
     # sample plus the time the budget's clock saw pass after the first read (an upper bound on UTC at the second read), the relative end on the second read. One decision, at
     # one instant, on both clocks: a pause between the UTC read and the relative read can no longer leave a stale UTC sample admitting a read past the absolute end.
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A5): an absolute end this budget was SEEN past (a UTC sample at or past endUtc) is final for the budget: a
+    # UTC clock stepped back afterwards never admits another read on it (the sample said the end had come)
+    if ($null -ne $script:guardCutSeenFor -and [object]::ReferenceEquals($script:guardCutSeenFor, $gb)) { return $false }
     $askC1 = $gb.clock.Elapsed.TotalSeconds
     if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc) {
-        $askUtc = Get-GuardUtcNow
+        # r8 (pass 13 A2): which side of the UTC read a pause fell on is unknown, so a pause BEFORE it (already inside the UTC sample) was charged twice.
+        # r9 (adversary pass 15 A1 = pass 16 A2): r8's re-sample above a 1 ms threshold still charged a pause under it twice (0.4 ms of room read as -0.4 ms). TWO UTC reads,
+        # each bracketed (C1 U1 C2 U2 C3), give two upper bounds on UTC at C3: U1 + (C3 - C1) and U2 + (C3 - C2). ONE pause anywhere is charged once by at least one of them
+        # (before U1: U2's; between U1 and C2: both; between C2 and U2: U1's; after U2: both), so their minimum is exact for one pause and never below the real UTC (fail
+        # closed). Each raw sample is a lower bound on now too: a sample at or past the end is the end, whatever a later sample says (pass 16 A5).
+        $askU1 = Get-GuardUtcNow
         $askC2 = $gb.clock.Elapsed.TotalSeconds
-        # r8 (pass 13 A2): which side of the UTC read a pause fell on is unknown, so a pause BEFORE it (already inside the UTC sample) was charged twice and a read with 4 s
-        # left was refused. A bracket wider than 1 ms is sampled again (up to three times; the last budget-clock read opens the next bracket) and only the LAST bracket's width
-        # is charged: one pause is measured once, and a thread paused on every try is still charged its whole last pause (fail closed).
-        # (r8 adversary pass 14 A1: the threshold is 1 ms, not 50: a 40 ms pause before the UTC read skipped the re-sample and refused 15 ms of valid room)
-        for ($askTry = 0; $askTry -lt 3 -and ($askC2 - $askC1) -gt 0.001; $askTry++) { $askC1 = $askC2; $askUtc = Get-GuardUtcNow; $askC2 = $gb.clock.Elapsed.TotalSeconds }
-        if ($askUtc.AddSeconds([Math]::Max(0.0, $askC2 - $askC1) + $AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
+        $askU2 = Get-GuardUtcNow
+        $askC3 = $gb.clock.Elapsed.TotalSeconds
+        $askB1 = $askU1.AddSeconds([Math]::Max(0.0, $askC3 - $askC1)); $askB2 = $askU2.AddSeconds([Math]::Max(0.0, $askC3 - $askC2))
+        $askAt = $(if ($askB1 -le $askB2) { $askB1 } else { $askB2 })
+        foreach ($u in @($askU1, $askU2)) { if ($u -gt $askAt) { $askAt = $u } }
+        if ($askAt -ge [DateTime]$gb.endUtc) { $script:guardCutSeenFor = $gb; return $false }
+        if ($askAt.AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
+        $askC2 = $askC3
     } else { $askC2 = $askC1 }
     $askC2 + $AheadSec -lt $endSec
 }
@@ -1025,12 +1035,22 @@ function Get-InputOutputRefusal {
         # a moment later, so each of the three asks lists again, 200 ms apart (inside the guard worker's bound, which gives up on the whole pass), and the LAST answer stands
         # (pass 5 A3: and no ask starts once the guard's budget is spent: an answer reached in the 0.5 s grace by an ask started after it would authorize a late pass)
         $code = ''
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A3, siblings :1031 :1059): a classification the window cut (not started, or a GUARD_END inside it) is NO
+        # answer about the input. On the first ask nothing has answered yet, so the pass returns the no-answer end hit (the sticky answers first) and a claim poll asks
+        # again; it was INPUT_UNREADABLE, an answered refusal that skipped the claim-wait retry (exit 2). On a later ask the last ANSWERED classification stands.
         for ($ask = 1; $ask -le 3; $ask++) {
             $why = Get-RunDirOutputRefusal $g.path
             if (-not $why -or -not $script:refusalInputUnopened) { $code = ''; break }
-            if (-not (Test-GuardAskRoom 0)) { $code = 'INPUT_UNREADABLE'; break }   # (r3 pass 7 A4: the classification read is a read too; past the end the miss stands)
+            $answered = $code
+            if (-not (Test-GuardAskRoom 0)) {   # (r3 pass 7 A4: the classification read is a read too; none starts past the end)
+                if (-not $answered) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the classification read' -Ended)) }
+                break
+            }
             $code = Get-InputUnresolvedCode $g.path
-            if ($code -ceq 'GUARD_END') { $code = 'INPUT_UNREADABLE'; break }   # (r5 pass 9 A2: a classification read past the window was not started; the miss stands, as above)
+            if ($code -ceq 'GUARD_END') {   # (r5 pass 9 A2: a classification read past the window was not started, or the window closed inside it)
+                if (-not $answered) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the classification read' -Ended)) }
+                $code = $answered; break
+            }
             # (r3 pass 6 A1: and checked again AFTER the pause, which can overshoot: no listing starts past the budget or its absolute end)
             if ($ask -lt 3) { if (-not (Test-GuardAskRoom)) { break }; [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break } }
         }
@@ -1056,7 +1076,8 @@ function Get-InputOutputRefusal {
             # (r5 pass 9 A2: a data-open read that would have started past the window was not started: no answer about this input, so the sticky answers, then the end hit)
             if ($code -ceq 'GUARD_END') { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the data open' -Ended)) }
             if ($retried -and -not $code) {
-                if (-not (Test-GuardAskRoom 0)) { $code = 'INPUT_UNREADABLE' }
+                # (r9 pass 16 A3 sibling: an open that recovered on a re-ask, with no room left to LIST it again, got no answer about an alias: the no-answer end hit, not INPUT_UNREADABLE)
+                if (-not (Test-GuardAskRoom 0)) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the re-listing' -Ended)) }
                 else {
                     $why = Get-RunDirOutputRefusal $g.path
                     if ($why -and $script:refusalGuardEnded) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the listing' -Ended)) }   # (r4 pass 8 A4)
@@ -1435,13 +1456,22 @@ function Invoke-InputGuard {
         # r7 (pass 12 A5): the UTC read is bracketed by two reads of the budget's clock; the UTC room is charged the time seen to pass between them, so a pause on either side
         # of the UTC read is spent from BOTH ends (a stale UTC sample launched a worker 0.1 s past the absolute end)
         $launchC1 = $gb.clock.Elapsed.TotalSeconds
-        $launchUtcLeft = $(if ($null -ne $endUtc) { ($endUtc - (Get-GuardUtcNow)).TotalSeconds } else { [double]::PositiveInfinity })
-        $launchC2 = $gb.clock.Elapsed.TotalSeconds
-        # r8 (pass 13 A2 sibling): a bracket wider than 1 ms is sampled again (up to three times) and only the last one's width is charged, as Test-GuardAskRoom does: a pause
-        # BEFORE the UTC read is already in its sample, and charging it again computed -2 s of launch room with 4 s left (adversary pass 14 A1: 1 ms, not 50)
-        for ($launchTry = 0; $null -ne $endUtc -and $launchTry -lt 3 -and ($launchC2 - $launchC1) -gt 0.001; $launchTry++) { $launchC1 = $launchC2; $launchUtcLeft = ($endUtc - (Get-GuardUtcNow)).TotalSeconds; $launchC2 = $gb.clock.Elapsed.TotalSeconds }
-        $launchUtcLeft -= [Math]::Max(0.0, $launchC2 - $launchC1)
-        $launchRelLeft = $gb.sec - $launchC2
+        $launchUtcLeft = [double]::PositiveInfinity
+        $launchC3 = $launchC1
+        if ($null -ne $endUtc) {
+            # r9 (adversary pass 15 A1 = pass 16 A2 sibling :1440): as Test-GuardAskRoom, TWO bracketed UTC reads (C1 U1 C2 U2 C3) and the smaller of the two upper bounds on UTC
+            # at C3: one pause anywhere is charged once (r8's 1 ms re-sample threshold still charged a pause under it twice: 2.0004 s of room read as 1.9996 s); and a raw sample
+            # at or past the end is the end, whatever the other sample says (pass 16 A5 sibling :1437: a UTC clock stepped back never hides an expiry a sample showed)
+            $launchU1 = Get-GuardUtcNow
+            $launchC2 = $gb.clock.Elapsed.TotalSeconds
+            $launchU2 = Get-GuardUtcNow
+            $launchC3 = $gb.clock.Elapsed.TotalSeconds
+            $launchB1 = $launchU1.AddSeconds([Math]::Max(0.0, $launchC3 - $launchC1)); $launchB2 = $launchU2.AddSeconds([Math]::Max(0.0, $launchC3 - $launchC2))
+            $launchAt = $(if ($launchB1 -le $launchB2) { $launchB1 } else { $launchB2 })
+            foreach ($u in @($launchU1, $launchU2)) { if ($u -gt $launchAt) { $launchAt = $u } }
+            $launchUtcLeft = ($endUtc - $launchAt).TotalSeconds
+        }
+        $launchRelLeft = $gb.sec - $launchC3
         if ($null -ne $endUtc -and ($launchRelLeft -lt $script:GuardReadMinSec -or $launchUtcLeft -lt $script:GuardReadMinSec)) {
             return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
                 why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left on its own clock or before its absolute end ($($endUtc.ToString('o'))) at its worker's launch, so no listing was started; nothing was claimed" }
@@ -1466,14 +1496,17 @@ function Invoke-InputGuard {
         # the guard waits ends the wait within one slice (one relative WaitOne never looked); and an answer is taken only while UTC is not past the end plus the grace (re-checked
         # before it is used, as VenueChain.psm1's absolute wait does): a late answer is given up on like a stalled one
         $waitClock = [Diagnostics.Stopwatch]::StartNew()
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A5): a cutoff the wait OBSERVED (a slice of 0: the relative wait, the budget's cutoff or the absolute end
+        # plus the grace seen spent) is final: the worker's answer is never taken after it, even when it completes and a fresh UTC sample (a clock stepped back) reads earlier
+        $waitCutSeen = $false
         while (-not $async.IsCompleted) {
             $waitSecSlice = Get-GuardWaitSliceSec $waitSec $waitClock.Elapsed.TotalSeconds $endUtc (Get-GuardUtcNow) ($waitCutSec - $gb.clock.Elapsed.TotalSeconds)   # (r5 pass 9 A1)
-            if ($waitSecSlice -le 0) { break }
+            if ($waitSecSlice -le 0) { $waitCutSeen = $true; break }
             [void]$async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSecSlice))
         }
         # (r3 pass 7 A3: and only inside the RELATIVE wait too: a thread descheduled past it that wakes to a completed worker, or a worker that completed between the last slice and
         # here, is past its cutoff all the same)
-        $done = $async.IsCompleted -and $waitClock.Elapsed.TotalSeconds -le $waitSec -and -not ($null -ne $endUtc -and (Get-GuardUtcNow) -gt $endUtc.AddSeconds(0.5))
+        $done = -not $waitCutSeen -and $async.IsCompleted -and $waitClock.Elapsed.TotalSeconds -le $waitSec -and -not ($null -ne $endUtc -and (Get-GuardUtcNow) -gt $endUtc.AddSeconds(0.5))
         # (r4 pass 8 A2: and inside the cutoff on the BUDGET'S clock: a stall before $waitClock started cannot move the original budget end plus the grace)
         if ($done -and $null -ne $waitCutSec -and $gb.clock.Elapsed.TotalSeconds -gt $waitCutSec) { $done = $false }
         if (-not $done) {
@@ -2239,9 +2272,14 @@ if ($legPlanMode) {
     # every leg ran, as the chain routes it), never a usage refusal (exit 2)
     $sp = try { Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline }
     catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { Stop-PlanDeadline $_.Exception.Message }; Stop-Usage $_.Exception.Message }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A4): a plan this route RECEIVES at or past -DeadlineUtc is the deadline's (exit 3), however complete
+    if ($deadline -is [datetime] -and [DateTime]::UtcNow -ge $deadline) { Stop-PlanDeadline "DVE_LEGSET_DEADLINE the leg-set plan for '$LegSet' answered at or past the run's deadline ($($deadline.ToString('o'))); nothing was claimed" }
     foreach ($e in $sp.plan) {
         Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)   # r6 (pass 9 A5): the file the leg-set planner judged (its own read's handle)
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
+        # r9 (adversary pass 16 A4): a shape read the DEADLINE cut (no room past the 2 s refusal reserve: Get-SpecReadBoundSec) is the deadline's, exit 3, as the chain routes
+        # it (only a read that used its whole cap with the deadline still beyond the reserve is the usage refusal SPEC_READ_TIMEOUT); it was exit 2 here
+        if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *' -and $deadline -is [datetime] -and ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { Stop-PlanDeadline "DVE_LEGSET_DEADLINE the run's deadline cut the shape read of a planned leg: $shapeRefusal (planned_sha256=$($e.specSha256)); nothing was claimed" }
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r19 (sol r18 B2 sibling): the read's own typed code (r2 A4: with the planner's hash, as the other -LegSet refusals)
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): the planner comparison comes BEFORE the shape and budget verdicts, so bytes that changed after
         # planning are named as changed (with the planned hash) whatever those checks would have said about the new bytes
