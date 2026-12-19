@@ -12111,7 +12111,7 @@ class VanishedNameZoneTests(unittest.TestCase):
         return target
 
     def _run(self, at: str, trigger: Path | None, remove: tuple[Path, ...] = (), deny: bool = False, dest: Path | None = None, directory: bool = False, pre: str = "",
-             skip: int = 0, must_fire: bool = True, post: str = "") -> dict:
+             skip: int = 0, must_fire: bool = True, post: str = "", boot: str = "") -> dict:
         """The guard on the fixture with ONE seam armed: the first `at` read (identity | physical | list) of `trigger` first removes every path in `remove` (or, with deny, throws
         access denied without removing anything). dest: Get-WriteDestinationHit on it instead of Get-RunDirOutputRefusal on the spec."""
         names = ", ".join(f"'{n}'" for n in self.LIFT)
@@ -12121,7 +12121,8 @@ class VanishedNameZoneTests(unittest.TestCase):
                 if dest else
                 f"$why = Get-RunDirOutputRefusal '{psq(self.spec)}'\n"
                 "$out = [pscustomobject]@{ why = $why; code = ''; unresolved = [bool]$script:refusalOutputUnresolved }\n")
-        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+        # boot: run first, before the runner loads anything (r8: a host that already holds a type the runner would load)
+        script = (boot + f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
                   f"foreach ($n in {names}) {{ $d = $ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true); if ($d) {{ . ([scriptblock]::Create($d.Extent.Text)) }} }}\n"
                   "foreach ($v in '$script:RunDirOutputLeafPatterns', '$script:RunDirOutputDirs') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq $v }, $true).Extent.Text)) }\n"
                   "function Wait-GuardReadSeam { param($r) }\n"
@@ -12973,6 +12974,92 @@ class VanishedNameZoneTests(unittest.TestCase):
         self.assertTrue(got["movedIn"], got)
         self.assertTrue((dest / "alias.png").exists())
         self.assertTrue(got["why"], f"an owned sheet folder renamed in after the root listing hid the alias in it: {got}")
+
+    # r8 (adversary 8677c365 A1): the base runner's VenueLeaseBatchFinalPath, as a host that already ran it holds it (a type loads once per process): no folder-hold members
+    _R8_BASE_TYPE = r"""using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text; using Microsoft.Win32.SafeHandles;
+public static class VenueLeaseBatchFinalPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct FileTime { public uint Low; public uint High; }
+    [StructLayout(LayoutKind.Sequential)] struct Info { public uint Attributes; public FileTime Created; public FileTime Accessed; public FileTime Written; public uint VolumeSerial; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
+    public static string Identity(string path, out uint links) { using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) { if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); } Info i; if (!GetFileInformationByHandle(h, out i)) { throw new Win32Exception(Marshal.GetLastWin32Error()); } links = i.Links; return i.VolumeSerial.ToString("x8") + ":" + i.IndexHigh.ToString("x8") + i.IndexLow.ToString("x8"); } }
+    public static string Resolve(string path) { using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) { if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); } StringBuilder sb = new StringBuilder(1024); uint n = GetFinalPathNameByHandleW(h, sb, 1024, 0); if (n == 0 || n >= 1024) { throw new Win32Exception(Marshal.GetLastWin32Error()); } string s = sb.ToString(); if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + s.Substring(8); } if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); } return s; } }
+}"""
+
+    def test_r8_a1_a_host_that_already_loaded_the_base_type_still_lists_a_readable_zone(self) -> None:
+        # r8 (adversary 8677c365 A1): the host already holds the base runner's VenueLeaseBatchFinalPath (no Hold, Anchor, ExistsById). The '-as [type]' check skipped the Add-Type,
+        # so every held listing threw a missing method: OUTPUT_ZONE_UNRESOLVED for an ordinary readable -RunDir and an unrelated input (both guards). The folder reads live in
+        # their own type now: clear. RED on 8677c365.
+        boot = f"Add-Type -TypeDefinition '{psq(self._R8_BASE_TYPE)}'\n"
+        post = "$out | Add-Member staleHold ([bool]([VenueLeaseBatchFinalPath].GetMethod('Hold')))\n"
+        got = self._run("identity", None, boot=boot, post=post)
+        self.assertFalse(got["staleHold"], f"the host did not hold the base type: {got}")
+        self._assert_skipped(got)
+        dest = self._run("identity", None, dest=self.run_dir / "quiet", directory=True, boot=boot, post=post)
+        self.assertEqual((dest["why"], dest["code"]), ("", ""), f"a readable folder destination was refused in a host holding the base type: {dest}")
+
+    def test_r8_a2_an_inspected_sheet_folder_renamed_by_case_before_the_scan_view_is_that_same_folder(self) -> None:
+        # r8 (adversary 8677c365 A2): -SheetCopyDir holds the empty owned folder sheet-review-bachelor-cpu-baseline.png, walked and identified. Right before the hard-link scan's
+        # root view it is renamed through a temporary name to sheet-REVIEW-bachelor-cpu-baseline.png. The scan matched the name ordinally only, so the very folder already
+        # inspected read as one that appeared: OUTPUT_ZONE_UNRESOLVED for an input outside every zone. It is matched by identity now: clear. RED on 8677c365.
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        owned = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        owned.mkdir()
+        tmp = sheets / "rename-tmp"
+        upper = sheets / "sheet-REVIEW-bachelor-cpu-baseline.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $script:caseRenamed = $false; $hlR8 = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 2) {{ [IO.Directory]::Move('{psq(owned)}', '{psq(tmp)}'); [IO.Directory]::Move('{psq(tmp)}', '{psq(upper)}'); $script:caseRenamed = $true }} }}\n"
+               "    & $hlR8 @PSBoundParameters }\n")
+        got = self._run("identity", None, pre=pre, post="$out | Add-Member caseRenamed $script:caseRenamed\n")
+        self.assertTrue(got["caseRenamed"], got)
+        self.assertEqual(sorted(p.name for p in sheets.iterdir()), ["sheet-REVIEW-bachelor-cpu-baseline.png"])
+        self._assert_skipped(got)
+
+    def test_r8_a2_contrast_another_folder_at_a_new_sheet_name_still_refuses(self) -> None:
+        # the same rename, but the folder renamed in is ANOTHER one (never inspected) and the inspected folder is moved out: still a location lost
+        sheets = self.case / "sheets"
+        sheets.mkdir()
+        owned = sheets / "sheet-review-bachelor-cpu-baseline.png"
+        owned.mkdir()
+        other = self.case / "other"
+        other.mkdir()
+        os.link(self.spec, other / "alias.png")
+        upper = sheets / "sheet-REVIEW-bachelor-cpu-baseline.png"
+        pre = (self._sheets_pre(sheets) +
+               "$script:shN = 0; $hlR8c = ${function:Get-HeldListing}\n"
+               "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+               f"    if ($Path.TrimEnd('\\') -like '*\\sheets') {{ $script:shN++; if ($script:shN -eq 2) {{ [IO.Directory]::Move('{psq(owned)}', '{psq(self.case / 'away')}'); [IO.Directory]::Move('{psq(other)}', '{psq(upper)}') }} }}\n"
+               "    & $hlR8c @PSBoundParameters }\n")
+        got = self._run("identity", None, pre=pre)
+        self.assertTrue(got["why"], f"another folder at a new owned sheet name read as the folder inspected: {got}")
+
+    def test_r8_a3_a_subfolder_deleted_after_its_parents_held_listing_is_gone(self) -> None:
+        # r8 (adversary 8677c365 A3): quiet's held listing returns sub, then sub is deleted before its identity is read. That first read was outside the vanished-name handling:
+        # not-found aborted the walk, OUTPUT_ZONE_UNRESOLVED in both guards. The identity now comes with the name from the held listing, so the failed descent of a deleted
+        # sub is judged by it: gone, skipped. RED on 8677c365.
+        sub = self.run_dir / "quiet" / "sub"
+        for kind in ("scan", "dest"):
+            with self.subTest(guard=kind):
+                if not sub.exists():
+                    sub.mkdir()
+                    (sub / "deep.txt").write_text("d", encoding="utf-8")
+                pre = ("$script:qN = 0; $script:subDeleted = $false; $hlR8d = ${function:Get-HeldListing}\n"
+                       "function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switch]$Directory) {\n"
+                       "    $r = & $hlR8d @PSBoundParameters\n"
+                       f"    if ($Path.TrimEnd('\\') -like '*\\run\\quiet' -and -not $script:subDeleted) {{ [IO.Directory]::Delete('{psq(sub)}', $true); $script:subDeleted = $true }}\n"
+                       "    $r }\n")
+                post = "$out | Add-Member subDeleted $script:subDeleted\n"
+                got = (self._run("identity", None, pre=pre, post=post) if kind == "scan" else
+                       self._run("identity", None, pre=pre, post=post, dest=self.run_dir / "quiet", directory=True))
+                self.assertTrue(got["subDeleted"], got)
+                self.assertFalse(sub.exists())
+                self.assertEqual((got["why"], got["unresolved"], got["code"]), ("", False, ""), f"a subfolder deleted after its parent's held listing was refused: {got}")
 
     # ---- contrast rows: these refuse on 8c6e586b and still refuse here (fail closed)
 

@@ -540,58 +540,6 @@ public static class VenueLeaseBatchFinalPath {
             size = n + 1;
         }
     }
-    // VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A5): a folder anchor read off ONE handle (Resolve's open): its final path, its identity and whether it is a
-    // directory, so no folder can be swapped in between three separate opens
-    public static string Anchor(string path, out string key, out bool isDir) {
-        using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-            if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            isDir = (info.Attributes & 0x10) != 0;
-            return FinalPath(h);
-        }
-    }
-    // r4 (adversary af5c3aff A1): a folder HELD for its listing: opened for FILE_LIST_DIRECTORY with no FILE_SHARE_DELETE, so while the handle lives neither the folder nor any
-    // folder above it can be renamed, moved or deleted (no swap-and-restore around the listing); its identity and final path are read off that handle. A non-folder throws.
-    public static SafeFileHandle Hold(string path, out string key, out string phys) {
-        SafeFileHandle h = CreateFileW(path, 1, 3, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
-        if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-        try {
-            ByHandleFileInformation info;
-            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            if ((info.Attributes & 0x10) == 0) { throw new Win32Exception(267); }
-            key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
-            phys = FinalPath(h);
-            return h;
-        } catch { h.Dispose(); throw; }
-    }
-    [StructLayout(LayoutKind.Explicit, Size = 24)]
-    struct FileIdDescriptor { [FieldOffset(0)] public uint Size; [FieldOffset(4)] public int Type; [FieldOffset(8)] public long FileId; }
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern SafeFileHandle OpenFileById(SafeFileHandle hint, ref FileIdDescriptor id, uint access, uint share, IntPtr security, uint flags);
-    // VANISHED-NAME-ZONE-1 r5 (adversary d3cff52a A1): whether the file whose identity is key (Identity's "serial:index") still exists ANYWHERE on its volume, opened by its file id
-    // (no name), with hint any folder on that volume. A folder moved aside keeps its id and opens; a deleted one does not (ERROR_INVALID_PARAMETER, probe-byid.ps1). Any other
-    // failure, or a hint on another volume, throws (unknown).
-    public static bool ExistsById(string hint, string key) {
-        string[] p = key.Split(':');
-        if (p.Length != 2 || p[0].Length != 8 || p[1].Length != 16) { throw new ArgumentException("not a file identity: '" + key + "'"); }
-        uint serial = Convert.ToUInt32(p[0], 16);
-        long id = Convert.ToInt64(p[1], 16);
-        using (SafeFileHandle v = CreateFileW(hint, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
-            if (v.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            ByHandleFileInformation vi;
-            if (!GetFileInformationByHandle(v, out vi)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            if (vi.VolumeSerial != serial) { throw new Win32Exception(17); }
-            FileIdDescriptor d = new FileIdDescriptor(); d.Size = 24; d.Type = 0; d.FileId = id;
-            using (SafeFileHandle h = OpenFileById(v, ref d, 0, 7, IntPtr.Zero, 0x02000000)) {
-                if (h.IsInvalid) { int e = Marshal.GetLastWin32Error(); if (e == 87 || e == 2 || e == 3) { return false; } throw new Win32Exception(e); }
-                ByHandleFileInformation i;
-                if (!GetFileInformationByHandle(h, out i)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                return i.VolumeSerial == serial;
-            }
-        }
-    }
     // r5 (adversary r5 A1): the path's final path and identity read on a pool thread and given up on after timeoutMs, so a path that stopped answering cannot hold the caller.
     // delayMs is the offline -GuardReadDelay seam (0 in production). false = no answer in time, or the read failed (the path cannot be opened now).
     public static bool LocateWithin(string path, int delayMs, int timeoutMs, out string physical, out string key) {
@@ -620,6 +568,139 @@ public static class VenueLeaseBatchFinalPath {
         try { if (!t.Wait(Math.Max(0, timeoutMs))) { return false; } } catch (AggregateException e) { error = e.InnerException != null ? e.InnerException.Message : e.Message; return false; }
         result = t.Result;
         return true;
+    }
+}
+'@
+    }
+    # VANISHED-NAME-ZONE-1 r8 (adversary 8677c365 A1): the folder reads this card added live in their OWN type, loaded by its own check. A type is loaded once per process, so a
+    # host that already ran the base runner holds a VenueLeaseBatchFinalPath without them: adding them there threw on every held listing (OUTPUT_ZONE_UNRESOLVED for a readable zone).
+    if (-not ('VenueLeaseBatchHeldFolder' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+public static class VenueLeaseBatchHeldFolder {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder buffer, uint length, uint flags);
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileTime { public uint Low; public uint High; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ByHandleFileInformation {
+        public uint Attributes; public FileTime Created; public FileTime Accessed; public FileTime Written;
+        public uint VolumeSerial; public uint SizeHigh; public uint SizeLow; public uint Links; public uint IndexHigh; public uint IndexLow;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, IntPtr buffer, uint size);
+    static string FinalPath(SafeFileHandle h) {
+        uint size = 1024;
+        while (true) {
+            StringBuilder sb = new StringBuilder((int)size);
+            uint n = GetFinalPathNameByHandleW(h, sb, size, 0);
+            if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (n < size) {
+                string s = sb.ToString();
+                if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { return @"\\" + s.Substring(8); }
+                if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { return s.Substring(4); }
+                return s;
+            }
+            size = n + 1;
+        }
+    }
+    // VENUE-LEASE-BATCH-VANISHED-NAME-ZONE-1 r3 (adversary 7bec4817 A5): a folder anchor read off ONE handle (Resolve's open): its final path, its identity and whether it is a
+    // directory, so no folder can be swapped in between three separate opens
+    public static string Anchor(string path, out string key, out bool isDir) {
+        using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            isDir = (info.Attributes & 0x10) != 0;
+            return FinalPath(h);
+        }
+    }
+    // r4 (adversary af5c3aff A1): a folder HELD for its listing: opened for FILE_LIST_DIRECTORY with no FILE_SHARE_DELETE, so while the handle lives neither the folder nor any
+    // folder above it can be renamed, moved or deleted (no swap-and-restore around the listing); its identity and final path are read off that handle. A non-folder throws.
+    public static SafeFileHandle Hold(string path, out string key, out string phys) {
+        SafeFileHandle h = CreateFileW(path, 1, 3, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        try {
+            ByHandleFileInformation info;
+            if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if ((info.Attributes & 0x10) == 0) { throw new Win32Exception(267); }
+            key = info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+            phys = FinalPath(h);
+            return h;
+        } catch { h.Dispose(); throw; }
+    }
+    // r8 (adversary 8677c365 A3): every SUBFOLDER of a held folder (a directory entry that is no reparse point) with its identity, read off the held handle by ONE directory
+    // enumeration (FileIdBothDirectoryInfo: name and file id in the same entry), so a subfolder deleted right after the listing still has the identity it was listed with: its
+    // failed descent is then told apart (deleted: gone; renamed away: lost), never an identity read of its own that fails first. Keys are Identity's "serial:index" shape.
+    public static Dictionary<string, string> SubfolderIds(SafeFileHandle h) {
+        ByHandleFileInformation info;
+        if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        string serial = info.VolumeSerial.ToString("x8");
+        Dictionary<string, string> ids = new Dictionary<string, string>(StringComparer.Ordinal);
+        const int size = 65536;
+        IntPtr buf = Marshal.AllocHGlobal(size);
+        try {
+            int infoClass = 11;   // FileIdBothDirectoryRestartInfo, then FileIdBothDirectoryInfo (10)
+            while (true) {
+                if (!GetFileInformationByHandleEx(h, infoClass, buf, size)) {
+                    int e = Marshal.GetLastWin32Error();
+                    if (e == 18) { break; }   // ERROR_NO_MORE_FILES
+                    throw new Win32Exception(e);
+                }
+                infoClass = 10;
+                int at = 0;
+                while (true) {
+                    IntPtr p = IntPtr.Add(buf, at);
+                    int next = Marshal.ReadInt32(p, 0);
+                    uint attrs = (uint)Marshal.ReadInt32(p, 56);
+                    int nameBytes = Marshal.ReadInt32(p, 60);
+                    long fileId = Marshal.ReadInt64(p, 96);
+                    string name = Marshal.PtrToStringUni(IntPtr.Add(p, 104), nameBytes / 2);
+                    if ((attrs & 0x10) != 0 && (attrs & 0x400) == 0 && name != "." && name != "..") {
+                        ids[name] = serial + ":" + ((ulong)fileId).ToString("x16");
+                    }
+                    if (next == 0) { break; }
+                    at += next;
+                }
+            }
+        } finally { Marshal.FreeHGlobal(buf); }
+        return ids;
+    }
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    struct FileIdDescriptor { [FieldOffset(0)] public uint Size; [FieldOffset(4)] public int Type; [FieldOffset(8)] public long FileId; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle OpenFileById(SafeFileHandle hint, ref FileIdDescriptor id, uint access, uint share, IntPtr security, uint flags);
+    // VANISHED-NAME-ZONE-1 r5 (adversary d3cff52a A1): whether the file whose identity is key (Identity's "serial:index") still exists ANYWHERE on its volume, opened by its file id
+    // (no name), with hint any folder on that volume. A folder moved aside keeps its id and opens; a deleted one does not (ERROR_INVALID_PARAMETER, probe-byid.ps1). Any other
+    // failure, or a hint on another volume, throws (unknown).
+    public static bool ExistsById(string hint, string key) {
+        string[] p = key.Split(':');
+        if (p.Length != 2 || p[0].Length != 8 || p[1].Length != 16) { throw new ArgumentException("not a file identity: '" + key + "'"); }
+        uint serial = Convert.ToUInt32(p[0], 16);
+        long id = Convert.ToInt64(p[1], 16);
+        using (SafeFileHandle v = CreateFileW(hint, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (v.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            ByHandleFileInformation vi;
+            if (!GetFileInformationByHandle(v, out vi)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (vi.VolumeSerial != serial) { throw new Win32Exception(17); }
+            FileIdDescriptor d = new FileIdDescriptor(); d.Size = 24; d.Type = 0; d.FileId = id;
+            using (SafeFileHandle h = OpenFileById(v, ref d, 0, 7, IntPtr.Zero, 0x02000000)) {
+                if (h.IsInvalid) { int e = Marshal.GetLastWin32Error(); if (e == 87 || e == 2 || e == 3) { return false; } throw new Win32Exception(e); }
+                ByHandleFileInformation i;
+                if (!GetFileInformationByHandle(h, out i)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                return i.VolumeSerial == serial;
+            }
+        }
     }
 }
 '@
@@ -809,12 +890,22 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 # r7 (adversary ffa8b90b A5 sibling): every entry of the held root, so an owned (leafDirsDeep) folder that appeared since the listing above, which no check of
                 # this zone inspected, is a location lost
                 $deepZone = $z.PSObject.Properties['leafDirsDeep'] -and $z.leafDirsDeep
-                foreach ($c in @((Get-HeldListing $z.root -Key ([string]$z.rootId)).items)) {
+                $rootView = Get-HeldListing $z.root -Key ([string]$z.rootId)
+                # r8 (adversary 8677c365 A2): the folders this zone already inspected, by identity: a name is only a spelling, so an inspected folder renamed (sheet-review-x.png ->
+                # sheet-REVIEW-x.png through a temporary name) is that same folder, never one that appeared uninspected
+                $inspectedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($v in @($z.ownedIds.Values)) { [void]$inspectedIds.Add([string]$v) }
+                foreach ($c in @($rootView.items)) {
                     $isLeaf = $false
                     foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $isLeaf = $true; break } }
                     if (-not $isLeaf) { continue }
                     if (-not $c.PSIsContainer) { $scan.Add([pscustomobject]@{ item = $c; scope = $atRoot }) }
-                    elseif ($deepZone -and -not [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::Ordinal)) { throw "the owned folder '$($c.FullName)' appeared under $($z.label) after its listing" }
+                    elseif ($deepZone -and -not [Linq.Enumerable]::Contains([string[]]@($z.dirs), [string]$c.Name, [StringComparer]::Ordinal)) {
+                        # (its identity as the held root listing read it with the name; a link or a folder without one is new)
+                        $ck = ''
+                        $known = (-not $c.LinkType) -and $rootView.PSObject.Properties['subIds'] -and $null -ne $rootView.subIds -and $rootView.subIds.TryGetValue([string]$c.Name, [ref]$ck) -and $inspectedIds.Contains([string]$ck)
+                        if (-not $known) { throw "the owned folder '$($c.FullName)' appeared under $($z.label) after its listing" }
+                    }
                 }
                 foreach ($d in $z.dirs) {
                     $dp = Join-Path $z.root $d
@@ -969,7 +1060,7 @@ function Test-ListedGone($ErrorRecord, [string]$Name, $Scope) {
     $homeAt = Get-ListedHome $Name $Scope
     $held = $null
     if ($homeAt) {
-        try { $hk = ''; $hp = ''; $held = [VenueLeaseBatchFinalPath]::Hold([IO.Path]::GetFullPath([string]$homeAt.name), [ref]$hk, [ref]$hp) } catch {
+        try { $hk = ''; $hp = ''; $held = [VenueLeaseBatchHeldFolder]::Hold([IO.Path]::GetFullPath([string]$homeAt.name), [ref]$hk, [ref]$hp) } catch {
             if (-not ((Test-GoneError $_) -and (Test-NothingAtName ([string]$homeAt.name)))) { return $false }
             # r5 (adversary d3cff52a A1): nothing at the home's name is not yet a home gone: a folder MOVED aside (and put back before the anchor reads below) leaves its name
             # empty too, and nothing would be held while the anchors read it as there. The home counts as gone only when its identity no longer exists on its volume.
@@ -988,7 +1079,7 @@ function Test-AnchorStillOnVolume($Anchor) {
     $hint = [IO.Path]::GetDirectoryName($at)
     while ($hint -and -not [IO.Directory]::Exists($hint)) { $hint = [IO.Path]::GetDirectoryName($hint) }
     if (-not $hint) { return $true }
-    try { [VenueLeaseBatchFinalPath]::ExistsById($hint, [string]$Anchor.key) } catch { $true }
+    try { [VenueLeaseBatchHeldFolder]::ExistsById($hint, [string]$Anchor.key) } catch { $true }
 }
 
 function Get-ListedHome([string]$Name, $Scope) {
@@ -1064,9 +1155,9 @@ function Get-AnchorState($Anchor) {
 function Get-DirectoryAnchor([string]$Path) {
     # r3 (adversary 7bec4817 A5): $Path's final path, identity and kind from one open with every link followed (a dangling link throws). GetFileAttributes ([IO.Directory]::Exists,
     # Test-Path) reads a junction's OWN entry, so it is never used to say a folder is there (r2 pass 2, adversary a05435a0 A1).
-    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { $null = Get-PhysicalPath $env:SystemRoot }
+    if (-not ('VenueLeaseBatchHeldFolder' -as [type])) { $null = Get-PhysicalPath $env:SystemRoot }
     $key = ''; $isDir = $false
-    $phys = [VenueLeaseBatchFinalPath]::Anchor([IO.Path]::GetFullPath($Path), [ref]$key, [ref]$isDir)
+    $phys = [VenueLeaseBatchHeldFolder]::Anchor([IO.Path]::GetFullPath($Path), [ref]$key, [ref]$isDir)
     [pscustomobject]@{ phys = $phys; key = $key; isDir = $isDir }
 }
 
@@ -1075,17 +1166,20 @@ function Get-HeldListing([string]$Path, [string]$Key = '', [switch]$File, [switc
     # listing is done), by the held folder's own final path, so the names returned are that folder's and its identity (key) is the one the listing came from. A read of the
     # identity, then a listing by name, let a folder be swapped in for the listing and restored before its names were read. -Key: the identity the folder must still have
     # (a zone root read earlier); another folder there throws. Every failure throws to the caller (a not-found open is judged by its Test-ListedGone, as before).
-    if (-not ('VenueLeaseBatchFinalPath' -as [type])) { $null = Get-PhysicalPath $env:SystemRoot }
+    if (-not ('VenueLeaseBatchHeldFolder' -as [type])) { $null = Get-PhysicalPath $env:SystemRoot }
     $k = ''; $p = ''
-    $h = [VenueLeaseBatchFinalPath]::Hold([IO.Path]::GetFullPath($Path), [ref]$k, [ref]$p)
+    $h = [VenueLeaseBatchHeldFolder]::Hold([IO.Path]::GetFullPath($Path), [ref]$k, [ref]$p)
     try {
         if ($Key -and $k -cne $Key) { throw "the folder '$Path' is no longer the folder whose identity was read" }
+        # r8 (adversary 8677c365 A3): each subfolder's identity off this held handle, read BEFORE the names below, so every subfolder those names list has the identity it
+        # was listed with (one created between the two reads has none: its caller reads it)
+        $subIds = [VenueLeaseBatchHeldFolder]::SubfolderIds($h)
         $gci = @{ LiteralPath = $p; Force = $true; ErrorAction = 'Stop' }
         if ($File) { $gci.File = $true }
         if ($Directory) { $gci.Directory = $true }
         $items = @(Get-ChildItem @gci)
     } finally { $h.Dispose() }
-    [pscustomobject]@{ key = $k; phys = $p; items = $items }
+    [pscustomobject]@{ key = $k; phys = $p; items = $items; subIds = $subIds }
 }
 
 function Get-ListedPhysicalPath([string]$Path, $Scope) {
@@ -1137,7 +1231,13 @@ function Get-ListedChildItem([string]$LiteralPath, [switch]$File, [switch]$Recur
         foreach ($c in $items) {
             # r7 (adversary ffa8b90b A2): each subfolder's identity is read as it is queued, so its descent can tell renamed away (still on its volume: lost) from deleted
             # (gone). One that will not identify now (gone or moved in that moment cannot be told apart) refuses, as the base refused any failed descent.
-            if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) { $subs.Add([pscustomobject]@{ path = $c.FullName; key = [string](Get-FileIdentity $c.FullName).key }) }
+            # r8 (adversary 8677c365 A3): the identity is the one the held listing read with the name (Get-HeldListing subIds), so a subfolder deleted after the listing is
+            # gone at its descent (skipped), not a failed identity read of its own; only a subfolder created after that enumeration is identified here (failure refuses)
+            if ($Recurse -and $c.PSIsContainer -and -not $c.LinkType) {
+                $sk = ''
+                if (-not ($held.PSObject.Properties['subIds'] -and $null -ne $held.subIds -and $held.subIds.TryGetValue([string]$c.Name, [ref]$sk))) { $sk = [string](Get-FileIdentity $c.FullName).key }
+                $subs.Add([pscustomobject]@{ path = $c.FullName; key = [string]$sk })
+            }
             if (-not ($File -and $c.PSIsContainer)) { Add-Member -InputObject $c -NotePropertyName listedScope -NotePropertyValue $at -Force; $c }
         }
         # Get-ChildItem -Recurse's shape (a folder's entries, then each subfolder in listing order, depth first). r2 (adversary f5b181d4 A1): that is PowerShell's per-folder
