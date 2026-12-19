@@ -777,14 +777,14 @@ def _compare(target: Path, before: "bytes | None") -> str:
     'not there' (FileNotFoundError) from 'cannot look' (any other error), where os.path.lexists reads both as absent."""
     if before is None:
         try:
-            os.lstat(target)
+            _stat_output(target, follow=False)   # (r9 pass 15 A2 sibling) through the held folder
         except FileNotFoundError:
             return "same"
         except OSError:
             return "unknown"
         return "differs"
     try:
-        now = target.read_bytes()
+        now = _read_output(target)   # (r9 pass 15 A2, A4) through the held folder; a FIFO or device is unreadable, never waited on
     except FileNotFoundError:
         return "same" if before is None else "differs"
     except OSError:
@@ -802,7 +802,7 @@ def _this_run_wrote(target: Path, data: bytes, ident: "tuple | None" = None) -> 
     saved render) is not this run's. An inode number of 0 (a file system without one) leaves the byte comparison alone."""
     if ident is not None and ident[1]:
         try:
-            st = os.stat(target)
+            st = _stat_output(target)   # (r9 pass 15 A2 sibling) through the held folder
         except FileNotFoundError:
             return False
         except OSError:
@@ -810,7 +810,7 @@ def _this_run_wrote(target: Path, data: bytes, ident: "tuple | None" = None) -> 
         if (st.st_dev, st.st_ino) != tuple(ident):
             return False
     try:
-        now = target.read_bytes()
+        now = _read_output(target)   # (r9 pass 15 A2, A4)
     except FileNotFoundError:
         return False
     except OSError:
@@ -926,6 +926,7 @@ class _FolderHold:
     def __init__(self, folders: dict, write: bool = False) -> None:
         self.held = []   # (folder, fd or None, identity or None)
         self.write = write
+        _HOLDS.append(self)   # (r10) every output read (_read_output, _stat_output) goes through the folder this hold has open
         try:
             for folder, expected in folders.items():
                 self.add(folder, expected)
@@ -973,19 +974,12 @@ class _FolderHold:
         return next((fd for held, fd, _ident in self.held if held == folder and fd is not None), None)
 
     def read_bytes(self, target: Path) -> bytes:
-        """`target`'s bytes, read through the held folder itself when POSIX allows it (r9 pass 14 A3: a folder rotated in for the read and
-        rotated back is then never read), else by its path."""
-        fd = self._fd(str(target.parent))
-        if fd is None:
-            return target.read_bytes()
-        handle = os.open(target.name, os.O_RDONLY | getattr(os, "O_BINARY", 0), dir_fd=fd)
-        with os.fdopen(handle, "rb") as f:
-            return f.read()
+        """`target`'s bytes through the held folder (r9 pass 14 A3): _read_output, which this hold serves while it is open."""
+        return _read_output(target)
 
     def stat(self, target: Path) -> os.stat_result:
         """os.stat of `target`, through the held folder when POSIX allows it (r9 pass 14 A3), else by its path."""
-        fd = self._fd(str(target.parent))
-        return os.stat(target) if fd is None else os.stat(target.name, dir_fd=fd)
+        return _stat_output(target)
 
     def still(self, target: Path) -> None:
         folder = str(target.parent)
@@ -994,6 +988,8 @@ class _FolderHold:
                 raise _FolderMoved("the folder %s changed since the check (renamed away, or now a link or junction)" % folder)
 
     def close(self) -> None:
+        if self in _HOLDS:
+            _HOLDS.remove(self)
         while self.held:
             fd = self.held.pop()[1]
             if fd is None:
@@ -1002,6 +998,53 @@ class _FolderHold:
                 os.close(fd)
             except OSError:
                 pass
+
+
+_HOLDS = []   # (r10) the _FolderHolds open now, newest last
+
+
+class _NotRegular(OSError):
+    """An output name that is not a regular file when it is read (r9 pass 15 A4: a FIFO or a device made there after the probe)."""
+
+
+def _held_dir_fd(folder: str) -> "int | None":
+    """The descriptor an open _FolderHold has on `folder` when a read may go through it (POSIX openat/fstatat), else None."""
+    for hold in reversed(_HOLDS):
+        fd = hold._fd(folder)
+        if fd is not None:
+            return fd
+    return None
+
+
+def _read_output(target: Path) -> bytes:
+    """`target`'s bytes, the one way this module reads an output (r9 pass 15 A2, A4). On POSIX the name is opened through the folder
+    an open _FolderHold holds (openat on its descriptor), so a folder rotated in for the read and rotated back before still() is never
+    read; elsewhere by its path (on Windows the hold already blocks the rotation). The open is non-blocking and the opened file must be
+    a regular file (fstat): a FIFO with no writer made at the name after the probe is refused as _NotRegular, an OSError the callers
+    report as unreadable, never a read that waits for a writer. A FileNotFoundError still means absent."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    fd = _held_dir_fd(str(target.parent))
+    handle = os.open(target, flags) if fd is None else os.open(target.name, flags, dir_fd=fd)
+    try:
+        if not stat.S_ISREG(os.fstat(handle).st_mode):
+            raise _NotRegular(errno.EINVAL, "is not a regular file (a FIFO or a device?)", str(target))
+        chunks = []
+        while True:
+            chunk = os.read(handle, 1 << 20)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        os.close(handle)
+
+
+def _stat_output(target: Path, follow: bool = True) -> os.stat_result:
+    """os.stat (os.lstat when not `follow`) of an output, through the folder an open _FolderHold holds when POSIX allows it (r9 pass 15
+    A2 sibling), else by its path."""
+    fd = _held_dir_fd(str(target.parent))
+    if fd is None or (not follow and os.stat not in os.supports_follow_symlinks):
+        return os.stat(target) if follow else os.lstat(target)
+    return os.stat(target.name, dir_fd=fd, follow_symlinks=follow)
 
 
 def _output_folders(files: list, folders: "dict | None") -> dict:
@@ -1108,7 +1151,7 @@ def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" =
             _install_new(name, target)
         else:
             try:
-                now = target.read_bytes()
+                now = _read_output(target)   # (r9 pass 15 A2, A4 sibling) through the held folder, never a blocking open
             except FileNotFoundError:
                 now = None
             if now != expect:
@@ -1204,7 +1247,7 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
     for target, _data in targets:
         try:
             hold.still(target)
-            old.append(target.read_bytes())
+            old.append(_read_output(target))   # (r9 pass 15 A4) a FIFO made here after the probe is refused, not opened for a wait
         except FileNotFoundError:
             old.append(None)
         except OSError as exc:
@@ -1335,7 +1378,7 @@ def _pointed_companion(main_resolved: Path, check: bool = False, hold: "_FolderH
     or holds no pointer line. An unreadable main stops the run: exit 2 when writing, the comparison status 1 under --check. (r9 pass 14
     A3) main() reads it through the hold on its folder."""
     try:
-        raw = hold.read_bytes(main_resolved) if hold is not None else main_resolved.read_bytes()
+        raw = hold.read_bytes(main_resolved) if hold is not None else _read_output(main_resolved)
         text = raw.decode("utf-8").replace("\r\n", "\n")
     except (FileNotFoundError, UnicodeDecodeError):   # absent, or bytes no render wrote (not UTF-8): no pointer (r4 advisory A3 status)
         return None
@@ -1355,9 +1398,11 @@ POINTER_DEST_RX = re.compile(r"\n## Parked with reason\n\nListed in \[(?:[^\]\\\
 
 
 def _stale(path: Path, read_from: Path, text: str) -> str:
-    """'' when `read_from` (the resolved `path`) holds `text` (LF or CRLF), else the stderr line saying why it does not."""
+    """'' when `read_from` (the resolved `path`) holds `text` (LF or CRLF), else the stderr line saying why it does not. (r9 pass 15 A2)
+    It is read through the held folder (main() holds every output folder for --check), so a folder rotated in for this read and rotated
+    back before the final still() is never the one read; (A4) a FIFO or device there is 'cannot be read', never waited on."""
     try:
-        on_disk = read_from.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        on_disk = _read_output(read_from).decode("utf-8").replace("\r\n", "\n")
     except FileNotFoundError:
         return "render_roadmap: %s is missing" % path
     except OSError as exc:   # (r6 pass 8 A6) a file another process holds is not missing

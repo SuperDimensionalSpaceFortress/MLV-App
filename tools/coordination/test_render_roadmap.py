@@ -2354,7 +2354,7 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         b_main, b_parked = (t.encode("utf-8") for t in render_roadmap.render_split(b))
         self.assertEqual(b_parked, parked.read_bytes(), "the A7 shape: B's parked file is A's, byte for byte")
-        real_read, state = Path.read_bytes, {"done": False}
+        real_read, state = render_roadmap._read_output, {"done": False}
 
         def read_bytes(self_path):
             if self_path == parked and not state["done"]:   # writer B finishes both writes between the checker's two reads
@@ -2362,7 +2362,7 @@ class ParkedSplitTests(unittest.TestCase):
                 out.write_bytes(b_main)
                 parked.write_bytes(b_parked)
             return real_read(self_path)
-        with mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
             code, err = self.cli_again(out, parked, "--check")
         self.assertEqual(code, 1)
         self.assertIn("changed during the check", err)
@@ -2484,7 +2484,7 @@ class ParkedSplitTests(unittest.TestCase):
         output file was changed'; and a byte-identical file that could not be read back was reported CHANGED."""
         root = self.tmp_root()
         out, parked = root / "roadmap.md", root / "roadmap-parked.md"
-        real_write, real_read = render_roadmap._put, Path.read_bytes
+        real_write, real_read = render_roadmap._put, render_roadmap._read_output   # (r10) the one output reader
 
         def write_bytes(self_path, data, *expect):   # case 1: main is created; the parked write is refused
             if self_path == parked:
@@ -2495,7 +2495,7 @@ class ParkedSplitTests(unittest.TestCase):
             if self_path == out and out.exists():   # once created, the main file cannot be read
                 raise PermissionError("read denied (test)")
             return real_read(self_path)
-        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(render_roadmap, "_read_output", read_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertIn("could not write", err)
@@ -2512,7 +2512,7 @@ class ParkedSplitTests(unittest.TestCase):
             calls["reads"] += self_path == parked
             return real_read(self_path)
         calls = {"reads": 0}
-        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(Path, "read_bytes", read_bytes2):
+        with mock.patch.object(render_roadmap, "_put", write_bytes), mock.patch.object(render_roadmap, "_read_output", read_bytes2):
             code, err = self.cli_again_code(out, parked)
         self.assertEqual(code, 2)
         self.assertNotIn("CHANGED", err)
@@ -2597,14 +2597,14 @@ class ParkedSplitTests(unittest.TestCase):
         code, out, parked, err = self.run_main(self.board(150))
         self.assertEqual(code, 0, err)
         before = (out.read_bytes(), parked.read_bytes())
-        real_read, state = Path.read_bytes, {"n": 0}
+        real_read, state = render_roadmap._read_output, {"n": 0}
 
         def read_bytes(self_path):
             if self_path == out and state["n"] == 0:
                 state["n"] += 1
                 raise PermissionError("denied (test)")
             return real_read(self_path)
-        with mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
             code, err = self.bare(out)
         self.assertEqual(code, 2)
         self.assertIn("to find the parked file it points at", err)
@@ -2634,7 +2634,7 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         newer = self.board(12)
         (out.parent / "q.json").write_text(json.dumps(newer), encoding="utf-8")
-        real_read, state = Path.read_bytes, {"sent": False}
+        real_read, state = render_roadmap._read_output, {"sent": False}
 
         def read_bytes(self_path):
             data = real_read(self_path)
@@ -2643,7 +2643,7 @@ class ParkedSplitTests(unittest.TestCase):
                 signal.raise_signal(signal.SIGINT)   # Ctrl+C during the final read-back
             return data
         err, handler_before = io.StringIO(), signal.getsignal(signal.SIGINT)
-        with mock.patch.object(Path, "read_bytes", read_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes), contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
             render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
         self.assertTrue(state["sent"])
         self.assertEqual((out.read_bytes().decode("utf-8"), parked.read_bytes().decode("utf-8")), render_roadmap.render_split(newer))
@@ -2952,7 +2952,7 @@ class ParkedSplitTests(unittest.TestCase):
         code, out, parked, err = self.run_main(self.board(150))
         self.assertEqual(code, 0, err)
         (out.parent / "q.json").write_text(json.dumps(self.board(152)), encoding="utf-8")
-        real_put, real_read, state = render_roadmap._put, Path.read_bytes, {"written": 0, "fired": False}
+        real_put, real_read, state = render_roadmap._put, render_roadmap._read_output, {"written": 0, "fired": False}
 
         def put(target, data, *expect):
             real_put(target, data, *expect)
@@ -2963,7 +2963,7 @@ class ParkedSplitTests(unittest.TestCase):
                 state["fired"] = True
                 raise PermissionError("sharing violation (test)")
             return real_read(self_path)
-        with mock.patch.object(render_roadmap, "_put", put), mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_put", put), mock.patch.object(render_roadmap, "_read_output", read_bytes):
             code, err = self.cli_again_code(out, parked)
         self.assertTrue(state["fired"])
         self.assertEqual(code, 2, err)
@@ -3083,7 +3083,7 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertIn("CHANGED %s" % out, err.getvalue())
         self.assertIn("not every output is confirmed", err.getvalue())
         self.assertNotIn("every output was written in full or restored", err.getvalue())
-        real_read, sent = Path.read_bytes, {"n": 0}
+        real_read, sent = render_roadmap._read_output, {"n": 0}
 
         def read_bytes(self_path):
             if self_path == parked and sent["n"] == 1:
@@ -3097,7 +3097,7 @@ class ParkedSplitTests(unittest.TestCase):
             if target == parked:
                 sent["n"] = 1   # both written: the next read of the parked file is the read-back
         err = io.StringIO()
-        with mock.patch.object(render_roadmap, "_put", put2), mock.patch.object(Path, "read_bytes", read_bytes), \
+        with mock.patch.object(render_roadmap, "_put", put2), mock.patch.object(render_roadmap, "_read_output", read_bytes), \
                 contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
             render_roadmap.main(["--card-queue", str(out.parent / "q.json"), "--out", str(out), "--parked-out", str(parked)])
         self.assertEqual(sent["n"], 2)
@@ -3109,7 +3109,7 @@ class ParkedSplitTests(unittest.TestCase):
         the explicit route say the existing file 'is missing'. Both keep the comparison status 1 and say it cannot be read."""
         code, out, parked, err = self.run_main(self.board(150))
         self.assertEqual(code, 0, err)
-        real_read = Path.read_bytes
+        real_read = render_roadmap._read_output   # (r10) the one output reader
 
         def read_bytes(self_path):
             if self_path == out:
@@ -3117,12 +3117,12 @@ class ParkedSplitTests(unittest.TestCase):
             return real_read(self_path)
         for route in ("bare", "explicit"):
             with self.subTest(route=route):
-                with mock.patch.object(Path, "read_bytes", read_bytes):
+                with mock.patch.object(render_roadmap, "_read_output", read_bytes):
                     code, err = self.bare(out, "--check") if route == "bare" else self.cli_again_code(out, parked, "--check")
                 self.assertEqual(code, 1, err)
                 self.assertIn("cannot be read", err)
                 self.assertNotIn("is missing", err)
-        with mock.patch.object(Path, "read_bytes", read_bytes):
+        with mock.patch.object(render_roadmap, "_read_output", read_bytes):
             code, err = self.bare(out)
         self.assertEqual(code, 2, "a write still refuses to un-split a main file it cannot read")
         self.assertIn("no output file was changed", err)
@@ -3232,7 +3232,7 @@ class ParkedSplitTests(unittest.TestCase):
         """Seams for r7 pass 10 A1/A2: the main write lands; an editor then saves EDITOR\\n into the main file; the parked write raises
         PermissionError (with a Ctrl+C delivered there when `sigint`); from then on every read of the main file is refused when
         `unreadable` (a replace or a removal would still succeed)."""
-        real_put, real_read, state = render_roadmap._put, Path.read_bytes, {"edited": False}
+        real_put, real_read, state = render_roadmap._put, render_roadmap._read_output, {"edited": False}
 
         def put(target, data, *expect):
             if Path(target) == parked and not state["edited"]:
@@ -3249,7 +3249,7 @@ class ParkedSplitTests(unittest.TestCase):
             return real_read(self_path)
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.object(render_roadmap, "_put", put))
-        stack.enter_context(mock.patch.object(Path, "read_bytes", read_bytes))
+        stack.enter_context(mock.patch.object(render_roadmap, "_read_output", read_bytes))
         return stack
 
     def test_r7_pass10_a1_a_file_the_rollback_cannot_read_is_never_restored_over_or_removed(self) -> None:
@@ -4007,6 +4007,109 @@ class ParkedSplitTests(unittest.TestCase):
             os.umask(old)
         self.assertEqual(code, 0, err)
         self.assertEqual((stat.S_IMODE(out.stat().st_mode), stat.S_IMODE(parked.stat().st_mode)), (0o444, 0o444))
+
+    def test_r10_pass15_a2_a4_no_output_is_read_by_its_live_path(self) -> None:
+        """r9 pass 15 A2, A4 (class sweep): every output read (the backup, _put's compare, the rollback's _compare and _this_run_wrote,
+        the read-back, --check's _stale, the pointer) goes through _read_output, which reads through the held folder and refuses a
+        non-regular entry without blocking. Path.read_bytes on an output, anywhere in a run, is the defect: it follows the live path and
+        opens a FIFO for a blocking read."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_path_read, seen = Path.read_bytes, []
+
+        def path_read(self_path):
+            if Path(self_path) in (out, parked):
+                seen.append(str(self_path))
+            return real_path_read(self_path)
+        runs = (("first write", ()), ("rewrite", ()), ("check", ("--check",)), ("bare --out", None), ("failed write", ()))
+        for label, extra in runs:
+            with self.subTest(run=label):
+                seen.clear()
+                failing = (mock.patch.object(render_roadmap, "_put", self.failing_write(parked, PermissionError(13, "denied (test)")))
+                           if label == "failed write" else contextlib.nullcontext())
+                with mock.patch.object(Path, "read_bytes", path_read), failing:
+                    if extra is None:
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err):
+                            code = render_roadmap.main(["--card-queue", str(root / "q.json"), "--out", str(out)])
+                    else:
+                        code, _err = self.cli_again_code(out, parked, *extra)
+                self.assertIn(code, (0, 2))
+                self.assertEqual(seen, [], "an output read by its live path")
+
+    def test_r10_pass15_a4_a_non_regular_entry_is_refused_not_read(self) -> None:
+        """r9 pass 15 A4: _read_output refuses a name that is not a regular file (a device here; a FIFO on POSIX below) with a typed
+        OSError, never a read of it."""
+        with self.assertRaises(OSError) as raised:
+            render_roadmap._read_output(Path(os.devnull))
+        self.assertIsInstance(raised.exception, render_roadmap._NotRegular)
+        self.assertIn("not a regular file", str(raised.exception))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(signal, "SIGALRM"), "a FIFO in the file system is POSIX")
+    def test_r10_pass15_a4_a_fifo_made_after_the_probe_is_refused_without_blocking(self) -> None:
+        """r9 pass 15 A4: parked.md is absent at the probe; a FIFO with no writer is made there before the backup read. The backup read
+        opened it for a blocking read and the CLI never returned. Now it is refused (exit 2, nothing written) within the alarm."""
+        root = self.tmp_root()
+        out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+        real_still, state = render_roadmap._FolderHold.still, {"made": False}
+
+        def still(self_hold, target):
+            if Path(target) == parked and not state["made"] and not os.path.lexists(parked):
+                os.mkfifo(parked)
+                state["made"] = True
+            return real_still(self_hold, target)
+
+        def alarm(_signum, _frame):
+            raise TimeoutError("the run blocked on the FIFO")
+        previous = signal.signal(signal.SIGALRM, alarm)
+        signal.alarm(20)
+        try:
+            with mock.patch.object(render_roadmap._FolderHold, "still", still):
+                code, err = self.cli_again_code(out, parked)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertTrue(state["made"])
+        self.assertEqual(code, 2, err)
+        self.assertIn("not a regular file", err)
+        self.assertFalse(out.exists(), "nothing is written")
+        self.assertTrue(stat.S_ISFIFO(os.lstat(parked).st_mode))
+        with self.assertRaises(render_roadmap._NotRegular):
+            render_roadmap._read_output(parked)
+
+    @unittest.skipIf(os.name == "nt" or os.open not in os.supports_dir_fd, "the read through the held folder is the POSIX route")
+    def test_r10_pass15_a2_check_reads_the_held_folder_not_a_folder_rotated_in(self) -> None:
+        """r9 pass 15 A2: --check with --parked-out archive/parked.md holding OLD-P. After archive is held, a folder holding the expected
+        parked bytes is rotated in for the parked read and rotated back before the final identity probes. _stale read by the live path,
+        saw the expected bytes, and --check exited 0. It reads through the held folder: OLD-P is stale, exit 1."""
+        root = self.tmp_root()
+        stage, archive, sub = root / "stage", root / "archive", root / "sub"
+        for folder in (stage, archive, sub):
+            folder.mkdir()
+        out, parked = stage / "roadmap.md", archive / "parked.md"
+        self.assertEqual(self.cli_again_code(out, parked)[0], 0)
+        (sub / "parked.md").write_bytes(parked.read_bytes())
+        parked.write_bytes(b"OLD-P\n")
+        real_add, real_still, state = render_roadmap._FolderHold.add, render_roadmap._FolderHold.still, {"rotated": 0, "back": 0}
+
+        def add(self_hold, folder, expected):
+            real_add(self_hold, folder, expected)
+            if folder == str(archive) and not state["rotated"]:
+                os.rename(archive, root / "archive-aside")
+                os.rename(sub, archive)
+                state["rotated"] += 1
+
+        def still(self_hold, target):
+            if Path(target).parent == archive and state["rotated"] and not state["back"]:
+                os.rename(archive, sub)
+                os.rename(root / "archive-aside", archive)
+                state["back"] += 1
+            return real_still(self_hold, target)
+        with mock.patch.object(render_roadmap._FolderHold, "add", add), mock.patch.object(render_roadmap._FolderHold, "still", still):
+            code, err = self.cli_again_code(out, parked, "--check")
+        self.assertEqual((state["rotated"], state["back"]), (1, 1))
+        self.assertEqual(code, 1, err)
+        self.assertIn("%s is stale" % parked, err)
 
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
