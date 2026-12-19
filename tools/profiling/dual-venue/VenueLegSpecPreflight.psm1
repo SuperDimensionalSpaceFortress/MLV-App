@@ -160,6 +160,17 @@ public static class VenueLegSpecNative {
     // r13 (adversary 2d0dc447 A1): offline test seam only, 0 in production: the caller's judgement pause repeats this many times in all (0 or 1 = once), so
     // test_venue_chain_runner.py can widen EVERY bracket of one judgement (the last attempt, which is never taken again, included)
     public static int TestJudgeSamplePauseRepeat;
+    // r14 (adversary 0c79a53d A1): offline test seams only (0 in production; the counter is never read there): TestNoFollowOpenPauseMs pauses a pool thread's
+    // no-follow walk once, right after a component's open returned, and TestNoFollowCalls counts the walk's file-system calls (each open and each attribute query),
+    // so test_venue_chain_runner.py sees a call that started after its caller gave up
+    public static int TestNoFollowOpenPauseMs;
+    public static int TestNoFollowCalls;
+    static void PauseAfterNoFollowOpen() {
+        if (TestNoFollowOpenPauseMs > 0 && System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
+            int pause = System.Threading.Interlocked.Exchange(ref TestNoFollowOpenPauseMs, 0);
+            if (pause > 0) { System.Threading.Thread.Sleep(pause); }
+        }
+    }
     static void PauseBetweenJudgeSamples() {
         if (TestJudgeSamplePauseMs > 0 && !System.Threading.Thread.CurrentThread.IsThreadPoolThread) {
             if (System.Threading.Interlocked.Decrement(ref TestJudgeSampleSkip) >= 0) { return; }
@@ -566,8 +577,11 @@ public static class VenueLegSpecNative {
             cur = cur + Path.DirectorySeparatorChar + parts[i];
             bool leaf = i == parts.Length - 1;
             // GENERIC_READ; a folder shares read and write (its files stay writable), the file shares read only; OPEN_EXISTING; OPEN_REPARSE_POINT (+ BACKUP_SEMANTICS for a folder)
+            System.Threading.Interlocked.Increment(ref TestNoFollowCalls);
             SafeFileHandle h = CreateFileW(cur, 0x80000000u, leaf ? 1u : 3u, IntPtr.Zero, 3u, leaf ? 0x00200000u : 0x02200000u, IntPtr.Zero);
             if (h.IsInvalid) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot open '" + cur + "'"); }
+            PauseAfterNoFollowOpen();
+            System.Threading.Interlocked.Increment(ref TestNoFollowCalls);
             ByHandleFileInformation info;
             if (!GetFileInformationByHandle(h, out info)) { int code = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(code, "cannot read the attributes of '" + cur + "'"); }
             bool isDir = (info.Attributes & 0x10u) != 0;

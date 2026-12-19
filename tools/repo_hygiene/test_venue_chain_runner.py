@@ -2577,6 +2577,101 @@ foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
         self.assertIn("-MonoEndTimestamp $r.monoEnd -NoFollowRoot $noFollow", load)
         self.assertIn("if ($k -cne 'smokeRunner') {", load)
 
+    def test_vpgvp1_r14_0c79a53d_a1_a_no_follow_walk_starts_no_call_after_its_caller_gave_up(self) -> None:
+        """adversary pass 0c79a53d A1 (major, introduced by r13's no-follow open): the no-follow walk opened every component from the volume's root down and queried
+        its attributes with no bound check between those calls, so a component open that returned after the caller gave up (TIMEOUT) was followed by an attribute
+        query and more opens. The walk now judges the read's bound before every open and after it, before the attribute query. Swept on the native seams
+        TestNoFollowOpenPauseMs (one pause on the pool thread right after the FIRST component's open returned; 0 in production) and TestNoFollowCalls (each open and
+        each attribute query): the pause 0, 150, 400, 900 ms x the bound 50 and 200 ms (wall end 10 s away). The caller answers within its bound plus two 50 ms
+        slices plus 400 ms of process slack; a pause at least 150 ms past the bound is TIMEOUT with exactly ONE call made (the paused open); no pause reads OK."""
+        top = self.case / "r14-a1"
+        plain = top / "plain"
+        plain.mkdir(parents=True)
+        gen = plain / "gen.ps1"
+        gen.write_text("param()\n", encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 150, 400, 900)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestNoFollowCalls = 0; $T::TestNoFollowOpenPauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = $T::ReadWithin('{gen}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w, '{top}'); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; $T::TestNoFollowOpenPauseMs = 0; [Threading.Thread]::Sleep([int]$row[0] + 400); "
+                "$o.Add(@($rc, $ms, $T::TestNoFollowCalls)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, calls) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a paused no-follow open")
+                if pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused no-follow read did not answer OK")
+                    self.assertEqual(calls % 2, 0, f"every open is followed by its attribute query: {calls}")
+                if pause >= bound + 150:
+                    self.assertEqual(rc, 2, "a read whose walk was paused past the bound was not a timeout")
+                    self.assertEqual(calls, 1, f"the walk made {calls - 1} more file-system call(s) after its caller gave up")
+
+    def test_vpgvp1_r14_0c79a53d_a3_a_stale_elapsed_reading_is_no_evidence_the_deadline_passed_first(self) -> None:
+        """adversary pass 0c79a53d A3 (major, introduced): a room that had run out was labelled the deadline's when THIS judgement's deadline end, mapped from the
+        elapsed reading taken BEFORE a wall reading (a conservative mapping for granting room), was at or before the granted end. A caller paused between that
+        elapsed reading and the wall reading had the deadline's end mapped early by the whole pause, so a cap stop was named the deadline's (chain exit 3, not 2).
+        The label's evidence now maps each wall reading from the elapsed reading taken AFTER it (never earlier than the true end). Swept on the load's fake clock:
+        cap 30 s, the caller's end D s after the start (2 s reserve) for D = 31.5, 32, 32.5, 34; after the first read the room reads elapsed 29 s, then the pause
+        ends at P = 30.6, 31, 33 s (every later reading, wall and elapsed, at P). Exact oracle: the stop is the deadline's exactly when D - 2 <= 30."""
+        ends = (Fraction(63, 2), Fraction(32), Fraction(65, 2), Fraction(34))
+        pauses = (Fraction(153, 5), Fraction(31), Fraction(33))
+        rows = [(d, p) for d in ends for p in pauses]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({float(d)!r}, {float(p)!r})" for d, p in rows) + ")) { "
+                "$s = & $m { param($row) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); p = [double]$row[1]; armed = $false; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { if ($global:FC.armed) { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.0 } else { $global:FC.p } } else { 0.0 } }; "
+                "utcNow = { if ($global:FC.armed) { $global:FC.w0.AddSeconds($global:FC.p) } else { $global:FC.w0 } } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; $global:FC.armed = $true; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds([double]$row[0]) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (d, p), res in zip(rows, got):
+            with self.subTest(deadline_s=float(d), pause_end_s=float(p)):
+                self.assertTrue(res["timeout"], f"a room past its granted end answered: {res}")
+                self.assertEqual(res["reads"], 1, res)
+                self.assertEqual(res["deadline"], d - 2 <= 30, f"the stop was labelled by the end that passed later: {res}")
+
+    def test_vpgvp1_r14_0c79a53d_a4_a_deadline_stop_seen_inside_the_parse_survives_a_wall_rollback(self) -> None:
+        """adversary pass 0c79a53d A4 (major, introduced): the parse's liveness callback (-Live) answered only whether the room was live, so a deadline stop it saw
+        (a forward wall step while the cap was live) lost its cause; the outer room check after it, with the wall clock stepped back, labelled the spent parse by
+        the cap (chain exit 2, not 3). A stop the room labels the deadline's now stays the deadline's for the rest of the load. Swept on the load's fake clock: cap
+        30 s, the caller's end 90 s after the start (2 s reserve); the first parse's liveness callback reads elapsed 29.9 s, the wall clock stepped to s seconds after
+        the start, then elapsed 30.1 s, for s = 60, 87, 89, 120; after the callback the wall clock is back at 30.2 s (elapsed 30.2 s). Exact oracle: the stop is
+        the deadline's exactly when 30.1 + (90 - s) - 2 <= 30 (the wall reading mapped from the elapsed reading taken after it, as the A3 label)."""
+        steps = (Fraction(60), Fraction(87), Fraction(89), Fraction(120))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; phase = 'start'; k = 0; parses = 0; lv = $null }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { switch ($global:FC.phase) { 'step' { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.9 } else { 30.1 } } 'back' { 30.2 } default { 0.0 } } }; "
+                "utcNow = { switch ($global:FC.phase) { 'step' { $global:FC.w0.AddSeconds($global:FC.s) } 'back' { $global:FC.w0.AddSeconds(30.2) } default { $global:FC.w0 } } } }; "
+                "$global:FCo = @{ conv = ${function:ConvertTo-VenueGeneratorContract} }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes, [scriptblock]$Live = $null) "
+                "$global:FC.parses += 1; if ($global:FC.parses -gt 1 -or $null -eq $Live) { return (& $global:FCo.conv -Path $Path -Bytes $Bytes -Live $Live) }; $global:FC.lv = $Live; "
+                "& $global:FCo.conv -Path $Path -Bytes $Bytes -Live { if ($global:FC.phase -ceq 'start') { $global:FC.phase = 'step'; $x = & $global:FC.lv; $global:FC.phase = 'back'; $x } else { & $global:FC.lv } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.conv; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ parses = [int]$global:FC.parses; phase = [string]$global:FC.phase; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=float(st)):
+                self.assertEqual(res["parses"], 1, res)
+                self.assertEqual(res["phase"], "back", f"the liveness callback never ran: {res}")
+                self.assertTrue(res["timeout"], f"a parse whose room ran out answered: {res}")
+                by_deadline = Fraction(301, 10) + (90 - st) - 2 <= 30
+                self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
+
     def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
         """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
         judgement, so a caller paused inside or after its entry judgement got the pause back: BoundSec 0.050 with a 200 ms pause opened the file and answered OK
