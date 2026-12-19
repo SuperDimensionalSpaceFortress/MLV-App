@@ -9895,8 +9895,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         spec = self.case / "p8a6-spec.json"
         spec.write_text("{}", encoding="utf-8")
         build = self.case / "p8a6-gone.manifest.json"
+        # (r9 pass 15 A1: each ask reads UTC twice, so the end passes after the first ask's two reads, not after its one)
         clock = ("$script:base = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $script:c = 0\n"
-                 "function Get-GuardUtcNow { $script:c++; if ($script:c -ge 2) { $script:base.AddSeconds(5) } else { $script:base } }\n"
+                 "function Get-GuardUtcNow { $script:c++; if ($script:c -ge 3) { $script:base.AddSeconds(5) } else { $script:base } }\n"
                  "$script:guardBudget = [pscustomobject]@{ sec = 100.0; clock = [pscustomobject]@{ Elapsed = [TimeSpan]::Zero }; endUtc = $script:base.AddSeconds(1) }\n"
                  "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; '' }\n"
                  "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { '' }\n")
@@ -10092,15 +10093,16 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got["unresolvedLate"] or [], [], got)
 
     def test_vcsse1_r5_p9_a2_a_guard_end_in_the_data_open_is_the_no_answer_end_hit(self) -> None:
-        """r5 (pass 9 A2): Get-InputUnresolvedCode's GUARD_END at the data open is the no-answer end hit (a claim poll asks again), and after a listing miss the miss
-        stands as INPUT_UNREADABLE; neither is ever a clean pass."""
+        """r5 (pass 9 A2): Get-InputUnresolvedCode's GUARD_END at the data open is the no-answer end hit (a claim poll asks again); neither is ever a clean pass.
+        r9 (adversary pass 16 A3, superseding r5's second half): after a listing miss, a GUARD_END on the FIRST classification is no answer either: the end hit, not
+        INPUT_UNREADABLE (an answered refusal that skipped the claim-wait retry)."""
         spec = self.case / "p9a2b-spec.json"
         spec.write_text("{}", encoding="utf-8")
         inputs = f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}' }})\nfunction Test-NothingAtName {{ $false }}\n"
         clean = "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $false; $script:refusalOutputUnresolved = $false; $script:refusalGuardEnded = $false; '' }\n"
         self.assertEqual(self._p5_refusal(clean + "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'GUARD_END' }\n" + inputs), "HIT content SHARE_UNREACHABLE")
         miss = "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $true; $script:refusalOutputUnresolved = $false; $script:refusalGuardEnded = $false; 'not open' }\n"
-        self.assertEqual(self._p5_refusal(miss + "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'GUARD_END' }\n" + inputs), "HIT unresolved INPUT_UNREADABLE")
+        self.assertEqual(self._p5_refusal(miss + "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'GUARD_END' }\n" + inputs), "HIT content SHARE_UNREACHABLE")
 
     def test_vcsse1_r5_p9_a3_a_leg_set_runs_its_census_on_the_bounded_pass_alone(self) -> None:
         """r5 (pass 9 A3, introduced blocker): the -LegSet form was excluded from the bounded post-plan pass, and its inline re-check (the caller's thread, no budget) ran the
@@ -10668,7 +10670,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
                   "$pauses = @(0.0, 0.002, 0.01, 0.04) + @(1..12 | ForEach-Object { $_ / 2 })   # (pass 14 A1: 2, 10 and 40 ms pauses are re-sampled too)\n"
                   "$rows = foreach ($r in 0..24) { foreach ($p in $pauses) { foreach ($side in @('before', 'after')) { $room = $r / 4\n"
                   "  $gb = [pscustomobject]@{ sec = 1000.0; clock = $clock; what = 'x'; endUtc = $T.AddSeconds($room) }; $script:guardBudget = $gb; $endUtc = $gb.endUtc; $script:side = $side\n"
-                  "  foreach ($a in @(0.0, 0.2)) { $script:el = 10.0; $script:pause = $p; $ok = Test-GuardAskRoom $a\n"
+                  # (r9 pass 16 A5: an end a sample reached is final for THAT budget, so each ask, which rewinds both clocks, gets a fresh budget with the same end)
+                  "  foreach ($a in @(0.0, 0.2)) { $script:guardBudget = [pscustomobject]@{ sec = 1000.0; clock = $clock; what = 'x'; endUtc = $gb.endUtc }; $script:el = 10.0; $script:pause = $p; $ok = Test-GuardAskRoom $a\n"
                   "    [pscustomobject]@{ kind = 'ask'; room = $room; pause = $p; side = $side; ahead = $a; ok = [bool]$ok; realLeft = $room - ($script:el - 10.0) } }\n"
                   "  $script:el = 10.0; $script:pause = $p; $hit = Test-Launch\n"
                   "  [pscustomobject]@{ kind = 'launch'; room = $room; pause = $p; side = $side; ahead = 0.0; ok = ($null -eq $hit); realLeft = $room - ($script:el - 10.0) } } } }\n"
