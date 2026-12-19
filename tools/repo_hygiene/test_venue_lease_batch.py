@@ -10277,7 +10277,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         text = RUNNER.read_text(encoding="utf-8")
         f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
         self.assertIn("$launchRelLeft = ", f, "no re-read of the budget's clock after the UTC read")
-        stmt = "$launchUtcLeft = "
+        stmt = "$launchC1 = "   # (r7 pass 12 A5: the block starts at the first of the two budget-clock reads that bracket the UTC read)
         self.assertIn(stmt, f)
         block = stmt + f.split(stmt, 1)[1].split("$async = $ps.BeginInvoke()", 1)[0]
         self.assertLess(block.index("$launchUtcLeft"), block.index("$launchRelLeft = "), "the budget's clock is read after the UTC clock")
@@ -10385,11 +10385,12 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertTrue(str(got["future"]).startswith("PLANNED "), got)
         runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
         f = runner.split("function Get-DvLegSetPlan {", 1)[1].split("\nfunction ", 1)[0]
-        self.assertIn("& $planDeadline 'the leg set'", f, "the deadline is checked before the set's reads")
-        self.assertLess(f.index("& $planDeadline 'the leg set'"), f.index("Test-Path -LiteralPath $LegSetPath"), "the deadline is checked before the set's lookup")
-        self.assertLess(f.rindex("& $planDeadline 'the leg set'"), f.index("[IO.File]::ReadAllText($LegSetPath)"), "and before its bytes")
-        self.assertLess(f.index("& $planDeadline \"'$ref'\""), f.index("Test-Path -LiteralPath $full -PathType Leaf"), "and before each leg's lookup")
-        self.assertLess(f.rindex("& $planDeadline \"'$ref'\""), f.index("Test-DvPathHasLinkBelow -Path $full"), "and before its link walk")
+        # (r7 pass 12 A1, A2: each set read runs through $planIo, which checks the deadline before the read AND on its answer or failure)
+        self.assertIn("$planIo = { param([string]$What, [scriptblock]$Io) & $planDeadline $What; $ioAnswer = try { & $Io } catch { & $planDeadline $What; throw }; & $planDeadline $What; $ioAnswer }", f)
+        for io in ("& $planIo 'the leg set' { Test-Path -LiteralPath $LegSetPath -PathType Leaf }", "& $planIo 'the leg set' { (Resolve-Path -LiteralPath $LegSetPath).Path }",
+                   "& $planIo 'the leg set' { [IO.File]::ReadAllText($LegSetPath) }", "& $planIo \"'$ref'\" { Test-Path -LiteralPath $full -PathType Leaf }",
+                   "& $planIo \"'$ref'\" { Test-DvPathHasLinkBelow -Path $full -Root $legsDir -NotAfterTicks $notAfterTicks }"):
+            self.assertIn(io, f)
 
     def test_vcsse1_r7_p11_a4_timing_sweep_the_wait_and_its_cutoff_share_one_sample(self) -> None:
         """TIMING_SWEEP (r7, pass 11 A4, introduced major): the wait clamp read the budget's clock AGAIN after $waitAtSec, so a stall between the two shortened the cutoff
@@ -10538,6 +10539,88 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         check = 'Test-GuardReadStart "the identity query of $Path"'
         self.assertLess(body.index("OpenForIdentity("), body.index(check), body)
         self.assertLess(body.index(check), body.index("IdentityOf("), body)
+
+    def test_vcsse1_r7_p12_a5_timing_sweep_a_pause_beside_the_utc_read_is_charged_to_the_absolute_end(self) -> None:
+        """TIMING_SWEEP (r7, pass 12 A5, introduced major): Test-GuardAskRoom and the launch check read UTC, then the budget's clock; a pause between the two left a stale UTC
+        sample, so with the absolute end NEARER than the relative one a read (or a worker) was admitted after the absolute end. The UTC read is now bracketed by two
+        budget-clock reads and charged the time between them. Swept on fake clocks: UTC room 0..5 s (step 0.25) x a pause after the UTC read 0..5 s (step 0.25)
+        x AheadSec {0, 0.2}, relative end far away: an ask is admitted only when the real UTC at the decision is before the end less AheadSec; a launch only with
+        GuardReadMinSec left on the real UTC clock."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        stmt = "$launchC1 = " if "$launchC1 = " in f else "$launchUtcLeft = "
+        block = stmt + f.split(stmt, 1)[1].split("$async = $ps.BeginInvoke()", 1)[0]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Test-GuardAskRoom' }, $true); . ([scriptblock]::Create($fd.Extent.Text))\n"
+                  "$script:GuardReadMinSec = 2.0; $script:el = 10.0; $script:stall = 0.0; $script:guardReadEndSec = $null; $T = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc)\n"
+                  "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:el) }\n"
+                  "function Get-GuardUtcNow { $now = $T.AddSeconds($script:el - 10.0); $script:el += $script:stall; $now }\n"
+                  "$blk = [scriptblock]::Create('function Test-Launch { " + block.replace("'", "''") + " ; return $null }'); . $blk\n"
+                  "$rows = foreach ($r in 0..20) { foreach ($s in 0..20) { $room = $r / 4; $stall = $s / 4\n"
+                  "  $gb = [pscustomobject]@{ sec = 1000.0; clock = $clock; what = 'x'; endUtc = $T.AddSeconds($room) }; $script:guardBudget = $gb; $endUtc = $gb.endUtc\n"
+                  "  foreach ($a in @(0.0, 0.2)) { $script:el = 10.0; $script:stall = $stall; $ok = Test-GuardAskRoom $a\n"
+                  "    [pscustomobject]@{ kind = 'ask'; room = $room; stall = $stall; ahead = $a; ok = [bool]$ok; realLeft = $room - ($script:el - 10.0) } }\n"
+                  "  $script:el = 10.0; $script:stall = $stall; $hit = Test-Launch\n"
+                  "  [pscustomobject]@{ kind = 'launch'; room = $room; stall = $stall; ahead = 0.0; ok = ($null -eq $hit); realLeft = $room - ($script:el - 10.0) } } }\n"
+                  "@($rows) | ConvertTo-Json -Compress\n")
+        rows = self._pwsh_json(script)
+        self.assertEqual(len(rows), 21 * 21 * 3)
+        for row in rows:
+            if row["ok"] and row["kind"] == "ask":
+                self.assertGreater(row["realLeft"], row["ahead"] - 1e-9, row)
+            if row["ok"] and row["kind"] == "launch":
+                self.assertGreaterEqual(row["realLeft"], 2.0 - 1e-9, row)
+        self.assertTrue(any(r["ok"] for r in rows if r["kind"] == "ask"), "room on both clocks still admits")
+        self.assertTrue(any(r["ok"] for r in rows if r["kind"] == "launch"), "room on both clocks still launches")
+
+    def test_vcsse1_r7_p12_a1_a2_the_planner_takes_no_answer_past_its_deadline(self) -> None:
+        """r7 (pass 12 A1, A2, introduced major): the planner's link walk started each folder's attribute read with no deadline check (only before the walk), the native
+        spec read returned bytes whose last read came back past the end, and a late failure (an IOException at the end) reached the chain as its own error, a usage
+        refusal. Every planner read now goes through $planIo (the deadline before the read, on its answer and on its failure), the walk checks before each folder
+        (-NotAfterTicks), and the native read refuses an answer that came back at or past the end."""
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        rwi = native.split("public static byte[] ReadWithIdentity(", 1)[1].split("static bool Past(", 1)[0]
+        after_loop = rwi.split("ms.Write(buf, 0, n);", 1)[1].split("return ms.ToArray();", 1)[0]
+        self.assertIn("if (Past(notAfterTicks)) { throw new TimeoutException(", after_loop, "the native read checks its answer against the end")
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r7-p12a1-")
+        self.addCleanup(tmp.cleanup)
+        legs = Path(tmp.name) / "legs" / "a" / "b"
+        legs.mkdir(parents=True)
+        (legs / "x.json").write_text("{}", encoding="utf-8")
+        script = ("$ErrorActionPreference = 'Stop'\n"
+                  f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -DisableNameChecking -Force\n"
+                  f"$root = '{psq(Path(tmp.name) / 'legs')}'; $p = '{psq(legs / 'x.json')}'\n"
+                  "$m = Get-Module DualVenueRunner\n"
+                  "$past = & $m { param($p, $root) try { $null = Test-DvPathHasLinkBelow -Path $p -Root $root -NotAfterTicks ([DateTime]::UtcNow.AddSeconds(-1).Ticks); 'WALKED' } catch { [string]$_.Exception.Message } } $p $root\n"
+                  "$none = & $m { param($p, $root) try { [string](Test-DvPathHasLinkBelow -Path $p -Root $root) } catch { 'ERR ' + $_.Exception.Message } } $p $root\n"
+                  "@{ past = $past; none = $none } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertTrue(str(got["past"]).startswith("DVE_LEGSET_DEADLINE"), got)
+        self.assertEqual(got["none"], "False", got)
+
+    def test_vcsse1_r7_p12_a6_the_inline_leg_set_recheck_lists_no_copy_zone(self) -> None:
+        """r7 (pass 12 A6, introduced major): the -LegSet route's inline re-check (no budget) still walked the copy zones this card added, after the bounded copy-zone pass
+        had checked them, so a copy folder that stalled on that second, unbounded visit held the batch past -DeadlineUtc. Get-OutputZones lists no copy zone while
+        $script:CopyZonesOff is set, and the inline re-check sets it."""
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r7-p12a6-")
+        self.addCleanup(tmp.cleanup)
+        sheets = Path(tmp.name) / "sheets"
+        sheets.mkdir()
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Get-OutputZones', 'Remove-TrailingSeparator', 'Test-GuardReadStart', 'Test-GuardAskRoom', 'Get-GuardUtcNow') { $fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($fd.Extent.Text)) }\n"
+                  "function Get-PhysicalPath([string]$p) { $p }; function Wait-GuardReadSeam { }\n"
+                  f"$script:guardBudget = $null; $script:SheetZonesOnly = $true; $script:SheetCopyDirPath = '{psq(sheets)}'; $script:DefaultStripDirPath = ''\n"
+                  "$script:SheetCopyDirOutputLeafPatterns = @('^sheet-x\\.png\\z'); $script:DefaultStripDirOutputLeafPatterns = @()\n"
+                  "$script:CopyZonesOff = $false; $on = @(Get-OutputZones | ForEach-Object { $_.label })\n"
+                  "$script:CopyZonesOff = $true; $off = @(Get-OutputZones | ForEach-Object { $_.label })\n"
+                  "@{ on = @($on); off = @($off) } | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(got["on"], ["-SheetCopyDir"], got)
+        self.assertEqual(got["off"], [], got)
+        text = RUNNER.read_text(encoding="utf-8")
+        line = [ln for ln in text.splitlines() if ln.startswith("if ($LegSet) { $script:AcceptedCensusOff = $true;")]
+        self.assertEqual(len(line), 1, line)
+        self.assertIn("$script:CopyZonesOff = $true; try { $hit = Get-InputOutputRefusal }", line[0])
 
     def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
         """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read

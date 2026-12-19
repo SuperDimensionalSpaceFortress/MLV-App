@@ -652,6 +652,7 @@ $script:DefaultStripDirPath = $(if (-not $SheetCopyDir) { [string](Get-VenueLegD
 if (-not $SheetCopyDir -and -not $script:DefaultStripDirPath) { Stop-Usage "LEG_SPEC_IS_RUN_OUTPUT the leg's default strip folder (<its receipt root>\..\sheets) cannot be derived now, so an input linked under one of its strip names cannot be ruled out; give -SheetCopyDir or retry; nothing was claimed" }
 $script:DefaultStripDirOutputLeafPatterns = @()   # (strip names only, set with the -SheetCopyDir ones once the plan is built)
 $script:SheetZonesOnly = $false   # (Get-OutputZones lists only those two zones while it is set: the post-plan re-check)
+$script:CopyZonesOff = $false   # (r7 pass 12 A6: Get-OutputZones lists NO copy zone while it is set: the -LegSet route's inline re-check, after the bounded copy-zone pass)
 $script:AcceptedCensusOff = $false   # (r5 pass 9 A3: set only around a -LegSet's inline re-check, whose census already ran on the bounded post-plan worker)
 # (r3, pass 6 A4: the input's path AS SPELLED -> the file identity Get-RunDirOutputRefusal first saw there; pass 7 A1, A2: keyed by the spelled path, ordinal, never the resolved
 # path case-folded: a junction retargeted after the first check keeps its record, and two case-distinct files in a case-sensitive folder keep two)
@@ -680,6 +681,9 @@ function Get-OutputZones {
         Test-GuardReadStart 'the physical path of the claim dir'   # (r5 pass 9 A2: each read of a zone starts inside the window, the one after a Test-Path too)
         $zones +=[pscustomobject]@{ label = '-ClaimDir'; root = (Remove-TrailingSeparator (Get-PhysicalPath $script:ClaimDirPath)); leaf = $script:ClaimDirOutputLeafPatterns; dirs = $script:ClaimDirOutputDirs; linked = @(); rootId = $null; ownedIds = @{} }
     }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A6): the -LegSet route's INLINE re-check (no budget) lists no copy zone: the bounded copy-zone pass before it already
+    # checked them inside the room before -DeadlineUtc, and an inline listing of a stalled copy folder held the batch past the deadline with no typed refusal
+    if ($script:CopyZonesOff) { return $zones }
     Test-GuardReadStart 'the resolution of the sheet/strip copy folders'
     if ($script:SheetCopyDirPath -and (Test-Path -LiteralPath $script:SheetCopyDirPath -PathType Container)) {   # (r2: the sheet copies, when that folder already exists)
         # r3 (adversary-95105816.json A2): leafDirsDeep, because the leg COPIES to these names: an existing directory at one receives the copy inside it, so Get-RunDirOutputRefusal
@@ -874,8 +878,16 @@ function Test-GuardAskRoom([double]$AheadSec = 0.2) {
     $endSec = $(if ($null -ne $script:guardReadEndSec) { [double]$script:guardReadEndSec } else { [double]$gb.sec })
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A5): the UTC clock is read FIRST and the budget's clock LAST, so a caller paused inside the UTC read is seen on the
     # budget's clock (it was sampled before the UTC call: 119.9 s, a pause to 120.3 s, and a read was admitted past a 120 s window)
-    if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc -and (Get-GuardUtcNow).AddSeconds($AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
-    $gb.clock.Elapsed.TotalSeconds + $AheadSec -lt $endSec
+    # r7 (pass 12 A5): and the UTC read is BRACKETED by two reads of the budget's clock, so a pause on either side of it is measured: the absolute end is judged on the UTC
+    # sample plus the time the budget's clock saw pass after the first read (an upper bound on UTC at the second read), the relative end on the second read. One decision, at
+    # one instant, on both clocks: a pause between the UTC read and the relative read can no longer leave a stale UTC sample admitting a read past the absolute end.
+    $askC1 = $gb.clock.Elapsed.TotalSeconds
+    if ($gb.PSObject.Properties['endUtc'] -and $null -ne $gb.endUtc) {
+        $askUtc = Get-GuardUtcNow
+        $askC2 = $gb.clock.Elapsed.TotalSeconds
+        if ($askUtc.AddSeconds([Math]::Max(0.0, $askC2 - $askC1) + $AheadSec) -ge [DateTime]$gb.endUtc) { return $false }
+    } else { $askC2 = $askC1 }
+    $askC2 + $AheadSec -lt $endSec
 }
 
 function Get-GuardUtcNow {
@@ -1383,8 +1395,13 @@ function Invoke-InputGuard {
         # the absolute one) reaches here with under $script:GuardReadMinSec left on either clock, and no worker starts then
         # r6 (pass 10 A2): the UTC read FIRST and the budget's clock LAST (read again after the UTC read), so a caller suspended while the UTC read ran is seen on the budget's
         # clock (it had been read before the UTC call, and a 3.1 s stall there launched at 121 s of 120)
+        # r7 (pass 12 A5): the UTC read is bracketed by two reads of the budget's clock; the UTC room is charged the time seen to pass between them, so a pause on either side
+        # of the UTC read is spent from BOTH ends (a stale UTC sample launched a worker 0.1 s past the absolute end)
+        $launchC1 = $gb.clock.Elapsed.TotalSeconds
         $launchUtcLeft = $(if ($null -ne $endUtc) { ($endUtc - (Get-GuardUtcNow)).TotalSeconds } else { [double]::PositiveInfinity })
-        $launchRelLeft = $gb.sec - $gb.clock.Elapsed.TotalSeconds
+        $launchC2 = $gb.clock.Elapsed.TotalSeconds
+        $launchUtcLeft -= [Math]::Max(0.0, $launchC2 - $launchC1)
+        $launchRelLeft = $gb.sec - $launchC2
         if ($null -ne $endUtc -and ($launchRelLeft -lt $script:GuardReadMinSec -or $launchUtcLeft -lt $script:GuardReadMinSec)) {
             return [pscustomobject]@{ kind = 'output'; input = 'plan'; item = 0; code = 'OUTPUT_ZONE_UNRESOLVED'; path = ''; locationUnknown = $true
                 why = "the inputs could not be checked: $($gb.what) had under the $($script:GuardReadMinSec) s a listing starts with left on its own clock or before its absolute end ($($endUtc.ToString('o'))) at its worker's launch, so no listing was started; nothing was claimed" }
@@ -2321,7 +2338,7 @@ if ($script:SheetCopyDirOutputLeafPatterns.Count -gt 0 -or $script:DefaultStripD
     try { $sheetZoneHit = Invoke-InputGuard } finally { $script:guardBudget = $null; $script:SheetZonesOnly = $false }
     if ($sheetZoneHit) { Stop-InputIsOutput $sheetZoneHit }
 }
-if ($LegSet) { $script:AcceptedCensusOff = $true; try { $hit = Get-InputOutputRefusal } finally { $script:AcceptedCensusOff = $false }; if ($hit) { Stop-InputIsOutput $hit } }   # (r5 pass 9 A3: the census ran bounded above)
+if ($LegSet) { $script:AcceptedCensusOff = $true; $script:CopyZonesOff = $true; try { $hit = Get-InputOutputRefusal } finally { $script:AcceptedCensusOff = $false; $script:CopyZonesOff = $false }; if ($hit) { Stop-InputIsOutput $hit } }   # (r5 pass 9 A3: the census ran bounded above; r7 pass 12 A6: and so did the copy zones' location walk)
 # r5 (sol r4 B1, key3 H-B): -RunDir's physical path and file identity as the preflight found them, read ONCE here, before any claim. A guard that gave up on a location read
 # (locationUnknown) may have given up on -RunDir itself, so Test-OpenOutputAlias then never reads -RunDir again unbounded (a stalled UNC or junction would hold it). r7 (sol r6 B2):
 # after the open these only add a spelling refusal of TEMP there; they never stand in for where -RunDir is now (a re-read that does not answer fails the redirect closed).

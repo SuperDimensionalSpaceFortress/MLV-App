@@ -98,6 +98,8 @@ public static class VenueLegSpecNative {
                 if (n <= 0) { break; }
                 ms.Write(buf, 0, n);
             }
+            // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A2): an answer that came back at or past the end is not taken (the last read returned EOF late)
+            if (Past(notAfterTicks)) { throw new TimeoutException("the read of '" + path + "' answered past the deadline"); }
             return ms.ToArray();
         }
     }

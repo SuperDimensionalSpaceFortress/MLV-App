@@ -2977,10 +2977,12 @@ function Test-DvPathHasLinkBelow {
     point: a symlink or a junction)? A link's own leaf says nothing about the file it reads, so a twin-named target behind a neutral link name would pass a leaf check. Committed leg specs
     and legs/ are plain files and a plain directory.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root, [long]$NotAfterTicks = 0)
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
     $p = [IO.Path]::GetFullPath($Path)
     while ($p -and $p.Length -ge $rootFull.Length) {
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A1): with a caller's absolute end (ticks; 0 = none), no attribute read starts at or past it
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the link walk read '$p'; nothing was planned" }
         if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
         $p = [IO.Path]::GetDirectoryName($p)
     }
@@ -3005,13 +3007,14 @@ function Get-DvLegSetPlan {
     # r7 (pass 11 A3): and the deadline is checked before EVERY file-system read of the planner (the set's lookup and its bytes, each leg's lookup and link walk), not only
     # before the spec read: a locked or stalled set file answered its own error, or held the caller, past an end that had already passed
     $planDeadline = { param([string]$What) if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read $What; nothing was planned" } }
-    & $planDeadline 'the leg set'
-    if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
-    & $planDeadline 'the leg set'
-    $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
+    # r7 (pass 12 A2): and every planner read's ANSWER is checked too: one that came back (or failed) at or past the end is the deadline's (DVE_LEGSET_DEADLINE), never
+    # bytes the plan uses and never the read's own error (which the chain would report as a usage refusal)
+    $planIo = { param([string]$What, [scriptblock]$Io) & $planDeadline $What; $ioAnswer = try { & $Io } catch { & $planDeadline $What; throw }; & $planDeadline $What; $ioAnswer }
+    $setIsLeaf = & $planIo 'the leg set' { Test-Path -LiteralPath $LegSetPath -PathType Leaf }
+    if (-not $setIsLeaf) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
+    $setDir = Split-Path -Parent (& $planIo 'the leg set' { (Resolve-Path -LiteralPath $LegSetPath).Path })
     $dvDir = Split-Path -Parent $setDir
-    & $planDeadline 'the leg set'
-    $set = [IO.File]::ReadAllText($LegSetPath) | ConvertFrom-Json
+    $set = (& $planIo 'the leg set' { [IO.File]::ReadAllText($LegSetPath) }) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
     if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
@@ -3026,14 +3029,15 @@ function Get-DvLegSetPlan {
         & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the leg's lookup
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
-        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (& $planIo "'$ref'" { Test-Path -LiteralPath $full -PathType Leaf })) {
             throw "DVE_LEGSET_INVALID '$ref' is not a leg spec under legs/"
         }
         # r10 (adversary r10 A2): a link that is already in place (the spec, or a directory on its way under legs/, legs/ itself included) is refused early, with its own message.
         # r11: this walk is an early refusal only, NOT the identity judgment: a link swapped in after it, or a hard link (no reparse bit), passes it. The judgment is made below,
         # from the bytes that were read.
         & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the link walk
-        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
+        # r7 (pass 12 A1): the walk checks the deadline before EACH folder's attribute read (-NotAfterTicks), and its answer is checked as above
+        if (& $planIo "'$ref'" { Test-DvPathHasLinkBelow -Path $full -Root $legsDir -NotAfterTicks $notAfterTicks }) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
         # r7 (sol r6 INV-3): ONE read of the file's bytes serves both the judgment below and the plan entry's specSha256 (RAW sha256, no line-ending normalisation: the hash
         # Invoke-VenueLeg's -ExpectSpecSha256 takes), so the child that runs this entry is bound to the exact bytes the planner approved
         # (decoded exactly as File.ReadAllText does, BOM-detected, so a spec the base planner could read is still readable: adversary r7 A5)
@@ -3048,8 +3052,9 @@ function Get-DvLegSetPlan {
         if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read '$ref'; nothing was planned" }
         if ($null -ne $nativeReader) {
             try { $specBytes = $nativeReader::ReadWithIdentity($full, $notAfterTicks, [ref]$specIdentity) }
-            catch { if ($_.Exception.InnerException -is [TimeoutException]) { throw "DVE_LEGSET_DEADLINE the run's deadline passed while the leg-set planner read '$ref' ($($_.Exception.InnerException.Message)); nothing was planned" }; throw }
-        } else { $specBytes = [IO.File]::ReadAllBytes($full) }
+            catch { if ($_.Exception.InnerException -is [TimeoutException]) { throw "DVE_LEGSET_DEADLINE the run's deadline passed while the leg-set planner read '$ref' ($($_.Exception.InnerException.Message)); nothing was planned" }; & $planDeadline "'$ref'"; throw }   # (r7 pass 12 A2: a late failure is the deadline's)
+        } else { try { $specBytes = [IO.File]::ReadAllBytes($full) } catch { & $planDeadline "'$ref'"; throw } }
+        & $planDeadline "'$ref'"   # r7 (pass 12 A2): bytes that came back at or past the end are not judged
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)
         try { $specText = $specReader.ReadToEnd() } finally { $specReader.Dispose() }
