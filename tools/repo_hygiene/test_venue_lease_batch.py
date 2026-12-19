@@ -506,7 +506,15 @@ $id = [guid]::NewGuid().ToString()
 $rroot = $(if ($ReceiptRoot) { $ReceiptRoot } else { Join-Path $env:FAKE_LEG_ROOT 'receipts' })
 $rdir = Join-Path $rroot "CARD-1\$leaf\$Venue"
 New-Item -ItemType Directory -Force -Path $rdir | Out-Null
-$rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value '{}'
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): like the real leg, the receipt binds the DVE_LJ92_PREFETCH_MS value it prints, as the member lj92Prefetch (the
+# text after `=` of FAKE_LEG_LJ92's own line, whatever prefix it carries). FAKE_LEG_LJ92_RECEIPT per call = what the receipt binds instead: 'same' (default), 'absent' (no member),
+# 'json:<v>' (the raw JSON value <v>: a number, null, an array) or any other text (that value's whole line text, as FAKE_LEG_LJ92 prints a plain number)
+$ljRcV = [string](Pick $env:FAKE_LEG_LJ92 $k '') -replace '\A(stderr|dup|lcdup|cr|bare):', ''
+$ljRcMode = Pick $env:FAKE_LEG_LJ92_RECEIPT $k 'same'
+$ljRcText = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "$v max=60.000 decodes=1000 decoders=4" } else { $v } }
+$ljRcMember = $(if ($ljRcMode -ceq 'absent' -or ($ljRcMode -ceq 'same' -and -not $ljRcV)) { '' } elseif ($ljRcMode -clike 'json:*') { '"lj92Prefetch":' + $ljRcMode.Substring(5) }
+    elseif ($ljRcMode -ceq 'same') { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcV)) } else { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcMode)) })
+$rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value ('{' + $ljRcMember + '}')
 $edir = Join-Path (Join-Path (Split-Path -Parent $rroot) 'evidence') $id; New-Item -ItemType Directory -Force -Path $edir | Out-Null
 $pre = Pick $env:FAKE_LEG_PRELOADS $k '5'
 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: FAKE_LEG_SUMMARY_FILES per call ('|'-separated paths) = a whole summary.json to publish verbatim instead (a real job's summary, e.g. a
@@ -528,7 +536,7 @@ if ($hlMode -ne 'none') {
     $resPath = Join-Path $edir 'result.json'
     Set-Content -LiteralPath $resPath -Value ('{"schema":"mlvapp-gui-smoke-result.v2"' + $(if ($hlBlock) { ',"hostLoad":' + $hlBlock }) + '}')
     # like the real leg, the receipt binds the smoke result it was written from (evidence.resultJsonSha256; adversary-b0c05520.json A1)
-    Set-Content -LiteralPath $rp -Value ('{"evidence":{"resultJsonSha256":"' + (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() + '"}}')
+    Set-Content -LiteralPath $rp -Value ('{' + $(if ($ljRcMember) { $ljRcMember + ',' }) + '"evidence":{"resultJsonSha256":"' + (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() + '"}}')
 }
 if ($hlMode -eq 'expshape') { Set-Content -LiteralPath $rp -Value ('{"schema":"mlv-app/dual-venue-receipt/v1","scale":null,"display":null,"evidence":{},"export":{"format":"prores","receiptSha256":"' + ('0' * 64) + '","verdict":null}}') }
 # BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the value the leg prints as DVE_LJ92_PREFETCH_MS on STDOUT (what the real leg reads from its bound run log; 'stderr:<v>' prints it on

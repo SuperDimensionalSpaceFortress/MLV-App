@@ -166,6 +166,8 @@
 #      r3 (adversary-2a050564.json A1): the four numbers do NOT bound the decodes charged at the Play window's edges (the end tail before the stats snapshot, the opening edge after the
 #      reset), so no interval from them measures the Play: every reading is UNKNOWN (lj92-play-window-unbounded) until the app logs an in-window decode count; the reading, its interval,
 #      the reference median and the ratio stay on the row as data. (A4) The reading counts only when the child's STDOUT carries exactly one DVE_OUTCOME, PASS or FAIL, equal to $outcome.
+#      r5 (adversary-2ff6327f.json pass9-A3): and only when the printed value is, ordinal-equal, the receipt's lj92Prefetch member, read from the receipt bytes DVE_RECEIPT_SHA256 names in
+#      the same read as the host load (Get-VenueLegHostLoad -WithReceiptLj92); a forged stdout value beside a genuine receipt is UNKNOWN and seeds no reference.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -3371,7 +3373,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $plannedType = $(if ($script:SpecPlannedLegType.ContainsKey($plannedTypeKey)) { [string]$script:SpecPlannedLegType[$plannedTypeKey] } else { 'unknown' })
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)
                 # (adversary-7efea617.json A4: each file read is bounded by 20 s or what is left before -DeadlineUtc, whichever is less; under 1 s left it is not started and the standing is unknown, uncounted)
-                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
+                # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): the same verified receipt bytes also give the lj92 value the leg bound (receiptLj92, item 12 below)
+                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline -WithReceiptLj92
                 # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
@@ -3434,7 +3437,17 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # r2 (adversary-66e6f9e7.json A2): the line is `<avg> max=<ms> decodes=<n> decoders=<D>` (the overlap record's four values), and the reading is the straddle INTERVAL
                     # Get-VenueLj92StraddleBounds derives from them: a decode started before the session reset is in the avg, so the avg alone is never judged
                     $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length)
-                    $hsNum = { param([string]$s) $x = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { $x } else { $null } }
+                    # r5 (adversary-2ff6327f.json pass9-A3): a value is read only when it is, ordinal-equal, the lj92Prefetch member of the receipt bytes DVE_RECEIPT_SHA256 names (read once
+                    # above, with the host load, after Limit-VenueHostLoadToDeadline): a -LegScript forwarding a genuine receipt with another stdout value, a receipt binding no plain string, or a
+                    # standing past the end is no reading and seeds no reference
+                    $hsBound = $(if ($null -ne $hl -and $hl.PSObject.Properties['receiptLj92'] -and $hl.receiptLj92 -is [string]) { [string]$hl.receiptLj92 } else { $null })
+                    if ($null -eq $hsBound -or -not [string]::Equals($hsBound, $hsText, [StringComparison]::Ordinal)) {
+                        $hsLine = $null
+                        $hsWhy = $(if ($null -eq $hsBound) { "the leg's receipt binds no lj92Prefetch value its DVE_LJ92_PREFETCH_MS line could be checked against" } else { "the leg's DVE_LJ92_PREFETCH_MS line is not the lj92Prefetch value its receipt binds" })
+                    }
+                }
+                if ($hsLine) {
+                    $hsNum ={ param([string]$s) $x = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { $x } else { $null } }
                     # r4 (adversary-7474d496.json A4): avg and max as the app prints them, exactly three decimals and no leading zero but a lone 0 (QString::arg(x, 0, 'f', 3),
                     # MainWindow.cpp :38774-38775), the counts as plain unsigned integers: `27.430000001` or `027.430` is a line no leg can print from a real record, no reading
                     $hsM = [regex]::Match($hsText, '\A(?<avg>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) max=(?<max>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) decodes=(?<n>0|[1-9][0-9]{0,8}) decoders=(?<d>0|[1-9][0-9]{0,3})\z')

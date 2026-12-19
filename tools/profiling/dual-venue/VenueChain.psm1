@@ -2234,8 +2234,12 @@ function Get-VenueLegHostLoad {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-R3-ADV-RESIDUE-1 r2 (adversary-7efea617.json A4): each of the two file reads (the receipt, result.json) is given up on after -ReadTimeoutSec
     # (Read-VenueFileBytesBounded, on Invoke-VenueBoundedRead's worker), so a deadline stop is bounded by what the caller says is left. A caller near a deadline passes what remains;
     # under 1 s the read is not started and the standing is 'unknown' (uncounted, the safe side). A read not answered in time is 'unknown' with that reason, never a hang.
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): -WithReceiptLj92 (with -ExpectReceiptSha256) also hands back the receipt's lj92Prefetch member, the
+    # DVE_LJ92_PREFETCH_MS value Invoke-VenueLeg.ps1 wrote into the bytes it hashed, as receiptLj92 on every answer once those bytes are verified: the member's string, or $null when it is
+    # absent, no plain string or not spelled exactly lj92Prefetch. An answer classified past the end, or a read that threw, carries $null; Limit-VenueHostLoadToDeadline's past-end
+    # answer carries no member at all. Without the switch the answer's shape is unchanged.
     param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectResultJsonSha256, [AllowNull()][AllowEmptyString()][string]$PlannedLegType,
-        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc, [switch]$WithReceiptLj92)
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A4): -CallDeadlineUtc is the caller's ABSOLUTE end (the chain's and the batch's -DeadlineUtc). The caller used to sample "what is left"
     # as a number and hand that over, so a caller paused between the sample and this call's own stopwatch read after its deadline. The end is judged HERE, at this call's start, on the wall clock: the
     # shared budget of the two reads is min(-ReadTimeoutSec, the seconds to that end), and under 1 s to it nothing is started (unknown, provisional, uncounted: the safe side). Absent: -ReadTimeoutSec alone.
@@ -2284,6 +2288,14 @@ function Get-VenueLegHostLoad {
             $rid = Get-VenueHlMember $rc 'receiptId'
             if (-not ($rid -is [string] -and [string]::Equals($rid, [IO.Path]::GetFileNameWithoutExtension($ReceiptPath), [StringComparison]::Ordinal))) { $unknown.reason = 'the receipt''s receiptId is not its file name'; return $unknown }
         }
+        # r5 (pass9-A3): the reading from the verified receipt bytes, set on $unknown (every unknown answer from here on) and on the classified answers below
+        $rcLj92 = $null
+        $withLj92 = $WithReceiptLj92 -and $PSBoundParameters.ContainsKey('ExpectReceiptSha256')
+        if ($withLj92) {
+            $ljP = $rc.PSObject.Properties['lj92Prefetch']
+            if ($null -ne $ljP -and [string]::Equals($ljP.Name, 'lj92Prefetch', [StringComparison]::Ordinal) -and $ljP.Value -is [string]) { $rcLj92 = [string]$ljP.Value }
+            $unknown | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92
+        }
         if ($PSBoundParameters.ContainsKey('ExpectResultJsonSha256')) {
             $boundNow = Get-VenueHlMember (Get-VenueHlMember $rc 'evidence') 'resultJsonSha256'
             $boundText = $(if ($null -eq $boundNow) { '' } elseif ($boundNow -is [string]) { $boundNow } else { $null })
@@ -2292,8 +2304,10 @@ function Get-VenueLegHostLoad {
         }
         $plannedExport = ($PlannedLegType -is [string]) -and [string]::Equals($PlannedLegType, 'export', [StringComparison]::Ordinal)
         if ($plannedExport -and (Test-VenueReceiptIsExportLeg $rc)) {
-            if (& $pastEnd) { $unknown.reason = $lateReason; return $unknown }
-            return [pscustomobject]@{ state = 'not-applicable'; provisional = $false; collected = $false; reason = 'export leg: no GUI smoke'; applies = $false } }
+            if (& $pastEnd) { $unknown.reason = $lateReason; if ($withLj92) { $unknown.receiptLj92 = $null }; return $unknown }
+            $na = [pscustomobject]@{ state = 'not-applicable'; provisional = $false; collected = $false; reason = 'export leg: no GUI smoke'; applies = $false }
+            if ($withLj92) { $na | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92 }
+            return $na }
         $want = Get-VenueHlMember (Get-VenueHlMember $rc 'evidence') 'resultJsonSha256'
         if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z'))) { $unknown.reason = 'the receipt binds no evidence.resultJsonSha256'; return $unknown }
         $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
@@ -2313,11 +2327,13 @@ function Get-VenueLegHostLoad {
         $hl = $null
         if (Test-VenueHlObject $doc) { $hl = Get-VenueHlMember $doc 'hostLoad' }
         $s = ConvertFrom-VenueSmokeHostLoad -HostLoad $hl
-        if (& $pastEnd) { $unknown.reason = $lateReason; return $unknown }
+        if (& $pastEnd) { $unknown.reason = $lateReason; if ($withLj92) { $unknown.receiptLj92 = $null }; return $unknown }
         $s | Add-Member -NotePropertyName applies -NotePropertyValue $true
+        if ($withLj92) { $s | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92 }
         $s
     } catch {
         $unknown.reason = "the smoke result.json could not be read ($($_.Exception.Message -replace '\s+', ' '))"
+        if ($unknown.PSObject.Properties['receiptLj92']) { $unknown.receiptLj92 = $null }
         $unknown
     }
 }

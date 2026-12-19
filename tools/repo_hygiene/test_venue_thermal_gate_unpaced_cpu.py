@@ -1689,5 +1689,143 @@ class HostSlowLj92CovariateR3StrictModeLegTests(tde.RunnerHarness, unittest.Test
         self.assertEqual(receipt["outcome"], "RETRACTED", receipt)
 
 
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3, introduced major): a -LegScript that forwards a genuine counted leg's receipt path and sha with a forged stdout
+# DVE_LJ92_PREFETCH_MS was pooled. The leg now writes the value into its receipt (lj92Prefetch, the bytes DVE_RECEIPT_SHA256 hashes); Get-VenueLegHostLoad -WithReceiptLj92 hands it back
+# (receiptLj92) from the receipt bytes it already verifies, and the batch reads a stdout value only when it is that member, ordinal-equal.
+R5_LINE = "27.430 max=60.000 decodes=1000 decoders=4"
+R5_QUIET_RESULT = ('{"schema":"mlvapp-gui-smoke-result.v2","hostLoad":{"before":{"collected":true},"after":{"collected":true},"state":"quiet","provisional":false,"reason":"quiet"}}')
+
+
+def r5_receipt(base: Path, members: str, *, result: bool = True) -> tuple[Path, str]:
+    """A receipt at <base>\\receipts\\CARD-1\\leg\\venue\\<id>.json binding a quiet result.json at <base>\\evidence\\<id>; `members` is raw JSON text put before evidence. Returns (path, sha256 HEX)."""
+    import hashlib
+    import uuid
+    rid = str(uuid.uuid4())
+    rdir = base / "receipts" / "CARD-1" / "leg" / "venue"
+    rdir.mkdir(parents=True, exist_ok=True)
+    edir = base / "evidence" / rid
+    edir.mkdir(parents=True, exist_ok=True)
+    res = R5_QUIET_RESULT.encode("utf-8")
+    if result:
+        (edir / "result.json").write_bytes(res)
+    body = '{"receiptId":"' + rid + '",' + (members + "," if members else "") + '"evidence":{"resultJsonSha256":"' + hashlib.sha256(res).hexdigest() + '"}}'
+    p = rdir / f"{rid}.json"
+    p.write_bytes(body.encode("utf-8"))
+    return p, hashlib.sha256(body.encode("utf-8")).hexdigest().upper()
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR5ModuleTests(unittest.TestCase):
+    """r5 pass9-A3: the receipt-bound reading Get-VenueLegHostLoad -WithReceiptLj92 returns."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def readings(self, calls: list[tuple[Path, str, str]]) -> list[dict]:
+        body = ", ".join(f"(Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 {ps_str(sha)} {extra})" for p, sha, extra in calls)
+        return module_json(VENUE_CHAIN, body)
+
+    def test_r5_pass9_a3_only_a_plain_string_member_of_the_verified_receipt_bytes_is_the_reading(self) -> None:
+        good, good_sha = r5_receipt(self.tmp / "a", '"lj92Prefetch":"' + R5_LINE + '"')
+        case, case_sha = r5_receipt(self.tmp / "b", '"LJ92PREFETCH":"' + R5_LINE + '"')        # a case variant is no member of that name
+        num, num_sha = r5_receipt(self.tmp / "c", '"lj92Prefetch":27.43')                        # no plain string
+        arr, arr_sha = r5_receipt(self.tmp / "d", '"lj92Prefetch":["' + R5_LINE + '"]')        # no plain string
+        none, none_sha = r5_receipt(self.tmp / "e", "")                                          # absent
+        nores, nores_sha = r5_receipt(self.tmp / "f", '"lj92Prefetch":"' + R5_LINE + '"', result=False)   # verified receipt, no result.json: unknown standing, still its bound value
+        got = self.readings([(good, good_sha, "-WithReceiptLj92"), (good, "0" * 64, "-WithReceiptLj92"), (good, "", "-WithReceiptLj92"), (case, case_sha, "-WithReceiptLj92"),
+                             (num, num_sha, "-WithReceiptLj92"), (arr, arr_sha, "-WithReceiptLj92"), (none, none_sha, "-WithReceiptLj92"), (nores, nores_sha, "-WithReceiptLj92"),
+                             (good, good_sha, "")])
+        self.assertEqual([(g["state"], g.get("receiptLj92")) for g in got],
+                         [("quiet", R5_LINE), ("unknown", None), ("unknown", None), ("quiet", None), ("quiet", None), ("quiet", None), ("quiet", None), ("unknown", R5_LINE),
+                          ("quiet", None)], got)
+        self.assertNotIn("receiptLj92", got[-1], "a caller that does not ask gets the standing's old shape")
+
+    def test_r5_timing_sweep_a_reading_is_never_handed_on_past_the_absolute_end(self) -> None:
+        # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1: the reading rides on the host-load read's own budget and the batch's Limit-VenueHostLoadToDeadline (no new wait). A fake wall clock
+        # (VenueTestUtcNowScript) advances `step` seconds on every read; the deadline sweeps 0..5 s in 0.25 s steps against steps of 0.05, 0.25 and 1.0 s (63 points). Invariant at every
+        # point: after the batch's guard the reading is there exactly when the standing is the quiet one, and only when the guard's own clock read was before the end.
+        p, sha = r5_receipt(self.tmp / "s", '"lj92Prefetch":"' + R5_LINE + '"')
+        body = ("$vc = Get-Module VenueChain; $t0 = [DateTime]::new(2030, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "foreach ($step in @('0.05', '0.25', '1.0')) { foreach ($i in 0..20) { $d = [decimal]$i * [decimal]'0.25'; "
+                "& $vc { param($s, $t) $script:r5n = 0; $script:r5s = [double]$s; $script:r5t = $t; $script:VenueTestUtcNowScript = { $script:r5n++; $script:r5t.AddSeconds($script:r5n * $script:r5s) } } $step $t0; "
+                "$end = $t0.AddSeconds([double]$d); "
+                f"$h = Get-VenueLegHostLoad -ReceiptPath {ps_str(str(p))} -PlannedLegType playback -ExpectReceiptSha256 '{sha}' -WithReceiptLj92 -ReadTimeoutSec 20.0 -CallDeadlineUtc $end; "
+                "$h = Limit-VenueHostLoadToDeadline -Standing $h -DeadlineUtc $end; $n = & $vc { $script:r5n }; & $vc { $script:VenueTestUtcNowScript = $null }; "
+                "[pscustomobject]@{ step = $step; d = $d.ToString([Globalization.CultureInfo]::InvariantCulture); n = $n; state = [string]$h.state; "
+                "lj = $(if ($h.PSObject.Properties['receiptLj92']) { $h.receiptLj92 } else { $null }) } } }")
+        got = module_json(VENUE_CHAIN, body)
+        self.assertEqual(len(got), 63)
+        for g in got:
+            self.assertEqual(g["lj"] is not None, g["state"] == "quiet", g)
+            if g["lj"] is not None:
+                self.assertEqual(g["lj"], R5_LINE, g)
+                self.assertGreater(Fraction(str(g["d"])) - g["n"] * Fraction(str(g["step"])), 0, g)   # the guard's last clock read (the n-th) was before the end
+        self.assertTrue(any(g["lj"] is not None for g in got) and any(g["lj"] is None for g in got), "the sweep must cover both sides of the bound")
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR5RunnerTests(unittest.TestCase):
+    """r5 pass9-A3 through the lease batch: a stdout value its receipt does not bind is no reading and never joins the reference pool."""
+
+    setUp = tvlb.VenueLeaseBatchRunnerTests.setUp
+    _init_case = tvlb.VenueLeaseBatchRunnerTests._init_case
+    batch_cmd = tvlb.VenueLeaseBatchRunnerTests.batch_cmd
+    batches = tvlb.VenueLeaseBatchRunnerTests.batches
+    events_raw = tvlb.VenueLeaseBatchRunnerTests.events_raw
+    _mirror_with_bad_sidecar = tvlb.VenueLeaseBatchRunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+    leg_lines = HostSlowLj92CovariateRunnerTests.leg_lines
+    setUpClass = classmethod(HostSlowLj92CovariateRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(HostSlowLj92CovariateRunnerTests.tearDownClass.__func__)
+
+    def test_r5_pass9_a3_its_input_a_forged_stdout_value_beside_the_genuine_receipt_is_no_reading(self) -> None:
+        # adversary-2ff6327f.json A3, its input: the genuine counted PASS leg's receipt (it binds 27.430 ...) forwarded with its path, sha, outcome and exit, stdout changed to 45.680.
+        # RED on 9df25d71: 45.680 was recorded and pooled, and the next same-cell row's reference median read 45.680
+        r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_LJ92_RECEIPT=f"{LJ92_NORMAL},same")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"], l["hostSpeedRefMedianMs"]) for l in b["legs"]],
+                         [(True, None, 0, None), (True, 31.91, 0, None)], b["legs"])
+        self.assertIn("receipt", b["legs"][0]["hostSpeedReason"], b["legs"][0])
+        self.assertNotIn("45.680", self.log(), "a forged value is never logged as a reading or a reference")
+
+    def test_r5_pass9_a3_a_receipt_binding_no_plain_string_is_no_reading(self) -> None:
+        # absent, a JSON number, a JSON null: no reading, none pooled (leg 4, genuine, has no reference). RED on 9df25d71: all four read and pooled
+        r = self.run_batch(self.cell, "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL},{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_LJ92_RECEIPT="absent,json:27.43,json:null,same")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, None, 0), (True, None, 0), (True, None, 0), (True, 31.91, 0)], b["legs"])
+
+    def test_r5_control_a_receipt_bound_value_still_reads_and_seeds_the_reference(self) -> None:
+        r = self.run_batch(self.cell[:2], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["counted"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [(True, 27.43, 0), (True, 31.91, 1)], b["legs"])
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR5LegTests(tde.RunnerHarness, unittest.TestCase):
+    """r5 pass9-A3: the real leg writes the value it prints into the receipt it hashes (lj92Prefetch), on a PASS/FAIL and on a terminal before the evidence phase."""
+
+    def setUp(self) -> None:
+        self.make_harness()
+
+    def test_r5_the_receipt_binds_the_printed_value(self) -> None:
+        for mode in ("retracted", None):
+            with self.subTest(mode=mode):
+                proc, receipt, _ = (self.run_leg("ultra-magnus", self.write_spec(), main_mode=mode) if mode else self.run_leg("ultra-magnus", self.write_spec()))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                [printed] = re.findall(r"(?m)^DVE_LJ92_PREFETCH_MS=(.*?)\r?$", proc.stdout)
+                self.assertEqual(receipt.get("lj92Prefetch"), printed, receipt)
+
+
 if __name__ == "__main__":
     unittest.main()

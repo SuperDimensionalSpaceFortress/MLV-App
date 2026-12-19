@@ -392,6 +392,20 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     $receipt.outcomeDetail = $Detail
     $receipt.subject.digest = Get-DvSubjectDigest -BuildManifestSha256 $BuildManifestSha256 -LegSpecSha256 $legSpecSha256 `
         -ClipId $spec.clipId -ClipContentSha256 $receipt.subject.clipContentSha256 -Backend $Backend -LookFlavor $lookFlavor
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure of THIS run, from the run log bytes the receipt binds (evidence.logSha256) (Invoke-VenueLeaseBatch.ps1 item 12).
+    # UNKNOWN when there is no log or no single readable overlap record of the measured session (Get-DvLj92PrefetchAvg)
+    # r1 fix 2 (adversary-8d8a7762.json A1): and UNKNOWN unless the receipt as WRITTEN is a PASS or FAIL: the writer re-derives a PASS/FAIL from its evidence (the run log the launcher
+    # snapshot binds included) and turns any refusal into INVALID below, so a log the launcher did not bind never prints a value
+    # r2 (adversary-66e6f9e7.json A4): no log is parsed HERE: the reading ($script:lj92Reading) was taken in the evidence phase, before the receipt write, where every other run-log
+    # reader runs. r2 (A2): the line carries the record's max, decodes and decoders too, so the batch can bound the reset straddle
+    # r5 (adversary-2ff6327f.json pass9-A3): the value is a RECEIPT member too (lj92Prefetch), written with the bytes DVE_RECEIPT_SHA256 hashes, so the batch takes the printed value only
+    # when it is the one those bytes bind (a -LegScript forwarding this receipt with a forged stdout value is no reading); a rewrite as INVALID or UNRESOLVED binds UNKNOWN
+    $lj92 = $script:lj92Reading
+    $lj92Text = $(if ((Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) -and $null -ne $lj92 -and $null -ne $lj92.ms) {
+            $ic = [Globalization.CultureInfo]::InvariantCulture
+            '{0} max={1} decodes={2} decoders={3}' -f ([decimal]$lj92.ms).ToString($ic), ([decimal]$lj92.maxMs).ToString($ic), ([long]$lj92.decodes).ToString($ic), ([int]$lj92.decoders).ToString($ic)
+        } else { 'UNKNOWN' })
+    $receipt['lj92Prefetch'] = $lj92Text
     try {
         $path = Write-DvReceipt -Receipt $receipt -ReceiptRoot $ReceiptRoot -RepoRoot $RepoRoot -OfflineTestMode:$OfflineTestMode -LegSpecBytes $specBytes
     } catch {
@@ -408,11 +422,13 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
             $receipt.outcome = 'INVALID'
             $receipt.outcomeDetail = "INVALID: the job result was $Outcome ($Detail) but the receipt writer refuses it as a ${Outcome}: $($refusal.Substring($invalidPrefix.Length))"
             $Outcome = 'INVALID'
+            $lj92Text = 'UNKNOWN'; $receipt['lj92Prefetch'] = $lj92Text
         } elseif ($refusal.StartsWith($ioPrefix, [StringComparison]::Ordinal)) {
             $parts = $refusal.Split('|', 3)
             $receipt.outcome = 'UNRESOLVED'
             $receipt.outcomeDetail = "evidence-validation-io: $($parts[1]) $($parts[2]) (the job result was ${Outcome}: $Detail)"
             $Outcome = 'UNRESOLVED'
+            $lj92Text = 'UNKNOWN'; $receipt['lj92Prefetch'] = $lj92Text
         } else {
             Write-Output "DVE_RECEIPT_WRITE_FAILED $(ConvertTo-DvOneLineText $refusal)"
             exit 2
@@ -437,17 +453,7 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     Write-Output "DVE_ACCEPTANCE=$($acceptance.verdict)"
     # PLAYBACK-VISUAL-INSPECTION-1: the visual verdict and the strip a reviewer opens.
     if ($null -ne $receipt['visual']) { Write-Output "DVE_VISUAL=$($receipt['visual'].verdict) STRIP=$(if ($receipt['visual'].stripCopyPath) { $receipt['visual'].stripCopyPath } elseif ($receipt['visual'].stripPath) { $receipt['visual'].stripPath } else { 'none' })" }
-    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure of THIS run, from the run log bytes the receipt binds (evidence.logSha256), so the batch never re-reads a file for it
-    # (Invoke-VenueLeaseBatch.ps1 item 12). UNKNOWN when there is no log or no single readable overlap record of the measured session (Get-DvLj92PrefetchAvg)
-    # r1 fix 2 (adversary-8d8a7762.json A1): and UNKNOWN unless the receipt as WRITTEN is a PASS or FAIL: the writer re-derives a PASS/FAIL from its evidence (the run log the launcher
-    # snapshot binds included) and turns any refusal into INVALID above, so a log the launcher did not bind never prints a value
-    # r2 (adversary-66e6f9e7.json A4): no log is parsed HERE, after the receipt write: the reading ($script:lj92Reading) was taken in the evidence phase, before the receipt write, where
-    # every other run-log reader runs; this only prints it. r2 (A2): the line carries the record's max, decodes and decoders too, so the batch can bound the reset straddle
-    $lj92 = $script:lj92Reading
-    $lj92Text = $(if ((Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) -and $null -ne $lj92 -and $null -ne $lj92.ms) {
-            $ic = [Globalization.CultureInfo]::InvariantCulture
-            '{0} max={1} decodes={2} decoders={3}' -f ([decimal]$lj92.ms).ToString($ic), ([decimal]$lj92.maxMs).ToString($ic), ([long]$lj92.decodes).ToString($ic), ([int]$lj92.decoders).ToString($ic)
-        } else { 'UNKNOWN' })
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure the receipt above binds (lj92Prefetch, formed before the write); this only prints it
     Write-Output "DVE_LJ92_PREFETCH_MS=$lj92Text"
     Write-Output "DVE_RECEIPT_PATH=$path"
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes this run wrote; the chain and the batch read the
