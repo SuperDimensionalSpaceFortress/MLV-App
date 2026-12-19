@@ -2358,6 +2358,9 @@ $hostSpeedReceiptShas = [System.Collections.Generic.HashSet[string]]::new([Strin
 # r6 (adversary-e658ad7c.json A2 class): and the job ids (as the leg printed them) that already supplied one; a job supplies one at most
 # r7 (adversary-acdca376.json A2): compared ignoring letter case, as the venue share resolves <jobId>.result.json (a Windows file name), so `dve-x` and `DVE-x` are one job
 $hostSpeedJobIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+# r8 (adversary-922f572f.json A2): and EVERY playback job id any leg of this run printed on stdout, whether or not that leg supplied a reading (an INVALID, failed, expired or retried
+# leg included); a later leg that prints one of them again binds no reading, since its receipt may be that earlier invocation's. Letter case ignored, as above
+$hostSpeedPrintedJobIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $batches = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
 $stopReason = $null
@@ -3295,6 +3298,11 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # receipt path and sha256 above come from), never the merged text, where a stderr line printed after stdout named an earlier job and bound its receipt's reading. Every
                 # use below (the cancel, the result read, the withdraw, the row and the lj92 identity) reads this one value
                 $legJobId = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
+                # r8 (adversary-922f572f.json A2): recorded HERE, before any branch below (LEASE_EXPIRED, LEG_FAILED, RETRY, RAN), so a leg that supplied no reading still marks its job as
+                # printed; $legJobPrintedBefore says this leg printed a job an earlier leg of this run had printed already (it binds no reading, item 12 below)
+                $legJobsPrinted = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -and $_ -cnotmatch '-health$' })
+                $legJobPrintedBefore = @($legJobsPrinted | Where-Object { $hostSpeedPrintedJobIds.Contains($_) }).Count -gt 0
+                foreach ($legJobPrinted in $legJobsPrinted) { [void]$hostSpeedPrintedJobIds.Add($legJobPrinted) }
                 if ($lp.timedOut) {
                     # Still running at the lease's end: killed with its tree. Never counted and never re-run (a leg that outlives a whole lease is not retried lease
                     # after lease). Its agent job is asked to cancel too, in case the agent's own bound has not stopped it yet. The batch ends: its lease is over.
@@ -3399,7 +3407,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r7 (adversary-acdca376.json A1): and only when stdout names exactly ONE playback job (every non-health DVE_JOB_ID, an unusable id included): a second id after the
                 # leg's own (an earlier job's) makes the job ambiguous, so no job binds a reading, never the last one printed
                 $hsStdoutJobs = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -cnotmatch '-health$' })
-                $hsJobId = $(if ($hsStdoutJobs.Count -eq 1 -and $legJobId -is [string] -and $token -and [string]::Equals([string]$hsStdoutJobs[0], $legJobId, [StringComparison]::Ordinal) -and $legJobId.EndsWith("-lb$token", [StringComparison]::Ordinal)) { [string]$legJobId } else { '' })
+                # r8 (adversary-922f572f.json A2): and only when no earlier leg of this run printed that job ($legJobPrintedBefore, recorded where $legJobId is read)
+                $hsJobId = $(if ($hsStdoutJobs.Count -eq 1 -and -not $legJobPrintedBefore -and $legJobId -is [string] -and $token -and [string]::Equals([string]$hsStdoutJobs[0], $legJobId, [StringComparison]::Ordinal) -and $legJobId.EndsWith("-lb$token", [StringComparison]::Ordinal)) { [string]$legJobId } else { '' })
                 # r7 (adversary-acdca376.json A3): and the ONE outcome the leg printed on stdout (exactly one canonical DVE_OUTCOME line, '' otherwise), which the receipt's own outcome
                 # must equal: a FAIL receipt behind a printed PASS binds nothing
                 $hsSubjOutcomes = @(Get-VenueStdoutClaimLines -Lines @(([string]$lp.stdout) -split '\r\n|\r|\n') -Key 'DVE_OUTCOME')
@@ -3470,8 +3479,13 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     # standing past the end is no reading and seeds no reference
                     # r5 fix 1 (adversary-a88bc688.json A1 class): and one receipt supplies at most one reading per run, so a counted leg's receipt replayed by a later leg of the same cell is
                     # never the same measurement pooled twice (the receipt's sha256, as the leg published it, in any letter case)
-                    $hsBound = $(if ($null -ne $hl -and $hl.PSObject.Properties['receiptLj92'] -and $hl.receiptLj92 -is [string]) { [string]$hl.receiptLj92 } else { $null })
-                    if ($null -eq $hsBound -or -not [string]::Equals($hsBound, $hsText, [StringComparison]::Ordinal)) {
+                    # r8 (adversary-922f572f.json A3): read through VenueChain.psm1's Get-VenueReceiptLj92BeforeDeadline, which hands it out only before -DeadlineUtc (asked again at each use)
+                    $hsBound = Get-VenueReceiptLj92BeforeDeadline -Standing $hl -DeadlineUtc $deadline
+                    if ($legJobPrintedBefore) {
+                        # r8 (adversary-922f572f.json A2): named first, so the row says why (the identity above already refused the job)
+                        $hsLine = $null
+                        $hsWhy = "the leg's job was already printed by an earlier leg in this run: its receipt may be that earlier invocation's"
+                    } elseif ($null -eq $hsBound -or -not [string]::Equals($hsBound, $hsText, [StringComparison]::Ordinal)) {
                         $hsLine = $null
                         $hsWhy = $(if ($null -eq $hsBound) { "the leg's receipt binds no lj92Prefetch value for this leg's planned identity its DVE_LJ92_PREFETCH_MS line could be checked against" } else { "the leg's DVE_LJ92_PREFETCH_MS line is not the lj92Prefetch value its receipt binds" })
                     } elseif (-not $hostSpeedReceiptShas.Add(([string]$receiptSha).ToUpperInvariant())) {
@@ -3496,10 +3510,15 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     }
                     else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal with its max, decodes and decoders' }) }
                 }
+                # r8 (adversary-922f572f.json A3): asked again right before the tag consumes the reading, so a batch suspended after the guard and the bound read above and resumed past
+                # -DeadlineUtc records no reading (the row reads UNKNOWN with this reason); the pool insertion below asks once more
+                if ($null -ne $hsMs -and $null -eq (Get-VenueReceiptLj92BeforeDeadline -Standing $hl -DeadlineUtc $deadline)) {
+                    $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsUnbounded = ''; $hsWhy = 'the lj92 reading was seen after the absolute end (-DeadlineUtc) and is never acted on'
+                }
                 $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool) -Lj92LowMs $hsLow -Lj92HighMs $hsHigh -Lj92Unbounded $hsUnbounded
                 $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['lj92PrefetchLowMs'] = $hs.lj92LowMs; $row['lj92PrefetchHighMs'] = $hs.lj92HighMs
                 $row['hostSpeedRefMedianMs'] = $hs.refMedianMs; $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
-                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms; lowMs = $hs.lj92LowMs; highMs = $hs.lj92HighMs }) }
+                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms -and $null -ne (Get-VenueReceiptLj92BeforeDeadline -Standing $hl -DeadlineUtc $deadline)) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms; lowMs = $hs.lj92LowMs; highMs = $hs.lj92HighMs }) }
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)

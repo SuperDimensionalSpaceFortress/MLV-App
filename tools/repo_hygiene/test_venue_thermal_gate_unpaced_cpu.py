@@ -2322,5 +2322,134 @@ class HostSlowLj92CovariateR7LegTests(tde.RunnerHarness, unittest.TestCase):
                 self.assertIsNone(receipt["jobId"], receipt)
 
 
+R8_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def r8_job_ids_oracle(text: str) -> list[str]:
+    """The job ids a leg child printed, from the writer's framing: a line ends at CRLF, a bare CR or LF (the run-log rule, DualVenueRunner.psm1 $script:DvLogLineBreak), and a line that
+    starts `DVE_JOB_ID=` (exact case) names the text after it, trailing blanks and tabs dropped; an id that is no plain file name is kept as ''; distinct, in order."""
+    out: list[str] = []
+    for line in re.split(r"\r\n|\r|\n", text):
+        m = re.fullmatch(r"DVE_JOB_ID=(.*?)[ \t]*", line, re.S)
+        if not m:
+            continue
+        v = m.group(1) if R8_JOB_ID.fullmatch(m.group(1)) else ""
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def r8_job_ids(texts: list[str]) -> list[str]:
+    """Get-VenueRemoteJobIds over each text (handed over as base64 UTF-8, so a bare CR survives the command line): the ids joined with `|`, with their count."""
+    import base64
+    calls = ", ".join("$(" + f"$v = @(Get-VenueRemoteJobIds -Text ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{base64.b64encode(t.encode('utf-8')).decode('ascii')}'))))"
+                      + "; [pscustomobject]@{ n = $v.Count; j = ($v -join '|') })" for t in texts)
+    return [(g["n"], g["j"]) for g in module_json(VENUE_CHAIN, calls)]
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR8ModuleTests(unittest.TestCase):
+    """r8 (adversary-922f572f.json A1, A3): a job id after a bare CR is a job id; a lj92 reading is consumed only before the absolute end."""
+
+    def test_r8_a1_its_input_a_job_id_after_a_bare_cr_is_read(self) -> None:
+        # adversary-922f572f.json A1, its input: the earlier job's id on an LF-framed line and the current one after `notice<CR>`. RED on 922f572f: the `(?m)^` match saw one id only
+        old, new = "dve-hs-cell-bachelor-cpu-20261218235959-lb0123456789ab", "dve-hs-cell-bachelor-cpu-20261219000000-lb0123456789ab"
+        got = r8_job_ids([f"DVE_JOB_ID={old}\nnotice\rDVE_JOB_ID={new}\n", f"DVE_JOB_ID={old}\r\nDVE_JOB_ID={new}\r\n", f"DVE_JOB_ID={old}\n"])
+        self.assertEqual(got, [(2, f"{old}|{new}"), (2, f"{old}|{new}"), (1, old)])
+
+    def test_r8_a1_property_job_ids_match_the_writers_framing(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 (a parser defect): generated stdout texts (every line break the writer can emit, blanks, other keys, other spellings, unusable ids) against the
+        # exact oracle above, written from the framing rule and not from the reader's regex. RED on 922f572f: every text with a bare CR before an id disagrees
+        rng = random.Random(20261219 + 8)
+        ids = ["dve-a-lb0123456789ab", "dve-b-lb0123456789ab", "dve-a-lb0123456789ab-health", "a b", "..\\x", "-rf", ""]
+        lines = ["DVE_JOB_ID={id}", "DVE_JOB_ID={id} \t", "notice\rDVE_JOB_ID={id}", "dve_job_id={id}", " DVE_JOB_ID={id}", "DVE_OUTCOME=PASS", "x DVE_JOB_ID={id}", "DVE_JOB_ID{id}"]
+        breaks = ["\n", "\r\n", "\r"]
+        texts = []
+        for _ in range(40):
+            parts = [rng.choice(lines).format(id=rng.choice(ids)) + rng.choice(breaks) for _ in range(rng.randint(1, 5))]
+            texts.append("".join(parts))
+        want = [(len(o), "|".join(o)) for o in map(r8_job_ids_oracle, texts)]
+        self.assertTrue(any("\rDVE_JOB_ID=" in t for t in texts), "the generator must cover the bare-CR framing")
+        got = r8_job_ids(texts)
+        for t, g, w in zip(texts, got, want):
+            with self.subTest(text=t):
+                self.assertEqual(g, w)
+
+    def test_r8_a3_timing_sweep_a_reading_is_consumed_only_before_the_end(self) -> None:
+        # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1: adversary-922f572f.json A3's shape (the caller's guard passed at 11:59:59.990Z against a 12:00:00Z end, then a suspension). The one
+        # consumption helper is swept on a fake clock (VenueChain.psm1 VenueTestUtcNowScript) from 1000 ms before the end to 1000 ms after it in 25 ms steps (81 instants), with a reading
+        # and without one: the reading comes back iff the instant is before the end. RED on 922f572f: the helper does not exist (the batch read $hl.receiptLj92 with no check)
+        steps = list(range(-1000, 1001, 25))
+        body = ("$D = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $r = [pscustomobject]@{ receiptLj92 = '" + R5_LINE + "' }; $n = [pscustomobject]@{ receiptLj92 = $null }; "
+                + ", ".join(f"$(& (Get-Module VenueChain) {{ param($t) $script:VenueTestUtcNowScript = {{ $t }}.GetNewClosure() }} $D.AddMilliseconds({ms}); "
+                            f"[pscustomobject]@{{ ms = {ms}; r = (Get-VenueReceiptLj92BeforeDeadline -Standing $r -DeadlineUtc $D); n = (Get-VenueReceiptLj92BeforeDeadline -Standing $n -DeadlineUtc $D) }})"
+                            for ms in steps))
+        got = module_json(VENUE_CHAIN, body)
+        self.assertEqual(len(got), 81)
+        self.assertEqual([(g["ms"], g["r"], g["n"]) for g in got], [(ms, R5_LINE if ms < 0 else None, None) for ms in steps])
+
+    def test_r8_a3_the_batch_reads_the_reading_only_through_the_deadline_helper(self) -> None:
+        # adversary-922f572f.json A3 and its siblings (:3473 the bound read, the tag that consumes the reading, :3502 the pool insertion): each goes through the helper the sweep above pins,
+        # after the host-load guard; no raw $hl.receiptLj92 read is left. RED on 922f572f: the helper is never called
+        text = (tvtg.DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        call = "Get-VenueReceiptLj92BeforeDeadline -Standing $hl -DeadlineUtc $deadline"
+        self.assertNotIn("$hl.receiptLj92", text)
+        self.assertNotIn("$hl.PSObject.Properties['receiptLj92']", text)
+        guard = text.index("$hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline")
+        uses = [m.start() for m in re.finditer(re.escape(call), text)]
+        self.assertEqual(len(uses), 3, uses)
+        tag = text.index("$hs = Get-VenueHostSpeedTag", guard)
+        pool = text.index("$hostSpeedPool.Add(", guard)
+        self.assertTrue(guard < uses[0] < uses[1] < tag < uses[2], (guard, uses, tag))
+        pool_line = text[text.rindex("\n", 0, pool):text.index("\n", pool)]
+        self.assertIn(call, pool_line)
+
+
+@requires_windows_pwsh
+class HostSlowLj92CovariateR8RunnerTests(unittest.TestCase):
+    """r8 (adversary-922f572f.json A1, A2) through the lease batch: a job any earlier leg printed binds no reading; a job id after a bare CR is a second job."""
+
+    setUp = HostSlowLj92CovariateR6RunnerTests.setUp
+    _init_case = HostSlowLj92CovariateR6RunnerTests._init_case
+    batch_cmd = HostSlowLj92CovariateR6RunnerTests.batch_cmd
+    batches = HostSlowLj92CovariateR6RunnerTests.batches
+    events_raw = HostSlowLj92CovariateR6RunnerTests.events_raw
+    _mirror_with_bad_sidecar = HostSlowLj92CovariateR6RunnerTests._mirror_with_bad_sidecar
+    omit_backend = False
+    run_batch = UnpacedCpuStartHeatRunnerTests.run_batch
+    log = UnpacedCpuStartHeatRunnerTests.log
+    leg_lines = HostSlowLj92CovariateRunnerTests.leg_lines
+    setUpClass = classmethod(HostSlowLj92CovariateRunnerTests.setUpClass.__func__)
+    tearDownClass = classmethod(HostSlowLj92CovariateRunnerTests.tearDownClass.__func__)
+
+    def test_r8_a2_its_input_a_job_an_earlier_leg_printed_binds_no_reading(self) -> None:
+        # adversary-922f572f.json A2, its input verbatim: leg 1 (INVALID, so it supplied no reading) prints its job; leg 2 prints only that job (FAKE_LEG_REPLAY=2) and forwards its receipt
+        # (own outcome PASS). RED on 922f572f: leg 2 recorded 27.430 and leg 3 read refN=1
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="INVALID,PASS,PASS", FAKE_LEG_REPLAY="0,2,0", FAKE_LEG_RECEIPT_OUTCOME='json:"PASS",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        rows = [(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(rows, [("INVALID", None, 0), ("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+        self.assertIn("earlier leg", b["legs"][1]["hostSpeedReason"], b["legs"][1])
+
+    def test_r8_a1_its_input_a_job_id_after_a_bare_cr_makes_the_job_ambiguous(self) -> None:
+        # adversary-922f572f.json A1, its input: as A2 above, and leg 2 also prints its OWN job id after `notice<CR>`. RED on 922f572f: the hidden id left one stdout job, leg 1's, so
+        # leg 2 recorded 27.430 and leg 3 read refN=1
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_SLOW},{LJ92_NORMAL_WINDOWED}",
+                           FAKE_LEG_OUTCOMES="INVALID,PASS,PASS", FAKE_LEG_REPLAY="0,2,0", FAKE_LEG_STDOUT_JOB="0,cr,0", FAKE_LEG_RECEIPT_OUTCOME='json:"PASS",same')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        rows = [(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]]
+        self.assertEqual(rows, [("INVALID", None, 0), ("PASS", None, 0), ("PASS", 31.91, 0)], b["legs"])
+
+    def test_r8_control_three_genuine_legs_still_read_and_pool(self) -> None:
+        # control: three legs, each printing only its own job, read and pool as before (leg 3 has two references)
+        r = self.run_batch(self.cell[:3], "-ThermalWaitCapSec", "0", FAKE_HEAT="0", FAKE_MEAN="60.0", FAKE_LEG_LJ92=f"{LJ92_NORMAL},{LJ92_NORMAL},{LJ92_NORMAL_WINDOWED}")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual([(l["outcome"], l["lj92PrefetchMs"], l["hostSpeedRefN"]) for l in b["legs"]], [("PASS", 27.43, 0), ("PASS", 27.43, 1), ("PASS", 31.91, 2)], b["legs"])
+
+
 if __name__ == "__main__":
     unittest.main()

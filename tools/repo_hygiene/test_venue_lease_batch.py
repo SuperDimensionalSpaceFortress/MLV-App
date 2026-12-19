@@ -449,6 +449,9 @@ if ((Pick $env:FAKE_LEG_REPLAY $k '0') -eq '2') { $jobPrinted = [string](Get-Con
 [Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobPrinted"); [Console]::Out.Flush()
 # r7 pass 2 (adversary-acdca376.json A1): FAKE_LEG_STDOUT_JOB per call = 1 then prints the PREVIOUS call's job id as a second DVE_JOB_ID line on STDOUT, after its own
 if ((Pick $env:FAKE_LEG_STDOUT_JOB $k '0') -eq '1') { [Console]::Out.WriteLine('DVE_JOB_ID=' + [string](Get-Content -LiteralPath (Join-Path $share 'fake-leg-lj92-last.json') -Raw | ConvertFrom-Json).job); [Console]::Out.Flush() }
+# r8 (adversary-922f572f.json A1): FAKE_LEG_STDOUT_JOB per call = cr then prints this call's OWN job id once more after `notice<CR>`, on one stdout line with no LF before the id (the
+# framing a `(?m)^` reader never splits)
+if ((Pick $env:FAKE_LEG_STDOUT_JOB $k '0') -eq 'cr') { [Console]::Out.Write("notice`rDVE_JOB_ID=$jobId`n"); [Console]::Out.Flush() }
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
 if ($legMode -eq 'exit3') { exit 3 }

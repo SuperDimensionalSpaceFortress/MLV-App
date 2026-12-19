@@ -1445,7 +1445,11 @@ function Get-VenueRemoteJobIds {
     #>
     param([string]$Text)
     $ids = [System.Collections.Generic.List[string]]::new()
-    foreach ($m in [regex]::Matches([string]$Text, '(?m)^DVE_JOB_ID=([^\r\n]*?)[ \t]*\r?$')) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r8 (adversary-922f572f.json A1): the text is split into lines on CRLF, a bare CR or LF (the run-log rule, DualVenueRunner.psm1
+    # $script:DvLogLineBreak, the one the batch's claim readers use), never matched with `(?m)^`, which starts a line after LF only: `notice<CR>DVE_JOB_ID=<id>` hid a second job
+    foreach ($line in [regex]::Split([string]$Text, '\r\n|\r|\n')) {
+        $m = [regex]::Match($line, '\ADVE_JOB_ID=(.*?)[ \t]*\z')
+        if (-not $m.Success) { continue }
         $id = $m.Groups[1].Value
         if ($id -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { $id = '' }
         if (-not $ids.Contains($id)) { $ids.Add($id) }
@@ -2410,6 +2414,20 @@ function Limit-VenueHostLoadToDeadline {
     $Standing
 }
 
+function Get-VenueReceiptLj92BeforeDeadline {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r8 (adversary-922f572f.json A3): the receipt-bound lj92 value of a host-load standing (Get-VenueLegHostLoad -WithReceiptLj92's receiptLj92), handed out
+    # only while the caller's absolute end has not passed, read through Get-VenueUtcLeftSec (the one UTC clock Limit-VenueHostLoadToDeadline reads, so they never disagree). The lease batch
+    # calls it at EACH point it acts on the reading (the bound read, right before the tag consumes it, and in the reference-pool insertion), never once up front: a caller suspended
+    # after Limit-VenueHostLoadToDeadline passed and resumed past the end gets $null at the next use, so no reading is recorded or pooled after the end. $null too when the standing
+    # carries no receiptLj92 member or one that is no plain string.
+    param([AllowNull()][object]$Standing, [Parameter(Mandatory)][DateTime]$DeadlineUtc)
+    if ((Get-VenueUtcLeftSec -DeadlineUtc $DeadlineUtc) -le 0) { return $null }
+    if ($null -eq $Standing) { return $null }
+    $p = $Standing.PSObject.Properties['receiptLj92']
+    if ($null -ne $p -and $p.Value -is [string]) { return [string]$p.Value }
+    $null
+}
+
 function Get-VenueReferenceHostLoadRefusal {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1: the typed line for a leg that must not be counted as a control/reference arm, or $null when it may be.
     # REFERENCE_PROVISIONAL leg=<id> reason=hostload-<state> (hostload-provisional when the state reads quiet but the leg is provisional).
@@ -3227,5 +3245,5 @@ Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Get-VenueStdoutClaimLines, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Get-VenueStdoutClaimLines, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Get-VenueReceiptLj92BeforeDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness
