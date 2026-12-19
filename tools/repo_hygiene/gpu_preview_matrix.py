@@ -493,14 +493,19 @@ def _check_presentation(p: dict, scale: int, mode: str, clips_by_token: dict) ->
            f"{mode} s{scale} serial {p.get('serial')} requested {p.get('requested_scale')!r}")
     refuse(_is_int(p.get("actual_scale")) and p["actual_scale"] in SCALES, "BAD_SCALE",
            f"{mode} s{scale} serial {p.get('serial')} actual {p.get('actual_scale')!r}")
-    reason = p.get("reason", "")
+    # r15 pass 2 (adversary 3f565770 A5): the reason field is required; a missing one is never read as ""
+    refuse("reason" in p, "BAD_REASON", f"{mode} s{scale} serial {p.get('serial')} has no reason field")
+    reason = p["reason"]
     refuse(isinstance(reason, str) and _REASON.fullmatch(reason) is not None, "BAD_REASON",
            f"{mode} s{scale} serial {p.get('serial')} reason is not a reason code")
     # r15 (adversary 3f4185a1 A6, A10): the scale and reason rules hold per presentation, so a presentation a row is
     # not made of (the pause lead-in) cannot carry an undeclared scale, and a fallback reason is never blank space
     cuda, actual = backend == "cuda", p["actual_scale"]
     if actual != scale:
-        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP,
+        # r15 pass 2 (adversary 3f565770 A2): the clamp is declared only on the texture route; the emitter writes
+        # undeclared_scale_change for a scale change on the readback route (PreviewPresentationEvidence.cpp:416)
+        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP
+               and route == NO_READBACK_ROUTE,
                "BAD_SCALE", f"{mode} s{scale} serial {p.get('serial')} presented at {actual} without the declared "
                "CUDA clamp")
     elif cuda:
@@ -548,7 +553,8 @@ def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     reason = reasons.pop()
     cuda = backend == "cuda"
     if actual != scale:
-        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP,
+        refuse(cuda and actual == 1 and (scale == 8 or mode in ("seek", "pause")) and reason == DECLARED_CLAMP
+               and all(p.get("route") == NO_READBACK_ROUTE for p in presents),
                "BAD_SCALE", f"{mode} s{scale} presented at {actual} without the declared CUDA clamp")
     elif cuda:
         refuse(reason == "", "BAD_REASON", f"{mode} s{scale} CUDA row carries reason {reason!r}")

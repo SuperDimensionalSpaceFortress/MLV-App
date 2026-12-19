@@ -129,11 +129,14 @@ class Session:
         return self.add(kind="phase", phase=name, processing_readbacks=self.processing,
                         capture_readbacks=self.capture)
 
-    def present(self, clip, frame, actual=None, backend="cuda", reason=None, route="readback",
+    def present(self, clip, frame, actual=None, backend="cuda", reason=None, route=None,
                 basis="presented_video_pixels"):
         actual = self.scale if actual is None else actual
         if reason is None:
             reason = gpm.DECLARED_CLAMP if actual != self.scale else ""
+        if route is None:
+            # the runtime declares a clamp only on the texture route (PreviewPresentationEvidence.cpp:416)
+            route = gpm.NO_READBACK_ROUTE if actual != self.scale else "readback"
         self.serial += 1
         if route != gpm.NO_READBACK_ROUTE:
             self.processing += 1
@@ -1107,6 +1110,72 @@ class AdversaryR15Tests(unittest.TestCase):
         rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
         self.assertNotIn((2, "warm"), {(r["scale"], r["mode"]) for r in rows})
         self.assertTrue(refusals)
+
+
+class AdversaryR15Pass2Tests(unittest.TestCase):
+    """GPU-PREVIEW-PRESENTATION-RUNTIME-1 r15: adversary 3f565770 A2, A5, A7 (producer), each input as the finding gives it."""
+
+    cell_refused = AdversaryR14Tests.cell_refused
+    cli = AdversaryR14Tests.cli
+
+    # A2: the declared CUDA clamp exists only on the texture route (PreviewPresentationEvidence.cpp:416 writes
+    # undeclared_scale_change on the readback route), so a clamp claimed on the readback route is refused
+    def test_a2_a_clamp_on_the_readback_route_is_refused(self):
+        world = good_world()
+        m = find(world, "main-s8.jsonl")
+        for e in m.events:
+            if e["kind"] == "present":
+                e["route"] = "readback"
+        for mode in ("cold", "warm", "seek", "pause", "aba"):
+            with self.subTest(mode=mode):
+                self.cell_refused(world, 8, mode)
+
+    # A5: a presentation without its reason field is refused, never read as an empty reason
+    def test_a5_a_missing_reason_field_is_refused(self):
+        world = good_world()
+        for s in world:
+            for e in s.events:
+                if e["kind"] == "present" and e.get("reason") == "":
+                    del e["reason"]
+        rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertFalse([r for r in rows if r["reason"] == ""], rows)
+        self.assertTrue(refusals)
+
+    # A7 (LR-01): a pinned lying-input regression for every request-identity comparison
+    def test_a7_header_slot_declarations_are_bound(self):
+        world = good_world()
+        find(world, "main-s2.jsonl").head["clips"] = {"A": B, "B": A}
+        rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertFalse([r for r in rows if r["scale"] == 2 and r["mode"] != "no-readback"], rows)
+        self.assertTrue(any(r.get("session") == "main-s2.jsonl" and r["code"] == "CROSS_CLIP" for r in refusals),
+                        refusals)
+
+    def test_a7_header_source_is_bound(self):
+        world = good_world()
+        find(world, "main-s2.jsonl").head["source"] = "1" * 40
+        rows, refusals = gpm.assemble([s.parsed() for s in world], BINDING, "bachelor", CLIPS)
+        self.assertFalse([r for r in rows if r["scale"] == 2 and r["mode"] != "no-readback"], rows)
+        self.assertTrue(any(r.get("session") == "main-s2.jsonl" and r["code"] == "UNBOUND_BINARY" for r in refusals),
+                        refusals)
+
+    def test_a7_request_and_binding_host_and_source_lie_alone(self):
+        def edit(name, key, value):
+            def mutate(tmp, req, ev):
+                doc = json.loads((req / name).read_text())
+                doc[key] = value
+                (req / name).write_text(json.dumps(doc))
+            return mutate
+
+        cases = {"binding.host": edit("binding.json", "host", "ultra-magnus"),
+                 "request.host": edit("request.json", "host", "ultra-magnus"),
+                 "binding.source": edit("binding.json", "source", "1" * 40),
+                 "request.source": edit("request.json", "source", "1" * 40)}
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                rc, text, err = self.cli(good_world(), mutate)
+                self.assertEqual(rc, 1, err)
+                self.assertIn("REFUSED WRONG_HOST", err)
+                self.assertIsNone(text)
 
 
 if __name__ == "__main__":
