@@ -5685,6 +5685,40 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         }
         self.assert_rows(rows, "attr3-r18-a3-")
 
+    def test_r18b_a1_s2_needs_a_definition_that_runs_before_the_read(self) -> None:
+        """sol r18 pass 1 A1 verbatim core: `if ($false) { function Probe { 7 } }` and then `Take ${function:Probe}`. The definition never
+        runs, so the read is the imported module's Probe, a module-bound script block (its .Module reaches the module's session), yet S2
+        accepted it because the tree defines Probe somewhere. The read name now needs what the recipient needs: a definition that is a
+        direct statement of a named block enclosing the read and ends before it, and no function: drive write of the name. Siblings: a
+        later definition, one inside an uncalled function, and a removal through the function: drive. Control: a definition directly
+        before the read."""
+        take = "function Take { param($b) $b }\n"
+        rows = {
+            "verbatim": ("if ($false) { function Probe { 7 } }\n" + take + "$leaked = Take ${function:Probe}\n", ["unproven-binding"]),
+            "later": (take + "$leaked = Take ${function:Probe}\nfunction Probe { 7 }\n", ["unproven-binding"]),
+            "uncalled-function": ("function Outer { function Probe { 7 } }\n" + take + "$leaked = Take ${function:Probe}\n", ["unproven-binding"]),
+            "removed": ("function Probe { 7 }\nRemove-Item -LiteralPath function:Probe\n" + take + "$leaked = Take ${function:Probe}\n", ["unproven-binding"]),
+            "control": ("function Probe { 7 }\n" + take + "$leaked = Take ${function:Probe}\n", []),
+        }
+        self.assert_rows(rows, "attr3-r18b-a1-")
+
+    def test_r18b_a2_nested_import_switch_values_stay_linear(self) -> None:
+        """sol r18 pass 1 A2 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): E(1) = `Import-Module Microsoft.PowerShell.Utility
+        -PassThru`, E(k+1) = `Import-Module Microsoft.PowerShell.Utility -PassThru:([bool](E(k)))`, tested by `if (E(n)) {}`. Every
+        enclosing import's switch value was searched whole for a script block literal before the safe evaluator ran (n(n-1)/2 nested
+        nodes, uncounted). The search now stops at the first command or script block (the safe evaluator reads neither), and
+        safeValueWork counts each node it visits. Sizes are size // 5 (10 / 20 / 40 levels)."""
+        def build(run_dir, size):
+            size //= 5
+            (run_dir / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            expr = "Import-Module Microsoft.PowerShell.Utility -PassThru"
+            for _ in range(max(size, 1) - 1):
+                expr = f"Import-Module Microsoft.PowerShell.Utility -PassThru:([bool]({expr}))"
+            body = f"if ({expr}) {{}}\n" if size else ""
+            (run_dir / "src.ps1").write_text(body + self.CALL, encoding="utf-8")
+            return [run_dir / "Extractor.psm1"], [run_dir / "src.ps1"]
+        self.assert_linear({"r18b-a2-nested-import-switch-values": (build, ("safeValueWork",))})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
