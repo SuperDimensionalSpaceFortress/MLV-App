@@ -846,11 +846,25 @@ class _FolderMoved(OSError):
     """An output's folder is no longer the folder main()'s checks saw (r7 pass 11 A2): renamed away, or now a link or a junction."""
 
 
+_ABSENT = ("absent",)   # (r9 pass 14 A2) a folder the checks saw absent: told apart from None, an identity that could not be read
+
+
 def _folder_id(folder: "str | Path") -> "tuple | None":
     """(st_dev, st_ino) of the folder `folder` names now, or None when it cannot be read (the hold then checks only that it is a folder
     and no link)."""
     try:
         st = os.stat(folder)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _folder_seen(folder: "str | Path") -> "tuple | None":
+    """main()'s sample of an output folder: its identity, _ABSENT when nothing is there (r9 pass 14 A2), or None when it cannot be read."""
+    try:
+        st = os.stat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return _ABSENT
     except OSError:
         return None
     return (st.st_dev, st.st_ino)
@@ -895,38 +909,73 @@ class _FolderHold:
     junction); on Windows the open handle then keeps every folder on the path from being renamed or removed until the hold ends. still()
     re-checks one output's folder right before each write, restore and read-back (on POSIX it narrows the window the hold cannot close).
     (r8 pass 12 A3, A5) A folder the run may not open (no list or traverse access) is checked by identity and not held; an absent one is
-    not a failure (its outputs are missing), and still() refuses it once anything appears there."""
+    not a failure (its outputs are missing), and still() refuses it once anything appears there. (r9 pass 14 A2) A folder the checks saw
+    ABSENT (_ABSENT, not None: None is an identity that could not be read) is refused when it exists at the hold. (r9 pass 14 A3) main()
+    takes the hold on --out's folder before it reads the main file's pointer, and add()s the other output's folder once it is checked."""
 
     def __init__(self, folders: dict, write: bool = False) -> None:
         self.held = []   # (folder, fd or None, identity or None)
+        self.write = write
         try:
             for folder, expected in folders.items():
-                try:
-                    fd = _open_folder(folder)
-                except (FileNotFoundError, NotADirectoryError):   # (r8 pass 12 A5) absent: its outputs are missing, not a hold failure
-                    if expected is not None:
-                        raise _FolderMoved("the folder %s changed since the check (it is gone)" % folder)
-                    if write:   # (r8 pass 13 A4) a write refuses it: mkstemp cannot stage there, and one made later is not the checked one
-                        raise _FolderMoved("the folder %s does not exist" % folder)
-                    self.held.append((folder, None, None))   # still() refuses it if it appears (a junction made in its place)
-                    continue
-                except OSError:   # (r8 pass 12 A3) a folder the run may not open (POSIX mode 0300): checked by identity, not held
-                    st = os.lstat(folder)
-                    if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(st.st_mode) or (
-                            expected is not None and (st.st_dev, st.st_ino) != tuple(expected)):
-                        raise _FolderMoved("the folder %s changed since the check (renamed away, or now a link or junction)" % folder)
-                    self.held.append((folder, None, (st.st_dev, st.st_ino)))
-                    continue
-                self.held.append((folder, fd, None))
-                st = os.fstat(fd)
-                ident = (st.st_dev, st.st_ino)
-                if (getattr(st, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(st.st_mode)
-                        or (expected is not None and ident != tuple(expected))):
-                    raise _FolderMoved("the folder %s changed since the check (renamed away, or now a link or junction)" % folder)
-                self.held[-1] = (folder, fd, ident)
+                self.add(folder, expected)
         except BaseException:
             self.close()
             raise
+
+    def add(self, folder: str, expected: "tuple | None") -> None:
+        """Hold `folder` too (a no-op when it is already held), refused unless it is still the folder the checks saw. The caller closes
+        the hold when this raises."""
+        if any(held == folder for held, _fd, _ident in self.held):
+            return
+        absent = expected == _ABSENT
+        try:
+            fd = _open_folder(folder)
+        except (FileNotFoundError, NotADirectoryError):   # (r8 pass 12 A5) absent: its outputs are missing, not a hold failure
+            if expected is not None and not absent:
+                raise _FolderMoved("the folder %s changed since the check (it is gone)" % folder)
+            if self.write:   # (r8 pass 13 A4) a write refuses it: mkstemp cannot stage there, and one made later is not the checked one
+                raise _FolderMoved("the folder %s does not exist" % folder)
+            self.held.append((folder, None, None))   # still() refuses it if it appears (a junction made in its place)
+            return
+        except OSError:   # (r8 pass 12 A3) a folder the run may not open (POSIX mode 0300): checked by identity, not held
+            st = os.lstat(folder)
+            if absent or stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(st.st_mode) or (
+                    expected is not None and (st.st_dev, st.st_ino) != tuple(expected)):
+                raise _FolderMoved("the folder %s changed since the check (it appeared, was renamed away, or is now a link or junction)"
+                                   % folder)
+            self.held.append((folder, None, (st.st_dev, st.st_ino)))
+            return
+        self.held.append((folder, fd, None))
+        st = os.fstat(fd)
+        ident = (st.st_dev, st.st_ino)
+        if (absent or getattr(st, "st_file_attributes", 0) & 0x400 or not stat.S_ISDIR(st.st_mode)
+                or (expected is not None and ident != tuple(expected))):   # (r9 pass 14 A2) absent at the checks: one made since is refused
+            raise _FolderMoved("the folder %s changed since the check (it appeared, was renamed away, or is now a link or junction)"
+                               % folder)
+        self.held[-1] = (folder, fd, ident)
+
+    def _fd(self, folder: str) -> "int | None":
+        """The held descriptor of `folder` when a read may go through it (POSIX openat/fstatat; on Windows the hold already blocks a
+        rotation and os.open takes no dir_fd), else None."""
+        if os.name == "nt" or os.open not in os.supports_dir_fd or os.stat not in os.supports_dir_fd:
+            return None
+        return next((fd for held, fd, _ident in self.held if held == folder and fd is not None), None)
+
+    def read_bytes(self, target: Path) -> bytes:
+        """`target`'s bytes, read through the held folder itself when POSIX allows it (r9 pass 14 A3: a folder rotated in for the read and
+        rotated back is then never read), else by its path."""
+        fd = self._fd(str(target.parent))
+        if fd is None:
+            return target.read_bytes()
+        handle = os.open(target.name, os.O_RDONLY | getattr(os, "O_BINARY", 0), dir_fd=fd)
+        with os.fdopen(handle, "rb") as f:
+            return f.read()
+
+    def stat(self, target: Path) -> os.stat_result:
+        """os.stat of `target`, through the held folder when POSIX allows it (r9 pass 14 A3), else by its path."""
+        fd = self._fd(str(target.parent))
+        return os.stat(target) if fd is None else os.stat(target.name, dir_fd=fd)
 
     def still(self, target: Path) -> None:
         folder = str(target.parent)
@@ -968,14 +1017,52 @@ def _remove(name: "str | Path") -> None:
     os.unlink(name)
 
 
-def _put(target: Path, data: bytes) -> None:
+_ANY = object()   # _put's default `expect`: replace whatever the name holds
+
+
+class _Changed(OSError):
+    """An output another writer made or changed while this run staged its bytes (r9 pass 14 A1): it is kept, and the write refuses."""
+
+
+def _install_new(name: str, target: Path) -> None:
+    """Give the staged temp file `name` the name `target` only if nothing has that name (r9 pass 14 A1): os.rename refuses an existing
+    name on Windows, os.link does on POSIX (the temp is then unlinked). A file system with no hard links falls back to os.replace after
+    a last absence check."""
+    if os.name == "nt":
+        try:
+            os.rename(name, target)
+        except FileExistsError:
+            raise _Changed("%s was made by another writer while this run staged its bytes; it is kept as that writer left it" % target)
+        return
+    try:
+        os.link(name, target)
+    except FileExistsError:
+        raise _Changed("%s was made by another writer while this run staged its bytes; it is kept as that writer left it" % target)
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+            raise
+        if os.path.lexists(target):
+            raise _Changed("%s was made by another writer while this run staged its bytes; it is kept as that writer left it" % target)
+        os.replace(name, target)
+        return
+    try:
+        _remove(name)
+    except OSError as exc:   # the target is installed; only the second name of its bytes is left (r6 pass 8 A3: never silently)
+        print("render_roadmap: warning: could not remove the temp file %s (%s); delete it by hand" % (name, exc), file=sys.stderr)
+
+
+def _put(target: Path, data: bytes, expect: object = _ANY) -> None:
     """Make `target` hold exactly `data` by replacing the directory ENTRY, never by writing through the file the name points at (r4 pass 7
     A1): `data` goes to a new temp file created exclusively (mkstemp: O_CREAT|O_EXCL) in target's own folder, is fsynced, and os.replace
     swaps the name. A check of the name followed by an open of the name always leaves a window; a rename has none to exploit, because
     whatever inode the old name reached (a hard link to the --card-queue file made a moment ago, say) is not written. The temp file is
     removed on every failure path, its read-only bit cleared first (r5 opus DC-07: a read-only output on Windows fails the replace, exit
     2 with the old bytes, and its read-only temp used to be left behind). The old file's permission bits are kept (a new file gets the
-    process's default)."""
+    process's default). (r9 pass 14 A1) `expect` is what the name must hold when the temp is installed: None (absent) installs without
+    replacing, so a file another writer made there meanwhile (a queue publisher's new snapshot) is kept and the install refuses; bytes
+    are compared right before the replace, so a file another writer changed during the staging is kept and the replace refuses. Limit:
+    no file system offers a compare-and-swap of a directory entry, so a change made between that compare and the replace (microseconds)
+    is not seen; one writer per output (the hub) is the rule that covers it."""
     try:
         mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -1002,7 +1089,19 @@ def _put(target: Path, data: bytes) -> None:
             os.chmod(name, mode)
         except OSError:
             pass   # the permission bits are a courtesy; the bytes are the contract
-        os.replace(name, target)
+        if expect is _ANY:
+            os.replace(name, target)
+        elif expect is None:
+            _install_new(name, target)
+        else:
+            try:
+                now = target.read_bytes()
+            except FileNotFoundError:
+                now = None
+            if now != expect:
+                raise _Changed("%s was changed by another writer while this run staged its bytes; it is kept as that writer left it"
+                               % target)
+            os.replace(name, target)
     except BaseException:
         try:
             _remove(name)   # (DC-07) the temp may carry a read-only output's mode
@@ -1011,7 +1110,8 @@ def _put(target: Path, data: bytes) -> None:
         raise
 
 
-def _write_all(files: list, queue: "Path | None" = None, read_id: "tuple | None" = None, folders: "dict | None" = None) -> None:
+def _write_all(files: list, queue: "Path | None" = None, read_id: "tuple | None" = None, folders: "dict | None" = None,
+               hold: "_FolderHold | None" = None) -> None:
     """Write every (shown path, resolved path, text), or leave every file as it was (r2 A6; pass 2 A1-A3, A6, A8; r3 A4-A7; pass 4 A2,
     A3, A6, A7). Each write and each restore is _put (r4 pass 7 A1): the directory entry is replaced, so a hard link to another file, the
     queue included, is never written through (and another hard link to an output keeps the old bytes). The paths are main()'s resolved
@@ -1033,7 +1133,7 @@ def _write_all(files: list, queue: "Path | None" = None, read_id: "tuple | None"
         held = None
     left = False
     try:
-        left = _write_held(files, deferred, queue, read_id, folders)
+        left = _write_held(files, deferred, queue, read_id, folders, hold)
     except SystemExit:   # (r6 pass 9 A2) _die printed the state; a held Ctrl+C still wins over its exit 2, as it does everywhere else
         if not deferred:
             raise
@@ -1048,19 +1148,26 @@ def _write_all(files: list, queue: "Path | None" = None, read_id: "tuple | None"
 
 
 def _write_held(files: list, deferred: list, queue: "Path | None" = None, read_id: "tuple | None" = None,
-                folders: "dict | None" = None) -> bool:
+                folders: "dict | None" = None, hold: "_FolderHold | None" = None) -> bool:
     """_write_all's body, run while SIGINT is held (`deferred` collects the held interrupts), inside a _FolderHold on every output folder
     (r7 pass 11 A2; `folders` maps each to the identity main()'s checks saw). Returns True when, under a held interrupt, the rollback left
-    a file CHANGED or UNVERIFIED (so _write_all does not claim every output was restored)."""
+    a file CHANGED or UNVERIFIED (so _write_all does not claim every output was restored). (r9 pass 14 A3) main() passes the hold it
+    took on --out's folder before reading the pointer; every other output folder is added to it, and main() closes it."""
     names = ", ".join(str(shown) for shown, _r, _t in files)
+    own = hold is None
     try:
-        hold = _FolderHold(_output_folders(files, folders), write=True)
+        if own:
+            hold = _FolderHold(_output_folders(files, folders), write=True)
+        else:
+            for folder, expected in _output_folders(files, folders).items():
+                hold.add(folder, expected)
     except OSError as exc:
         _die("could not hold the folders of %s (%s); no output file was changed" % (names, exc))
     try:
         return _write_in_hold(files, deferred, queue, read_id, hold, names)
     finally:
-        hold.close()
+        if own:
+            hold.close()
 
 
 def _written_check(files: list, written: list, queues: tuple, read_id: "tuple | None", hold: "_FolderHold") -> None:
@@ -1102,7 +1209,7 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
                 raise _Collision("%s is the --card-queue file %s" % (files[i][0], queues[-1]))
             hold.still(target)
             attempted += 1   # before the write: a write that failed halfway is restored too; one that never opened compares 'same'
-            _put(target, data)
+            _put(target, data, old[i])   # (r9 pass 14 A1) installed only over what the backup read: nothing, or those bytes
             _written_check(files, targets[:i + 1], queues, read_id, hold)
         # (r8 pass 13 A2, A4) after the last write every output is checked again INSIDE the rollback: the queue name switched to an output
         # while it was staged, or an output folder that changed, undoes the writes (it used to exit at the read-back with the files left)
@@ -1135,7 +1242,7 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
                         except FileNotFoundError:
                             pass
                     else:
-                        _put(target, before)
+                        _put(target, before, targets[i][1])   # (r9 pass 14 A1) only over this run's exact bytes, as just read
             except BaseException as again:   # an OSError, or an interrupt the handler did not hold: the others are still restored
                 if not isinstance(again, OSError):
                     interrupts.append(again)
@@ -1180,12 +1287,13 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
     return False
 
 
-def _companion_exists(companion: Path, check: bool) -> bool:
+def _companion_exists(companion: Path, check: bool, hold: "_FolderHold | None" = None, held_as: "Path | None" = None) -> bool:
     """True when the default companion <out stem>-parked<out suffix> is a regular file, False when it is absent (or not a file). A
     metadata probe that is refused is neither (r7 pass 10 A4: Path.is_file raised it out of main() on Python 3.12 and read it as absent
-    on 3.14, so --check confirmed the main file alone): --check keeps its comparison status 1, a write refuses (exit 2)."""
+    on 3.14, so --check confirmed the main file alone): --check keeps its comparison status 1, a write refuses (exit 2). (r9 pass 14 A3)
+    `held_as` is the same name in --out's resolved folder: main() probes it through the hold on that folder."""
     try:
-        return stat.S_ISREG(os.stat(companion).st_mode)
+        return stat.S_ISREG((hold.stat(held_as) if hold is not None and held_as is not None else os.stat(companion)).st_mode)
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
@@ -1198,11 +1306,13 @@ def _companion_exists(companion: Path, check: bool) -> bool:
              % (companion, exc))
 
 
-def _pointed_companion(main_resolved: Path, check: bool = False) -> "Path | None":
+def _pointed_companion(main_resolved: Path, check: bool = False, hold: "_FolderHold | None" = None) -> "Path | None":
     """The parked file an existing split main file points at (pass 4 A1), resolved against its folder, or None when the file is absent
-    or holds no pointer line. An unreadable main stops the run: exit 2 when writing, the comparison status 1 under --check."""
+    or holds no pointer line. An unreadable main stops the run: exit 2 when writing, the comparison status 1 under --check. (r9 pass 14
+    A3) main() reads it through the hold on its folder."""
     try:
-        text = main_resolved.read_bytes().decode("utf-8").replace("\r\n", "\n")
+        raw = hold.read_bytes(main_resolved) if hold is not None else main_resolved.read_bytes()
+        text = raw.decode("utf-8").replace("\r\n", "\n")
     except (FileNotFoundError, UnicodeDecodeError):   # absent, or bytes no render wrote (not UTF-8): no pointer (r4 advisory A3 status)
         return None
     except OSError as exc:   # (pass 5 A3) unreadable is not "no pointer": a split main must never be un-split
@@ -1483,8 +1593,8 @@ def main(argv: list[str] | None = None) -> int:
         if _prefix_problem(resolved):   # (r3 pass 6 A4) before _link, which reads the kept prefix as another volume
             ap.error("%s must name a plain file: %r %s" % (flag, str(resolved), _prefix_problem(resolved)))
         # (r8 pass 13 A3) the folder's identity is sampled BEFORE the probe and compared after it: a rotation between the probe and a
-        # later sample was recorded as the folder the checks saw
-        seen = _folder_id(resolved.parent)
+        # later sample was recorded as the folder the checks saw. (r9 pass 14 A2) An absent folder is sampled as _ABSENT, not None.
+        seen = _folder_seen(resolved.parent)
         try:
             problem = _target_problem(resolved)
         except OSError as exc:   # (r7 pass 11 A3) a refused metadata probe is neither missing nor a wrong kind of file
@@ -1500,7 +1610,7 @@ def main(argv: list[str] | None = None) -> int:
                      "or a device name such as NUL)" % (flag, str(value)))
         # (r7 pass 11 A2) the folder the checks saw; the write holds it. (r8 pass 12 A1) The FIRST identity a folder shows is kept: a later
         # check that sees another one means the folder was replaced between the two checks, and the run refuses.
-        if _folder_id(resolved.parent) != seen:
+        if _folder_seen(resolved.parent) != seen:
             ap.error("%s: the folder %s changed during its check (renamed away or replaced); re-run" % (flag, resolved.parent))
         if str(resolved.parent) in folders and folders[str(resolved.parent)] != seen:
             ap.error("%s: the folder %s changed between the checks of the two outputs (renamed away or replaced); re-run"
@@ -1521,14 +1631,45 @@ def main(argv: list[str] | None = None) -> int:
         return _same_file(resolved, queue_r) or _same_file(resolved, queue_now) or _is_read_file(resolved, read_id)
     if is_queue(out_r):
         ap.error("--out must name a different file than --card-queue")
+    # (r9 pass 14 A3) --out's folder is held BEFORE the main file's pointer is read (and the default companion probed): a folder rotated
+    # in for the read and rotated back before a later hold chose the companion through a folder the checks never saw. On Windows the hold
+    # blocks the rotation; on POSIX still() after the reads narrows it (the documented limit of the hold).
+    try:
+        hold = _FolderHold({str(out_r.parent): folders[str(out_r.parent)]}, write=not args.check)
+    except OSError as exc:
+        if args.check:
+            print("render_roadmap: could not hold the folders of the outputs (%s); the pair is not confirmed current" % exc, file=sys.stderr)
+            return 1
+        _die("could not hold the folder of %s (%s); no output file was changed" % (args.out, exc))
+    try:
+        return _main_held(args, ap, data, out_r, checked, is_queue, folders, hold, queue_r, read_id)
+    finally:
+        hold.close()
+
+
+def _main_held(args, ap, data: dict, out_r: Path, checked, is_queue, folders: dict, hold: "_FolderHold", queue_r: Path,
+               read_id: "tuple | None") -> int:
+    """main() after --out is checked and its folder held (r9 pass 14 A3): the companion is chosen, checked and added to the hold, then
+    the pair is checked or written."""
     parked_out = args.parked_out
     if parked_out is None:   # (r2 A2) a bare --out on a split pair (the old single-file command) re-renders the pair, never un-splits it
         # (pass 4 A1) the main file's own pointer names its companion, wherever it is and whether or not it still exists; a main file with
         # no pointer falls back to <out stem>-parked<out suffix> when that exists
-        parked_out = _pointed_companion(out_r, args.check)
+        parked_out = _pointed_companion(out_r, args.check, hold)
         companion = args.out.with_name(args.out.stem + "-parked" + args.out.suffix)
-        if parked_out is None and _companion_exists(companion, args.check):
+        try:   # (r9 pass 14 A3) the probe goes through the held folder when the companion's folder is --out's resolved one
+            held_as = out_r.parent / companion.name if os.path.realpath(str(companion.parent)) == str(out_r.parent) else None
+        except (OSError, ValueError):
+            held_as = None
+        if parked_out is None and _companion_exists(companion, args.check, hold, held_as):
             parked_out = companion
+        try:   # (r9 pass 14 A3) the reads above went through the held folder
+            hold.still(out_r)
+        except OSError as exc:
+            if args.check:
+                print("render_roadmap: %s; the pair is not confirmed current" % exc, file=sys.stderr)
+                return 1
+            _die("%s; no output file was changed" % exc)
     if parked_out is not None:
         parked_r = checked("--parked-out", parked_out)
         if _same_file(parked_r, out_r):
@@ -1553,25 +1694,23 @@ def main(argv: list[str] | None = None) -> int:
         files = [(args.out, out_r, render(data))]
     if args.check:
         try:   # (r7 pass 11 A2 sibling) the reads never follow a folder rotated since the checks
-            hold = _FolderHold(_output_folders(files, folders))
+            for folder, expected in _output_folders(files, folders).items():
+                hold.add(folder, expected)
         except OSError as exc:
             print("render_roadmap: could not hold the folders of the outputs (%s); the pair is not confirmed current" % exc, file=sys.stderr)
             return 1
-        try:
-            problems = [p for p in (_stale(*f) for f in files) if p]
-            if len(files) == 2 and not problems and _stale(*files[0]):   # (r3 A7) main read again after parked: both reads saw one pair
-                problems.append("render_roadmap: %s changed during the check (another writer?); re-run --check" % files[0][0])
-            for _shown, resolved, _text in files:
-                try:
-                    hold.still(resolved)
-                except OSError as exc:
-                    problems.append("render_roadmap: %s; the pair is not confirmed current" % exc)
-        finally:
-            hold.close()
+        problems = [p for p in (_stale(*f) for f in files) if p]
+        if len(files) == 2 and not problems and _stale(*files[0]):   # (r3 A7) main read again after parked: both reads saw one pair
+            problems.append("render_roadmap: %s changed during the check (another writer?); re-run --check" % files[0][0])
+        for _shown, resolved, _text in files:
+            try:
+                hold.still(resolved)
+            except OSError as exc:
+                problems.append("render_roadmap: %s; the pair is not confirmed current" % exc)
         for p in problems:
             print(p, file=sys.stderr)
         return 1 if problems else 0
-    _write_all(files, (queue_r, args.card_queue), read_id, folders)   # (r8 pass 12 A2) the resolved file AND the name, re-checked
+    _write_all(files, (queue_r, args.card_queue), read_id, folders, hold)   # (r8 pass 12 A2) the resolved file AND the name, re-checked
     return 0
 
 
