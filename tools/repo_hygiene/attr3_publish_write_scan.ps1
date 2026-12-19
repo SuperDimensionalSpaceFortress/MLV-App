@@ -282,7 +282,10 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # memoized per node).
                                moduleReplacementWork = 0L; attrChainWork = 0L
                                # r18 (sol r18 pass 1 A2): nodes the safe-value search (Get-SafeConstantValue) visits.
-                               safeValueWork = 0L }
+                               safeValueWork = 0L
+                               # r19 (r19 adversary pass 2 A3): bytes the scan reads from its input files (modules, generators,
+                               # templates, splice sources), first reads and the end-of-scan checks alike.
+                               inputReadWork = 0L }
 # r18 (sol r17 pass 3 A3): the ends of each attributed chain ([scriptblock][scriptblock]$b, [ValidateNotNull()][string]$x), per node.
 $script:attributedInnerMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:attributedOuterParentMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -5215,6 +5218,8 @@ function Read-AllStreamBytes($Stream) {
     # Every byte of $Stream from its current position, as one array.
     $buffer = [IO.MemoryStream]::new()
     $Stream.CopyTo($buffer)
+    # r19 pass 2 A3: every byte read from an input is charged (inputReadWork), so repeated reads of one file show in the scaling pins.
+    if ($null -ne $script:scanCost -and $script:scanCost.Contains('inputReadWork')) { $script:scanCost.inputReadWork += $buffer.Length }
     return , $buffer.ToArray()
 }
 
@@ -5295,7 +5300,9 @@ function Get-PhysicalPath([string]$Path, [int]$Hops = 0, $Hold = $null) {
     return $current
 }
 
-function Read-ModuleFile([string]$Path) {
+function Read-ModuleFile([string]$Path, [switch]$Keep) {
+    # r19 pass 2 A1: -Keep hands the caller the handle the bytes were read from (held: read sharing only) instead of closing it, so the
+    # module stays held with no gap between its read and the scan's hold (Register-HeldInput); the result's .held is that handle.
     # A -ModulePath module: @{ physical = the file its identity names (Get-PhysicalPath); text = its bytes }.
     # r12 (sol r11 pass 13 A8): the bytes are read through the PHYSICAL path (every link already resolved), never through the spelling
     # again: a junction on the spelled path retargeted between the two reads would hand one file's identity another file's body.
@@ -5323,6 +5330,11 @@ function Read-ModuleFile([string]$Path) {
         if (-not [System.Linq.Enumerable]::SequenceEqual([byte[]]$first, [byte[]]$second)) { return $none }
         $text = [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$first), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
         $bytesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$first))
+        if ($Keep) {
+            $kept = $held
+            $held = $null
+            return [pscustomobject]@{ physical = $physical; text = $text; bytesSha256 = $bytesSha256; held = $kept; bytes = [byte[]]$first }
+        }
         return [pscustomobject]@{ physical = $physical; text = $text; bytesSha256 = $bytesSha256 }
     } catch { return $none }
     finally { if ($held -is [IDisposable]) { $held.Dispose() } }
@@ -5385,11 +5397,17 @@ function Assert-ScanInputsUnchanged {
 
 $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
 $script:heldInputs = [System.Collections.Generic.List[object]]::new()
+$script:scannedInputBytes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+$seenModuleSpellings = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $script:callPathBindings =[System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
 
 function Get-ScannedInputHash([string]$Path) {
     # A SHA-256 (hex) of the file's bytes, or '' when it cannot be read (gone, locked): '' never equals a hash, so the check fails closed.
-    try { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.File]::ReadAllBytes($Path))) } catch { return '' }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($Path)
+        if ($null -ne $script:scanCost -and $script:scanCost.Contains('inputReadWork')) { $script:scanCost.inputReadWork += $bytes.Length }
+        return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes))
+    } catch { return '' }
 }
 
 function Register-ScannedInput([string]$Path) {
@@ -5398,16 +5416,45 @@ function Register-ScannedInput([string]$Path) {
     # r19 pass 1 A1: a check at the end alone cannot see an edit saved after it, or one undone before it. The first read OPENS the file
     # with read sharing only and HOLDS it until the verdict is written (Close-ScannedInputs): no writer, delete or replace-by-rename can
     # change it in between, and the hash is taken from that handle. Every later read of it (ReadAllText, ParseFile) shares read access.
+    # r19 pass 2 A1: the hold is on the FILE the spelling opens (Get-PhysicalPath -Hold), the spelling is bound to it
+    # (Register-CallPathBinding, re-resolved at the end), and the bytes read from that handle are kept: every later read of the input
+    # (Get-ScannedInputText) decodes THOSE bytes, never the spelling again, so a link retargeted and restored mid-scan cannot feed the scan
+    # other bytes. Returns the physical path (the key of the held bytes).
     $full = (Resolve-Path -LiteralPath $Path).ProviderPath
-    $first = $null
-    if ($script:scannedInputHashes.TryGetValue($full, [ref]$first)) {
-        if (-not [string]::Equals($first, (Get-ScannedInputHash $full), [StringComparison]::Ordinal)) { throw "the input '$full' changed between two reads of the scan, so the verdict does not describe it" }
-        return $full
+    $bound = $null
+    if ($script:callPathBindings.TryGetValue($full, [ref]$bound) -and $script:scannedInputBytes.ContainsKey($bound)) { return $bound }
+    $held = $null
+    $physical = Get-PhysicalPath $full 0 ([ref]$held)
+    if ($null -eq $physical -or $held -isnot [IO.FileStream]) {
+        if ($held -is [IDisposable]) { $held.Dispose() }
+        throw "the input '$full' crosses more than 32 links, steps through a link with '..' or reaches no file, so the scan cannot hold the file it names"
     }
-    $stream = [IO.File]::Open($full, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    $script:heldInputs.Add($stream)
-    $script:scannedInputHashes[$full] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([IO.Stream]$stream))
-    return $full
+    Register-CallPathBinding $full $physical
+    if ($script:scannedInputBytes.ContainsKey($physical)) { $held.Dispose(); return $physical }
+    $bytes = Read-AllStreamBytes $held
+    Register-HeldInput $physical $held $bytes ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([byte[]]$bytes)))
+    return $physical
+}
+
+function Register-HeldInput([string]$Physical, $Held, [byte[]]$Bytes, [string]$Hash) {
+    # r19 pass 2 A1: keeps $Held (read sharing only) until Close-ScannedInputs, with the bytes read from it and their hash. A file already
+    # held keeps its first handle and bytes, and must hash alike (it cannot change while held; a mismatch ends the run).
+    $first = $null
+    if ($script:scannedInputHashes.TryGetValue($Physical, [ref]$first)) {
+        if ($Held -is [IDisposable]) { $Held.Dispose() }
+        if (-not [string]::Equals($first, $Hash, [StringComparison]::Ordinal)) { throw "the input '$Physical' was read with two different byte sequences, so the verdict does not describe it" }
+        return
+    }
+    $script:heldInputs.Add($Held)
+    $script:scannedInputBytes[$Physical] = $Bytes
+    $script:scannedInputHashes[$Physical] = $Hash
+}
+
+function Get-ScannedInputText([string]$Path) {
+    # r19 pass 2 A1: the text of a generator, template or splice source, decoded (UTF-8, a byte order mark honoured, as ReadAllText reads
+    # it) from the bytes held at its first read.
+    $physical = Register-ScannedInput $Path
+    return [IO.StreamReader]::new([IO.MemoryStream]::new([byte[]]$script:scannedInputBytes[$physical]), [Text.UTF8Encoding]::new($false), $true).ReadToEnd()
 }
 
 function Close-ScannedInputs {
@@ -5427,21 +5474,24 @@ foreach ($modulePath in $ModulePath) {
     $key = Get-RepoRelativePath $modulePath
     # r10 (sol r9 pass 10 A1): a module is the FILE: a second spelling of one already read (A.psm1 and a.psm1 on a case-insensitive
     # directory) is that module again, not a second one that makes every default call and every name it defines ambiguous.
-    $moduleFile = Read-ModuleFile $modulePath
+    # r19 pass 2 A3: a spelling named again is that module again, skipped before any read; a new spelling of a module already read is
+    # bound to it without reading it again (its bytes are held, so they cannot differ). n repeats of one module no longer read it n times.
+    $moduleSpelling = (Resolve-Path -LiteralPath $modulePath).ProviderPath
+    if (-not $seenModuleSpellings.Add($moduleSpelling)) { continue }
+    $alreadyRead = Get-PhysicalPath $moduleSpelling
+    if ($null -ne $alreadyRead -and $modulePhysicalPaths.ContainsKey($alreadyRead)) { Register-CallPathBinding $moduleSpelling $alreadyRead; continue }
+    $moduleFile = Read-ModuleFile $modulePath -Keep
     $physical = $moduleFile.physical
     # r12 (sol r12 pass 1 A1): a module with no physical identity (more than 32 links, or no file answers) is never read or bound; it is
     # reported like a module that does not parse, so the run cannot pass on it.
     # r12 pass 2 A7: it ends the run nonzero with no verdict, as a module that vanishes before its read always did; a JSON verdict that
     # exits 0 would let a caller that reads only the exit code pass on it.
     if ($null -eq $physical) { throw "the -ModulePath '$modulePath' crosses more than 32 links, steps through a link with '..', reaches no file, or changed between resolution and read, so the scan cannot read the module it names" }
-    # r19 pass 1 A1: the module is held from here to the verdict (Register-ScannedInput), and the held bytes must be the ones just read.
-    $heldModule = Register-ScannedInput $physical
-    if (-not [string]::Equals([string]$script:scannedInputHashes[$heldModule], [string]$moduleFile.bytesSha256, [StringComparison]::Ordinal)) {
-        throw "the -ModulePath '$modulePath' changed between its read and its hold, so the scan cannot read the module it names"
-    }
+    # r19 pass 1 A1, pass 2 A1: the module stays held from its read to the verdict on the very handle Read-ModuleFile read it from
+    # (-Keep), so there is no gap between the read and the hold.
+    Register-HeldInput $physical $moduleFile.held $moduleFile.bytes $moduleFile.bytesSha256
     # r19 pass 1 A2: every spelling (a second one of a module already read, and in template-only mode too) must still open this file at
     # the end of the scan: a junction on it retargeted after the read hands the extractor another module (Assert-ScanInputsUnchanged).
-    $moduleSpelling = (Resolve-Path -LiteralPath $modulePath).ProviderPath
     Register-CallPathBinding $moduleSpelling $physical
     if (Test-ModuleReadSeen $modulePhysicalPaths $physical $moduleFile.bytesSha256 $modulePath) { continue }
     # r10 (sol r10 pass 11 A5): two DIFFERENT files can get one repo-relative label (the repo prefix is cut ignoring case, so
@@ -5496,7 +5546,7 @@ $script:importedAliasesFinal = $true
 $script:censusModulePrefixes = @(foreach ($moduleKey in @($moduleAsts.PSBase.Keys)) { (Read-TreeImportPrefixes $moduleAsts[$moduleKey] $script:importedAliases.map $script:importedAliases.wildcard).list })
 
 foreach ($generator in $GeneratorPath) {
-    $text = [IO.File]::ReadAllText((Register-ScannedInput $generator))
+    $text = Get-ScannedInputText $generator
     $match = [regex]::Match($text, "(?s)\`$template = @'\r?\n(.*?)\r?\n'@")
     if (-not $match.Success) {
         $violations.Add([ordered]@{ source = $generator; line = 0; rule = 'template'; text = ''; reason = 'no $template here-string found' })
@@ -5513,7 +5563,7 @@ foreach ($generator in $GeneratorPath) {
 }
 foreach ($file in $TemplateFile) {
     $templateName = if ([IO.Path]::GetExtension($file) -ieq '.ps1') { $file } else { "$file.template.ps1" }
-    Invoke-Scan $file ([IO.File]::ReadAllText((Register-ScannedInput $file))) $moduleFunctions -FileName $templateName
+    Invoke-Scan $file (Get-ScannedInputText $file) $moduleFunctions -FileName $templateName
 }
 # ATTR3-SCAN-UNBOUNDED-SOUNDNESS-1 r1 pass 2 A6: with no -SpliceSource the modules are still judged (an escape or a defaults reference in one
 # is a route for every call that imports it); the finding goes to `violations` because splicedViolations is empty in this mode.
@@ -5723,8 +5773,10 @@ function Test-PrefixedExtractorName($Command, $Names) {
 function Get-SpliceCallSites([string]$Path) {
     # Every Get-AttrCudaEmbeddedFunctionSource call in the file, with the literal function names it asks for.
     $tokens = $null; $errors = $null
-    # r19 (sol r17 pass 2 A2 sibling): its bytes are recorded as it is read, and checked again at the end of the scan.
-    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Register-ScannedInput $Path), [ref]$tokens, [ref]$errors)
+    # r19 (sol r17 pass 2 A2 sibling): its bytes are recorded as it is read, and checked again at the end of the scan. r19 pass 2 A1:
+    # parsed from the bytes held at that read (Get-ScannedInputText), under the name ParseFile gave it, never by reopening the spelling.
+    $sourcePath = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput((Get-ScannedInputText $Path), $sourcePath, [ref]$tokens, [ref]$errors)
     $source = Get-RepoRelativePath $Path
     $sourceDir = Split-Path -Parent (Resolve-Path -LiteralPath $Path).ProviderPath
     foreach ($err in @($errors)) {

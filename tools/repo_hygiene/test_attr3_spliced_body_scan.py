@@ -5900,12 +5900,14 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             # r19 pass 1 A1: a registered input is now HELD (read sharing only), so the change of each input row is made with the hold
             # released (Close-ScannedInputs), the end check after it; the hold itself is test_r19p1_a1.
             script = self.scanner_function_script(["Assert-ScanInputsUnchanged", "Get-ScannedInputHash", "Register-ScannedInput", "Register-CallPathBinding",
-                                                   "Close-ScannedInputs", "Get-PhysicalPath", "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
+                                                   "Register-HeldInput", "Read-AllStreamBytes", "Close-ScannedInputs", "Get-PhysicalPath",
+                                                   "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
                 f"$src = '{source}'; $mod = '{module}'\n"
                 "$out = [ordered]@{}\n"
                 "$script:heldInputs = [System.Collections.Generic.List[object]]::new()\n"
                 "function Test-Row([string]$Label, [scriptblock]$Change) {\n"
                 "  [IO.File]::WriteAllText($src, \"Get-Date`n\"); [IO.File]::WriteAllText($mod, \"function Probe { 7 }`n\")\n"
+                "  $script:scannedInputBytes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)\n"
                 "  $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
                 "  $script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
                 "  try {\n"
@@ -5927,8 +5929,9 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertEqual(got, {"control": "kept", "input-rewritten": "threw", "input-deleted": "threw", "input-read-twice": "threw",
                                "call-path-gone": "threw", "call-path-rebound": "threw"})
         text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-        for needle in ("[IO.File]::ReadAllText((Register-ScannedInput $generator))", "[IO.File]::ReadAllText((Register-ScannedInput $file))",
-                       "ParseFile((Register-ScannedInput $Path), [ref]$tokens, [ref]$errors)",
+        # r19 pass 2 A1: the three reads now decode the held bytes (Get-ScannedInputText; pinned in test_r19p2_a1).
+        for needle in ("$text = Get-ScannedInputText $generator", "Invoke-Scan $file (Get-ScannedInputText $file)",
+                       "ParseInput((Get-ScannedInputText $Path), $sourcePath, [ref]$tokens, [ref]$errors)",
                        "Register-CallPathBinding ([string]$site.bind.path) $physical",
                        "Assert-ScanInputsUnchanged\nAssert-ModuleBytesUnchanged $modulePhysicalPaths\n$verdict = [ordered]@{"):
             self.assertIn(needle, text)
@@ -5942,10 +5945,14 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="attr3-r19p1-a1-") as tmp:
             td = _long_path(Path(tmp))
             source, other = td / "src.ps1", td / "other.ps1"
-            script = self.scanner_function_script(["Get-ScannedInputHash", "Register-ScannedInput", "Close-ScannedInputs"]) + (
+            script = self.scanner_function_script(["Get-ScannedInputHash", "Register-ScannedInput", "Register-HeldInput", "Close-ScannedInputs",
+                                                   "Register-CallPathBinding", "Read-AllStreamBytes", "Get-PhysicalPath",
+                                                   "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
                 f"$src = '{source}'; $other = '{other}'\n"
                 "[IO.File]::WriteAllText($src, \"Get-Date`n\"); [IO.File]::WriteAllText($other, \"Get-Culture`n\")\n"
                 "$script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "$script:scannedInputBytes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)\n"
+                "$script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
                 "$script:heldInputs = [System.Collections.Generic.List[object]]::new()\n"
                 "$null = Register-ScannedInput $src\n"
                 "$out = [ordered]@{ text = [IO.File]::ReadAllText($src) }\n"
@@ -5958,7 +5965,8 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
         self.assertEqual(got, {"text": "Get-Date\n", "write": "refused", "rename": "refused", "after": "written"})
         text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertIn("$verdict | ConvertTo-Json -Depth 6\nClose-ScannedInputs\n", text)
-        self.assertIn("$heldModule = Register-ScannedInput $physical\n", text)
+        # r19 pass 2 A1: the module keeps Read-ModuleFile's own handle (no gap between the read and the hold).
+        self.assertIn("Register-HeldInput $physical $moduleFile.held $moduleFile.bytes $moduleFile.bytesSha256\n", text)
 
     def test_r19p1_a2_every_module_spelling_must_open_its_file_at_the_end(self) -> None:
         """r19 adversary pass 1 A2 verbatim shape: -ModulePath C:\\fixture\\Current\\Probe.psm1 where Current is a junction to A; after the
@@ -6063,6 +6071,7 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                 (td / leaf).mkdir()
                 (td / leaf / "T.ps1").write_text(line + "\n", encoding="utf-8")
             script = self.scanner_function_script(["Get-ScannedInputText", "Register-ScannedInput", "Get-ScannedInputHash", "Close-ScannedInputs",
+                                                   "Register-HeldInput", "Read-AllStreamBytes",
                                                    "Register-CallPathBinding", "Assert-ScanInputsUnchanged", "Get-PhysicalPath",
                                                    "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
                 f"$dir = '{td}'\n"
