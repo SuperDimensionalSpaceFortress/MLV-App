@@ -3796,8 +3796,17 @@ function Get-DvDirectoryEntries {
     # types either as INCOMPLETE EVIDENCE_UNREADABLE. Each entry is a [IO.FileSystemInfo]: a caller reads Attributes (Directory, ReparsePoint) and Name, never PSIsContainer.
     param([Parameter(Mandatory)][string]$Path)
     # (adversary r11 pass 5 A5: a RELATIVE path is resolved against PowerShell's location, as the caller's Test-Path resolved it, never the process directory .NET
-    # would use; GetUnresolvedProviderPathFromPSPath neither requires the path to exist nor expands a wildcard, so the enumeration below still decides what is there)
-    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    # would use; GetFullPath neither requires the path to exist nor expands a wildcard, so the enumeration below still decides what is there)
+    # r15: the location comes from Get-Location, as Test-DvLocalReceiptRoot's does, never the engine session: this file is a splice source, and a session root
+    # ($ExecutionContext) named anywhere in it makes the attr3 splice scan read every computed member (.$Backend) as reaching the session, so no extractor call
+    # is provable (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests). From a location on another provider (Env:, HKCU:) a relative path names no
+    # directory: an IOException, the class the receipt guard types EVIDENCE_UNREADABLE.
+    $full = $Path
+    if (-not [IO.Path]::IsPathFullyQualified($Path)) {
+        $here = Get-Location
+        if ($here.Provider.Name -cne 'FileSystem') { throw [IO.IOException]::new("'$Path' is relative and the PowerShell location is not on the FileSystem provider") }
+        $full = [IO.Path]::GetFullPath($Path, $here.ProviderPath)
+    }
     $entries = @([IO.DirectoryInfo]::new($full).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
     $entries
 }
