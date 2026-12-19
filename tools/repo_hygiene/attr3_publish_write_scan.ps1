@@ -276,7 +276,9 @@ $script:scanCost = [ordered]@{ routeNodes = 0L; prefixSteps = 0L; reduceVisits =
                                # r18 (sol r17 pass 3 A2): modules and names the module-replacement check reads (each name's first replacing
                                # module is found once per run); A3: attributed wrapper links an attributed-chain walk reads (each chain end
                                # memoized per node).
-                               moduleReplacementWork = 0L; attrChainWork = 0L }
+                               moduleReplacementWork = 0L; attrChainWork = 0L
+                               # r18 (sol r18 pass 1 A2): nodes the safe-value search (Get-SafeConstantValue) visits.
+                               safeValueWork = 0L }
 # r18 (sol r17 pass 3 A3): the ends of each attributed chain ([scriptblock][scriptblock]$b, [ValidateNotNull()][string]$x), per node.
 $script:attributedInnerMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
 $script:attributedOuterParentMemo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
@@ -1291,7 +1293,13 @@ function Get-SafeConstantValue($Value) {
     # variable but the automatic constants) reads the expression $Value and it holds no script block literal (a script block is code,
     # never an inert constant); $null otherwise.
     if ($Value -isnot [System.Management.Automation.Language.ExpressionAst]) { return $null }
-    if ($null -ne $Value.Find({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true)) { return $null }
+    # r18 (sol r18 pass 1 A2): the search stops at the first command as well as at the first script block literal. The safe evaluator
+    # reads no command, so a value that holds one is never a constant; n nested `-PassThru:([bool](Import-Module ...))` values each searched
+    # every import inside them (n(n-1)/2 nodes), and now each stops at the next import down. safeValueWork counts each node visited.
+    $codeNode = $Value.Find({ param($n)
+        if ($null -ne $script:scanCost) { $script:scanCost.safeValueWork++ }
+        $n -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -or $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    if ($null -ne $codeNode) { return $null }
     try { return @{ value = $Value.SafeGetValue() } } catch { return $null }
 }
 
@@ -4257,9 +4265,17 @@ function Test-EngineS2($Node, $Root) {
     $file = [string]$Root.Extent.File
     if (-not $file -or [IO.Path]::GetExtension($file) -ine '.ps1') { return $false }
     if ($Node.VariablePath.UserPath -notmatch '^(?i:function):(.*)$') { return $false }
+    $readName = Get-BareCommandName (Get-ProviderLeaf $Matches[1])
     # Memoized per tree (r1 adversary A5): one walk however many ${function:X} reads the file holds.
     $defined = Get-DefinedFunctionNameSet $Root
-    if (-not $defined.Contains((Get-BareCommandName (Get-ProviderLeaf $Matches[1])))) { return $false }
+    if (-not $defined.Contains($readName)) { return $false }
+    # r18 (sol r18 pass 1 A1): defining X SOMEWHERE in the file does not make ${function:X} read that definition. One in a branch that
+    # does not run, after the read or in a function never called leaves the read to an imported module's X: a module-bound script block
+    # whose .Module reaches the module's session. The read name needs what the recipient needs (Test-DefinedBeforeIn): a definition
+    # that is a direct statement of a named block enclosing the read and ends before it, and no function: drive write of the name.
+    if (-not (Test-DefinedBeforeIn $readName $Node)) { return $false }
+    $readWrites = Get-ProviderFunctionWrites $Root
+    if ($readWrites.Contains('*') -or $readWrites.Contains($readName)) { return $false }
     # r17 (sol r17 pass 1 A2 sibling): the walk from a node depends only on the node and the tree (the recipient is read from the command the
     # walk reaches), so every node it passes is memoized per tree and n nested ${function:X} reads cost n links, not n(n+1)/2.
     if (-not $script:engineS2Memo.ContainsKey($Root)) { $script:engineS2Memo[$Root] = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance) }
@@ -4270,6 +4286,21 @@ function Test-EngineS2($Node, $Root) {
     return $verdict
 }
 $script:engineS2Memo = [System.Collections.Generic.Dictionary[object, object]]::new([System.Collections.Generic.ReferenceEqualityComparer]::Instance)
+
+function Test-DefinedBeforeIn([string]$Bare, $At) {
+    # True when a function named $Bare is defined as a DIRECT statement of a named block that encloses $At (the file's, or an enclosing
+    # function's) and ends before $At starts: a definition in a branch, in another function's body or after $At may not exist when $At
+    # runs. Answered from the tree's index of such definitions (Get-NamedBlockFunctionDefinitions, r14); past $script:routeInfixLimit
+    # direct definitions of one name it is not proven (fail closed). r18 (sol r18 pass 1 A1): shared by S2's recipient and its read name.
+    $definitions = $null
+    if (-not (Get-NamedBlockFunctionDefinitions (Get-TreeTop $At)).TryGetValue($Bare, [ref]$definitions)) { return $false }
+    if ($definitions.Count -gt $script:routeInfixLimit) { return $false }
+    foreach ($definition in $definitions) {
+        $script:scanCost.treeWalkWork++
+        if ($definition.Extent.EndOffset -le $At.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $At)) { return $true }
+    }
+    return $false
+}
 
 function Test-EngineS2Walk($Start, $Root, $defined, $Memo, $Visited) {
     # Test-EngineS2's walk from $Start (r17: each node it passes is added to $Visited, and a node already in $Memo answers for the rest).
@@ -4305,16 +4336,8 @@ function Test-EngineS2Walk($Start, $Root, $defined, $Memo, $Visited) {
             # walking the call's ancestors: a definition counts when it ends before the call and its named block encloses the call (by
             # extent), so n S2 reads nested n blocks deep cost one comparison per definition of the recipient's name, not n links each.
             # Past $script:routeInfixLimit direct definitions of one name the recipient is not proven (fail closed).
-            $definedBefore = $false
-            $definitions = $null
-            if ((Get-NamedBlockFunctionDefinitions (Get-TreeTop $parent)).TryGetValue($bare, [ref]$definitions)) {
-                if ($definitions.Count -gt $script:routeInfixLimit) { return $false }
-                foreach ($definition in $definitions) {
-                    $script:scanCost.treeWalkWork++
-                    if ($definition.Extent.EndOffset -le $parent.Extent.StartOffset -and (Test-ExtentEncloses $definition.Parent $parent)) { $definedBefore = $true; break }
-                }
-            }
-            if (-not $definedBefore) { return $false }
+            # r18 (sol r18 pass 1 A1 sibling): shared with the read name (Test-DefinedBeforeIn).
+            if (-not (Test-DefinedBeforeIn $bare $parent)) { return $false }
             # r11 (sol r10 pass 12 A1): a recipient the file writes, renames, removes or clears through the function: drive (or a function:
             # write the scan cannot read, '*') may not be the file's own function when the call runs: the stock command may receive it.
             $writes = Get-ProviderFunctionWrites $Root
