@@ -697,20 +697,29 @@ def _job_status(folded: str) -> str:
     return _JOB_RESULT.sub(expression, folded)
 
 
-def _comment_only(line: str) -> bool:
+def _comment_only(line: str, previous: str = "") -> bool:
     """True for a line that YAML, PowerShell and bash can each read only as comment text or as the inside of a string.
 
     It starts with `#`. YAML reads it as a comment, or as scalar text; the shell then reads it as a line comment, as text in a
     block comment or as the inside of a string opened earlier. It is still scanned when it holds what could turn that text
     into code: a quote or a backtick (closes that string, or runs a command in bash), `#>` (ends a block comment), `$(` (runs
     inside a double-quoted string), `${{` (GitHub substitutes the expression first), a backslash (a YAML double-quoted escape
-    such as \\n, or a line joined to the next), or a character that YAML 1.1 or PowerShell reads as a line break.
+    such as \\n, or a line joined to the next), a character that YAML 1.1 or PowerShell reads as a line break, or `&` or `|`
+    (cmd, which reads no `#` comment, runs the command after either).
+
+    r11 (adversary 7f4c72f3 A1): it is also scanned when `previous`, the nearest line before it that is not blank, ends in an
+    escape character (a PowerShell backtick or a bash backslash) after any trailing blanks. In a flow scalar or a folded block
+    scalar YAML strips those blanks and folds the line break to a space, which the escape takes: `x` #; Wait-Event` is the
+    argument `x #`, then a Wait-Event statement. PowerShell also reads a backtick and a line break inside an argument as part
+    of it, so a literal block's `x`<LF>#; Wait-Event` calls Wait-Event too, as does a flow scalar with one empty line between
+    (folded to that line break). GuardFoldedCommentOracleTests checks this against PowerShell's parser.
     """
     return (
         line.lstrip(" \t").startswith("#")
-        and not any(mark in line for mark in ("#>", "$(", "${{", "\\"))
+        and not any(mark in line for mark in ("#>", "$(", "${{", "\\", "&", "|"))
         and not any(quote in line for quote in _QUOTES)
         and not _HIDDEN_BREAK.search(line)
+        and not previous.rstrip().endswith(("`", "\\"))
     )
 
 
@@ -741,6 +750,12 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
     """
     lines = text.replace("\r\n", "\n").split("\n")
     skipped = {i for first, last in (runner_spans(lines) if runner_allowed else []) for i in range(first, last + 1)}
+    # r11 (adversary 7f4c72f3 A1): for each line, the nearest line before it that is not blank (see _comment_only).
+    before: list[str] = []
+    last = ""
+    for each in lines:
+        before.append(last)
+        last = each if each.strip() else last
     found: list[str] = []
     index = 0
     while index < len(lines):
@@ -755,7 +770,8 @@ def blocking_names(text: str, runner_allowed: bool = False) -> list[str]:
             continue
         # r9 pass ccb45746 A1: each physical line is read on its own too (in a block scalar `# x\` is a comment and the next
         # line is code; joined, its name was glued to the comment's last word), and the joined line as one more view.
-        views = [(number, lines[number]) for number in range(first, index) if not _comment_only(lines[number])]
+        # r11 (adversary 7f4c72f3 A1): a `#` line is judged with the line before it (an escape ending that line makes it code).
+        views = [(number, lines[number]) for number in range(first, index) if not _comment_only(lines[number], before[number])]
         if index - first > 1:
             views.append((first, line))
         seen: set[tuple[int, str]] = set()
@@ -1315,6 +1331,48 @@ class BoundedWaitGuardTests(unittest.TestCase):
             with self.subTest(admitted=line):
                 self.assertEqual(blocking_names(f"steps:\n  - run: |\n      {line}\n"), [], line)
 
+    def test_r11_pass_7f4c72f3_a_comment_line_folded_onto_an_escape_is_refused(self) -> None:
+        # r11 (adversary 7f4c72f3 A1, verbatim, and siblings): in a flow scalar or a folded block scalar YAML strips a line's
+        # trailing blanks and folds the line break to a space, and an escape that ended the line (a PowerShell backtick, a bash
+        # backslash) takes that space, so `#` starts no comment. Admitted 10 of 10 by 7f4c72f3 (red-r11-7f4c72f3.txt).
+        verbatim = "steps:\n  - shell: pwsh\n    run: 'Write-Output x`\n      #; Wait-Event\n      '\n"
+        self.assertNotEqual(blocking_names(verbatim), [])
+
+        def flow(quote: str, *lines: str, shell: str = "pwsh") -> str:
+            return f"steps:\n  - shell: {shell}\n    run: {quote}" + "\n      ".join(lines) + f"\n      {quote}\n"
+
+        refused = {
+            "A1 double-quoted": flow('"', "Write-Output x`", "#; Wait-Event"),
+            "trailing blanks after the backtick": flow("'", "Write-Output x`   ", "#; Wait-Event"),
+            "a trailing tab after the backtick": flow("'", "Write-Output x`\t", "#; Wait-Job $j"),
+            "folded block scalar": "steps:\n  - shell: pwsh\n    run: >\n      Write-Output x`\n      #; Stop-Process -Id 1\n",
+            "Invoke-Expression": flow("'", "Write-Output x`", "#; Invoke-Expression $x"),
+            "member call": flow("'", "Write-Output x`", "#; [Diagnostics.Process]::GetCurrentProcess().WaitForExit()"),
+            "a pipe": flow("'", "Write-Output x`", "#|Wait-Job"),
+            "a `#` line ending in a backtick, then the name": flow("'", "Write-Output x`", "#a`", "#; Wait-Event"),
+            "bash: a backslash, then trailing blanks": flow("'", "echo x\\  ", "#; pkill sleep", shell="bash"),
+            "bash: wait": flow("'", "sleep 600 & echo x\\ ", "#; wait", shell="bash"),
+            # cmd reads no `#` comment: `&` and `|` run the command after them.
+            "cmd &": "steps:\n  - shell: cmd\n    run: |\n      #& taskkill /F /IM x.exe\n",
+            "cmd |": "steps:\n  - shell: cmd\n    run: |\n      #|taskkill /F /IM x.exe\n",
+            # PowerShell reads a backtick and a line break inside an argument as part of it (`x`<LF>#` is one token), so a
+            # literal block is no different, nor is one empty line between (YAML folds it to that line break).
+            "literal block": "steps:\n  - shell: pwsh\n    run: |\n      Write-Output x`\n      #; Wait-Job $j\n",
+            "an empty line after the backtick": flow("'", "Write-Output x`", "", "#; Wait-Event"),
+            "a blank line after the backtick": flow('"', "Write-Output x`", "   ", "#; Wait-Event"),
+        }
+        for label, text in refused.items():
+            with self.subTest(label):
+                self.assertNotEqual(blocking_names(text), [], label)
+        admitted = {
+            "no escape before the `#` line": flow("'", "Write-Output x", "# Wait-Event is named here"),
+            "a literal block, no escape": "steps:\n  - run: |\n      Write-Output x\n      # the drain waits on WaitAll\n",
+            "a comment line after a comment line": flow("'", "Write-Output x", "#a", "# Wait-Event"),
+        }
+        for label, text in admitted.items():
+            with self.subTest(admitted=label):
+                self.assertEqual(blocking_names(text), [], label)
+
     def test_every_generated_spelling_of_a_blocking_name_is_refused_where_it_is_written(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4: generated inputs against an exact oracle. Each name in BLOCKING_NAMES (and Result,
         # and the -Wait switch) is spelled as PowerShell would still read it (random case, a backtick before a letter that is no
@@ -1363,6 +1421,8 @@ _NAME_SHAPES = (
     "# x\\\n{}", "$d = C:\\temp\\\n{}",
     # r10 pass 6a816f2c A1: a one-character backslash escape (YAML, bash) right before the name.
     'run: "$a;\\n{}"', 'run: "x\\t{}"', 'run: "x\\_{}"', "x\\cJ{}",
+    # r11 pass 7f4c72f3 A1: a `#` line folded onto a line that ends in an escape (and its trailing blanks).
+    "run: 'x`\n#; {}", "run: 'x` \n#;{}", "echo x\\ \n#; {}", "#| {}",
 )
 _ESCAPE_LETTERS = set("0abefnrtuvx")
 
@@ -1538,6 +1598,76 @@ class GuardEscapeOracleTests(unittest.TestCase):
         self.assertEqual(admitted, [])
         # Not vacuous: at least every separator escape in front of each command after `;` is a call PowerShell makes.
         self.assertGreaterEqual(positives, 300, positives)
+
+
+# r11 (adversary 7f4c72f3 A1; FIX-ROUND-CLASS-SWEEP-1 item 4): the oracle's own reading of a multi-line flow scalar, from YAML
+# 1.2 line folding (spec 6.5 and 7.3), independent of the guard: a line's trailing blanks and the next line's leading blanks are
+# dropped, one line break between two lines is read as a space, and each empty line between them as a line break.
+def _yaml_flow_folded(lines: list[str]) -> str:
+    parts = [lines[0].rstrip(" \t")] + [line.strip(" \t") for line in lines[1:-1]] + [lines[-1].lstrip(" \t")]
+    out, empty = parts[0], 0
+    for number, part in enumerate(parts[1:], start=1):
+        if part == "" and number < len(parts) - 1:
+            empty += 1
+            continue
+        out += "\n" * empty if empty else " "
+        out += part
+        empty = 0
+    return out
+
+
+class GuardFoldedCommentOracleTests(unittest.TestCase):
+    """r11: differential, every `#` line folded onto the line before it against what PowerShell's parser reads."""
+
+    def test_the_folding_oracle_reads_the_spec_examples(self) -> None:
+        # The oracle itself, on the shapes it is used for: one break is a space, an empty line is a break, blanks go.
+        self.assertEqual(_yaml_flow_folded(["a`  ", "  #; b", "  "]), "a` #; b ")
+        self.assertEqual(_yaml_flow_folded(["a`", "  ", "#; b", ""]), "a`\n#; b ")
+        self.assertEqual(_yaml_flow_folded(["a", "", "", "b"]), "a\n\nb")
+
+    @unittest.skipUnless(PWSH, "pwsh is needed as the oracle")
+    def test_every_call_the_folded_run_body_makes_is_refused_in_the_raw_text(self) -> None:
+        targets = ("Wait-Job $j", "Stop-Job $j", "iex $x", "[T]::WaitOne()")
+        prefixes = ("Write-Output x", "$j = 1")
+        endings = ("", "`", "` ", "`\t", "``", " ")
+        middles: tuple[tuple[str, ...], ...] = ((), ("",), ("  ",), ("#a`",), ("#a",))
+        comments = ("#; {}", "# {}", "#{}", "#;{}", "#|{}")
+        cases = [
+            (quote, [prefix + ending, *middle, comment.format(target), ""])
+            for quote in "'\""
+            for prefix in prefixes
+            for ending in endings
+            for middle in middles
+            for comment in comments
+            for target in targets
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            source, script = Path(tmp) / "bodies.json", Path(tmp) / "parse.ps1"
+            source.write_text(json.dumps([_yaml_flow_folded(lines) for _quote, lines in cases]), encoding="utf-8")
+            script.write_text(_PARSE_ORACLE, encoding="utf-8")
+            done = subprocess.run(
+                [PWSH, "-NoProfile", "-NonInteractive", "-File", str(script), "-In", str(source)],
+                capture_output=True, text=True, encoding="utf-8", timeout=300, creationflags=_NO_WINDOW,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        called = json.loads(done.stdout)
+        self.assertEqual(len(called), len(cases))
+        blocking = {name.upper() for name in BLOCKING_NAMES}
+        positives, negatives, admitted = 0, 0, []
+        for (quote, lines), names in zip(cases, called):
+            if not {str(name).rsplit("\\", 1)[-1].upper() for name in names} & blocking:
+                negatives += 1
+                continue
+            positives += 1
+            text = f"steps:\n  - shell: pwsh\n    run: {quote}" + "\n      ".join(lines) + f"{quote}\n"
+            if blocking_names(text) == []:
+                admitted.append(repr(lines))
+        self.assertEqual(admitted, [])
+        # Not vacuous both ways (2400 cases; 576 calls and 1824 comments measured): the escape endings make calls, and the
+        # plain endings, an escaped backtick and two line breaks leave comments.
+        self.assertEqual(len(cases), 2400)
+        self.assertGreaterEqual(positives, 500, positives)
+        self.assertGreaterEqual(negatives, 1600, negatives)
 
 
 # r7 (FIX-ROUND-CLASS-SWEEP-1 item 4): the guard parses PowerShell numbers, so it is checked against PowerShell itself. Every
