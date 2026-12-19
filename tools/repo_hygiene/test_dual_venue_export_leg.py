@@ -3512,8 +3512,66 @@ class CdngTotalContainmentTests(unittest.TestCase):
                 "$abs = & $m { param($p) @(Get-DvDirectoryEntries -Path $p | ForEach-Object { $_.Name }) } (Join-Path $env:DVE_PARENT 'seek-rel')\n"
                 "[ordered]@{ relative = $rel; absolute = @($abs) } | ConvertTo-Json -Compress -Depth 3", DVE_PARENT=d)
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
-        self.assertEqual(got["relative"], "System.IO.IOException", got)
+        # (r16, adversary A1: a spelling that is not fully qualified is resolved by PowerShell itself, which finds no 'seek-rel' item under Env:, so it is the
+        # not-found member of the IOException class, DirectoryNotFoundException; the r15 rule -- typed unreadable, never a provider error -- is unchanged)
+        self.assertEqual(got["relative"], "System.IO.DirectoryNotFoundException", got)
         self.assertEqual(got["absolute"], ["stray.png"], got)
+
+    def test_r16_a1_every_spelling_powershell_resolves_to_the_seek_dir_is_listed_there(self) -> None:
+        """adversary r16 A1 (on bad2e850, introduced in r11/r15): Get-DvDirectoryEntries resolved a path that is not fully qualified by .NET rules against the
+        location's ProviderPath, while Get-DvPairedSeekVerdict's Test-Path before it resolved it the PowerShell way. A provider-qualified spelling
+        (FileSystem::C:\\..., Microsoft.PowerShell.Core\\FileSystem::C:\\...) became <location>\\FileSystem::C:\\... and threw; a drive-relative one (C:seek) from
+        another provider's location threw; a PS-drive spelling (dvq:\\seek) and a drive-rooted one (\\seek, from dvq:\\) named another directory. Each now lists
+        the directory PowerShell found, so the stray still is a paired-seek mismatch. Controls: the absolute and the FileSystem-relative spellings still list."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "$p = $env:DVE_PARENT\n"
+                "$null = New-PSDrive -Name dvq -PSProvider FileSystem -Root $p -Scope Global\n"
+                "$probe = { param([string]$s) & $m { param($x) try { $v = Get-DvPairedSeekVerdict -SeekDir $x -Files @() -StillCount 1\n"
+                "  $(if (@($v.frameMismatches | Where-Object { ([string]$_).Contains(\"'stray.png' is in paired-seek\") }).Count -eq 1) { 'listed' } else { 'unlisted' }) }\n"
+                "  catch { 'threw ' + $_.Exception.GetType().FullName } } $s }\n"
+                "$out = [ordered]@{}\n"
+                "Set-Location -LiteralPath $p\n"
+                "$out['absolute'] = & $probe (Join-Path $p 'seek-rel')\n"
+                "$out['relative'] = & $probe 'seek-rel'\n"
+                "$out['provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'seek-rel'))\n"
+                "$out['module-provider-qualified'] = & $probe ('Microsoft.PowerShell.Core\\FileSystem::' + (Join-Path $p 'seek-rel'))\n"
+                "$out['ps-drive'] = & $probe 'dvq:\\seek-rel'\n"
+                "Set-Location Env:\n"
+                "$out['drive-relative-from-env'] = & $probe ($p.Substring(0, 2) + 'seek-rel')\n"
+                "Set-Location -LiteralPath 'dvq:\\'\n"
+                "$out['drive-rooted-from-ps-drive'] = & $probe '\\seek-rel'\n"
+                "Set-Location -LiteralPath $p\n"
+                "Remove-PSDrive -Name dvq -Scope Global\n"
+                "$out | ConvertTo-Json -Compress", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {k: "listed" for k in ("absolute", "relative", "provider-qualified", "module-provider-qualified", "ps-drive",
+                                                       "drive-relative-from-env", "drive-rooted-from-ps-drive")}, got)
+
+    def test_r16_a1_a_powershell_spelling_that_names_no_directory_is_a_typed_unreadable_never_a_provider_error(self) -> None:
+        """adversary r16 A1, the refusal side: a spelling PowerShell resolves to nothing is a DirectoryNotFoundException, and one that names a FILE or a
+        non-FileSystem item (an Env: variable) is an IOException; both are the class Test-DvReceiptValid's guard types EVIDENCE_UNREADABLE, never a provider error."""
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "a-file.txt").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "$p = $env:DVE_PARENT\n"
+                "$env:DVE_R16_VAR = 'x'\n"
+                "$probe = { param([string]$s) & $m { param($x) try { $null = @(Get-DvDirectoryEntries -Path $x); 'listed' } catch { $_.Exception.GetType().FullName } } $s }\n"
+                "$out = [ordered]@{}\n"
+                "Set-Location -LiteralPath $p\n"
+                "$out['missing-provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'no-such-dir'))\n"
+                "$out['file-provider-qualified'] = & $probe ('FileSystem::' + (Join-Path $p 'a-file.txt'))\n"
+                "$out['file-relative'] = & $probe 'a-file.txt'\n"
+                "$out['env-item'] = & $probe 'Env:\\DVE_R16_VAR'\n"
+                "$out | ConvertTo-Json -Compress", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got, {"missing-provider-qualified": "System.IO.DirectoryNotFoundException", "file-provider-qualified": "System.IO.IOException",
+                               "file-relative": "System.IO.IOException", "env-item": "System.IO.IOException"}, got)
 
     def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
         """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
