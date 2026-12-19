@@ -3194,6 +3194,14 @@ MainWindow::~MainWindow()
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
     m_playbackDueWake.reset();
+    if( m_pFpmManager )
+    {
+        m_pFpmManager->cancel();
+    }
+    if( m_pFpmUpdateManager )
+    {
+        m_pFpmUpdateManager->cancel();
+    }
     // LOOK-ASSIST-DYNAMIC-1: stop and join the dynamic Look Assist sampler before tearing down MainWindow/receipts.
     m_dynamicLookAssistSampler.stopAndJoin();
     m_sessionThumbnailLookAssistWorker.shutdown();
@@ -46433,87 +46441,127 @@ void MainWindow::setMarkColor(int clipNr, uint8_t mark)
 //Check if a focus pixel map is needed and installed, if not download and install it
 void MainWindow::focusPixelCheckAndInstallation()
 {
-    if( llrpDetectFocusDotFixMode( m_pMlvObject ) != 0 )
+    if( !m_pMlvObject || llrpDetectFocusDotFixMode( m_pMlvObject ) == 0 )
     {
-        FocusPixelMapManager *fpmManager = new FocusPixelMapManager( this );
-        if( !fpmManager->isDownloaded( m_pMlvObject ) && fpmManager->isMapAvailable( m_pMlvObject ) )
-        {
-            //Camera name?
-            uint32_t camId = getMlvCameraModel( m_pMlvObject );
-            QString camName = QString( "%1" ).arg( camidGetCameraName( camId, 0 ) );
-            if( camidGetCameraName( camId, 1 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 1 ) ) );
-            if( camidGetCameraName( camId, 2 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 2 ) ) );
-
-            /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the clip is used as the headless path uses it, without a map */
-            if( reportUnattended( tr( "No focus pixel map is installed for %1." ).arg( camName ), false ) )
-            {
-                delete fpmManager;
-                return;
-            }
-            QMessageBox msg;
-            msg.setIcon( QMessageBox::Question );
-            msg.setText( tr( "Download and install focus pixel map for this clip or install all focus pixel maps for %1?" ).arg( camName ) );
-            QPushButton *singleButton = msg.addButton(tr("Single Map"), QMessageBox::ApplyRole);
-            QPushButton *allButton = msg.addButton(tr("All Maps"), QMessageBox::ActionRole);
-            msg.addButton(tr("None"), QMessageBox::RejectRole);
-            msg.setDefaultButton( singleButton );
-            msg.exec();
-
-            StatusFpmDialog *status = new StatusFpmDialog( this );
-            if( msg.clickedButton() == singleButton )
-            {
-                status->open();
-                if( fpmManager->downloadMap( m_pMlvObject ) )
-                {
-                    //QMessageBox::information( this, APPNAME, tr( "Download and installation of focus pixel map successful." ) );
-                    status->close();
-                    showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
-                }
-                else
-                {
-                    status->close();
-                    QMessageBox::critical( this, APPNAME, tr( "Download and installation of focus pixel map failed." ) );
-                }
-            }
-            else if( msg.clickedButton() == allButton )
-            {
-                status->open();
-                if( fpmManager->downloadAllMaps( m_pMlvObject ) )
-                {
-                    //QMessageBox::information( this, APPNAME, tr( "Download and installation of focus pixel maps successful." ) );
-                    status->close();
-                    showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
-                }
-                else
-                {
-                    status->close();
-                    QMessageBox::critical( this, APPNAME, tr( "Download and installation of focus pixel maps failed." ) );
-                }
-            }
-            delete status;
-
-        }
-        delete fpmManager;
+        return;
     }
+
+    if( !m_pFpmManager )
+    {
+        m_pFpmManager = new FocusPixelMapManager( this );
+    }
+    else
+    {
+        m_pFpmManager->cancel();
+        m_pFpmManager->disconnect( this );
+    }
+
+    mlvObject_t *targetMlv = m_pMlvObject;
+    if( m_pFpmManager->isDownloaded( targetMlv ) )
+    {
+        return;
+    }
+
+    connect(m_pFpmManager, &FocusPixelMapManager::mapAvailabilityChecked, this, [this, targetMlv](bool available, bool success) {
+        if( !success || !available || m_pMlvObject != targetMlv || !m_pMlvObject )
+        {
+            return;
+        }
+
+        //Camera name?
+        uint32_t camId = getMlvCameraModel( targetMlv );
+        QString camName = QString( "%1" ).arg( camidGetCameraName( camId, 0 ) );
+        if( camidGetCameraName( camId, 1 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 1 ) ) );
+        if( camidGetCameraName( camId, 2 ) != NULL ) camName.append( QString( " / %1" ).arg( camidGetCameraName( camId, 2 ) ) );
+
+        /* r6 (adversary b5b3d699 A1 sibling): nobody answers; the clip is used as the headless path uses it, without a map */
+        if( reportUnattended( tr( "No focus pixel map is installed for %1." ).arg( camName ), false ) )
+        {
+            return;
+        }
+        QMessageBox msg;
+        msg.setIcon( QMessageBox::Question );
+        msg.setText( tr( "Download and install focus pixel map for this clip or install all focus pixel maps for %1?" ).arg( camName ) );
+        QPushButton *singleButton = msg.addButton(tr("Single Map"), QMessageBox::ApplyRole);
+        QPushButton *allButton = msg.addButton(tr("All Maps"), QMessageBox::ActionRole);
+        msg.addButton(tr("None"), QMessageBox::RejectRole);
+        msg.setDefaultButton( singleButton );
+        msg.exec();
+
+        const bool single = ( msg.clickedButton() == singleButton );
+        const bool all = ( msg.clickedButton() == allButton );
+        if( !single && !all )
+        {
+            return;
+        }
+
+        StatusFpmDialog *status = new StatusFpmDialog( this );
+        status->setAttribute( Qt::WA_DeleteOnClose );
+        status->open();
+
+        m_pFpmManager->disconnect( this );
+        connect(m_pFpmManager, &FocusPixelMapManager::downloadFinished, this, [this, status, targetMlv, all](bool ok) {
+            status->close();
+            if( ok )
+            {
+                if( m_pMlvObject == targetMlv )
+                {
+                    showFileInEditor( SESSION_ACTIVE_CLIP_ROW );
+                }
+            }
+            else
+            {
+                QMessageBox::critical( this, APPNAME, all
+                    ? tr( "Download and installation of focus pixel maps failed." )
+                    : tr( "Download and installation of focus pixel map failed." ) );
+            }
+        });
+
+        if( single ) m_pFpmManager->downloadMapAsync( targetMlv );
+        else m_pFpmManager->downloadAllMapsAsync( targetMlv );
+    });
+
+    m_pFpmManager->checkMapAvailabilityAsync( targetMlv );
 }
 
 //Trigger check for FPM update
 void MainWindow::checkFocusPixelUpdate()
 {
-    FocusPixelMapManager *manager = new FocusPixelMapManager( this );
-    int updateFpm = manager->updateAllMaps( true );
-    if( updateFpm > 0 )
+    if( !m_pFpmUpdateManager )
     {
-        if( QMessageBox::Yes == QMessageBox::information( this, APPNAME, tr( "Update available for %1 focus pixel map(s).\nDownload and install?" ).arg( updateFpm ), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel ) )
-        {
-            StatusFpmDialog *status = new StatusFpmDialog( this );
-            status->open();
-            int ret = manager->updateAllMaps( false );
-            status->close();
-            if( ret != updateFpm ) QMessageBox::critical( this, APPNAME, tr( "Update of focus pixel maps failed." ) );
-        }
+        m_pFpmUpdateManager = new FocusPixelMapManager( this );
     }
-    delete manager;
+    else if( m_pFpmUpdateManager->isOperationInProgress() )
+    {
+        return;
+    }
+
+    m_pFpmUpdateManager->disconnect( this );
+    connect(m_pFpmUpdateManager, &FocusPixelMapManager::updateCheckFinished, this, [this](int updateFpm, bool success) {
+        if( !success || updateFpm <= 0 )
+        {
+            return;
+        }
+        if( QMessageBox::Yes != QMessageBox::information( this, APPNAME, tr( "Update available for %1 focus pixel map(s).\nDownload and install?" ).arg( updateFpm ), QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel ) )
+        {
+            return;
+        }
+        StatusFpmDialog *status = new StatusFpmDialog( this );
+        status->setAttribute( Qt::WA_DeleteOnClose );
+        status->open();
+
+        m_pFpmUpdateManager->disconnect( this );
+        connect(m_pFpmUpdateManager, &FocusPixelMapManager::updatesInstalled, this, [this, status, updateFpm](int installed, int, bool ok) {
+            status->close();
+            if( !ok || installed != updateFpm )
+            {
+                QMessageBox::critical( this, APPNAME, tr( "Update of focus pixel maps failed." ) );
+            }
+        });
+        m_pFpmUpdateManager->installUpdatesAsync();
+    });
+
+    m_pFpmUpdateManager->checkUpdatesAsync();
 }
 
 //Create a list of selected clips (items from first column)
