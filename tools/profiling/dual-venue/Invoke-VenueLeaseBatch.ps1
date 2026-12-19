@@ -627,6 +627,9 @@ public static class __NATIVE_TYPE__ {
     # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A3 = pass 13 A1): the open and each final-path query are separate steps, and every query (the first and a resize
     # retry) starts only inside the guard's read window (Test-GuardReadStart; a no-op with no guard budget, or where the function is not defined): an open that returned past
     # the window started GetFinalPathNameByHandleW with no check between them
+    # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 20 A4, sibling Get-FileIdentity): the OPEN is a read too: it starts only inside the window, checked after the
+    # native-type setup above (which can take its own time), so CreateFileW never starts past it
+    if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the open of $Path" }
     $fh = $fpNative::OpenForIdentity([IO.Path]::GetFullPath($Path))
     try {
         $fpSize = [uint32]1024
@@ -646,6 +649,7 @@ function Get-FileIdentity([string]$Path) {
     # (Test-GuardReadStart, a no-op with no guard budget): an open that returned past the window started the query with no check between them.
     [uint32]$links = 0
     $fpNative = Get-PhysicalPath -NativeType   # r10 (pass 17 A5): this source's type, never a stale one of the same name
+    if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the open of $Path" }   # (VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1, pass 20 A4 sibling: the open starts inside the window)
     $h = $fpNative::OpenForIdentity([IO.Path]::GetFullPath($Path))
     try {
         if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the identity query of $Path" }
@@ -1036,7 +1040,14 @@ function Get-InputOutputRefusal {
     # r6 (sol r5b B1 = Dot A1; RPF-06): an output that could not be inspected is its own hit (kind output, OUTPUT_ZONE_UNRESOLVED), never an alias; a real alias outranks it, and it
     # outranks an unresolved input and a content hit (an output zone nobody inspected is never hidden behind them: the receipt guard asks file by file when it sees one)
     $unresolved = $null; $outputUnresolved = $null; $goneBuild = $null
+    # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 18 A2 = pass 19 A3 = pass 20 A2): the input's LAST ANSWERED classification (INPUT_VANISHED or
+    # INPUT_UNREADABLE) is published to the guard's caller the moment it answers (answeredFailure), so a later read of the same input that hangs past the worker's bound
+    # (a re-listing, a retry) never turns it into the no-answer abandonment and a claim re-poll; an answer that later clears (the input opened) takes back only what it
+    # published itself, never an earlier input's answer or an output this pass could not inspect
+    $noteAnswer = { param([string]$Code) $gp = $script:guardProgress; if (-not $gp -or $ans.held -or $Code -ceq 'GUARD_END') { return }
+        if ($Code) { $ans.mine = "$Code $($g.path)"; $gp.answeredFailure = $ans.mine } elseif ($null -ne $ans.mine -and [string]$gp.answeredFailure -ceq $ans.mine) { $gp.answeredFailure = $null; $ans.mine = $null } }
     foreach ($g in $script:guardedInputs) {
+        $ans = @{ held = $(if ($script:guardProgress) { [string]$script:guardProgress.answeredFailure } else { '' }); mine = $null }
         Set-GuardProgress $g "the location of the $($g.kind) input $($g.path)" 'location'
         # a staged build manifest that is gone has no location to compare; Get-InputContentRefusal types that (BUILD_NOT_STAGED). r5b (adversary r5b A1): a folder at its name is not gone.
         # r6 (adversary r6 A1 sibling): gone means not found; a manifest whose lookup is denied is still there (Test-Path said gone)
@@ -1076,6 +1087,7 @@ function Get-InputOutputRefusal {
                 break
             }
             $code = Get-InputUnresolvedCode $g.path
+            & $noteAnswer $code   # (VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1, pass 19 A3: published as it answers)
             if ($code -ceq 'GUARD_END') {   # (r5 pass 9 A2: a classification read past the window was not started, or the window closed inside it)
                 if (-not $answered) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the classification read' -Ended)) }
                 $code = $answered; break
@@ -1088,7 +1100,13 @@ function Get-InputOutputRefusal {
         if ($why -and $script:refusalInputUnopened -and -not $code) {
             # (r9 pass 17 A1: the input OPENED on its last classification and the room cut the re-listing: no answer about an alias, the end hit; not INPUT_UNREADABLE from the stale listing)
             if ($askRoomCut) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the re-listing' -Ended)) }
-            $code = 'INPUT_UNREADABLE'
+            # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 18 A3): the input OPENED on the THIRD classification, after the last listing, so no listing ever
+            # completed with it open: it is listed once more, inside the window (a listing the window cuts, or no room to start one, is the no-answer end hit), and only a
+            # listing that still cannot open it is INPUT_UNREADABLE; the stale miss before the open was made an answered refusal (no claim re-poll)
+            if (-not (Test-GuardAskRoom 0)) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the re-listing' -Ended)) }
+            $why = Get-RunDirOutputRefusal $g.path
+            if ($why -and $script:refusalGuardEnded) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the listing' -Ended)) }
+            if ($why -and $script:refusalInputUnopened) { $code = 'INPUT_UNREADABLE'; & $noteAnswer $code }
         }
         if ($why -and $script:refusalOutputUnresolved) {
             # r12 (#704 merge): an output zone that will not resolve (-RunDir itself, a junction to it gone) under a guard budget is a location left unknown too (#705 r5 adversary
@@ -1101,12 +1119,19 @@ function Get-InputOutputRefusal {
         if (-not $why) {
             $eh = Get-GuardEndHit $g 'the data open'; if ($eh) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild $eh) }   # (r4 pass 8 A6: the sticky answers, then the end hit)   # (r3 pass 7 A4)
             $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build')
+            & $noteAnswer $code
             # (r2 pass 5 A5: a data open that failed for a moment after the listing is asked again as well, 200 ms apart, at most three times, inside the budget)
             # (r3 pass 6 A1: the budget is checked again after the pause; pass 6 A3: an open that recovered on a re-ask is a file this pass never LISTED, so it is listed once more,
             # inside the budget, and its alias stands; with no room left for that listing it stays unresolved, fail closed)
-            $retried = $false
-            for ($k = 2; $code -and $code -cne 'GUARD_END' -and $k -le 3 -and (Test-GuardAskRoom); $k++) { [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break }; $retried = $true; $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build') }
+            $retried = $false; $openAnswered = $(if ($code -cne 'GUARD_END') { $code } else { '' })
+            for ($k = 2; $code -and $code -cne 'GUARD_END' -and $k -le 3 -and (Test-GuardAskRoom); $k++) {
+                [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break }; $retried = $true; $code = Get-InputUnresolvedCode $g.path -SkipRead:($g.kind -ceq 'build')
+                & $noteAnswer $code; if ($code -cne 'GUARD_END') { $openAnswered = $code }
+            }
             # (r5 pass 9 A2: a data-open read that would have started past the window was not started: no answer about this input, so the sticky answers, then the end hit)
+            # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 18 A2 = pass 20 A2): a RETRY the window cut answered nothing, so the last answered data open
+            # (INPUT_UNREADABLE at 29.70 s of a 30 s guard) stands, as a cut re-listing keeps the listing loop's answer; only a FIRST open the window cut is the end hit
+            if ($code -ceq 'GUARD_END' -and $openAnswered) { $code = $openAnswered }
             if ($code -ceq 'GUARD_END') { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the data open' -Ended)) }
             if ($retried -and -not $code) {
                 # (r9 pass 16 A3 sibling: an open that recovered on a re-ask, with no room left to LIST it again, got no answer about an alias: the no-answer end hit, not INPUT_UNREADABLE)
@@ -1123,6 +1148,7 @@ function Get-InputOutputRefusal {
             }
         }
         if (-not $code) {
+            & $noteAnswer ''   # (r1 pass 19 A3: this input holds no input failure; a provisional one it published is taken back)
             if ($why) { return [pscustomobject]@{ kind = $g.kind; item = $g.item; why = $why } }
             # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A4): the post-plan copy-folder pass also compares the file the input was ACCEPTED as (its identity at acceptance)
             # with every name the planned legs copy to: an accepted spec renamed aside after the plan, its path refilled with a one-link copy, would otherwise stay hard-linked
@@ -1515,16 +1541,16 @@ function Invoke-InputGuard {
         # (its session state, its runspace) is spent from the budget, never added after it ($bound, sampled before the setup, stays the no-room window's 2 s)
         # r4 (pass 8 A2): ONE sample of the budget's clock; the wait and its cutoff ON THE BUDGET'S CLOCK ($waitCutSec) both count from it, so a stall of this thread before
         # $waitClock starts below is spent from the budget, never added after it (the answer is refused past the cutoff, after the $done line)
-        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A4): the UTC sample is taken FIRST and the budget's clock LAST, and the remaining wait and its cutoff both come from
-        # these two samples: the clamp read the budget's clock AGAIN, so a stall between $waitAtSec and that read shortened the cutoff (a worker that answered inside the budget
-        # was abandoned as SHARE_UNREACHABLE). A stall between the two samples only overstates the UTC room, which the sliced wait and the $done check re-read fresh.
-        $waitAtUtc = Get-GuardUtcNow
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A4): the remaining wait and its cutoff both come from this ONE sample of the budget's clock (a second read
+        # shortened the cutoff). VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (pass 18 A5): no UTC sample is taken here any more (see the cutoff below).
         $waitAtSec = $gb.clock.Elapsed.TotalSeconds
         # r6 (pass 10 A1): the grace is inside the clamp: a caller paused past the budget got a fresh 0.5 s after the clamp to 0 (a 122.5 s cutoff for a 120 s budget). The
         # cutoff ($waitAtSec plus this) is now exactly max($waitAtSec, sec + 0.5), never later than the budget's end plus its grace and never earlier while the budget has room.
         $waitSec = $(if ($noRoom) { $bound } else { [Math]::Max(0.0, $gb.sec + 0.5 - $waitAtSec) })
-        # (r3 pass 6 A2: a caller already past the end plus the grace is granted no wait at all; it was max(0, end - now) + 0.5)
-        if ($null -ne $endUtc) { $waitSec = [Math]::Min([double]$waitSec,[Math]::Max(0.0, ($endUtc - $waitAtUtc).TotalSeconds + 0.5)) }
+        # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 18 A5 = pass 19 A2 = pass 20 A3): the absolute end is NOT folded into this relative wait any more. One UTC
+        # sample (here, before the first slice) made the room it read a permanent cutoff on the budget's monotonic clock, so a sample a corrected clock had put 0.1 s before
+        # the end abandoned a worker that answered inside both real cutoffs. The absolute end plus the grace is judged on FRESH UTC reads only: each slice
+        # (Get-GuardWaitSliceSec, which grants a caller already past it no wait at all, r3 pass 6 A2) and the acceptance bracket below
         $waitCutSec = $waitAtSec + [double]$waitSec   # (r4 pass 8 A2)
         # r3 (pass 6 A2): the wait is SLICED (Get-GuardWaitSliceSec, at most 0.1 s), each slice sized from a fresh UTC read, so a UTC clock that moves past the absolute end while
         # the guard waits ends the wait within one slice (one relative WaitOne never looked); and an answer is taken only while UTC is not past the end plus the grace (re-checked
@@ -1534,7 +1560,17 @@ function Invoke-InputGuard {
         # plus the grace seen spent) is final: the worker's answer is never taken after it, even when it completes and a fresh UTC sample (a clock stepped back) reads earlier
         $waitCutSeen = $false
         while (-not $async.IsCompleted) {
-            $waitSecSlice = Get-GuardWaitSliceSec $waitSec $waitClock.Elapsed.TotalSeconds $endUtc (Get-GuardUtcNow) ($waitCutSec - $gb.clock.Elapsed.TotalSeconds)   # (r5 pass 9 A1)
+            # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 20 A3): the slice's UTC read is bracketed by the budget's clock as the ask and the acceptance are
+            # (C1 U1 C2 U2 C3: the smaller upper bound on UTC at C3, never below a raw sample), and both cutoffs are judged at C3, the LAST read: a pause after the UTC read
+            # started a 10 ms slice 50 ms past the absolute end plus the grace
+            $sliceAt = $null; $sliceC3 = $gb.clock.Elapsed.TotalSeconds
+            if ($null -ne $endUtc) {
+                $sliceC1 = $sliceC3; $sliceU1 = Get-GuardUtcNow; $sliceC2 = $gb.clock.Elapsed.TotalSeconds; $sliceU2 = Get-GuardUtcNow; $sliceC3 = $gb.clock.Elapsed.TotalSeconds
+                $sliceB1 = $sliceU1.AddSeconds([Math]::Max(0.0, $sliceC3 - $sliceC1)); $sliceB2 = $sliceU2.AddSeconds([Math]::Max(0.0, $sliceC3 - $sliceC2))
+                $sliceAt = $(if ($sliceB1 -le $sliceB2) { $sliceB1 } else { $sliceB2 })
+                foreach ($u in @($sliceU1, $sliceU2)) { if ($u -gt $sliceAt) { $sliceAt = $u } }
+            } else { $sliceAt = Get-GuardUtcNow }
+            $waitSecSlice = Get-GuardWaitSliceSec $waitSec $waitClock.Elapsed.TotalSeconds $endUtc $sliceAt ($waitCutSec - $sliceC3)   # (r5 pass 9 A1)
             if ($waitSecSlice -le 0) { $waitCutSeen = $true; break }
             [void]$async.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($waitSecSlice))
         }
