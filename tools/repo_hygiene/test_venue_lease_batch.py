@@ -10267,6 +10267,49 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertIsNot(d["a3Started"], True, f"a child was started after the wall-clock lookup stalled past -TimeoutSec (the stopwatch was read before the lookup): {d}")
         self.assertTrue(d["a3TimedOut"], d)
 
+    # r8 pass 18 (adversary-27b57bac.json A1, blocker): the content re-check run INLINE (no guard budget: Invoke-InputGuard's no-budget path), whose spec read had no room
+    # (Get-SpecReadBoundSec at or under 0 near -DeadlineUtc: the native reader launches nothing). On 27b57bac the never-launched TIMEOUT returned $lateHit, which only a
+    # guard budget builds, so the re-check answered $null: a clean pass, and the batch went on to its claim. With no budget the TIMEOUT stays the typed refusal (as on
+    # 96dd23d2). Plan and scalar routes; and under a budget the never-launched read is still the no-room refusal (r8 B1, the control).
+    def test_deadline_sliced_wait_r8p18_a1_an_inline_recheck_whose_spec_read_never_launched_is_still_refused(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r8p18-a1-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  ". ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-InputContentRefusal' }, $true).Extent.Text))\n"
+                  f"Import-Module '{psq(stub)}\\VenueChain.psm1' -Force -DisableNameChecking\n"
+                  "function Set-GuardProgress { param($g, $what, $kind, $sub) }\n"
+                  "function Wait-GuardReadSeam { param($k) }\n"
+                  "function Get-SpecReadBoundSec { -0.1 }\n"
+                  "function Get-LegSpecRefusal { param($Path, $Backend, $BoundSec) 'SPEC_READ_TIMEOUT', 'x', '', 'NOT_LAUNCHED' }\n"
+                  "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null; launched = $false; settled = $false } }\n"
+                  "$script:GuardReadMinSec = 2.0; $script:receiptGuardActive = $false\n"
+                  "$script:guardedInputs = @([pscustomobject]@{ kind = 'spec'; item = 1; path = 'C:\\nowhere\\leg.json'; backend = 'cpu'; specSha256 = ('0' * 64) })\n"
+                  "$vc = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "$rows = foreach ($route in @('spec-plan', 'spec-scalar')) { foreach ($budget in @($false, $true)) {\n"
+                  "    $script:legPlanMode = ($route -ceq 'spec-plan'); Set-Variable -Name legPlanMode -Value $script:legPlanMode -Scope Global\n"
+                  "    $script:guardBudget = $(if ($budget) { [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = 'claim'; code = 'TEST_NO_ROOM'; what = 'the test budget'; endUtc = $null } } else { $null })\n"
+                  "    $hit = Get-InputContentRefusal\n"
+                  "    [pscustomobject]@{ route = $route; budget = $budget; refused = ($null -ne $hit); code = $(if ($hit) { [string]$hit.code } else { '' }) } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script)["rows"]
+        self.assertEqual(len(rows), 4, rows)
+        for r in rows:
+            self.assertTrue(r["refused"], f"a spec re-check whose read never launched passed clean (no refusal): {r}")
+            self.assertEqual(r["code"], "TEST_NO_ROOM" if r["budget"] else "SHARE_UNREACHABLE", r)
+
+    # r8 pass 18 (adversary-27b57bac.json A2, A3, A7), source pins for orderings no offline seam can interleave: A2 the native reader looks at the task once WaitFor gave up
+    # (a task that finished while the caller slept is settled); A3 the bounded process's acceptance check looks the wall clock up BEFORE its stopwatch read; A7 -EndUtc is
+    # converted to UTC as the instant it names (a Local value).
+    def test_deadline_sliced_wait_r8p18_a2_a3_a7_settled_look_acceptance_order_and_utc_instant_source_pins(self) -> None:
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        self.assertIn("try { if (!b.WaitFor(t)) { if (t.IsCompleted) { started = 2; } return 2; } }", native, "A2: a task found finished once WaitFor gave up is settled")
+        venue = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
+        body = venue[venue.index("function Invoke-VenueBoundedProcess"):venue.index("function Get-VenueDriverScriptMissing")]
+        self.assertLess(body.index("$utcAtExitMs = [double](& $utcLeftMs)"), body.index("$timedOut = (-not $exited) -or ($censusClock.Elapsed.TotalMilliseconds -gt $TimeoutSec * 1000.0)"),
+                        "A3: the acceptance check reads the stopwatch after the wall-clock lookup")
+        self.assertIn("$utcEndAt = ([datetime]$EndUtc).ToUniversalTime()", body, "A7: -EndUtc is the instant it names")
+        self.assertIn("Get-VenueUtcLeftSec -DeadlineUtc ([datetime]$EndUtc).ToUniversalTime()", venue, "A7: Wait-VenueBoundedExit -EndUtc too")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
