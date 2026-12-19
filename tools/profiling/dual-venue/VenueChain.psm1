@@ -37,7 +37,8 @@
 #
 # QUIET RATE. ConvertFrom-VenueGateLog reads the PROBE lines Wait-VenueQuiet.ps1 appends to a gate log (v1 shape:
 # `PROBE venue-quiet-probe-<yyyyMMddTHHmmssfff>Z <venue> samples=<a/b/c> mean=<m> state=QUIET|BUSY|UNKNOWN ...`); the hour is the UTC hour of the job id's
-# stamp and a job id seen in two logs is counted once. Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
+# stamp and a job id seen in two logs is counted once (each log in the encoding its own mark names, else UTF-8; a log whose mark is not UTF-8 is named on stderr as
+# GATE_LOG_FOREIGN_ENCODING, because lines appended to it in UTF-8 are not read). Get-VenueQuietRateTable groups them by UTC hour of day (rate = QUIET / measured probes; UNKNOWN is
 # counted apart and is never a probe that measured anything). Select-VenueQuietWindow decides whether a chain should wait for a later hour.
 # Nothing here reads a venue share, submits a job or touches a process.
 
@@ -809,96 +810,17 @@ function Release-VenueClaim {
     }
 }
 
-function Read-VenueGateLogProbeLines {
-    <#
-    .SYNOPSIS
-    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1): every line of a gate log's bytes that starts with 'PROBE venue-quiet-probe-', in file order, WHATEVER encoding each
-    line was written in. A gate log can hold lines in more than one encoding: Wait-VenueQuiet.ps1 appends with Add-Content (which keeps an existing file's mark) and, under a hard
-    cutoff, in UTF-8 with no mark, so a run dir reused with a gate.log another tool wrote with a UTF-16 mark ends up mixed. Read whole in the file's own encoding
-    ([IO.File]::ReadAllLines), the UTF-8 lines in a UTF-16 file decoded as other characters and their PROBE records were lost from the quiet-rate history. Every writer
-    is left as it is (r1-r3 and the r8 first pass showed that any read of the mark before an append adds I/O, a stale decision or a refusal to the bounded probe path);
-    the READER finds each record in the encoding it was written in instead.
-    How: the marker 'PROBE venue-quiet-probe-' is searched for in each encoding a writer can produce (UTF-8, UTF-16 LE/BE, UTF-32 LE/BE: Add-Content keeps any of the marks
-    StreamReader detects), at EVERY byte offset (an odd-length UTF-8 line before a UTF-16 one shifts it), by an ordinal search over the bytes read as Latin-1 (one char per
-    byte). A hit counts only at a line start (adversary-d96902cb.json A1: never on a lone 0x0A or 0x0D byte that is part of a character, as U+0A41's is in UTF-16 LE):
-      (a) offset 0, or just after a byte-order mark at the file's start;
-      (b) just after a CR or LF of the hit's OWN encoding (a uniform log; also a line of the file's encoding shifted off its alignment by an odd-length line before it);
-      (c) just after a complete CRLF of ANOTHER of those encodings: the boundary a writer of the other encoding leaves (every writer ends its line with
-          [Environment]::NewLine, CRLF). A UTF-8 CRLF counts only after a non-empty UTF-8 line with no NUL in it, back to a CR or LF of UTF-8, UTF-16 LE or UTF-32 LE (a
-          UTF-16 BE / UTF-32 BE break ends in its own 0x0A), so a UTF-16 / UTF-32 character pair that happens to read 0D 0A is no boundary.
-    The line is decoded from there in the hit's encoding up to its first CR or LF of that encoding at the hit's alignment, however long the line is (adversary-d96902cb.json
-    A2: a fixed window cut a long record and could manufacture a word boundary). A file in one encoding yields the PROBE lines ReadAllLines gave (it breaks lines at CR, LF
-    and CRLF too); a UTF-16 LE line can also be seen as UTF-16 BE one byte earlier (or UTF-32 LE as BE three bytes earlier), which decodes to the same record, and the caller
-    counts a job id once. Residual, by construction: a line another tool crafted to hold a foreign CRLF's exact bytes right before the marker reads as a boundary.
-    #>
-    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
-    $n = $Bytes.Length
-    if ($n -eq 0) { return }
-    $latin = [Text.Encoding]::Latin1.GetString($Bytes)
-    $encs = @([Text.UTF8Encoding]::new($false), [Text.UnicodeEncoding]::new($false, $false), [Text.UnicodeEncoding]::new($true, $false), [Text.UTF32Encoding]::new($false, $false), [Text.UTF32Encoding]::new($true, $false))
-    $width = @(1, 2, 2, 4, 4)
-    $lat = { param($e, [string]$s) [Text.Encoding]::Latin1.GetString($e.GetBytes($s)) }
-    $lf = @(foreach ($e in $encs) { & $lat $e "`n" }); $cr = @(foreach ($e in $encs) { & $lat $e "`r" }); $crlf = @(foreach ($e in $encs) { & $lat $e "`r`n" })
-    $boms = @("$([char]0xEF)$([char]0xBB)$([char]0xBF)", "$([char]0xFF)$([char]0xFE)", "$([char]0xFE)$([char]0xFF)", "$([char]0xFF)$([char]0xFE)$([char]0)$([char]0)", "$([char]0)$([char]0)$([char]0xFE)$([char]0xFF)")
-    # does the byte text end at offset $end with $s
-    $endsAt = { param([string]$s, [int]$end) $end -ge $s.Length -and [string]::CompareOrdinal($latin, $end - $s.Length, $s, 0, $s.Length) -eq 0 }
-    # (c)'s UTF-8 guard: the UTF-8 line that ends just before offset $end is non-empty, holds no NUL, and starts at the file's start or after a CR or LF of UTF-8, UTF-16 LE or UTF-32 LE
-    # (the file's own mark is no part of a line: a UTF-8 line that starts right after it starts at the file's start)
-    $utf8LineBefore = {
-        param([int]$end)
-        $floor = $(if ($own -ge 0) { $boms[$own].Length } else { 0 })
-        $k = $end - 1
-        while ($k -ge $floor -and $Bytes[$k] -ne 0 -and $Bytes[$k] -ne 0x0A -and $Bytes[$k] -ne 0x0D) { $k-- }
-        if ($k -eq $end - 1) { return $false }
-        if ($k -lt $floor -or $Bytes[$k] -ne 0) { return $true }
-        (& $endsAt $lf[1] ($k + 1)) -or (& $endsAt $cr[1] ($k + 1)) -or (& $endsAt $lf[3] ($k + 1)) -or (& $endsAt $cr[3] ($k + 1))
-    }
-    # A UTF-16 BE line of ASCII text is also a UTF-16 LE line one byte later (UTF-32 BE: LE three bytes later), so a marker can match in both views of ONE line. When the
-    # file starts with the mark of one of the two, that view alone decides whether the line starts there (a BE character such as U+0D0A ends in 0x0A, which the LE view one byte
-    # on would read as its own LF); otherwise either view may.
-    $own = -1; for ($y = $boms.Count - 1; $y -ge 0; $y--) { if (& $endsAt $boms[$y] $boms[$y].Length) { $own = $y; break } }
-    $marks = @(foreach ($e in $encs) { & $lat $e 'PROBE venue-quiet-probe-' })
-    $isMark = { param([int]$y, [int]$at) $at -ge 0 -and $at + $marks[$y].Length -le $n -and [string]::CompareOrdinal($latin, $at, $marks[$y], 0, $marks[$y].Length) -eq 0 }
-    $hits = [System.Collections.Generic.List[object]]::new()
-    for ($x = 0; $x -lt $encs.Count; $x++) {
-        $e = $encs[$x]; $w = $width[$x]
-        $mark = $marks[$x]
-        $i = $latin.IndexOf($mark, [StringComparison]::Ordinal)
-        while ($i -ge 0) {
-            # the other view of the same line, when the file's own mark names that other view: this view is skipped (the other one decides)
-            $twin = $(switch ($x) { 1 { @(2, ($i - 1)) } 2 { @(1, ($i + 1)) } 3 { @(4, ($i - 3)) } 4 { @(3, ($i + 3)) } default { $null } })
-            if ($null -ne $twin -and $own -eq $twin[0] -and (& $isMark $twin[0] $twin[1])) { $i = $latin.IndexOf($mark, $i + 1, [StringComparison]::Ordinal); continue }
-            $atStart = ($i -eq 0)
-            if (-not $atStart) { foreach ($b in $boms) { if ($b.Length -eq $i -and (& $endsAt $b $i)) { $atStart = $true; break } } }
-            if (-not $atStart) { $atStart = (& $endsAt $lf[$x] $i) -or (& $endsAt $cr[$x] $i) }
-            if (-not $atStart) {
-                for ($f = 0; $f -lt $encs.Count -and -not $atStart; $f++) {
-                    if ($f -eq $x -or -not (& $endsAt $crlf[$f] $i)) { continue }
-                    $atStart = ($f -ne 0) -or (& $utf8LineBefore ($i - 2))
-                }
-            }
-            if ($atStart) {
-                $end = $n
-                foreach ($brk in @($lf[$x], $cr[$x])) {
-                    $k = $latin.IndexOf($brk, $i, [StringComparison]::Ordinal)
-                    while ($k -ge 0 -and (($k - $i) % $w) -ne 0) { $k = $latin.IndexOf($brk, $k + 1, [StringComparison]::Ordinal) }
-                    if ($k -ge 0 -and $k -lt $end) { $end = $k }
-                }
-                $hits.Add([pscustomobject]@{ at = $i; ord = $hits.Count; line = $e.GetString($Bytes, $i, $end - $i) })
-            }
-            $i = $latin.IndexOf($mark, $i + 1, [StringComparison]::Ordinal)
-        }
-    }
-    foreach ($h in @($hits | Sort-Object -Property at, ord)) { $h.line }
-}
-# adversary-d96902cb.json A3: a gate log longer than this is read line by line in its own encoding, exactly as before r8 ([IO.File]::ReadLines streams it; ReadAllBytes
-# cannot hold 2 GiB and would hold the whole file): such a log is no run's own gate.log, and the mixed-encoding scan is not applied to it
-$script:GateLogScanMaxBytes = 256MB
-
 function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
     The venue's quiet probes from one or more gate logs: one record per job id (a job id seen twice counts once), hour = the UTC hour of the job id's stamp.
+    VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9: each log is read as the base read it ([IO.File]::ReadAllLines: one UTF-8 StreamReader that lets the file's byte-order mark name
+    another encoding, lines broken at CRLF, CR or LF), through ONE reader, line by line, so a log of any size streams and nothing reads it a second time. A log whose mark
+    names an encoding other than UTF-8 (UTF-16 or UTF-32: another tool wrote it) is NAMED on stderr, `GATE_LOG_FOREIGN_ENCODING encoding=<name> path=<log>`, as soon as
+    that reader has decoded its mark: a probe run with a hard cutoff appends its lines in UTF-8 whatever the file holds (Wait-VenueQuiet.ps1), so a run dir reused with such
+    a log can hold PROBE records this read cannot see, and the history says so instead of losing them silently (sol r7 B1). It does not guess at them: a UTF-16 line can hold
+    the exact bytes of a UTF-8 line, so a log of mixed encodings has no one decoding, and r8's byte scan for records in every encoding fabricated or lost records and scanned
+    without bound (adversary-42ec2264.json A1-A5). A log with no mark is read as UTF-8 and is not named.
     #>
     param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
@@ -906,16 +828,21 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        $lines = $(if ([IO.FileInfo]::new($p).Length -gt $script:GateLogScanMaxBytes) { [IO.File]::ReadLines($p) } else { Read-VenueGateLogProbeLines -Bytes ([IO.File]::ReadAllBytes($p)) })
-        foreach ($line in $lines) {
-            $m = $rx.Match($line)
-            if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
-            $id = $m.Groups[1].Value
-            if ($seen.ContainsKey($id)) { continue }
-            $seen[$id] = $true
-            $utc = [DateTime]::ParseExact($m.Groups[2].Value, 'yyyyMMddTHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
-            $records.Add([pscustomobject]@{ jobId = $id; venue = $Venue; utc = $utc; hour = $utc.Hour; date = $utc.ToString('yyyy-MM-dd'); state = $m.Groups[5].Value; mean = $m.Groups[4].Value; log = $p })
-        }
+        $sr = [IO.StreamReader]::new($p, [Text.UTF8Encoding]::new($false), $true)
+        try {
+            # Peek reads the first block, which is where the reader takes the mark: CurrentEncoding is then the encoding every line below is decoded in
+            [void]$sr.Peek()
+            if ($sr.CurrentEncoding.CodePage -ne 65001) { [Console]::Error.WriteLine('GATE_LOG_FOREIGN_ENCODING encoding=' + $sr.CurrentEncoding.WebName + ' path=' + $p) }
+            while ($null -ne ($line = $sr.ReadLine())) {
+                $m = $rx.Match($line)
+                if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
+                $id = $m.Groups[1].Value
+                if ($seen.ContainsKey($id)) { continue }
+                $seen[$id] = $true
+                $utc = [DateTime]::ParseExact($m.Groups[2].Value, 'yyyyMMddTHHmmss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+                $records.Add([pscustomobject]@{ jobId = $id; venue = $Venue; utc = $utc; hour = $utc.Hour; date = $utc.ToString('yyyy-MM-dd'); state = $m.Groups[5].Value; mean = $m.Groups[4].Value; log = $p })
+            }
+        } finally { $sr.Dispose() }
     }
     , $records.ToArray()
 }

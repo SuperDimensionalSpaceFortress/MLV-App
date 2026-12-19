@@ -2167,7 +2167,7 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
         code = "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
         for token in ("GateLogMarkReader", "GateLogMarkH", "GateLogQueue", "Start-GateLogMarkRead", "GATELOG_NOT_UTF8", "CurrentEncoding"):
             self.assertNotIn(token, code, f"r4: {token} is back on the hard-cutoff gate-log path")
-        # r8 (adversary-4ab2eff8.json A1-A5): the writer stays the base's UTF-8 append; the history reader takes every encoding instead (Read-VenueGateLogProbeLines)
+        # r8 (adversary-4ab2eff8.json A1-A5): the writer stays the base's UTF-8 append (r9: the history reader reads by the mark and names a non-UTF-8 log)
         for token in ("GateLogEncoding", "GateLogTextEncoding"):
             self.assertNotIn(token, code, f"r8: {token} (a caller-read mark handed to the appender) is back")
         self.assertEqual([l for l in src.splitlines() if l.startswith("$script:GateLogAppender = ")],
@@ -2291,11 +2291,16 @@ $probe = [ordered]@{ schema = 'mlv-app/venue-quiet-probe/v1'; host = 'BACHELOR';
 
     # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r8 (sol r7 B1, opus key3 r7 H2): the r4 premise ("the batch's gate.log is UTF-8 from its first byte") does not hold for a REUSED run
     # dir: the name pin opens an existing gate.log without truncating it, so a log another tool wrote with a UTF-16 mark took the probe's UTF-8 hard-cutoff lines, and the
-    # module's reader (which honours the mark) lost the new PROBE records. Sol's catalogue row, end to end through the batch's own Invoke-QuietProbe (lifted from its AST, with
-    # the real preflight module's pin and the real probe script beside a fake um-run): RunDir\gate.log seeded with a mark and one BUSY record, the batch's thermal re-probe with
-    # its hard cutoff answers QUIET. Every mark must end with BOTH records in the history and the seed's bytes intact. The writers are the base's (the r8 first pass's
-    # caller-side mark read is gone: adversary-4ab2eff8.json A1-A5); the history reader takes each line in the encoding it was written in (Read-VenueGateLogProbeLines).
-    # RED on da3f5d80: the UTF-16 and UTF-32 cells read ["BUSY"] (the QUIET record is lost).
+    # module's reader (which honours the mark) lost the new PROBE records SILENTLY. Sol's catalogue row, end to end through the batch's own Invoke-QuietProbe (lifted from its
+    # AST, with the real preflight module's pin and the real probe script beside a fake um-run): RunDir\gate.log seeded with a mark and one BUSY record, the batch's thermal
+    # re-probe with its hard cutoff answers QUIET. The writers are the base's (the r8 first pass's caller-side mark read is gone: adversary-4ab2eff8.json A1-A5).
+    # r9 (adversary-42ec2264.json A1-A5): r8's byte scan that looked for each record in every encoding is gone. A UTF-16 line can hold the exact bytes of a UTF-8 append, so a
+    # mixed log has no unambiguous decoding, and every rule of that scan fabricated (A1) or lost (A2) a record, or scanned or buffered without bound (A3-A5). The reader is the
+    # base's again (the file's mark decides, else UTF-8) and NAMES every log whose mark is not UTF-8 on stderr (GATE_LOG_FOREIGN_ENCODING encoding=<name> path=<log>): the
+    # UTF-16 / UTF-32 cells read ["BUSY"] (what the mark says) and the loss of the UTF-8 QUIET record is typed, never silent. A UTF-8 log, with or without the UTF-8 mark,
+    # reads both records and is not named. RED on 42ec2264: the UTF-16 and UTF-32 cells read ["BUSY", "QUIET"] through the scan and no log is named.
+    FOREIGN_NOTE_RX = r"(?m)^GATE_LOG_FOREIGN_ENCODING encoding=(\S+) path=(.+?)\r?$"
+    FOREIGN_WEB_NAMES = {"utf-16-le": "utf-16", "utf-16-be": "utf-16BE", "utf-32-le": "utf-32", "utf-32-be": "utf-32BE"}
     SEED_BUSY = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=90,90,90 mean=90.0% state=BUSY note=seed é\r\n"
     BATCH_PROBE_PS = r"""
 param([string]$Batch, [string]$Preflight, [string]$Thermal, [string]$Chain, [string]$RunDir, [string]$QuietScript, [string]$Share, [string]$Pwsh)
@@ -2343,7 +2348,7 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         got["states"] = [got["states"]] if isinstance(got["states"], str) else list(got["states"] or [])
         return got, run / "gate.log", r.stderr
 
-    def test_encoding_preserve_1_r8_sol_b1_a_reused_marked_gate_log_keeps_every_probe_record(self) -> None:
+    def test_encoding_preserve_1_r9_a_reused_marked_gate_log_is_read_by_its_mark_and_named(self) -> None:
         cells = (("utf-16-le", "utf-16-le", b"\xff\xfe"), ("utf-16-be", "utf-16-be", b"\xfe\xff"), ("utf-32-le", "utf-32-le", b"\xff\xfe\x00\x00"),
                  ("utf-32-be", "utf-32-be", b"\x00\x00\xfe\xff"), ("utf-8-bom", "utf-8", b"\xef\xbb\xbf"), ("utf-8-plain", "utf-8", b""))
         for label, codec, bom in cells:
@@ -2357,18 +2362,52 @@ $states = @($recs | ForEach-Object { [string]$_.state })
                 raw = log.read_bytes()
                 self.assertTrue(raw.startswith(seed), f"the seed's bytes changed: {raw[:80]!r}")
                 self.assertGreater(len(raw), len(seed), "the probe appended nothing")
-                self.assertEqual(got["states"], ["BUSY", "QUIET"], f"{label}: the quiet-rate history lost a probe record: {got['states']} {raw[:240]!r}")
+                notes = re.findall(self.FOREIGN_NOTE_RX, err)
+                if codec == "utf-8":
+                    self.assertEqual(got["states"], ["BUSY", "QUIET"], f"{label}: the quiet-rate history lost a probe record: {got['states']} {raw[:240]!r}")
+                    self.assertEqual(notes, [], f"{label}: a UTF-8 log is named foreign: {err}")
+                else:
+                    self.assertEqual(got["states"], ["BUSY"], f"{label}: the reader guessed at bytes its mark does not name: {got['states']} {raw[:240]!r}")
+                    self.assertEqual(notes, [(self.FOREIGN_WEB_NAMES[codec], str(log))], f"{label}: the reader did not name the log whose mark is not UTF-8: {err}")
         with self.subTest(seed="absent"):
             got, log, err = self.run_batch_probe("absent", None)
             self.assertFalse(log.read_bytes().startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")), log.read_bytes()[:8])
             self.assertEqual(got["states"], ["QUIET"], f"{got} {err}")
+            self.assertEqual(re.findall(self.FOREIGN_NOTE_RX, err), [], err)
+
+    # The reader's contract as an exact oracle (r9): [IO.StreamReader]::new(path, UTF-8, detectEncodingFromByteOrderMarks) decodes the whole file in the encoding its mark names
+    # (.NET's order: FE FF, then FF FE 00 00 before FF FE, then EF BB BF, then 00 00 FE FF), else UTF-8, invalid bytes as U+FFFD; ReadLine breaks at CRLF, CR or LF and at nothing
+    # else; a line is a record when the module's regex matches it for the venue, the first line of a job id wins. The log is named foreign exactly when its mark is not UTF-8.
+    PROBE_RX = re.compile(r"^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b")
+
+    @classmethod
+    def own_encoding_oracle(cls, raw: bytes, venue: str = "bachelor") -> tuple[list[list[str]], str | None]:
+        codec, web, skip = "utf-8", None, 0
+        for bom, c, w in ((b"\xfe\xff", "utf-16-be", "utf-16BE"), (b"\xff\xfe\x00\x00", "utf-32-le", "utf-32"), (b"\xff\xfe", "utf-16-le", "utf-16"),
+                          (b"\xef\xbb\xbf", "utf-8", None), (b"\x00\x00\xfe\xff", "utf-32-be", "utf-32BE")):
+            if raw.startswith(bom):
+                codec, web, skip = c, w, len(bom)
+                break
+        seen: set[str] = set()
+        out: list[list[str]] = []
+        for line in re.split(r"\r\n|\r|\n", raw[skip:].decode(codec, errors="replace")):
+            m = cls.PROBE_RX.match(line)
+            if not m or m.group(3) != venue or m.group(1) in seen:
+                continue
+            seen.add(m.group(1))
+            out.append([m.group(1), m.group(5)])
+        return out, web
 
     # r8 (sol r7 B1; adversary-4ab2eff8.json A1 and A4 as inputs): the reader is a PARSER of mixed bytes, so it is checked against an exact oracle on generated logs (FIX-ROUND-
     # CLASS-SWEEP-1 item 4). Each generated log is a sequence of lines, each line written in any of the five encodings a writer can produce (UTF-8, UTF-16 LE/BE, UTF-32 LE/BE),
     # optionally after a byte-order mark, ending CRLF, LF or CR, with noise lines (GATE, raw paths with non-ASCII text, another venue's PROBE) in between, and odd-length UTF-8
     # lines that shift every later UTF-16/32 line off its alignment. Also A1's rewrite (a marked file truncated and rewritten in UTF-8, then appended to in another encoding) and
-    # a uniform log in each encoding (what ReadAllLines read before). Oracle: the bachelor PROBE records written, in file order, each job id once. One pwsh call reads them all.
-    def test_encoding_preserve_1_r8_the_history_reader_finds_every_record_in_any_mix_of_encodings(self) -> None:
+    # a uniform log in each encoding (what ReadAllLines read before). One pwsh call reads them all.
+    # r9 (adversary-42ec2264.json A1-A5): the oracle is the reader's contract above (own_encoding_oracle), not "every record written": a mixed log has no unambiguous decoding,
+    # so the reader takes what the mark says and names the log, and the generated logs, the earlier adversary inputs and adversary-42ec2264's A1 and A2 inputs (verbatim, all four
+    # A2 marks) must give exactly the oracle's records AND exactly the oracle's GATE_LOG_FOREIGN_ENCODING notes. RED on 42ec2264: the scan finds UTF-8 records in marked logs
+    # (and A1's fabricated QUIET), loses A2's records, and names no log.
+    def test_encoding_preserve_1_r9_the_history_reader_matches_the_own_encoding_oracle_on_any_mix(self) -> None:
         import random
         rnd = random.Random(20261219)
         codecs = ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"]
@@ -2450,6 +2489,17 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         runon_id = probe_line()[1][0]
         (d / "a2-runon.log").write_bytes((f"PROBE {runon_id} bachelor samples=" + "1" * 1968 + " mean=1.0% state=QUIETLY\r\n").encode("utf-8"))
         cases["a2-runon"] = []
+        # adversary-42ec2264.json A1, verbatim: a UTF-16 LE GATE line ending in U+0A41 (41 0A), then the bytes of a UTF-8 QUIET record padded to even length, then a UTF-16 LE
+        # CRLF; the whole body is valid UTF-16 LE, one GATE line, so no record
+        a1_quiet = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET  "
+        (d / "adv42-a1.log").write_bytes(b"\xff\xfe" + "GATE detail=ੁ".encode("utf-16-le") + a1_quiet.encode("utf-8") + "\r\n".encode("utf-16-le"))
+        # adversary-42ec2264.json A2, verbatim in all four marks: a BUSY record, a blank UTF-8 CRLF line, a QUIET record
+        a2_busy = "PROBE venue-quiet-probe-20261201T010204005Z bachelor samples=1/1/1 mean=1.0% state=BUSY\r\n"
+        a2_quiet = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET\r\n"
+        for codec in codecs[1:]:
+            (d / f"adv42-a2-{codec}.log").write_bytes(boms[codec] + a2_busy.encode(codec) + b"\r\n" + a2_quiet.encode(codec))
+        for k in sorted(p.stem for p in d.glob("adv42-*.log")):
+            cases[k] = []
         q = lambda s: str(s).replace("'", "''")
         script = (f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n$out = [ordered]@{{}}\n"
                   + "".join(f"$r = ConvertFrom-VenueGateLog -Path @('{q(d / (k + '.log'))}') -Venue bachelor; $out['{k}'] = @($r | ForEach-Object {{ ,@([string]$_.jobId, [string]$_.state) }})\n"
@@ -2460,31 +2510,73 @@ $states = @($recs | ForEach-Object { [string]$_.state })
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        for k, want in cases.items():
+        notes = {p: w for w, p in re.findall(self.FOREIGN_NOTE_RX, r.stderr)}
+        self.assertEqual(len(re.findall(self.FOREIGN_NOTE_RX, r.stderr)), len(notes), f"a log is named twice: {r.stderr}")
+        foreign = 0
+        for k in cases:
             with self.subTest(log=k):
+                p = d / (k + ".log")
+                want, web = self.own_encoding_oracle(p.read_bytes())
+                foreign += web is not None
                 g = got[k]
                 g = [g] if g and isinstance(g[0], str) else list(g or [])
-                self.assertEqual([list(x) for x in g], want, f"{k}: {(d / (k + '.log')).read_bytes()[:400]!r}")
+                self.assertEqual([list(x) for x in g], want, f"{k}: {p.read_bytes()[:400]!r}")
+                self.assertEqual(notes.get(str(p)), web, f"{k}: the GATE_LOG_FOREIGN_ENCODING note: {r.stderr[-2000:]}")
+        # the generated set exercises both sides of the note, and the adversary rows read what their mark says: A1 fabricates nothing, A2's UTF-16 / UTF-32 logs are named
+        self.assertGreater(foreign, 10)
+        self.assertLess(foreign, len(cases) - 10)
+        self.assertEqual(self.own_encoding_oracle((d / "adv42-a1.log").read_bytes()), ([], "utf-16"))
+        self.assertEqual(self.own_encoding_oracle((d / "adv42-a2-utf-16-le.log").read_bytes())[0], [["venue-quiet-probe-20261201T010204005Z", "BUSY"]])
 
-    # adversary-d96902cb.json A3: a log past the scan's size bound is read line by line in its own encoding, as before r8 (ReadLines; ReadAllBytes cannot hold 2 GiB). The
-    # bound is lowered in the module's own scope so a small UTF-16 LE log takes that branch, and the records match the scan's for the same file.
-    def test_encoding_preserve_1_r8_a_log_past_the_scan_bound_is_read_by_its_own_encoding(self) -> None:
-        d = self.case / "r8-bound"
+    # r9 (adversary-42ec2264.json A3, A5): every log is read the one way, line by line through ONE reader, whatever its size. There is no size branch (A5: a length read before
+    # the bytes could pass a cap the read then exceeded), nothing reads the whole file (A3: `$(...)` gathered the ReadLines fallback whole; ReadAllBytes / ReadAllLines hold it),
+    # and the encoding the note names is the one that reader decoded with (no second open to go stale). Pinned by the function's code, comments aside.
+    def test_encoding_preserve_1_r9_the_history_reader_streams_one_reader_with_no_size_branch(self) -> None:
+        mod = MODULE.read_text(encoding="utf-8").replace("\r\n", "\n")
+        fn = mod[mod.index("function ConvertFrom-VenueGateLog {"):]
+        fn = re.sub(r"(?s)<#.*?#>", "", fn[:fn.index("\n}\n") + 3])
+        code = "\n".join(l.strip() for l in fn.splitlines() if l.strip() and not l.lstrip().startswith("#"))
+        self.assertIn("$sr = [IO.StreamReader]::new($p, [Text.UTF8Encoding]::new($false), $true)", code)
+        self.assertIn("while ($null -ne ($line = $sr.ReadLine())) {", code)
+        self.assertIn("finally { $sr.Dispose() }", code)
+        self.assertIn("$sr.CurrentEncoding", code)
+        for token in ("ReadAllBytes", "ReadAllLines", "ReadLines(", "FileInfo", ".Length", "$(", "GetString(", "IndexOf(", "Latin1"):
+            self.assertNotIn(token, code, f"r9: {token} is back in the history reader")
+        for token in ("Read-VenueGateLogProbeLines", "GateLogScanMaxBytes"):
+            self.assertNotIn(token, mod, f"r9: r8's byte scan ({token}) is back in the module")
+        self.assertEqual(len(re.findall(r"\[Console\]::Error\.WriteLine\(", code)), 1, code)
+
+    # r9 (adversary-42ec2264.json A4: the scan's CR and LF searches each ran to the end of the file from every hit, quadratic on an LF-only or CR-only log): the reader is one pass,
+    # so its time is LINEAR in the log's length for every line-break class. Pinned as a scaling ratio, not a wall-clock cap: the read of n and 4n records of an LF-only, CR-only and
+    # CRLF log (A4's record, in UTF-8) is timed in one process (best of three after a warm-up read), and 4n may take at most 8 times n (linear is 4; A4's quadratic is 16).
+    # RED on 42ec2264: LF-only and CR-only exceed it.
+    def test_encoding_preserve_1_r9_the_history_reader_is_linear_for_every_line_break(self) -> None:
+        d = self.case / "r9-scale"
         d.mkdir()
-        log = d / "gate.log"
-        log.write_bytes(b"\xff\xfe" + ("GATE x\r\n" + self.SEED_BUSY + "PROBE venue-quiet-probe-20261201T020304005Z bachelor samples=1/1/1 mean=1.0% state=QUIET\r\n").encode("utf-16-le"))
+        rec = "PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET"
+        n = 12000
+        for name, eol in (("lf", "\n"), ("cr", "\r"), ("crlf", "\r\n")):
+            for k in (1, 4):
+                (d / f"{name}-{k}.log").write_bytes(((rec + eol) * (n * k)).encode("utf-8"))
         q = lambda s: str(s).replace("'", "''")
-        script = (f"$m = Import-Module '{q(MODULE)}' -Force -DisableNameChecking -PassThru\n"
-                  f"$a = @(ConvertFrom-VenueGateLog -Path @('{q(log)}') -Venue bachelor | ForEach-Object {{ $_ }} | ForEach-Object {{ $_.state }})\n"
-                  "& $m { $script:GateLogScanMaxBytes = 16 }\n"
-                  f"$b = @(ConvertFrom-VenueGateLog -Path @('{q(log)}') -Venue bachelor | ForEach-Object {{ $_ }} | ForEach-Object {{ $_.state }})\n"
-                  "[ordered]@{ scan = $a; bound = $b; max = (& $m { $script:GateLogScanMaxBytes }) } | ConvertTo-Json -Compress\n")
-        f = self.case / "r8-bound.ps1"
+        script = (f"Import-Module '{q(MODULE)}' -Force -DisableNameChecking\n$out = [ordered]@{{}}\n"
+                  f"[void](ConvertFrom-VenueGateLog -Path @('{q(d / 'crlf-1.log')}') -Venue bachelor)\n"
+                  "foreach ($c in 'lf', 'cr', 'crlf') { foreach ($k in 1, 4) {\n"
+                  f"  $p = Join-Path '{q(d)}' \"$c-$k.log\"; $best = [double]::MaxValue; $cnt = -1\n"
+                  "  for ($t = 0; $t -lt 3; $t++) { $sw = [Diagnostics.Stopwatch]::StartNew(); $r = ConvertFrom-VenueGateLog -Path @($p) -Venue bachelor; $sw.Stop()\n"
+                  "    $best = [Math]::Min($best, $sw.Elapsed.TotalMilliseconds); $cnt = @($r).Count }\n"
+                  "  $out[\"$c-$k\"] = @($best, $cnt) } }\n"
+                  "$out | ConvertTo-Json -Compress\n")
+        f = self.case / "r9-scale.ps1"
         f.write_text(script, encoding="utf-8")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=540)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(got, {"scan": ["BUSY", "QUIET"], "bound": ["BUSY", "QUIET"], "max": 16})
+        for name in ("lf", "cr", "crlf"):
+            with self.subTest(breaks=name):
+                (t1, c1), (t4, c4) = got[f"{name}-1"], got[f"{name}-4"]
+                self.assertEqual((c1, c4), (1, 1), "one job id, counted once")
+                self.assertLessEqual(t4, 8 * max(t1, 1.0), f"{name}: n={n} took {t1:.0f} ms, 4n took {t4:.0f} ms: {got}")
 
     # r8 (opus key3 r7 H1, adversary-4ab2eff8.json A7): the caller census's pattern sees every spelling PowerShell binds to the two hard-cutoff parameters (the full names, a
     # splat key, a default-value entry, an unambiguous prefix), and still ignores the unrelated names around it

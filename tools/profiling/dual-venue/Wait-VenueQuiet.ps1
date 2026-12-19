@@ -278,9 +278,10 @@ function Write-Gate([string]$Line) {
 # and the -GateLog it passes is its own run output <RunDir>\gate.log (its output census, its name pin, created empty when absent), which only this script writes, Add-Content and
 # this appender alike, so it is UTF-8 from its first byte. r1-r3 read the file's mark to keep a UTF-16 log's encoding here; every form of that read (per line, once at startup,
 # waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log. A run dir
-# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing). r8 (sol r7 B1): the
-# quiet-rate history no longer loses them: its reader (VenueChain.psm1 Read-VenueGateLogProbeLines) finds each PROBE line in the encoding it was written in, so no read of
-# the file is added here or in the caller (the r8 first pass's caller-side mark read added a stale decision, an unbounded prefix read and a refusal: adversary-4ab2eff8).
+# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing). No read of the
+# file is added here or in the caller (the r8 first pass's caller-side mark read added a stale decision, an unbounded prefix read and a refusal: adversary-4ab2eff8). r9 (sol
+# r7 B1): the quiet-rate history (VenueChain.psm1 ConvertFrom-VenueGateLog) reads each log by its own mark, as on the base, and NAMES a log whose mark is not UTF-8 on stderr
+# (GATE_LOG_FOREIGN_ENCODING), so those UTF-8 lines are a typed gap in the history, never a silent one; it does not guess at them (r8's byte scan: adversary-42ec2264 A1-A5).
 $script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
