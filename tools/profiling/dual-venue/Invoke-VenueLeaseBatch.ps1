@@ -509,6 +509,20 @@ public static class VenueLeaseBatchFinalPath {
         if (h.IsInvalid) { int err = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(err); }
         return h;
     }
+    // r7 (pass 12 A3 = pass 13 A1): Resolve's query apart from its open, ONE GetFinalPathNameByHandleW per call: 0 and the path, or the buffer size the next call needs, so a
+    // guarded caller checks its read window before each query (the first, and a resize retry)
+    public static uint FinalPathOf(SafeFileHandle h, uint size, out string path) {
+        path = null;
+        StringBuilder sb = new StringBuilder((int)size);
+        uint n = GetFinalPathNameByHandleW(h, sb, size, 0);
+        if (n == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        if (n >= size) { return n + 1; }
+        string s = sb.ToString();
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.Ordinal)) { path = @"\\" + s.Substring(8); }
+        else if (s.StartsWith(@"\\?\", StringComparison.Ordinal)) { path = s.Substring(4); }
+        else { path = s; }
+        return 0;
+    }
     public static string IdentityOf(SafeFileHandle h, out uint links) {
         ByHandleFileInformation info;
         if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
@@ -583,7 +597,20 @@ public static class VenueLeaseBatchFinalPath {
 }
 '@
     }
-    [VenueLeaseBatchFinalPath]::Resolve([IO.Path]::GetFullPath($Path))
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A3 = pass 13 A1): the open and each final-path query are separate steps, and every query (the first and a resize
+    # retry) starts only inside the guard's read window (Test-GuardReadStart; a no-op with no guard budget, or where the function is not defined): an open that returned past
+    # the window started GetFinalPathNameByHandleW with no check between them
+    $fh = [VenueLeaseBatchFinalPath]::OpenForIdentity([IO.Path]::GetFullPath($Path))
+    try {
+        $fpSize = [uint32]1024
+        while ($true) {
+            if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the final path of $Path" }
+            $fp = $null
+            $fpNeed = [VenueLeaseBatchFinalPath]::FinalPathOf($fh, $fpSize, [ref]$fp)
+            if ($fpNeed -eq 0) { return $fp }
+            $fpSize = [uint32]$fpNeed
+        }
+    } finally { $fh.Dispose() }
 }
 
 function Get-FileIdentity([string]$Path) {

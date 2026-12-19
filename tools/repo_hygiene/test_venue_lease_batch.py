@@ -10622,6 +10622,32 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(len(line), 1, line)
         self.assertIn("$script:CopyZonesOff = $true; try { $hit = Get-InputOutputRefusal }", line[0])
 
+    def test_vcsse1_r7_p12_a3_p13_a1_timing_sweep_no_final_path_query_starts_past_the_window(self) -> None:
+        """TIMING_SWEEP (r7, pass 12 A3 = pass 13 A1, introduced major): Get-PhysicalPath's C# Resolve opened the path and then started GetFinalPathNameByHandleW (and a
+        resize retry) with no check between, so a copy-root open that returned past the census window still queried. The open and each query are now separate steps
+        (OpenForIdentity, FinalPathOf) with the window checked before every query. Swept: the open returns at elapsed 9.80..10.20 s (step 0.05) of a 10 s window: the
+        final path answers only before 10 s; with no guard budget it always answers (the same path as before)."""
+        if os.name != "nt":
+            return
+        tmp = tempfile.TemporaryDirectory(prefix="vcsse1-r7-p13a1-")
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name) / "sheets"
+        d.mkdir()
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Get-PhysicalPath', 'Test-GuardReadStart', 'Test-GuardAskRoom', 'Get-GuardUtcNow') { $fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($fd.Extent.Text)) }\n"
+                  f"$p = '{psq(d)}'; $script:guardBudget = $null; $free = Get-PhysicalPath $p\n"
+                  "$clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:el) }\n"
+                  "$script:guardBudget = [pscustomobject]@{ sec = 10.0; clock = $clock }; $script:guardReadEndSec = $null\n"
+                  "$rows = foreach ($q in 0..8) { $script:el = 9.80 + $q * 0.05; $r = try { 'PATH ' + (Get-PhysicalPath $p) } catch { 'THROW ' + $_.Exception.Message }; [pscustomobject]@{ at = 9.80 + $q * 0.05; res = $r } }\n"
+                  "@{ free = [string]$free; rows = @($rows) } | ConvertTo-Json -Compress -Depth 3\n")
+        got = self._pwsh_json(script)
+        self.assertTrue(str(got["free"]).lower().endswith("sheets"), got)
+        for row in got["rows"]:
+            if row["at"] < 10.0 - 1e-9:
+                self.assertEqual(row["res"], "PATH " + got["free"], row)
+            else:
+                self.assertTrue(row["res"].startswith("THROW GUARD_END"), row)
+
     def test_vcsse1_r6_p9_a5_every_judging_read_records_its_identity(self) -> None:
         """r6 (pass 9 A5 siblings :1804/:1828/:1860/:1970/:2008, DualVenueRunner.psm1:3031): every read whose bytes judge an input records the identity of the handle it read
         through, under the path as spelled: the shape check (Get-LegSpecRefusal, Get-ScalarLegShapeRefusal), the export budget read, the leg-id read, the plan read and the
