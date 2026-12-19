@@ -1925,14 +1925,20 @@ Add-Content "$PSScriptRoot/calls" $Id
                 finally:
                     os.close(fd)
 
-            # sol r57 Blocker 1 + luna r70 A1: mismatched or missing session ID between summary and gpuSummary must fail closed
-            for tag, g_payload in (
-                ('mismatch', dict(session=7, cpu_frames=0, gpu_preview_frames=0,
-                                  gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
-                                  gpu_texture_no_readback_frames=0)),
-                ('missing', dict(cpu_frames=0, gpu_preview_frames=3,
-                                 gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
-                                 gpu_texture_no_readback_frames=0)),
+            # sol r57 Blocker 1 + luna r70/r71 A1: mismatched or missing session ID across any candidate must fail closed
+            for tag, log_obj, top_gpu in (
+                ('mismatch', dict(summary=dict(session=8), gpuSummary=dict(
+                    session=7, cpu_frames=0, gpu_preview_frames=0,
+                    gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                    gpu_texture_no_readback_frames=0)), None),
+                ('missing', dict(summary=dict(session=8), gpuSummary=dict(
+                    cpu_frames=0, gpu_preview_frames=3,
+                    gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                    gpu_texture_no_readback_frames=0)), None),
+                ('top_unbound', dict(summary=dict()), dict(
+                    session=7, cpu_frames=0, gpu_preview_frames=3,
+                    gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                    gpu_texture_no_readback_frames=0)),
             ):
                 sm_dir = root / f'session_{tag}'
                 sm_dir.mkdir()
@@ -1940,11 +1946,15 @@ Add-Content "$PSScriptRoot/calls" $Id
                 (sm_dir / 'preview-1-warm.modules.json').write_text(json.dumps(dict(
                     observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(sm_dir / 'binding.json'),
                     host='ultra-magnus', attempt=1, scale=1, mode='warm', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
-                (sm_dir / 'preview-1-warm.receipt.json').write_text(json.dumps(dict(
+                rec = dict(
                     process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
                     inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
-                    log=dict(summary=dict(session=8), gpuSummary=g_payload),
-                    validation=dict(ok=True, scale=1, presentedFrames=3))), encoding='utf-8')
+                    log=log_obj,
+                    validation=dict(ok=True, scale=1, presentedFrames=3),
+                )
+                if top_gpu is not None:
+                    rec['gpu_summary'] = top_gpu
+                (sm_dir / 'preview-1-warm.receipt.json').write_text(json.dumps(rec), encoding='utf-8')
                 sm_row = dict(scale=1, mode='warm', actual_scale=1, frames=3, cuda_frames=3,
                               display_width=1920, display_height=1080, readbacks=0, trace=['a'])
                 with self.assertRaisesRegex(ValueError, 'preview gpu_summary session mismatch'):
