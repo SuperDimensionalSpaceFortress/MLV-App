@@ -9202,6 +9202,53 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got["guardCode"], "SHARE_UNREACHABLE", got)
         self.assertLess(got["guardSec"], 2.0, f"a no-claim guard whose deadline had passed still waited: {got}")
 
+    def test_open_introduced_r1_pass21_a1_a3_an_end_reached_stays_reached_and_a_late_guard_keeps_its_share_state(self) -> None:
+        # r1 pass 21 (adversary-8b56285d.json A1, blocker introduced by r1's A4 sibling fix): the retry request's end-reached exit now marks a worker that had ended as ended, and
+        # the gave-up judgement then read only the answer sample, so a wall clock rolled back between the cutoff read and that sample took the grant. Here the worker grants while
+        # the caller is inside its own wall-clock read, that read alone sees the end passed (+1 h), and every later read is back (the rollback): the grant is never used.
+        # A3 (introduced by r1's A4 fix): a guard worker that settled late with a hit of its own whose location is unknown (a nested read it gave up on) or a hit that turns
+        # the write suppression on (an alias) lost that state: the late branch must keep locationUnknown / readAbandoned, and return a suppressing hit as it is.
+        stub = Path(tempfile.mkdtemp(prefix="pass21-", dir=self.case))
+        handshake = ("$env:MLV_T_ARMED = '1'; $w = [Diagnostics.Stopwatch]::StartNew(); while ($env:MLV_T_INSEAM -cne '1' -and $w.ElapsedMilliseconds -lt 5000) { [Threading.Thread]::Sleep(5) }; $env:MLV_T_STEP = '1'\n")
+        (stub / "VenueChain.psm1").write_text(
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + psq(stub) + "\\released.log', \"$Nonce`n\"); 'RELEASED' }\n"
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir)\n" + handshake +
+            "[pscustomobject]@{ granted = $true; state = 'TAKEN'; broken = @(); claim = [pscustomobject]@{ nonce = 'grant1' }; why = '' } }\n", encoding="utf-8")
+        (stub / "guard-worker.ps1").write_text(
+            "param($A)\n$A.vars.guardProgress.locationsDone = $true\n[Threading.Thread]::Sleep(100); $env:MLV_T_STEP = '1'\n"
+            "if ($env:MLV_T_MODE -ceq 'nested') { [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'content'; item = 1; code = 'SHARE_UNREACHABLE'; locationUnknown = $true; noAnswer = $true; readAbandoned = $true; why = 'a nested read given up on' }; abandoned = 1 } }\n"
+            "else { [pscustomobject]@{ hit = [pscustomobject]@{ kind = 'runDir'; item = 1; code = 'INPUT_IS_OUTPUT'; locationUnknown = $false; why = 'an input is the run directory' }; abandoned = 0 } }\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($n in 'New-GuardBudget', 'Invoke-InputGuard', 'Get-GuardTimingText', 'Invoke-ClaimRetryRelease', 'Invoke-ClaimRetryRequest', 'Get-ClaimReleaseWording', 'Test-AliasHit', 'Test-SuppressingHit') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "$script:ClaimRetryRequestReserveSec = 5\n"
+                  f"$script:GuardReadMinSec = 2; $script:GuardWorkerFunctions = @(); $script:GuardWorker = [scriptblock]::Create([IO.File]::ReadAllText('{psq(stub)}\\guard-worker.ps1')); $script:claimWait = $null; $script:guardDelaySeam = $null\n"
+                  f"Import-Module (Join-Path '{psq(RUNNER.parent)}' 'VenueChain.psm1') -Force -DisableNameChecking; $here = '{psq(stub)}'; $legPlanMode = $false; $Venue = 'bachelor'; $ClaimDir = 'c'\n"
+                  "$global:cutReads = 0\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = {\n"
+                  "  if ($env:MLV_T_ARMED -ceq '1' -and $env:MLV_T_STEP -cne '1') { $env:MLV_T_INSEAM = '1'; $w = [Diagnostics.Stopwatch]::StartNew(); while ($env:MLV_T_STEP -cne '1' -and $w.ElapsedMilliseconds -lt 5000) { [Threading.Thread]::Sleep(5) }; [Threading.Thread]::Sleep(400); $global:cutReads++; return [DateTime]::UtcNow.AddSeconds(3600) }\n"
+                  "  if ($env:MLV_T_MODE -cne 'rollback' -and $env:MLV_T_STEP -ceq '1') { return [DateTime]::UtcNow.AddSeconds(3600) }\n"
+                  "  [DateTime]::UtcNow } }\n"
+                  "$out = [ordered]@{}\n"
+                  "$env:MLV_T_MODE = 'rollback'; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''; $script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                  "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(30)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }\n"
+                  f"$out.request = [ordered]@{{ granted = [bool]$r.granted; state = [string]$r.state; cutReads = $global:cutReads; released = @(if (Test-Path '{psq(stub)}\\released.log') {{ [IO.File]::ReadAllLines('{psq(stub)}\\released.log') }}) }}\n"
+                  "foreach ($m in 'nested', 'alias') { $env:MLV_T_MODE = $m; $env:MLV_T_STEP = ''; $env:MLV_T_ARMED = ''; $env:MLV_T_INSEAM = ''\n"
+                  "  $before = & (Get-Module VenueChain) { $script:VenueAbandonedReads }\n"
+                  "  $script:guardBudget = New-GuardBudget 10 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget | Add-Member -NotePropertyName endUtc -NotePropertyValue ([DateTime]::UtcNow.AddSeconds(10)) -Force\n"
+                  "  $h = Invoke-InputGuard\n"
+                  "  $out[$m] = [ordered]@{ kind = [string]$h.kind; code = [string]$h.code; unknown = [bool]$h.locationUnknown; readAbandoned = [bool]$(if ($null -ne $h.PSObject.Properties['readAbandoned']) { $h.readAbandoned }); abandoned = (& (Get-Module VenueChain) { $script:VenueAbandonedReads }) - $before } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject $out)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        got = self._run_ps_json(script, timeout=120)
+        req = got["request"]
+        self.assertEqual(req["cutReads"], 1, f"the harness did not place the one cutoff read inside the caller's wait: {got}")
+        self.assertFalse(req["granted"], f"a grant was used after the caller had read its end passed (a rolled-back answer sample took it): {got}")
+        self.assertEqual(req["state"], "REQUEST_LATE_GRANT", got)
+        self.assertEqual(req["released"], ["grant1"], f"the grant given up on was not released: {got}")
+        self.assertEqual((got["nested"]["kind"], got["nested"]["unknown"], got["nested"]["readAbandoned"], got["nested"]["abandoned"]), ("content", True, True, 1),
+                         f"a late guard dropped its own nested unknown location / read given up on: {got}")
+        self.assertEqual((got["alias"]["kind"], got["alias"]["code"]), ("runDir", "INPUT_IS_OUTPUT"), f"a late guard dropped the suppressing hit it returned: {got}")
+
     def test_open_introduced_r1_a4_a_settled_worker_observed_late_is_never_typed_or_counted_as_abandoned_sweep(self) -> None:
         # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (adversary-56480148.json A4, introduced major, and its siblings :943/:955 and :1100/:1105): a worker whose reads had ENDED
         # (its handle signalled, or it was complete when the caller's next read found the end passed) was counted as a live abandoned worker, and the guard typed it as a read
@@ -13441,6 +13488,29 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
                 wrong.append(("a root created after the cutoff passed during the start's preparation", row))
         self.assertEqual(wrong, [], f"points={got}")
 
+    def test_open_introduced_r1_pass21_a9_a_resume_check_that_refuses_beside_a_stray_line_creates_no_root(self) -> None:
+        # r1 pass 21 (adversary-8b56285d.json A9): Start-DvGitInJob read -BeforeResume as [bool](& $BeforeResume), and a refusal printed beside a stray output line
+        # ({ 'diagnostic'; $false }) is a two-element array, [bool] $true: the root was created and resumed. Only exactly one boolean $true is "go" now (Test-DvGateOpen).
+        # The real native start, a job of its own, a cmd root: the refusal creates nothing (DV_GIT_CREATE_REFUSED); the control ({ $true }) starts it.
+        script = (
+            f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n" + self.WARM +
+            "$dvr = & (Get-Module VenueChain) { $script:VenueDvRunner }\n"
+            "if ($null -eq $dvr) { throw 'the warm-up holds no DualVenueRunner module' }\n"
+            "$out = foreach ($case in @(@('stray-false', { 'diagnostic'; $false }), @('true', { $true }))) {\n"
+            "  $f = & $dvr { param($gate) $n = Get-DvJobNative; $job = $n::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero); $created = 0; $script:DvStartGate = { $global:createdRoots++ }; $global:createdRoots = 0\n"
+            "    $psi = [Diagnostics.ProcessStartInfo]::new($env:ComSpec); [void]$psi.ArgumentList.Add('/d'); [void]$psi.ArgumentList.Add('/c'); [void]$psi.ArgumentList.Add('exit 0')\n"
+            "    try { $s = Start-DvGitInJob -Native $n -Job $job -Psi $psi -BeforeResume $gate -CleanupWaitMs 2000\n"
+            "      $r = [ordered]@{ failure = $(if ($null -eq $s) { 'NULL' } elseif ($null -ne $s.Failure) { [string]$s.Failure } else { '' }); created = $global:createdRoots }\n"
+            "      if ($null -ne $s -and $null -eq $s.Failure) { [void]$s.Process.WaitForExit(5000); [void]$n::CloseHandle($s.Handle) }; $r }\n"
+            "    finally { $script:DvStartGate = $null; [void]$n::CloseHandle($job) } } $case[1]\n"
+            "  [ordered]@{ case = $case[0]; failure = $f.failure; created = $f.created } }\n"
+            "ConvertTo-Json -Compress -InputObject @($out)\n")
+        p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        got = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(got[0], {"case": "stray-false", "failure": "DV_GIT_CREATE_REFUSED", "created": 0}, f"a refusal beside a stray line was read as go: {got}")
+        self.assertEqual(got[1], {"case": "true", "failure": "", "created": 1}, f"the control did not start the root: {got}")
+
     def test_open_introduced_r1_carried_96dd23d2_a7_a_stalled_final_utc_lookup_never_carries_an_answer_past_a_stopwatch_end_sweep(self) -> None:
         # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 96dd23d2-A7 = 3e8539b4-A6, VenueChain.psm1 Invoke-VenueBoundedRead, and its sibling Read-VenueFileBytesBounded's
         # post-read look): the stopwatch ends were judged BEFORE the last wall-clock lookup, so a lookup that stalled carried an answer seen inside them past them, and it was acted on.
@@ -13475,6 +13545,14 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             if row["answered"] != want:
                 wrong.append(("an answer judged on a stopwatch read taken before a stalled wall-clock lookup" if row["answered"] else "an answer inside every end was refused", row))
         self.assertEqual(wrong, [], f"points={got}")
+        # r1 pass 21 (adversary-8b56285d.json A7, the same class in the native reader's Bound): Over() and LeftMs() look the wall clock up BEFORE the stopwatch read (structural:
+        # DateTime.UtcNow has no seam inside the compiled type)
+        native = re.sub(r"//[^\n]*", "", (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8"))
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        left_ms = bound[bound.index("public int LeftMs() {"):bound.index("const int WaitSliceMs")]
+        self.assertLess(left_ms.index("DateTime.UtcNow"), left_ms.index("sw.ElapsedMilliseconds"), f"LeftMs reads the stopwatch before the wall clock: {left_ms}")
+        over = bound[bound.index("public bool Over() {"):bound.index("public void Check(")]
+        self.assertLess(over.index("Past(notAfter)"), over.index("sw.ElapsedMilliseconds"), f"Over reads the stopwatch before the wall clock: {over}")
 
     def test_open_introduced_r1_carried_162134d2_a3_b78c2e02_a7_no_claim_write_after_the_workers_cutoff_sweep(self) -> None:
         # VENUE-LEASE-BATCH-DEADLINE-OPEN-INTRODUCED-1 r1 (carried 162134d2-A3: the retry request's worker read its gate open, was descheduled past its ends or given up, and
@@ -13489,7 +13567,7 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking\n"
             f"$dir = '{psq(claims)}'; $path = Join-Path $dir 'bachelor.claim.json'\n"
             "$dead = [ordered]@{ schema = (& (Get-Module VenueChain) { $script:ClaimSchema }); venue = 'bachelor'; ownerPid = 999999; ownerCreatedUtc = '2020-01-01T00:00:00.0000000Z'; host = $env:COMPUTERNAME; runDir = 'x'; purpose = 'p'; claimedUtc = '2020-01-01T00:00:00.0000000Z'; expiresUtc = '2020-01-01T01:00:00.0000000Z'; nonce = 'deadnonce' }\n"
-            "$rows = foreach ($k in 0, 1, 2, 99) {\n"
+            "$rows = foreach ($k in 0, 1, 2, 3, 4, 99) {\n"
             "  if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }\n"
             "  [IO.File]::WriteAllText($path, (($dead | ConvertTo-Json -Compress) + \"`n\"))\n"
             "  $global:reads = 0; $global:k = $k; $gate = { $global:reads++; $global:reads -le $global:k }\n"
@@ -13504,21 +13582,37 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
             "  [ordered]@{ kind = 'release'; k = $k; granted = $false; state = $a; fileNonce = $(if (Test-Path -LiteralPath $path) { 'present' } else { '' }) } }\n"
             f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
             "$w = @{}; foreach ($n in 'ClaimRetryRequestWorker', 'ClaimRetryReleaseWorker') { $w[$n] = [string]@($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq ('$script:' + $n) })[0].Right.Extent.Text }\n"
-            "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @(@($rows) + @($rel)); requestGated = $w['ClaimRetryRequestWorker'].Contains('Request-VenueClaim @rq -BeforeWrite $gateOpen'); releaseGated = $w['ClaimRetryReleaseWorker'].Contains('-BeforeDelete $gateOpen') }))\n")
+            # r1 pass 21 (adversary-8b56285d.json A4): a gate closed at once changes nothing in a claim folder that does not exist yet (the folder itself is not created)
+            f"$fresh = '{psq(self.tmp / 'fresh-claims')}'\n"
+            "$a4 = try { Request-VenueClaim -Venue bachelor -RunDir 'r' -Purpose 'p' -TtlSec 60 -ClaimDir $fresh -BeforeWrite { $false } } catch { [pscustomobject]@{ state = 'THREW ' + $_.Exception.Message } }\n"
+            # r1 pass 21 (adversary-8b56285d.json A9): a refusal beside a stray output line is a refusal (both gates), on a free folder and on our own claim
+            "if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }\n"
+            "$a9req = try { Request-VenueClaim -Venue bachelor -RunDir 'r' -Purpose 'p' -TtlSec 60 -ClaimDir $dir -BeforeWrite { 'diagnostic'; $false } } catch { [pscustomobject]@{ granted = $false; state = 'THREW ' + $_.Exception.Message } }\n"
+            "$a9reqFile = Test-Path -LiteralPath $path\n"
+            "$mine = Request-VenueClaim -Venue bachelor -RunDir 'r' -Purpose 'p' -TtlSec 60 -ClaimDir $dir\n"
+            "$a9rel = try { [string](Release-VenueClaim -Venue bachelor -Nonce $mine.claim.nonce -ClaimDir $dir -BeforeDelete { 'diagnostic'; $false }) } catch { 'THREW ' + $_.Exception.Message }\n"
+            "$a9relFile = Test-Path -LiteralPath $path\n"
+            "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @(@($rows) + @($rel)); requestGated = $w['ClaimRetryRequestWorker'].Contains('Request-VenueClaim @rq -BeforeWrite $gateOpen'); releaseGated = $w['ClaimRetryReleaseWorker'].Contains('-BeforeDelete $gateOpen')\n"
+            "  a4 = [ordered]@{ state = [string]$a4.state; folderMade = (Test-Path -LiteralPath $fresh) }; a9 = [ordered]@{ reqGranted = [bool]$a9req.granted; reqState = [string]$a9req.state; reqFile = $a9reqFile; rel = $a9rel; relFile = $a9relFile } }))\n")
         p = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = json.loads(p.stdout.strip().splitlines()[-1])
-        # the attempt's gate reads: #1 before the first CreateNew (which fails: the stale claim is there), #2 before the stale claim's removal, #3 before the second CreateNew
-        want = {("request", 0): (False, "NOT_STARTED", "deadnonce"), ("request", 1): (False, "NOT_STARTED", "deadnonce"), ("request", 2): (False, "NOT_STARTED", ""),
+        # the request's gate reads (r1 pass 21 A4 added the first two): #1 at Request-VenueClaim's entry, #2 before the claim folder is created, #3 before the first CreateNew
+        # (which fails: the stale claim is there), #4 before the stale claim's removal, #5 before the second CreateNew
+        want = {("request", 0): (False, "NOT_STARTED", "deadnonce"), ("request", 1): (False, "NOT_STARTED", "deadnonce"), ("request", 2): (False, "NOT_STARTED", "deadnonce"),
+                ("request", 3): (False, "NOT_STARTED", "deadnonce"), ("request", 4): (False, "NOT_STARTED", ""),
                 ("release", 0): (False, "NOT_STARTED", "present"), ("release", 99): (False, "RELEASED", "")}
         wrong = []
         for row in got["rows"]:
             key = (row["kind"], row["k"])
             if key in want and (row["granted"], row["state"], row["fileNonce"]) != want[key]:
                 wrong.append(("a claim-folder write ran after the worker's cutoff, or the answer is not the typed NOT_STARTED", row))
-            if row["kind"] == "request" and row["k"] >= 3 and (row["granted"], row["state"]) != (True, "TAKEN"):
+            if row["kind"] == "request" and row["k"] >= 5 and (row["granted"], row["state"]) != (True, "TAKEN"):
                 wrong.append(("a request with its gate open did not take the claim", row))
         self.assertEqual(wrong, [], got)
+        self.assertEqual(got["a4"], {"state": "NOT_STARTED", "folderMade": False}, f"a closed gate still created the claim folder (adversary-8b56285d.json A4): {got}")
+        self.assertEqual(got["a9"], {"reqGranted": False, "reqState": "NOT_STARTED", "reqFile": False, "rel": "NOT_STARTED", "relFile": True},
+                         f"a gate that refused beside a stray output line was read as approval (adversary-8b56285d.json A9): {got}")
         self.assertTrue(got["requestGated"], f"the retry request's worker does not hand its gate to Request-VenueClaim: {got}")
         self.assertTrue(got["releaseGated"], f"the retry release's worker does not hand its gate to Release-VenueClaim: {got}")
 
@@ -13530,7 +13624,10 @@ class BoundedProcessKillConfirmedTests(unittest.TestCase):
         script = (
             f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(DV / 'Invoke-VenueChain.ps1')}', [ref]$null, [ref]$null)\n"
             "$calls = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.CommandAst] -and $x.GetCommandName() -ceq 'Invoke-VenueBoundedProcess' }, $true))\n"
-            "$assigned = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -match '^\\$(\\w+)\\[''EndUtc''\\]$' -and $x.Right.Extent.Text -ceq '$deadline' }, $true) | ForEach-Object { [regex]::Match($_.Left.Extent.Text, '^\\$(\\w+)').Groups[1].Value })\n"
+            # r1 pass 21 (adversary-8b56285d.json A5): and the assignment is unconditional on the offline cap seam (-TestSupplementaryCapSec is accepted on any run): an
+            # assignment under an if whose condition names it does not count
+            "$assigned = @($ast.FindAll({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -match '^\\$(\\w+)\\[''EndUtc''\\]$' -and $x.Right.Extent.Text -ceq '$deadline' }, $true) | Where-Object {\n"
+            "  $p = $_.Parent; $seamed = $false; while ($null -ne $p) { if ($p -is [System.Management.Automation.Language.IfStatementAst] -and @($p.Clauses | Where-Object { $_.Item1.Extent.Text -match 'TestSupplementaryCapSec' }).Count -gt 0) { $seamed = $true }; $p = $p.Parent }; -not $seamed } | ForEach-Object { [regex]::Match($_.Left.Extent.Text, '^\\$(\\w+)').Groups[1].Value })\n"
             "$rows = foreach ($c in $calls) { $direct = @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -ceq 'EndUtc' }).Count -gt 0\n"
             "  $splat = @($c.CommandElements | Where-Object { $_ -is [System.Management.Automation.Language.VariableExpressionAst] -and $_.Splatted -and $assigned -ccontains $_.VariablePath.UserPath }).Count -gt 0\n"
             "  [ordered]@{ line = $c.Extent.StartLineNumber; endUtc = ($direct -or $splat) } }\n"
