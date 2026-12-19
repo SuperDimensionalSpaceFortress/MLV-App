@@ -10200,6 +10200,73 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             if r["cuts"]:
                 self.assertLessEqual(r["endOnClock"] - r["now"], 0.0, f"the sample published a cutoff and still left room: {r}")
 
+    # r8 pass 17 (adversary-bc5acaca.json A4): the three worker gates read the caller's flag (abandoned / flags.cancel) FIRST, then the wall clock and the stopwatch, so a cutoff
+    # the caller published while the gate read its clocks (with a UTC rollback before the clock reads) was a stale false and the worker started its I/O. Each worker is run
+    # in memory with a stopwatch whose read publishes the caller's cutoff (as the caller does between the gate's flag read and its clock read); the worker must start nothing.
+    def test_deadline_sliced_wait_r8p17_a4_each_worker_gate_reads_the_callers_flag_after_its_clocks(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r8p17-a4-", dir=self.case))
+        log = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text(
+            "$script:VenueAbandonedReads = 0\n"
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [IO.File]::AppendAllText('" + log + "', \"request`n\"); [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'n' }; state = 'TAKEN' } }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + log + "', \"release:$Nonce`n\"); 'RELEASED' }\n", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -clike '$script:ClaimRetry*Worker' -or $a.Left.Extent.Text -ceq '$script:GuardWorker')) { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  f"$mod = '{psq(stub)}\\VenueChain.psm1'\n"
+                  "function global:Get-InputOutputRefusal { [IO.File]::AppendAllText('" + log + "', \"reads`n\"); $null }\n"
+                  "$global:S = [hashtable]::Synchronized(@{ lock = [object]::new(); decided = $false; abandoned = $false; late = $false; pastEnd = $false; result = $null; error = $null; release = $null })\n"
+                  "$global:F = [hashtable]::Synchronized(@{ cancel = $false; late = $false }); $global:G = [hashtable]::Synchronized(@{ cancel = $false; late = $false })\n"
+                  # the caller publishes its cutoff the moment the gate reads the stopwatch (after the gate's flag read on 96dd23d2's order); the stopwatch itself reads 0
+                  "$fc = [pscustomobject]@{}; $fc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [Threading.Monitor]::Enter($global:S.lock); try { if (-not $global:S.decided) { $global:S.abandoned = $true } } finally { [Threading.Monitor]::Exit($global:S.lock) }; $global:F.cancel = $true; $global:G.cancel = $true; [TimeSpan]::Zero }\n"
+                  "$end = [DateTime]::UtcNow.AddSeconds(60)\n"
+                  "$rq = & $script:ClaimRetryRequestWorker @{ chainModule = $mod; request = @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }; lateAfterUtc = $end; state = $global:S; endUtcTicks = $end.Ticks; clock = $fc; clockEndSec = 100.0; answerEndUtcTicks = $end.Ticks; answerEndSec = 100.0 }\n"
+                  "$rl = & $script:ClaimRetryReleaseWorker @{ chainModule = $mod; venue = 'bachelor'; nonce = 'rel-n'; claimDir = 'c'; endUtcTicks = $end.Ticks; clock = $fc; clockEndSec = 100.0; flags = $global:F }\n"
+                  "$gd = & $script:GuardWorker @{ chainModule = $mod; runnerModule = ''; preflightModule = ''; vars = @{}; endUtcTicks = $end.Ticks; clock = $fc; clockEndSec = 100.0; flags = $global:G }\n"
+                  f"[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{{ release = [string]@($rl)[-1]; requestState = $(if ($global:S.result) {{ [string]$global:S.result.state }} else {{ '' }}); io = @(if (Test-Path '{log}') {{ [IO.File]::ReadAllLines('{log}') }}) }})); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script)
+        self.assertEqual(d["io"], [], f"a worker gate read the caller's flag before its clocks and started I/O after the caller published its cutoff: {d}")
+        self.assertEqual((d["release"], d["requestState"]), ("NOT_STARTED", "REQUEST_NO_ROOM"), d)
+
+    # r8 pass 17 (adversary-bc5acaca.json A5): a spec read whose task SETTLED (finished) before a suspended caller's post-wait check answers TIMEOUT with the read launched; it
+    # was typed as a read given up on (SHARE_UNREACHABLE, readAbandoned, location unknown) though nothing was left running. The reader now says it settled: an answer after the
+    # end (the typed no-room refusal; skipped by the scalar form at the open guard). A launched read still running at the give-up stays a read given up on (the control).
+    def test_deadline_sliced_wait_r8p17_a5_a_spec_read_that_settled_after_its_end_is_a_late_answer_not_abandoned(self) -> None:
+        body = ("function Get-LegSpecRefusal { param($Path, $Backend, $BoundSec) Add-Read $BoundSec; 'SPEC_READ_TIMEOUT', 'x', '', $(if ($global:settled) { 'SETTLED' } else { '' }) }\n"
+                "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) Add-Read $BoundSec; [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = $null; launched = $true; settled = [bool]$global:settled } }\n"
+                "$rows = foreach ($st in @($true, $false)) { foreach ($rs in @(@('spec-plan', 'claim'), @('spec-scalar', 'claim'), @('spec-scalar', 'open'))) { $global:settled = $st\n"
+                "    $o = Invoke-Row $rs[0] 10.0 1000.0 0.0 0.0 $false $rs[1]; $o | Add-Member -NotePropertyName seam -NotePropertyValue $rs[1]; $o | Add-Member -NotePropertyName settled -NotePropertyValue $st; $o } }\n")
+        d = self._r6_guard_clock_script(body)
+        self.assertEqual(len(d["rows"]), 6, d)
+        for r in d["rows"]:
+            if not r["settled"]:
+                self.assertEqual(r["code"], "SHARE_UNREACHABLE", f"a launched read still running at the give-up is a read given up on (the control): {r}")
+            elif r["route"] == "spec-scalar" and r["seam"] == "open":
+                self.assertEqual(r["code"], "", f"the scalar form at the open guard did not skip a read that settled after its end: {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a spec read that settled after its end was typed as a read given up on: {r}")
+
+    # r8 pass 17 (adversary-bc5acaca.json A2): Invoke-VenueBoundedProcess -EndUtc. The lead wait reads -EndUtc passed (ONE wall-clock read an hour ahead), then the wall clock
+    # is rolled back, and the child exits 0 about 2.5 s in: on bc5acaca the final wait and its late check read the rolled-back clock and took the exit. A cutoff any read saw
+    # is final now: timedOut. A3: the launch gate read the stopwatch (990 ms of a 1 s allowance) BEFORE the wall-clock lookup, which stalled to 1200 ms; the child was started
+    # past -TimeoutSec. The lookup comes first now, and the stopwatch read after it refuses the start. VenueChain's own seams drive both (no real stall). ~8 s.
+    def test_deadline_sliced_wait_r8p17_a2_a3_the_bounded_process_keeps_a_seen_utc_cutoff_and_reads_the_stopwatch_after_the_lookup(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r8p17-a2-", dir=self.case))
+        mark = psq(stub) + "\\child.started"
+        script = ("Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  f"$env:MLV_TEST_MARK = '{mark}'; $global:stepped = $false\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if (-not $global:stepped -and [IO.File]::Exists($env:MLV_TEST_MARK)) { $global:stepped = $true; return [DateTime]::UtcNow.AddSeconds(3600) }; [DateTime]::UtcNow } }\n"
+                  f"$a2 = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', \"[IO.File]::WriteAllText('{mark}', 'x'); Start-Sleep -Milliseconds 2500; exit 0\") -TimeoutSec 12 -CleanupWaitMs 1500 -EndUtc ([DateTime]::UtcNow.AddSeconds(12))\n"
+                  "& (Get-Module VenueChain) { function script:New-VenueBoundedClock { $c = [pscustomobject]@{}; $c | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:fakeMs * 1e4)) }; $c } }\n"
+                  "$global:fakeMs = 990.0\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:fakeMs = 1200.0; [DateTime]::UtcNow } }\n"
+                  "$a3 = Invoke-VenueBoundedProcess -FilePath ([Environment]::ProcessPath) -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSec 1 -CleanupWaitMs 1500 -EndUtc ([DateTime]::UtcNow.AddSeconds(60))\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ stepped = $global:stepped; a2TimedOut = [bool]$a2.timedOut; a2Exit = $a2.exit; a3Started = $a3.started; a3TimedOut = [bool]$a3.timedOut })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        d = self._run_ps_json(script, timeout=120)
+        self.assertTrue(d["stepped"], f"the child never started, so the wall-clock step was not read: {d}")
+        self.assertTrue(d["a2TimedOut"], f"an exit was taken after a read saw -EndUtc passed (a wall clock rolled back after it): {d}")
+        self.assertIsNot(d["a3Started"], True, f"a child was started after the wall-clock lookup stalled past -TimeoutSec (the stopwatch was read before the lookup): {d}")
+        self.assertTrue(d["a3TimedOut"], d)
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
