@@ -6335,7 +6335,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual((res["exitCode"], res["stopReason"], res["ran"], res["counted"], res["notRun"]), (0, None, 4, 4, 0))
         self.assertEqual(res["logWriteFailures"], 1)
         self.assertEqual(res["legs"][0]["quietVerdict"], "QUIET", res["legs"][0])
-        self.assertRegex(r.stdout, r"(?m)^\S+ QUIET_OUT_UNWRITABLE path=\S*quiet-01-fx-a-cpu-A-b01-a1\.out\.txt ", "the diagnostic reaches stdout")
+        # adversary-5d9357dc.json A6: the path may hold spaces (a temp dir such as `Review Cache!`), so it is matched up to the file name, not as one \S+ token
+        self.assertRegex(r.stdout, r"(?m)^\S+ QUIET_OUT_UNWRITABLE path=[^\r\n]*quiet-01-fx-a-cpu-A-b01-a1\.out\.txt reason=", "the diagnostic reaches stdout")
 
     def _tlb_stalled_past_deadline(self, line_like: str, *extra: str, **env: str) -> tuple[subprocess.CompletedProcess, float]:
         """A one-batch run whose `line_like` append stalls until 1 s past -DeadlineUtc and then fails; returns (result, seconds from the deadline to the process end)."""
