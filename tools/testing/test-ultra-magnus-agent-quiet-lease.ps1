@@ -6647,6 +6647,12 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 if (-not $Ok) { $r4Tally[$c].failures++; if (-not $r4Tally[$c].sample) { $r4Tally[$c].sample = $Line } }
             }
         }
+        # r4 (adversary r4 A6, introduced minor): every row used to exit AT or after the bound check k, so a waiter that honoured a successful poll
+        # only once the elapsed ticks also reached the bound (a 1 s exit collected at 5 s) passed all three matrices. Two exit kinds join them
+        # whenever the bound check is not the first: 'first' (the call exits during the first poll) and 'before-bound' (during poll k - 1).
+        # (Named r4*, not ws*: $wsRun sets $script:WsExitAt, which a $wsExitAt here would be overwritten by.)
+        $r4ExitKinds = { param([int]$K) $kinds = @('never', 'at-bound', 'after-bound'); if ($K -ge 2) { $kinds += 'first' }; if ($K -ge 3) { $kinds += 'before-bound' }; $kinds }
+        $r4ExitCheck = { param([string]$Kind, [int]$K, [int]$Guard) switch ($Kind) { 'never' { $K + $Guard } 'first' { 1 } 'before-bound' { $K - 1 } 'at-bound' { $K } default { $K + 1 } } }
         $wsClocks = @(@(10000000000, $wsF), @(327679999997, $wsF), @(2000000000000000, $wsF), @(4000000000000000000, $wsF),
             @(10000000000, 1000000000), @(327679999997, 3579545), @(2000000000000000, 1000))
         foreach ($wsClock in $wsClocks) { $wsOrigin = [long]$wsClock[0]; $wsFreq = [long]$wsClock[1]
@@ -6655,12 +6661,13 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $pollT = [long][Math]::Round($poll * $wsFreq); $hbT = [long][Math]::Round($hb * $wsFreq); $boundT = [long]$T * $wsFreq
             $k = 0; $el = [long]0
             while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
-            foreach ($step in @(-3600.0, -61.0, 0.0, 61.0, 3600.0)) { foreach ($stepAt in @(@(1, [Math]::Max(1, $k - 1), $k) | Select-Object -Unique)) { foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
-                $exitAt = switch ($exitKind) { 'never' { $k + 100 } 'at-bound' { $k } default { $k + 1 } }   # never: a hang guard, k+100 checks
+            foreach ($step in @(-3600.0, -61.0, 0.0, 61.0, 3600.0)) { foreach ($stepAt in @(@(1, [Math]::Max(1, $k - 1), $k) | Select-Object -Unique)) { foreach ($exitKind in & $r4ExitKinds $k) {
+                $exitAt = & $r4ExitCheck $exitKind $k 100   # never: a hang guard, k+100 checks
                 $o = & $wsRun $T $poll $hb $step $stepAt $exitAt 0 $wsOrigin $wsFreq
                 $wsPoints++
-                $collected = $exitKind -ceq 'at-bound'
-                $wantPolls = $k; $wantBeats = $k - 1
+                # r4 (adversary r4 A6): a call that exits at or BEFORE check k is collected at its own exit check (exit-1 heartbeats, no Kill).
+                $collected = $exitAt -le $k
+                $wantPolls = [Math]::Min($exitAt, $k); $wantBeats = $wantPolls - 1
                 $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wantPolls -and $o.beats -eq $wantBeats -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
                 if ($ok -and $collected) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
                 elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
@@ -6699,17 +6706,18 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             foreach ($wlP in @($wlShapes | Select-Object -Unique)) {
                 $k = 0; $el = [long]0
                 while ($true) { $k++; $el += $wlP; if ($el -ge $wlB) { break } }
-                foreach ($step in @(-3600.0, 3600.0)) { foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
-                    $exitAt = switch ($exitKind) { 'never' { $k + 3 } 'at-bound' { $k } default { $k + 1 } }
+                foreach ($step in @(-3600.0, 3600.0)) { foreach ($exitKind in & $r4ExitKinds $k) {
+                    $exitAt = & $r4ExitCheck $exitKind $k 3
                     $o = & $wsRun $T ($wlP / [double]$wlFreq) 0.0 $step $k $exitAt 0 $wlOrigin $wlFreq $false $wlP 0
                     $wlPoints++
-                    $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $k -and $o.beats -eq ($k - 1) -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
-                    if ($ok -and $exitKind -ceq 'at-bound') { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
+                    $wlWant = [Math]::Min($exitAt, $k)   # r4 A6: an exit at or before k is collected at its own check
+                    $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $wlWant -and $o.beats -eq ($wlWant - 1) -and @($o.pollArgs | Where-Object { $_ -ne 1000 }).Count -eq 0)
+                    if ($ok -and $exitAt -le $k) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.r.stdout -ceq 'ok' -and $o.kills -eq 0) }
                     elseif ($ok) { $ok = ($o.r.done -eq $false -and $null -eq $o.r.rc -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
                     $line = "tick-exact origin=$wlOrigin freq=$wlFreq T=$T pollTicks=$wlP B=$wlB step=$step exit=$exitKind k=$k -> polls=$($o.polls) beats=$($o.beats) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) why=[$(if ($null -ne $o.r) { $o.r.why } else { '' })] thrown=[$($o.thrown)]"
                     if (-not $ok) {
                         $wlFail.Add($line)
-                        if ($o.polls -lt $k) { $wlEarly++ } elseif ($o.polls -gt $k) { $wlLate++ }
+                        if ($o.polls -lt $wlWant) { $wlEarly++ } elseif ($o.polls -gt $wlWant) { $wlLate++ }
                     }
                     & $r4Count @($(if ($T -eq 0) { 'T0' }), $(if ($T -eq [int]::MaxValue) { 'Tmax' }), $(if ($T -eq 86400) { 'T86400' }), $(if ($wlFreq -ne $wsF) { 'simfreq' } else { 'hostfreq' })) $ok $line
                 } }
@@ -6726,17 +6734,23 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $pollT = [long][Math]::Round($poll * $wsF); $hbT = [long][Math]::Round($hb * $wsF); $boundT = [long]$T * $wsF
             $k = 0; $el = [long]0
             while ($true) { $k++; $el += $pollT; if ($el -ge $boundT) { break }; $el += $hbT }
-            foreach ($exitKind in @('never', 'at-bound', 'after-bound')) {
-                $exitAt = switch ($exitKind) { 'never' { $k + 100 } 'at-bound' { $k } default { $k + 1 } }
+            foreach ($exitKind in & $r4ExitKinds $k) {
+                $exitAt = & $r4ExitCheck $exitKind $k 100
                 $o = & $wsRun $T $poll $hb 0.0 1 $exitAt 0 10000000000 $wsF $true
                 $waPoints++
-                $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $k -and $o.beats -eq ($k - 1))
-                if ($ok -and $exitKind -ceq 'at-bound') { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.kills -eq 0) }
+                $waWant = [Math]::Min($exitAt, $k)   # r4 A6: an exit at or before k is collected at its own check
+                $ok = ($null -eq $o.thrown -and $null -ne $o.r -and $o.polls -eq $waWant -and $o.beats -eq ($waWant - 1))
+                if ($ok -and $exitAt -le $k) { $ok = ($o.r.done -eq $true -and $o.r.rc -eq 0 -and $o.kills -eq 0) }
                 elseif ($ok) { $ok = ($o.r.done -eq $false -and $o.r.why -ceq "did not return within $T s" -and $o.kills -eq 1) }
                 if (-not $ok) { $waFail.Add("alias T=$T poll=$poll hb=$hb exit=$exitKind k=$k -> polls=$($o.polls) kills=$($o.kills) done=$(if ($null -ne $o.r) { $o.r.done } else { 'n/a' }) thrown=[$($o.thrown)]") }
             }
         } } }
         $wsPoints += $waPoints
+        # r4 (adversary r4 A7, introduced minor): the TIMING assertions come first (main sweep, tick-exact rows, alias rows), then the real-helper
+        # checks, so a run against a base agent that lacks a helper reports its timing failures instead of stopping at the missing helper.
+        $wsShown =@(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
+        Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
+        Assert-True ($wlFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r4, luna r3): the tick-exact TimeoutSec 0 .. int.MaxValue rows at the host's and simulated frequencies kill AT the bound check and collect by it: $($wlFail.Count) of $wlPoints points wrong (killed early=$wlEarly, waited past the bound=$wlLate); sample: $(@($wlFail | Select-Object -First 4) -join ' | ')"
         Assert-True ($waFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r2, pass 3 A1): a caller-scope alias of Get-AgentMonotonicTicks to a static clock does not hijack the wait bound: $($waFail.Count) of $waPoints alias points wrong; sample: $(@($waFail | Select-Object -First 4) -join ' | ')"
         # r2 (pass 3 advisory A6): the sweep shadows the clock, so it cannot see the REAL helper's body. Read the agent's own Get-AgentMonotonicTicks
         # between two Stopwatch readings: a body that returns a constant, a seconds value or any other clock falls outside them. The helper is
@@ -6749,9 +6763,6 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $wrLine = "before=$wrA helper=$wrX ($(if ($null -ne $wrX) { $wrX.GetType().Name } else { 'null' })) after=$wrB"
         }
         Assert-True $wrOk "heavy-slot-cli-wait-monotonic (r2, pass 3 A6): the agent's real Get-AgentMonotonicTicks reads Stopwatch.GetTimestamp() as [long]: $wrLine"
-        $wsShown =@(@($wsFail | Where-Object { $_ -match 'step=-' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=[1-9]' } | Select-Object -First 3) + @($wsFail | Where-Object { $_ -match 'step=0 ' } | Select-Object -First 3)) -join ' | '
-        Assert-True ($wsFail.Count -eq 0) "heavy-slot-cli-wait-monotonic: Complete-HeavySlotCli kills a never-returning call AT the first check whose MONOTONIC elapsed reaches TimeoutSec and collects one that exits by then, whatever the wall clock does: $($wsFail.Count) of $wsPoints points wrong (killed early=$wsEarly, waited past the bound=$wsLate); sample: $wsShown"
-        Assert-True ($wlFail.Count -eq 0) "heavy-slot-cli-wait-monotonic (r4, luna r3): the tick-exact TimeoutSec 0 .. int.MaxValue rows at the host's and simulated frequencies kill AT the bound check and collect by it: $($wlFail.Count) of $wlPoints points wrong (killed early=$wlEarly, waited past the bound=$wlLate); sample: $(@($wlFail | Select-Object -First 4) -join ' | ')"
         # r4 (luna r3): the sweep shadows the frequency seam, so read the agent's REAL Get-AgentMonotonicFrequency (through the function drive, as
         # the agent does): it must be the host's Stopwatch.Frequency as a [long], the unit Get-AgentMonotonicTicks counts in.
         $wfOk = $false; $wfLine = 'the agent does not define Get-AgentMonotonicFrequency'
