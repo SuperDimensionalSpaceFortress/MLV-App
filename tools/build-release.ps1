@@ -156,6 +156,14 @@ public static class MLVBuildReleaseFinalPath {
     public static extern uint GetFinalPathNameByHandleW(IntPtr hFile, StringBuilder lpszFilePath, uint cchFilePath, uint dwFlags);
     [DllImport("kernel32.dll", SetLastError=true)]
     public static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle, IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle, uint dwDesiredAccess, bool bInheritHandle, uint dwOptions);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CancelSynchronousIo(IntPtr hThread);
     public static string Resolve(string path) {
         IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
         if (h == IntPtr.Zero || h == new IntPtr(-1)) return null;
@@ -173,60 +181,103 @@ public static class MLVBuildReleaseFinalPath {
             return s;
         } finally { CloseHandle(h); }
     }
-    public static string[] PrepareLockTarget(string rawFull, int timeoutMs, out bool timedOut) {
+    private static T RunBoundedIo<T>(int timeoutMs, out bool timedOut, Func<Func<bool>, T> work) where T : class {
         timedOut = false;
         int waitMs = Math.Max(1, timeoutMs);
         DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
         if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-        var suffix = new List<string>();
-        string cur = rawFull;
-        while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
-            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-            string parent = Path.GetDirectoryName(cur);
-            if (string.IsNullOrEmpty(parent) || parent == cur) break;
-            suffix.Insert(0, Path.GetFileName(cur));
-            cur = parent;
-        }
-        if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
-            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-            string fin = Resolve(cur);
-            if (!string.IsNullOrEmpty(fin)) {
-                cur = fin.TrimEnd('\\', '/');
-            } else {
-                string root = Path.GetPathRoot(cur);
-                string rel = cur.Substring(root.Length);
-                string resolved = root;
-                foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
-                    if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-                    string cand = Path.Combine(resolved, seg);
-                    var info = new DirectoryInfo(cand);
-                    var target = info.ResolveLinkTarget(true);
-                    resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+        int cancelFlag = 0;
+        T result = null;
+        Exception error = null;
+        IntPtr threadHandle = IntPtr.Zero;
+        var handleReady = new System.Threading.ManualResetEventSlim(false);
+        var done = new System.Threading.ManualResetEventSlim(false);
+        var th = new System.Threading.Thread(() => {
+            IntPtr dup = IntPtr.Zero;
+            try {
+                IntPtr proc = GetCurrentProcess();
+                DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2);
+                threadHandle = dup;
+                handleReady.Set();
+                Func<bool> expired = () => System.Threading.Volatile.Read(ref cancelFlag) != 0 || DateTime.UtcNow >= deadlineUtc;
+                if (!expired()) {
+                    result = work(expired);
                 }
-                cur = resolved;
+            } catch (Exception ex) {
+                error = ex;
+            } finally {
+                done.Set();
+                if (dup != IntPtr.Zero) CloseHandle(dup);
             }
+        });
+        th.IsBackground = true;
+        th.Start();
+        if (!done.Wait(waitMs)) {
+            System.Threading.Interlocked.Exchange(ref cancelFlag, 1);
+            timedOut = true;
+            handleReady.Wait(100);
+            IntPtr h = threadHandle;
+            if (h != IntPtr.Zero) {
+                try { CancelSynchronousIo(h); } catch {}
+            }
+            done.Wait(500);
+            return null;
         }
-        foreach (string part in suffix) cur = Path.Combine(cur, part);
-        string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
-        if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
-        byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
-        string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
-        string lockParent = Path.GetDirectoryName(full);
-        if (string.IsNullOrEmpty(lockParent)) lockParent = full;
-        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-        if (!Directory.Exists(lockParent)) {
-            if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-            Directory.CreateDirectory(lockParent);
-        }
-        string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
-        return new[] { lockPath, destHash };
+        if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        return result;
+    }
+    public static string[] PrepareLockTarget(string rawFull, int timeoutMs, out bool timedOut) {
+        return RunBoundedIo(timeoutMs, out timedOut, expired => {
+            if (expired()) return null;
+            var suffix = new List<string>();
+            string cur = rawFull;
+            while (!string.IsNullOrEmpty(cur) && !Directory.Exists(cur) && !File.Exists(cur)) {
+                if (expired()) return null;
+                string parent = Path.GetDirectoryName(cur);
+                if (string.IsNullOrEmpty(parent) || parent == cur) break;
+                suffix.Insert(0, Path.GetFileName(cur));
+                cur = parent;
+            }
+            if (!string.IsNullOrEmpty(cur) && (Directory.Exists(cur) || File.Exists(cur))) {
+                if (expired()) return null;
+                string fin = Resolve(cur);
+                if (!string.IsNullOrEmpty(fin)) {
+                    cur = fin.TrimEnd('\\', '/');
+                } else {
+                    string root = Path.GetPathRoot(cur);
+                    string rel = cur.Substring(root.Length);
+                    string resolved = root;
+                    foreach (string seg in rel.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries)) {
+                        if (expired()) return null;
+                        string cand = Path.Combine(resolved, seg);
+                        var info = new DirectoryInfo(cand);
+                        var target = info.ResolveLinkTarget(true);
+                        resolved = (target != null) ? target.FullName.TrimEnd('\\', '/') : cand;
+                    }
+                    cur = resolved;
+                }
+            }
+            foreach (string part in suffix) cur = Path.Combine(cur, part);
+            string full = Path.GetFullPath(cur).TrimEnd('\\', '/');
+            if (full.Length == 2 && char.IsLetter(full[0]) && full[1] == ':') full += "\\";
+            byte[] destBytes = Encoding.UTF8.GetBytes(full.ToLowerInvariant());
+            string destHash = BitConverter.ToString(SHA256.Create().ComputeHash(destBytes)).Replace("-", "").Substring(0, 16);
+            string lockParent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(lockParent)) lockParent = full;
+            if (expired()) return null;
+            if (!Directory.Exists(lockParent)) {
+                if (expired()) return null;
+                Directory.CreateDirectory(lockParent);
+            }
+            string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
+            return new[] { lockPath, destHash };
+        });
     }
     public static FileStream TryOpenLockFile(string path, int timeoutMs, out bool timedOut) {
-        timedOut = false;
-        int waitMs = Math.Max(1, timeoutMs);
-        DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
-        if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-        return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        return RunBoundedIo(timeoutMs, out timedOut, expired => {
+            if (expired()) return null;
+            return File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        });
     }
 }
 "@
