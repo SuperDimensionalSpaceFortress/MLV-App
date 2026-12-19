@@ -3527,6 +3527,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         for k, (reason, _why, _wrc, _rrc) in rows.items():
             with self.subTest(row=k):
                 g = got[k]
+                # r14 (adversary-54846d56.json A2): releaseRc and wrapperRc come from ONE Stop-QuietLease result, both strings or both null, so a numeric releaseRc
+                # and a releaseRc absent beside wrapperRc "0" are no writer's line at all (Test-AgentReceiptStopFieldsPaired): no evidence, the end never moves
+                if k in ("release_number", "release_absent"):
+                    self.assertIsNone(g, f"{k}: no writer pairs these stop fields")
+                    continue
                 self.assertIsNotNone(g, f"{k}: the line is evidence of an agent end")
                 self.assertEqual(g["cls"], "FOREIGN_JOB_IN_LEASE" if reason == "other-job" else "LEASE_AGENT_ENDED", g)
                 if k.startswith("ok"):
