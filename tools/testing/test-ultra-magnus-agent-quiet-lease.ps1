@@ -6675,7 +6675,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # asserted here (not in the batch r2 inventory), so a full run against a base agent reaches this case and fails on behaviour.
         $wrOk = $false; $wrLine = 'the agent does not define Get-AgentMonotonicTicks'
         if ($batchLifted -contains 'Get-AgentMonotonicTicks') {
-            $wrA = [System.Diagnostics.Stopwatch]::GetTimestamp(); $wrX = Get-AgentMonotonicTicks; $wrB = [System.Diagnostics.Stopwatch]::GetTimestamp()
+            # r2 pass 2 A1: read through the function drive too, as the agent does, so an alias in the runner's session cannot fail a correct agent.
+            $wrA = [System.Diagnostics.Stopwatch]::GetTimestamp(); $wrX = & ${function:Get-AgentMonotonicTicks}; $wrB = [System.Diagnostics.Stopwatch]::GetTimestamp()
             $wrOk = ($wrX -is [long] -and $wrA -le $wrX -and $wrX -le $wrB)
             $wrLine = "before=$wrA helper=$wrX ($(if ($null -ne $wrX) { $wrX.GetType().Name } else { 'null' })) after=$wrB"
         }
