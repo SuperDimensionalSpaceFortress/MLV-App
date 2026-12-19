@@ -280,6 +280,9 @@ public static class VenueLegSpecNative {
                 long wall2 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;
                 StepWallAfterSecondReading(entry);   // r15 (b64c54d3 A1): test seam only, a no-op in production
                 long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();
+                // r15 (adversary b64c54d3 A1): the wall clock is read a THIRD time, after monoLate, so the live answer judges the wall end on a reading no older
+                // than the monotonic reading it judges the other ends on: a forward step between wall2 and monoLate (past the wall end) answered live from wall2
+                long wall3 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;
                 long wallNow = Math.Max(wall1, wall2);
                 // (the sighting is paired with monoLate, read after BOTH wall readings, so carrying it forward never over-states the wall's overshoot)
                 if (notAfter > 0 && wallNow >= notAfter && !wallSeenOnce) { wallSeenOnce = true; seenWall = wallNow; seenMono = monoLate; seenAttempt = attempt; }
@@ -287,13 +290,19 @@ public static class VenueLegSpecNative {
                 int left = BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow, System.Diagnostics.Stopwatch.Frequency, out wall);
                 if (Math.Abs(wall2 - wall1) > SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }
                 bool wallLate;
-                int leftLate = BoundLeftMs(capMs, (long)Math.Floor((monoLate - startTs) * 1000.0 / freq), notAfter, wallNow, monoEnd, monoLate, freq, out wallLate);
+                int leftLate = BoundLeftMs(capMs, (long)Math.Floor((monoLate - startTs) * 1000.0 / freq), notAfter, Math.Max(wallNow, wall3), monoEnd, monoLate, freq, out wallLate);
+                // r15 (b64c54d3 A1): a late bracket (wall2..wall3, around monoLate) wider than the tight width -- a pause or a clock step after the bracket -- is
+                // taken again before a live answer, as the first bracket is
+                if (left > 0 && leftLate > 0 && !wallSeenOnce && Math.Abs(wall3 - wall2) > SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }
                 if (left > 0 && leftLate > 0 && !wallSeenOnce) { return Math.Min(left, leftLate); }
                 if (left > 0 && wallSeenOnce) { wall = true; return 0; }   // A3: only the wall end, seen spent by an earlier reading of this judgement, is spent
                 long labelMono = left > 0 ? monoLate : monoNow;   // spent only at monoLate (an end passed inside the bracket): labelled at that reading
                 // r13 (adversary 46688500 A2): never below the FIRST wall reading (read before the monotonic one): a step back between the two wall readings put the
                 // midpoint before an expiry wall1 had already seen, and the cap was named first although the wall end was seen passed while the cap was live
                 long wallEst = left > 0 ? wallNow : Math.Max(wall1, wall1 + (wall2 - wall1) / 2);
+                // r15 (b64c54d3 A1): a wall end only the third reading saw spent is estimated at monoLate by the late bracket's midpoint (the wall clock read
+                // then lay between wall2 and wall3), never below wall2, as the first bracket estimates it at monoNow
+                if (left > 0 && notAfter > 0 && wallNow < notAfter && wall3 >= notAfter) { wallEst = Math.Max(wallNow, wall2 + (wall3 - wall2) / 2); }
                 if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }
                 wall = FirstEndIsWall(wall || wallLate || wallSeenOnce, capMs, startTs, notAfter, wallEst, monoEnd, labelMono, freq);
                 return 0;
