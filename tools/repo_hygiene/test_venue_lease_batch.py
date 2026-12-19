@@ -9996,6 +9996,210 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             else:
                 self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a bound the native reader floors to 0 ms was taken as a read given up on: {r}")
 
+    # r8 (sol r7 B1 = producer OPEN 96dd23d2-A3): the guard sizes a POSITIVE spec bound, and the budget's UTC content end then passes before the native reader's entry, which
+    # answers TIMEOUT before Task.Run (VenueLegSpecPreflight.psm1: no read was launched). On 96dd23d2 that TIMEOUT was typed by the relative bound alone, so a read that never
+    # started was reported as one given up on (SHARE_UNREACHABLE, readAbandoned, location unknown) and the claim loop counted it as a no-answer read. The guard's own clocks are
+    # virtual (Get-InputContentRefusal's wall-clock reads go to Get-TestUtcNow) and the REAL spec reader and native type run; the content end handed to the reader is placed
+    # off = -3600, -1, -0.05 s before the real wall clock (passed at its entry) or +30 s after it (a control: the read launches and answers). Swept: route {plan at the claim
+    # guard, scalar at the claim guard, scalar at the open guard} x off x the sized bound {2.5, 5.0, 9.5} s = 36 points. A read never launched is the typed no-room refusal
+    # (nothing abandoned, location known; the scalar form skips it at the open guard); a launched read that answers is taken.
+    def test_deadline_sliced_wait_r8_b1_a_spec_read_the_native_reader_never_launched_is_no_room_not_abandoned_sweep(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r8-b1-", dir=self.case))
+        (stub / "VenueChain.psm1").write_text("$script:VenueAbandonedReads = 0\n", encoding="utf-8")
+        shipped = (DV / "legs" / "m16-1243-export-prores.json").read_bytes()
+        spec = stub / "leg.json"
+        spec.write_bytes(shipped)
+        sha = hashlib.sha256(shipped).hexdigest()
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$c = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-InputContentRefusal' }, $true).Extent.Text\n"
+                  "if ([regex]::Matches($c, '\\[DateTime\\]::UtcNow').Count -lt 1) { throw 'the wall-clock anchor moved' }\n"
+                  ". ([scriptblock]::Create($c.Replace('[DateTime]::UtcNow', '(Get-TestUtcNow)')))\n"
+                  "foreach ($n in 'Read-SpecBytesWithin', 'Get-LegSpecRefusal', 'Get-BytesSha256') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueLegSpecPreflight.psm1')) -Force -DisableNameChecking -Global\n"
+                  f"Import-Module '{psq(stub)}\\VenueChain.psm1' -Force -DisableNameChecking\n"
+                  "$global:vt = 0.0; $global:utcBase = [DateTime]::UtcNow\n"
+                  "function Get-TestUtcNow { $global:utcBase.AddSeconds($global:vt) }\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "function Set-GuardProgress { param($g, $what, $kind, $sub) }\n"
+                  "function Wait-GuardReadSeam { param($k) }\n"
+                  "function Get-VenuePlannedLegType { param($SpecText) 'export' }\n"
+                  "$script:GuardReadMinSec = 2.0; $AgentShare = 's'; $stagedBuildProbe = $null; $artifactProbe = $null; $script:receiptGuardActive = $false\n"
+                  f"$g0 =[pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}'; backend = 'cpu'; specSha256 = '{sha}' }}\n"
+                  "$rows = foreach ($rs in @(@('spec-plan', 'claim'), @('spec-scalar', 'claim'), @('spec-scalar', 'open'))) { foreach ($off in @(-3600.0, -1.0, -0.05, 30.0)) { foreach ($u in @(2.5, 5.0, 9.5)) {\n"
+                  "    $script:legPlanMode = ($rs[0] -cne 'spec-scalar'); Set-Variable -Name legPlanMode -Value $script:legPlanMode -Scope Global; $script:guardedInputs = @($g0)\n"
+                  # the guard's virtual stopwatch has 30 s left and its virtual wall clock U s before the content end; the REAL wall clock reads that end `off` s away
+                  "    $global:vt = 0.0; $endReal = [DateTime]::UtcNow.AddSeconds($off); $global:utcBase = $endReal.AddSeconds(-$u)\n"
+                  "    $script:guardBudget = [pscustomobject]@{ sec = 30.0; clock = $vc; contentOff = $false; seam = $rs[1]; code = 'TEST_NO_ROOM'; what = 'the test budget'; endUtc = $endReal }\n"
+                  "    $hit = Get-InputContentRefusal\n"
+                  "    [pscustomobject]@{ route = $rs[0]; seam = $rs[1]; off = $off; u = $u; code = $(if ($hit) { [string]$hit.code } else { '' }); noRoom = [bool]$(if ($hit) { $hit.noRoom }); readAbandoned = [bool]$(if ($hit) { $hit.readAbandoned }); unknown = [bool]$(if ($hit) { $hit.locationUnknown }) } } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script)["rows"]
+        self.assertEqual(len(rows), 36, rows)
+        for r in rows:
+            if r["off"] > 0:
+                self.assertNotIn(r["code"], ("SHARE_UNREACHABLE", "TEST_NO_ROOM"), f"a read whose end was ahead did not answer (the control): {r}")
+                continue
+            self.assertFalse(r["readAbandoned"], f"a spec read the native reader never launched was reported as one given up on: {r}")
+            self.assertFalse(r["unknown"], f"a spec read the native reader never launched left the input's location unknown: {r}")
+            if r["route"] == "spec-scalar" and r["seam"] == "open":
+                self.assertEqual(r["code"], "", f"the scalar form at the open guard did not skip a read that was never launched (it skips a read it has no room for): {r}")
+            else:
+                self.assertEqual((r["code"], r["noRoom"]), ("TEST_NO_ROOM", True), f"a spec read the native reader never launched is not the typed no-room refusal: {r}")
+
+    # r8 (sol r7 B2): the two export-preflight children (Get-ExportBudgetRefusal's -PreflightBudgetOnly child and its clip-independent floor child) were waited for with ONE
+    # relative bound sized from -DeadlineUtc (Invoke-VenueBoundedProcess -TimeoutSec), so a wall clock stepped past the deadline left the batch waiting the rest of it (26 s of a
+    # 30 s room). Get-ExportBudgetRefusal is lifted with the real VenueChain module; the stand-in child writes its pid and then hangs, and the wall clock (VenueChain's seam) is
+    # stepped an hour forward once it runs. 40 s to -DeadlineUtc: on 96dd23d2 each row waits about 36 s; now each ends within a slice plus the kill's cleanup. ~10 s.
+    def test_deadline_sliced_wait_r8_b2_both_export_preflight_children_end_at_a_wall_clock_step_past_the_deadline(self) -> None:
+        stub = Path(tempfile.mkdtemp(prefix="sliced-r8-b2-", dir=self.case))
+        fake = stub / "fake-export-budget.ps1"
+        fake.write_text("param([switch]$PreflightBudgetOnly, [string]$ClipId, [string]$Format, [int]$MaxFrames, [string]$DescribeTimeBudgetBytes)\n"
+                        "if ($PreflightBudgetOnly -and $env:MLV_TEST_FIRST -ceq 'exit') { exit 1 }\n"
+                        "[IO.File]::WriteAllText($env:MLV_TEST_HANG_MARK, [string]$PID)\n"
+                        "while ($true) { Start-Sleep -Seconds 60 }\n", encoding="utf-8")
+        spec = stub / "leg.json"
+        spec.write_bytes((DV / "legs" / "m16-1243-export-prores.json").read_bytes())
+        rows = []
+        for first in ("hang", "exit"):
+            mark = stub / f"hang-{first}.pid"
+            script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                      "foreach ($n in 'Get-ExportBudgetRefusal', 'Get-BytesSha256') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }\n"
+                      "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ExportBudgetPreflight*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                      "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'DualVenueRunner.psm1')) -Force\n"
+                      "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                      "function Get-SpecReadBoundSec { 120.0 }\n"
+                      "function Read-SpecBytesWithin { param($Path, $BoundSec, $DelayMs) [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null } }\n"
+                      "function Get-SpecDigestKey { param($Path) 'k' }\n"
+                      "$script:SpecShapeSha256 = @{}; $script:SpecBudgetSha256 = @{}; $script:SpecPlannedLegType = @{}; $script:SpecUnpaced = @{}; $script:SpecFirstBackend = @{}\n"
+                      f"$ExportBudgetSpecReadFault = $false; $ExportBudgetSpecReadDelaySec = 0; $ExportBudgetScript = '{psq(fake)}'\n"
+                      f"$env:MLV_TEST_FIRST = '{first}'; $env:MLV_TEST_HANG_MARK = '{psq(mark)}'\n"
+                      "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { if ([IO.File]::Exists($env:MLV_TEST_HANG_MARK)) { [DateTime]::UtcNow.AddSeconds(3600) } else { [DateTime]::UtcNow } } }\n"
+                      "$deadline = [DateTime]::UtcNow.AddSeconds(40)\n"
+                      f"$sw = [Diagnostics.Stopwatch]::StartNew(); $r = @(Get-ExportBudgetRefusal '{psq(spec)}'); $sec = $sw.Elapsed.TotalSeconds\n"
+                      f"$childPid = $(if (Test-Path '{psq(mark)}') {{ [int][IO.File]::ReadAllText('{psq(mark)}') }} else {{ 0 }})\n"
+                      "$alive = $childPid -gt 0 -and [bool](Get-Process -Id $childPid -ErrorAction Ignore)\n"
+                      "if ($alive) { Stop-Process -Id $childPid -Force -ErrorAction Ignore }\n"
+                      "[Console]::Out.WriteLine(([pscustomobject]@{ first = $env:MLV_TEST_FIRST; sec = $sec; code = [string]$r[0]; why = [string]$r[1]; childPid = $childPid; alive = $alive } | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+            rows.append(self._run_ps_json(script, timeout=120))
+        for d in rows:
+            self.assertGreater(d["childPid"], 0, f"the stand-in child never started, so its wait was not exercised: {d}")
+            self.assertEqual(d["code"], "EXPORT_BUDGET_PREFLIGHT_TIMEOUT", d)
+            self.assertLess(d["sec"], 15.0, f"the export preflight child kept the batch waiting after the wall clock passed -DeadlineUtc: {d}")
+            self.assertFalse(d["alive"], f"the export preflight child was left running: {d}")
+        self.assertIn("clip-independent export budget floor", rows[1]["why"], f"the second row did not reach the floor child: {rows[1]}")
+
+    # r8 (sol r7 B2), the wait itself: Wait-VenueBoundedExit with an absolute end (-EndUtc) on a virtual clock and a fake process (WaitForExit advances virtual time and
+    # answers whether the exit at X came within the grant). Swept: the bound B {1, 6, 26} s x the wall-clock step instant S {0, 0.1, 0.24, 0.26, 0.5, 1, 5, never} x the
+    # exit X {0.05, 3, never} = 72 points. The wait answers exited iff X comes before both ends; it never runs past either end by more than nothing (virtual time at return
+    # <= min(B, S) when it gave up), and no single grant exceeds VenueChain's 0.25 s UTC slice once an end is given.
+    def test_deadline_sliced_wait_r8_b2_the_bounded_exit_wait_observes_a_utc_step_within_a_slice_sweep(self) -> None:
+        script = ("Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  "$global:t0 = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); $global:vt = 0.0; $global:S = 1e9; $global:X = 1e9; $global:grants = [Collections.Generic.List[double]]::new()\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:t0.AddSeconds($global:vt + $(if ($global:vt -ge $global:S) { 3600 } else { 0 })) } }\n"
+                  "$p = [pscustomobject]@{}; $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param([int]$ms) $global:grants.Add([double]$ms)\n"
+                  "    $to = $global:vt + $ms / 1000.0; if ($global:X -le $to) { $global:vt = [Math]::Max($global:vt, $global:X); return $true }; $global:vt = $to; $false }\n"
+                  "$clk = { $global:vt * 1000.0 }\n"
+                  "$rows = foreach ($b in @(1.0, 6.0, 26.0)) { foreach ($s in @(0.0, 0.1, 0.24, 0.26, 0.5, 1.0, 5.0, 1e9)) { foreach ($x in @(0.05, 3.0, 1e9)) {\n"
+                  "    $global:vt = 0.0; $global:S = $s; $global:X = $x; $global:grants.Clear()\n"
+                  "    $ex = & (Get-Module VenueChain) { param($pp, $cc, $bb, $ee) Wait-VenueBoundedExit -Process $pp -Clock $cc -BoundMs ($bb * 1000.0) -EndUtc $ee } $p $clk $b ($global:t0.AddSeconds($b))\n"
+                  "    [pscustomobject]@{ b = $b; s = $s; x = $x; exited = [bool]$ex; vtEnd = $global:vt; maxGrant = $(if ($global:grants.Count) { ($global:grants | Measure-Object -Maximum).Maximum } else { 0 }) } } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script)["rows"]
+        self.assertEqual(len(rows), 72, rows)
+        for r in rows:
+            end = min(r["b"], r["s"])
+            self.assertLessEqual(r["maxGrant"], 250.0 + 1e-6, f"a grant exceeded the 0.25 s UTC slice: {r}")
+            if r["x"] < end:
+                self.assertTrue(r["exited"], f"an exit before both ends was not seen: {r}")
+            else:
+                self.assertFalse(r["exited"], f"an exit at or after an end was taken: {r}")
+                self.assertLessEqual(r["vtEnd"], end + 0.25 + 1e-6, f"the wait ran past the nearer end by more than one slice: {r}")
+
+    # r8 (sol r7 B3 = producer OPEN 96dd23d2-A4): a cutoff the joint clock sample ($script:ClaimRetryClockPair) sees on one try was published only after the sample returned, so while
+    # the sample re-read (its two stopwatch reads lay over the skew apart) a worker whose import ended after a UTC rollback read its gate open and sent the request / the release /
+    # the guard's reads. VenueChain's wall-clock seam scripts the interleaving: once the worker has begun its import (MLV_TEST_READY) the next lookup reads an hour past the end
+    # and stalls 60 ms (so the sample is taken again), and the re-read lets the worker finish its import (MLV_TEST_CUT), stalls 800 ms and reads the real (rolled back) wall
+    # clock. One row per wait: Invoke-ClaimRetryRequest, Invoke-ClaimRetryRelease, Invoke-InputGuard. The worker must start nothing after the cutoff the caller saw. ~3 s a row.
+    R8_B3_SEAM = ("& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $ph = [string][Environment]::GetEnvironmentVariable('MLV_TEST_PHASE')\n"
+                  "    if ($ph -ceq '') { if ([Environment]::GetEnvironmentVariable('MLV_TEST_READY') -ceq '1') { [Environment]::SetEnvironmentVariable('MLV_TEST_PHASE', 'cut'); [Threading.Thread]::Sleep(60); return [DateTime]::UtcNow.AddSeconds(3600) }; return [DateTime]::UtcNow }\n"
+                  "    if ($ph -ceq 'cut') { [Environment]::SetEnvironmentVariable('MLV_TEST_PHASE', 'rolled'); [Environment]::SetEnvironmentVariable('MLV_TEST_CUT', '1'); [Threading.Thread]::Sleep(800) }\n"
+                  "    [DateTime]::UtcNow } }\n")
+
+    def _r8_b3_row(self, row: str) -> dict:
+        stub = Path(tempfile.mkdtemp(prefix=f"sliced-r8-b3-{row}-", dir=self.case))
+        log = psq(stub) + "\\io.log"
+        (stub / "VenueChain.psm1").write_text(
+            "[Environment]::SetEnvironmentVariable('MLV_TEST_READY', '1')\n"
+            "$w = [Diagnostics.Stopwatch]::StartNew(); while ([Environment]::GetEnvironmentVariable('MLV_TEST_CUT') -cne '1' -and $w.Elapsed.TotalSeconds -lt 20) { [Threading.Thread]::Sleep(10) }\n"
+            "$script:VenueAbandonedReads = 0\n"
+            "function Request-VenueClaim { param($Venue, $RunDir, $Purpose, $TtlSec, $ClaimDir) [IO.File]::AppendAllText('" + log + "', \"request`n\"); [pscustomobject]@{ granted = $true; broken = @(); claim = [pscustomobject]@{ nonce = 'n' }; state = 'TAKEN' } }\n"
+            "function Release-VenueClaim { param($Venue, $Nonce, $ClaimDir) [IO.File]::AppendAllText('" + log + "', \"release:$Nonce`n\"); 'RELEASED' }\n", encoding="utf-8")
+        lift = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile('" + psq(RUNNER) + "', [ref]$null, [ref]$null)\n"
+                "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and ($a.Left.Extent.Text -clike '$script:ClaimRetry*' -or $a.Left.Extent.Text -clike '$script:GuardWorker*' -or $a.Left.Extent.Text -ceq '$script:GuardReadMinSec')) { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                f"$here = '{psq(stub)}'; $Venue = 'bachelor'; $ClaimDir = 'c'; $RunDir = 'r'\n"
+                "[Environment]::SetEnvironmentVariable('MLV_TEST_PHASE', ''); [Environment]::SetEnvironmentVariable('MLV_TEST_READY', ''); [Environment]::SetEnvironmentVariable('MLV_TEST_CUT', '')\n")
+        if row == "request":
+            body = (". { foreach ($n in 'Invoke-ClaimRetryRequest', 'Invoke-ClaimRetryRelease', 'Get-ClaimReleaseWording') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) } }\n"
+                    + self.R8_B3_SEAM +
+                    "$r = Invoke-ClaimRetryRequest -DeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)) -RequestArgs @{ Venue = 'bachelor'; RunDir = 'r'; Purpose = 'p'; TtlSec = 60; ClaimDir = 'c' }; $state = [string]$r.state\n")
+        elif row == "release":
+            body = (". { foreach ($n in 'Invoke-ClaimRetryRelease') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) } }\n"
+                    # the release's wait is the 1 s reserve at most: widened here so the scripted interleaving (~1.2 s) lies inside its stopwatch end
+                    "$script:ClaimRetryRequestReserveSec = 30; $script:RunOutputAliased = $false; $script:suppressionHit = $null; $script:batchLog = 'b'\n"
+                    + self.R8_B3_SEAM +
+                    "$state = [string](Invoke-ClaimRetryRelease ([DateTime]::UtcNow.AddSeconds(60)) 'rel-n')\n")
+        else:
+            body = (". { foreach ($n in 'Invoke-InputGuard', 'New-GuardBudget', 'Get-GuardTimingText') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) } }\n"
+                    # the worker's functions: Get-InputOutputRefusal marks that the guard's reads were started; the rest are never reached
+                    "foreach ($n in $script:GuardWorkerFunctions) { Set-Item -Path \"function:global:$n\" -Value { } }\n"
+                    "Set-Item -Path function:global:Get-InputOutputRefusal -Value ([scriptblock]::Create(\"[IO.File]::AppendAllText('" + log + "', 'reads`n'); `$null\"))\n"
+                    "$script:guardBudget = New-GuardBudget 30 'the test budget' 'SHARE_UNREACHABLE' $false 'claim'; $script:guardBudget.endUtc = [DateTime]::UtcNow.AddSeconds(60)\n"
+                    + self.R8_B3_SEAM +
+                    "$h = Invoke-InputGuard; $state = $(if ($h) { [string]$h.code } else { 'NONE' })\n")
+        script = (lift + body +
+                  "[Threading.Thread]::Sleep(1500)\n"
+                  f"[Console]::Out.WriteLine(([pscustomobject]@{{ row = '{row}'; state = $state; phase = [Environment]::GetEnvironmentVariable('MLV_TEST_PHASE'); io = @(if (Test-Path '{log}') {{ [IO.File]::ReadAllLines('{log}') }}) }} | ConvertTo-Json -Compress)); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        return self._run_ps_json(script)
+
+    def test_deadline_sliced_wait_r8_b3_a_cutoff_seen_inside_the_joint_sample_is_published_before_it_samples_again(self) -> None:
+        rows = [self._r8_b3_row(row) for row in ("request", "release", "guard")]
+        self.assertEqual([d["phase"] for d in rows], ["rolled"] * 3, f"the scripted interleaving did not run (no cut, no re-read): {rows}")
+        late = [d for d in rows if d["io"]]
+        self.assertEqual(late, [], f"a worker started work after the cutoff its caller saw (published only after the joint sample re-read): {rows}")
+
+    # r8 (sol r7 B3), the joint sample itself on a virtual clock: its first try reads u (the end's remainder) with its two stopwatch reads `gap` apart, and every later try
+    # reads the end 60 s away (a UTC rollback). Swept: u {-1, -0.1, 0, 0.01, 0.05, 0.1, 1} x gap {0, 0.01, 0.03, 0.1} = 28 points. The cut hook (-OnCut) runs iff a try
+    # placed a certain end at or before its own last stopwatch read (u at or under 0, or an earlier try's c2 + u reached), it runs BEFORE any later try's wall-clock read,
+    # once at most, and whenever it ran the sample leaves no room (endOnClock <= now): the published cutoff and the caller's own answer agree.
+    def test_deadline_sliced_wait_r8_b3_the_joint_sample_publishes_a_cutoff_before_its_next_try_sweep(self) -> None:
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($a in $ast.EndBlock.Statements) { if ($a -is [System.Management.Automation.Language.AssignmentStatementAst] -and $a.Left.Extent.Text -clike '$script:ClaimRetry*') { . ([scriptblock]::Create($a.Extent.Text)) } }\n"
+                  "Import-Module ([IO.Path]::Combine('" + psq(RUNNER.parent) + "', 'VenueChain.psm1')) -Force -DisableNameChecking\n"
+                  "$global:t0 = [DateTime]::UtcNow; $global:vt = 0.0; $global:k = 0; $global:u = 0.0; $global:gap = 0.0; $global:cutAt = 0; $global:cuts = 0\n"
+                  "$vc = [pscustomobject]@{}; $vc | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromTicks([long]($global:vt * 1e7)) }\n"
+                  "& (Get-Module VenueChain) { $script:VenueTestUtcNowScript = { $global:k++\n"
+                  "    if ($global:k -eq 1) { $global:vt += $global:gap; return $global:t0.AddSeconds(100.0 - $global:u) }\n"
+                  "    $global:t0.AddSeconds(40.0 + $global:vt) } }\n"
+                  "$rows = foreach ($uu in @(-1.0, -0.1, 0.0, 0.01, 0.05, 0.1, 1.0)) { foreach ($gg in @(0.0, 0.01, 0.03, 0.1)) {\n"
+                  "    $global:vt = 0.0; $global:k = 0; $global:u = $uu; $global:gap = $gg; $global:cutAt = 0; $global:cuts = 0\n"
+                  "    $s = & $script:ClaimRetryClockPair $vc ($global:t0.AddSeconds(100.0)) { $global:cuts++; $global:cutAt = $global:k }\n"
+                  "    [pscustomobject]@{ u = $uu; gap = $gg; endOnClock = [double]$s.endOnClock; now = [double]$s.now; lookups = $global:k; cuts = $global:cuts; cutAt = $global:cutAt } } }\n"
+                  "[Console]::Out.WriteLine((ConvertTo-Json -Compress -InputObject @{ rows = @($rows) })); [Console]::Out.Flush(); [Environment]::Exit(0)\n")
+        rows = self._run_ps_json(script)["rows"]
+        self.assertEqual(len(rows), 28, rows)
+        for r in rows:
+            # the first try: c1 = 0, c2 = gap, u as given; its certain end is c1 + u when u <= 0 (at or before c2) and c2 + u otherwise (after c2), and every later try
+            # reads 60 s left, so a cutoff is certain exactly when the first try read u at or under 0
+            certain = r["u"] <= 0
+            self.assertLessEqual(r["cuts"], 1, f"the cut hook ran more than once: {r}")
+            if certain:
+                self.assertEqual((r["cuts"], r["cutAt"]), (1, 1), f"a cutoff the first try saw was not published before the next try's wall-clock read: {r}")
+            else:
+                self.assertEqual(r["cuts"], 0, f"the cut hook ran with the end still ahead (a stall charged as a cut): {r}")
+            if r["cuts"]:
+                self.assertLessEqual(r["endOnClock"] - r["now"], 0.0, f"the sample published a cutoff and still left room: {r}")
+
     # r8 (sol r7 blocker): a retry grant's release that THROWS (the claim share's ReadToEnd or Delete raising IOException, through EndInvoke) returned NO_ANSWER with the write
     # suppression still off, so the refusal or log line after it probed -RunDir unbounded (Stop-PlanRefused's batch.log look and write guard, L's write guard). The runner's own
     # Stop-InputIsOutput, Get-HitRefusal, Stop-PlanRefused (its exit made a throw), L and Test-RunDirWrite are lifted; every -RunDir probe they make (Wait-RunDirReadSeam, the write
