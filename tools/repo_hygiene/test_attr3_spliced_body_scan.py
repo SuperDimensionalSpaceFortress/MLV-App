@@ -6138,6 +6138,61 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             return [module] * max(size, 1), [run_dir / "src.ps1"]
         self.assert_linear({"r19p2-a3-one-module-named-n-times": (build, ("inputReadWork",))})
 
+    R20_CHAIN_LINKS = 20000
+
+    def test_r20_a1_a_deep_assignment_chain_ends_in_a_verdict(self) -> None:
+        """r20 adversary pass A1 verbatim: `$v0 = 'Get-Date'`, then `$v<i> = $v<i-1>` for i = 1 .. 20000, then `& $v20000`. The reducer
+        followed each link by recursion before any link was memoized, so PowerShell ended the scan with CallDepthOverflow before its
+        verdict. Past the reduction depth bound the value is unreadable and the scan fails closed: the call is refused. Siblings (each
+        call site of the reducer, and the constant folder's own recursion): the chain naming Invoke-Expression (E4), the chain naming
+        function:Probe under Set-Item (the engine drive operand), the same chain under the unnamed extractor call check, and a '+' of
+        20000 empty strings and 'Get-Date' as a command name (Get-ConstantTyped). Control: a chain of 100 links still reduces to
+        Get-Date and binds."""
+        n = self.R20_CHAIN_LINKS
+
+        def chain(first: str, links: int) -> str:
+            return f"$v0 = '{first}'\n" + "".join(f"$v{i} = $v{i - 1}\n" for i in range(1, links + 1))
+
+        plus = "& (" + " + ".join(["''"] * n) + " + 'Get-Date')\n"
+        rows = {
+            "verbatim": (chain("Get-Date", n) + f"& $v{n}\n", ["unproven-binding"]),
+            "iex": (chain("Invoke-Expression", n) + f"& $v{n} 'Write-Output 7'\n", ["unproven-binding"]),
+            "drive": (chain("function:Probe", n) + f"Set-Item -LiteralPath $v{n} -Value {{ 8 }}\n", ["unproven-binding"]),
+            "extractor": (chain("Get-AttrCudaEmbeddedFunctionSource", n) + f"$x = & $v{n} -Name 'Probe'\n", ["unproven-binding"]),
+            "plus": (plus, ["unproven-binding"]),
+            "control": (chain("Get-Date", 100) + "& $v100\n", []),
+        }
+        self.assert_rows(rows, "attr3-r20-a1-")
+
+    def test_r20_a2_reason_text_stays_linear_in_the_source(self) -> None:
+        """r20 adversary pass A2 verbatim shape (TB-01 scaling, at n, 2n, 4n): `Get-Command Get-Date | ForEach-Object { '<8n a>'; $_ }`
+        and n extractor calls. The whole pipeline line entered the file's shared escape reason, and every call's finding copied it: n
+        findings of 8n characters each, n squared characters of JSON. Each source line a reason names is now a bounded snippet, the
+        file-wide reasons are bounded where they are kept, and each finding's reason is bounded where it is added, so the reason text
+        grows with n. Siblings: the escape through an argument of a long command line, through an assignment used as a value, and
+        through an assignment to a long member target."""
+        shapes = {
+            "pipeline": lambda pad: "Get-Command Get-Date | ForEach-Object { '" + pad + "'; $_ }\n",
+            "argument": lambda pad: "Write-Output (Get-Command Get-Date) '" + pad + "'\n",
+            "value": lambda pad: "Write-Output ($null = Get-Command Get-Date) '" + pad + "'\n",
+            "member": lambda pad: "$o = [pscustomobject]@{}\n$o." + pad + " = Get-Command Get-Date\n",
+        }
+        for label, head in shapes.items():
+            with self.subTest(shape=label):
+                totals = []
+                for size in (ENGINE_COUNT_N, 2 * ENGINE_COUNT_N, 4 * ENGINE_COUNT_N):
+                    with tempfile.TemporaryDirectory(prefix=f"attr3-r20-a2-{label}-") as tmp:
+                        td = _long_path(Path(tmp))
+                        (td / "Extractor.psm1").write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+                        (td / "src.ps1").write_text(head("a" * (8 * size)) + self.CALL * size, encoding="utf-8")
+                        result = run_scan(modules=[td / "Extractor.psm1"], splice_sources=[td / "src.ps1"])
+                    reasons = [f["reason"] for f in result["splicedViolations"]]
+                    self.assertGreaterEqual(len(reasons), size, f"{label}: every call is refused at n={size}")
+                    totals.append(sum(len(r) for r in reasons))
+                print(f"SCALING r20-a2-{label}: reason characters at n, 2n, 4n = {totals}")
+                self.assertLessEqual(totals[1] / totals[0], ENGINE_COUNT_DOUBLING_RATIO, f"{label}: reason characters {totals}")
+                self.assertLessEqual(totals[2] / totals[0], ENGINE_COUNT_QUADRUPLING_RATIO, f"{label}: reason characters {totals}")
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
