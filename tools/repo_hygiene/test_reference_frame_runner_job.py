@@ -2084,9 +2084,10 @@ class GeneratorTests(_GeneratorCase):
         call = f"-SourceCommit {self.head} -BuildManifestSha256 {MANIFEST_SHA} -ClipId {CLIP_ID} -RepoRoot {_q(str(self.repo))} -OutFile "
         text = GENERATOR.read_text(encoding="utf-8")
         session_end = text[:text.index("# --- ISOLATION (end) ---")].count("\n") + 1
+        # (compared ignoring case, as PowerShell names are: $createDirectoryExclusive.Invoke( is such a call)
         create_lines = [number for number, line in enumerate(text.splitlines(), 1)
-                        if number < session_end and not line.lstrip().startswith("#") and "CreateDirectory" in line.split("#", 1)[0]
-                        and ("::CreateDirectory(" in line or ".Invoke(" in line)]
+                        if number < session_end and not line.lstrip().startswith("#") and "createdirectory" in line.split("#", 1)[0].lower()
+                        and ("::createdirectory(" in line.lower() or ".invoke(" in line.lower())]
         self.assertNotEqual(create_lines, [], "the session part has no folder-create call")
         for depth in (1, 2):
             for steal_at in (1, 2, 0):
