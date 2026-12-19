@@ -503,6 +503,18 @@ public static class VenueLeaseBatchFinalPath {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
     // volume serial + file index = the file's identity, whatever name or link reached it (a hard link is a second name for the same file); Links is how many names it has
+    // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A6): Identity's two steps apart, so a guarded caller checks its read window between the open and the query
+    public static SafeFileHandle OpenForIdentity(string path) {
+        SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (h.IsInvalid) { int err = Marshal.GetLastWin32Error(); h.Dispose(); throw new Win32Exception(err); }
+        return h;
+    }
+    public static string IdentityOf(SafeFileHandle h, out uint links) {
+        ByHandleFileInformation info;
+        if (!GetFileInformationByHandle(h, out info)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        links = info.Links;
+        return info.VolumeSerial.ToString("x8") + ":" + info.IndexHigh.ToString("x8") + info.IndexLow.ToString("x8");
+    }
     public static string Identity(string path, out uint links) {
         using (SafeFileHandle h = CreateFileW(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
             if (h.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
@@ -576,9 +588,36 @@ public static class VenueLeaseBatchFinalPath {
 
 function Get-FileIdentity([string]$Path) {
     # r10 (adversary r10 A1): a hard link has its own final path but is the SAME file, so a path comparison cannot see it; the volume + file index can. links > 1 = the file has another name.
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A6): the open and the identity query are two steps, and the query starts only inside the guard's read window
+    # (Test-GuardReadStart, a no-op with no guard budget): an open that returned past the window started the query with no check between them.
     [uint32]$links = 0
-    $key = [VenueLeaseBatchFinalPath]::Identity([IO.Path]::GetFullPath($Path), [ref]$links)
+    $h = [VenueLeaseBatchFinalPath]::OpenForIdentity([IO.Path]::GetFullPath($Path))
+    try {
+        if (${function:Test-GuardReadStart}) { Test-GuardReadStart "the identity query of $Path" }
+        $key = [VenueLeaseBatchFinalPath]::IdentityOf($h, [ref]$links)
+    } finally { $h.Dispose() }
     [pscustomobject]@{ key = $key; links = [int]$links }
+}
+
+function Get-GuardedTreeItems([string]$Root, [switch]$FilesOnly) {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 10 A3): what Get-ChildItem -Force -Recurse lists under $Root (-FilesOnly: its -File list), walked ONE folder at a time, and
+    # each folder's listing starts inside the guard's read window (Test-GuardReadStart throws GUARD_END past it; a no-op with no guard budget). The eager recursive cmdlet passed
+    # one check and then opened and listed every nested folder, past the window. As -Recurse without -FollowSymlink, a folder that is a link is listed, never walked into.
+    $items = [System.Collections.Generic.List[object]]::new()
+    $todo = [System.Collections.Generic.Stack[string]]::new()
+    $todo.Push($Root)
+    while ($todo.Count -gt 0) {
+        $dir = $todo.Pop()
+        Test-GuardReadStart "the listing of $dir"
+        foreach ($c in @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)) {
+            if ($c.PSIsContainer) {
+                if (-not ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $todo.Push($c.FullName) }
+                if ($FilesOnly) { continue }
+            }
+            $items.Add($c)
+        }
+    }
+    $items
 }
 
 # r11 (sol r10 blocker 1 / fable H1; card LEASE-BATCH-MULTI-BUILD-1): the runner's outputs are not only the files in -RunDir. VenueChain.psm1 also writes, under the claim dir, every
@@ -695,7 +734,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                 Test-GuardReadStart "the existence of $dp"   # (r5 pass 9 A2)
                 if (-not (Test-Path -LiteralPath $dp -PathType Container)) { continue }
                 Test-GuardReadStart "the listing of $dp"   # (r5 pass 9 A2)
-                foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -Recurse -ErrorAction Stop | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {
+                foreach ($c in @(Get-GuardedTreeItems $dp | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })) {   # (r7 pass 10 A3: one folder at a time, each inside the window)
                     Test-GuardReadStart "the target of $($c.FullName)"   # (r5 pass 9 A2)
                     $target =$(try { Get-PhysicalPath $c.FullName } catch { $null })
                     if ($target) { $linked += [pscustomobject]@{ name = $c.Name; isDir = [bool]$c.PSIsContainer; physical = $target; nested = $true } }
@@ -734,7 +773,7 @@ function Get-RunDirOutputRefusal([string]$Path) {
                     $lk = @($z.linked | Where-Object { $_.isDir -and -not $_.nested -and $_.name -ieq $d })
                     if ($lk.Count -gt 0) { $dp = $lk[0].physical }
                     Test-GuardReadStart "the existence of $dp"   # (r5 pass 9 A2)
-                    if (Test-Path -LiteralPath $dp -PathType Container) { Test-GuardReadStart "the listing of $dp"; foreach ($c in @(Get-ChildItem -LiteralPath $dp -Force -File -Recurse -ErrorAction Stop)) { $scan.Add($c) } }
+                    if (Test-Path -LiteralPath $dp -PathType Container) { Test-GuardReadStart "the listing of $dp"; foreach ($c in @(Get-GuardedTreeItems $dp -FilesOnly)) { $scan.Add($c) } }   # (r7 pass 10 A3)
                 }
                 foreach ($c in $scan) {
                     Test-GuardReadStart "the identity of $($c.FullName)"   # (r4 pass 8 A4)
@@ -898,7 +937,7 @@ function Find-AcceptedIdentityInCopyZones([string]$Key) {
             foreach ($p in $z.leaf) { if ([regex]::IsMatch($c.Name, $p, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)) { $own = $true; break } }
             if (-not $own) { continue }
             Test-GuardReadStart "the listing of $($c.FullName)"
-            $files = $(if ($c.PSIsContainer) { @(Get-ChildItem -LiteralPath $c.FullName -Force -File -Recurse -ErrorAction Stop) } else { @($c) })
+            $files = $(if ($c.PSIsContainer) { @(Get-GuardedTreeItems $c.FullName -FilesOnly) } else { @($c) })   # (r7 pass 10 A3: one folder at a time, each listing inside the window)
             foreach ($f in $files) { Test-GuardReadStart "the identity of $($f.FullName)"; if ((Get-FileIdentity $f.FullName).key -ceq $Key) { return "$($f.FullName), a file this run writes under $($z.label)" } }
         }
     }
@@ -1274,6 +1313,7 @@ $script:GuardWorkerFunctions = @('Get-InputOutputRefusal', 'Get-InputContentRefu
     'Test-GuardAskRoom', 'Find-AcceptedIdentityInCopyZones',   # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2 (pass 5 A3, A4, A5)
     'Get-GuardUtcNow', 'Get-GuardEndHit',   # r3 (pass 6 A1, pass 7 A4): Test-GuardAskRoom's UTC read of the absolute end; no read starts past it
     'Test-GuardReadStart', 'Select-GuardEndAnswer',   # r4 (pass 8 A4, A6): no zone or census read starts past the window; the sticky answers outrank the end hit
+    'Get-GuardedTreeItems',   # r7 (pass 10 A3): the zone and census tree walks, one folder listing at a time inside the window
     'Get-SpecReadBoundSec', 'Read-SpecBytesWithin', 'Get-BytesSha256', 'Add-JudgedInputId')   # r19 (sol r18 B1, B2): the bounded spec read and its binding to the judged bytes
 $script:GuardWorker = {
     param($A)
