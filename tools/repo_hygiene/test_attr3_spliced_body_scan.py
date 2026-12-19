@@ -6050,6 +6050,63 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
                        "-icontains $parent.Type.TypeName.FullName"):
             self.assertIn(needle, text)
 
+    def test_r19p2_a1_an_input_is_read_from_the_bytes_held_not_by_its_spelling(self) -> None:
+        """r19 adversary pass 2 A1 verbatim shape: -TemplateFile C:\\fixture\\Current\\T.ps1, Current a junction to A (Get-Date); it is
+        retargeted to B (Get-Culture) after the hold and restored before the end check. The hold was on A's file, but ReadAllText and
+        ParseFile reopened the SPELLING and read B. The text is now decoded from the bytes held at the first read (Get-ScannedInputText,
+        the file its spelling opened then), every later read of that spelling reads them too, and the spelling is bound to that file
+        (a retarget left in place ends the run). The module loop keeps Read-ModuleFile's own hold (-Keep), so there is no gap between the
+        read and the hold. Rows: retargeted (text stays A's; end check throws), control (no retarget)."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r19p2-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            for leaf, line in (("A", "Get-Date"), ("B", "Get-Culture")):
+                (td / leaf).mkdir()
+                (td / leaf / "T.ps1").write_text(line + "\n", encoding="utf-8")
+            script = self.scanner_function_script(["Get-ScannedInputText", "Register-ScannedInput", "Get-ScannedInputHash", "Close-ScannedInputs",
+                                                   "Register-CallPathBinding", "Assert-ScanInputsUnchanged", "Get-PhysicalPath",
+                                                   "ConvertFrom-DevicePathSpelling", "ConvertFrom-LoopbackAdminShare"]) + (
+                f"$dir = '{td}'\n"
+                "$out = [ordered]@{}\n"
+                "foreach ($row in @('control', 'retarget')) {\n"
+                "  $script:scannedInputHashes = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $script:scannedInputBytes = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)\n"
+                "  $script:callPathBindings = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)\n"
+                "  $script:heldInputs = [System.Collections.Generic.List[object]]::new()\n"
+                "  $script:scanCost = [ordered]@{ inputReadWork = 0L }\n"
+                "  $cur = Join-Path $dir \"Current-$row\"\n"
+                "  $null = New-Item -ItemType Junction -Path $cur -Target (Join-Path $dir 'A')\n"
+                "  $spelled = Join-Path $cur 'T.ps1'\n"
+                "  $first = (Get-ScannedInputText $spelled).Trim()\n"
+                "  if ($row -eq 'retarget') { [IO.Directory]::Delete($cur); $null = New-Item -ItemType Junction -Path $cur -Target (Join-Path $dir 'B') }\n"
+                "  $second = (Get-ScannedInputText $spelled).Trim()\n"
+                "  try { Assert-ScanInputsUnchanged; $end = 'kept' } catch { $end = 'threw' }\n"
+                "  Close-ScannedInputs\n"
+                "  $out[$row] = \"$first|$second|$end\"\n"
+                "}\n"
+                "$out | ConvertTo-Json -Compress\n")
+            got = json.loads(self.run_probe(script, "attr3-r19p2-a1p-"))
+        self.assertEqual(got, {"control": "Get-Date|Get-Date|kept", "retarget": "Get-Date|Get-Date|threw"})
+        text = SCANNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+        for needle in ("$text = Get-ScannedInputText $generator\n", "Invoke-Scan $file (Get-ScannedInputText $file)",
+                       "ParseInput((Get-ScannedInputText $Path), $sourcePath, [ref]$tokens, [ref]$errors)",
+                       "$moduleFile = Read-ModuleFile $modulePath -Keep\n"):
+            self.assertIn(needle, text)
+        for gone in ("[IO.File]::ReadAllText((Register-ScannedInput", "ParseFile((Register-ScannedInput"):
+            self.assertNotIn(gone, text)
+
+    def test_r19p2_a3_one_module_named_n_times_is_read_once(self) -> None:
+        """r19 adversary pass 2 A3 verbatim shape (TB-01 scaling, counts at n, 2n, 4n): one module of n lines named n times as -ModulePath.
+        Each repeat was read in full (two stream copies and a hash read) before it was found to be the same module, and the end check
+        repeated that: 6n(n+1) bytes, uncounted. A repeated spelling is now skipped before any read, a new spelling of a module already
+        read is bound without reading it again (its bytes are held), and every byte the scan reads from an input is charged to
+        inputReadWork."""
+        def build(run_dir, size):
+            module = run_dir / "M.psm1"
+            module.write_text(standard_extractor_module(["Probe"]) + "#\n" * size, encoding="utf-8")
+            (run_dir / "src.ps1").write_text(self.CALL, encoding="utf-8")
+            return [module] * max(size, 1), [run_dir / "src.ps1"]
+        self.assert_linear({"r19p2-a3-one-module-named-n-times": (build, ("inputReadWork",))})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
