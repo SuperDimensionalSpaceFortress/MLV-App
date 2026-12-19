@@ -2841,36 +2841,28 @@ class GeneratorTests(_GeneratorCase):
                      "        $extraEnvPairs = @(\"MLVAPP_GPU_PLAYBACK_RECON = '0'\", \"MLVAPP_GPU_EXPORT = '0'\")\n"
                      "        if ($QualityMode -ne '') { $extraEnvPairs = @(\"MLVAPP_PLAYBACK_QUALITY_MODE = '$QualityMode'\") + $extraEnvPairs }\n"
                      "        $captureCommand += \" -ExtraEnv @{ $($extraEnvPairs -join '; ') }\"\n"
-                     "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n",
-                     # r4 (adversary A1 on ecf8ffd5): every other inherited MLVAPP_* variable is removed from the job's process before the two switches are set
-                     "        $scrubbedNames = [hashtable]::new([StringComparer]::OrdinalIgnoreCase)\n"
-                     "        foreach ($inheritedName in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {\n"
-                     "            if ($inheritedName.StartsWith('MLVAPP_', [StringComparison]::OrdinalIgnoreCase) -and -not [string]::Equals($inheritedName, "
-                     "'MLVAPP_HUB_PLAYBACK_CI_FIXTURE', [StringComparison]::OrdinalIgnoreCase)) {\n",
-                     # r15 (r14 adversary pass A2 on d9749c9e): the scrub records each removed name's REAL value for the guard, read before the removal
-                     "                $scrubbedNames[$inheritedName] = [string][Environment]::GetEnvironmentVariable($inheritedName)\n            }\n        }\n",
-                     # r15 (r15 adversary pass A2 on 600d8ea2): the names are removed only after the guard has judged them, still inherited
-                     "        foreach ($scrubbedName in @($scrubbedNames.Keys)) { [Environment]::SetEnvironmentVariable([string]$scrubbedName, [NullString]::Value) }\n",
-                     # r14 (r13 adversary pass-2 A1 on b3b1a1c5; r14 pass A1 on ec0bd66e named this seam): the names the scrub removed are judged by the verified
-                     # bundle's own guard in the job's process, and a refusal is the capture's, decided before anything launches
-                     "        if ($scrubbedNames.Count -gt 0) {\n"
-                     "            $judgeMarker = 'REFERENCE_FRAME_SCRUB_JUDGED_ACCEPTED'\n",
-                     # r15 (r15 adversary pass A2 on eabe7234; A1, A2 on 600d8ea2), r17 (r16 pass A2 on cf62b0fa; r17 pass A1, A2 on 6a36effd; A1 on d03cff86), r18
-                     # (r17 pass A1 on 204ef128): the judge is the bundled capture itself, run by the job's own capture command in a child pwsh and stopped by line
-                     # breakpoints after its guard statement (the lines are the generator's, test_the_judging_child_runs_the_bundled_capture_itself_and_stops_after_its_guard);
-                     # a Start-Process breakpoint keeps the judge from ever launching the app
-                     "            $judgeCommand = ('$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + ''' -Line (",
-                     ") -Action { [Console]::Out.WriteLine(''' +\n"
-                     "                $judgeMarker + '''); [Console]::Out.Flush(); [Environment]::Exit(0) }; $null = Set-PSBreakpoint -Command Start-Process -Action { ' +\n"
-                     "                '[Console]::Out.WriteLine(''REFERENCE_FRAME_SCRUB_JUDGE_REACHED_A_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) }; ' + $captureCommand +\n"
-                     "                '; if ($null -eq $LASTEXITCODE) { exit 232 }; exit $LASTEXITCODE')\n"
-                     "            $guardOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $judgeCommand 2>&1 | ForEach-Object { \"$_\" })\n"
-                     "            $guardRc = $LASTEXITCODE\n"
-                     "            if ($guardRc -eq 44) {\n                $captureRefusal = $guardOutput\n"
-                     "            } elseif ($guardRc -ne 0 -or $guardOutput.Count -eq 0 -or $guardOutput[-1] -cne $judgeMarker) {\n"
-                     "                throw \"SCRUB_GUARD_FAILED exit=$guardRc $($guardOutput -join ' | ')\"\n            }\n        }\n",
-                     "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n        # FAIL CLOSED",
-                     "    if ($null -ne $captureRefusal) {\n",
+                     "        # 'off' is set in this process too, so the capture and the app inherit it whatever the capture does with the hashtable (adversary A5 on cc0944cb)\n"
+                     "        $env:MLVAPP_GPU_PLAYBACK_RECON = '0'\n        $env:MLVAPP_GPU_EXPORT = '0'\n",
+                     # r4 (adversary A1 on ecf8ffd5): every other inherited MLVAPP_* variable is removed before the app starts. r14-r17 (r13 pass-2 A1 on b3b1a1c5 and
+                     # its successors), r18 (r17 pass A1 on 204ef128; r18 pass A1, A2 on 9bf0733a): the capture runs ONCE, inheriting the names, so its own guard
+                     # judges them in its own scope and every exit is its own; the scrub runs inside it, once, at line breakpoints after its guard statement (the
+                     # lines are the generator's, test_the_off_capture_scrubs_inside_itself_right_after_its_guard), keeping the CI-fixture guard, this job's hashtable
+                     # keys, the names the capture writes by name, and any value the capture changed; a Start-Process breakpoint refuses a launch before the scrub
+                     "        $scrubKeep = @('MLVAPP_HUB_PLAYBACK_CI_FIXTURE') + @(foreach ($pair in $extraEnvPairs) { ($pair -split ' = ', 2)[0] }) + @(",
+                     "        $captureCommand = ('$global:ReferenceFrameScrubInherited = @{}; foreach ($n in @([Environment]::GetEnvironmentVariables().Keys)) { ' +\n"
+                     "            'if (([string]$n).StartsWith(''MLVAPP_'', [StringComparison]::OrdinalIgnoreCase)) { $global:ReferenceFrameScrubInherited[[string]$n] = "
+                     "[string][Environment]::GetEnvironmentVariable([string]$n) } }; ' +\n"
+                     "            '$global:ReferenceFrameScrubKeep = @(' + (@($scrubKeep | ForEach-Object { \"'$_'\" }) -join ', ') + '); ' +\n"
+                     "            '$null = Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + ''' -Line (",
+                     ") -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +\n"
+                     "            '$global:ReferenceFrameScrubDone = $true; foreach ($n in @($global:ReferenceFrameScrubInherited.Keys)) { if ($global:ReferenceFrameScrubKeep -contains $n -or ' +\n"
+                     "            '-not [string]::Equals([string][Environment]::GetEnvironmentVariable($n), $global:ReferenceFrameScrubInherited[$n], [StringComparison]::Ordinal)) { continue }; ' +\n"
+                     "            '[Environment]::SetEnvironmentVariable($n, [NullString]::Value) } } }; ' +\n"
+                     "            '$null = Set-PSBreakpoint -Command Start-Process -Action { if ($null -eq $global:ReferenceFrameScrubDone) { ' +\n"
+                     "            '[Console]::Out.WriteLine(''CAPTURE: REFUSED - REFERENCE_FRAME_SCRUB_NOT_DONE_BEFORE_LAUNCH''); [Console]::Out.Flush(); [Environment]::Exit(231) } }; ' + $captureCommand)\n"
+                     "        # FAIL CLOSED",
+                     "    $captureOutput = @(& pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $captureCommand 2>&1 | ForEach-Object { \"$_\" })\n"
+                     "    $captureRc = $LASTEXITCODE\n",
                      "if ($captureRc -ne 0 -and ($captureRc -lt 1 -or $captureRc -gt 199)) { $captureRc = 199 }\n$viewsChanged = ($captureRc -eq 0 -and -not $viewsIntactAfterCapture)\n",
                      "$candidateInvalidMarker = $null\n$candidateQuarantined = $null\nif ($viewsChanged -and (Test-Path -LiteralPath $candidatePath -PathType Leaf)) {\n",
                      "captureParameters = [ordered]@{ seconds = $Seconds; presentedFrames = $PresentedFrames; gpuPlaybackRecon = $GpuPlaybackRecon }\n",
@@ -4182,13 +4174,13 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
                 else:
                     self.assertEqual(ran.returncode, 0, f"adversary r17 A1 on d03cff86 ({label}): the job refused a request the capture accepts: " + ran.stdout + ran.stderr + said)
 
-    def test_the_judging_child_runs_the_bundled_capture_itself_and_stops_after_its_guard(self) -> None:
-        # r18 (adversary r17 pass A1 on 204ef128, and the d03cff86-A1 residual): the r17 judging child MIRRORED the capture's preamble (four variables, its
-        # -ExtraEnv, the dot-source, the two calls), so whatever else the capture had in scope at its guard (its bound parameters, its pre-gate variables, and
-        # any other -ToolsCommit capture's own preamble) was missing there. The child now runs the bundled capture script itself, with the job's own
-        # capture command, under line breakpoints on every line from the first top-level statement after the one holding its guard calls to the script's
-        # last line, whose action prints a marker and exits 0 before that statement runs; a Start-Process command breakpoint exits 231 if anything ever got
-        # past them. The baked lines are the committed capture's own, read here from its AST the same way, and no mirrored preamble is left.
+    def test_the_off_capture_scrubs_inside_itself_right_after_its_guard(self) -> None:
+        # r18 (adversary r17 pass A1 on 204ef128, and the d03cff86-A1 residual; r18 pass A1, A2 on 9bf0733a): the r17 judging child MIRRORED the capture's
+        # preamble, so whatever else the capture had in scope at its guard was missing there; a child running the capture's prefix then ran its side effects
+        # twice and turned its pre-guard exits into 227. The capture now runs once, inheriting the names, and scrubs them in its own process under line
+        # breakpoints on every line from the first top-level statement after the one holding its guard calls to the script's last line; a Start-Process
+        # command breakpoint refuses a launch before the scrub. The baked lines are the committed capture's own, read here from its AST the same way; the
+        # names the capture writes by name are kept; no judging child and no mirrored preamble is left.
         capture_path = ROOT / "tools" / "profiling" / "capture-reference-frame.ps1"
         command = ("$ast = [System.Management.Automation.Language.Parser]::ParseFile(" + _q(str(capture_path)) + ", [ref]$null, [ref]$null); "
                    "$s = @($ast.EndBlock.Statements); for ($i = 0; $i -lt $s.Count; $i++) { "
@@ -4201,9 +4193,11 @@ class EmittedJobOnAFixtureAgentRootTests(_GeneratorCase):
         self.assertIn(f"-Line ({first}..{last})", block, "the judging child does not stop at the committed capture's first statement after its guard")
         self.assertIn("Set-PSBreakpoint -Script ''' + $bundleCapture.Replace(\"'\", \"''\") + '''", block)
         self.assertIn("Set-PSBreakpoint -Command Start-Process", block)
-        self.assertIn("+ $captureCommand +", block, "the judging child does not run the job's own capture command")
-        for mirrored in ("$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "$env:MLVAPP_CRASH_FORENSICS_LOG_DIR", "$scrubGuardPath", "'$ExtraEnv = @{ '"):
-            self.assertNotIn(mirrored, block, f"the judging child still mirrors the capture's preamble ({mirrored})")
+        self.assertIn("' + $captureCommand)", block, "the scrub does not wrap the job's own capture command")
+        for name in ("MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "MLVAPP_PLAYBACK_SMOKE_TELEMETRY", "MLVAPP_INTERACTIVE_TRACE", "MLVAPP_CRASH_FORENSICS_LOG_DIR", "MLVAPP_RUN_NONCE"):
+            self.assertIn(f"'{name}'", block, f"the scrub does not keep {name}, which the capture writes by name")
+        for gone in ("$env:MLVAPP_PLAYBACK_PHASE3_UNATTENDED", "$scrubGuardPath", "'$ExtraEnv = @{ '", "$judgeCommand", "$captureRefusal", "$scrubbedNames"):
+            self.assertNotIn(gone, block, f"the off job still judges apart from the capture ({gone})")
 
     def test_the_judgement_runs_in_the_captures_own_script_scope(self) -> None:
         # r18, adversary r17 pass A1 on 204ef128, its own input and its class: the capture binds [int]$Seconds = 30 (and its other parameters, and its
