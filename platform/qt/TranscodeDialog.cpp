@@ -11,17 +11,22 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QDebug>
-#include <QProcess>
+#include <QMessageBox>
+#include <QPushButton>
 #include <QSettings>
 #include "AutomationSettings.h"
 
 //Constructor
 TranscodeDialog::TranscodeDialog(QWidget *parent) :
     QDialog(parent),
-    ui(new Ui::TranscodeDialog)
+    ui(new Ui::TranscodeDialog),
+    m_runner(this)
 {
     ui->setupUi(this);
     setWindowFlags( Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint );
+
+    connect(&m_runner, &TranscodeJobRunner::finished,
+            this, &TranscodeDialog::onTranscodeFinished);
 
     m_importList.clear();
     ui->treeWidget->hideColumn( 1 );
@@ -56,10 +61,17 @@ TranscodeDialog::TranscodeDialog(QWidget *parent) :
 //Destructor
 TranscodeDialog::~TranscodeDialog()
 {
+    m_runner.cancelAndWait();
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( "lastTranscodeSourcePath", m_lastSourcePath );
     set.setValue( "lastTranscodeTargetPath", m_lastTargetPath );
     delete ui;
+}
+
+void TranscodeDialog::reject()
+{
+    m_runner.cancelAndWait();
+    QDialog::reject();
 }
 
 //Get the transcoded file list for importing
@@ -146,6 +158,8 @@ bool TranscodeDialog::supportedFileType(QString fileName)
 //Transcode via RAW2MLV
 void TranscodeDialog::on_pushButtonTranscode_clicked()
 {
+    if( m_runner.isRunning() ) return;
+
     QString folderName = QFileDialog::getExistingDirectory(this, tr("Choose Destination Folder"),
                                                       m_lastTargetPath,
                                                       QFileDialog::ShowDirsOnly
@@ -154,6 +168,7 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     m_lastTargetPath = folderName;
     m_importList.clear();
 
+    QList<TranscodeTask> tasks;
     //For all clips
     for( int i = 0; i < ui->treeWidget->topLevelItemCount(); i++ )
     {
@@ -181,7 +196,8 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         //Output
-        args << "-o" << folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        const QString outPath = folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        args << "-o" << outPath;
 
         //Compress
         if( ui->checkBoxCompress->isChecked() )
@@ -230,10 +246,30 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         qDebug() << command << args;
-        QProcess process;
-        process.execute( command, args );
-
-        m_importList.append( QString( "%1/%2" ).arg( folderName ).arg( ui->treeWidget->topLevelItem(i)->text(2) ) );
+        tasks.append(TranscodeTask{command, args, outPath});
     }
-    close();
+
+    ui->pushButtonTranscode->setEnabled( false );
+    ui->pushButtonAddPics->setEnabled( false );
+    ui->pushButtonAddSequence->setEnabled( false );
+    m_runner.start(tasks);
+}
+
+void TranscodeDialog::onTranscodeFinished(const QStringList &succeededOutputs,
+                                          const QStringList &errors,
+                                          bool cancelled)
+{
+    m_importList = succeededOutputs;
+    ui->pushButtonTranscode->setEnabled( ui->treeWidget->topLevelItemCount() > 0 );
+    ui->pushButtonAddPics->setEnabled( true );
+    ui->pushButtonAddSequence->setEnabled( true );
+
+    if( !cancelled && !errors.isEmpty() )
+    {
+        QMessageBox::warning(this, tr("Transcode finished with errors"), errors.join(QStringLiteral("\n")));
+    }
+    if( !cancelled )
+    {
+        close();
+    }
 }
