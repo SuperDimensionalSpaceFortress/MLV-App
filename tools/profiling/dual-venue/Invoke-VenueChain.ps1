@@ -672,6 +672,13 @@ if (-not $planDeadlineHit) {
     } catch [System.OperationCanceledException] {
         $chainLogSafe = $false
         Write-ChainDiag "the output census refused ($($_.Exception.Message -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
+    } catch {
+        # r10 (adversary pass 16 A4): with a transcript refusal already decided, a census input that THROWS (a -ClaimDir on a PowerShell drive that does not exist, any
+        # lookup error) ended the run with no typed stop and no CHAIN_RESULT. It is the census not clearing the outputs: the chain log stays OFF and the decided
+        # TRANSCRIPT_PATH_REFUSED stop, its LEG lines and CHAIN_RESULT go to stdout. With no refusal decided, the error ends the run as before.
+        if (-not $transcriptRefusal) { throw }
+        $chainLogSafe = $false
+        Write-ChainDiag "the output census could not run ($($_.Exception.Message -replace '\s+', ' ')): the TRANSCRIPT_PATH_REFUSED record goes to stdout only"
     } finally { $script:censusUnderRefusal = $false }
 }
 
@@ -1103,7 +1110,10 @@ if ($PreferQuietWindows -and -not $transcriptRefusal -and -not $planDeadlineHit)
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
 }
-L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
+# r10 (adversary pass 16 A4 sibling :1101): the claim path named here is the same fallible lookup the census makes; under a decided transcript refusal the census error
+# is kept off the run, so this line names the lookup error instead of throwing before the typed stop and CHAIN_RESULT
+$chainStartClaim = try { Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir } catch { "<unresolved: $($_.Exception.Message -replace '\s+', ' ')>" }
+L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$chainStartClaim deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
 if ($transcriptRefusal) { $stopReason = 'TRANSCRIPT_PATH_REFUSED'; $exitCode = 2; L "CHAIN_STOP TRANSCRIPT_PATH_REFUSED $transcriptRefusal (a transcript name in -RunDir is not a regular file; no probe, claim or leg)" }
 

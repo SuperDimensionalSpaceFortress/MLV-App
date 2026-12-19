@@ -746,6 +746,27 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("quiet-01-fx-a-spec-pre-claim.out.txt", r.stdout + r.stderr)
 
+    def test_r10_p16_a4_a_census_that_throws_after_a_decided_refusal_keeps_the_typed_stop(self) -> None:
+        """r10 (adversary pass 16 A4 on 68fb6418, sibling :1101): with a transcript refusal decided (a directory at a probe transcript name), the output census built its
+        inputs from -ClaimDir, and one on a PowerShell drive that does not exist THREW (DriveNotFound) past a catch that took only OperationCanceledException: no typed
+        stop, no CHAIN_RESULT. CHAIN_START made the same lookup. The decided TRANSCRIPT_PATH_REFUSED stop (exit 2), its LEG line and CHAIN_RESULT now stand, on stdout.
+        Control: with no refusal decided, the same -ClaimDir still ends the run as before (no leg, no CHAIN_RESULT claiming a refusal)."""
+        def args_with_claimdir(rd: Path) -> list[str]:
+            a = self.chain_args(rd, [self.specs[0]], "-NoSupplementary")
+            a[a.index("-ClaimDir") + 1] = "NoSuchVenueDrive:\\claims"
+            return a
+        rd = self.case / "r10-p16-a4"
+        (rd / "quiet-01-fx-a-spec-pre-claim.out.txt").mkdir(parents=True)
+        r = subprocess.run(args_with_claimdir(rd), capture_output=True, text=True, timeout=300, env=self.env())
+        self.assert_transcript_refused(r, rd, "quiet-01-fx-a-spec-pre-claim.out.txt", 1)
+        self.assertEqual(self.quiet_calls(), [], r.stdout + r.stderr)
+        rc = self.case / "r10-p16-a4-control"
+        rc.mkdir(parents=True)
+        c = subprocess.run(args_with_claimdir(rc), capture_output=True, text=True, timeout=300, env=self.env())
+        self.assertNotEqual(c.returncode, 0, c.stdout + c.stderr)
+        self.assertNotIn("TRANSCRIPT_PATH_REFUSED", c.stdout, c.stdout + c.stderr)
+        self.assertEqual(self.leg_calls(), [], c.stdout + c.stderr)
+
     # ---------------------------------------------------------------- VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (PR #1000 pass-7 A10)
     def assert_transcript_refused(self, r: subprocess.CompletedProcess, rd: Path, leaf: str, legs: int, kind: str = "directory") -> dict:
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
