@@ -1468,7 +1468,8 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
  * r19 (adversary bbb82791 A1): may_enter was the only look, so a caller paused after it (399 ms) started the first
  * deferred release after its session end had revoked (501 ms). The drain is now the gated one: may_release runs right
  * before EACH release and is where that release starts (the caller's gate swap), released after it; a refusal leaves
- * the rest queued and the read answers 0 with nothing filled. */
+ * the rest queued and the read answers 0 with nothing filled. The info fill calls the backend (describe), so it too
+ * starts only by may_release (released after the stamp): no backend call of this read starts after the revoke. */
 int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
                                            llrpGpuPlaybackReconBackendInfoEntryFn may_release,
@@ -1480,11 +1481,13 @@ int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * 
     memset(info, 0, sizeof(*info));
     if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;
     read = !llrpGpuPlaybackReconWedged() && may_enter && may_release && released && may_enter(ctx)
-        && llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx);
+        && llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)
+        && may_release(ctx);   /* r19 sibling: the fill calls the backend's describe, so it starts by the same claim */
     if(read)
     {
         llrawproc_gpu_recon_fill_backend_info(info);
         if(answered) answered(ctx);
+        released(ctx);
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_wake_waiters();

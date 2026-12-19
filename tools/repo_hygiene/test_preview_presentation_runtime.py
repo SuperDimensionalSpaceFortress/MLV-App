@@ -1272,10 +1272,14 @@ class AppWiringContractTests(unittest.TestCase):
         lock = body.index("if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;")
         check = body.index("read = !llrpGpuPlaybackReconWedged() && may_enter && may_release && released && may_enter(ctx)")
         # r19 (bbb82791 A1): the gated drain, which asks may_release before each release
-        drain = body.index("&& llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx);")
+        drain = body.index("&& llrawproc_gpu_recon_drain_deferred_releases_gated_locked(may_release, released, ctx)\n")
         self.assertNotIn("llrawproc_gpu_recon_drain_deferred_releases_locked();", body)
         fill = body.index("llrawproc_gpu_recon_fill_backend_info(info);")
         self.assertIn("if(read)\n    {\n        llrawproc_gpu_recon_fill_backend_info(info);", body)   # refused: no fill
+        # r19 sibling (the loader build, the first body): the fill calls the backend's describe, so it starts by the same claim
+        self.assertIn("&& may_release(ctx);", body)
+        self.assertLess(drain, body.index("&& may_release(ctx);"))
+        self.assertIn("        if(answered) answered(ctx);\n        released(ctx);\n    }", body)
         stamp = body.index("if(answered) answered(ctx);")
         unlock = body.rindex("pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);")
         self.assertLess(lock, check)
