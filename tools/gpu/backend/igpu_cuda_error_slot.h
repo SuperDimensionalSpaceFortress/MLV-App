@@ -50,6 +50,9 @@ struct Ring
  * (C++11 checks: the DLL build passes no -std, and MSVC defaults to C++14). */
 static_assert(sizeof(std::atomic<long>) == sizeof(long), "pending word layout");
 static_assert(ATOMIC_LONG_LOCK_FREE == 2, "pending word must be lock-free");
+/* r7: the sequence word is read through a const volatile unsigned long long *. */
+static_assert(sizeof(std::atomic<unsigned long long>) == sizeof(unsigned long long), "sequence word layout");
+static_assert(ATOMIC_LLONG_LOCK_FREE == 2, "sequence word must be lock-free");
 
 struct Slot
 {
@@ -57,6 +60,7 @@ struct Slot
     igpu_cuda_error_t last;
     Ring pending[kChannels];
     std::atomic<long> pending_size[kChannels]; /* == pending[c].size, stored under mutex */
+    std::atomic<unsigned long long> sequence;  /* r7: == last.count, stored under mutex after the note is queued */
 };
 
 inline int channel_of(const char * site)
@@ -104,6 +108,7 @@ inline void note(int code, const char * name, const char * site)
     r.note[(r.oldest + r.size) % kPending] = s.last;
     ++r.size;
     s.pending_size[channel].store(r.size, std::memory_order_relaxed);
+    s.sequence.store(s.last.count, std::memory_order_release);
 }
 
 inline int take(int channel, igpu_cuda_error_t * out)
@@ -151,6 +156,16 @@ inline const volatile long * pending_word(int channel)
 {
     if (channel < 0 || channel >= kChannels) return nullptr;
     return reinterpret_cast<const volatile long *>(&slot().pending_size[channel]);
+}
+
+/* r7: the count of the newest note queued on either channel (0 = none yet),
+ * for one atomic load and no lock. A note whose count is past a value read
+ * here was queued after that read: note() assigns counts under the mutex in
+ * order and stores the word last. The address is stable for the DLL's
+ * lifetime. */
+inline const volatile unsigned long long * sequence_word()
+{
+    return reinterpret_cast<const volatile unsigned long long *>(&slot().sequence);
 }
 
 /* r5: notes the channel's ring dropped since the DLL loaded (monotonic). */

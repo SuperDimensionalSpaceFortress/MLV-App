@@ -1799,8 +1799,9 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
                               "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
-                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
-                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan.
+                              // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: 4 events (a probe's older codes, then its own)
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);\n",
                               // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
                               "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
                               // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
