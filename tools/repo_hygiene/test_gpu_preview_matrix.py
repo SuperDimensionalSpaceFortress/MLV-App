@@ -1204,5 +1204,32 @@ class AdversaryR15Pass2Tests(unittest.TestCase):
                 self.assertIsNone(text)
 
 
+class AdversaryR18Tests(unittest.TestCase):
+    """GPU-PREVIEW-PRESENTATION-RUNTIME-1 r18: adversary bbb82791 A5, A7 (producer), each input as the finding gives it."""
+
+    cell_refused = AdversaryR14Tests.cell_refused
+
+    # A5: the pause row's playing lead-in is held to the row's backend and routes, not only to the per-presentation rules
+    def test_a5_a_fallback_presentation_in_the_pause_lead_in_costs_the_cell(self):
+        world = good_world()
+        m = find(world, "main-s2.jsonl")
+        pause_at = next(i for i, e in enumerate(m.events) if e["kind"] == "pause")
+        lead = m.events[pause_at - 1]
+        self.assertEqual(lead["kind"], "present")
+        lead.update(backend="cpu-fallback", route="cpu", reason="recon_busy")
+        _, refusals = self.cell_refused(world, 2, "pause")
+        self.assertIn("SILENT_FALLBACK", {r["code"] for r in refusals})
+
+    # A7: a session with its header and no phase (only an end record) is malformed and costs one refusal
+    def test_a7_a_session_with_no_phase_costs_a_refusal(self):
+        world = good_world()
+        sessions = [s.parsed() for s in world]
+        extra = copy.deepcopy(find(world, "main-s2.jsonl").parsed())
+        extra["name"] = "main-s2-extra.jsonl"
+        extra["events"] = [{"kind": "end", "seq": 1}]
+        rows, refusals = gpm.assemble(sessions + [extra], BINDING, "bachelor", CLIPS)
+        self.assertEqual(len([r for r in refusals if r["code"] == "BAD_EVIDENCE"]), 1, refusals)
+
+
 if __name__ == "__main__":
     unittest.main()

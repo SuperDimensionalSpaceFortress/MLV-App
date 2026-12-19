@@ -439,6 +439,8 @@ def _phases(session: dict) -> list[dict]:
             current["events"].append(ev)
     # r14 (adversary 57fe0914 A17): assemble's own contract, not only the loader's, refuses a session with no end record
     refuse(ended, "BAD_EVIDENCE", f"{session['name']} has no end record (truncated session)")
+    # r18 pass 1 (adversary bbb82791 A7): a session that measured nothing is malformed, never silently empty
+    refuse(phases, "BAD_EVIDENCE", f"{session['name']} has no phase")
     for ph in phases:
         refuse(ph["end"] is not None, "BAD_EVIDENCE", f"{session['name']} phase {ph['mode']} never closed")
     # r15 (adversary 3f4185a1 A8): the session plays the request's clip A; clip B only ever appears inside aba
@@ -543,6 +545,11 @@ def build_row(scale: int, mode: str, phase: dict, clips_by_token: dict) -> dict:
     routes = {p.get("route") for p in presents}
     refuse(routes <= set(ROUTES[backend]), "SILENT_FALLBACK",
            f"{mode} s{scale} {backend} rows on routes {sorted(map(str, routes))}")
+    # r18 pass 1 (adversary bbb82791 A5): the pause row's playing lead-in is held to the row's backend and routes too
+    lead_in = _presents(phase)
+    refuse({p.get("backend") for p in lead_in} == {backend}
+           and {p.get("route") for p in lead_in} <= set(ROUTES[backend]), "SILENT_FALLBACK",
+           f"{mode} s{scale} a presentation of the phase left the row's {backend} backend or its routes")
     actual = {p.get("actual_scale") for p in presents}
     refuse(len(actual) == 1, "BAD_SCALE", f"{mode} s{scale} mixes actual scales {sorted(map(str, actual))}")
     actual = actual.pop()
