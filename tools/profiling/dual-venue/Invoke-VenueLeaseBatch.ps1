@@ -1038,8 +1038,12 @@ function Get-InputOutputRefusal {
         # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A3, siblings :1031 :1059): a classification the window cut (not started, or a GUARD_END inside it) is NO
         # answer about the input. On the first ask nothing has answered yet, so the pass returns the no-answer end hit (the sticky answers first) and a claim poll asks
         # again; it was INPUT_UNREADABLE, an answered refusal that skipped the claim-wait retry (exit 2). On a later ask the last ANSWERED classification stands.
+        # r9 (adversary pass 17 A2): a later listing the window CUT (refusalGuardEnded) answers nothing, so an earlier ask's answered classification stands ($keptAnswer);
+        # r9 (pass 17 A1): a re-ask the room cut ($askRoomCut) after a classification that OPENED the input leaves the alias listing unanswered: the end hit, below
+        $keptAnswer = $false; $askRoomCut = $false
         for ($ask = 1; $ask -le 3; $ask++) {
             $why = Get-RunDirOutputRefusal $g.path
+            if ($why -and $script:refusalGuardEnded -and $code) { $keptAnswer = $true; break }
             if (-not $why -or -not $script:refusalInputUnopened) { $code = ''; break }
             $answered = $code
             if (-not (Test-GuardAskRoom 0)) {   # (r3 pass 7 A4: the classification read is a read too; none starts past the end)
@@ -1052,11 +1056,15 @@ function Get-InputOutputRefusal {
                 $code = $answered; break
             }
             # (r3 pass 6 A1: and checked again AFTER the pause, which can overshoot: no listing starts past the budget or its absolute end)
-            if ($ask -lt 3) { if (-not (Test-GuardAskRoom)) { break }; [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { break } }
+            if ($ask -lt 3) { if (-not (Test-GuardAskRoom)) { $askRoomCut = $true; break }; [Threading.Thread]::Sleep(200); if (-not (Test-GuardAskRoom 0)) { $askRoomCut = $true; break } }
         }
         # (r4 pass 8 A4: a listing whose next read would have started past the read window answered nothing about this input: the sticky answers, then the end hit)
-        if ($why -and $script:refusalGuardEnded) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the listing' -Ended)) }
-        if ($why -and $script:refusalInputUnopened -and -not $code) { $code = 'INPUT_UNREADABLE' }
+        if ($why -and $script:refusalGuardEnded -and -not $keptAnswer) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'a read of the listing' -Ended)) }
+        if ($why -and $script:refusalInputUnopened -and -not $code) {
+            # (r9 pass 17 A1: the input OPENED on its last classification and the room cut the re-listing: no answer about an alias, the end hit; not INPUT_UNREADABLE from the stale listing)
+            if ($askRoomCut) { return (Select-GuardEndAnswer $outputUnresolved $unresolved $goneBuild (Get-GuardEndHit $g 'the re-listing' -Ended)) }
+            $code = 'INPUT_UNREADABLE'
+        }
         if ($why -and $script:refusalOutputUnresolved) {
             # r12 (#704 merge): an output zone that will not resolve (-RunDir itself, a junction to it gone) under a guard budget is a location left unknown too (#705 r5 adversary
             # pass 2 A2), so -RunDir is not read again unbounded on the main thread (test_artifact_preflight_r5_adv_p2_a2_a_rundir_junction_removed_after_the_open_...)
@@ -1506,9 +1514,20 @@ function Invoke-InputGuard {
         }
         # (r3 pass 7 A3: and only inside the RELATIVE wait too: a thread descheduled past it that wakes to a completed worker, or a worker that completed between the last slice and
         # here, is past its cutoff all the same)
-        $done = -not $waitCutSeen -and $async.IsCompleted -and $waitClock.Elapsed.TotalSeconds -le $waitSec -and -not ($null -ne $endUtc -and (Get-GuardUtcNow) -gt $endUtc.AddSeconds(0.5))
-        # (r4 pass 8 A2: and inside the cutoff on the BUDGET'S clock: a stall before $waitClock started cannot move the original budget end plus the grace)
-        if ($done -and $null -ne $waitCutSec -and $gb.clock.Elapsed.TotalSeconds -gt $waitCutSec) { $done = $false }
+        # r9 (adversary pass 17 A4): the acceptance read UTC and THEN the budget's clock, so a caller suspended between them took an answer past the absolute cutoff on a UTC
+        # sample inside it. It brackets two UTC reads with the budget's clock now (C1 U1 C2 U2 C3, as Test-GuardAskRoom): the smaller upper bound on UTC at C3 (never below
+        # a raw sample) must be inside the end plus the grace, and C3, the LAST read, inside the cutoff on the budget's clock (r4 pass 8 A2)
+        $done = -not $waitCutSeen -and $async.IsCompleted -and $waitClock.Elapsed.TotalSeconds -le $waitSec
+        $doneC1 = $gb.clock.Elapsed.TotalSeconds
+        if ($done -and $null -ne $endUtc) {
+            $doneU1 = Get-GuardUtcNow; $doneC2 = $gb.clock.Elapsed.TotalSeconds; $doneU2 = Get-GuardUtcNow; $doneC3 = $gb.clock.Elapsed.TotalSeconds
+            $doneB1 = $doneU1.AddSeconds([Math]::Max(0.0, $doneC3 - $doneC1)); $doneB2 = $doneU2.AddSeconds([Math]::Max(0.0, $doneC3 - $doneC2))
+            $doneAt = $(if ($doneB1 -le $doneB2) { $doneB1 } else { $doneB2 })
+            foreach ($u in @($doneU1, $doneU2)) { if ($u -gt $doneAt) { $doneAt = $u } }
+            if ($doneAt -gt $endUtc.AddSeconds(0.5)) { $done = $false }
+            $doneC1 = $doneC3
+        }
+        if ($done -and $null -ne $waitCutSec -and $doneC1 -gt $waitCutSec) { $done = $false }
         if (-not $done) {
             $abandoned = $true
             & (Get-Module VenueChain) { $script:VenueAbandonedReads++ }
@@ -1910,7 +1929,11 @@ function Get-SpecReadBoundSec {
     # worker (no -DeadlineUtc in its scope) has the cap: the worker is itself given up on at its guard budget, and its callers pass that budget's remainder instead.
     $dl = Get-Variable -Name deadline -ValueOnly -ErrorAction Ignore
     $cap = 120.0
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 17 A3): which limit set THIS bound is recorded, so a caller tells a deadline-bounded timeout from a cap one by
+    # the bound the read had, never by a wall-clock re-read after it (a UTC clock stepped back during the read made a deadline-bounded timeout a usage refusal)
+    $script:SpecReadBoundByDeadline = $false
     if ($dl -isnot [datetime]) { return $cap }
+    $script:SpecReadBoundByDeadline = (($dl - [DateTime]::UtcNow).TotalSeconds - 2.0) -lt $cap
     # adversary pass 22 A1 (on d8ad4c8d): no floor. A 1 s floor let a read that started with 0.25 s left end 0.75 s past the deadline; a room under the reserve is a bound of 0, and
     # Read-SpecBytesWithin starts no read on it (TIMEOUT at once), so every caller's typed refusal lands before -DeadlineUtc
     # r20 (hosted CI on 41f4ffd9, test_artifact_preflight_r10_no_dual_venue_math_min_or_max_rounds_a_double_through_an_integer_first_operand): the first operand is a double in its own text
@@ -2279,7 +2302,9 @@ if ($legPlanMode) {
         $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)   # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the entry's own backend) CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r8 (adversary r8 A3): before the lease, as -LegPlan does
         # r9 (adversary pass 16 A4): a shape read the DEADLINE cut (no room past the 2 s refusal reserve: Get-SpecReadBoundSec) is the deadline's, exit 3, as the chain routes
         # it (only a read that used its whole cap with the deadline still beyond the reserve is the usage refusal SPEC_READ_TIMEOUT); it was exit 2 here
-        if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *' -and $deadline -is [datetime] -and ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) { Stop-PlanDeadline "DVE_LEGSET_DEADLINE the run's deadline cut the shape read of a planned leg: $shapeRefusal (planned_sha256=$($e.specSha256)); nothing was claimed" }
+        # (r9 pass 17 A3: decided by the bound the read HAD, $script:SpecReadBoundByDeadline, not by the wall clock re-read after it; or by no room left now)
+        $shapeBoundByDeadline = [bool]$script:SpecReadBoundByDeadline
+        if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *' -and $deadline -is [datetime] -and ($shapeBoundByDeadline -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0)) { Stop-PlanDeadline "DVE_LEGSET_DEADLINE the run's deadline cut the shape read of a planned leg: $shapeRefusal (planned_sha256=$($e.specSha256)); nothing was claimed" }
         if ($shapeRefusal -clike 'SPEC_READ_TIMEOUT *') { Stop-Usage "$shapeRefusal (planned_sha256=$($e.specSha256))" }   # r19 (sol r18 B2 sibling): the read's own typed code (r2 A4: with the planner's hash, as the other -LegSet refusals)
         # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-3 r9 (adversary pass 11 A2): the planner comparison comes BEFORE the shape and budget verdicts, so bytes that changed after
         # planning are named as changed (with the planned hash) whatever those checks would have said about the new bytes

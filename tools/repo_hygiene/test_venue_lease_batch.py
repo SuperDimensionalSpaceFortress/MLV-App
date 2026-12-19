@@ -10902,6 +10902,74 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             with self.subTest(label):
                 self.assertEqual(self._p5_refusal(body + inputs), want)
 
+    def test_vcsse1_r9_p17_a1_a2_an_unfinished_relisting_is_no_answer_and_a_cut_relisting_keeps_the_last_answer(self) -> None:
+        """r9 (adversary pass 17 A1, A2, introduced majors): A1: a listing miss whose classification then OPENED the input ('' = it is there), with no room left to
+        list it again, was turned into INPUT_UNREADABLE from the stale listing (an answered failure: no claim-wait retry); it is the no-answer end hit now. A2: a second
+        listing the read window cut (refusalGuardEnded) dropped the first ask's answered INPUT_VANISHED and returned the end hit (a claim poll retried a pass that had
+        answered); the last answered classification stands now."""
+        spec = self.case / "p17a1-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        inputs = f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 0; path = '{psq(spec)}' }})\n"
+        clock = ("$script:el = 0.0; $clk = [pscustomobject]@{}; $clk | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($script:el) }\n"
+                 "$script:guardBudget = [pscustomobject]@{ sec = 1.0; clock = $clk }\nfunction Test-NothingAtName { $false }\n")
+        unopened = "function Get-RunDirOutputRefusal([string]$p) { $script:refusalInputUnopened = $true; $script:refusalOutputUnresolved = $false; $script:refusalGuardEnded = $false; 'cannot be resolved' }\n"
+        a1 = clock + unopened + "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { $script:el = 0.9; '' }\n"
+        a2 = (clock + "$script:n = 0; function Get-RunDirOutputRefusal([string]$p) { $script:n++; $script:refusalOutputUnresolved = $false\n"
+              "  if ($script:n -eq 1) { $script:refusalInputUnopened = $true; $script:refusalGuardEnded = $false } else { $script:refusalInputUnopened = $false; $script:refusalGuardEnded = $true }; 'cannot be resolved' }\n"
+              "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'INPUT_VANISHED' }\n")
+        a2_first = (clock + "function Get-RunDirOutputRefusal([string]$p) { $script:refusalOutputUnresolved = $false; $script:refusalInputUnopened = $false; $script:refusalGuardEnded = $true; 'cut' }\n"
+                    "function Get-InputUnresolvedCode([string]$p, [switch]$SkipRead) { 'INPUT_VANISHED' }\n")
+        for label, body, want in (("a1-opened-no-room-to-relist", a1, "HIT content SHARE_UNREACHABLE"), ("a2-cut-relisting-keeps-the-answer", a2, "HIT unresolved INPUT_VANISHED"),
+                                  ("control-first-listing-cut-is-the-end-hit", a2_first, "HIT content SHARE_UNREACHABLE")):
+            with self.subTest(label):
+                self.assertEqual(self._p5_refusal(body + inputs), want)
+
+    def test_vcsse1_r9_p17_a4_the_wait_takes_an_answer_only_inside_both_cutoffs_on_one_bracket(self) -> None:
+        """r9 (adversary pass 17 A4, introduced major): the wait's acceptance read UTC, THEN the budget's clock, so a caller suspended between them (60 ms) took an answer
+        past the absolute cutoff on a UTC sample 10 ms inside it. The acceptance now brackets two UTC reads with the budget's clock (as Test-GuardAskRoom) and takes the
+        answer only while the smaller upper bound on UTC is inside the end plus the grace and the LAST budget-clock read is inside its cutoff. Fake: every read of the
+        budget's clock follows a 60 ms suspension; UTC reads 10 ms (taken) or 1 s (control) inside the cutoff."""
+        text = RUNNER.read_text(encoding="utf-8")
+        f = text.split("function Invoke-InputGuard {", 1)[1].split("\nfunction ", 1)[0]
+        wait_block = "$waitClock = [Diagnostics.Stopwatch]::StartNew()" + f.split("$waitClock = [Diagnostics.Stopwatch]::StartNew()", 1)[1].split("        if (-not $done) {", 1)[0]
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "foreach ($fn in 'Get-GuardWaitSliceSec') { $fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $fn }, $true); . ([scriptblock]::Create($fd.Extent.Text)) }\n"
+                  "$T = [DateTime]::new(2026, 12, 18, 12, 0, 0, [DateTimeKind]::Utc); $script:utcAt = $T\n"
+                  "function Get-GuardUtcNow { $script:utcAt }\n"
+                  "$script:el = 1.0; $clock = [pscustomobject]@{}; $clock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { $script:el += 0.06; [TimeSpan]::FromSeconds($script:el) }\n"
+                  "$wblk = [scriptblock]::Create('function Test-Wait { " + wait_block.replace("'", "''") + " ; $done }'); . $wblk\n"
+                  "$async = [pscustomobject]@{ IsCompleted = $true; AsyncWaitHandle = $null }\n"
+                  "$o = [ordered]@{}; $gb = [pscustomobject]@{ sec = 60.0; clock = $clock; what = 'x'; endUtc = $T }; $endUtc = $T; $waitSec = 20.0; $waitCutSec = 1000.0\n"
+                  "$script:utcAt = $T.AddSeconds(0.49); $o.late = [bool](Test-Wait)\n"
+                  "$script:utcAt = $T.AddSeconds(-0.5); $o.control = [bool](Test-Wait)\n"
+                  "$o | ConvertTo-Json -Compress\n")
+        got = self._pwsh_json(script)
+        self.assertEqual(got, {"late": False, "control": True}, got)
+
+    def test_vcsse1_r9_p17_a3_a_shape_read_bounded_by_the_deadline_is_the_deadlines_whatever_the_clock_says_after(self) -> None:
+        """r9 (adversary pass 17 A3, introduced major): the -LegSet route told a deadline-cut shape read from a cap timeout by re-reading the wall clock AFTER the read, so a
+        UTC clock stepped back during it (the room read 3 s again) made a deadline-bounded timeout a usage refusal (exit 2). The bound's own source is kept now
+        (Get-SpecReadBoundSec records whether the deadline or the 120 s cap set it), and that decides. Mirror: the deadline is 1.5 s away for the read and 600 s away
+        after it (TEST FIXTURE lines): exit 3, BATCH_DEADLINE."""
+        if os.name != "nt":
+            return
+        loop_line = "        Add-JudgedInputId ([string]$e.specPath) ([string]$e.specIdentity)   # r6 (pass 9 A5): the file the leg-set planner judged (its own read's handle)\n"
+        shape_line = next(ln + "\n" for ln in RUNNER.read_text(encoding="utf-8").splitlines() if ln.startswith("        $shapeRefusal = Get-ScalarLegShapeRefusal ([string]$e.specPath) ([string]$e.backend)"))
+        patches = ((loop_line, "        $deadline = [DateTime]::UtcNow.AddSeconds(1.5)   # TEST FIXTURE: the deadline bounds the shape read\n" + loop_line),
+                   (shape_line, shape_line + "        $deadline = [DateTime]::UtcNow.AddSeconds(600)   # TEST FIXTURE: the wall clock stepped back during the read\n"))
+        self._mirror_with_bad_sidecar(runner_patches=patches)
+        for sub in ("legs", "legsets"):
+            shutil.copytree(DV / sub, self.runner.parent / sub)
+        self.claim_path.unlink(missing_ok=True)
+        args, e = self.batch_cmd(None, "-Backend", "cpu")
+        args[args.index("-LegSpec"):args.index("-LegSpec") + 2] = ["-LegSet", "display-matrix"]
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        out = r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual(r.returncode, 3, out)
+        self.assertIn("BATCH_DEADLINE DVE_LEGSET_DEADLINE", r.stderr, out)
+        self.assertNotIn("BATCH_USAGE", r.stderr, out)
+        self.assertFalse(self.claim_path.exists(), "no claim is taken")
+
     def test_vcsse1_r9_p16_a4_a_leg_set_plan_answered_or_cut_at_the_deadline_exits_3(self) -> None:
         """r9 (adversary pass 16 A4, introduced major; siblings Invoke-VenueChain.ps1:263): a complete leg-set plan the batch RECEIVED past -DeadlineUtc went on to the shape
         read, which had no room and refused it as usage (BATCH_USAGE SPEC_READ_TIMEOUT, exit 2). The batch now checks the end on the answer it receives (Stop-PlanDeadline,
