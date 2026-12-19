@@ -6342,9 +6342,18 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         """A one-batch run whose `line_like` append stalls until 1 s past -DeadlineUtc and then fails; returns (result, seconds from the deadline to the process end)."""
         dl_at = datetime.now(timezone.utc) + timedelta(seconds=45)
         dl = utc_iso(dl_at)
-        stall = (f"if ($Message -like '{psq(line_like)}') {{ while ([DateTime]::UtcNow -lt $deadline.AddSeconds(1)) {{ Start-Sleep -Milliseconds 100 }}; "
+        self._tlb_dl_at = datetime.fromisoformat(dl.replace("Z", "+00:00"))
+        stall = (f"if ($Message -like '{psq(line_like)}') {{ while ([DateTime]::UtcNow -lt $deadline.AddSeconds(1)) {{ [Threading.Thread]::Sleep(100) }}; "
                  "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
-        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND)
+        # r2 (adversary-2d1b5516.json A7): every Start-Sleep the runner's own code starts is recorded (its instant and its seconds), so a row refuses ANY whole-second sleep
+        # started past -DeadlineUtc, however short; the lateness bound alone let a 1 s sleep after a cut to 0 through. (Module and runspace code is not wrapped; the stall above
+        # waits with Thread.Sleep, so it is not recorded.)
+        self._tlb_sleeps = self.tmp / f"tlb-sleeps-{len(list(self.tmp.glob('tlb-sleeps-*')))}.txt"
+        fn_l = "function L([string]$Message) {"
+        wrap = ("function Start-Sleep { param([double]$Seconds = 0, [int]$Milliseconds = 0) "
+                f"[IO.File]::AppendAllText('{psq(str(self._tlb_sleeps))}', \"$([DateTime]::UtcNow.ToString('o')) $Seconds $Milliseconds`n\"); "
+                "if ($Seconds -gt 0) { Microsoft.PowerShell.Utility\\Start-Sleep -Seconds $Seconds } else { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds } }\n")
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND, (fn_l, wrap + fn_l))
         args, e = self.batch_cmd(self.specs[:2], "-DeadlineUtc", dl, *extra, **env)
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
@@ -6358,6 +6367,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
         self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: a -ClaimPollSec sleep started past it")
+        self.assertEqual(self._tlb_sleeps_past_deadline(), [], "no whole-second sleep may start past -DeadlineUtc (adversary-2d1b5516.json A7)")
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_transition_log_best_effort_adv_a2_sibling_a_cooldown_line_stalled_past_the_deadline_starts_no_cooldown_sleep(self) -> None:
@@ -6366,6 +6376,148 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
         self.assertLess(late, 45, f"the run ended {late:.1f} s after -DeadlineUtc: the cooldown sleep started past it")
+        self.assertEqual(self._tlb_sleeps_past_deadline(), [], "no whole-second sleep may start past -DeadlineUtc (adversary-2d1b5516.json A7)")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def _tlb_sleeps_past_deadline(self) -> list[str]:
+        """The recorded runner sleeps of a whole second or more that started at or after the last run's -DeadlineUtc (see _tlb_stalled_past_deadline)."""
+        rows = self._tlb_sleeps.read_text(encoding="utf-8").splitlines() if self._tlb_sleeps.exists() else []
+        return [ln for ln in rows if float(ln.split()[1]) >= 1 and datetime.fromisoformat(ln.split()[0][:26] + "+00:00") >= self._tlb_dl_at]
+
+    def test_transition_log_best_effort_r2_timing_sweep_no_sleep_after_a_stalled_line_outlives_the_lease_or_the_deadline(self) -> None:
+        # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for adversary-2d1b5516.json A1/A2 (and A2's siblings): the runner's OWN text for the three in-lease sleeps that follow a log line
+        # (the busy retry, the in-lease cooldown, the thermal poll) runs on a fake clock (`[DateTime]::UtcNow` -> `$script:now`; L advances it by the stall; Start-Sleep records),
+        # swept over the stall (0..200 s, 2.5 s steps), the lease room before the line (61..400 s) and the time left before -DeadlineUtc (0.5 s .. none). Every sleep it starts must
+        # end inside the lease (the room after the leg's budget for a retry or a poll, the room itself for a cooldown) and no later than -DeadlineUtc. The room is a whole-second
+        # [int] reading (rounded half to even, as every room read in the runner), so 0.5 s is allowed over the exact instant; the deadline cuts are floored and get no allowance.
+        text = RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def cut(start: str, end: str) -> str:
+            self.assertEqual(text.count(start), 1, "the runner line moved: update this fixture: " + start)
+            i = text.index(start)
+            j = text.index(end, i)
+            self.assertLess(j - i, 8000, "the block grew past the sleep it should end at: " + start)
+            return text[i:j + len(end)].replace("[DateTime]::UtcNow", "$script:now")
+        blocks = {"busy": cut('L "RETRY_IN_LEASE leg=$($leg.name)', "if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }") + "\n}",
+                  "cool": cut("$cdSec = [int][Math]::Min([long]$CooldownSec,", "if ($cdSec -gt 0) { Start-Sleep -Seconds $cdSec }"),
+                  "poll": cut("$sleep = [int][Math]::Max(1, [Math]::Min($gb.sleepSec, $roomNow - $legBudget))", "if ($sleep -gt 0) { Start-Sleep -Seconds $sleep }")}
+        ps = ["$ErrorActionPreference = 'Stop'",
+              "function L([string]$Message) { $script:now = $script:now.AddSeconds($script:stallSec) }",
+              "function Start-Sleep { param([double]$Seconds) $script:slept = $Seconds }",
+              "function Get-IdleAllowanceSec { 100000 }", "function Format-Mean($m) { 'x' }", "function Get-ThermalElapsedSec { 0 }",
+              "function Get-VenueThermalProbeBudget { param($CapSec, $DispatchGraceSec, $ElapsedSec, $SlowestReprobeSec, $WantSleepSec) [pscustomobject]@{ sleepSec = $WantSleepSec; mayStartProbe = $true; mayDispatchNow = $true } }",
+              "$legBudget = 60; $LeaseMarginSec = 0; $RecheckSec = 1; $ClaimPollSec = 90; $ProbeIdleMarginSec = 60; $CooldownSec = 90; $ThermalWaitCapSec = 600; $ThermalDispatchGraceSec = 0",
+              "$leg = [pscustomobject]@{ name = 'L1' }; $batchNo = 1; $q = [pscustomobject]@{ verdict = 'GATE_BUSY'; mean = 1.0; heatText = 'hot' }; $thermalActive = $false",
+              "$gb = [pscustomobject]@{ sleepSec = 90 }; $gs = [pscustomobject]@{ waitSec = 0 }",
+              "$t0 = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $sleeps = 0",
+              "$blocks = @{ " + "; ".join(f"{k} = {{\n{v}\n}}" for k, v in blocks.items()) + " }",
+              "foreach ($site in 'busy', 'cool', 'poll') { foreach ($roomSec in 61, 62, 70, 90, 150, 400) { foreach ($dlSec in 0.5, 1.5, 30, 100000) { for ($stall = 0.0; $stall -le 200; $stall += 2.5) {",
+              "  $script:now = $t0; $script:stallSec = $stall; $script:slept = 0; $th = @{ reprobePending = $false; slowProbeSec = 0 }",
+              "  $leaseEnd = $t0.AddSeconds($roomSec + $LeaseMarginSec); $deadline = $t0.AddSeconds($dlSec)",
+              "  $roomNow = [int](($leaseEnd - $script:now).TotalSeconds) - $LeaseMarginSec; $room = $roomNow; $b = @{ endReason = $null; endDetail = $null }",
+              "  foreach ($once in 1) { . $blocks[$site] }",
+              "  $points++",
+              "  if ($script:slept -gt 0) { $sleeps++",
+              "    $endAt = $script:now.AddSeconds($script:slept); $leaseLimit = $leaseEnd.AddSeconds(-$LeaseMarginSec - $(if ($site -eq 'cool') { 0 } else { $legBudget }) + 0.5)",
+              "    if ($endAt -gt $leaseLimit) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $leaseLimit).TotalSeconds) s past the lease bound\") }",
+              "    if ($endAt -gt $deadline) { $bad.Add(\"$site room=$roomSec dl=$dlSec stall=$stall slept=$($script:slept): ends $(($endAt - $deadline).TotalSeconds) s past -DeadlineUtc\") }",
+              "  } } } } }",
+              "[pscustomobject]@{ points = $points; sleeps = $sleeps; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 3"]
+        script = self.tmp / "timing-sweep.ps1"
+        script.write_text("\n".join(ps) + "\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["points"], 3 * 6 * 4 * 81, got)
+        self.assertGreater(got["sleeps"], 300, "the sweep must reach the sleeps it bounds (the case under test)")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r2_adv_a7_the_sleep_recorder_sees_a_one_second_sleep_after_a_cut_to_zero(self) -> None:
+        # adversary-2d1b5516.json A7 (the oracle checked against its own mutant): the busy retry's sleep is made to run 1 s even when the deadline cut returns 0. The lateness
+        # bound alone accepted that; the recorder must report the sleep started past -DeadlineUtc.
+        anchor = "if ($busySleep -gt 0) { Start-Sleep -Seconds $busySleep }"
+        self.assertEqual(RUNNER.read_text(encoding="utf-8").count(anchor), 1, "the runner line moved: update this fixture")
+        orig = self._patched_runner
+
+        def mutant(old: str, new: str, *more: tuple[str, str]) -> Path:
+            return orig(old, new, *more, (anchor, "Start-Sleep -Seconds ([Math]::Max(1, $busySleep))"))
+        self._patched_runner = mutant   # type: ignore[method-assign]
+        try:
+            r, _late = self._tlb_stalled_past_deadline("RETRY_IN_LEASE *", "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        finally:
+            del self._patched_runner
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        past = self._tlb_sleeps_past_deadline()
+        self.assertEqual(len(past), 1, past)
+        self.assertEqual(float(past[0].split()[1]), 1.0, past)
+
+    def test_transition_log_best_effort_r2_adv_a1_no_probe_dispatches_after_the_deadline_once_a_busy_retry_line_stalls_to_under_a_second_left(self) -> None:
+        # adversary-2d1b5516.json A1 (= adversary-5d9357dc.json A2): the RETRY_IN_LEASE append stalls to under one second before -DeadlineUtc and then fails. r1's cut makes the
+        # busy sleep 0, the loop top passes before the deadline, and the next probe's guards (a share stall, simulated at its launch verdict) carry it past -DeadlineUtc. A
+        # probe outside a thermal wait had no dispatch-time deadline check, so it dispatched after the deadline. Now no probe starts with under one whole second left: the batch
+        # ends DEADLINE (exit 3) on the one busy probe it ran.
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=45))
+        stall = ("if ($Message -like 'RETRY_IN_LEASE *') { while ([DateTime]::UtcNow -lt $deadline.AddMilliseconds(-900)) { [Threading.Thread]::Sleep(20) }; "
+                 "$script:tlbGuardStall = $true; throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        guard = "$lv = Get-ProbeLaunchVerdict $MaxWaitSec;"
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND,
+                                      (guard, "if ($script:tlbGuardStall) { while ([DateTime]::UtcNow -lt $deadline.AddMilliseconds(500)) { [Threading.Thread]::Sleep(20) } }; " + guard))
+        args, e = self.batch_cmd(self.specs[:2], "-DeadlineUtc", dl, "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertEqual([k for k in self.kinds() if k.startswith("QUIET:")], ["QUIET:BUSY"], "no probe may dispatch after -DeadlineUtc")
+        [b] = self.batches()
+        self.assertEqual(b["endReason"], "DEADLINE", b)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a2_a_busy_retry_sleep_is_sized_from_the_lease_room_read_after_its_stalled_line(self) -> None:
+        # adversary-2d1b5516.json A2 (= adversary-5d9357dc.json A4): an 80 s lease and -LegBudgetSec 60 leave about 18 s of room after the leg budget at the busy probe. The
+        # RETRY_IN_LEASE append stalls past the lease's end and fails. The busy sleep was sized from the room read BEFORE the append (about 18 s: a sleep that starts after the
+        # lease ended, the claim still held). The room is read again after the append: under one -RecheckSec, the batch ends LEASE_REMAINING_SHORT at once.
+        marker = self.tmp / "a2-stall-end.txt"
+        stall = ("if ($Message -like 'RETRY_IN_LEASE *') { while ([DateTime]::UtcNow -lt $leaseEnd.AddSeconds(1)) { [Threading.Thread]::Sleep(100) }; "
+                 f"[IO.File]::WriteAllText('{psq(str(marker))}', [DateTime]::UtcNow.ToString('o')); throw [IO.IOException]::new('simulated: share stalled, then failed') }}; ")
+        runner = self._patched_runner(self._TLB_APPEND, stall + self._TLB_APPEND)
+        args, e = self.batch_cmd(self.specs[:1], "-ClaimPollSec", "90", FAKE_QUIET_MODES="BUSY,QUIET", FAKE_LEASE_REMAIN="80,2700")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300, env=e)
+        self.assertIn(" RETRY_IN_LEASE ", r.stdout, "the busy retry happened (the case under test)\n" + r.stdout + r.stderr)
+        self.assertTrue(marker.exists(), "the stall ran (the case under test)")
+        b1 = self.batches()[0]
+        self.assertEqual(b1["endReason"], "LEASE_REMAINING_SHORT", b1)
+        stall_end = datetime.fromisoformat(marker.read_text(encoding="utf-8").strip()[:26] + "+00:00")
+        out = r.stdout.splitlines()
+        i = next(k for k, ln in enumerate(out) if " RETRY_IN_LEASE " in ln)
+        nxt = next(ln for ln in out[i + 1:] if re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ", ln))
+        gap = (datetime.strptime(nxt.split()[0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc) - stall_end).total_seconds()
+        self.assertLess(gap, 8, f"the batch slept {gap:.1f} s after its lease ended, on room read before the stalled append: {nxt}")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a3_an_open_whose_readback_line_stalls_past_the_deadline_is_never_submitted(self) -> None:
+        # adversary-2d1b5516.json A3 (= adversary-5d9357dc.json A3): the sidecar read-back is live before -DeadlineUtc, and its BATCH_OPEN_LIVENESS_READBACK append stalls past the
+        # deadline and fails. The open was then submitted on the stale read-back with its notAfterUtc already passed (the real um-run refuses it before placement: a maybe-sent
+        # open, a cancel and close, exit 11 and a lease-cap charge). The open's dispatch predicate now refuses it at its dispatch: DEADLINE (exit 3), nothing sent.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_LIVENESS_READBACK *")
+        self.assertIn(" BATCH_OPEN_LIVENESS_READBACK ", r.stdout, "the read-back line was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE")
+        self.assertEqual([k for k in self.kinds() if k.startswith(("OPEN:", "CLOSE:"))], [], "no open may be submitted past its notAfterUtc (and none is cancelled or closed)")
+        [b] = self.batches()
+        self.assertEqual(b["endReason"], "DEADLINE", b)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r2_adv_a5_no_by_name_open_read_starts_after_a_still_waiting_line_stalls_past_the_deadline(self) -> None:
+        # adversary-5d9357dc.json A5: um-run gave up while the agent held the open in its gate; the BATCH_OPEN_STILL_WAITING append stalls past -DeadlineUtc and fails. The by-name
+        # loop then started a result read (a share read with its own budget) before it asked the deadline. It asks first now: no read, the open stays UNRESOLVED, the batch ends DEADLINE.
+        r, _late = self._tlb_stalled_past_deadline("BATCH_OPEN_STILL_WAITING *", FAKE_OPEN_MODES="gatewait")
+        self.assertIn(" BATCH_OPEN_STILL_WAITING ", r.stdout, "the gate wait was reached (the case under test)\n" + r.stdout + r.stderr)
+        self.assertEqual(batch_result(r.stdout)["stopReason"], "DEADLINE", r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((b["endReason"], b["openOutcome"], b["openLeaseWait"]), ("DEADLINE", "UNRESOLVED", "EXIT_75_WAIT"), b)
+        self.assertEqual(len([k for k in self.kinds() if k.startswith("OPEN:")]), 1, "the open is never resubmitted")
         self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_r7_adv_a2_a_leg_whose_process_cannot_be_created_stays_not_run(self) -> None:
