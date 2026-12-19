@@ -368,7 +368,9 @@ if (2 * $ClaimRenewSec -gt $ClaimTtlSec) { Stop-Usage "-ClaimRenewSec $ClaimRene
 if (2 * $LivenessRenewSec -gt $LivenessWindowSec) { Stop-Usage "-LivenessRenewSec $LivenessRenewSec is over half of -LivenessWindowSec ${LivenessWindowSec}: one late write would lapse a live runner" }
 $legPlanMode = ($PSCmdlet.ParameterSetName -ceq 'Plan')
 # -PlanOrder binds case-insensitively; every later test of it is case-sensitive, so name the canonical spelling once (sol r3 A1)
-$PlanOrder = @('AsGiven', 'Interleave', 'ThermalSpread') | Where-Object { $_ -ieq $PlanOrder } | Select-Object -First 1
+# VENUE-CHAIN-ENUM-CASE-PARITY-1 r1 (adversary A7): a plain foreach, never a pipeline: a caller's 'Select-Object:Skip' = 1 dropped the one match, so PlanOrder was null
+$canonOrder = $null; foreach ($po in @('AsGiven', 'Interleave', 'ThermalSpread')) { if ($po -ieq $PlanOrder) { $canonOrder = $po; break } }
+$PlanOrder = $canonOrder
 # VENUE-CHAIN-ENUM-CASE-PARITY-1: -Venue and -Backend bind the same way and kept the caller's spelling: -Venue BACHELOR ran the caps probe, then Get-VenueClaimPath (lower-case
 # names only) threw an untyped VENUE_CLAIM_USAGE, and -Backend CPU reached the leg as CPU. Each is the set member its binder matched (the same -eq), once, before any read of it.
 # A plain foreach, never a pipeline (a caller's $PSDefaultParameterValues reaches Select-Object; #1118 r3)
