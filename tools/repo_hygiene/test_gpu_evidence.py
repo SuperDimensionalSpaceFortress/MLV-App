@@ -1925,27 +1925,30 @@ Add-Content "$PSScriptRoot/calls" $Id
                 finally:
                     os.close(fd)
 
-            # sol r57 Blocker 1: mismatched log.summary.session vs log.gpuSummary.session must fail closed
-            sm_dir = root / 'session_mismatch'
-            sm_dir.mkdir()
-            (sm_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
-            (sm_dir / 'preview-1-warm.modules.json').write_text(json.dumps(dict(
-                observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(sm_dir / 'binding.json'),
-                host='ultra-magnus', attempt=1, scale=1, mode='warm', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
-            (sm_dir / 'preview-1-warm.receipt.json').write_text(json.dumps(dict(
-                process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
-                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
-                log=dict(
-                    summary=dict(session=8),
-                    gpuSummary=dict(session=7, cpu_frames=0, gpu_preview_frames=0,
-                                    gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
-                                    gpu_texture_no_readback_frames=0),
-                ),
-                validation=dict(ok=True, scale=1, presentedFrames=3))), encoding='utf-8')
-            sm_row = dict(scale=1, mode='warm', actual_scale=1, frames=3, cuda_frames=3,
-                          display_width=1920, display_height=1080, readbacks=0, trace=['a'])
-            with self.assertRaisesRegex(ValueError, 'preview gpu_summary session mismatch'):
-                gate.check_modules(sm_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), sm_row)
+            # sol r57 Blocker 1 + luna r70 A1: mismatched or missing session ID between summary and gpuSummary must fail closed
+            for tag, g_payload in (
+                ('mismatch', dict(session=7, cpu_frames=0, gpu_preview_frames=0,
+                                  gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                                  gpu_texture_no_readback_frames=0)),
+                ('missing', dict(cpu_frames=0, gpu_preview_frames=3,
+                                 gpu_recon_readback_frames=3, gpu_texture_readback_frames=0,
+                                 gpu_texture_no_readback_frames=0)),
+            ):
+                sm_dir = root / f'session_{tag}'
+                sm_dir.mkdir()
+                (sm_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+                (sm_dir / 'preview-1-warm.modules.json').write_text(json.dumps(dict(
+                    observedUtc='2026-12-17T00:00:05Z', pid=1234, binding=gate.digest(sm_dir / 'binding.json'),
+                    host='ultra-magnus', attempt=1, scale=1, mode='warm', exe=HEX, dll=HEX, debayer=HEX)), encoding='utf-8')
+                (sm_dir / 'preview-1-warm.receipt.json').write_text(json.dumps(dict(
+                    process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
+                    inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                    log=dict(summary=dict(session=8), gpuSummary=g_payload),
+                    validation=dict(ok=True, scale=1, presentedFrames=3))), encoding='utf-8')
+                sm_row = dict(scale=1, mode='warm', actual_scale=1, frames=3, cuda_frames=3,
+                              display_width=1920, display_height=1080, readbacks=0, trace=['a'])
+                with self.assertRaisesRegex(ValueError, 'preview gpu_summary session mismatch'):
+                    gate.check_modules(sm_dir, binding, dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), sm_row)
 
             # sol r57 Blocker 2: build-backend-dll.ps1 refuses -SourceSha / -SourceDirty that disagree with git checkout
             self.assertIn('mismatches git HEAD', backend_text)
