@@ -22,8 +22,11 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+$script:VenueCensusNative = $null   # (r15 pass 33 A2: the type the census runs on, Get-VenueCensusNativeType)
+
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
+    if ($null -ne $script:VenueCensusNative) { return }
+    if (-not ('VenueLegSpecNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -94,10 +97,19 @@ public static class VenueLegSpecNative {
             if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
             return false;
         }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A3 on 7bfc885b): Over() that hands back the ONE wall-clock sample it decided by, so a census answer's time
+        // is the sample that made its state (a clock read before Over() and a step between the two gave a TIMEOUT the time of a sample with 60 s left).
+        public bool OverAt(out long nowTicks) {
+            nowTicks = DateTime.UtcNow.Ticks;
+            if (expired) { return true; }
+            if (sw.ElapsedMilliseconds >= capMs || (notAfter > 0 && nowTicks >= notAfter)) { expired = true; return true; }
+            return false;
+        }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
             long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            // (r15 pass 33 A3: rounded UP to whole ms, so the wait is given up only once the absolute end is reached, never in its last sub-millisecond)
+            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -330,12 +342,14 @@ public static class VenueLegSpecNative {
     // (topPatterns[i] belongs to topDirs[i]; r2 adversary pass 2 A1: a pattern never applies to another dir), and of every file under each deep dir (recursively; a junction is
     // followed). A matching top-level entry that is a DIRECTORY is an output too (r2 adversary pass 2 A2: a copy aimed at an existing directory writes inside it), so every file
     // under it is identified. 0 OK, 1 FAILED (error: a name that exists but cannot be opened, a listing denied), 2 TIMEOUT.
-    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): answerTicks is the UTC time the pass gave its answer (taken when the wait returns, or at an
-    // early return), so a caller judges a deadline at the answer itself, never by a clock sample after the call returned (a step or a pause there moved the decision).
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): answerTicks is the UTC time the pass gave its answer, so a caller judges a deadline at the
+    // answer itself, never by a clock sample after the call returned (a step or a pause there moved the decision). r15 (pass 33 A3 on 7bfc885b): it is the SAME sample
+    // that decided the state (the entry test, Bound.OverAt after the wait), never one read before a later decision could turn the answer into a TIMEOUT; a wait given up
+    // (or a worker that saw its bound) is timed when the caller saw it, after the decision.
     public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
                                     out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error, out long answerTicks) {
         specKeys = null; outPaths = null; outKeys = null; error = null; answerTicks = DateTime.UtcNow.Ticks;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        if (timeoutMs <= 0 || (notAfterTicks > 0 && answerTicks >= notAfterTicks)) { return 2; }
         // r2 adversary A4 / pass 2 A5, A6: the same entry-fixed bound as ReadWithin (monotonic cap + absolute end); the worker checks it before EVERY metadata call, listing step
         // and identity read and after the pass, so it starts no new filesystem work after its bound and hands back no answer that came after it. r2 adversary A11: an omitted list
         // is an empty one.
@@ -366,14 +380,33 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { bool done = cutoff.WaitFor(t); answerTicks = DateTime.UtcNow.Ticks; if (!done) { return 2; } }
-        catch (AggregateException e) { answerTicks = DateTime.UtcNow.Ticks; if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (cutoff.Over()) { return 2; }
+        try { if (!cutoff.WaitFor(t)) { answerTicks = DateTime.UtcNow.Ticks; return 2; } }
+        catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (cutoff.OverAt(out answerTicks)) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
 }
 '@
+    }
+    $script:VenueCensusNative = Get-VenueCensusNativeType
+}
+
+function Get-VenueCensusNativeType {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A2 on 7bfc885b): a compiled type outlives Remove-Module, so a process that imported an older revision of this
+    # module keeps ITS VenueLegSpecNative, whose CollectWithin has no answer time (Initialize returned at the type name, and the census call then had no overload: no typed
+    # answer at all). The census runs on a type whose CollectWithin takes answerTicks: the loaded one when it does, otherwise this module's own source compiled once under a
+    # name derived from that source (VenueLegSpecNativeR<sha256 prefix>), so every revision of the source gets its own type and its census its own answer time.
+    $t = 'VenueLegSpecNative' -as [type]
+    $m = $(if ($null -ne $t) { $t.GetMethod('CollectWithin') } else { $null })
+    if ($null -ne $m) { foreach ($p in $m.GetParameters()) { if ($p.Name -ceq 'answerTicks') { return $t } } }
+    $src = $null
+    foreach ($s in ${function:Initialize-VenueLegSpecNative}.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -eq 'SingleQuotedHereString' }, $true)) { $src = [string]$s.Value; break }
+    if (-not $src) { throw "VENUE_CENSUS_NATIVE_SOURCE_MISSING the identity pass's source cannot be read from Initialize-VenueLegSpecNative" }
+    $hash = -join @([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($src))[0..7] | ForEach-Object { $_.ToString('x2') })
+    $name = "VenueLegSpecNativeR$hash"
+    if (-not ($name -as [type])) { Add-Type -TypeDefinition ($src.Replace('public static class VenueLegSpecNative {', "public static class $name {")) }
+    $name -as [type]
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -582,7 +615,7 @@ function Get-VenueChainOutputRefusal {
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null; $at = [long]0
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+    $rc = $script:VenueCensusNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
     $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }

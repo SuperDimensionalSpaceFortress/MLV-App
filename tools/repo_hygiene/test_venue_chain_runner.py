@@ -1404,7 +1404,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
-        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
+        # (VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 pass 33 A3: the re-test is Bound.OverAt, the same Over() rule that also hands back the clock sample it decided by)
+        self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.OverAt\(out answerTicks\)\) \{ return 2; \}")
 
     def test_r4_p6_a5_the_wait_re_samples_the_wall_clock_every_slice(self) -> None:
         """adversary pass 6 A5 (a5eb9774): LeftMs sampled UTC ONCE before one full Task.Wait, so a wall-clock step across -NotAfterUtc left the caller waiting for the
@@ -4442,7 +4443,8 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(sum(1 for w in want if w == "True") > 0 and sum(1 for w in want if w == "False") > 0, True)
         chain = RUNNER.read_text(encoding="utf-8")
         self.assertIn("if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' \"remainingSec=$remainSec\" $false; return }", chain)
-        self.assertIn("$remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)", chain)
+        # (r15 pass 33 A1: the remaining seconds are a [long]; an admitted far deadline overflowed [int])
+        self.assertIn("$remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)", chain)
         for i, (ahead, output) in enumerate(((45, False), (600, True))):
             with self.subTest(deadline_ahead=ahead):
                 for f in (self.leg_log, self.quiet_log):
@@ -4868,7 +4870,9 @@ $out | ConvertTo-Json -Compress -Depth 3
                  "$topDirs = @($RunDir); $topPatterns = @('^(gate\\.log|quiet-.+\\.out\\.txt|leg-.+\\.out\\.txt)\\z'); $legAlts = [System.Collections.Generic.List[object]]::new()",
                  "$plan = @([pscustomobject]@{ name = '01-sp-a-cpu'; spec = 'C:\\p32\\s.json'; specIdentity = 'k' })",
                  "$loopSb = [scriptblock]::Create(" + "'" + loop.replace("[DateTime]::UtcNow", "$decideNow").replace("'", "''") + "')"]
-        rs = sorted(set([Fraction(k, 2) for k in range(-10, 251)] + [Fraction(60 * 1000 + s, 1000) for s in (-50, -1, 1, 50)]))
+        # (r15 pass 33 A1 on 7bfc885b: the far rows, at and past the Int32 boundary of the remaining seconds, an admitted -DeadlineUtc 2100-01-01 among them)
+        rs = sorted(set([Fraction(k, 2) for k in range(-10, 251)] + [Fraction(60 * 1000 + s, 1000) for s in (-50, -1, 1, 50)]
+                        + [Fraction(2**31 - 1), Fraction(2**31), Fraction(2_304_763_200), Fraction(10**10)]))
         ds = (Fraction(-1), Fraction(-1, 20), Fraction(0), Fraction(1, 20), Fraction(1), Fraction(30))
         states = ("OK", "REFUSED", "FAILED", "TIMEOUT")
         rows = []
@@ -4915,7 +4919,26 @@ $out | ConvertTo-Json -Compress -Depth 3
         self.assertEqual(got, [f"{st} True Utc True" for st, _ in calls])
         text = pre.read_text(encoding="utf-8")
         collect = text[text.index("public static int CollectWithin("):text.index("'@")]
-        self.assertRegex(collect, r"bool done = cutoff\.WaitFor\(t\); answerTicks = DateTime\.UtcNow\.Ticks;")
+        # (r15 pass 33 A3: the answer time is the one sample that decided the state: the entry test, and Bound.OverAt after the wait)
+        self.assertIn("answerTicks = DateTime.UtcNow.Ticks;\n        if (timeoutMs <= 0 || (notAfterTicks > 0 && answerTicks >= notAfterTicks)) { return 2; }", collect)
+        self.assertIn("if (cutoff.OverAt(out answerTicks)) { return 2; }\n        specKeys = t.Result[0];", collect)
+        self.assertIn("catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; }", collect)
+        over_at = text[text.index("public bool OverAt(out long nowTicks) {"):text.index("public void Check(string why)")]
+        self.assertEqual(over_at.count("DateTime.UtcNow"), 1, "OverAt decides by one clock sample")
+        self.assertIn("(notAfter > 0 && nowTicks >= notAfter)", over_at)
+        self.assertNotIn("Past(", over_at)
+        # (pass 33 A3, property rows: whatever the race between the pass (over the dual-venue folder) and an absolute end -NotAfterUtc a few ms away, an OK is timed
+        # before that end and a TIMEOUT (the 30 s cap is never reached here) at or after it: the answer's time describes the state it came with. The wait's remaining
+        # time is rounded UP to whole ms, so it is never given up in the end's last sub-millisecond)
+        lines = [f"Import-Module '{pre}' -Force -DisableNameChecking"]
+        for k in (-1000, -1, 0, 1, 2, 3, 5, 8, 13, 21, 50, 100, 1000) * 4:
+            lines.append(f"$n = [DateTime]::UtcNow.AddMilliseconds({k}); $o = Get-VenueChainOutputRefusal -SpecPaths @('{spec}') -OutputDeepDirs @('{DV}') -BoundSec 30 -NotAfterUtc $n; "
+                         "\"$($o.state) $($o.answerUtc -lt $n)\"")
+        got = self._pwsh_script("p33-a3.ps1", "\n".join(lines) + "\n")
+        self.assertEqual([g for g in got if g not in ("OK True", "TIMEOUT False")], [], got)
+        self.assertIn("TIMEOUT False", got)
+        bound = text[text.index("public int LeftMs() {"):text.index("public bool WaitFor(")]
+        self.assertIn("(notAfter - DateTime.UtcNow.Ticks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond", bound)
 
     def test_r15_p32_a2_a_pass_without_ultra_magnus_lists_no_supplementary_only_name(self) -> None:
         """r15 (adversary pass 32 A2 on 8033238f): the census pass WITHOUT ultra-magnus's outputs (the retry under the floor, and the one pass of a chain that can make no
@@ -4956,6 +4979,55 @@ $out | ConvertTo-Json -Compress -Depth 3
                 if use_seam:
                     sup = chain_result(r.stdout)["supplementary"]
                     self.assertEqual([(s["status"], s.get("reason")) for s in sup], [("SKIPPED", "NOT_CENSUSED")], sup)
+
+    def test_r15_p33_a1_an_admitted_far_deadline_reaches_the_chain_and_the_offer(self) -> None:
+        """r15 (adversary pass 33 A1 on 7bfc885b): the census's remaining seconds at its answer were cast to [int] before the OK branch, so an admitted -DeadlineUtc
+        2100-01-01 (about 2.3e9 s ahead) threw before CHAIN_START; the offer's own remaining seconds (pass 32 A4) were [int] too. Both are [long] now. The adversary's input
+        (a 2100 deadline): the chain runs its Bachelor leg and the supplementary offer RAN."""
+        ahead = int((datetime(2100, 1, 1, tzinfo=timezone.utc) - datetime.now(timezone.utc)).total_seconds())
+        self.assertGreater(ahead, 2**31)
+        r = subprocess.run(self.chain_args(self.case / "lane-P33-A1", [self.specs[0]], "-Backend", "cpu", "-SupplementaryHeldSec", "0", deadline_sec=ahead),
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, env=self.env(), stdin=subprocess.DEVNULL)
+        out = r.stdout[-3000:] + r.stderr[-3000:]
+        self.assertEqual(r.returncode, 0, out)
+        self.assertEqual(sorted(v for _, v, _ in self.starts()), ["bachelor", "ultra-magnus"], out)   # (-SupplementaryHeldSec 0: the held offer may run first)
+        self.assertEqual([s["status"] for s in chain_result(r.stdout)["supplementary"]], ["RAN"], out)
+
+    def _p33_stale_native_source(self) -> Path:
+        """The head's identity-pass source made into the shape an older revision compiled (CollectWithin with no answer time), written to the case dir."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        src = text[text.index("Add-Type -TypeDefinition @'\n") + len("Add-Type -TypeDefinition @'\n"):text.index("\n'@")]
+        stale = (src.replace(", out long answerTicks)", ")").replace("(notAfterTicks > 0 && answerTicks >= notAfterTicks)", "Past(notAfterTicks)")
+                 .replace("cutoff.OverAt(out answerTicks)", "cutoff.Over()"))
+        stale = re.sub(r"answerTicks = DateTime\.UtcNow\.Ticks; ?", "", stale)
+        self.assertNotIn("answerTicks", re.sub(r"//[^\n]*", "", stale), "the older shape still has an answer time")
+        p = self.case / "p33-stale-native.cs"
+        p.write_text(stale, encoding="utf-8")
+        return p
+
+    def test_r15_p33_a2_a_process_that_loaded_an_older_identity_pass_still_gets_a_timed_answer(self) -> None:
+        """r15 (adversary pass 33 A2 on 7bfc885b): a compiled type outlives Remove-Module, so in a process that had loaded an older VenueLegSpecNative (CollectWithin with
+        no answer time) Initialize returned at the type name and the census call had no overload: no typed answer, and the chain (also -NoSupplementary) threw at its
+        census. The census now runs on this module's own source compiled under a source-derived name when the loaded type has no answer time. Rows, each in ONE process
+        whose first act compiles the older shape: the census answers OK and REFUSED with answerUtc; the chain runs (the offer RAN); -NoSupplementary runs its leg."""
+        stale = self._p33_stale_native_source()
+        prelude = f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{stale}'))\n'STALE=' + [VenueLegSpecNative].GetMethod('CollectWithin').GetParameters().Count\n"
+        spec = self.case / "p33-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        lines = [prelude, f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking"]
+        for a in (f"-SpecPaths @('{spec}') -BoundSec 30", f"-SpecPaths @('{spec}') -OutputFiles @('{spec}') -BoundSec 30"):
+            lines.append(f"$b = [DateTime]::UtcNow; $o = Get-VenueChainOutputRefusal {a}; $e = [DateTime]::UtcNow; "
+                         "\"$($o.state) $($o.answerUtc -is [datetime] -and $b -le $o.answerUtc -and $o.answerUtc -le $e)\"")
+        self.assertEqual(self._pwsh_script("p33-stale.ps1", "\n".join(lines) + "\n"), ["STALE=11", "OK True", "REFUSED True"])
+        for i, (extra, want) in enumerate((((), ["bachelor", "ultra-magnus"]), (("-NoSupplementary",), ["bachelor"]))):
+            with self.subTest(extra=extra):
+                for f in (self.leg_log, self.quiet_log):
+                    f.unlink(missing_ok=True)
+                r = self._p20_inproc(RUNNER, [self.specs[0]], prelude, "-Backend", "cpu", "-SupplementaryHeldSec", "0", *extra, rd=self.case / f"p33a2-{i}")
+                out = r.stdout[-3000:] + r.stderr[-3000:]
+                self.assertIn("STALE=11", r.stdout.splitlines(), out)
+                self.assertIn("EXIT=0", r.stdout.splitlines(), out)
+                self.assertEqual(sorted(v for _, v, _ in self.starts()), want, out)   # (the held offer may run before the Bachelor leg)
 
     def test_r10_p22_a3_no_offer_is_judged_when_no_offer_can_be_made(self) -> None:
         """r10 (adversary pass 22 A3 on ee3ab711): the decision table judged EVERY plan entry, also after -DeadlineUtc cut the planning reads short (each unjudged entry's

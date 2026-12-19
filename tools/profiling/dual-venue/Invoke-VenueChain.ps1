@@ -635,7 +635,7 @@ if (-not $planDeadlineHit) {
         # by a wall-clock sample after the call returned: a clock step back there read 60.8 s for an answer given with 59.8 s (the retry was suppressed, exit 2), and a
         # pause forward across the floor dropped a refusal returned while the floor held. An answer with no answer time is no room (fail closed: no offer is made).
         $roomAtAnswer = ($null -ne $suppRoomCommand -and $og.answerUtc -is [DateTime] -and [bool](& $suppRoomCommand -DeadlineUtc $deadline -NowUtc $og.answerUtc))
-        $answerRoomSec = $(if ($og.answerUtc -is [DateTime]) { [string][int][Math]::Floor(($deadline - $og.answerUtc).TotalSeconds) } else { 'UNKNOWN' })
+        $answerRoomSec = $(if ($og.answerUtc -is [DateTime]) { [string][long][Math]::Floor(($deadline - $og.answerUtc).TotalSeconds) } else { 'UNKNOWN' })
         if ($og.state -ceq 'OK') {
             $suppPossible = $roomAtAnswer
             if (-not $roomAtAnswer) { $suppCensusNote = "the output census listed ultra-magnus's outputs but answered OK under the admission floor (remainingSec=$answerRoomSec at its answer), so no offer is made" }
@@ -840,7 +840,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
-    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec" $false; return }
     # r13 (adversary pass 27 A3/A4 on acaa53cd): an entry the census did not list on ultra-magnus (unjudged at planning, or judged when the census found the floor reached)
     # is never launched there: its claim and sheet names were not checked against the judged specs. Under the floor it is DEADLINE_NEAR (above); a wall clock that went BACK
@@ -871,7 +871,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
     if ($sRead.state -ceq 'TIMEOUT') {
-        $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+        $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
         if ($sBound -lt 30.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' 'the leg spec did not answer a bounded 30 s re-read' $false; return
     }
@@ -879,9 +879,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sNowSha = Get-VenueLegSpecSha256 -Bytes ([byte[]]$sRead.bytes)
     if ($sNowSha -cne [string]$Leg.specSha256) { Write-SuppSkip $Leg $Trigger 'SPEC_CHANGED_AFTER_PLAN' "planned_sha256=$($Leg.specSha256) read_sha256=$sNowSha" $true; return }
     # (r1 adversary pass 3 A7: the re-read spent part of the room; the launch room is judged again, and the claim's lifetime below uses this fresh value, never the one before the read)
-    $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+    $remainSec = [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
     if ($remainSec -lt 60) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (after the leg spec's re-read)" $false; return }
-    $req = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -Purpose "$Purpose supplementary leg $($Leg.name)" -TtlSec ([Math]::Max(60, [Math]::Min($SupplementaryMaxSec, $remainSec) + $suppProbeStaleSec)) -ClaimDir $ClaimDir
+    $req = Request-VenueClaim -Venue $suppVenue -RunDir $RunDir -Purpose "$Purpose supplementary leg $($Leg.name)" -TtlSec ([Math]::Max([long]60, [Math]::Min([long]$SupplementaryMaxSec, $remainSec) + $suppProbeStaleSec)) -ClaimDir $ClaimDir
     foreach ($b in $req.broken) { L "CLAIM_STALE_BROKEN venue=$suppVenue reason=$($b.reason) ownerPid=$($b.claim.ownerPid) runDir=$($b.claim.runDir) expiresUtc=$($b.claim.expiresUtc)" }
     if (-not $req.granted) { Write-SuppSkip $Leg $Trigger 'UM_BUSY' "claim state=$($req.state)" $false; return }
     $t0s = [DateTime]::UtcNow
@@ -895,7 +895,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
         $sq = Invoke-QuietProbe $Leg.name "um-suppl-$Trigger" 0 $suppVenue $suppProbeAdmissionSec
         L "SUPPLEMENTARY_PROBE leg=$($Leg.name) venue=$suppVenue exit=$($sq.code) verdict=$($sq.verdict) mean=$(Format-Mean $sq.mean)$(if ($sq.reason) { " reason=$($sq.reason)" })"
         if ($sq.verdict -cnotin @('QUIET', 'COOLDOWN_UNMET')) { Write-SuppSkip $Leg $Trigger 'UM_NOT_QUIET' "verdict=$($sq.verdict) mean=$(Format-Mean $sq.mean)$(if ($sq.reason) { " reason=$($sq.reason)" })" $false; return }
-        $capSec = [Math]::Min($SupplementaryMaxSec, [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))
+        $capSec = [Math]::Min([long]$SupplementaryMaxSec, [long][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds))   # (r15 pass 33 A1: [long] both, so the [long] overload runs)
         if ($TestSupplementaryCapSec -gt 0) { $capSec = $TestSupplementaryCapSec }   # offline test seam only (header): production passes none
         if ($capSec -lt 60 -and $TestSupplementaryCapSec -eq 0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$capSec after the probe" $false; return }
         $sOut = Join-Path $RunDir "leg-$($Leg.name)-ultra-magnus-supplementary.out.txt"
