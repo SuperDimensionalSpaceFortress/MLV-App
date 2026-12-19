@@ -3803,7 +3803,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         tok = "0123456789ab"
         (case / "share" / "logs" / f"lease-batch-{tok}.jsonl").write_text(json.dumps({"schema": "mlv-agent-lease-batch.v1", "token": tok, "leaseId": "L1", "endReason": "other-job",
                                                                                     "why": "job=x", "endedUtc": "2026-12-15T07:05:03.0000000Z", "wrapperRc": "0", "releaseRc": "0"}) + "\n", encoding="ascii")
-        points = [list(p) for p in itertools.product([1, 1000], [0, 5000], [0, 1000, 5000], [-300000, 0, 300000])]
+        # r15 (adversary-f3ceeda6.json A2): S also takes small steps on both sides of 0 (-1000, +1000): 60 points
+        points = [list(p) for p in itertools.product([1, 1000], [0, 5000], [0, 1000, 5000], [-300000, -1000, 0, 1000, 300000])]
         pf = case / "points.json"
         pf.write_text(json.dumps(points), encoding="ascii")
         script = (
@@ -3838,7 +3839,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             ret = rd + st
             # r15 (adversary-f3ceeda6.json A2): and the stamp understates the return by at most that window at EVERY step, not only with none: a forward step
             # (+300000) during the read left the earlier-of stamp on the pre-step clock, 300 s before the return, so a genuine release read during it moved the end 301 s early
-            ok = g["hits"] == [2, 2, 1] and g["state"] == "FOUND" and g["readMs"] <= ret and ret - g["readMs"] <= rd + d1 + d2
+            # (the worker now reads the wall clock once, after the read: hits [1, 2, 1])
+            ok = g["hits"] == [1, 2, 1] and g["state"] == "FOUND" and g["readMs"] <= ret and ret - g["readMs"] <= rd + d1 + d2
             if not ok:
                 bad.append(g)
         self.assertEqual(bad, [], f"{len(bad)} of {len(points)} points stamp the read after its return (or name no read)")

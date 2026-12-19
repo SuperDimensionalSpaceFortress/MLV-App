@@ -1802,9 +1802,14 @@ function Read-VenueLeaseBatchReceipt {
     # r11 (adversary-e4237b5d.json A1): the post-read WALL reading ($w) is taken BEFORE the post-read monotonic one ($e), never after it. Taken after, any delay between
     # the two (a deschedule of 5 s) was in the wall reading and not in the subtracted duration, so the stamp was that delay after the return (07:05:05 for 07:05:01). In
     # this order every delay after the read lies inside ($e - $s) and is subtracted: $u = $w - ($e - $s) is never after the read's return on the post-read clock
-    $r = Invoke-VenueBoundedRead -ScriptText ('if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $t = [DateTime]::UtcNow; $s = [Diagnostics.Stopwatch]::GetTimestamp(); ' +
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-f3ceeda6.json A2): the stamp is $u ALONE, the read's start on the post-read clock. The earlier-of rule (r10) kept
+    # the pre-read wall reading when the clock stepped FORWARD during the read (12:00:00 before a +300 s correction, $u 12:05:00), so a release the agent confirmed at
+    # 12:05:01 during the read moved the lease's end to 12:00:00, 301 s early. $u is both bounds on one clock: never after the return (every delay after the read is in
+    # $e - $s) and never more than the measured window $e - $s before it. The post-read clock is the corrected one, the clock every later runner stamp is read on. A step
+    # back during the read and forward again before $w remains the carried non-promise (pass 25-27 DISTINGUISH): no sample sees the clock the read returned on
+    $r = Invoke-VenueBoundedRead -ScriptText ('if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $s = [Diagnostics.Stopwatch]::GetTimestamp(); ' +
         '$l = [IO.File]::ReadAllLines($args[0]); $w = [DateTime]::UtcNow; $e = [Diagnostics.Stopwatch]::GetTimestamp(); $u = $w.AddTicks(-[long](($e - $s) * 10000000.0 / [Diagnostics.Stopwatch]::Frequency)); ' +
-        '$(if ($u -lt $t) { $u } else { $t }); $l } else { "<ABSENT>" }') -Argument $path -TimeoutSec $TimeoutSec
+        '$u; $l } else { "<ABSENT>" }') -Argument $path -TimeoutSec $TimeoutSec
     # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
     # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
     $readUtc = [DateTime]::UtcNow
