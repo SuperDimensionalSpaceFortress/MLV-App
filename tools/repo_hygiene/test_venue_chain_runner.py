@@ -5692,14 +5692,19 @@ $out | ConvertTo-Json -Compress -Depth 3
         # end sample (Wall() returned it) and pauses before it stamps (Expire); the waiter's own view right after it gives up is kept)
         self.assertEqual(bound.count("if (capped || atEnd) { Expire(nowTicks);"), 1)
         bound = bound.replace("if (capped || atEnd) { Expire(nowTicks);", "if (capped || atEnd) { P39Fake.Pause(); Expire(nowTicks);")
+        # (r18 pass 41 A1: a hook right after Expire's read of the latest published sample, where another thread can publish an end before the stamp)
+        snap = "long s = Math.Max(atTicks, System.Threading.Interlocked.Read(ref latest));"
+        self.assertEqual(bound.count(snap), 1)
+        bound = bound.replace(snap, snap + " P39Fake.InExpire();")
         src = ("using System;\nusing System.Threading;\n"
                "public static class P39Fake {\n"
                "    static long[] Ms = new long[] { 0 }; static int Mi; static long[] Wall = new long[] { 0 }; static int Wi;\n"
-               "    public static Action<int> OnWall; public static Action OnPause;\n"
+               "    public static Action<int> OnWall; public static Action OnPause; public static Action OnExpire;\n"
+               "    public static void InExpire() { Action h = OnExpire; OnExpire = null; if (h != null) { h(); } }\n"
                "    public static long NextMs() { int i = Interlocked.Increment(ref Mi) - 1; return Ms[Math.Min(i, Ms.Length - 1)]; }\n"
                "    public static long NextWall() { int i = Interlocked.Increment(ref Wi) - 1; long v = Wall[Math.Min(i, Wall.Length - 1)]; Action<int> h = OnWall; if (h != null) { h(i); } return v; }\n"
                "    public static void Pause() { Action h = OnPause; OnPause = null; if (h != null) { h(); } }\n"
-               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; OnWall = null; OnPause = null; }\n"
+               "    public static void Set(long[] ms, long[] wall) { Ms = ms; Mi = 0; Wall = wall; Wi = 0; OnWall = null; OnPause = null; OnExpire = null; }\n"
                "}\n"
                "public static class P39Host {\n"
                "    static bool Past(long n) { return n > 0 && P39Fake.NextWall() >= n; }\n"
@@ -5724,6 +5729,14 @@ $out | ConvertTo-Json -Compress -Depth 3
                "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter);\n"
                "        b.LeftMs(); long t; bool o = b.OverAt(out t);\n"
                "        return o + \" \" + t;\n"
+               "    }\n"
+               "    // r18 pass 41 A1: the waiter gives up and, between its read of the latest sample and its stamp, the worker PUBLISHES an end (a wall read through\n"
+               "    // LeftMs) and pauses before its own stamp; the waiter's answer, read right after it gave up, is never earlier than that end\n"
+               "    public static string Snapshot(long[] ms, long[] wall, int capMs, long notAfter) {\n"
+               "        P39Fake.Set(ms, wall); Bound b = new Bound(capMs, notAfter);\n"
+               "        P39Fake.OnExpire = () => { b.LeftMs(); };\n"
+               "        bool gave = !b.WaitFor(new System.Threading.Tasks.Task(() => { }));\n"
+               "        return gave + \" \" + b.DecidedTicks();\n"
                "    }\n"
                "}\n")
         p = self.case / "p39-fake-bound.cs"
@@ -5838,6 +5851,55 @@ $out | ConvertTo-Json -Compress -Depth 3
             if have != want:
                 bad.append((m, pub - n, back - n, g, want))
         self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def test_r18_p41_a1_an_end_published_while_the_waiter_stamps_is_its_answer(self) -> None:
+        """r18 (adversary pass 41 A1 on a3b3227f, blocker): Expire read the latest published sample ONCE: the waiter read 17:58:30Z, the worker then published the
+        end (18:00:00Z) and paused before its own stamp, and the waiter stamped and returned 17:58:30Z, so the chain could retry and reach a Bachelor probe in
+        place of exiting 3. Expire now stamps again until its stamp covers every sample published before it returns.
+        TIMING SWEEP (fake clocks; the publish runs inside the waiter's Expire, between its read and its stamp; no sleep): the waiter's stopwatch {30000, 30001,
+        31000} ms x its own (corrected-back) samples N - {90 s, 1 s, 1 tick} x the published end N + {0, +1 tick, +1 s}. Oracle: the wait is given up and the
+        waiter's answer is the published end."""
+        n = 638_000_000_000_000_000
+        lines = [f"Add-Type -TypeDefinition ([IO.File]::ReadAllText('{self._p39_fake_bound()}'))"]
+        rows = []
+        for wm in (30000, 30001, 31000):
+            for back in (n - 900_000_000, n - 10_000_000, n - 1):
+                for end in (n, n + 1, n + 10_000_000):
+                    rows.append((wm, back, end))
+                    lines.append(f"[P39Host]::Snapshot([long[]]@({wm}), [long[]]@({back}, {back}, {end}), 30000, {n})")
+        got = self._pwsh_script("p41-a1.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(len(got), len(rows), got[-3:])
+        bad = [(wm, back - n, end - n, g) for (wm, back, end), g in zip(rows, got) if g != f"True {end}"]
+        self.assertEqual(bad[:12], [], f"{len(bad)} of {len(rows)} points disagree with the oracle")
+
+    def test_r18_p41_a2_a3_every_clock_of_one_call_counts_from_its_one_origin(self) -> None:
+        """r18 (adversary pass 41 A2 and A3 on a3b3227f): CountFrom read a timestamp BESIDE the bound's stopwatch, so a pause between that read and StartNew
+        under-counted the time already spent (29909 ms read where 30010 ms had passed); and the census finalizer counted from a second stopwatch started after the
+        origin (a 2 s pause there read 29 s for an answer given at +31 s). The start is now derived from the stopwatch itself, and the finalizer's clock is
+        ClockFrom(the origin handed to the native pass). Rows: structural (no timestamp beside the stopwatch; the elapsed ticks are read before the timestamp; the
+        census wrapper and the reads start no second stopwatch, and its finalizer clock is ClockFrom($callOrigin)); behaviour sweep: ClockFrom(origin set back e
+        ms) reads at least e for e in {0, 1, 1000, 29999, 30000, 30001, 45000}."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        bound = text[text.index("    sealed class Bound {"):text.index("    static string HandleKey(")]
+        self.assertNotIn("born", bound)
+        self.assertRegex(bound, r"long elapsedTicks = sw\.ElapsedTicks;\s*long started = System\.Diagnostics\.Stopwatch\.GetTimestamp\(\) - elapsedTicks;")
+        census = text[text.index("function Get-VenueChainOutputRefusal {"):text.index("function Resolve-VenueFileSystemPath {")]
+        read = text[text.index("function Read-VenueLegSpecBytesWithin {"):text.index("function Get-VenueLegSpecSha256 {")]
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        bread = batch[batch.index("function Read-SpecBytesWithin("):batch.index("\nfunction ", batch.index("function Read-SpecBytesWithin(") + 1)]
+        for name, body in (("census", census), ("read", read), ("batch", bread)):
+            with self.subTest(body=name):
+                self.assertNotIn("Stopwatch]::StartNew()", body)
+                self.assertIn("$callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()", body)
+        self.assertIn("$callClock = $script:VenueCensusNative::ClockFrom([long]$callOrigin)", census)
+        self.assertIn("[long]$callOrigin, [ref]$sk", census)
+        lines = [f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking", "$T = & (Get-Module VenueLegSpecPreflight) { $script:VenueCensusNative }",
+                 "$f = [Diagnostics.Stopwatch]::Frequency"]
+        es = (0, 1, 1000, 29999, 30000, 30001, 45000)
+        for e in es:
+            lines.append(f"$c = $T::ClockFrom([Diagnostics.Stopwatch]::GetTimestamp() - [long]({e} * $f / 1000)); \"$($c.ElapsedMilliseconds -ge {e})\"")
+        got = self._pwsh_script("p41-a3.ps1", "\n".join(lines) + "\n", timeout=300)
+        self.assertEqual(got, ["True"] * len(es))
 
     def test_r17_p39_a3_a_callers_import_module_default_never_empties_a_kept_module_object(self) -> None:
         """r17 (adversary pass 39 A3 on 7b5ccb49): a caller's $PSDefaultParameterValues['Import-Module:AsCustomObject'] = $true turned the batch's

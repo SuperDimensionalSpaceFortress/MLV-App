@@ -64,6 +64,14 @@ public static class VenueLegSpecNative {
         string identity;
         return ReadWithinFrom(path, delayMs, timeoutMs, notAfterTicks, originTimestamp, out bytes, out error, out identity);
     }
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 41 A3 on a3b3227f): a caller's own finalizer counts from the SAME origin it hands the native pass
+    // (ClockFrom), never from a second stopwatch started after it (a 2 s pause before that stopwatch read 29 s for an answer given at +31 s)
+    public sealed class CallClock {
+        readonly long origin;
+        public CallClock(long originTimestamp) { origin = originTimestamp; }
+        public long ElapsedMilliseconds { get { long d = System.Diagnostics.Stopwatch.GetTimestamp() - origin; return d <= 0L ? 0L : (long)Math.Floor(d * 1000.0 / System.Diagnostics.Stopwatch.Frequency); } }
+    }
+    public static CallClock ClockFrom(long originTimestamp) { return new CallClock(originTimestamp); }
     // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 40 A1 on 795ed40d): the relative cap is counted from originTimestamp (a Stopwatch.GetTimestamp() the CALLER
     // took at its own entry; 0 = now), so a caller paused between computing its bound and this entry can never start a read after its cap (a remainder handed over at
     // +29.9 s and a 200 ms pause before the call admitted the read at +30.1 s).
@@ -109,12 +117,16 @@ public static class VenueLegSpecNative {
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {
         // r18 (adversary pass 40 A1 on 795ed40d): the cap may be counted from an EARLIER origin a caller took at its own entry (CountFrom, called before the worker
-        // starts): the time from that origin to this bound's birth (read before its stopwatch starts, rounded UP to whole ms) is taken off the cap, never added to it
-        readonly long born = System.Diagnostics.Stopwatch.GetTimestamp();
+        // starts): the time from that origin to the moment this bound's stopwatch started (rounded UP to whole ms) is taken off the cap, never added to it.
+        // r18 (adversary pass 41 A2 on a3b3227f): that start is derived from the stopwatch itself (now minus its elapsed ticks, the elapsed read FIRST so the start is
+        // never placed later than it was), never from a timestamp read beside it: a pause between that read and StartNew under-counted the time already spent.
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         public void CountFrom(long originTimestamp) {
-            if (originTimestamp == 0L || originTimestamp >= born) { return; }
-            double spentMs = Math.Ceiling((born - originTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            if (originTimestamp == 0L) { return; }
+            long elapsedTicks = sw.ElapsedTicks;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp() - elapsedTicks;
+            if (originTimestamp >= started) { return; }
+            double spentMs = Math.Ceiling((started - originTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
             capMs = spentMs >= capMs ? 0L : capMs - (long)spentMs;
         }
         long capMs; readonly long notAfter;
@@ -152,11 +164,17 @@ public static class VenueLegSpecNative {
             return seen;
         }
         long decided;
+        // r18 (adversary pass 41 A1 on a3b3227f): one snapshot of latest was not enough: the waiter read it (17:58:30Z), the worker then published the end (18:00:00Z)
+        // and paused before its own stamp, and the waiter stamped its snapshot and returned it. Expire now marks the bound expired and stamps again until the stamp
+        // covers every sample published before it returns (latest only grows, so this ends), so no end published before the answer is given is ever lost.
         void Expire(long atTicks) {
-            long s = Math.Max(atTicks, System.Threading.Interlocked.Read(ref latest));
-            long d = System.Threading.Interlocked.Read(ref decided);
-            while (s > d) { long prior = System.Threading.Interlocked.CompareExchange(ref decided, s, d); if (prior == d) { break; } d = prior; }
-            expired = true;
+            while (true) {
+                long s = Math.Max(atTicks, System.Threading.Interlocked.Read(ref latest));
+                long d = System.Threading.Interlocked.Read(ref decided);
+                while (s > d) { long prior = System.Threading.Interlocked.CompareExchange(ref decided, s, d); if (prior == d) { break; } d = prior; }
+                expired = true;
+                if (System.Threading.Interlocked.Read(ref latest) <= System.Threading.Interlocked.Read(ref decided)) { return; }
+            }
         }
         public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : Wall(); }
         // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r17 (adversary pass 38 A1 on 13e3dc84): a wall sample that already reached the absolute end decides ALONE and is the stamp: the cap
@@ -707,8 +725,9 @@ function Get-VenueChainOutputRefusal {
     # r17 (adversary pass 38 A2 on 13e3dc84): the census's relative bound is counted from THIS call's entry, on the monotonic clock, so an answer this wrapper gives after
     # its keyed comparison is judged against -BoundSec as well as -NotAfterUtc ($given below)
     $callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()   # (r18 pass 40 A1: the native pass counts its cap from here)
-    $callClock = [System.Diagnostics.Stopwatch]::StartNew()
     try { & ${function:Initialize-VenueLegSpecNative} } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "the identity pass is unavailable ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    # (r18 pass 41 A3: the finalizer's clock counts from that same origin, never from a stopwatch started after it)
+    $callClock = $script:VenueCensusNative::ClockFrom([long]$callOrigin)
     $full ={ param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)

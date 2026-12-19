@@ -1582,7 +1582,6 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 39 A1 on 7b5ccb49, sibling): the bound is counted from THIS call's entry (an import below can take seconds); the
     # native read counts it from this origin (pass 40 A1 on 795ed40d: a remainder computed here let a pause before the native entry admit the read after the cap)
     $callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()
-    $callClock = [System.Diagnostics.Stopwatch]::StartNew()
     if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
@@ -1598,10 +1597,13 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r16 pass 37 A3: read through the session-state API, never the Get-Variable cmdlet, whose $PSDefaultParameterValues (-Exclude) a caller can set to hide it)
     $rt = $ExecutionContext.SessionState.PSVariable.GetValue('VenueSpecReadType')
     if (-not ($rt -is [type] -and $null -ne $rt.GetMethod('ReadWithin', [type[]]@([string], [int], [int], [long], [byte[]].MakeByRefType(), [string].MakeByRefType())))) { $rt = [VenueLegSpecNative] }
-    # (a type compiled before r18 has no ReadWithinFrom: it is handed what is left of the cap, the closest it can count)
+    # (a type compiled before r18 has no ReadWithinFrom: it is handed what is left of the cap counted from the same origin (r18 pass 41 A3 sibling), the closest it can count)
     $rc = $(if ($null -ne $rt.GetMethod('ReadWithinFrom', [type[]]@([string], [int], [int], [long], [long], [byte[]].MakeByRefType(), [string].MakeByRefType()))) {
             $rt::ReadWithinFrom($full, $DelayMs, $ms, $notAfterTicks, [long]$callOrigin, [ref]$b, [ref]$e)
-        } else { $rt::ReadWithin($full, $DelayMs, [int][Math]::Max(0L, [long]$ms - [long]$callClock.ElapsedMilliseconds), $notAfterTicks, [ref]$b, [ref]$e) })
+        } else {
+            $spentMs = [long][Math]::Ceiling(([System.Diagnostics.Stopwatch]::GetTimestamp() - [long]$callOrigin) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+            $rt::ReadWithin($full, $DelayMs, [int][Math]::Max(0L, [long]$ms - $spentMs), $notAfterTicks, [ref]$b, [ref]$e)
+        })
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
