@@ -2029,20 +2029,24 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaisesRegex(ValueError, 'invalid baseline'):
                 gate.assess(dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), neg_dir)
 
-    @unittest.skipUnless(shutil.which('pwsh'), 'needs PowerShell 7')
+    @unittest.skipUnless(shutil.which('pwsh') and os.name == 'nt', 'needs PowerShell 7 and a native git.cmd stand-in')
     def test_grok_g4_failed_git_status_stamps_dirty_unknown(self):
         """Grok G4 (PR 1098): build-backend-dll.ps1 reads a failed `git status --porcelain -z` as dirty-unknown:
         it stamps dirty=1 and refuses a -SourceDirty 0 claim, exactly like a dirty tree; never clean."""
         text = (ROOT / 'tools' / 'gpu' / 'backend' / 'build-backend-dll.ps1').read_text(encoding='utf-8')
         block = text[text.index('$stampRepo = '):text.index('$hitId = ')]
+        # adversary A6 (r1): the reset of an inherited native-error preference sits just above the stamp block.
+        reset = '$PSNativeCommandUseErrorActionPreference = $false\n'
+        if reset in text:
+            block = reset + block
+        from tools.repo_hygiene.test_qt_profile_platform import write_fake_native_git
         with tempfile.TemporaryDirectory() as tmp:
+            write_fake_native_git(Path(tmp), 'b' * 40)
             script = Path(tmp) / 'stamp_probe.ps1'
             script.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
-                "function git {\n"
-                "    if ($args -contains 'rev-parse') { $global:LASTEXITCODE = 0; return ('b' * 40) }\n"
-                "    if ($args -contains 'status') { $global:LASTEXITCODE = [int]$env:STATUS_RC; if ($env:STATUS_OUT) { return $env:STATUS_OUT }; return }\n"
-                "}\n"
+                "$PSNativeCommandUseErrorActionPreference = $true\n"
+                "$env:PATH = $env:FAKE_GIT_DIR + ';' + $env:PATH\n"
                 "function Invoke-Stamp { param([string]$SourceSha = '', [int]$SourceDirty = 0)\n"
                 "    $gpuRoot = 'C:\\nowhere\\tools\\gpu'\n" + block +
                 "\n    'stamp=' + $stampHead + '|' + $stampDirty\n}\n"
@@ -2057,6 +2061,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.subTest(status_rc=rc, out=out, claim_clean=claim):
                     proc = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', str(script)],
                                           capture_output=True, text=True, timeout=60,
-                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, CLAIM_CLEAN=claim))
+                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, CLAIM_CLEAN=claim,
+                                                   FAKE_GIT_DIR=tmp))
                     self.assertIn(want, proc.stdout + proc.stderr)
                     self.assertEqual(proc.returncode == 0, want.startswith('stamp='), proc.stdout + proc.stderr)

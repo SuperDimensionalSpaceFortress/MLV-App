@@ -34,6 +34,9 @@ $ErrorActionPreference = 'Stop'
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 Import-Module (Join-Path $SourceRoot 'tools\release-runtime-admission.psm1') -Force
 $env:Path = "$QtBin;$MingwBin;$env:Path"
+# adversary A6 (r1): every native exit code in this script is read explicitly, so an inherited
+# $PSNativeCommandUseErrorActionPreference=$true must not turn a failed git status into a throw.
+$PSNativeCommandUseErrorActionPreference = $false
 $head  = (& git -C $SourceRoot rev-parse HEAD | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40,64}$') { throw "git rev-parse HEAD failed (exit $LASTEXITCODE): $head" }
 $porcelain = @(& git -C $SourceRoot status --porcelain)
@@ -51,7 +54,9 @@ if ($dirty -and -not $AllowDirty) {
     exit 5
 }
 $tag = $head.Substring(0,12) + $(if ($dirty) { '-dirty' } else { '' })
-$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag)
+# adversary A8 (r1): the scratch build dir is per process, so two concurrent releases of one tag
+# (separate -OutRoot) never delete each other's finished app or oracle.
+$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag + "-" + $PID)
 if (Test-Path -LiteralPath $bd) { Remove-Item -LiteralPath $bd -Recurse -Force }   # fresh, no object reuse
 New-Item -ItemType Directory -Force -Path $bd | Out-Null
 Write-Host "Clean build: HEAD=$head dirty=$dirty -> $bd"
@@ -139,8 +144,12 @@ $embedded = [regex]::Matches($exeText, '[0-9a-f]{40}') | ForEach-Object { $_.Val
 $stampSha = if ($stamp.Success) { $stamp.Groups[1].Value } else { '' }
 $stampDirty = if ($stamp.Success) { [int]$stamp.Groups[2].Value } else { -1 }
 $shaOk = ($stamp.Success -and $stampSha -eq $head)
+# adversary A7 (r1): the stamp's dirty bit must agree with this script's dirty verdict, so a stamp
+# generator that read an unknown git status as clean can never ship dirty=0 inside a -dirty release.
+$stampDirtyOk = ($stampDirty -eq [int]$dirty)
 if (-not $stamp.Success) { Write-Host "FAIL: no MLVAPP_BUILDSTAMP_v1 provenance field in the exe" -ForegroundColor Red }
 elseif (-not $shaOk)     { Write-Host "FAIL: provenance stamp sha=$stampSha != HEAD $head" -ForegroundColor Red }
+elseif (-not $stampDirtyOk) { Write-Host "FAIL: provenance stamp dirty=$stampDirty != release dirty=$([int]$dirty)" -ForegroundColor Red }
 
 function Enter-BuildPackageLock {
     param([Parameter(Mandatory = $true)][string]$DestPath)
@@ -237,13 +246,22 @@ public static class MLVBuildReleaseFinalPath {
         });
         th.IsBackground = true;
         th.Start();
+        // adversary A2 (r1): the wait is re-derived from the absolute deadline right before Join, so a
+        // caller descheduled after the first sample never waits a full fresh budget past the deadline.
+        remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+        waitMs = remTicks <= 0 ? 0 : (int)Math.Max(1L, Math.Min((long)int.MaxValue, (remTicks * 1000L + System.Diagnostics.Stopwatch.Frequency - 1L) / System.Diagnostics.Stopwatch.Frequency));
         if (!th.Join(waitMs)) {
             if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
                 timedOut = true;
-                lock (handleGate) {
-                    if (!handleClosed && threadHandle != IntPtr.Zero) {
-                        try { CancelSynchronousIo(threadHandle); } catch {}
-                    }
+                // adversary A1 (r1): never block on the gate. The worker holds it only to publish its
+                // handle (it then sees state != 0 and starts no I/O) or to close it on exit; in both
+                // cases there is nothing to cancel, so a busy gate means skip the cancel and return.
+                if (System.Threading.Monitor.TryEnter(handleGate)) {
+                    try {
+                        if (!handleClosed && threadHandle != IntPtr.Zero) {
+                            try { CancelSynchronousIo(threadHandle); } catch {}
+                        }
+                    } finally { System.Threading.Monitor.Exit(handleGate); }
                 }
                 return null;
             }
@@ -344,14 +362,14 @@ public static class MLVBuildReleaseFinalPath {
             $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
         } catch [System.Management.Automation.MethodInvocationException] {
             if ($_.Exception.InnerException -is [IO.IOException]) {
-                $remAfter = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
+                $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                 if ($remAfter -le 0) { break }
                 Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
                 continue
             }
             throw $_.Exception.InnerException
         } catch [IO.IOException] {
-            $remAfter = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
+            $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
             if ($remAfter -le 0) { break }
             Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
             continue
@@ -368,12 +386,16 @@ public static class MLVBuildReleaseFinalPath {
     if ($held) {
         try {
             $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
-            $remMs = [int][Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency)
+            $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
             if ($remMs -le 0) {
                 $held = $false
             } else {
                 try {
-                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs)) -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
+                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs))) {
+                        $held = $false
+                    } elseif ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                        # adversary A5 (r1): a late acquisition is released before it is refused.
+                        try { $mutex.ReleaseMutex() } catch {}
                         $held = $false
                     }
                 } catch [System.Threading.AbandonedMutexException] {
@@ -423,7 +445,9 @@ function Exit-BuildPackageLock {
 }
 
 $dest = Join-Path $OutRoot $tag
-New-Item -ItemType Directory -Force -Path $dest | Out-Null
+# adversary A4 (r1): the lock is taken BEFORE the package directory is created, so no unbounded
+# filesystem call on the lock target precedes the lock budget (PrepareLockTarget creates the lock's
+# parent inside its own bounded worker and keys a not-yet-existing $dest by its resolved parent).
 $pkgLock = Enter-BuildPackageLock -DestPath $dest
 if (-not $pkgLock.held) {
     Exit-BuildPackageLock -LockState $pkgLock
@@ -433,6 +457,7 @@ if (-not $pkgLock.held) {
 $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
     if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
 }
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
 # the first payload change so a failed rebuild cannot advertise the old kit.
@@ -449,7 +474,7 @@ $destOracleExe = $null
 if ($builtOracleExe) {
     $oracleText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($builtOracleExe))
     $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
-    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head) {
+    if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
         Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
         exit 6
     }
@@ -572,7 +597,7 @@ Write-Host "OK: ffmpeg.exe installed from the pinned payload (sha256 $($deploy.f
 #    Qt6/MinGW import AND load the platforms/ plugin), prints help, and exits 0. A DLL-load
 #    NTSTATUS here (0xC0000135 etc.) proves the deploy is incomplete -> fail closed.
 $dllLoadFailures = @(-1073741515, -1073741701, -1073741511)  # 0xC0000135, 0xC000007B, 0xC0000139
-$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag)
+$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag + "-" + $PID)
 if (Test-Path -LiteralPath $probeDir) { Remove-Item -LiteralPath $probeDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 $cleanPath = @(
@@ -683,4 +708,4 @@ try {
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
 Exit-BuildPackageLock -LockState $pkgLock
-if (-not $shaOk) { exit 6 }
+if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }

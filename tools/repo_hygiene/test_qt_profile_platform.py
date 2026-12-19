@@ -143,6 +143,19 @@ _SWEEP_BUDGETS_MS = (1, 2, 3, 5, 8, 13, 21)
 _SWEEP_ITERATIONS = 10
 
 
+def write_fake_native_git(folder: Path, sha: str) -> None:
+    """A NATIVE git (git.cmd) for status probes: rev-parse/describe print `sha`; status prints
+    %STATUS_OUT% (when set) and exits %STATUS_RC%. Native, so an error-promotion preference applies."""
+    (folder / "git.cmd").write_text(
+        "@echo off\r\n"
+        "echo %*| find \"rev-parse\" >nul\r\n"
+        f"if not errorlevel 1 (echo {sha}& exit /b 0)\r\n"
+        "echo %*| find \"describe\" >nul\r\n"
+        f"if not errorlevel 1 (echo {sha}& exit /b 0)\r\n"
+        "if defined STATUS_OUT echo %STATUS_OUT%\r\n"
+        "exit /b %STATUS_RC%\r\n", encoding="ascii")
+
+
 def _bounded_io_source(build_text: str) -> str:
     start = build_text.index('Add-Type -TypeDefinition @"\n', build_text.index("function Enter-BuildPackageLock"))
     start = build_text.index("\n", start) + 1
@@ -237,28 +250,59 @@ class ProfilePlatform(unittest.TestCase):
         self.assertIn("th.Join(waitMs)", body)
         self.assertIn("lock (handleGate)", body)
 
+    def test_adversary_r1_lock_and_stamp_pins(self):
+        """adversary pass on 4b245087 (A1 A2 A4 A5 A7 A8): structural pins, RED on 4b245087."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        body = build[build.index("private static T RunBoundedIo<T>"):build.index("public static string[] PrepareLockTarget")]
+        caller = body[body.index("th.Start();"):]
+        # A1: the timed-out caller never blocks on the worker's gate.
+        self.assertIn("Monitor.TryEnter(handleGate)", caller)
+        self.assertNotIn("lock (handleGate)", caller)
+        # A2: the Join wait is re-derived from the absolute deadline after the thread starts.
+        self.assertLess(caller.index("remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();"),
+                        caller.index("th.Join(waitMs)"))
+        self.assertNotIn("[int][Math]::Max(0, ([long]($deadlineTicks", build)
+        # A4: the package directory is created only after the lock is held.
+        self.assertLess(build.index("$pkgLock = Enter-BuildPackageLock -DestPath $dest"),
+                        build.index("New-Item -ItemType Directory -Force -Path $dest"))
+        # A5: a late mutex acquisition is released before it is refused.
+        late = build[build.index("$mutex.WaitOne("):build.index("catch [System.Threading.AbandonedMutexException]")]
+        self.assertIn("ReleaseMutex()", late)
+        # A7: the app and oracle stamps' dirty bit must equal the release's dirty verdict.
+        self.assertIn("$stampDirtyOk = ($stampDirty -eq [int]$dirty)", build)
+        self.assertIn("if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }", build)
+        self.assertIn("[int]$oracleStamp.Groups[2].Value -ne [int]$dirty", build)
+        # A8: per-process scratch dirs.
+        self.assertIn('("mlvbuild-" + $tag + "-" + $PID)', build)
+        self.assertIn('("mlvprobe-" + $tag + "-" + $PID)', build)
+
+    @unittest.skipUnless(os.name == "nt", "native git.cmd stand-in")
     def test_failed_git_status_is_dirty_unknown_never_clean(self):
         """Grok G4 sibling: build-release.ps1 refuses (exit 5) a tree whose git status failed, like a dirty tree."""
         build = (ROOT / "tools/build-release.ps1").read_text()
         block = build[build.index("$head  = (& git -C $SourceRoot rev-parse HEAD"):build.index("$tag = $head.Substring")]
+        # adversary A6 (r1): the reset of an inherited native-error preference sits just above the git calls.
+        reset = "$PSNativeCommandUseErrorActionPreference = $false\n"
+        if reset in build:
+            block = reset + block
         with tempfile.TemporaryDirectory() as tmp:
+            write_fake_native_git(Path(tmp), "a" * 40)
             script = Path(tmp) / "status_probe.ps1"
             script.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
+                "$PSNativeCommandUseErrorActionPreference = $true\n"
+                "$env:PATH = $env:FAKE_GIT_DIR + ';' + $env:PATH\n"
                 "$SourceRoot = 'C:\\nowhere'\n"
                 "$AllowDirty = [bool][int]$env:ALLOW_DIRTY\n"
-                "function git {\n"
-                "    if ($args -contains 'rev-parse') { $global:LASTEXITCODE = 0; return ('a' * 40) }\n"
-                "    if ($args -contains 'status') { $global:LASTEXITCODE = [int]$env:STATUS_RC; if ($env:STATUS_OUT) { return $env:STATUS_OUT }; return }\n"
-                "    if ($args -contains 'describe') { $global:LASTEXITCODE = 0; return ('a' * 40) }\n"
-                "}\n" + block + "\n'dirty=' + $dirty\n'describe=' + $describe\nexit 0\n", encoding="utf-8")
+                + block + "\n'dirty=' + $dirty\n'describe=' + $describe\nexit 0\n", encoding="utf-8")
             for rc, out, allow, want_rc, want_dirty in (
                     ("128", "", "0", 5, None), ("128", "", "1", 0, "True"),
                     ("0", "", "0", 0, "False"), ("0", " M x.txt", "0", 5, None), ("0", " M x.txt", "1", 0, "True")):
                 with self.subTest(status_rc=rc, out=out, allow_dirty=allow):
                     proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
                                           capture_output=True, text=True, timeout=60,
-                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, ALLOW_DIRTY=allow))
+                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, ALLOW_DIRTY=allow,
+                                                   FAKE_GIT_DIR=tmp))
                     self.assertEqual(proc.returncode, want_rc, proc.stdout + proc.stderr)
                     if want_dirty is not None:
                         self.assertIn(f"dirty={want_dirty}", proc.stdout)

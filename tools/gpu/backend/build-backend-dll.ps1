@@ -202,6 +202,9 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # The where.exe hit list is a temp file named by a per-run GUID that THIS script generates and writes into the .cmd text (adversary pass 13: a name built
 # from cmd's RANDOM variable was predictable when RANDOM is defined in the environment, was shared by concurrent backends, and the variable itself was
 # expanded from the inherited environment). A name no other process can know or share needs no pre-existing-file, directory or concurrency handling.
+# adversary A6 (r1): the git exit codes below are read explicitly, so an inherited
+# $PSNativeCommandUseErrorActionPreference=$true must not turn a failed git status into a throw.
+$PSNativeCommandUseErrorActionPreference = $false
 $stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
 $gitHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
 $gitRc = $LASTEXITCODE
