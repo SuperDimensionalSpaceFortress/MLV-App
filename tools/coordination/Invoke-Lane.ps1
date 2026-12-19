@@ -697,8 +697,23 @@ function Get-CodexMcpDisableArgs {
         # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
         # read as node_repl alone and build_tools stayed enabled. The listing is re-read strictly (System.Text.Json, duplicates refused):
         # an inventory that names a member twice is ambiguous and refused, so every server it reports is disabled or the lane does not start.
-        $listStrict = [System.Text.Json.JsonDocumentOptions]::new(); $listStrict.AllowDuplicateProperties = $false
-        try { [System.Text.Json.JsonDocument]::Parse($listText, $listStrict).Dispose() } catch {
+        # r14 fix iteration 1 (r14 pass A2): every object's member names are walked and checked ordinally for a repeat, never with
+        # JsonDocumentOptions.AllowDuplicateProperties, which .NET 9 (PowerShell 7.5) does not have: setting it threw on a valid listing.
+        $listUnique = $true
+        try {
+            $listDoc = [System.Text.Json.JsonDocument]::Parse($listText)
+            try {
+                $listWalk = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new(); $listWalk.Push($listDoc.RootElement)
+                while ($listUnique -and $listWalk.Count -gt 0) {
+                    $listEl = $listWalk.Pop()
+                    if ($listEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                        $listSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                        foreach ($listMember in $listEl.EnumerateObject()) { if (-not $listSeen.Add($listMember.Name)) { $listUnique = $false; break }; $listWalk.Push($listMember.Value) }
+                    } elseif ($listEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($listItem in $listEl.EnumerateArray()) { $listWalk.Push($listItem) } }
+                }
+            } finally { $listDoc.Dispose() }
+        } catch { $listUnique = $false }
+        if (-not $listUnique) {
             throw "codex-mcp-list-unreadable: 'codex mcp list --json' output names a member twice or is not strict JSON: $listText"
         }
         if ($listed -isnot [array]) {
@@ -846,11 +861,28 @@ function Resolve-CodexExe {
         $pin = $null
         # r11 (adversary A8): -NoEnumerate keeps a root ARRAY an array; without it ConvertFrom-Json unwrapped [ {pin} ] into the pin object
         # and a one-element root array was read as a valid pin.
-        try { $pin = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $PinFile -Raw) -NoEnumerate } catch { $pin = $null }
+        # r14 fix iteration 1 (r14 pass A1): the file is read ONCE; both parses below judge that one text. Two reads let a duplicate-bearing
+        # first read supply the values while a clean second read passed the duplicate check.
+        try { $pinText = [string](Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop) } catch { $pinText = '' }
+        try { $pin = ConvertFrom-Json -InputObject $pinText -NoEnumerate } catch { $pin = $null }
         # r14 (r13 pass A7 sibling): a pin that names a member twice ({"version":"0.1.0","version":"0.168.0"}) was read as its LAST
-        # member; it is ambiguous, so it is no pin (PIN_INVALID below). Re-read strictly with System.Text.Json, duplicates refused.
-        $pinStrict = [System.Text.Json.JsonDocumentOptions]::new(); $pinStrict.AllowDuplicateProperties = $false
-        try { [System.Text.Json.JsonDocument]::Parse([string](Get-Content -LiteralPath $PinFile -Raw), $pinStrict).Dispose() } catch { $pin = $null }
+        # member; it is ambiguous, so it is no pin (PIN_INVALID below). Re-read with System.Text.Json and every object's member names
+        # checked ordinally for a repeat. r14 fix iteration 1 (r14 pass A2): by walking the document, never JsonDocumentOptions
+        # .AllowDuplicateProperties, which .NET 9 (PowerShell 7.5) does not have: setting it threw there and broke every valid pin.
+        try {
+            $pinDoc = [System.Text.Json.JsonDocument]::Parse($pinText)
+            try {
+                $pinWalk = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new(); $pinWalk.Push($pinDoc.RootElement); $pinUnique = $true
+                while ($pinUnique -and $pinWalk.Count -gt 0) {
+                    $pinEl = $pinWalk.Pop()
+                    if ($pinEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                        $pinSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                        foreach ($pinMember in $pinEl.EnumerateObject()) { if (-not $pinSeen.Add($pinMember.Name)) { $pinUnique = $false; break }; $pinWalk.Push($pinMember.Value) }
+                    } elseif ($pinEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($pinItem in $pinEl.EnumerateArray()) { $pinWalk.Push($pinItem) } }
+                }
+                if (-not $pinUnique) { $pin = $null }
+            } finally { $pinDoc.Dispose() }
+        } catch { $pin = $null }
         $versionProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['version'] } else { $null }
         $sandboxProp = if ($null -ne $pin -and $pin -is [System.Management.Automation.PSCustomObject]) { $pin.PSObject.Properties['windowsSandbox'] } else { $null }
         # r11 (r10 verdict, sol): both fields must BE JSON strings; [string]@('0.168.0') and [string]@('elevated') cast a one-element array

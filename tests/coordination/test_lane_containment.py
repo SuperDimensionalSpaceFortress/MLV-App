@@ -8237,3 +8237,41 @@ def test_r14_a7_sibling_a_pin_that_names_a_member_twice_is_invalid(fixture_tree)
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert q["codexExe"]["pinState"] == "PIN_INVALID", q["codexExe"]
     assert not (fixture_tree["root"] / "via.txt").exists(), "an ambiguous pin must not run the pinned exe"
+
+
+# r14 fix iteration 1: the r14 adversary pass on 5846d965 (adversary-5846d965.json A1-A3).
+
+
+def test_r14_iter1_a1_the_pin_file_is_read_once_and_both_parses_judge_that_one_text():
+    # r14 pass A1 (Invoke-Lane.ps1:853), its input: the first read carried {"version":"0.167.1","version":"0.168.0",...} and supplied the
+    # values, a second read of the rewritten file passed the duplicate check, and the lane stamped PINNED. Resolve-CodexExe now reads the
+    # pin file exactly once; the ConvertFrom-Json parse and the duplicate walk both take that one text.
+    text = CANDIDATE.read_text(encoding="utf-8")
+    start = text.index("function Resolve-CodexExe {")
+    body = text[start:text.index("\nfunction ", start + 10)]
+    code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
+    reads = re.findall(r"Get-Content\s+-LiteralPath\s+\$PinFile|ReadAll(?:Text|Bytes|Lines)\(\s*\$PinFile|\[System\.IO\.File\]::Open\w*\(\s*\$PinFile", code)
+    assert len(reads) == 1, reads
+    assert "ConvertFrom-Json -InputObject $pinText" in code and "JsonDocument]::Parse($pinText)" in code
+
+
+def test_r14_iter1_a2_no_duplicate_check_depends_on_an_api_dotnet_9_lacks():
+    # r14 pass A2 (Invoke-Lane.ps1:700/:852, Promote-CodexPin.ps1:878): JsonDocumentOptions.AllowDuplicateProperties exists only from .NET 10.
+    # PowerShell 7.5 ships .NET 9, where setting it throws, so a valid listing or pin was refused (and the promoter's [] became exit 17).
+    # The duplicate checks walk the document instead; the behaviour rows (test_r14_a7_*) keep proving that duplicates are refused.
+    for path in (CANDIDATE, PROMOTER_SOURCE):
+        code = [l for l in path.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+        hits = [l.strip() for l in code if "AllowDuplicateProperties" in l]
+        assert hits == [], (path.name, hits)
+
+
+def test_r14_iter1_a3_a_pin_inside_the_evidence_dir_under_another_case_is_refused_before_anything_is_created(tmp_path):
+    # r14 pass A3 (Promote-CodexPin.ps1:503), its input: -PinFile <x>\EVIDENCE\codex-pin.json with -EvidenceDir <x>\evidence (absent) on
+    # case-insensitive NTFS. The exact-case inside check missed it and the marker check refused it only after New-Item created the evidence dir.
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    cmd = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION,
+           "-PinRoot", str(tmp_path / "install"), "-PinFile", str(tmp_path / "EVIDENCE" / "codex-pin.json"), "-WorkDir", str(work),
+           "-EvidenceDir", str(ev), "-WindowsSandbox", "elevated"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "inside -EvidenceDir" in r.stdout and "nothing created" in r.stdout, (r.stdout, r.stderr)
+    assert not ev.exists() and not (tmp_path / "install").exists(), "an argument refusal creates nothing"

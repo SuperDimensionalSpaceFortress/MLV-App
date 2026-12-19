@@ -500,6 +500,12 @@ foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRo
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, -PinRoot/-EvidenceDir itself or an ancestor of $($foldTarget[0]) '$($foldTarget[1])' (creating it would turn the pin file into a directory); nothing created"; exit 2
     }
 }
+# r14 fix iteration 1 (r14 pass A3): the converse direction too. -PinFile C:\x\EVIDENCE\codex-pin.json with -EvidenceDir C:\x\evidence passed
+# the exact-case inside check above, and the marker check below caught it only after New-Item had created the evidence dir. The same case
+# rule now refuses a pin inside the evidence dir under another spelling of its case, before anything is created.
+if (Test-PinFoldedAncestorOnDisk $PinFile $evidenceFull) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it); nothing created"; exit 2
+}
 New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 if (Test-PinBecameDirectory) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
@@ -875,8 +881,22 @@ try {
     $listed = ConvertFrom-Json -InputObject $lr.out -NoEnumerate
     # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
     # left build_tools enabled in every exec probe. Re-read strictly (System.Text.Json, duplicates refused): an ambiguous inventory is exit 17.
-    $listStrict = [System.Text.Json.JsonDocumentOptions]::new(); $listStrict.AllowDuplicateProperties = $false
-    try { [System.Text.Json.JsonDocument]::Parse([string]$lr.out, $listStrict).Dispose() } catch { throw 'the listing names a member twice or is not strict JSON' }
+    # r14 fix iteration 1 (r14 pass A2): walked, never JsonDocumentOptions.AllowDuplicateProperties, which .NET 9 (PowerShell 7.5) lacks.
+    $listUnique = $true
+    try {
+        $listDoc = [System.Text.Json.JsonDocument]::Parse([string]$lr.out)
+        try {
+            $listWalk = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new(); $listWalk.Push($listDoc.RootElement)
+            while ($listUnique -and $listWalk.Count -gt 0) {
+                $listEl = $listWalk.Pop()
+                if ($listEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                    $listSeen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+                    foreach ($listMember in $listEl.EnumerateObject()) { if (-not $listSeen.Add($listMember.Name)) { $listUnique = $false; break }; $listWalk.Push($listMember.Value) }
+                } elseif ($listEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($listItem in $listEl.EnumerateArray()) { $listWalk.Push($listItem) } }
+            }
+        } finally { $listDoc.Dispose() }
+    } catch { $listUnique = $false }
+    if (-not $listUnique) { throw 'the listing names a member twice or is not strict JSON' }
     if ($listed -isnot [array]) { throw 'not a JSON array' }
     foreach ($server in $listed) {
         $np = if ($null -ne $server) { $server.PSObject.Properties['name'] } else { $null }
