@@ -3588,9 +3588,13 @@ function Complete-HeavySlotCli {
     # r2 (pass 3 A1): the tick helper is called through the function drive (& ${function:...}), never by its bare name: an alias outranks a
     # function in command lookup, so a caller-scope `Set-Alias Get-AgentMonotonicTicks <a static clock>` hijacked both readings and the wait never
     # reached its bound. The function drive ignores aliases and still resolves the function through the scope chain.
+    # r4 (luna r3 hardening): the bound's ticks-per-second come from Get-AgentMonotonicFrequency, read through the function drive like the
+    # tick helper, so the bound and the readings it is compared with name ONE clock: a test that substitutes the tick clock substitutes its
+    # frequency too (a 1 GHz, 3.579545 MHz or 1 kHz clock is swept, not only the host's 10 MHz). The product of [long] TimeoutSec (at most
+    # int.MaxValue) and a frequency up to about 4.29 GHz fits a long; the sweep pins TimeoutSec 0 and int.MaxValue at each frequency.
     try {
         $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
-        $waitBoundTicks = [long]$TimeoutSec * [long][System.Diagnostics.Stopwatch]::Frequency
+        $waitBoundTicks = [long]$TimeoutSec * [long](& ${function:Get-AgentMonotonicFrequency})
         while (-not $Call.proc.WaitForExit(1000)) {
             if (((& ${function:Get-AgentMonotonicTicks}) - $waitStartTicks) -ge $waitBoundTicks) {
                 Stop-HeavySlotCli -Call $Call
@@ -3861,6 +3865,12 @@ function Get-AgentMonotonicTicks {
     # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (adversary pass 2 A1): the SAME Stopwatch reading as Get-AgentMonotonicSec, kept as integer ticks
     # (Stopwatch.Frequency per second), so a bound is compared exactly (Complete-HeavySlotCli) instead of as a difference of two rounded doubles.
     return [long][System.Diagnostics.Stopwatch]::GetTimestamp()
+}
+
+function Get-AgentMonotonicFrequency {
+    # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r4 (luna r3 hardening): Get-AgentMonotonicTicks' ticks per second (Stopwatch.Frequency) as a [long], the
+    # seam through which Complete-HeavySlotCli converts TimeoutSec to ticks, so a substituted tick clock carries its own frequency.
+    return [long][System.Diagnostics.Stopwatch]::Frequency
 }
 
 function Get-RenewGapSec {

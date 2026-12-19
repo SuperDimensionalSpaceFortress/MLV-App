@@ -81,6 +81,9 @@ foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn
 # Lifted when present (r2 pass 1 A2), so a base agent, which waits on Get-Date and lacks it, still reaches every behavioural case.
 $monoTicksFn = Find-Function 'Get-AgentMonotonicTicks'
 if ($null -ne $monoTicksFn) { . ([scriptblock]::Create($monoTicksFn.Extent.Text)) }
+# r4 (luna r3 hardening): the bound's frequency is read through its own helper, the same way; lifted when present for the same reason.
+$monoFreqFn = Find-Function 'Get-AgentMonotonicFrequency'
+if ($null -ne $monoFreqFn) { . ([scriptblock]::Create($monoFreqFn.Extent.Text)) }
 # The function under change: lifted when present, so a base agent runs every behavioural case and fails each on behaviour.
 $classifyFn = Find-Function 'Get-GateExemptClass'
 if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) }
