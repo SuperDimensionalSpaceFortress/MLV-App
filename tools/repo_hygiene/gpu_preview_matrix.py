@@ -245,24 +245,36 @@ def committed_consent(repo: Path) -> dict:
     return loads_strict(raw)
 
 
-def _footage_gate():
+def _gates_on_path() -> None:
     gates = Path(__file__).resolve().parents[1] / "gates"
     if str(gates) not in sys.path:
         sys.path.insert(0, str(gates))
+
+
+# r15 (fast-suites r14, test_hidden_spawn_flags ToolSpawnSitesTests): the protected gate module is never handed out as a
+# value (a returned module is a position whose calls the hidden-spawn scan cannot follow); each use calls it in place.
+def _footage_verify(clip_id: str, parts: list[str], table):
+    _gates_on_path()
     import verify_consented_footage  # noqa: E402  (protected tooling, imported by path like its peers)
-    return verify_consented_footage
+    return verify_consented_footage.verify(clip_id, parts, table=table)
+
+
+def _footage_table() -> dict:
+    _gates_on_path()
+    import verify_consented_footage  # noqa: E402  (protected tooling, imported by path like its peers)
+    return verify_consented_footage.load_consent_table()
 
 
 def verify_footage(clip_id: str, parts: list[Path], table=None) -> None:
     """The protected content check (tools/gates/verify_consented_footage.py) BEFORE the clip is opened: every part's
     length and sha256 against the hook's frozen OWNER_CONSENTED_FOOTAGE table. ``table`` exists for fixture tests."""
-    result = _footage_gate().verify(clip_id, [str(p) for p in parts], table=table)
+    result = _footage_verify(clip_id, [str(p) for p in parts], table)
     refuse(result.ok, "FOOTAGE_NOT_VERIFIED", f"{clip_id} content check {result.status}")
 
 
 def consented_part0(clip_id: str, table=None) -> tuple[int, str]:
     """(length, sha256) of the clip's first part in the same frozen table the content check uses."""
-    table = _footage_gate().load_consent_table() if table is None else table
+    table = _footage_table() if table is None else table
     parts = table["clips"].get(clip_id)
     refuse(bool(parts), "FOOTAGE_NOT_VERIFIED", f"{clip_id} has no consented parts")
     return int(parts[0][0]), str(parts[0][1])
