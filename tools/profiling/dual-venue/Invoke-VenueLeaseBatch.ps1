@@ -2216,6 +2216,10 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
         if ($null -eq $ob -or $null -eq $lid -or $null -eq (Get-AgentReceiptJobId ('job=' + $ob) '' $false) -or -not (Test-AgentOwnBatchJobId $ob $Token) -or
             $lid -cnotmatch ('\A' + [regex]::Escape($ob) + '\.[0-9a-f]{12}\z')) { return $null }
     }
+    # r14 (adversary-54846d56.json A2): and its paired stop fields agree as the writer pairs them, for every reason below (slot with held, releaseRc with wrapperRc:
+    # Test-AgentReceiptStopFieldsPaired). "slot=1 held=0:123" or "not-needed" beside "still-running" typed the lease ahead of the genuine line after it, and the slot
+    # variant also recorded a confirmed release that moved the lease's end
+    if (-not (Test-AgentReceiptStopFieldsPaired $Rec $Line)) { return $null }
     # r4 (sol r3b A2/A4): the agent's reasons are short tokens (other-job, closed, demoted, mode-<mode>, ...); one with a space, a line break or another character none of
     # them has is no evidence
     # r9 (adversary-80378a1c.json A1): but a mode end keeps the mode's spelling, which may hold the writer's '?' or a control character (Test-AgentModeEndReason)
@@ -2384,6 +2388,41 @@ function Test-LeaseAgentEndUsable($Rec, [string]$Line, [string]$Token) {
     $Rec
 }
 
+function Test-AgentReceiptStopFieldsPaired($Rec, [string]$Line) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r14 (adversary-54846d56.json A2): do a receipt line's paired stop fields agree as the agent's Write-LeaseBatchReceipt pairs
+    # them (ultra-magnus-agent.ps1). A line that breaks either pair is no line the writer can produce, whatever its reason: $false, no evidence.
+    #   slot, held             both from the lease's ONE active object (ConvertFrom-QuietLeaseActiveLine refuses a held= slot that is not slot=): both null (no active
+    #                          line), or held "<slot>:<owner pid>" as heavy-slot.py printed it (ASCII digits, leading zeros kept, each an Int32 in value: the agent casts
+    #                          both with [int]) and slot the [int] of its slot part, printed as a JSON whole number
+    #   releaseRc, wrapperRc   both from ONE Stop-QuietLease result: both null (no stop) or both strings; releaseRc "not-needed" is written only when the wrapper had
+    #                          ALREADY exited (no release call), and HasExited never turns back, so wrapperRc is then its Int32 exit code text, never "still-running"
+    if ($null -eq $Rec -or $null -eq $Rec.PSObject) { return $false }
+    $p = $Rec.PSObject.Properties
+    $slotSet = $null -ne $p['slot'] -and $null -ne $Rec.slot
+    $heldSet = $null -ne $p['held'] -and $null -ne $Rec.held
+    if ($slotSet -or $heldSet) {
+        $st = Get-JsonRawNumberMember $Line 'slot'
+        $ht = Get-JsonRawStringMember $Line 'held'
+        if ($null -eq $st -or $null -eq $ht -or $st -cnotmatch '\A(?:0|[1-9][0-9]{0,9})\z') { return $false }
+        $hm = [regex]::Match($ht, '\A([0-9]+):([0-9]+)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        if (-not $hm.Success) { return $false }
+        $inv = [Globalization.CultureInfo]::InvariantCulture; $none = [Globalization.NumberStyles]::None
+        $hs = 0; $hp = 0; $sv = 0
+        if (-not [int]::TryParse($hm.Groups[1].Value, $none, $inv, [ref]$hs) -or -not [int]::TryParse($hm.Groups[2].Value, $none, $inv, [ref]$hp) -or
+            -not [int]::TryParse($st, $none, $inv, [ref]$sv) -or $hs -ne $sv) { return $false }
+    }
+    $rrSet = $null -ne $p['releaseRc'] -and $null -ne $Rec.releaseRc
+    $wrSet = $null -ne $p['wrapperRc'] -and $null -ne $Rec.wrapperRc
+    if ($rrSet -ne $wrSet) { return $false }
+    if ($rrSet) {
+        $rr = Get-JsonRawStringMember $Line 'releaseRc'
+        $wr = Get-JsonRawStringMember $Line 'wrapperRc'
+        if ($null -eq $rr -or $null -eq $wr) { return $false }
+        if ([string]::Equals($rr, 'not-needed', [StringComparison]::Ordinal) -and -not ($wr -cmatch '\A-?[0-9]{1,10}\z' -and (Test-AgentNumberText $wr 'int'))) { return $false }
+    }
+    $true
+}
+
 function Get-AgentReceiptWhy($Rec, [string]$Line) {
     # r6 pass 13 (adversary-bd83d992.json A1): the why of an agent receipt line, exact. The writer prints every byte outside printable ASCII as '?', so a why naming a job id
     # with a non-ASCII character reads back with '?' in its place; the agent now also writes whyB64 (base64 of the why's UTF-16 code units). When the line has whyB64 it must
@@ -2435,6 +2474,8 @@ function Test-AgentStagePatternAdmitted($Pattern, [Globalization.CultureInfo]$Cu
     # r13 (adversary-d7eb13ed.json A1): and under <Culture>, the culture the writing agent runs (its published cultureName, Get-AgentReceiptCulture): the validator ran at
     # binding under that culture, and a regex is built for the CURRENT culture, so an inline ignore-case group ("(?i:TIny)") admits under tr-TR what en-US refuses. The
     # reader's own culture is set for the replay only and restored after it. $false without a culture (no line publishes a pattern without one)
+    # r14 (adversary-54846d56.json A1): the agent's validator calls no command by name now (foreach statements, not Select-Object / Where-Object), so a caller's
+    # $PSDefaultParameterValues at the agent's binding never decides what it admits; this copy follows it verbatim
     if ($Pattern -isnot [string] -or $null -eq $Culture) { return $false }
     if ([string]::Equals($Pattern, '^(playback-attr-3-cuda-stage-[0-9a-f]{12}(-[A-Za-z0-9-]{1,32})?|attr3-stage-smoke-runner-[0-9a-f]{12}-[0-9a-f]{12}|attr3-stage-fixture-(tiny|large)_dual_iso-[0-9a-f]{12})\z', [StringComparison]::Ordinal)) { return $true }
     $oldCulture = [Globalization.CultureInfo]::CurrentCulture
@@ -2499,7 +2540,8 @@ function Test-AgentStagePatternAdmitted($Pattern, [Globalization.CultureInfo]$Cu
                     $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(1))
                     $why = & $checkArms ([string]$_) $true
                     if (-not $why) {
-                        $hit = @($gatedProbeIds | Where-Object { $re.IsMatch($_) })
+                        $hit = [System.Collections.Generic.List[string]]::new()
+                        foreach ($probeId in $gatedProbeIds) { if ($re.IsMatch($probeId)) { $hit.Add($probeId) } }
                         if ($hit.Count -gt 0) { $why = "it matches measured job id(s) $($hit -join ', ')" }
                     }
                     if (-not $why) {
@@ -2516,8 +2558,9 @@ function Test-AgentStagePatternAdmitted($Pattern, [Globalization.CultureInfo]$Cu
                         $near = @($near) + @(foreach ($stem in @('medium', 'med', 'unlisted', 'small', 'huge', 'xl', 'tiny2', 'large2', 'Tiny', 'x', 'M16-1243', '')) {
                             "attr3-stage-fixture-${stem}_dual_iso-0123456789ab"; "attr3-stage-fixture-${stem}-0123456789ab"
                         })
-                        $loose = @($near | Select-Object -Unique | Where-Object { $_ -cnotmatch $stageGrammar -and $re.IsMatch($_) })
-                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $((@($loose | Select-Object -First 3)) -join ', ')" }
+                        $loose = [System.Collections.Generic.List[string]]::new()
+                        foreach ($nearId in $near) { if ($nearId -cnotmatch $stageGrammar -and $re.IsMatch($nearId) -and -not $loose.Contains($nearId)) { $loose.Add($nearId) } }
+                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $($loose.GetRange(0, [Math]::Min(3, $loose.Count)) -join ', ')" }
                     }
                 }
                 catch { $why = "it does not compile or match within 1 s ($($_.Exception.Message))" }

@@ -100,6 +100,10 @@ param(
     # override that matches only ids outside those samples still loads. The bound that holds for ANY override is in Get-GateExemptClass: an id
     # is "stage" only if the immutable default grammar ($script:StageGrammarDefault) AND the effective pattern both match, so an override can
     # only narrow, never widen.
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r14 (adversary-54846d56.json A1): a validator runs at BINDING, before the script body empties $PSDefaultParameterValues
+    # (below the param block), so it calls no command by name: a caller's 'Select-Object:Skip' = 1000 emptied the near-miss corpus ($near | Select-Object -Unique) and
+    # bound a widening pattern the same validator refuses with no defaults. foreach statements and .NET calls take no parameter defaults (pinned by
+    # test_venue_lease_batch.py: no ValidateScript in this param block calls a command). The -GateLongJobPattern validator below follows the same rule.
     [ValidateScript({
             $gatedProbeIds = @('job-1', 'x-stage-1', 'playback-attr-3-cuda-0123456789ab-M16-1243-20261024T051948Z',
                 'playback-attr-3-cuda-0123456789ab-stage-20261024T051948Z', 'playback-attr-3-cuda-build-0123456789ab',
@@ -159,7 +163,8 @@ param(
                     $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(1))
                     $why = & $checkArms ([string]$_) $true
                     if (-not $why) {
-                        $hit = @($gatedProbeIds | Where-Object { $re.IsMatch($_) })
+                        $hit = [System.Collections.Generic.List[string]]::new()
+                        foreach ($probeId in $gatedProbeIds) { if ($re.IsMatch($probeId)) { $hit.Add($probeId) } }
                         if ($hit.Count -gt 0) { $why = "it matches measured job id(s) $($hit -join ', ')" }
                     }
                     if (-not $why) {
@@ -176,8 +181,9 @@ param(
                         $near = @($near) + @(foreach ($stem in @('medium', 'med', 'unlisted', 'small', 'huge', 'xl', 'tiny2', 'large2', 'Tiny', 'x', 'M16-1243', '')) {
                             "attr3-stage-fixture-${stem}_dual_iso-0123456789ab"; "attr3-stage-fixture-${stem}-0123456789ab"
                         })
-                        $loose = @($near | Select-Object -Unique | Where-Object { $_ -cnotmatch $stageGrammar -and $re.IsMatch($_) })
-                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $((@($loose | Select-Object -First 3)) -join ', ')" }
+                        $loose = [System.Collections.Generic.List[string]]::new()
+                        foreach ($nearId in $near) { if ($nearId -cnotmatch $stageGrammar -and $re.IsMatch($nearId) -and -not $loose.Contains($nearId)) { $loose.Add($nearId) } }
+                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $($loose.GetRange(0, [Math]::Min(3, $loose.Count)) -join ', ')" }
                     }
                 }
                 catch { $why = "it does not compile or match within 1 s ($($_.Exception.Message))" }
@@ -226,8 +232,10 @@ param(
             else {
                 try {
                     $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromSeconds(1))
-                    $shortHit = @($shortProbeIds | Where-Object { $re.IsMatch($_) })
-                    $longMiss = @($longProbeIds | Where-Object { -not $re.IsMatch($_) })
+                    $shortHit = [System.Collections.Generic.List[string]]::new()
+                    foreach ($probeId in $shortProbeIds) { if ($re.IsMatch($probeId)) { $shortHit.Add($probeId) } }
+                    $longMiss = [System.Collections.Generic.List[string]]::new()
+                    foreach ($probeId in $longProbeIds) { if (-not $re.IsMatch($probeId)) { $longMiss.Add($probeId) } }
                     if ($shortHit.Count -gt 0) { $why = "it matches short job id(s) $($shortHit -join ', ') (a pattern must not match every id)" }
                     elseif ($longMiss.Count -gt 0) { $why = "it no longer matches long job id(s) $($longMiss -join ', ') (narrowing the long set is the unsafe direction)" }
                 }

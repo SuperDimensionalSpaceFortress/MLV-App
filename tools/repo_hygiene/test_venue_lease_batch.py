@@ -2216,7 +2216,9 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                # r11 (adversary-e4237b5d.json A2): the culture rule another engine is judged under
                " 'Test-AgentCultureAsciiCaseInvariant',"
                # r12 (adversary-a5272365.json A3): the agent's -GateStageJobPattern validator, verbatim
-               " 'Test-AgentStagePatternAdmitted') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
+               " 'Test-AgentStagePatternAdmitted',"
+               # r14 (adversary-54846d56.json A2): the writer's stop-field pairs (slot with held, releaseRc with wrapperRc)
+               " 'Test-AgentReceiptStopFieldsPaired') { $fn = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true);"
                " if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) } }\n")
 
     @staticmethod
