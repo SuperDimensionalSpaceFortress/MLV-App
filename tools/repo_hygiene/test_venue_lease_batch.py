@@ -599,6 +599,8 @@ $res = [ordered]@{ jobId = $jobId; exitCode = 0; startedUtc = $legStarted; ended
 # state "clear", exclusive the JSON true. FAKE_LEG_ADM_STATE overrides the state; FAKE_LEG_EXCLUSIVE: false | absent | str (the string "true") | true (the default)
 $res['admission']['state'] = $(if ($env:FAKE_LEG_ADM_STATE) { [string]$env:FAKE_LEG_ADM_STATE } else { 'clear' })
 switch ([string]$env:FAKE_LEG_EXCLUSIVE) { 'false' { $res['admission']['exclusive'] = $false } 'absent' { } 'str' { $res['admission']['exclusive'] = 'true' } default { $res['admission']['exclusive'] = $true } }
+# r17 pass 35 (adversary-543f86fd.json A3; the pass-35 finding of this card): and leaseUntil, the lease's one active until, as the leaseBatch's untilEpoch; FAKE_LEG_LEASE_UNTIL_SKEW adds seconds
+$res['admission']['leaseUntil'] = [long]$res['admission']['leaseBatch']['untilEpoch'] + [long]$(if ($env:FAKE_LEG_LEASE_UNTIL_SKEW) { $env:FAKE_LEG_LEASE_UNTIL_SKEW } else { 0 })
 # the agent's renew record at the leg's end: okMaxGapSec from FAKE_LEG_GAPS (default 3 s; 'none' = no record)
 $gap = Pick $env:FAKE_LEG_GAPS $k '3'
 if ($gap -ne 'none') { $res.admission['leaseRenew'] = [ordered]@{ intervalSec = 60; ok = 5; okMaxGapSec = [double]$gap; staleSec = 120 } }
@@ -5192,6 +5194,62 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 else:
                     self.assertNotEqual(b["endReason"], "AGENT_IDLE_BOUND_UNKNOWN", b)
 
+    # ---------------------------------------------------------------- r17 pass 2: adversary-543f86fd.json (pass 35) A1-A3
+    def test_foreign_job_admit_r17_adv35_a1_renew_counters_are_scalar_whole_numbers(self) -> None:
+        # adversary-543f86fd.json A1 (siblings 2446, 2177): the counter read went through $(...), which unrolls a one-element array, so renews.starts=[1] with
+        # failures=[1] (or slow=[1]) passed as 1 and the refusal hid the genuine other-job line after it. Each is one JSON whole number or the line is no writer's.
+        # Differential: generated wrappers ([n], [[n]], {"v": n}, [n, n]) of each counter against the exact oracle (only a bare int counts)
+        forms = {"flag": ("pre-launch holder-lost: pre-launch lease renew rc=1 did not return this lease's active flag (slot 1, pid 4242): out=[] err=[]", "failures"),
+                 "slow": ("pre-launch holder-lost: pre-launch lease renew: did not return within 30 s", "slow")}
+        wraps = {"int": lambda n: n, "arr": lambda n: [n], "arr2": lambda n: [[n]], "obj": lambda n: {"v": n}, "pair": lambda n: [n, n]}
+        rows: dict[str, str] = {}
+        want: dict[str, str | None] = {}
+        for fn, (why, counter) in forms.items():
+            for cw, cf in wraps.items():
+                for sw, sf in wraps.items():
+                    k = f"{fn}_c{cw}_s{sw}"
+                    rn = {"intervalSec": 60, "starts": sf(1), "ok": 0, "failures": 0, "slow": 0, "maxGapSec": 0, "okMaxGapSec": 0, "staleSec": 120}
+                    rn[counter] = cf(1)
+                    rows[k] = self._r16_ln("job-not-completed", why, renews=rn)
+                    want[k] = "LEASE_AGENT_ENDED" if (cw == "int" and sw == "int") else None
+        got = self._r6_classes(rows)
+        self.assertEqual({k: (got[k], want[k]) for k in rows if got[k] != want[k]}, {})
+        oj = self._r16_ln("other-job", "job=foreign-a")
+        self.assertEqual(self._r12_scan_classes({"a1_input": [rows["flag_carr_sarr"], oj], "a1_slow": [rows["slow_carr_sarr"], oj], "ok": [rows["flag_cint_sint"], oj]}),
+                         {"a1_input": "FOREIGN_JOB_IN_LEASE", "a1_slow": "FOREIGN_JOB_IN_LEASE", "ok": "LEASE_AGENT_ENDED"})
+
+    def test_foreign_job_admit_r17_adv35_a2_a_bare_idle_line_is_a_closed_member_set(self) -> None:
+        # adversary-543f86fd.json A2 (siblings 2272, 2177): "bare" listed what an idle line lacked (why, opener, label, stop texts), so a schema-less idle line with slot,
+        # held and renews still read as bare and fed LEASE_IDLE_CHURN ahead of the genuine foreign end. Bare is now a closed member set (token, leaseId, endReason,
+        # endedUtc, heldSec). Controls: the earliest reader's bare lines (with and without endedUtc/heldSec)
+        tok = "0123456789ab"
+        oj = self._r16_ln("other-job", "job=foreign-a")
+        base = {"token": tok, "leaseId": "L1", "endReason": "idle", "endedUtc": "2026-12-19T12:01:00.0000000Z", "heldSec": 61}
+        rows = {
+            "a2_input": json.dumps({**base, "slot": 1, "held": "1:4242", "renews": {"starts": 1, "ok": 1, "failures": 0, "slow": 0}}),
+            "a2_slot_held": json.dumps({**base, "slot": 1, "held": "1:4242"}),
+            "a2_renews": json.dumps({**base, "renews": {"starts": 1}}),
+            "a2_until": json.dumps({**base, "untilEpoch": 1797318360}),
+            "a2_agent_pid": json.dumps({**base, "agentPid": 4242}),
+            "ok_a2_bare_full": json.dumps(base),
+            "ok_a2_bare_min": json.dumps({"token": tok, "leaseId": "L1", "endReason": "idle"}),
+        }
+        files = {k: [v, oj] for k, v in rows.items()}
+        self.assertEqual(self._r12_scan_classes(files), {k: ("LEASE_IDLE_ENDED" if k.startswith("ok_") else "FOREIGN_JOB_IN_LEASE") for k in rows})
+
+    def test_foreign_job_admit_r17_adv35_a3_a_leg_stop_admission_names_one_until(self) -> None:
+        # adversary-543f86fd.json A3 (siblings 4303, 4329, 4347, 4400): both batch admissions write leaseUntil and the leaseBatch's untilEpoch from the lease's one active
+        # until, so a stop beside a leaseUntil 60 s past untilEpoch (or none) sits beside no admission the agent writes: this lease's receipt (other-job) types the end.
+        # Control: the writer's admission keeps LEASE_DEMOTED
+        cases = [("a3_skew_60", {"FAKE_LEG_LEASE_UNTIL_SKEW": "60"}, "FOREIGN_JOB_IN_LEASE"), ("a3_skew_neg1", {"FAKE_LEG_LEASE_UNTIL_SKEW": "-1"}, "FOREIGN_JOB_IN_LEASE"),
+                 ("ok_a3_writer", {}, "LEASE_DEMOTED")]
+        for name, extra, want in cases:
+            with self.subTest(case=name):
+                self.setUp()
+                r = self.run_batch(self.specs[:1], FAKE_LEG_STOPS="demoted", FAKE_LEG_AGENT_END="1", FAKE_AE_REASON="other-job", FAKE_AE_WHY="job=foreign-a", **extra)
+                b1 = self.batches()[0]
+                self.assertEqual((b1["endReason"], b1["legsCounted"]), (want, 0), (b1, r.stdout[-2000:], r.stderr[-2000:]))
+
     def test_foreign_job_admit_r10_adv21_a5_the_read_stamp_holds_across_a_clock_step(self) -> None:
         # adversary-eadb2531.json A5: the worker's only stamp was the wall clock BEFORE the read, so a clock stepped back during the read left a stamp after the read's return
         # on the corrected clock (07:10 for a return at 07:05:01). The worker's wall clock is replaced (in its own script text) by one that steps back 5 minutes in the
@@ -6454,11 +6512,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         src = RUNNER.read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"\$\w+(?:\.\w+)*\.leaseBatch\b", src), [])
         # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-15247618.json A1) added a sixth caller, Test-LegLeaseStopWritten's lease-end untilEpoch read, which also
-        # hands it the leg RESULT ($Result): six callers, two of them on $Result (superseded pin, named in PR #1106's body)
-        self.assertEqual(src.count("Get-AdmissionLeaseBatch $"), 6)
+        # hands it the leg RESULT ($Result): six callers, two of them on $Result (superseded pin, named in PR #1106's body); r17 pass 35 (adversary-543f86fd.json A3)
+        # a seventh, the stop's leaseUntil-vs-untilEpoch read, on $Result as well: seven, three of them on $Result
+        self.assertEqual(src.count("Get-AdmissionLeaseBatch $"), 7)
         # r5 pass 3: every caller hands it the RESULT, never an admission already read (unrolled) out of it
         for call in ("Get-AdmissionLeaseBatch $Result)", "Get-AdmissionLeaseBatch $op.result", "Get-AdmissionLeaseBatch $jr.result)", "Get-AdmissionLeaseBatch $cr.result }", "Get-AdmissionLeaseBatch $null"):
-            self.assertEqual(src.count(call), 2 if call == "Get-AdmissionLeaseBatch $Result)" else 1, call)
+            self.assertEqual(src.count(call), 3 if call == "Get-AdmissionLeaseBatch $Result)" else 1, call)
 
     # ---------------------------------------------------------------- r4 (adversary r4 A1): the idle anchor is the agent job's end, not when this runner got round to it
     def test_lease_batch_idle_end_r4_adv_a1_the_idle_allowance_starts_before_the_opens_liveness_cleanup(self) -> None:
