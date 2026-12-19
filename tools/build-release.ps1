@@ -34,10 +34,17 @@ $ErrorActionPreference = 'Stop'
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).Path
 Import-Module (Join-Path $SourceRoot 'tools\release-runtime-admission.psm1') -Force
 $env:Path = "$QtBin;$MingwBin;$env:Path"
-$head  = (& git -C $SourceRoot rev-parse HEAD).Trim()
-$porcelain = (& git -C $SourceRoot status --porcelain)
-$dirty = [bool]($porcelain -and ($porcelain | Where-Object { $_ }).Count -gt 0)
-$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head).Trim() + $(if ($dirty) { '-dirty' } else { '' })
+$head  = (& git -C $SourceRoot rev-parse HEAD | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40,64}$') { throw "git rev-parse HEAD failed (exit $LASTEXITCODE): $head" }
+$porcelain = @(& git -C $SourceRoot status --porcelain)
+# Grok G4 sibling (PR 1098): a git status that fails is dirty-UNKNOWN, never clean; it is refused
+# (exit 5) or tagged -dirty under -AllowDirty exactly like a dirty tree.
+$statusRc = $LASTEXITCODE
+if ($statusRc -ne 0) { $porcelain = @("?? the git status call failed (exit $statusRc): dirty state unknown") }
+$dirty = [bool](@($porcelain | Where-Object { $_ }).Count -gt 0)
+$describe = (& git -C $SourceRoot describe --always --long --abbrev=40 $head | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $describe) { throw "git describe failed (exit $LASTEXITCODE)" }
+$describe += $(if ($dirty) { '-dirty' } else { '' })
 if ($dirty -and -not $AllowDirty) {
     Write-Host "ABORT: working tree is dirty (use -AllowDirty to build a -dirty artifact):" -ForegroundColor Red
     $porcelain | ForEach-Object { Write-Host "  $_" }
@@ -189,9 +196,17 @@ public static class MLVBuildReleaseFinalPath {
         int state = 0; // 0=running, 1=worker_committed, 2=caller_timed_out
         T result = null;
         Exception error = null;
+        // Grok G1 (PR 1098): the worker's duplicated thread handle is published, cancelled and closed
+        // ONLY under handleGate. The worker sets handleClosed and closes the handle inside the gate on
+        // EVERY exit (commit, late result, throw, expired at start), and the caller cancels only while
+        // !handleClosed inside the same gate, so CancelSynchronousIo never sees a closed (or reused)
+        // handle whatever value `state` holds when the worker exits.
+        // Grok G3: no event objects. The caller waits with th.Join, so there is nothing to dispose and
+        // no event a still-running worker could Set after the caller returned; a caller that finds no
+        // published handle cancels nothing, and the worker then sees state != 0 in expired().
+        object handleGate = new object();
         IntPtr threadHandle = IntPtr.Zero;
-        var handleReady = new System.Threading.ManualResetEventSlim(false);
-        var done = new System.Threading.ManualResetEventSlim(false);
+        bool handleClosed = false;
         var th = new System.Threading.Thread(() => {
             IntPtr dup = IntPtr.Zero;
             try {
@@ -199,8 +214,7 @@ public static class MLVBuildReleaseFinalPath {
                 if (!DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2) || dup == IntPtr.Zero) {
                     throw new InvalidOperationException("DuplicateHandle failed for bounded lock worker thread.");
                 }
-                threadHandle = dup;
-                handleReady.Set();
+                lock (handleGate) { threadHandle = dup; }
                 Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks;
                 if (!expired()) {
                     T r = work(expired);
@@ -214,24 +228,31 @@ public static class MLVBuildReleaseFinalPath {
             } catch (Exception ex) {
                 error = ex;
             } finally {
-                done.Set();
-                if (dup != IntPtr.Zero) CloseHandle(dup);
+                lock (handleGate) {
+                    handleClosed = true;
+                    threadHandle = IntPtr.Zero;
+                    if (dup != IntPtr.Zero) CloseHandle(dup);
+                }
             }
         });
         th.IsBackground = true;
         th.Start();
-        if (!done.Wait(waitMs)) {
+        if (!th.Join(waitMs)) {
             if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
                 timedOut = true;
-                IntPtr h = threadHandle;
-                if (h != IntPtr.Zero) {
-                    try { CancelSynchronousIo(h); } catch {}
+                lock (handleGate) {
+                    if (!handleClosed && threadHandle != IntPtr.Zero) {
+                        try { CancelSynchronousIo(threadHandle); } catch {}
+                    }
                 }
                 return null;
             }
             return System.Threading.Volatile.Read(ref result);
         }
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        // A worker that started (or finished) past the deadline returns no result; report that as the
+        // timeout it is, so a null result never reads as timedOut=false.
+        if (result == null && System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks) timedOut = true;
         return result;
     }
     public static string[] PrepareLockTarget(string rawFull, long deadlineTicks, out bool timedOut) {

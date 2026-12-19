@@ -2028,3 +2028,35 @@ Add-Content "$PSScriptRoot/calls" $Id
                 measuredRows=-1, chains=[dict(terminationConfirmed=True)])), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'invalid baseline'):
                 gate.assess(dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), neg_dir)
+
+    @unittest.skipUnless(shutil.which('pwsh'), 'needs PowerShell 7')
+    def test_grok_g4_failed_git_status_stamps_dirty_unknown(self):
+        """Grok G4 (PR 1098): build-backend-dll.ps1 reads a failed `git status --porcelain -z` as dirty-unknown:
+        it stamps dirty=1 and refuses a -SourceDirty 0 claim, exactly like a dirty tree; never clean."""
+        text = (ROOT / 'tools' / 'gpu' / 'backend' / 'build-backend-dll.ps1').read_text(encoding='utf-8')
+        block = text[text.index('$stampRepo = '):text.index('$hitId = ')]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'stamp_probe.ps1'
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "function git {\n"
+                "    if ($args -contains 'rev-parse') { $global:LASTEXITCODE = 0; return ('b' * 40) }\n"
+                "    if ($args -contains 'status') { $global:LASTEXITCODE = [int]$env:STATUS_RC; if ($env:STATUS_OUT) { return $env:STATUS_OUT }; return }\n"
+                "}\n"
+                "function Invoke-Stamp { param([string]$SourceSha = '', [int]$SourceDirty = 0)\n"
+                "    $gpuRoot = 'C:\\nowhere\\tools\\gpu'\n" + block +
+                "\n    'stamp=' + $stampHead + '|' + $stampDirty\n}\n"
+                "if ($env:CLAIM_CLEAN -eq '1') { Invoke-Stamp -SourceDirty 0 } else { Invoke-Stamp }\n",
+                encoding='utf-8')
+            for rc, out, claim, want in (('128', '', '0', 'stamp=' + 'b' * 40 + '|1'),
+                                         ('128', '', '1', 'mismatches git dirty state'),
+                                         ('0', '', '0', 'stamp=' + 'b' * 40 + '|0'),
+                                         ('0', '', '1', 'stamp=' + 'b' * 40 + '|0'),
+                                         ('0', ' M x.cu', '0', 'stamp=' + 'b' * 40 + '|1'),
+                                         ('0', ' M x.cu', '1', 'mismatches git dirty state')):
+                with self.subTest(status_rc=rc, out=out, claim_clean=claim):
+                    proc = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', str(script)],
+                                          capture_output=True, text=True, timeout=60,
+                                          env=dict(os.environ, STATUS_RC=rc, STATUS_OUT=out, CLAIM_CLEAN=claim))
+                    self.assertIn(want, proc.stdout + proc.stderr)
+                    self.assertEqual(proc.returncode == 0, want.startswith('stamp='), proc.stdout + proc.stderr)

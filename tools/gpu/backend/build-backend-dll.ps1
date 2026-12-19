@@ -205,13 +205,28 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 $stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
 $gitHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
 $gitRc = $LASTEXITCODE
-$gitDirty = if ($gitHead -and $gitRc -eq 0 -and ((& git -C $stampRepo status --porcelain -z 2>$null) | Where-Object { $_ })) { 1 } else { 0 }
+$gitDirty = 0
+$gitDirtyText = '0'
+if ($gitHead -and $gitRc -eq 0) {
+    # Grok G4 (PR 1098): a git status that fails is dirty-UNKNOWN, never clean. It stamps dirty=1 and
+    # refuses a -SourceDirty 0 claim exactly as a dirty tree does.
+    $gitStatus = @(& git -C $stampRepo status --porcelain -z 2>$null)
+    $gitStatusRc = $LASTEXITCODE
+    if ($gitStatusRc -ne 0) {
+        Write-Warning "git status --porcelain -z failed (exit $gitStatusRc) in ${stampRepo}: dirty state unknown, stamping dirty=1"
+        $gitDirty = 1
+        $gitDirtyText = "unknown (git status exit $gitStatusRc)"
+    } elseif ($gitStatus | Where-Object { $_ }) {
+        $gitDirty = 1
+        $gitDirtyText = '1'
+    }
+}
 if ($gitHead -and $gitRc -eq 0) {
     if ($SourceSha -and $SourceSha.ToLowerInvariant() -ne $gitHead.ToLowerInvariant()) {
         throw "-SourceSha ($SourceSha) mismatches git HEAD ($gitHead) in $stampRepo"
     }
     if ($PSBoundParameters.ContainsKey('SourceDirty') -and (($SourceDirty -ne 0) -ne ($gitDirty -ne 0))) {
-        throw "-SourceDirty ($SourceDirty) mismatches git dirty state ($gitDirty) in $stampRepo"
+        throw "-SourceDirty ($SourceDirty) mismatches git dirty state ($gitDirtyText) in $stampRepo"
     }
     $stampHead = $gitHead.ToLowerInvariant()
     $stampDirty = $gitDirty
