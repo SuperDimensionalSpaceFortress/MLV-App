@@ -211,17 +211,14 @@ void handleSessionLoss()
     const bool startupKey = g_sessionLossStartupKey.load();
     const GpuFieldTelemetry::GlIdentity id = startupKey ? GpuFieldTelemetry::GlIdentity() : g_lossCapture.gl;
     const ClipProfile clip = startupKey ? ClipProfile() : unpackClip(g_lossCapture.clip);
-    // r11 (adversary pass 15 A2 on beac2610), r17 (sol r14 B1): an ordinary loss whose capture read no GL identity and no clip
-    // (a clip open raced the read, or the clip and GL surface were blank and steady) formats as the startup key, and would count
-    // as a repeat of a startup-probe loss it is not. It goes the unattributed way, whether or not the capture raced.
-    const bool ordinaryOnTheStartupKey = !startupKey
-        && core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height, clip.bitsPerPixel,
-                            clip.compressed) == core::profileKey("", "", 0, 0, 0, false);
-    if (g_sessionLossUnattributed.load() || ordinaryOnTheStartupKey)
-    {
+    const auto chargeToNothing = [&codeName]() {
         GpuFieldTelemetry::noteRecovery("device_loss", "cuda_suppressed_session");
         showNotice(QString::fromStdString(core::noticeText(core::kNoticeSession, codeName)));
         if (g_refresh) g_refresh();
+    };
+    if (g_sessionLossUnattributed.load())
+    {
+        chargeToNothing();
         return;
     }
     // PLAYBACK-BACKEND-R5-A1-CARRY-1 r3 (adversary 27c55f81:A1, d6aac082:A2): the first clock reading is taken where the base
@@ -231,6 +228,15 @@ void handleSessionLoss()
     core::Loss loss;
     loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
                                 clip.bitsPerPixel, clip.compressed);
+    // r11 (adversary pass 15 A2 on beac2610), r17 (sol r14 B1): an ordinary loss whose capture read no GL identity and no clip
+    // (a clip open raced the read, or the clip and GL surface were blank and steady) is on the startup key, and would count as a
+    // repeat of a startup-probe loss it is not. It is charged to nothing, whether or not the capture raced. r17 (adversary
+    // f01eafe4:A2): compared after the first clock reading, so no key is formatted between the capture and that reading.
+    if (!startupKey && loss.key == core::profileKey("", "", 0, 0, 0, false))
+    {
+        chargeToNothing();
+        return;
+    }
 
     // PLAYBACK-BACKEND-R5-A1-CARRY-1 r2: two clock readings, each with one job. The fault time is checked against the reading
     // taken first (adversary 99c885e3:A1: a slow store read must not push the fault out of its window), and only the reading

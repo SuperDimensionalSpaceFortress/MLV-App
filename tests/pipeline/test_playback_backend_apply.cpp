@@ -3423,10 +3423,15 @@ void deliverASessionLossWithAGlRead(BreakerScope &breaker, long long &clock, int
                                     long long postGl)
 {
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    // r17 (adversary f01eafe4:A1): the GL read names a card. An ordinary loss with no GL identity and no clip is on the
+    // startup key and books nothing (sol r14 B1), so a blank read would leave these clock rows with no history to check.
     GpuDeviceLossBreaker::installForTesting([]() { return std::vector<Card>(); }, [&clock, &glReads, postGl]() {
         clock = postGl;
         ++glReads;
-        return GpuFieldTelemetry::GlIdentity();
+        GpuFieldTelemetry::GlIdentity id;
+        id.renderer = QString::fromLatin1(kStoredRenderer);
+        id.driver = QStringLiteral("610.74");
+        return id;
     });
     clock = entry;
     glReads = 0;
@@ -3493,14 +3498,15 @@ TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingAfterTheGlReadA
     long long clock = 0;
     int glReads = 0;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    // r17 (adversary f01eafe4:A1): the stored repeat is on the card deliverASessionLossWithAGlRead's GL read names.
+    const std::string cardKey = core::profileKey(kStoredRenderer, "610.74", 0, 0, 0, false);
     const long long T = kPinnedClockMs;
     int points = 0, set = 0, faultTime = 0;
     for (const long long entry : {T + core::kWindowMs - 1000, T + core::kWindowMs + 1000})
     {
         for (long long postGl = T + core::kWindowMs - 1000; postGl <= T + core::kWindowMs + 1000; postGl += 50)
         {
-            seedRecentLosses({core::Loss{T - 1000, unknownKey}});
+            seedRecentLosses({core::Loss{T - 1000, cardKey}});
             deliverASessionLossWithAGlRead(breaker, clock, glReads, T, entry, postGl);
             const bool want = postGl - T <= core::kWindowMs;
             const std::string tag = "entry=T+" + std::to_string(entry - T) + " postGl=T+" + std::to_string(postGl - T);

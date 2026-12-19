@@ -2322,7 +2322,7 @@
       "clock": "other",
       "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
       "lines": [
-        367
+        373
       ]
     },
     {

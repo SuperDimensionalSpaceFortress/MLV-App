@@ -1486,6 +1486,30 @@ TEST(GpuDeviceLossBreaker, MainDeliversAPendingStartupLossRightAfterTheApplicati
     ASSERT_TRUE(breaker.contains(QStringLiteral("    g_sessionLossUnqueued.store(true);\n    queuePendingSessionLoss();\n}")));
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r17 (adversary f01eafe4:A2): in handleSessionLoss the first clock reading comes
+// before any profile key is formatted (PLAYBACK-BACKEND-R5-A1-CARRY-1 r3: after the captured GL identity and clip, before the
+// key). f01eafe4 formatted the key for its startup-key check above that reading, so a clock moving during the formatting
+// gave a later first reading and pruned a stored repeat. RED on f01eafe4.
+TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileKey)
+{
+    const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
+    const int start = breaker.indexOf(QStringLiteral("\nvoid handleSessionLoss()\n{\n"));
+    ASSERT_TRUE(start > 0);
+    const int end = breaker.indexOf(QStringLiteral("\n}\n"), start);
+    ASSERT_TRUE(end > start);
+    const QString body = breaker.mid(start, end - start);
+    const int clock = body.indexOf(QStringLiteral("currentUtcMs()"));
+    const int key = body.indexOf(QStringLiteral("profileKey("));
+    ASSERT_TRUE(clock > 0);
+    ASSERT_TRUE(key > 0);
+    ASSERT_EQ(std::string("first clock reading before the first profile key"),
+              std::string(clock < key ? "first clock reading before the first profile key"
+                                      : "a profile key before the first clock reading"));
+    // The captured identity and clip are read before that clock reading.
+    ASSERT_TRUE(body.indexOf(QStringLiteral("g_lossCapture.gl")) < clock);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("unpackClip(g_lossCapture.clip)")) < clock);
+}
+
 namespace
 {
 // GPU-LOSS-EMIT-BEFORE-UNLOCK-1: each llrawproc section that captures CUDA codes under the backend mutex and
