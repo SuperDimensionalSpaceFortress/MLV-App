@@ -6240,6 +6240,43 @@ class SplicedBodyScanR13SoundnessTests(unittest.TestCase):
             got = json.loads(self.run_probe(script, "attr3-r20b-a2p-"))
         self.assertEqual(got, {"absent": "threw|free", "present": "verdict|free"})
 
+    def test_r21_a1_an_input_whose_read_throws_is_released(self) -> None:
+        """r20 adversary pass 3 A1 verbatim: the scanner dot-sourced in a try/catch with -ModulePath M.psm1 and -TemplateFile T.ps1, byte
+        0 of T.ps1 locked by a read-only handle that shares reads. Register-ScannedInput opened T.ps1 (read sharing only), CopyTo threw
+        on the locked byte before the handle was registered, and the scan's finally (Close-ScannedInputs) closes only registered handles:
+        after the caller released its lock, T.ps1 stayed locked against writers. Every handle Register-ScannedInput opens is now released
+        on every path that does not register it. Siblings (each caller of Get-ScannedInputText, and the module read): a locked generator,
+        a locked splice source, a locked module. Control: the same scan with nothing locked."""
+        with tempfile.TemporaryDirectory(prefix="attr3-r21-a1-") as tmp:
+            td = _long_path(Path(tmp))
+            module = td / "M.psm1"
+            module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            locked_module = td / "L.psm1"
+            locked_module.write_text(standard_extractor_module(["Probe"]), encoding="utf-8")
+            for name in ("T.ps1", "G.ps1", "S.ps1", "C.ps1"):
+                (td / name).write_text("Get-Date\n", encoding="utf-8")
+            rows = [
+                ("verbatim", f"@{{ ModulePath = '{module}'; TemplateFile = '{td / 'T.ps1'}' }}", td / "T.ps1"),
+                ("generator", f"@{{ ModulePath = '{module}'; GeneratorPath = '{td / 'G.ps1'}' }}", td / "G.ps1"),
+                ("splice", f"@{{ ModulePath = '{module}'; SpliceSource = '{td / 'S.ps1'}' }}", td / "S.ps1"),
+                ("module", f"@{{ ModulePath = '{locked_module}'; TemplateFile = '{td / 'C.ps1'}' }}", locked_module),
+                ("control", f"@{{ ModulePath = '{module}'; TemplateFile = '{td / 'C.ps1'}' }}", None),
+            ]
+            script = "$out = [ordered]@{}\n"
+            for label, splat, target in rows:
+                probe_target = target if target is not None else td / "C.ps1"
+                script += (f"$splat = {splat}\n"
+                           "$lock = $null\n"
+                           + (f"$lock = [IO.FileStream]::new('{target}', 'Open', 'Read', 'Read'); $lock.Lock(0, 1)\n" if target is not None else "")
+                           + f"try {{ $null = . '{SCANNER}' @splat; $end = 'verdict' }} catch {{ $end = 'threw' }}\n"
+                           "if ($null -ne $lock) { $lock.Unlock(0, 1); $lock.Dispose() }\n"
+                           f"try {{ $s = [IO.File]::Open('{probe_target}', 'Open', 'ReadWrite', 'None'); $s.Dispose(); $held = 'free' }} catch {{ $held = 'held' }}\n"
+                           f"$out['{label}'] = \"$end|$held\"\n")
+            script += "$out | ConvertTo-Json -Compress\n"
+            got = json.loads(self.run_probe(script, "attr3-r21-a1p-"))
+        self.assertEqual(got, {"verbatim": "threw|free", "generator": "threw|free", "splice": "threw|free",
+                               "module": "threw|free", "control": "verdict|free"})
+
 
 class SpliceInventoryCallShapeTests(unittest.TestCase):
     """The census of splice sources, and the bound on the subprocesses, in a throwaway tree (never the real one)."""
