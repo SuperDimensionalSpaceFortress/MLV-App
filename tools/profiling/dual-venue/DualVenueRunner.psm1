@@ -3795,17 +3795,24 @@ function Get-DvDirectoryEntries {
     # IOException, a removed directory a DirectoryNotFoundException (an IOException too), whatever the caller's $ErrorActionPreference, and Test-DvReceiptValid's guard
     # types either as INCOMPLETE EVIDENCE_UNREADABLE. Each entry is a [IO.FileSystemInfo]: a caller reads Attributes (Directory, ReparsePoint) and Name, never PSIsContainer.
     param([Parameter(Mandatory)][string]$Path)
-    # (adversary r11 pass 5 A5: a RELATIVE path is resolved against PowerShell's location, as the caller's Test-Path resolved it, never the process directory .NET
-    # would use; GetFullPath neither requires the path to exist nor expands a wildcard, so the enumeration below still decides what is there)
-    # r15: the location comes from Get-Location, as Test-DvLocalReceiptRoot's does, never the engine session: this file is a splice source, and a session root
-    # ($ExecutionContext) named anywhere in it makes the attr3 splice scan read every computed member (.$Backend) as reaching the session, so no extractor call
-    # is provable (test_attr3_spliced_body_scan.py SplicedBodyScanOnRealSourcesTests). From a location on another provider (Env:, HKCU:) a relative path names no
-    # directory: an IOException, the class the receipt guard types EVIDENCE_UNREADABLE.
+    # (adversary r11 pass 5 A5: a RELATIVE path is resolved where the caller's Test-Path resolved it, never against the process directory .NET would use)
+    # r15: never through the engine session: this file is a splice source, and a session root ($ExecutionContext) named anywhere in it makes the attr3 splice
+    # scan read every computed member (.$Backend) as reaching the session, so no extractor call is provable (test_attr3_spliced_body_scan.py
+    # SplicedBodyScanOnRealSourcesTests). From a location on another provider (Env:, HKCU:) a relative path names no directory: typed unreadable.
+    # r16 (adversary r16 A1): .NET rules joined to the location's ProviderPath are NOT PowerShell's resolution for every spelling the caller's Test-Path
+    # accepts: a provider-qualified one (FileSystem::C:\x, Microsoft.PowerShell.Core\FileSystem::C:\x) became <location>\FileSystem::C:\x, a drive-relative
+    # one (C:x) followed no drive location, a PS-drive one (dvq:\x) and a drive-rooted one (\x, from a PS drive) named another directory. A path that is not
+    # fully qualified is resolved by PowerShell itself (Get-Item, the provider resolution Test-Path used); only a FileSystem DIRECTORY is enumerated. Nothing
+    # there is a DirectoryNotFoundException; a file, or another provider's item, or any other resolution error is an IOException: both are the class the
+    # receipt guard types EVIDENCE_UNREADABLE, never a provider error. The enumeration below still decides what is there when it runs.
     $full = $Path
     if (-not [IO.Path]::IsPathFullyQualified($Path)) {
-        $here = Get-Location
-        if ($here.Provider.Name -cne 'FileSystem') { throw [IO.IOException]::new("'$Path' is relative and the PowerShell location is not on the FileSystem provider") }
-        $full = [IO.Path]::GetFullPath($Path, $here.ProviderPath)
+        $item = $null
+        try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { throw [IO.DirectoryNotFoundException]::new("Could not find a part of the path '$Path'.", $_.Exception) }
+        catch { throw [IO.IOException]::new("'$Path' could not be resolved by PowerShell: $($_.Exception.Message)", $_.Exception) }
+        if ($item -isnot [IO.DirectoryInfo]) { throw [IO.IOException]::new("'$Path' does not name a FileSystem directory") }
+        $full = $item.FullName
     }
     $entries = @([IO.DirectoryInfo]::new($full).EnumerateFileSystemInfos())   # (enumerated here, inside the call; the caller wraps the output in @())
     $entries
