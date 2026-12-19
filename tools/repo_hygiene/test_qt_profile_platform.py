@@ -44,8 +44,11 @@ public static class BoundedIoProbe {
         return true;
     }
     public static bool HoldsNoCaller() {
-        return Mode == "preempt-before-cancel" || Mode == "uncancellable" || Mode.StartsWith("open-after-cancel-");
+        return Mode == "preempt-before-cancel" || Mode == "uncancellable" || Mode == "open-after-grace"
+            || Mode.StartsWith("open-after-cancel-");
     }
+    // Cancels issued before the caller returned (the caller's own bounded loop), summed over iterations.
+    public static int CallerCancels;
     [DllImport("kernel32.dll", EntryPoint="CloseHandle", SetLastError=true)]
     static extern bool RealClose(IntPtr h);
     [DllImport("kernel32.dll", EntryPoint="CancelSynchronousIo", SetLastError=true)]
@@ -108,7 +111,7 @@ public static class BoundedIoDriver {
         int timedOutCount = 0, nonNull = 0, errors = 0, unclosed = 0, disposed = 0, wrongResult = 0;
         double maxOverMs = double.MinValue, minOverMs = double.MaxValue;
         BoundedIoProbe.Violations = 0; BoundedIoProbe.Cancels = 0; BoundedIoProbe.LiveCancels = 0; BoundedIoProbe.WorkCalls = 0;
-        BoundedIoProbe.IoStarted = 0; BoundedIoProbe.IoCancelled = 0; BoundedIoProbe.IoStuck = 0;
+        BoundedIoProbe.IoStarted = 0; BoundedIoProbe.IoCancelled = 0; BoundedIoProbe.IoStuck = 0; BoundedIoProbe.CallerCancels = 0;
         for (int i = 0; i < iterations; i++) {
             BoundedIoProbe.IterBase = System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels);
             BoundedIoProbe.Mode = mode;
@@ -140,6 +143,20 @@ public static class BoundedIoDriver {
                             BoundedIoProbe.CallerTimedOut.Wait(5000);
                             BoundedIoProbe.ReleaseWork.Wait(10000);
                             return res;
+                        case "open-after-grace": {
+                            // adversary 040adb0f A2: the worker resumes only AFTER the caller spent its grace and
+                            // returned, then starts its blocking call; a later cancel must still reach it.
+                            BoundedIoProbe.CallerTimedOut.Wait(5000);
+                            BoundedIoProbe.ReleaseWork.Wait(10000);
+                            System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoStarted);
+                            int at = System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels);
+                            if (BoundedIoProbe.SpinUntil(() => System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels) > at, 2000)) {
+                                System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoCancelled);
+                                throw new OperationCanceledException("probe blocking call cancelled after the grace");
+                            }
+                            System.Threading.Interlocked.Increment(ref BoundedIoProbe.IoStuck);
+                            return res;
+                        }
                         default:
                             if (mode.StartsWith("open-after-cancel-")) {
                                 int k = int.Parse(mode.Substring("open-after-cancel-".Length));
@@ -161,7 +178,8 @@ public static class BoundedIoDriver {
             } catch (IOException) { errors++; }
             double overMs = (System.Diagnostics.Stopwatch.GetTimestamp() - deadline) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             if (to) { maxOverMs = Math.Max(maxOverMs, overMs); minOverMs = Math.Min(minOverMs, overMs); }
-            if (mode == "uncancellable") BoundedIoProbe.ReleaseWork.Set();
+            BoundedIoProbe.CallerCancels += System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels) - BoundedIoProbe.IterBase;
+            if (mode == "uncancellable" || mode == "open-after-grace") BoundedIoProbe.ReleaseWork.Set();
             if (to) timedOutCount++;
             if (ret != null) { nonNull++; if (!object.ReferenceEquals(ret, res)) wrongResult++; }
             if (!BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
@@ -174,7 +192,7 @@ public static class BoundedIoDriver {
             + ",\"timedOut\":" + timedOutCount + ",\"nonNull\":" + nonNull + ",\"wrongResult\":" + wrongResult
             + ",\"errors\":" + errors + ",\"unclosed\":" + unclosed + ",\"disposed\":" + disposed
             + ",\"ioStarted\":" + BoundedIoProbe.IoStarted + ",\"ioCancelled\":" + BoundedIoProbe.IoCancelled
-            + ",\"ioStuck\":" + BoundedIoProbe.IoStuck + ",\"seam\":" + (seam ? 1 : 0)
+            + ",\"ioStuck\":" + BoundedIoProbe.IoStuck + ",\"seam\":" + (seam ? 1 : 0) + ",\"callerCancels\":" + BoundedIoProbe.CallerCancels
             + ",\"maxOverMs\":" + (timedOutCount > 0 ? maxOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture)
             + ",\"minOverMs\":" + (timedOutCount > 0 ? minOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture) + "}";
     }
@@ -217,9 +235,19 @@ def write_fake_native_git(folder: Path, sha: str) -> None:
         "exit /b %STATUS_RC%\r\n", encoding="ascii")
 
 
+def _lock_helper_source_start(build_text: str) -> int:
+    """Offset of the first C# line of Enter-BuildPackageLock's helper: `$lockTypeSource = @"` since PR 1098 r2 (adversary
+    040adb0f A3, the per-revision type name), `Add-Type -TypeDefinition @"` before it (kept so RED runs on older trees)."""
+    fn = build_text.index("function Enter-BuildPackageLock")
+    for anchor in ('$lockTypeSource = @"\n', 'Add-Type -TypeDefinition @"\n'):
+        at = build_text.find(anchor, fn)
+        if at >= 0:
+            return build_text.index("\n", at) + 1
+    raise AssertionError("probe harness drift: no lock helper here-string in Enter-BuildPackageLock")
+
+
 def _bounded_io_source(build_text: str) -> str:
-    start = build_text.index('Add-Type -TypeDefinition @"\n', build_text.index("function Enter-BuildPackageLock"))
-    start = build_text.index("\n", start) + 1
+    start = _lock_helper_source_start(build_text)
     end = build_text.index('\n"@', start)
     src = build_text[start:end]
     for pattern, repl in _PROBE_REWRITES:
@@ -340,11 +368,56 @@ class ProfilePlatform(unittest.TestCase):
                     self.assertEqual(r["workCalls"], it, r)
                     self.assertGreaterEqual(r["minOverMs"], g - 2.0, f"returned before the grace ended: {r}")
                     self.assertLessEqual(r["maxOverMs"], g + retry + 150.0, f"returned later than grace + one retry: {r}")
-                    self.assertLessEqual(r["cancels"], it * (g // retry + 2), f"more cancels than grace / retry + 2: {r}")
+                    # The caller's own loop is the bounded part; the background canceller (adversary 040adb0f A2)
+                    # continues after it returned until the worker closes its handle.
+                    self.assertLessEqual(r["callerCancels"], it * (g // retry + 2), f"more caller cancels than grace / retry + 2: {r}")
                     self.assertEqual(r["liveCancels"], r["cancels"], r)
                 else:
                     self.assertEqual(r["ioStuck"], 0, r)
                     self.assertEqual(r["ioCancelled"], r["workCalls"], r)
+
+    @unittest.skipUnless(os.name == "nt", "kernel32 thread handles")
+    def test_bounded_io_cancels_a_call_that_starts_after_the_grace(self):
+        """adversary 040adb0f A2 (RED on 040adb0f): the worker resumes after the caller spent its grace and returned, then
+        starts its blocking call; the background canceller still cancels it, on a live handle, for every grace/retry."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        cases = [("open-after-grace", 4, 50, retry, g) for retry, g in ((1, 10), (5, 20), (20, 40))]
+        rows = run_bounded_io_probe(build, cases)
+        for (mode, it, budget, retry, g), r in zip(cases, rows):
+            with self.subTest(retry=retry, grace=g):
+                self.assertEqual((r["seam"], r["workCalls"], r["timedOut"], r["nonNull"]), (1, it, it, 0), r)
+                self.assertEqual(r["ioStuck"], 0, f"a call that started after the grace was never cancelled: {r}")
+                self.assertEqual(r["ioCancelled"], it, r)
+                self.assertEqual((r["violations"], r["unclosed"]), (0, 0), r)
+                self.assertEqual(r["liveCancels"], r["cancels"], r)
+
+    @unittest.skipUnless(os.name == "nt", "Windows lock helper")
+    def test_a_live_session_with_an_older_lock_helper_loaded_runs_this_revisions_helper(self):
+        """adversary 040adb0f A3 (RED on 040adb0f): a session that already loaded another revision's MLVBuildReleaseFinalPath
+        (same public names) must still compile and call THIS revision's helper, never the cached one."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "stale_helper.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "Add-Type -TypeDefinition @'\n"
+                "using System; using System.IO;\n"
+                "public static class MLVBuildReleaseFinalPath {\n"
+                "    public static string[] PrepareLockTarget(string rawFull, long deadlineTicks, out bool timedOut) { throw new InvalidOperationException(\"STALE_HELPER_RAN\"); }\n"
+                "    public static FileStream TryOpenLockFile(string path, long deadlineTicks, out bool timedOut) { throw new InvalidOperationException(\"STALE_HELPER_RAN\"); }\n"
+                "}\n"
+                "'@\n"
+                + lock_src + "\n"
+                "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "if (-not $l.held) { throw 'lock not held' }\n"
+                "Exit-BuildPackageLock -LockState $l\n"
+                "'HELD_WITH_CURRENT_HELPER'\n", encoding="utf-8")
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True,
+                                  timeout=60, env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out" / "pkg")))
+            self.assertNotIn("STALE_HELPER_RAN", proc.stdout + proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("HELD_WITH_CURRENT_HELPER", proc.stdout)
 
     def test_bounded_io_creates_no_undisposed_event(self):
         """Grok G3: RunBoundedIo allocates no wait handle it cannot dispose race-free (none at all)."""
@@ -421,8 +494,7 @@ class ProfilePlatform(unittest.TestCase):
     def test_lock_key_of_a_package_under_a_drive_root_is_absolute(self):
         """adversary 0c125ea4 A1: C:\\<new tag> keys its lock under C:\\, never under the current directory."""
         build = (ROOT / "tools/build-release.ps1").read_text()
-        start = build.index('Add-Type -TypeDefinition @"\n', build.index("function Enter-BuildPackageLock"))
-        start = build.index("\n", start) + 1
+        start = _lock_helper_source_start(build)
         src = build[start:build.index('\n"@', start)]
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "k.cs").write_text(src, encoding="utf-8")

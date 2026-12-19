@@ -169,8 +169,7 @@ function Enter-BuildPackageLock {
     $budgetMs = 600000
     $deadlineTicks = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Round($budgetMs * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
     $full = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestPath)).TrimEnd('\', '/')
-    if (-not ('MLVBuildReleaseFinalPath' -as [type])) {
-        Add-Type -TypeDefinition @"
+    $lockTypeSource = @"
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -298,7 +297,24 @@ public static class MLVBuildReleaseFinalPath {
                     }
                     if (closed) break;
                     long leftTicks = graceEnd - System.Diagnostics.Stopwatch.GetTimestamp();
-                    if (leftTicks <= 0) break;
+                    if (leftTicks <= 0) {
+                        // adversary 040adb0f A2: a worker that resumes AFTER the grace still starts its call, so the
+                        // re-cancel outlives the caller: a background canceller keeps the same period until the
+                        // worker has closed its handle. It never blocks the caller, holds the gate only through
+                        // TryEnter, and cancels only a handle the worker has not closed.
+                        var canceller = new System.Threading.Thread(() => {
+                            while (!th.Join(Math.Max(1, CancelRetryMs))) {
+                                if (!System.Threading.Monitor.TryEnter(handleGate)) continue;
+                                try {
+                                    if (handleClosed) return;
+                                    if (threadHandle != IntPtr.Zero) { try { CancelSynchronousIo(threadHandle); } catch {} }
+                                } finally { System.Threading.Monitor.Exit(handleGate); }
+                            }
+                        });
+                        canceller.IsBackground = true;
+                        canceller.Start();
+                        break;
+                    }
                     int retryMs = (int)Math.Max(1L, Math.Min((long)CancelRetryMs, leftTicks * 1000L / System.Diagnostics.Stopwatch.Frequency));
                     if (th.Join(retryMs)) break;
                 }
@@ -358,7 +374,15 @@ public static class MLVBuildReleaseFinalPath {
                     cur = fin.TrimEnd('\\', '/');
                     break;
                 }
-                if (!Directory.Exists(cur) && !File.Exists(cur)) continue;
+                // adversary 040adb0f A2 (sibling :361): each fallback probe is its own deadline-checked call.
+                if (expired()) return null;
+                bool stillThere = Directory.Exists(cur);
+                if (!stillThere) {
+                    if (expired()) return null;
+                    stillThere = File.Exists(cur);
+                }
+                if (!stillThere) continue;
+                if (expired()) return null;
                 string root = Path.GetPathRoot(cur);
                 string rel = cur.Substring(root.Length);
                 string resolved = root;
@@ -399,7 +423,17 @@ public static class MLVBuildReleaseFinalPath {
     }
 }
 "@
+    # PR 1098 r2 (adversary 040adb0f A3): a live session that already loaded ANOTHER revision's lock helper
+    # (same public names) skipped Add-Type and ran the old code. The type name carries the source's own
+    # SHA-256 prefix, so each revision compiles and calls exactly its own helper.
+    $lockTypeHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($lockTypeSource))).Replace('-', '').Substring(0, 16)
+    $lockTypeName = "MLVBuildReleaseFinalPath_$lockTypeHash"
+    $lockType = $lockTypeName -as [type]
+    if (-not $lockType) {
+        Add-Type -TypeDefinition $lockTypeSource.Replace('public static class MLVBuildReleaseFinalPath {', "public static class $lockTypeName {")
+        $lockType = $lockTypeName -as [type]
     }
+    if (-not $lockType) { throw "the package lock helper $lockTypeName did not load" }
     $mutex = $null
     $lockStream = $null
     $held = $false
@@ -407,7 +441,7 @@ public static class MLVBuildReleaseFinalPath {
     if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
         return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
     }
-    $prep = [MLVBuildReleaseFinalPath]::PrepareLockTarget($full, $deadlineTicks, [ref]$prepTimedOut)
+    $prep = $lockType::PrepareLockTarget($full, $deadlineTicks, [ref]$prepTimedOut)
     if ($prepTimedOut -or $null -eq $prep -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
         return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
     }
@@ -418,7 +452,7 @@ public static class MLVBuildReleaseFinalPath {
         $timedOut = $false
         $candidate = $null
         try {
-            $candidate = [MLVBuildReleaseFinalPath]::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
+            $candidate = $lockType::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
         } catch [System.Management.Automation.MethodInvocationException] {
             if ($_.Exception.InnerException -is [IO.IOException]) {
                 $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))

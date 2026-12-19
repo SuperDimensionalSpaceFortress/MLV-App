@@ -206,14 +206,18 @@ $cmdFile = Join-Path $env:TEMP 'build_backend_dll.cmd'
 # $PSNativeCommandUseErrorActionPreference=$true must not turn a failed git status into a throw.
 $PSNativeCommandUseErrorActionPreference = $false
 $stampRepo = if ($gpuRoot) { Split-Path -Parent (Split-Path -Parent $gpuRoot) } else { '' }
-$gitHead = if ($stampRepo) { (& git -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
-$gitRc = $LASTEXITCODE
+# PR 1098 r2 (adversary 040adb0f A1): the DLL-pair job builds a verified source ARCHIVE under a PATH with no
+# Git on it and passes -SourceSha/-SourceDirty. A bare `& git` threw CommandNotFound under Stop before the
+# supplied-SHA branch, so git is resolved first and an absent git takes that branch (the base behaviour).
+$gitExe = if ($stampRepo) { Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
+$gitHead = if ($gitExe) { (& $gitExe -C $stampRepo rev-parse HEAD 2>$null | Out-String).Trim() } else { '' }
+$gitRc = if ($gitExe) { $LASTEXITCODE } else { -1 }
 $gitDirty = 0
 $gitDirtyText = '0'
 if ($gitHead -and $gitRc -eq 0) {
     # Grok G4 (PR 1098): a git status that fails is dirty-UNKNOWN, never clean. It stamps dirty=1 and
     # refuses a -SourceDirty 0 claim exactly as a dirty tree does.
-    $gitStatus = @(& git -C $stampRepo status --porcelain -z 2>$null)
+    $gitStatus = @(& $gitExe -C $stampRepo status --porcelain -z 2>$null)
     $gitStatusRc = $LASTEXITCODE
     if ($gitStatusRc -ne 0) {
         Write-Warning "git status --porcelain -z failed (exit $gitStatusRc) in ${stampRepo}: dirty state unknown, stamping dirty=1"

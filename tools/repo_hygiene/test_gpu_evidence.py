@@ -2041,6 +2041,47 @@ Add-Content "$PSScriptRoot/calls" $Id
                 gate.assess(dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), neg_dir)
 
     @unittest.skipUnless(shutil.which('pwsh') and os.name == 'nt', 'needs PowerShell 7 and a native git.cmd stand-in')
+    def test_r2_adversary_040adb0f_receipt_gates(self):
+        """PR 1098 r2, adversary pass on 040adb0f (RED on 040adb0f, GREEN on the fix):
+        A4 a result.json or venue-baseline.json that is a DIRECTORY is malformed state, never 'pending';
+        A5 the runbook's NO_MEASUREMENT result (no startedAtUtc, no buildManifestSha256) against the writer's full baseline retries;
+        A6 a baseline startedUtc that does not parse never authorizes a retry (a normal-exit chain with null confirmation
+        and no exit field stays a normal exit: the contract test_unresolved_venue_chain_preempts_retries_and_completed_rows pins)."""
+        plan = dict(source=SHA, host='bachelor', attempt=1, cases=['preview'])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for case, leaf in (('dir-result', 'result.json'), ('dir-baseline', 'venue-baseline.json')):
+                with self.subTest(a4=case):
+                    folder = root / case
+                    folder.mkdir()
+                    (folder / leaf).mkdir()
+                    self.assertEqual(gate.assess(plan, folder, read_only=True), ('reconcile', 'receipt path is not a file: ' + leaf))
+            folder = root / 'nomeas'
+            folder.mkdir()
+            gate.publish(folder / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False))
+
+            def baseline(**over):
+                b = dict(schema='mlv-app/venue-baseline-result/v1', venue='bachelor', sourceCommit=SHA, runDir=str(folder),
+                         startedUtc='2026-12-19T21:00:00.0000000Z', buildManifestSha256='b' * 64, measuredRows=0, exitCode=0,
+                         reason='NO_MEASUREMENT',
+                         chains=[dict(backend='cpu', exit=0, timedOut=False, killAttempted=False, terminationConfirmed=None)])
+                b.update(over)
+                gate.publish(folder / 'venue-baseline.json', b)
+                return gate.assess(plan, folder, read_only=True)
+
+            self.assertEqual(baseline(), ('retry', 'NO_MEASUREMENT'), 'A5: the documented receipt pair retries')
+            for label, over, want in (
+                    ('A6 unparsable startedUtc', dict(startedUtc='unavailable', buildManifestSha256=None),
+                     ('reconcile', 'invalid venue baseline timestamp')),
+                    ('A6 adversary input', dict(startedUtc='unavailable', buildManifestSha256=None,
+                                                chains=[dict(timedOut=False, killAttempted=False)]),
+                     ('reconcile', 'invalid venue baseline timestamp'))):
+                with self.subTest(case=label):
+                    self.assertEqual(baseline(**over), want)
+            # A result hash with no baseline hash is still incomplete (the writer always emits the baseline hash).
+            gate.publish(folder / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False, buildManifestSha256='b' * 64))
+            self.assertEqual(baseline(buildManifestSha256=None), ('reconcile', 'venue baseline build identity incomplete'))
+
     def test_grok_g4_failed_git_status_stamps_dirty_unknown(self):
         """Grok G4 (PR 1098): build-backend-dll.ps1 reads a failed `git status --porcelain -z` as dirty-unknown:
         it stamps dirty=1 and refuses a -SourceDirty 0 claim, exactly like a dirty tree; never clean."""
@@ -2076,3 +2117,19 @@ Add-Content "$PSScriptRoot/calls" $Id
                                                    FAKE_GIT_DIR=tmp))
                     self.assertIn(want, proc.stdout + proc.stderr)
                     self.assertEqual(proc.returncode == 0, want.startswith('stamp='), proc.stdout + proc.stderr)
+            # PR 1098 r2 (adversary 040adb0f A1, RED on 040adb0f): the DLL-pair job's PATH has NO git; the supplied
+            # -SourceSha/-SourceDirty stamp the archive build instead of a CommandNotFound throw.
+            nogit = Path(tmp) / 'nogit_probe.ps1'
+            nogit.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                "$PSNativeCommandUseErrorActionPreference = $true\n"
+                "$env:PATH = Join-Path $env:SystemRoot 'System32'\n"
+                "function Invoke-Stamp { param([string]$SourceSha = '', [int]$SourceDirty = 0)\n"
+                "    $gpuRoot = 'C:\\nowhere\\tools\\gpu'\n" + block +
+                "\n    'stamp=' + $stampHead + '|' + $stampDirty\n}\n"
+                "Invoke-Stamp -SourceSha ('c' * 40) -SourceDirty 0\n", encoding='utf-8')
+            pwsh = shutil.which('pwsh')
+            proc = subprocess.run([pwsh, '-NoProfile', '-NonInteractive', '-File', str(nogit)],
+                                  capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn('stamp=' + 'c' * 40 + '|0', proc.stdout)

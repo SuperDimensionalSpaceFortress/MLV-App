@@ -658,6 +658,11 @@ def assess(plan, folder, read_only=False):
         _reject_reparse_point(folder, terminal)
     if baseline.exists() or baseline.is_symlink():
         _reject_reparse_point(folder, baseline)
+    # PR 1098 r2 (adversary 040adb0f A4): a receipt path that exists but is not a regular file (a directory
+    # named result.json or venue-baseline.json) is malformed state, never an absent receipt and never pending.
+    for receipt in (terminal, baseline):
+        if receipt.exists() and not receipt.is_file():
+            return 'reconcile', 'receipt path is not a file: ' + receipt.name
     if not terminal.is_file():
         if baseline.is_file():
             return 'reconcile', 'venue baseline exists without terminal receipt'
@@ -692,14 +697,20 @@ def assess(plan, folder, read_only=False):
             if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
                 return 'reconcile', 'venue baseline build mismatch'
         # PR 1098 r2 (adversary 6f597941 A5): the runbook's result.json carries no startedAtUtc, so a missing
-        # pair only blocks a MEASUREMENT claim. A confirmed busy/skipped/NO_MEASUREMENT receipt retries exactly
-        # as it does with no baseline at all, so one missing timestamp cannot widen what it authorizes; a
-        # present pair is still compared below (a stale baseline still reconciles).
-        if (bool(summary.get('startedUtc')) != bool(result.get('startedAtUtc'))
-                and status not in ('busy', 'skipped', 'NO_MEASUREMENT')):
+        # RESULT timestamp only blocks a MEASUREMENT claim. A confirmed busy/skipped/NO_MEASUREMENT receipt
+        # retries exactly as it does with no baseline at all, so it cannot widen what it authorizes. A result
+        # timestamp with no baseline one is incomplete, and a baseline startedUtc that is present must parse
+        # (adversary 040adb0f A6: 'unavailable' authorized a retry); a present pair is still compared below.
+        if result.get('startedAtUtc') and not summary.get('startedUtc'):
             return 'reconcile', 'incomplete venue baseline timestamp'
+        if summary.get('startedUtc') and not result.get('startedAtUtc') and status not in ('busy', 'skipped', 'NO_MEASUREMENT'):
+            return 'reconcile', 'incomplete venue baseline timestamp'
+        if summary.get('startedUtc') is not None:
+            try:
+                s_start = _parse_utc(summary['startedUtc'])
+            except (TypeError, ValueError, AttributeError):
+                return 'reconcile', 'invalid venue baseline timestamp'
         if summary.get('startedUtc') and result.get('startedAtUtc'):
-            s_start = _parse_utc(summary['startedUtc'])
             r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
@@ -732,8 +743,10 @@ def assess(plan, folder, read_only=False):
         if summary is not None:
             if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
-            if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
-                    result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
+            # PR 1098 r2 (adversary 040adb0f A5): the runbook's result.json carries no buildManifestSha256 while the
+            # baseline writer always emits one, so only a RESULT hash with no baseline hash is incomplete here; a
+            # present pair was compared above. Same rule as the start timestamps.
+            if result.get('buildManifestSha256') and not summary.get('buildManifestSha256'):
                 return 'reconcile', 'venue baseline build identity incomplete'
             if summary.get('reason') not in ('AGENT_BUSY', 'NO_MEASUREMENT'):
                 return 'reconcile', 'unexpected baseline reason for non-measurement status'
