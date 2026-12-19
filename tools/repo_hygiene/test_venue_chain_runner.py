@@ -1419,7 +1419,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # (VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 pass 37 A1: the same sliced wait; an expiry is stamped with the sample that decided it, Expire, instead of a bare flag)
+        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(expired\) \{ return false; \}\s*long wall; int left = LeftMsAt\(out wall\);\s*(//[^\n]*\s*)?"
+                                   r"if \(left <= 0\) \{ Expire\([^\n]*\); return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1468,8 +1470,11 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+        # (VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 pass 35 A2 / pass 37 A1: Over() is OverAt's rule; the expiry stays sticky, now stamped once by Expire)
+        self.assertRegex(bound, r"public bool Over\(\) \{ long ignored; return OverAt\(out ignored\); \}")
+        self.assertRegex(bound, r"public bool OverAt\(out long nowTicks\) \{\s*if \(expired\) \{ nowTicks = DecidedTicks\(\); return true; \}")
+        self.assertRegex(bound, r"void Expire\(long atTicks\) \{ System\.Threading\.Interlocked\.CompareExchange\(ref decided, atTicks, 0L\); expired = true; \}")
+        self.assertRegex(bound, r"if \(left <= 0\) \{ Expire\([^\n]*\); return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -5010,6 +5015,7 @@ $out | ConvertTo-Json -Compress -Depth 3
         stale = (src.replace(", out long answerTicks)", ")").replace("(notAfterTicks > 0 && answerTicks >= notAfterTicks)", "Past(notAfterTicks)")
                  .replace("cutoff.OverAt(out answerTicks)", "cutoff.Over()"))
         stale = re.sub(r"answerTicks = DateTime\.UtcNow\.Ticks; ?", "", stale)
+        stale = re.sub(r"answerTicks = cutoff\.DecidedTicks\(\); ?", "", stale)   # (r16 pass 37 A1: the given-up wait's stamp)
         self.assertNotIn("answerTicks", re.sub(r"//[^\n]*", "", stale), "the older shape still has an answer time")
         p = self.case / "p33-stale-native.cs"
         p.write_text(stale, encoding="utf-8")
