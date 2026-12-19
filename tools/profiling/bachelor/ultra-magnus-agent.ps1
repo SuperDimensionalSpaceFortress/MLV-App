@@ -69,6 +69,17 @@ param(
     [ValidateRange(0, 3600)]
     [int]$GateIdleSampleSec = 60,
     # r1g/r1h: job ids the gate does not hold (light: ~1 s load probes, ~5 s venue health probes dve-*-health, agent maintenance). Anchored.
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r13 (adversary-d7eb13ed.json A2): refused at binding unless it compiles as Get-GateExemptClass and
+    # Invoke-ExemptJobsDuringWait build it (ignoring case). A pattern that did not compile ('(') made their [regex]::new throw, a statement error the agent's
+    # Continue preference stepped over, so every id fell through to gated while each lease-batch receipt published a pattern no reader can run with
+    # (Invoke-VenueLeaseBatch.ps1 Test-AgentReceiptFieldsWhole refuses such a line). Compiling does not depend on the culture, so the rule holds under any.
+    [ValidateScript({
+            $pattern = [string]$_
+            $err = $null
+            try { $null = [regex]::new($pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) } catch { $err = $_.Exception.Message }
+            if ($null -ne $err) { throw "HEAVY_SLOT_OVERRIDE_OUT_OF_BOUNDS: -GateExemptJobPattern '$pattern' refused: it does not compile ($err)" }
+            $true
+        })]
     [string]$GateExemptJobPattern = '^(venue-quiet-probe|agent-swap)-|^dve-[A-Za-z0-9._-]+-health$',
     # STAGE-JOB-LEASE-EXEMPT-1: build-artifact STAGING steps, which copy hash-pinned bytes into cache\ and measure nothing, take
     # no slot and no quiet lease either (2026-10-24: a ~4.5 s stage waited 6889 s for a lease of up to 45 min). Each branch is one
@@ -89,6 +100,10 @@ param(
     # override that matches only ids outside those samples still loads. The bound that holds for ANY override is in Get-GateExemptClass: an id
     # is "stage" only if the immutable default grammar ($script:StageGrammarDefault) AND the effective pattern both match, so an override can
     # only narrow, never widen.
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r14 (adversary-54846d56.json A1): a validator runs at BINDING, before the script body empties $PSDefaultParameterValues
+    # (below the param block), so it calls no command by name: a caller's 'Select-Object:Skip' = 1000 emptied the near-miss corpus ($near | Select-Object -Unique) and
+    # bound a widening pattern the same validator refuses with no defaults. foreach statements and .NET calls take no parameter defaults (pinned by
+    # test_venue_lease_batch.py: no ValidateScript in this param block calls a command). The -GateLongJobPattern validator below follows the same rule.
     [ValidateScript({
             $gatedProbeIds = @('job-1', 'x-stage-1', 'playback-attr-3-cuda-0123456789ab-M16-1243-20261024T051948Z',
                 'playback-attr-3-cuda-0123456789ab-stage-20261024T051948Z', 'playback-attr-3-cuda-build-0123456789ab',
@@ -148,7 +163,8 @@ param(
                     $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::None, [TimeSpan]::FromSeconds(1))
                     $why = & $checkArms ([string]$_) $true
                     if (-not $why) {
-                        $hit = @($gatedProbeIds | Where-Object { $re.IsMatch($_) })
+                        $hit = [System.Collections.Generic.List[string]]::new()
+                        foreach ($probeId in $gatedProbeIds) { if ($re.IsMatch($probeId)) { $hit.Add($probeId) } }
                         if ($hit.Count -gt 0) { $why = "it matches measured job id(s) $($hit -join ', ')" }
                     }
                     if (-not $why) {
@@ -165,8 +181,9 @@ param(
                         $near = @($near) + @(foreach ($stem in @('medium', 'med', 'unlisted', 'small', 'huge', 'xl', 'tiny2', 'large2', 'Tiny', 'x', 'M16-1243', '')) {
                             "attr3-stage-fixture-${stem}_dual_iso-0123456789ab"; "attr3-stage-fixture-${stem}-0123456789ab"
                         })
-                        $loose = @($near | Select-Object -Unique | Where-Object { $_ -cnotmatch $stageGrammar -and $re.IsMatch($_) })
-                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $((@($loose | Select-Object -First 3)) -join ', ')" }
+                        $loose = [System.Collections.Generic.List[string]]::new()
+                        foreach ($nearId in $near) { if ($nearId -cnotmatch $stageGrammar -and $re.IsMatch($nearId) -and -not $loose.Contains($nearId)) { $loose.Add($nearId) } }
+                        if ($loose.Count -gt 0) { $why = "it matches id(s) the staging grammar cannot produce, e.g. $($loose.GetRange(0, [Math]::Min(3, $loose.Count)) -join ', ')" }
                     }
                 }
                 catch { $why = "it does not compile or match within 1 s ($($_.Exception.Message))" }
@@ -215,8 +232,10 @@ param(
             else {
                 try {
                     $re = [regex]::new($_, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase, [TimeSpan]::FromSeconds(1))
-                    $shortHit = @($shortProbeIds | Where-Object { $re.IsMatch($_) })
-                    $longMiss = @($longProbeIds | Where-Object { -not $re.IsMatch($_) })
+                    $shortHit = [System.Collections.Generic.List[string]]::new()
+                    foreach ($probeId in $shortProbeIds) { if ($re.IsMatch($probeId)) { $shortHit.Add($probeId) } }
+                    $longMiss = [System.Collections.Generic.List[string]]::new()
+                    foreach ($probeId in $longProbeIds) { if (-not $re.IsMatch($probeId)) { $longMiss.Add($probeId) } }
                     if ($shortHit.Count -gt 0) { $why = "it matches short job id(s) $($shortHit -join ', ') (a pattern must not match every id)" }
                     elseif ($longMiss.Count -gt 0) { $why = "it no longer matches long job id(s) $($longMiss -join ', ') (narrowing the long set is the unsafe direction)" }
                 }
@@ -266,6 +285,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+# BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e1b95135.json A1 class; adversary-e4237b5d.json A4): a caller that runs the agent in its own session hands it its
+# $PSDefaultParameterValues (ConvertTo-Json:AsArray / EscapeHandling bent the receipt and the job result; Add-Member:PassThru makes a member add emit its object). Empty for
+# the agent's whole script scope; Write-LeaseBatchReceipt and Publish-JobResult also empty it in their own scope
+$PSDefaultParameterValues = @{}
 $script:HeavySlotModeExplicit = $PSBoundParameters.ContainsKey("HeavySlotMode")
 # >>> HEAVY-SLOT-FEED-NORMALIZE (VENUE-PROBE-HEAVY-SLOT-FEED-FORWARD-1 r3; tests take this block from its text between the two marker lines)
 # The agent reads its heat feed itself AND forwards it to five children (heavy-slot.py status / lease request / lease renew, the slot holder, the job's quiet probe), each of which
@@ -1079,6 +1102,9 @@ function Publish-JobResult {
     # failure the result is kept at its tmp and PROMOTE FAILED is logged: never reported as published.
     $tmp = Join-Path $outbox "$JobId.result.$([guid]::NewGuid().ToString('N')).tmp"
     $fin = Join-Path $outbox "$JobId.result.json"
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4 sibling): the result is ONE object whatever a caller's $PSDefaultParameterValues says
+    # (ConvertTo-Json:AsArray wrapped it in an array, which the runner's admission reader takes as no object): empty in this scope
+    $PSDefaultParameterValues = @{}
     $Result | ConvertTo-Json -Depth 8 | Set-Content -Encoding ASCII -LiteralPath $tmp
     $mv = Move-FileChecked -Source $tmp -Destination $fin -Overwrite $true   # r2c: one replacing rename (no missing-result window)
     if (-not $mv.ok) { Add-AgentLogLine "PROMOTE FAILED $JobId $tmp $($mv.error) (result kept at the tmp; $fin not written)" }
@@ -3197,12 +3223,18 @@ function Get-GateExemptClass {
     # build-artifact staging steps), or $null (gated). Both classes skip the gate and the lease; only "light" may also run
     # from inside another job's gate-wait (Invoke-ExemptJobsDuringWait reads GateExemptJobPattern alone).
     param([Parameter(Mandatory = $true)][string]$JobId)
-    if ($JobId -match $GateExemptJobPattern) { return "light" }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A2): the ignore-case regex is built FRESH, under the culture this agent runs (and publishes as
+    # cultureName) now. PowerShell's -match keeps one compiled regex per pattern text, built under the culture of its FIRST use in the session: a session that had matched
+    # the pattern under tr-TR classified I-render gated under en-US, while the receipt said en-US.
+    if ([regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($JobId)) { return "light" }
     # STAGE-JOB-LEASE-EXEMPT-HARDENING-1 r2: stage = the immutable default grammar AND the effective pattern, so an override can only
     # NARROW. The load-time check on -GateStageJobPattern is a sampled guard; this AND is the bound that holds for any override.
     # r3: fail CLOSED. An empty or missing default grammar matches every id (-cmatch '' is true), which would leave the override alone deciding.
     if ([string]::IsNullOrEmpty($script:StageGrammarDefault)) { return $null }
-    if (($JobId -cmatch $script:StageGrammarDefault) -and ($JobId -cmatch $GateStageJobPattern)) { return "stage" }
+    # r12 (adversary-a5272365.json A2): built fresh too. A case-sensitive pattern may still ignore case INSIDE it ("(?i:i)"), and -cmatch's cached regex kept the culture of
+    # its first use for that group as -match did
+    if ([regex]::new($script:StageGrammarDefault, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId) -and
+        [regex]::new($GateStageJobPattern, [System.Text.RegularExpressions.RegexOptions]::None).IsMatch($JobId)) { return "stage" }
     return $null
 }
 
@@ -3215,7 +3247,8 @@ function Invoke-ExemptJobsDuringWait {
     foreach ($ej in $exemptJobs) {
         $eid = $ej.BaseName -replace '\.job$', ''
         if ($eid -eq $WaitingJobId) { continue }
-        if ($eid -notmatch $GateExemptJobPattern) { continue }
+        # r12 (adversary-aec1ca1c.json A2): a fresh ignore-case regex under the current culture, as Get-GateExemptClass (never the session's cached one)
+        if (-not [regex]::new($GateExemptJobPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase).IsMatch($eid)) { continue }
         if ($script:RecoveryQuarantine.ContainsKey($eid)) { continue }
         if (Get-JobRecoveryPending -JobId $eid) { continue }
         Add-AgentLogLine "heavy-slot-gate: maint-dispatch exempt job=$eid during gate-wait of job=$WaitingJobId waited=$([int]$WaitedSec)s"
@@ -3412,7 +3445,10 @@ function Resolve-HeavySlotMode {
     elseif (Test-Path -LiteralPath $heavySlotModeFile -PathType Leaf) {
         $raw = $null
         try { $raw = ([System.IO.File]::ReadAllText($heavySlotModeFile)).Trim().ToLowerInvariant() } catch { $raw = "unreadable: $($_.Exception.Message)" }
-        if ($raw -ceq "lease" -or $raw -ceq "status") { $mode = $raw; $source = "file" }
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9 (adversary-80378a1c.json A1): the mode is the literal word, never the file's spelling: -ceq compares by
+        # culture and ignores U+00AD, U+200B, DEL, most C0 controls and the like, so "sta<U+00AD>tus" read as status and its spelling reached the mode-<mode> receipt
+        if ($raw -ceq "lease") { $mode = "lease"; $source = "file" }
+        elseif ($raw -ceq "status") { $mode = "status"; $source = "file" }
         else { $source = "default (heavy-slot-mode.txt ignored: '$(($raw -replace '[^\x20-\x7E]', '?'))')" }
     }
     $key = "$mode|$source"
@@ -4273,9 +4309,25 @@ function Complete-LeaseBatchJob {
     $script:LeaseBatchKeep = $true
 }
 
+function ConvertTo-LeaseBatchReceiptB64 {
+    # Pure. BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 pass 13: a receipt text field, lossless through the receipt's printable-ASCII rule: base64 of its UTF-16 code units
+    # ([Text.Encoding]::Unicode). r7 (adversary-453e83b8.json A4): a [string] parameter binds $null as "", so $null gives "" (no null branch: it was unreachable)
+    # r10 (adversary-a4e9ab76.json A3): the code units THEMSELVES (little-endian), never [Text.Encoding]::Unicode.GetBytes, which writes an unpaired surrogate as U+FFFD,
+    # so a pattern '^caf<U+D800>$' was published as '^caf<U+FFFD>$', a pattern that matches other ids than the one the agent ran with
+    param([AllowEmptyString()][string]$Text)
+    $ch = $Text.ToCharArray()
+    $b = [byte[]]::new(2 * $ch.Length)
+    [Buffer]::BlockCopy($ch, 0, $b, 0, $b.Length)
+    return [Convert]::ToBase64String($b)
+}
+
 function Write-LeaseBatchReceipt {
     # RECEIPT (item 5): one line per released batch lease, logs\lease-batch-<token>.jsonl. Logging never stops the agent.
     param([Parameter(Mandatory = $true)]$Batch, [string]$Reason, [string]$Why, $Stop)
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4): the line's shape is this writer's, never a caller's: an empty $PSDefaultParameterValues in
+    # this scope hides any the agent's caller set (ConvertTo-Json:EscapeHandling=EscapeNonAscii wrote "caf<U+00E9>" as its JSON escape where the reader expects the printable "caf?", and
+    # ConvertTo-Json:AsArray wrapped the line in a JSON array no reader takes as one object). Windows PowerShell 5.1 has neither parameter, so they are not named
+    $PSDefaultParameterValues = @{}
     $l = $Batch.lease
     $now = (Get-Date).ToUniversalTime()
     $heldSec = if ($null -ne $l.activeAt) { [int]($now - $l.activeAt.ToUniversalTime()).TotalSeconds } else { $null }
@@ -4287,9 +4339,23 @@ function Write-LeaseBatchReceipt {
         requests = $Batch.requests; refusals = @($Batch.refusals)
         renews = [ordered]@{ intervalSec = $LeaseRenewSec; starts = $l.renewStarts; ok = $l.renewsOk; failures = $l.renewFailures; slow = $l.renewSlow; maxGapSec = $l.renewMaxGapSec; okMaxGapSec = (Get-QuietLeaseRenewOkGapSec -Lease $l); staleSec = $script:LeaseRenewStaleSec }
         endReason = $Reason; why = $Why; releaseRc = $(if ($null -ne $Stop) { [string]$Stop.releaseRc } else { $null }); wrapperRc = $(if ($null -ne $Stop) { [string]$Stop.rc } else { $null }); agentPid = $PID
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r6 (adversary-18da6038.json A2): the job patterns this agent is RUNNING with (Get-GateExemptClass), so a reader judges the
+        # job a why names (other-job, mode-status, close-queued, ...) as this agent classified it, an override included, never by the script's defaults
+        # r6 pass 13 (adversary-bd83d992.json A1): each as base64 of its UTF-16 code units, and the why too (whyB64), because the line below prints every byte outside
+        # printable ASCII as '?': a pattern or a job id with such a character would read back as another pattern or id
+        gateExemptJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateExemptJobPattern); gateStageJobPatternB64 = (ConvertTo-LeaseBatchReceiptB64 $GateStageJobPattern)
+        whyB64 = (ConvertTo-LeaseBatchReceiptB64 $Why)
+        # r8 (adversary-35b95289.json A1): and the culture Get-GateExemptClass matched them under: its -match ignores case, and .NET builds an ignore-case regex for the
+        # current culture ('\Amix-' matches MIX-render under en-US, not under tr-TR), so a reader matches the published patterns under this name ("" is the invariant culture)
+        cultureName = [Globalization.CultureInfo]::CurrentCulture.Name
+        # r10 (adversary-da922c67.json A1): and the runtime whose regex engine matched them (the CLR version): Windows PowerShell 5.1 and PowerShell 7 classify non-ASCII
+        # text differently (\w and a newer Unicode letter), so a reader on another engine judges only ASCII ids and patterns
+        regexRuntime = [Environment]::Version.ToString()
     }
     try {
-        $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -replace '[^\x20-\x7E]', '?'
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r9: -creplace, so the line is printable ASCII before it is encoded (an ignore-case -replace kept U+0130, U+0131 and
+        # U+212A, which case-fold into the range, and only the ASCII encoding below turned them into '?')
+        $line = (([pscustomobject]$rec) | ConvertTo-Json -Compress -Depth 6) -creplace '[^\x20-\x7E]', '?'
         [System.IO.File]::AppendAllText((Join-Path $logs "lease-batch-$($Batch.token).jsonl"), $line + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
     }
     catch { }

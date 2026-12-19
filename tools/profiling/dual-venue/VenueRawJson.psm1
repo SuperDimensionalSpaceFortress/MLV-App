@@ -26,7 +26,12 @@ function Restore-VenueRawIdentity {
         if ($Obj -isnot [System.Management.Automation.PSCustomObject]) { return $false }
         $ok = $true
         $seen = @{}
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-a5272365.json A1): ANY member named twice in one object (ignoring case, as member access does) makes the reading
+        # not exact, never only an identity: ConvertFrom-Json keeps the LAST of two ("exitCode": 124 then 0, "label": "expired-not-after" then "clear"), so an open the agent
+        # refused read as admitted on lease L1. Not exact carries no identity, so no route (um-run's open, a leg, the reconcile) takes a lease from such a result
+        $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($p in $Element.EnumerateObject()) {
+            if (-not $names.Add($p.Name)) { $ok = $false }
             $prop = $Obj.PSObject.Properties[$p.Name]
             if ($null -eq $prop) { $ok = $false; continue }
             if (Test-VenueIdentityName $p.Name) {

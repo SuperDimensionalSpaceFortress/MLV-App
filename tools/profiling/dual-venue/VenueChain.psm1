@@ -1242,6 +1242,9 @@ $script:VenueTestFileReadDelayMs = 0
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-6596e055.json A3): Invoke-VenueBoundedRead sleeps this many ms after it created the worker and gave it its script and
 # argument, right before the budget is looked at again and BeginInvoke runs, as a caller descheduled during worker setup does. Production leaves it 0.
 $script:VenueTestPreBeginDelayMs = 0
+# Test-only (BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12, adversary-aec1ca1c.json A5): Invoke-VenueBoundedRead sleeps this many ms IMMEDIATELY after BeginInvoke, as a caller descheduled
+# the instant its worker started does (the worker runs on meanwhile). Production leaves it 0.
+$script:VenueTestPostBeginDelayMs = 0
 # Test-only (VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2, adversary-d10f5241.json A2): Read-VenueFileBytesBounded sleeps this many ms after its read answered and before it judges the answer against
 # -EndUtc, as a caller suspended (or a wall clock stepped) inside the read does. Production leaves it 0.
 $script:VenueTestPostReadDelayMs = 0
@@ -1324,9 +1327,13 @@ function Invoke-VenueBoundedRead {
         if ($hasUtc -and (Get-VenueUtcLeftSec -DeadlineUtc $EndUtc) -le 0) {
             return [pscustomobject]@{ answered = $false; value = @(); error = "the caller's absolute end passed during the worker's setup; nothing was started" }
         }
-        $async = $ps.BeginInvoke()
         # adversary-677afe0a.json A1: -TimeoutSec is measured on this clock, started before any sample, so no stall between a sample and the wait is ever granted again
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A5): and started BEFORE the worker, never after BeginInvoke. Started after it, a caller descheduled
+        # between the two found the worker done and an elapsed of ~0 on resuming, so a read window longer than -TimeoutSec (31 s under 30 s) was acted on, and the read's
+        # stamp (Read-VenueLeaseBatchReceipt) lowered a release by more than the bound. Every moment the worker can run lies on this clock now
         $waitClock = [Diagnostics.Stopwatch]::StartNew()
+        $async = $ps.BeginInvoke()
+        if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
         # r13 (Grok G20 on #814): $endCut = the caller's end, not -TimeoutSec, set the wait (as the nightly's capCut), so the message reports the wait actually given
         $waitSec = $TimeoutSec; $endCut = $false
@@ -1492,7 +1499,13 @@ function Get-VenueJobResult {
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = $r.error } }
     $text = [string](@($r.value) -join "`n")
     if ($text -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; result = $null; error = $null } }
-    try { return [pscustomobject]@{ state = 'FOUND'; result = (ConvertFrom-VenueJsonRawIdentity -Text $text); error = $null } }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r12 (adversary-aec1ca1c.json A4): a result that names a member twice (any object, any depth, ignoring case) is no result, as a
+    # receipt line that does is no record (Read-VenueLeaseBatchReceipt): ConvertFrom-Json keeps the LAST value, so "leaseStop": {"reason": "lease-end", "reason": "demoted"}
+    # read "demoted" and the stop took precedence over the lease's own receipt. VenueRawJson checks only the identity names. UNKNOWN, as an unparsable result is
+    if (Test-VenueJsonMemberNamedTwice $text) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'result.json names a member twice (or System.Text.Json cannot read it): no result' } }
+    # r15 pass 31 (adversary-15247618.json A2): and the result's own text (text), so a reader can take a stamp from the JSON string the agent wrote, never from the
+    # DateTime ConvertFrom-Json made of "2026-12-19T12:00:00", "+00:99" or "/Date(ms)/"
+    try { return [pscustomobject]@{ state = 'FOUND'; result = (ConvertFrom-VenueJsonRawIdentity -Text $text); text = $text; error = $null } }
     catch { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = "result.json does not parse: $($_.Exception.Message)" } }
 }
 
@@ -1743,28 +1756,86 @@ function Read-VenueJsonObjectLine([string]$Line) {
     $null
 }
 
+function Test-VenueJsonMemberNamedTwice([string]$Text) {
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r2 (adversary-48823ce9.json A1): ConvertFrom-Json keeps the LAST of two members of one name ("wrapperRc":"still-running",
+    # "wrapperRc":"0" reads "0"; "endReason":"closed","endReason":"other-job" reads other-job), and VenueRawJson checks only the identity names. $true when any object in the
+    # text names a member twice (compared ignoring case, as PowerShell's member access is), or when System.Text.Json cannot read the text (with VenueRawJson's options): such a
+    # line is no evidence. No recursion: an explicit stack, so a deep line cannot overflow the call stack.
+    $doc = $null
+    try {
+        $opt = [System.Text.Json.JsonDocumentOptions]::new()
+        $opt.MaxDepth = 1024; $opt.AllowTrailingCommas = $true; $opt.CommentHandling = [System.Text.Json.JsonCommentHandling]::Skip
+        $doc = [System.Text.Json.JsonDocument]::Parse($Text, $opt)
+        $stack = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $stack.Push($doc.RootElement)
+        while ($stack.Count -gt 0) {
+            $e = $stack.Pop()
+            if ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($p in $e.EnumerateObject()) { if (-not $seen.Add($p.Name)) { return $true }; $stack.Push($p.Value) }
+            } elseif ($e.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) { foreach ($x in $e.EnumerateArray()) { $stack.Push($x) } }
+        }
+        $false
+    } catch { $true } finally { if ($null -ne $doc) { $doc.Dispose() } }
+}
+
 function Read-VenueLeaseBatchReceipt {
     <#
     .SYNOPSIS
     The venue agent's own receipt for one batch lease (ultra-magnus-agent.ps1 lease-batch item 5): the line of <AgentShare>\logs\lease-batch-<Token>.jsonl whose token is
     -Token AND whose leaseId is -LeaseId (both scalar strings, ordinal), read by NAME on one bounded worker. A line with a missing, non-string or other token is never this batch's.
+    BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r4 (sol r3b A3): -All returns EVERY such line in file order as records (each { record; line }, line the raw text), record the first,
+    so a caller whose own checks reject a line still sees a later one (the first-match return hid the agent's genuine release behind a line the runner rejects).
     .OUTPUTS
-    [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); record; error }
+    [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); record; error } (with -All, also records)
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [switch]$All)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
-    if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = $r.error } }
-    $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
-    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; error = $null } }
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r5 (adversary-1af4fe24.json A5): the worker stamps the instant ReadAllLines returned (this host's clock, the same process) as
+    # its FIRST output, before any line, so the stamp is taken on the read's own thread: never after the caller's wake, EndInvoke and the worker's disposal, where a caller
+    # descheduled after the answer moved the clamp bound past the read
+    # r10 (adversary-da922c67.json A5): stamped immediately BEFORE ReadAllLines starts, never after it returns: a stamp taken in a later statement can be descheduled past
+    # the read (the read returned at 07:05:59, the stamp said 07:06:01, and the clamp let an agent endedUtc of 07:06:00 stand), and no statement after the read can be
+    # bound to its return. A stamp before the read is never after its return; an end the agent wrote DURING the read is lowered to the read's start, by at most the
+    # read's own duration (the worker's -TimeoutSec bound)
+    # r10 (adversary-eadb2531.json A5): and in the clock the read RETURNED in. The wall clock can step during the read (back: the pre-read reading 07:10 is after a return
+    # at 07:05:01 on the corrected clock), so the worker also reads the wall clock after the read and subtracts the read's own monotonic duration (Stopwatch): that is
+    # the pre-read instant in the post-read clock. The stamp is the EARLIER of the two readings of the read's start, so it is never after the read's return in either
+    # clock. A worker suspended between its stamp and the read is indistinguishable from a slow read; that is part of the measured window (at most -TimeoutSec)
+    # r11 (adversary-e4237b5d.json A1): the post-read WALL reading ($w) is taken BEFORE the post-read monotonic one ($e), never after it. Taken after, any delay between
+    # the two (a deschedule of 5 s) was in the wall reading and not in the subtracted duration, so the stamp was that delay after the return (07:05:05 for 07:05:01). In
+    # this order every delay after the read lies inside ($e - $s) and is subtracted: $u = $w - ($e - $s) is never after the read's return on the post-read clock
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r15 (adversary-f3ceeda6.json A2): the stamp is $u ALONE, the read's start on the post-read clock. The earlier-of rule (r10) kept
+    # the pre-read wall reading when the clock stepped FORWARD during the read (12:00:00 before a +300 s correction, $u 12:05:00), so a release the agent confirmed at
+    # 12:05:01 during the read moved the lease's end to 12:00:00, 301 s early. $u is both bounds on one clock: never after the return (every delay after the read is in
+    # $e - $s) and never more than the measured window $e - $s before it. The post-read clock is the corrected one, the clock every later runner stamp is read on. A step
+    # back during the read and forward again before $w remains the carried non-promise (pass 25-27 DISTINGUISH): no sample sees the clock the read returned on
+    $r = Invoke-VenueBoundedRead -ScriptText ('if (Test-Path -LiteralPath $args[0] -PathType Leaf) { $s = [Diagnostics.Stopwatch]::GetTimestamp(); ' +
+        '$l = [IO.File]::ReadAllLines($args[0]); $w = [DateTime]::UtcNow; $e = [Diagnostics.Stopwatch]::GetTimestamp(); $u = $w.AddTicks(-[long](($e - $s) * 10000000.0 / [Diagnostics.Stopwatch]::Frequency)); ' +
+        '$u; $l } else { "<ABSENT>" }') -Argument $path -TimeoutSec $TimeoutSec
+    # r4 (adversary-dbbb696e.json A3): readUtc, when the share read returned (before any parse), the latest instant the lines can have been written by on this host's clock.
+    # r5 (A5): the worker's own stamp when it gave one; this caller's clock only for an answer with no read in it (no answer, or the file absent)
+    $readUtc = [DateTime]::UtcNow
+    $vals = @($r.value)
+    if ($r.answered -and $vals.Count -gt 0 -and $vals[0] -is [DateTime]) { $readUtc = [DateTime]$vals[0]; $vals = @($vals | Select-Object -Skip 1) }
+    if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; records = @(); readUtc = $readUtc; error = $r.error } }
+    $lines = @($vals | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); readUtc = $readUtc; error = $null } }
+    $found = [System.Collections.Generic.List[object]]::new()
     foreach ($line in $lines) {
         $rec = Read-VenueJsonObjectLine $line
         # r12 (adversary r11 A2): ordinal on the exact lease id (-ceq is culture-aware); an empty or whitespace-only -LeaseId names no lease, so it matches no line
         # r2 (sol key r1 BLOCKER, PR 817): the line must also be THIS token's, a scalar string compared ordinally, so a foreign or token-less line neither answers nor hides the agent's own
+        # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r2 (adversary-48823ce9.json A1): a line that names a member twice is no record (Test-VenueJsonMemberNamedTwice): skipped, so a
+        # later well-formed line for this lease still answers
         if ($null -ne $rec -and -not [string]::IsNullOrWhiteSpace($LeaseId) -and $rec.token -is [string] -and [string]::Equals($rec.token, $Token, [StringComparison]::Ordinal) -and
-            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal)) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
+            $rec.leaseId -is [string] -and [string]::Equals($rec.leaseId, $LeaseId, [StringComparison]::Ordinal) -and -not (Test-VenueJsonMemberNamedTwice $line)) {
+            if (-not $All) { return [pscustomobject]@{ state = 'FOUND'; record = $rec; error = $null } }
+            $found.Add([pscustomobject]@{ record = $rec; line = $line })
+        }
     }
-    [pscustomobject]@{ state = 'ABSENT'; record = $null; error = "no line for lease $LeaseId among $($lines.Count)" }
+    if ($found.Count -gt 0) { return [pscustomobject]@{ state = 'FOUND'; record = $found[0].record; records = $found.ToArray(); readUtc = $readUtc; error = $null } }
+    [pscustomobject]@{ state = 'ABSENT'; record = $null; records = @(); readUtc = $readUtc; error = "no line for lease $LeaseId among $($lines.Count)" }
 }
 
 function Get-VenueInterleavedLegPlan {
@@ -2419,6 +2490,10 @@ function Read-VenueLeaseLedger {
 function Add-VenueLeaseLedger {
     # Appends one lease to the ledger (the caller holds the venue claim).
     param([Parameter(Mandatory)][string]$Venue, [string]$ClaimDir = '', [Parameter(Mandatory)]$Row)
+    # BACHELOR-BATCH-LEASE-FOREIGN-JOB-ADMIT-1 r11 (adversary-e4237b5d.json A4, named sibling): one ledger row is ONE object whatever a caller's $PSDefaultParameterValues
+    # says. Imported as a module (every caller today) this function does not take its caller's defaults at all (test ..._a4_sibling_the_lease_ledger_row_is_one_object...,
+    # green on e4237b5d too); the empty table here only keeps the row one object if the module's text is ever dot-sourced into a caller's scope, where AsArray would apply
+    $PSDefaultParameterValues = @{}
     $path = Get-VenueLeaseLedgerPath -Venue $Venue -ClaimDir $ClaimDir
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     [IO.File]::AppendAllText($path, (($Row | ConvertTo-Json -Compress -Depth 4) + "`n"), [Text.UTF8Encoding]::new($false))
