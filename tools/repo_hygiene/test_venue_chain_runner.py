@@ -1383,6 +1383,45 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(last, "a1=DEADLINE a1c=TIMEOUT a2=DEADLINE a2c=TIMEOUT p2=DEADLINE p2c=True p0=True:True:True",
                          "old: a1=TIMEOUT (disposed unread), a2=TIMEOUT and p2=...kind=unanswered (abandoned unread)\n" + out)
 
+    def test_r10_p16_a1_timing_sweep_the_worker_completion_instant_never_loses_its_cause(self) -> None:
+        """r10 (adversary pass 16 A1, TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): Get-TranscriptRefusalsWithin swept over every timing outcome of its wait, with the wait and the
+        clock as seams (no real sleep decides a point). Inputs: the instant the worker completes relative to the wait's end (within a slice = answered; after the last slice
+        but before the caller looks = completed unanswered; after the caller looked = still running), its answer ('#KIND_READ_COMPLETE', '#KIND_READ_CUT_DEADLINE', or
+        no marker), whether the wait itself ended on the deadline's room ($Cut.deadline), and what the caller's clock then reads (OK, TIMEOUT or DEADLINE; never OK for an
+        unanswered wait). Oracle: a cut SEEN (by the wait, or named by a completed worker) is DEADLINE; a still-running worker is the caller's reading; a completed late or
+        non-OK answer is the caller's reading; an answered OK is OK only with the completion marker, else the unanswered reading (TIMEOUT here)."""
+        sim = self.case / "r10-a1-sweep.ps1"
+        sim.write_text(
+            "$ErrorActionPreference = 'Stop'\n"
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking\n"
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{RUNNER}', [ref]$tok, [ref]$perr)\n"
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-TranscriptRefusalsWithin' }, $true); . ([scriptblock]::Create($f.Extent.Text))\n"
+            "$deadline = [DateTime]::UtcNow.AddMinutes(10); $n = 0; $bad = 0; $dl = 0\n"
+            "function Get-VenueLegSpecReadBoundSec { param($DeadlineUtc, $CapSec) 30.0 }\n"
+            "foreach ($timing in 'answered', 'completed-late', 'running') { foreach ($ans in 'COMPLETE', 'CUT', 'NONE') { foreach ($wcd in $false, $true) { foreach ($clock in 'OK', 'TIMEOUT', 'DEADLINE') {\n"
+            "  if ($timing -cne 'answered' -and $clock -ceq 'OK') { continue }\n"
+            "  $n++; $script:cfg = @{ timing = $timing; wcd = $wcd; clock = $clock }\n"
+            "  $line = @{ COMPLETE = '#KIND_READ_COMPLETE'; CUT = '#KIND_READ_CUT_DEADLINE'; NONE = 'path=x kind=directory' }[$ans]\n"
+            "  $script:transcriptKindScript = $(if ($timing -ceq 'running') { [scriptblock]::Create('param($Paths, $NotAfterTicks, $G) Start-Sleep -Seconds 30') } else { [scriptblock]::Create(\"param(`$Paths, `$NotAfterTicks, `$G) '$line'\") })\n"
+            "  function Wait-TranscriptWorker([IAsyncResult]$Handle, [Diagnostics.Stopwatch]$Sw, [double]$BoundSec, [hashtable]$Cut = $null) {\n"
+            "    if ($script:cfg.timing -cne 'running') { [void]$Handle.AsyncWaitHandle.WaitOne(20000) }\n"
+            "    if ($script:cfg.wcd) { $Cut.deadline = $true }; $script:cfg.timing -ceq 'answered' }\n"
+            "  function Get-TranscriptCutStateNow([bool]$DeadlineSeen, [double]$BoundSec, [double]$CapSec, [bool]$Answered, [double]$ElapsedSec) {\n"
+            "    if ($DeadlineSeen) { 'DEADLINE' } elseif (-not $Answered -and $script:cfg.clock -ceq 'OK') { 'TIMEOUT' } else { $script:cfg.clock } }\n"
+            "  $got = (Get-TranscriptRefusalsWithin ([string[]]@('x')) 30.0).state\n"
+            "  $exp = $(if ($wcd -or ($timing -cne 'running' -and $ans -ceq 'CUT')) { 'DEADLINE' } elseif ($timing -ceq 'running' -or $clock -cne 'OK') { $clock } elseif ($ans -ceq 'COMPLETE') { 'OK' } else { 'TIMEOUT' })\n"
+            "  if ($exp -ceq 'DEADLINE') { $dl++ }\n"
+            "  if ($got -cne $exp) { $bad++; if ($bad -le 6) { [Console]::Out.WriteLine(\"MISMATCH timing=$timing ans=$ans wcd=$wcd clock=$clock got=$got exp=$exp\") } }\n"
+            "} } } }\n"
+            "\"points=$n bad=$bad deadline=$dl\"\n", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(sim)], capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        m = re.search(r"points=(\d+) bad=(\S+) deadline=(\d+)", r.stdout)
+        self.assertIsNotNone(m, r.stdout + r.stderr)
+        self.assertEqual(m.group(2), "0", r.stdout + r.stderr)
+        self.assertEqual(int(m.group(1)), 42, r.stdout)
+        self.assertGreater(int(m.group(3)), 20, r.stdout)
+
     def test_r9_p14_a1_class_the_native_spec_read_and_census_name_a_deadline_cut(self) -> None:
         """r9 (pass 14 A1 class, sibling sweep): the planning spec read (Read-PlanSpec), the supplementary re-read and the output census all ran on the native Bound with
         -NotAfterUtc, whose TIMEOUT did not say which end ended it, so each caller judged the cut by reading the wall clock AGAIN: after a step back a full-cap read was the
