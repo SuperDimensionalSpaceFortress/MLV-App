@@ -1048,6 +1048,30 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assertIn("injected:", r.stdout + r.stderr, "the failed close or release is reported, not silent")
                 self.assertEqual(self.leg_calls(), [], "a leg child launched")
 
+    def test_r8_p13_a1_a_chain_log_that_stops_taking_writes_after_a_deadline_stop_keeps_exit_3_and_the_chain_result(self) -> None:
+        """r8 (adversary pass 13 on 9dd86722, A1; the pass 12 A2 sibling): L and the final CHAIN_RESULT append fell back to stdout only under a transcript refusal, so a chain log
+        that stopped taking writes AFTER a DEADLINE stop was decided (an ordinary reader holding it with FileShare.Read) threw past the typed stop: exit 1, no CHAIN_RESULT.
+        The cut check is injected as in test_r7_p12_a2, and it also arms a marker that makes every later chain-log append fail, as the held log does."""
+        marker = self.case / "chain-log-held.marker"
+        probe = "$re = Invoke-QuietProbe $leg.name 'under-claim' 0 -UnderClaim $claim"
+        cut = ("$re = [pscustomobject]@{ verdict = 'DEADLINE'; code = 'none'; mean = $null; reason = 'injected: the transcript check was cut by -DeadlineUtc'; foreignFloor = $false; foreignFloorLine = '' }; "
+               f"[IO.File]::WriteAllText('{marker}', 'held')")
+        runner = self.mutated_runner(probe, cut, count=1)
+        mod = runner.parent / "VenueLegSpecPreflight.psm1"
+        anchor = "    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)\n"
+        mtext = mod.read_text(encoding="utf-8")
+        self.assertEqual(mtext.count(anchor), 1, "module anchor changed")
+        mod.write_text(mtext.replace(anchor, f"    if ($Append -and (Test-Path -LiteralPath '{marker}')) {{ return [pscustomobject]@{{ state = 'FAILED'; reason = 'injected: the chain log is held by a reader' }} }}\n" + anchor), encoding="utf-8")
+        rd = self.case / "lane-r8-p13-a1"
+        r = self.run_chain(rd, self.specs[:1], "-NoSupplementary", runner=runner)
+        self.assertEqual(r.returncode, 3, "old: the append failure threw past the DEADLINE stop\n" + r.stdout + r.stderr)
+        res = chain_result(r.stdout)
+        self.assertEqual((res["exitCode"], res["stopReason"], res["legs"][0]["verdict"], res["legs"][0].get("phase")), (3, "DEADLINE", "DEADLINE", "under-claim"), res)
+        self.assertIn("injected: the chain log is held by a reader", r.stderr, "the lost chain log is reported, not silent")
+        self.assertIn("LEG 01-fx-a-spec NOT_RUN DEADLINE reason=deadline-at-probe phase=under-claim", r.stdout, "the stop record must still reach stdout")
+        self.assertEqual(self.leg_calls(), [], "a leg child launched")
+        self.assertFalse(self.claim_path.exists(), "the claim was not released")
+
     def test_tdr2_a4_timing_sweep_a_kind_answer_counts_only_within_its_bound_and_before_the_deadline(self) -> None:
         """r1 pass 3 A4 (TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): the worker's bound was sampled BEFORE the worker started and a finished worker's answer was used however late the
         caller read it. The one rule (Get-TranscriptKindAnswerState, pure) is swept with a fake clock against an exact oracle: the room before the deadline from -5 s to +40 s
