@@ -11299,6 +11299,23 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertEqual(got, {"Get-PhysicalPath-True": "GUARD_END opens=0", "Get-FileIdentity-True": "GUARD_END opens=0",
                                "Get-PhysicalPath-False": "Exception opens=1", "Get-FileIdentity-False": "Exception opens=1"}, got)
 
+    def test_vcsio1_r1_p21_a1_an_open_that_answers_past_the_window_is_no_answer(self) -> None:
+        """VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 21 A1 on bc0f3ae2, the pass 18 A2 class): Get-InputUnresolvedCode answered '' (it opens) for an
+        open that STARTED inside the read window and returned past it, so a retry at 29.80 s of 30 that opened at 30.10 s took back the INPUT_UNREADABLE the first open had
+        answered and the pass returned the no-answer end hit. It answers GUARD_END now (the caller keeps the last answered open); an open that answers inside the window is
+        '' (control); the window is asked once per read start plus once after the answer."""
+        spec = self.case / "vcsio1-p21a1-spec.json"
+        spec.write_text("{}", encoding="utf-8")
+        script = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)\n"
+                  "$fd = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Get-InputUnresolvedCode' }, $true); . ([scriptblock]::Create($fd.Extent.Text))\n"
+                  "$S = @{ asks = 0; openUntil = 0 }; function Test-GuardAskRoom([double]$AheadSec = 0.2) { $S.asks++; $S.asks -le $S.openUntil }\n"
+                  "function Get-PhysicalPath([string]$p) { 'x' }; function Get-FileIdentity([string]$p) { 'x' }; function Test-NothingAtName([string]$p) { $false }\n"
+                  f"$p = '{psq(spec)}'; $o = [ordered]@{{}}\n"
+                  "$S.asks = 0; $S.openUntil = 4; $o.answeredLate = Get-InputUnresolvedCode $p\n"
+                  "$S.asks = 0; $S.openUntil = 99; $o.answeredInside = Get-InputUnresolvedCode $p\n"
+                  "$o | ConvertTo-Json -Compress\n")
+        self.assertEqual(self._pwsh_json(script), {"answeredLate": "GUARD_END", "answeredInside": ""})
+
     def test_vcsio1_r1_p19_a5_a_deadline_ended_leg_set_reads_no_plan_under_strict_mode(self) -> None:
         """VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 19 A5, siblings Invoke-VenueChain.ps1:264/:267, introduced major): a leg set the deadline ended
         leaves $sp null, and the chain's loop over $sp.plan threw PropertyNotFoundStrict under a caller's Set-StrictMode -Version Latest before the deadline result (exit

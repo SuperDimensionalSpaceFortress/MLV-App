@@ -911,6 +911,9 @@ function Get-InputUnresolvedCode([string]$Path, [switch]$SkipRead) {
         if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
         if ([IO.Directory]::Exists($Path)) { return 'INPUT_UNREADABLE' }
         if (-not $SkipRead) { if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }; $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)); $fs.Dispose() }
+        # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 21 A1, the pass 18 A2 class): an open that ANSWERED past the read window (started at 29.80 s of 30, back at
+        # 30.10 s) is no answer either: GUARD_END, so the caller keeps the last answered classification instead of taking back its answer and returning the no-answer end hit
+        if (-not (Test-GuardAskRoom 0)) { return 'GUARD_END' }
         return ''
     } catch { if ([string]$_.Exception.Message -clike 'GUARD_END*') { return 'GUARD_END' } }   # r8 (pass 15 A3 sibling): a query the window cut is no answer about the input
     # r6 (adversary r6 A1): only "not found" is gone; an input whose lookup is DENIED is there and will not open (Test-NothingAtName)
