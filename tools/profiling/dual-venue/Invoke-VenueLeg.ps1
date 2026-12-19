@@ -93,6 +93,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A3): set before ANY terminal can run. Complete-Receipt reads it, and every terminal before the evidence phase (the health
+# probe, a staging refusal, a RETRACTED or UNRESOLVED um-run) reaches Complete-Receipt first: unset, the read threw VariableIsUndefined under Set-StrictMode after the receipt write
+$script:lj92Reading = $null
+# r6 (adversary-e658ad7c.json A2): the job id this run submits (set where it is printed, DVE_JOB_ID), which Complete-Receipt binds as the receipt's jobId; $null on a terminal before it
+$jobStem = $null
+# r7 (adversary-117c2e92.json A3): the playback job id once it is PRINTED (DVE_JOB_ID, section 6), the value Complete-Receipt binds; $null on every terminal before that print
+$script:printedJobId = $null
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -389,6 +396,25 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     $receipt.outcomeDetail = $Detail
     $receipt.subject.digest = Get-DvSubjectDigest -BuildManifestSha256 $BuildManifestSha256 -LegSpecSha256 $legSpecSha256 `
         -ClipId $spec.clipId -ClipContentSha256 $receipt.subject.clipContentSha256 -Backend $Backend -LookFlavor $lookFlavor
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure of THIS run, from the run log bytes the receipt binds (evidence.logSha256) (Invoke-VenueLeaseBatch.ps1 item 12).
+    # UNKNOWN when there is no log or no single readable overlap record of the measured session (Get-DvLj92PrefetchAvg)
+    # r1 fix 2 (adversary-8d8a7762.json A1): and UNKNOWN unless the receipt as WRITTEN is a PASS or FAIL: the writer re-derives a PASS/FAIL from its evidence (the run log the launcher
+    # snapshot binds included) and turns any refusal into INVALID below, so a log the launcher did not bind never prints a value
+    # r2 (adversary-66e6f9e7.json A4): no log is parsed HERE: the reading ($script:lj92Reading) was taken in the evidence phase, before the receipt write, where every other run-log
+    # reader runs. r2 (A2): the line carries the record's max, decodes and decoders too, so the batch can bound the reset straddle
+    # r5 (adversary-2ff6327f.json pass9-A3): the value is a RECEIPT member too (lj92Prefetch), written with the bytes DVE_RECEIPT_SHA256 hashes, so the batch takes the printed value only
+    # when it is the one those bytes bind (a -LegScript forwarding this receipt with a forged stdout value is no reading); a rewrite as INVALID or UNRESOLVED binds UNKNOWN
+    $lj92 = $script:lj92Reading
+    $lj92Text = $(if ((Test-DvOrdinalIn $Outcome @('PASS', 'FAIL')) -and $null -ne $lj92 -and $null -ne $lj92.ms) {
+            $ic = [Globalization.CultureInfo]::InvariantCulture
+            '{0} max={1} decodes={2} decoders={3}' -f ([decimal]$lj92.ms).ToString($ic), ([decimal]$lj92.maxMs).ToString($ic), ([long]$lj92.decodes).ToString($ic), ([int]$lj92.decoders).ToString($ic)
+        } else { 'UNKNOWN' })
+    $receipt['lj92Prefetch'] = $lj92Text
+    # r6 (adversary-e658ad7c.json A2): and the job id this invocation printed (DVE_JOB_ID, with the lease batch's token in it), so the batch takes the value only from the receipt of the
+    # invocation that named that job: a genuine same-cell receipt of an EARLIER invocation (another batch run, another job) binds nothing for this one
+    # r7 (adversary-117c2e92.json A3): the PRINTED playback job id ($script:printedJobId, set only where `DVE_JOB_ID=$jobStem` is written), never the stem itself, which exists from
+    # the start: a -HealthOnly run, a refusal or an unhealthy venue printed only the -health probe id (or nothing), so its receipt names no playback job
+    $receipt['jobId'] = $script:printedJobId
     try {
         $path = Write-DvReceipt -Receipt $receipt -ReceiptRoot $ReceiptRoot -RepoRoot $RepoRoot -OfflineTestMode:$OfflineTestMode -LegSpecBytes $specBytes
     } catch {
@@ -405,11 +431,13 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
             $receipt.outcome = 'INVALID'
             $receipt.outcomeDetail = "INVALID: the job result was $Outcome ($Detail) but the receipt writer refuses it as a ${Outcome}: $($refusal.Substring($invalidPrefix.Length))"
             $Outcome = 'INVALID'
+            $lj92Text = 'UNKNOWN'; $receipt['lj92Prefetch'] = $lj92Text
         } elseif ($refusal.StartsWith($ioPrefix, [StringComparison]::Ordinal)) {
             $parts = $refusal.Split('|', 3)
             $receipt.outcome = 'UNRESOLVED'
             $receipt.outcomeDetail = "evidence-validation-io: $($parts[1]) $($parts[2]) (the job result was ${Outcome}: $Detail)"
             $Outcome = 'UNRESOLVED'
+            $lj92Text = 'UNKNOWN'; $receipt['lj92Prefetch'] = $lj92Text
         } else {
             Write-Output "DVE_RECEIPT_WRITE_FAILED $(ConvertTo-DvOneLineText $refusal)"
             exit 2
@@ -434,6 +462,8 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     Write-Output "DVE_ACCEPTANCE=$($acceptance.verdict)"
     # PLAYBACK-VISUAL-INSPECTION-1: the visual verdict and the strip a reviewer opens.
     if ($null -ne $receipt['visual']) { Write-Output "DVE_VISUAL=$($receipt['visual'].verdict) STRIP=$(if ($receipt['visual'].stripCopyPath) { $receipt['visual'].stripCopyPath } elseif ($receipt['visual'].stripPath) { $receipt['visual'].stripPath } else { 'none' })" }
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed measure the receipt above binds (lj92Prefetch, formed before the write); this only prints it
+    Write-Output "DVE_LJ92_PREFETCH_MS=$lj92Text"
     Write-Output "DVE_RECEIPT_PATH=$path"
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes this run wrote; the chain and the batch read the
     # leg's host load only from those bytes (Get-VenueLegHostLoad -ExpectReceiptSha256), so a receipt and result.json swapped in together read unknown.
@@ -795,6 +825,7 @@ try {
     # --- 6. submit (the venue's settings are isolated by the app; the receipt proves it from the run log) -----
     $timeoutSec = [int]$generated.recommendedJobTimeoutSec + 120
     Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
+    $script:printedJobId = $jobStem   # r7 (A3): from here on the receipt names this job
     $run = Submit-VenueJob -ScriptPath $jobFile -JobId $jobStem -TimeoutSec $timeoutSec -QueueSec ([int]$spec.timeouts.queueWaitSec) -ClaimedExtraSec ([int]$spec.timeouts.extraClaimedWaitSec)
     Write-NotAfterVerdict $run
     $receipt.evidence.umRunOutcome = $run.umOutcome
@@ -827,7 +858,7 @@ $token = Get-DvResultToken $stdout
 $artifactsShare = $null
 if ($stdout -match 'ARTIFACTS=(?<p>\S+)') { $artifactsShare = ConvertTo-ShareSidePath $Matches['p'] }
 $summary = $null; $manifest = $null
-$resultJson = $null; $runLogText = $null; $runLogSha = $null
+$resultJson = $null; $runLogText = $null; $runLogSha = $null; $script:lj92Reading = $null
 $evidenceDir = Join-Path $evidenceBase $receipt.receiptId
 # --- EXPORT-VENUE-LEG-1: an export leg is decided HERE, before any playback evidence gate. The job published only summary.json, batch.log, the stage profile
 # (export-profile.json) or stage-timing log, and output-manifest.json (the exported footage stayed on the venue and was deleted there). Each is copied into
@@ -982,6 +1013,10 @@ $display = Get-DvDisplayEvidence -Spec $spec -LogText $runLogText
 $receipt.display = $display
 # LOOK-FULLSCREEN-PARITY-1: the look label the app showed (fullscreen corner or windowed status bar), from its own gui_smoke.look_label line. Informational.
 $receipt.lookLabel = Get-DvLookLabelEvidence -LogText $runLogText
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A4): the host-speed reading is taken HERE, with the other run-log readers and before the receipt write, never after it
+# (Complete-Receipt only prints it). It reuses the measured session the playback evidence above already derived from the same log text (no second summary parse); no playback
+# evidence is no session, so no reading.
+$script:lj92Reading = Get-DvLj92PrefetchAvg -LogText $runLogText -Session $(if ($null -ne $playback) { [string]$playback.summarySession } else { '' })
 $smokeRefusalReason = $(if ($null -ne $summary -and $summary.PSObject.Properties['smokeRefusalReason']) { [string]$summary.smokeRefusalReason } else { '' })
 $resolved = Resolve-DvJobOutcome -ResultToken $token -ExitCode $exitCode -SmokeRefusalReason $smokeRefusalReason
 # A consumer of an evidence launcher ACTS on its exit code (master's consumer scan pins this statement): a job that prints a

@@ -154,6 +154,20 @@
 #      with no heat feed therefore tags every leg it runs with the gate on; such a venue's spec turns the gate off (-ThermalWaitCapSec 0) with a recorded reason. Each RAN row the gate judged carries startHeatGate (ADMITTED | ADMITTED_AFTER_WAIT | CAP_HIT_WARM |
 #      CAP_HIT_UNKNOWN), startHeatVerdict, startHeatMeanC, startHeatThrottled, startHeatMaxMeanC, startHeatMaxThrottledRows and startHeatWaitSec, and the log one START_HEAT_GATE line.
 #      -ThermalWaitCapSec 0 turns the gate off, this ceiling included. The wait costs bench time: cooling to 66 C inside the cap is UNMEASURED (see the card). The first bench proof is PLAYBACK-CPU-OMP-ABOVE-16-SWEEP-2.
+#  12. HOST-SPEED COVARIATE (BENCH-HOSTSLOW-LJ92-COVARIATE-1; VenueChain.psm1 Get-VenueHostSpeedTag, the rule is in that module). The quiet and heat gates passed leg 87b7612e while the host
+#      ran every CPU stage 1.4-1.7x slow, so its fps drop read as a regression. Each RAN row now carries hostSpeed (NORMAL | HOSTSLOW_PROVISIONAL | UNKNOWN | NOT_APPLICABLE), hostSpeedReason,
+#      lj92PrefetchMs (the leg's raw_prefetch_worker_lj92_ms_avg: the leg child reads it from the run log its receipt binds and prints DVE_LJ92_PREFETCH_MS on STDOUT; no file is read here),
+#      hostSpeedRefMedianMs, hostSpeedRefN, hostSpeedRatio and hostSpeedFactor; the LEG line (no extra log write) ends hostSpeed=<tag> lj92Ms=<v|UNKNOWN> hostSpeedRefMedianMs=<v|NA>
+#      hostSpeedRefN=<n>. The cell is the PLANNED identity (venue, the judged spec's legId and the sha256 of its bytes, Get-LegRunBackend, source commit, build manifest); the reference is this
+#      run's earlier COUNTED, untagged PASS/FAIL legs of it; a cell's first leg, a leg that is no PASS/FAIL, and one whose child printed zero or several values are UNKNOWN.
+#      The tag is a provisional MARKER for readers (goal watch, regression guard, lever-line stop rule): it never changes class, counted, outcome or exit code, and never drops a leg.
+#      r2: the child's line is `DVE_LJ92_PREFETCH_MS=<avg> max=<ms> decodes=<n> decoders=<D>`, and each reading is the interval lj92PrefetchLowMs..lj92PrefetchHighMs that holds the measured
+#      Play's own mean whatever the (at most D) decodes straddling the session reset took (VenueChain.psm1 Get-VenueLj92StraddleBounds); a leg whose interval straddles the limit is UNKNOWN.
+#      r3 (adversary-2a050564.json A1): the four numbers do NOT bound the decodes charged at the Play window's edges (the end tail before the stats snapshot, the opening edge after the
+#      reset), so no interval from them measures the Play: every reading is UNKNOWN (lj92-play-window-unbounded) until the app logs an in-window decode count; the reading, its interval,
+#      the reference median and the ratio stay on the row as data. (A4) The reading counts only when the child's STDOUT carries exactly one DVE_OUTCOME, PASS or FAIL, equal to $outcome.
+#      r5 (adversary-2ff6327f.json pass9-A3): and only when the printed value is, ordinal-equal, the receipt's lj92Prefetch member, read from the receipt bytes DVE_RECEIPT_SHA256 names in
+#      the same read as the host load (Get-VenueLegHostLoad -WithReceiptLj92); a forged stdout value beside a genuine receipt is UNKNOWN and seeds no reference.
 # It changes nothing on Bachelor: not heavy-slot.py's caps, not its lease file, not the quiet threshold. A batch run needs the lease-batch agent deployed.
 #
 #   pwsh -NoProfile -File tools\profiling\dual-venue\Invoke-VenueLeaseBatch.ps1 -LegSpec a.json,b.json -Backend cpu -RunDir <rd> `
@@ -336,8 +350,12 @@ $script:ExportBudgetPreflightCleanupMs = 1500   # (adversary r11 A6: the one bud
 $script:SpecBudgetSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecShapeSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and of the bytes the preflight's shape check judged, which the budget's read must equal)
 $script:SpecPlannedLegType = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6: spec digest key -> planned leg type judged from the preflight's bytes
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (adversary-e658ad7c.json A1): spec digest key -> the leg's OWN identity of the judged bytes (Get-DvLegSpecSha256: every CRLF folded to LF, lower-case hex),
+# the value Invoke-VenueLeg.ps1 records as subject.legSpecSha256; the host-speed identity and cell use it, never the raw SpecBudgetSha256 (a CRLF spec copy lost its genuine reading)
+$script:SpecLegSha256 = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecUnpaced = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1: spec digest key -> $true when the preflight's bytes carry generatorArgs.unpaced = the JSON boolean true
 $script:SpecFirstBackend = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # (and the first backend those bytes list: the one a leg planned with no backend runs)
+$script:SpecLegId = [Collections.Hashtable]::new([StringComparer]::Ordinal)   # BENCH-HOSTSLOW-LJ92-COVARIATE-1: spec digest key -> the legId those judged bytes carry (the host-speed cell)
 # DV-PLANNED-SPEC-HASH-BIND-R10-DIGEST-KEY-RESIDUE-1 (key r10 B1): the key those two maps are read and written under, resolved ONCE per spelled path (Get-SpecDigestKey), and the offline delay seam's state
 $script:SpecDigestKeyMemo = [Collections.Hashtable]::new([StringComparer]::Ordinal)
 $script:SpecDigestKeyCalls = 0
@@ -1652,6 +1670,7 @@ function Get-ExportBudgetRefusal([string]$Path) {
         return 'SPEC_CHANGED_AFTER_PREFLIGHT', "'$Path' cannot be run: the leg spec changed between the preflight's shape check (sha256 $($script:SpecShapeSha256[$digestKey])) and its export budget read (sha256 $judgedSha); no claim or lease is taken on bytes no single check judged"
     }
     $script:SpecBudgetSha256[$digestKey] = $judgedSha
+    $script:SpecLegSha256[$digestKey] = ([string](Get-DvLegSpecSha256 $specBytes)).ToLowerInvariant()   # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (A1): the same judged bytes, as the leg names them
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1 r6 (adversary-fa329743.json A3/A4): the planned leg type is judged HERE, from the judged bytes, and recorded; the
     # host-load read after the leg uses the record and never reopens the spec (no unbounded read at classification, no later file change can grant or revoke)
     $script:SpecPlannedLegType[$digestKey] = Get-VenuePlannedLegType -SpecText ([Text.Encoding]::UTF8.GetString($specBytes).TrimStart([char]0xFEFF))
@@ -1666,6 +1685,9 @@ function Get-ExportBudgetRefusal([string]$Path) {
     # adversary-9bed3018.json A2: a spec whose backends list is empty passed the shape check; indexing [0] of it threw an unhandled 'Index was outside the bounds of the array.' where the scalar call
     # used to get its typed refusal (BAD_BACKEND / the generator's). No first backend is '' (a leg with no known backend is not an unpaced CPU leg), never an exception.
     $script:SpecFirstBackend[$digestKey] = $(if (@($specBackends).Count -gt 0) { [string]@($specBackends)[0] } else { '' })
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the legId of THESE judged bytes, the host-speed cell's name (a legId that is no plain string is none: such a leg's tag is UNKNOWN, never another cell's)
+    $specLegId = Get-DvProp $spec 'legId'
+    $script:SpecLegId[$digestKey] = $(if ($specLegId -is [string] -and $specLegId -cmatch '\A[A-Za-z0-9][A-Za-z0-9._-]{0,120}\z') { $specLegId } else { '' })
     if ([string](Get-DvProp $spec 'legType') -cne 'export') { return '', '' }
     $export = Get-DvProp $spec 'export'
     $clipId = [string](Get-DvProp $spec 'clipId'); $format = [string](Get-DvProp $export 'format'); $frames = Get-DvProp $export 'maxFrames'
@@ -2303,7 +2325,8 @@ $legForeign = @{}
 # item 10: leg name -> its thermal gate state (first heat read, first hot reading in this batch, the wait, skips so far)
 $legThermal = @{}
 # item 11: is this leg an UNPACED CPU leg? Its backend as planned, and the preflight's judged spec bytes (never a second read here); a leg the preflight did not record is not unpaced
-function Test-LegUnpacedCpu($Leg) {
+function Get-LegRunBackend($Leg) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the one rule for the backend a leg RUNS, shared by the unpaced-CPU gate (Test-LegUnpacedCpu) and the host-speed tag (item 12)
     $k = Get-SpecDigestKey ([string]$Leg.spec)
     # the backend the leg RUNS: the planned one, else (a scalar call with no -Backend) the first its spec lists, as Invoke-VenueLeg resolves it
     $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
@@ -2311,7 +2334,16 @@ function Test-LegUnpacedCpu($Leg) {
     # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
     $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
     if ($null -ne $beCanon) { $be = [string]$beCanon }
-    Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
+    $be
+}
+function Get-SpecLegId($Leg) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1: the legId of the spec bytes the preflight judged (never a second read); '' when it recorded none
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    $(if ($script:SpecLegId.ContainsKey($k)) { [string]$script:SpecLegId[$k] } else { '' })
+}
+function Test-LegUnpacedCpu($Leg) {
+    $k = Get-SpecDigestKey ([string]$Leg.spec)
+    Test-VenueUnpacedCpuLeg -Backend (Get-LegRunBackend $Leg) -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
 # r4: whole seconds since the leg's first hot reading in this batch, on the monotonic clock, read NOW (so a site that logs or sleeps reads it again afterwards)
 function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
@@ -2319,6 +2351,13 @@ function Get-ThermalElapsedSec($Th, [switch]$Ceiling) {
     Get-VenueThermalElapsedSec -FirstHotTimestamp $Th.firstHotTs -NowTimestamp ([Diagnostics.Stopwatch]::GetTimestamp()) -Ceiling:$Ceiling
 }
 $results =[System.Collections.Generic.List[object]]::new()
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 (header item 12): the host-speed readings of this run's COUNTED legs that were not themselves tagged HOSTSLOW_PROVISIONAL, the reference pool of each later leg of the same cell
+$hostSpeedPool = [System.Collections.Generic.List[object]]::new()
+# r5 fix 1 (adversary-a88bc688.json A1 class): the receipts (their published sha256) that already supplied a reading in this run; a receipt supplies one at most
+$hostSpeedReceiptShas = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+# r6 (adversary-e658ad7c.json A2 class): and the job ids (as the leg printed them) that already supplied one; a job supplies one at most
+# r7 (adversary-acdca376.json A2): compared ignoring letter case, as the venue share resolves <jobId>.result.json (a Windows file name), so `dve-x` and `DVE-x` are one job
+$hostSpeedJobIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $batches = [System.Collections.Generic.List[object]]::new()
 $exitCode = 0
 $stopReason = $null
@@ -3252,7 +3291,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $receiptSha = $(if ($rs) { $rs.Substring('DVE_RECEIPT_SHA256='.Length) } else { '' })
                 $dl = $legLines | Where-Object { $_ -match '^DVE_DETAIL=' } | Select-Object -Last 1
                 $detail = $(if ($dl) { ($dl -replace '^DVE_DETAIL=', '').Trim() } else { '' })
-                $legJobId = @(Get-VenueRemoteJobIds -Text $text | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
+                # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r7 (adversary-117c2e92.json A2): the job id from the child's STDOUT alone (the stream Invoke-VenueLeg prints DVE_JOB_ID on, and the one the
+                # receipt path and sha256 above come from), never the merged text, where a stderr line printed after stdout named an earlier job and bound its receipt's reading. Every
+                # use below (the cancel, the result read, the withdraw, the row and the lj92 identity) reads this one value
+                $legJobId = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -and $_ -cnotmatch '-health$' }) | Select-Object -Last 1
                 if ($lp.timedOut) {
                     # Still running at the lease's end: killed with its tree. Never counted and never re-run (a leg that outlives a whole lease is not retried lease
                     # after lease). Its agent job is asked to cancel too, in case the agent's own bound has not stopped it yet. The batch ends: its lease is over.
@@ -3343,7 +3385,27 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $plannedType = $(if ($script:SpecPlannedLegType.ContainsKey($plannedTypeKey)) { [string]$script:SpecPlannedLegType[$plannedTypeKey] } else { 'unknown' })
                 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): read only from the receipt bytes the child wrote (a receipt and result.json swapped in together read unknown)
                 # (adversary-7efea617.json A4: each file read is bounded by 20 s or what is left before -DeadlineUtc, whichever is less; under 1 s left it is not started and the standing is unknown, uncounted)
-                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
+                # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): the same verified receipt bytes also give the lj92 value the leg bound (receiptLj92, item 12 below)
+                # r5 fix 1 (adversary-a88bc688.json A1): only when that receipt was written for THIS leg's planned identity (the cell's own parts: legId, the judged spec bytes' sha256, the
+                # build manifest, the backend it runs, the venue), so another leg's genuine receipt replayed with its own line binds nothing here. The identity is formed here, before the
+                # read, and item 12 forms the cell from the same values
+                $hsBackend = Get-LegRunBackend $leg
+                $hsLegId = Get-SpecLegId $leg
+                $hsSpecKey = Get-SpecDigestKey ([string]$leg.spec)
+                # r6 (adversary-e658ad7c.json A1): the leg's own LF-normalized digest of the judged bytes (SpecLegSha256), the one its receipt records, never the raw one (a CRLF copy read nothing)
+                $hsSpecSha = $(if ($script:SpecLegSha256.ContainsKey($hsSpecKey)) { [string]$script:SpecLegSha256[$hsSpecKey] } else { '' })
+                # r6 (adversary-e658ad7c.json A2): and the job id THIS invocation printed, only when it carries this batch's lease token (the leg names its job ...-lb<token>), so a genuine
+                # same-cell receipt of an earlier invocation (another batch run, another job) binds no value here
+                # r7 (adversary-acdca376.json A1): and only when stdout names exactly ONE playback job (every non-health DVE_JOB_ID, an unusable id included): a second id after the
+                # leg's own (an earlier job's) makes the job ambiguous, so no job binds a reading, never the last one printed
+                $hsStdoutJobs = @(Get-VenueRemoteJobIds -Text ([string]$lp.stdout) | Where-Object { $_ -cnotmatch '-health$' })
+                $hsJobId = $(if ($hsStdoutJobs.Count -eq 1 -and $legJobId -is [string] -and $token -and [string]::Equals([string]$hsStdoutJobs[0], $legJobId, [StringComparison]::Ordinal) -and $legJobId.EndsWith("-lb$token", [StringComparison]::Ordinal)) { [string]$legJobId } else { '' })
+                # r7 (adversary-acdca376.json A3): and the ONE outcome the leg printed on stdout (exactly one canonical DVE_OUTCOME line, '' otherwise), which the receipt's own outcome
+                # must equal: a FAIL receipt behind a printed PASS binds nothing
+                $hsSubjOutcomes = @(Get-VenueStdoutClaimLines -Lines @(([string]$lp.stdout) -split '\r\n|\r|\n') -Key 'DVE_OUTCOME')
+                $hsSubjOutcome = $(if ($hsSubjOutcomes.Count -eq 1 -and [string]$hsSubjOutcomes[0] -cmatch '^DVE_OUTCOME=(?<o>\S+)$') { $Matches['o'] } else { '' })
+                $hsSubject = @{ legId = $hsLegId; legSpecSha256 = $hsSpecSha; buildManifestSha256 = [string]$leg.buildManifestSha256; backend = $hsBackend; venue = [string]$Venue; jobId = $hsJobId; outcome = $hsSubjOutcome }
+                $hl = Get-VenueLegHostLoad -ReceiptPath $receipt -PlannedLegType $plannedType -ExpectReceiptSha256 $receiptSha -WithReceiptLj92 -ReceiptLj92Subject $hsSubject -ReadTimeoutSec 20.0 -CallDeadlineUtc $deadline
                 # R2-RESIDUE-1 r2 (adversary-f1221390.json A2): a standing this caller sees after its own -DeadlineUtc is never acted on, whatever the reader returned (the caller can be suspended after the reader's last check)
                 # R2-NARROW-1 r7 (sol r7 A3): the guard is VenueChain.psm1's one Limit-VenueHostLoadToDeadline (the baseline applies the same one)
                 $hl = Limit-VenueHostLoadToDeadline -Standing $hl -DeadlineUtc $deadline
@@ -3369,12 +3431,81 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $row['startHeatMaxMeanC'] = $StartMaxMeanC; $row['startHeatMaxThrottledRows'] = $StartMaxThrottledRows; $row['startHeatWaitSec'] = $th.startGate.waitSec
                 }
                 $row['heatAtGrant'] = $(if ($null -ne $ja -and $ja.PSObject.Properties['heat'] -and $ja.heat) { [string]$ja.heat } else { 'unknown' })
+                # item 12 (BENCH-HOSTSLOW-LJ92-COVARIATE-1): the host-speed covariate, a MARKER only (class, counted and outcome above are final and unchanged by it)
+                # r1 fix (adversary-ae54ac49.json A1/A2/A5/A6/A7/A9): no file is read here. The value is the one the leg child printed on STDOUT (DVE_LJ92_PREFETCH_MS, from the run log bytes its
+                # receipt binds), and the cell is this batch's PLANNED identity of the leg (venue, the judged spec's legId, the backend it runs, its source commit and build manifest)
+                # r1 fix 2 (adversary-8d8a7762.json A4): the cell carries the sha256 of the judged spec BYTES too, so two specs that share a legId but not a workload (another display mode,
+                # another rawPrefetchDecoders) are two cells; no recorded sha is no cell (UNKNOWN)
+                # ($hsBackend, $hsLegId and $hsSpecSha are the planned identity formed before the host-load read above, r5 fix 1)
+                $hsCell =$(if ($hsLegId -and $hsSpecSha) { '{0}|{1}|{2}|{3}|{4}|{5}' -f $Venue, $hsLegId, $hsSpecSha, $hsBackend, ([string]$leg.sourceCommit).ToLowerInvariant(), ([string]$leg.buildManifestSha256).ToLowerInvariant() } else { '' })
+                # r1 fix 2 (adversary-8d8a7762.json advisory A7): exactly ONE such line, or the reading is ambiguous (UNKNOWN), never last-wins; (A1 sibling) and only a PASS or FAIL leg is a measurement
+                # r3 (adversary-2a050564.json A2 class, the batch sibling): every stdout line that names the key in ANY spelling (any case, blanks before it or around `=`) is a claim, so a
+                # second claim in another spelling is ambiguous too; the one claim is read only in the canonical spelling
+                # r3 pass 6 (adversary-d1fb1bf8.json A4): the child's stdout is split on CRLF, a bare CR or LF (the run-log rule, DualVenueRunner.psm1 $script:DvLogLineBreak), never on LF
+                # alone, so `notice<CR>DVE_OUTCOME=INVALID` or `notice<CR>dve_lj92_prefetch_ms=...` is a line of its own and a claim like any other
+                $hsStdoutLines = @(([string]$lp.stdout) -split '\r\n|\r|\n')
+                # (r3 pass 7, adversary-ba570653.json A5: a bare marker with no `=` is a claim too)
+                # r4 (adversary-7474d496.json A3): the claim's name boundary is an ASCII name character matched case-sensitively and culture-free (VenueChain.psm1 Get-VenueStdoutClaimLines),
+                # never `-match '(?![A-Za-z0-9_])'`, which folds U+212A into [A-Za-z] and hid a `DVE_LJ92_PREFETCH_MS<U+212A>=` second claim
+                $hsLines = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_LJ92_PREFETCH_MS')
+                $hsLine = $(if ($hsLines.Count -eq 1 -and [string]$hsLines[0] -cmatch '^DVE_LJ92_PREFETCH_MS=') { [string]$hsLines[0] } else { $null })
+                $hsMs = $null; $hsLow = $null; $hsHigh = $null; $hsUnbounded = ''
+                $hsWhy = $(if ($hsLines.Count -gt 1) { 'the leg printed more than one DVE_LJ92_PREFETCH_MS line' } elseif ($hsLines.Count -eq 1) { 'the leg printed its DVE_LJ92_PREFETCH_MS line in a non-canonical spelling' } else { 'the leg printed no DVE_LJ92_PREFETCH_MS line' })
+                if (-not (Test-DvOrdinalIn $outcome @('PASS', 'FAIL'))) { $hsLine = $null; $hsWhy = "outcome $outcome is not a measurement" }
+                # r3 (adversary-2a050564.json A4): the value is read from the child's STDOUT, so the outcome it belongs to is the child's STDOUT outcome too, never the merged-stream selector
+                # above ($outcome, the last DVE_OUTCOME over stdout + stderr, which a stderr line can set): exactly ONE DVE_OUTCOME line on stdout, PASS or FAIL, and the same as $outcome
+                $hsOutcomes = @(Get-VenueStdoutClaimLines -Lines $hsStdoutLines -Key 'DVE_OUTCOME')
+                $hsOutcome = $(if ($hsOutcomes.Count -eq 1 -and [string]$hsOutcomes[0] -cmatch '^DVE_OUTCOME=(?<o>\S+)$') { $Matches['o'] } else { '' })
+                if ($hsLine -and -not ((Test-DvOrdinalIn $hsOutcome @('PASS', 'FAIL')) -and [string]::Equals($hsOutcome, [string]$outcome, [StringComparison]::Ordinal))) {
+                    $hsLine = $null
+                    $hsWhy = $(if ($hsOutcomes.Count -ne 1) { "the leg printed $($hsOutcomes.Count) DVE_OUTCOME lines on stdout: no single stdout outcome is a measurement" }
+                        else { "the leg's stdout outcome $(if ($hsOutcome) { $hsOutcome } else { 'UNREADABLE' }) is not the PASS/FAIL measurement $outcome the merged streams read" })
+                }
+                if ($hsLine) {
+                    # r2 (adversary-66e6f9e7.json A2): the line is `<avg> max=<ms> decodes=<n> decoders=<D>` (the overlap record's four values), and the reading is the straddle INTERVAL
+                    # Get-VenueLj92StraddleBounds derives from them: a decode started before the session reset is in the avg, so the avg alone is never judged
+                    $hsText = $hsLine.Substring('DVE_LJ92_PREFETCH_MS='.Length)
+                    # r5 (adversary-2ff6327f.json pass9-A3): a value is read only when it is, ordinal-equal, the lj92Prefetch member of the receipt bytes DVE_RECEIPT_SHA256 names (read once
+                    # above, with the host load, after Limit-VenueHostLoadToDeadline): a -LegScript forwarding a genuine receipt with another stdout value, a receipt binding no plain string, or a
+                    # standing past the end is no reading and seeds no reference
+                    # r5 fix 1 (adversary-a88bc688.json A1 class): and one receipt supplies at most one reading per run, so a counted leg's receipt replayed by a later leg of the same cell is
+                    # never the same measurement pooled twice (the receipt's sha256, as the leg published it, in any letter case)
+                    $hsBound = $(if ($null -ne $hl -and $hl.PSObject.Properties['receiptLj92'] -and $hl.receiptLj92 -is [string]) { [string]$hl.receiptLj92 } else { $null })
+                    if ($null -eq $hsBound -or -not [string]::Equals($hsBound, $hsText, [StringComparison]::Ordinal)) {
+                        $hsLine = $null
+                        $hsWhy = $(if ($null -eq $hsBound) { "the leg's receipt binds no lj92Prefetch value for this leg's planned identity its DVE_LJ92_PREFETCH_MS line could be checked against" } else { "the leg's DVE_LJ92_PREFETCH_MS line is not the lj92Prefetch value its receipt binds" })
+                    } elseif (-not $hostSpeedReceiptShas.Add(([string]$receiptSha).ToUpperInvariant())) {
+                        $hsLine = $null
+                        $hsWhy = "the leg's receipt already supplied a reading in this run"
+                    } elseif (-not $hostSpeedJobIds.Add($hsJobId)) {
+                        # r6 (A2 class): one job supplies one reading per run, whichever receipt bytes name it
+                        $hsLine = $null
+                        $hsWhy = "the leg's job already supplied a reading in this run"
+                    }
+                }
+                if ($hsLine) {
+                    $hsNum ={ param([string]$s) $x = [decimal]0; if ([decimal]::TryParse($s, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$x)) { $x } else { $null } }
+                    # r4 (adversary-7474d496.json A4): avg and max as the app prints them, exactly three decimals and no leading zero but a lone 0 (QString::arg(x, 0, 'f', 3),
+                    # MainWindow.cpp :38774-38775), the counts as plain unsigned integers: `27.430000001` or `027.430` is a line no leg can print from a real record, no reading
+                    $hsM = [regex]::Match($hsText, '\A(?<avg>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) max=(?<max>(?:0|[1-9][0-9]{0,8})\.[0-9]{3}) decodes=(?<n>0|[1-9][0-9]{0,8}) decoders=(?<d>0|[1-9][0-9]{0,3})\z')
+                    $hsAvg = $(if ($hsM.Success) { & $hsNum $hsM.Groups['avg'].Value })
+                    if ($null -ne $hsAvg -and $hsAvg -gt 0) {
+                        $hsB = Get-VenueLj92StraddleBounds -AvgMs $hsAvg -MaxMs (& $hsNum $hsM.Groups['max'].Value) -Decodes (& $hsNum $hsM.Groups['n'].Value) -Decoders (& $hsNum $hsM.Groups['d'].Value)
+                        # r3 (adversary-2a050564.json A1): the interval bounds the reset straddle only, never the Play window's edges (windowWhy): the tag issues no verdict on it
+                        if ($hsB.why) { $hsWhy = "the leg's lj92 record bounds no clean mean: $($hsB.why)" } else { $hsMs = $hsAvg; $hsLow = $hsB.lowMs; $hsHigh = $hsB.highMs; $hsUnbounded = [string]$hsB.windowWhy; $hsWhy = '' }
+                    }
+                    else { $hsWhy = $(if ($hsText -ceq 'UNKNOWN') { 'the leg read no single positive lj92 avg from its bound run log' } else { 'the leg printed a DVE_LJ92_PREFETCH_MS value that is no plain positive decimal with its max, decodes and decoders' }) }
+                }
+                $hs = Get-VenueHostSpeedTag -Cell $hsCell -Backend $hsBackend -Lj92Ms $hsMs -Lj92Why $hsWhy -Reference @($hostSpeedPool) -Lj92LowMs $hsLow -Lj92HighMs $hsHigh -Lj92Unbounded $hsUnbounded
+                $row['hostSpeed'] = $hs.hostSpeed; $row['hostSpeedReason'] = $hs.reason; $row['lj92PrefetchMs'] = $hs.lj92Ms; $row['lj92PrefetchLowMs'] = $hs.lj92LowMs; $row['lj92PrefetchHighMs'] = $hs.lj92HighMs
+                $row['hostSpeedRefMedianMs'] = $hs.refMedianMs; $row['hostSpeedRefN'] = $hs.refN; $row['hostSpeedRatio'] = $hs.ratio; $row['hostSpeedFactor'] = $hs.factor
+                if ($counted -and $hs.hostSpeed -cne 'HOSTSLOW_PROVISIONAL' -and $null -ne $hs.lj92Ms) { $hostSpeedPool.Add([pscustomobject]@{ cell = $hsCell; lj92Ms = $hs.lj92Ms; lowMs = $hs.lj92LowMs; highMs = $hs.lj92HighMs }) }
                 if ($agentStop) { $row['leaseStop'] = $agentStop }
                 if ($withdraw) { $row['withdraw'] = $withdraw }
                 $b.legs.Add([pscustomobject]$row); Add-Result $leg 'RAN' $row; $pending.RemoveAt(0)
                 Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
                 $b.legsRan++; if ($counted) { $b.legsCounted++ }
-                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' })"
+                LogBest "LEG $($leg.name) RAN batch=$batchNo exit=$legCode outcome=$outcome class=$class counted=$counted quietMean=$(Format-Mean $q.mean) preLoadMean=$(Format-Mean $preLoad) hostLoadState=$($hl.state) hostLoadProvisional=$([bool]$hl.provisional) legSec=$legSec receipt=$receipt $leaseWhy$(if ($legFF) { ' foreignFloor=1' }) hostSpeed=$($hs.hostSpeed) lj92Ms=$(if ($null -ne $hs.lj92Ms) { ([decimal]$hs.lj92Ms).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'UNKNOWN' }) hostSpeedRefMedianMs=$(if ($null -ne $hs.refMedianMs) { ([decimal]$hs.refMedianMs).ToString([Globalization.CultureInfo]::InvariantCulture) } else { 'NA' }) hostSpeedRefN=$($hs.refN)"
                 if ($hlRefusal -and $receipt) { LogBest $hlRefusal }   # r1 (adversary-b0c05520.json A5): whatever the class (a high or unknown pre-load too)
                 if ($leaseClass -ceq 'LEASE_IDLE_ENDED') { $b.endDetail = $leaseWhy; Set-BatchLeaseIdleEnded $b $legIe $leg.name "before leg $($leg.name)'s job was admitted: it ran off the lease, uncounted" 'a leg ran off the lease: uncounted' -AppendDetail; break }
                 if ($leaseClass) { $b.endReason = $leaseClass; $b.endDetail = $leaseWhy; break }

@@ -442,7 +442,13 @@ $leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} LEG {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $leaf, $LeaseBatch, $held)
 $jobId = "dve-$leaf-$Venue-cpu-2026102300000$k$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
-[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobId"); [Console]::Out.Flush()
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r6 (adversary-e658ad7c.json A2 class): FAKE_LEG_REPLAY=2 for a call = it prints the PREVIOUS call's job id as its own too (and then that call's receipt
+# lines, as 1 does), so a receipt bound to the printed job id is replayed for a second invocation that names the same job
+$jobPrinted = $jobId
+if ((Pick $env:FAKE_LEG_REPLAY $k '0') -eq '2') { $jobPrinted = [string](Get-Content -LiteralPath (Join-Path $share 'fake-leg-lj92-last.json') -Raw | ConvertFrom-Json).job }
+[Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobPrinted"); [Console]::Out.Flush()
+# r7 pass 2 (adversary-acdca376.json A1): FAKE_LEG_STDOUT_JOB per call = 1 then prints the PREVIOUS call's job id as a second DVE_JOB_ID line on STDOUT, after its own
+if ((Pick $env:FAKE_LEG_STDOUT_JOB $k '0') -eq '1') { [Console]::Out.WriteLine('DVE_JOB_ID=' + [string](Get-Content -LiteralPath (Join-Path $share 'fake-leg-lj92-last.json') -Raw | ConvertFrom-Json).job); [Console]::Out.Flush() }
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
 if ($legMode -eq 'exit3') { exit 3 }
@@ -506,7 +512,34 @@ $id = [guid]::NewGuid().ToString()
 $rroot = $(if ($ReceiptRoot) { $ReceiptRoot } else { Join-Path $env:FAKE_LEG_ROOT 'receipts' })
 $rdir = Join-Path $rroot "CARD-1\$leaf\$Venue"
 New-Item -ItemType Directory -Force -Path $rdir | Out-Null
-$rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value '{}'
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): like the real leg, the receipt binds the DVE_LJ92_PREFETCH_MS value it prints, as the member lj92Prefetch (the
+# text after `=` of FAKE_LEG_LJ92's own line, whatever prefix it carries). FAKE_LEG_LJ92_RECEIPT per call = what the receipt binds instead: 'same' (default), 'absent' (no member),
+# 'json:<v>' (the raw JSON value <v>: a number, null, an array) or any other text (that value's whole line text, as FAKE_LEG_LJ92 prints a plain number)
+$ljRcV = [string](Pick $env:FAKE_LEG_LJ92 $k '') -replace '\A(stderr|dup|lcdup|cr|bare):', ''
+$ljRcMode = Pick $env:FAKE_LEG_LJ92_RECEIPT $k 'same'
+$ljRcText = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "$v max=60.000 decodes=1000 decoders=4" } else { $v } }
+$ljRcMember = $(if ($ljRcMode -ceq 'absent' -or ($ljRcMode -ceq 'same' -and -not $ljRcV)) { '' } elseif ($ljRcMode -clike 'json:*') { '"lj92Prefetch":' + $ljRcMode.Substring(5) }
+    elseif ($ljRcMode -ceq 'same') { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcV)) } else { '"lj92Prefetch":' + (ConvertTo-Json -Compress -InputObject (& $ljRcText $ljRcMode)) })
+# r5 fix 1 (adversary-a88bc688.json A1): and, like the real leg's receipt, the identity it was written for: legId, subject (the spec bytes' sha256, the build manifest, the backend it
+# ran) and the declared venue. Only beside an lj92 member, so a receipt of a leg that prints no lj92 line stays byte-identical
+if ($ljRcMember) {
+    $ljSpec = Get-Content -LiteralPath $LegSpec -Raw | ConvertFrom-Json
+    $ljBackend = $(if ($Backend) { $Backend } else { [string]@($ljSpec.backends)[0] })
+    # (and its receiptId, the file name, as every real receipt carries one: two legs' receipts are never the same bytes)
+    # r6 (adversary-e658ad7c.json A1): the spec digest is the real leg's (Get-DvLegSpecSha256: the bytes with every CRLF folded to LF), never the raw file's; A2: and the job id this call ran
+    $ljSpecLf = [Text.Encoding]::Latin1.GetBytes([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($LegSpec)).Replace("`r`n", "`n"))
+    $ljRcMember += ',"jobId":' + (ConvertTo-Json -Compress -InputObject ([string]$jobId))
+    # r7 (adversary-117c2e92.json A4): like the real leg's, the receipt's own outcome: the one this call prints (FAKE_LEG_OUTCOMES, UNRESOLVED for 'unresolved'); FAKE_LEG_RECEIPT_OUTCOME
+    # per call = 'same' (default), 'absent' (no member) or 'json:<v>' (the raw JSON value <v>), so a receipt can disagree with the printed outcome
+    $rcOutMode = Pick $env:FAKE_LEG_RECEIPT_OUTCOME $k 'same'
+    $rcOutPrinted = $(if ($legMode -eq 'unresolved') { 'UNRESOLVED' } else { Pick $env:FAKE_LEG_OUTCOMES $k 'PASS' })
+    if ($rcOutMode -ceq 'same') { $ljRcMember += ',"outcome":' + (ConvertTo-Json -Compress -InputObject ([string]$rcOutPrinted)) }
+    elseif ($rcOutMode -clike 'json:*') { $ljRcMember += ',"outcome":' + $rcOutMode.Substring(5) }
+    $ljRcMember += ',"receiptId":"' + $id + '","legId":' + (ConvertTo-Json -Compress -InputObject ([string]$ljSpec.legId)) + ',"subject":{"legSpecSha256":"' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($ljSpecLf)).ToLowerInvariant() +
+        '","buildManifestSha256":' + (ConvertTo-Json -Compress -InputObject ([string]$BuildManifestSha256)) + ',"backend":' + (ConvertTo-Json -Compress -InputObject $ljBackend) + '},"venue":{"declared":' +
+        (ConvertTo-Json -Compress -InputObject ([string]$Venue)) + '}'
+}
+$rp = Join-Path $rdir "$id.json"; Set-Content -LiteralPath $rp -Value ('{' + $ljRcMember + '}')
 $edir = Join-Path (Join-Path (Split-Path -Parent $rroot) 'evidence') $id; New-Item -ItemType Directory -Force -Path $edir | Out-Null
 $pre = Pick $env:FAKE_LEG_PRELOADS $k '5'
 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: FAKE_LEG_SUMMARY_FILES per call ('|'-separated paths) = a whole summary.json to publish verbatim instead (a real job's summary, e.g. a
@@ -528,14 +561,38 @@ if ($hlMode -ne 'none') {
     $resPath = Join-Path $edir 'result.json'
     Set-Content -LiteralPath $resPath -Value ('{"schema":"mlvapp-gui-smoke-result.v2"' + $(if ($hlBlock) { ',"hostLoad":' + $hlBlock }) + '}')
     # like the real leg, the receipt binds the smoke result it was written from (evidence.resultJsonSha256; adversary-b0c05520.json A1)
-    Set-Content -LiteralPath $rp -Value ('{"evidence":{"resultJsonSha256":"' + (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() + '"}}')
+    Set-Content -LiteralPath $rp -Value ('{' + $(if ($ljRcMember) { $ljRcMember + ',' }) + '"evidence":{"resultJsonSha256":"' + (Get-FileHash -LiteralPath $resPath -Algorithm SHA256).Hash.ToLowerInvariant() + '"}}')
 }
 if ($hlMode -eq 'expshape') { Set-Content -LiteralPath $rp -Value ('{"schema":"mlv-app/dual-venue-receipt/v1","scale":null,"display":null,"evidence":{},"export":{"format":"prores","receiptSha256":"' + ('0' * 64) + '","verdict":null}}') }
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1: FAKE_LEG_LJ92 per call = the value the leg prints as DVE_LJ92_PREFETCH_MS on STDOUT (what the real leg reads from its bound run log; 'stderr:<v>' prints it on
+# STDERR instead, which the batch must ignore); absent prints no such line
+$lj = Pick $env:FAKE_LEG_LJ92 $k ''
+# r5 fix 1 (adversary-a88bc688.json A1, its input): FAKE_LEG_REPLAY per call = 1 prints the PREVIOUS call's DVE_RECEIPT_PATH, DVE_RECEIPT_SHA256 and DVE_LJ92_PREFETCH_MS lines instead of
+# its own (its job id and outcome stay its own; no receipt or evidence byte changes)
+$ljLast = Join-Path $share 'fake-leg-lj92-last.json'
+$replay = (Pick $env:FAKE_LEG_REPLAY $k '0') -in '1', '2'
+if ($replay) { $prev = Get-Content -LiteralPath $ljLast -Raw | ConvertFrom-Json; $lj = [string]$prev.lj }
+# ('dup:<v>' prints 1.000 and then <v>: two lines). r2 (adversary-66e6f9e7.json A2): a plain number <v> prints the real leg's whole line, `<v> max=60.000 decodes=1000 decoders=4`;
+# any other text (a whole line, `UNKNOWN`) is printed as it is
+$ljLine = { param([string]$v) if ($v -cmatch '\A[0-9]+(\.[0-9]+)?\z') { "DVE_LJ92_PREFETCH_MS=$v max=60.000 decodes=1000 decoders=4" } else { "DVE_LJ92_PREFETCH_MS=$v" } }
+# (r3, adversary-2a050564.json A2 class: 'lcdup:<v>' prints <v>'s whole line and then a second claim in lower case, `dve_lj92_prefetch_ms=45.680 ...`)
+if ($lj -like 'stderr:*') { [Console]::Error.WriteLine((& $ljLine $lj.Substring(7))) } elseif ($lj -like 'dup:*') { & $ljLine '1.000'; & $ljLine $lj.Substring(4) }
+elseif ($lj -like 'lcdup:*') { & $ljLine $lj.Substring(6); (& $ljLine '45.680').ToLowerInvariant() }
+# (r3 pass 6, adversary-d1fb1bf8.json A4: 'cr:<v>' prints <v>'s whole line, then `notice<CR>DVE_OUTCOME=INVALID` and `notice<CR>dve_lj92_prefetch_ms=45.680 ...` as two stdout lines)
+elseif ($lj -like 'cr:*') { & $ljLine $lj.Substring(3); "notice`rDVE_OUTCOME=INVALID"; "notice`r" + (& $ljLine '45.680').ToLowerInvariant() }
+# (r3 pass 7, adversary-ba570653.json A5: 'bare:<v>' prints <v>'s whole line, then a bare `DVE_LJ92_PREFETCH_MS` line and a bare `DVE_OUTCOME` line, no `=`)
+elseif ($lj -like 'bare:*') { & $ljLine $lj.Substring(5); 'DVE_LJ92_PREFETCH_MS'; 'DVE_OUTCOME' } elseif ($lj) { & $ljLine $lj }
 # r4 (adversary r4 A1): FAKE_LEG_TAIL_SLEEP = the leg child's own work after its agent job ended (its receipt, its evidence), before it exits
 if ($env:FAKE_LEG_TAIL_SLEEP) { Start-Sleep -Seconds ([int]$env:FAKE_LEG_TAIL_SLEEP) }
 # r6 (adversary-848f6559.json A1): FAKE_LEG_EXIT per call = the child exits with that code AFTER its agent job's result landed (a receipt write denied, Invoke-VenueLeg.ps1:314)
 $legExit = [int](Pick $env:FAKE_LEG_EXIT $k '0'); if ($legExit -ne 0) { exit $legExit }
 "DVE_OUTCOME=$(if ($legMode -eq 'unresolved') { 'UNRESOLVED' } else { Pick $env:FAKE_LEG_OUTCOMES $k 'PASS' })"
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r3 (adversary-2a050564.json A4): FAKE_LEG_STDERR_OUTCOME per call = a second DVE_OUTCOME=<v> line on STDERR, after the stdout one ('none' prints nothing)
+$errOutcome = Pick $env:FAKE_LEG_STDERR_OUTCOME $k 'none'
+if ($errOutcome -cne 'none') { [Console]::Error.WriteLine("DVE_OUTCOME=$errOutcome") }
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r7 (adversary-117c2e92.json A2): FAKE_LEG_STDERR_JOB per call = 1 then writes the PREVIOUS call's job id as a DVE_JOB_ID line on STDERR, after its own on stdout
+if ((Pick $env:FAKE_LEG_STDERR_JOB $k '0') -eq '1') { [Console]::Error.WriteLine('DVE_JOB_ID=' + [string](Get-Content -LiteralPath $ljLast -Raw | ConvertFrom-Json).job) }
+if ($replay) { $rp = [string]$prev.rp } else { [ordered]@{ rp = $rp; lj = $lj; job = $jobId } | ConvertTo-Json -Compress | Set-Content -LiteralPath $ljLast }
 "DVE_RECEIPT_PATH=$rp"
 # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (A5): like the real leg, the sha256 of the receipt bytes it wrote; FAKE_LEG_SWAP_RECEIPT per call = 1 then swaps in a
 # quiet receipt + result.json pair that binds itself (the adversary's input), which the batch must read unknown
@@ -4225,6 +4282,20 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         a, b = self.commit_a, self.commit_b
         return self.write_plan([self.item(self.specs[0], "A", a, "cpu"), self.item(self.specs[1], "A", a, "cpu"),
                                 self.item(self.specs[0], "B", b, "cuda"), self.item(self.specs[1], "B", b, "cuda")])
+
+    def test_hostslow_lj92_r1_adv_a2_another_arms_build_is_never_a_host_speed_reference(self) -> None:
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 (adversary-ae54ac49.json A2): one spec (one legId) on two builds. Arm B's slow reading has no reference in ITS cell (the planned build, never what a
+        # receipt says), so it is UNKNOWN, never HOSTSLOW_PROVISIONAL against arm A; arm A's second leg is judged against arm A's first only
+        a, b = self.commit_a, self.commit_b
+        plan = self.write_plan([self.item(self.specs[0], "A", a), self.item(self.specs[0], "B", b), self.item(self.specs[0], "A", a)])
+        r = self.run_plan(plan, "-ThermalWaitCapSec", "0", FAKE_LEG_LJ92="27.430,45.680,45.680")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        [bt] = self.batches()
+        got = [(l["arm"], l["counted"], l["hostSpeed"], l["hostSpeedRefN"]) for l in bt["legs"]]
+        # (r3, adversary-2a050564.json A1: the batch issues no verdict from the four logged numbers, so arm A's second leg is UNKNOWN too; the pin is the cell: its reference is arm A's
+        # first leg alone, refN 1, never arm B's)
+        self.assertEqual(got, [("A", True, "UNKNOWN", 0), ("B", True, "UNKNOWN", 0), ("A", True, "UNKNOWN", 1)], bt["legs"])
+        self.assertEqual((bt["legs"][1]["hostSpeedRefN"], bt["legs"][1]["hostSpeedRefMedianMs"], bt["legs"][2]["hostSpeedRefMedianMs"]), (0, None, 27.43), bt["legs"])
 
     def test_two_builds_interleaved_in_one_lease_each_row_carrying_its_own_build(self) -> None:
         # RED on 3723b76d: the runner has no -LegPlan (one build per call, so an A/B pair takes a lease per build).
