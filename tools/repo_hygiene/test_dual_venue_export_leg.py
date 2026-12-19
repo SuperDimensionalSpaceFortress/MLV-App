@@ -3476,6 +3476,45 @@ class CdngTotalContainmentTests(unittest.TestCase):
         self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
         self.assertTrue(any("'stray.png' is in paired-seek" in x for x in got["mismatches"]), got)
 
+    def test_r15_the_runner_names_no_engine_session_root_or_type_so_its_splices_stay_provable(self) -> None:
+        """r15 (fast-suites batch 20261218T171950Z on e92e8e99, test_attr3_spliced_body_scan SplicedBodyScanOnRealSourcesTests 4 failed): the r11 pass 5 A5
+        fix read $ExecutionContext.SessionState in Get-DvDirectoryEntries. DualVenueRunner.psm1 is a splice source, and the attr3 scan
+        (attr3_publish_write_scan.ps1 Test-TreeNamesSessionCarrier) reads ANY session root variable or engine type in the file as able to reach every
+        computed member (.$Backend), so its extractor calls became unproven-binding and no spliced body was enumerated. This is the fast pin of that
+        whole-file rule, by the PowerShell parser (a comment naming one is not a reference): no session root variable and no session engine type."""
+        proc, got = run_pwsh_json(
+            "$tokens = $null; $errs = $null\n"
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:DVE_RUNNER, [ref]$tokens, [ref]$errs)\n"
+            "$roots = @('PSCmdlet', 'ExecutionContext', 'Host', 'MyInvocation', 'this')\n"
+            "$typePattern = '(?i)(^|\\.)(runspace|runspacefactory|powershell|SessionState|SessionStateProxy|psvariable|PSVariableIntrinsics|EngineIntrinsics|psmoduleinfo|commandinfo|functioninfo|scriptblock|pshost|PSCmdlet)$'\n"
+            "$hits = @($ast.FindAll({ param($x)\n"
+            "  ($x -is [System.Management.Automation.Language.VariableExpressionAst] -and $roots -icontains ($x.VariablePath.UserPath -replace '^(?i)(global|script|local|private):', '')) -or\n"
+            "  (($x -is [System.Management.Automation.Language.TypeExpressionAst] -or $x -is [System.Management.Automation.Language.TypeConstraintAst]) -and $x.TypeName.FullName -match $typePattern) }, $true) |\n"
+            "  ForEach-Object { '{0}: {1}' -f $_.Extent.StartLineNumber, $_.Extent.Text })\n"
+            "[ordered]@{ parseErrors = @($errs).Count; hits = $hits } | ConvertTo-Json -Compress -Depth 3", DVE_RUNNER=str(DV / "DualVenueRunner.psm1"))
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got["parseErrors"], 0, got)
+        self.assertEqual(got["hits"] or [], [], "DualVenueRunner.psm1 names an engine-session root or type; the attr3 splice scan then proves no extractor call")
+
+    def test_r15_a_listing_from_a_non_filesystem_location_is_unreadable_and_an_absolute_one_still_lists(self) -> None:
+        """r15: Get-DvDirectoryEntries resolves a relative path against PowerShell's FileSystem location (Get-Location, as Test-DvLocalReceiptRoot does), never
+        the engine session. From a location on another provider (Env:) a RELATIVE path names no directory: it is an IOException, the class the receipt guard
+        types EVIDENCE_UNREADABLE, never a provider error or a listing of the process directory. An ABSOLUTE path is listed from any location (control)."""
+        with tempfile.TemporaryDirectory() as d:
+            seek = Path(d) / "seek-rel"
+            seek.mkdir()
+            (seek / "stray.png").write_bytes(b"x")
+            proc, got = run_pwsh_json(
+                "$m = Get-Module DualVenueRunner\n"
+                "Set-Location -LiteralPath $env:DVE_PARENT\n"
+                "Set-Location Env:\n"
+                "$rel = & $m { try { $null = @(Get-DvDirectoryEntries -Path 'seek-rel'); 'listed' } catch { $_.Exception.GetType().FullName } }\n"
+                "$abs = & $m { param($p) @(Get-DvDirectoryEntries -Path $p | ForEach-Object { $_.Name }) } (Join-Path $env:DVE_PARENT 'seek-rel')\n"
+                "[ordered]@{ relative = $rel; absolute = @($abs) } | ConvertTo-Json -Compress -Depth 3", DVE_PARENT=d)
+        self.assertIsNotNone(got, proc.stdout[-3000:] + proc.stderr[-3000:])
+        self.assertEqual(got["relative"], "System.IO.IOException", got)
+        self.assertEqual(got["absolute"], ["stray.png"], got)
+
     def test_r5_each_job_failure_is_its_own_reason_never_one_joined_string(self) -> None:
         """EXPORT-CDNG-TOTAL-CONTAINMENT-2 r5 (class sweep of the blanket filter fix): Get-DvProp returns a list WHOLE, so @(Get-DvProp $Playback 'jobFailures') was one element, the
         list itself, and two job failures became one reason 'a b'. Each failure is its own reason; an empty list adds none."""
