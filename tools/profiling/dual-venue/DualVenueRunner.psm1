@@ -2998,7 +2998,10 @@ function Test-DvPairedSeekLook {
     # resolves, and execution preflight refuses it; the member walk below found no pairedSeek on an array, so it fails closed here (paired).
     if (-not (Test-DvIsLookObject $Look)) { return $true }
     if (@(Get-DvObjectMembersNamed $Look 'pairedSeekFrames').Count -gt 0) { return $true }
-    foreach ($member in @(Get-DvObjectMembersNamed $Look 'pairedSeek')) {
+    $pairedSeekMembers = @(Get-DvObjectMembersNamed $Look 'pairedSeek')
+    # r19 (adversary pass 15 A1): two casings of pairedSeek (a case-sensitive dictionary) are ambiguous whatever their values, as the validator types them
+    if ($pairedSeekMembers.Count -gt 1) { return $true }
+    foreach ($member in $pairedSeekMembers) {
         $paired = $member.Value
         if (($null -ne $paired) -and -not ($paired -is [bool] -and -not $paired)) { return $true }
     }
@@ -3494,7 +3497,12 @@ function Get-DvMatrixRow {
     }
     # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r15 (adversary pass 10 A2): the reader half of the planner's paired-seek refusal, judged on the receipt's own look block
     # r16 (adversary pass 12 A2): every casing of `look` (an -AsHashtable receipt is case-sensitive and can hold two), so a dictionary and an object agree
-    foreach ($lookMember in @(Get-DvObjectMembersNamed $Receipt 'look')) {
+    $receiptLookMembers = @(Get-DvObjectMembersNamed $Receipt 'look')
+    # r19 (adversary pass 15 A1): two casings of look (a case-sensitive dictionary) are ambiguous whatever their values, as the validator types them
+    if ($receiptLookMembers.Count -gt 1) {
+        $row.note = 'the receipt names look in more than one letter case: an ambiguous paired-seek receipt is never a measured speed cell'; return [pscustomobject]$row
+    }
+    foreach ($lookMember in $receiptLookMembers) {
         if (Test-DvPairedSeekLook $lookMember.Value) {
             $row.note = 'a paired-seek still leg (in-pass partner stills grabbed during Play: capture-perturbed fps) is never a measured speed cell'; return [pscustomobject]$row
         }

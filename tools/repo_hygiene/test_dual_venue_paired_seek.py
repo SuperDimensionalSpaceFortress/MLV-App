@@ -2531,6 +2531,55 @@ class GradeCorpusLegSpecTests(unittest.TestCase):
                 self.assertEqual(by[case]["presentedFps"], 24.0, by[case]["note"])
                 self.assertTrue(by[case]["measured"], by[case])
 
+    @requires_windows_pwsh
+    def test_r19_p15_a1_two_casings_of_look_or_paired_seek_in_a_dictionary_receipt_are_never_a_measured_cell(self) -> None:
+        """r19 (adversary pass 15 A1): a ConvertFrom-Json -AsHashtable receipt is case-sensitive, so it can hold `look` and `Look`, or `pairedSeek` and
+        `PairedSeek` in one look. With every value null or false, and no -ReceiptText, Get-DvMatrixRow found no paired block and counted the rate, while the
+        validator types the same receipt PAIRED_SEEK_MEMBER_AMBIGUOUS. Two casings of either member are ambiguous in the matrix reader too (and in
+        Test-DvPairedSeekLook, its sibling), whatever their values. Control: one casing of each, null or false, still counts."""
+        import hashlib as _hashlib
+        from tools.repo_hygiene.test_dual_venue_evidence import run_pwsh_json
+        with tempfile.TemporaryDirectory(prefix="dve-paired-p15-a1-") as tmp:
+            ev = Path(tmp) / "ev"
+            (ev / "logs").mkdir(parents=True)
+            log = "playback_smoke.summary session=1 presented_fps=24.00 avg_render_work_ms=28.5\n"
+            (ev / "logs" / "smoke-run.log").write_text(log, encoding="utf-8", newline="")
+            sha = _hashlib.sha256(log.encode("utf-8")).hexdigest()
+            head = json.dumps({"outcome": "PASS", "receiptId": "r", "evidence": {"localEvidenceDir": str(ev), "logSha256": sha}})[:-1]
+            rows = {"two-look-casings": head + ', "look": {"pairedSeek": null}, "Look": {"pairedSeek": false}}',
+                    "two-paired-casings-false-null": head + ', "look": {"pairedSeek": false, "PairedSeek": null}}',
+                    "two-paired-casings-null-null": head + ', "look": {"pairedSeek": null, "PAIREDSEEK": null}}',
+                    "control-null": head + ', "look": {"pairedSeek": null}}',
+                    "control-false-recased": head + ', "Look": {"PairedSeek": false}}'}
+            cases_path = Path(tmp) / "p15a1.json"
+            cases_path.write_text(json.dumps(rows), encoding="utf-8")
+            proc, got = run_pwsh_json(
+                "$all = Get-Content -Raw -LiteralPath $env:DVE_P15 | ConvertFrom-Json -AsHashtable\n"
+                "$entry = [pscustomobject]@{ seq = 1; repeat = 1; cellId = 'cpu-fullscreen-s2'; backend = 'cpu'; displayMode = 'fullscreen'; scaleFactor = 2; legId = 'm16-1243-speed' }\n"
+                "$hl = [pscustomobject]@{ state = 'quiet'; provisional = $false; collected = $true }\n"
+                "$rows = foreach ($k in $all.Keys) { $t = [string]$all[$k]; $rc = $t | ConvertFrom-Json -AsHashtable\n"
+                "  $row = Get-DvMatrixRow -PlanEntry $entry -Receipt $rc -HostLoad $hl\n"
+                "  $looks = @($rc.Keys | Where-Object { $_ -ieq 'look' })\n"
+                "  $pred = @($looks | ForEach-Object { & (Get-Module DualVenueRunner) { param($l) Test-DvPairedSeekLook $l } $rc[$_] })\n"
+                "  [ordered]@{ case = $k; presentedFps = $row.presentedFps; measured = (Test-DvMatrixRowMeasured -Row $row); note = [string]$row.note; paired = @($pred) } }\n"
+                "[ordered]@{ rows = @($rows) } | ConvertTo-Json -Compress -Depth 4",
+                DVE_P15=str(cases_path))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        by = {r["case"]: r for r in got["rows"]}
+        self.assertEqual(sorted(by), sorted(rows))
+        for case in ("two-look-casings", "two-paired-casings-false-null", "two-paired-casings-null-null"):
+            with self.subTest(case=case):
+                self.assertIsNone(by[case]["presentedFps"], f"{case}: two casings of a paired-seek member never supply a matrix rate ({by[case]['note']})")
+                self.assertFalse(by[case]["measured"], by[case])
+                self.assertIn("paired-seek", by[case]["note"], by[case])
+        for case in ("two-paired-casings-false-null", "two-paired-casings-null-null"):
+            self.assertEqual(by[case]["paired"], [True], f"{case}: Test-DvPairedSeekLook fails closed on two pairedSeek casings")
+        for case in ("control-null", "control-false-recased"):
+            with self.subTest(control=case):
+                self.assertEqual(by[case]["presentedFps"], 24.0, by[case]["note"])
+                self.assertTrue(by[case]["measured"], by[case])
+                self.assertEqual(by[case]["paired"], [False], by[case])
+
     def test_r6_a2_the_scale_in_every_q1_look_spec_name_is_the_scale_the_spec_asks_for(self) -> None:
         """Adversary A2 (pass 5): the copy tests derive each spec from another file on disk, so scaleFactor 4 set in every file of a chain stayed green while
         the corpus (and the paired and same-frame arms) asked the app for scale 4. Every m16-1243-q1-cpu-look-*-s<N> spec -- source, paired, same-frame -- and
