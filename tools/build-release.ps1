@@ -186,7 +186,7 @@ public static class MLVBuildReleaseFinalPath {
         int waitMs = Math.Max(1, timeoutMs);
         DateTime deadlineUtc = DateTime.UtcNow.AddMilliseconds(waitMs);
         if (DateTime.UtcNow >= deadlineUtc) { timedOut = true; return null; }
-        int cancelFlag = 0;
+        int state = 0; // 0=running, 1=worker_committed, 2=caller_timed_out
         T result = null;
         Exception error = null;
         IntPtr threadHandle = IntPtr.Zero;
@@ -199,14 +199,14 @@ public static class MLVBuildReleaseFinalPath {
                 DuplicateHandle(proc, GetCurrentThread(), proc, out dup, 0, false, 2);
                 threadHandle = dup;
                 handleReady.Set();
-                Func<bool> expired = () => System.Threading.Volatile.Read(ref cancelFlag) != 0 || DateTime.UtcNow >= deadlineUtc;
+                Func<bool> expired = () => System.Threading.Volatile.Read(ref state) != 0 || DateTime.UtcNow >= deadlineUtc;
                 if (!expired()) {
                     T r = work(expired);
-                    if (System.Threading.Volatile.Read(ref cancelFlag) != 0) {
+                    result = r;
+                    if (System.Threading.Interlocked.CompareExchange(ref state, 1, 0) != 0) {
+                        result = null;
                         var disp = r as IDisposable;
                         if (disp != null) { try { disp.Dispose(); } catch {} }
-                    } else {
-                        result = r;
                     }
                 }
             } catch (Exception ex) {
@@ -219,13 +219,15 @@ public static class MLVBuildReleaseFinalPath {
         th.IsBackground = true;
         th.Start();
         if (!done.Wait(waitMs)) {
-            System.Threading.Interlocked.Exchange(ref cancelFlag, 1);
-            timedOut = true;
-            IntPtr h = threadHandle;
-            if (h != IntPtr.Zero) {
-                try { CancelSynchronousIo(h); } catch {}
+            if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
+                timedOut = true;
+                IntPtr h = threadHandle;
+                if (h != IntPtr.Zero) {
+                    try { CancelSynchronousIo(h); } catch {}
+                }
+                return null;
             }
-            return null;
+            done.Wait();
         }
         if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         return result;
