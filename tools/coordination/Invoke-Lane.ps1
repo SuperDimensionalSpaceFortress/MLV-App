@@ -3032,7 +3032,7 @@ $enc=[Text.UTF8Encoding]::new($false)
 } elseif ($cfg.engine -eq 'agy') {
     $psi.FileName = $launchFile
     foreach ($a in $launchArgv) { [void]$psi.ArgumentList.Add($a) }
-    $proc = [Diagnostics.Process]::Start($psi)
+    $proc = [System.Diagnostics.Process]::Start($psi)
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
