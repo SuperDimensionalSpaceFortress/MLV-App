@@ -2249,3 +2249,17 @@ Add-Content "$PSScriptRoot/calls" $Id
                  mock.patch.object(gate, 'verify_export', return_value={'ok': True}):
                 self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=True),
                                  ('reconcile', 'venue baseline build identity incomplete'))
+
+    def test_r101_luna_a1_capture_mesh_pins_vector_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / 'vectors'
+            vdir.mkdir()
+            vec_file = vdir / 'v1.bin'
+            vec_file.write_bytes(b'vector-bytes')
+            with gate._pin_readonly_files([vec_file]):
+                with self.assertRaises(PermissionError):
+                    vec_file.write_bytes(b'tampered')
+                if os.name == 'nt':
+                    with self.assertRaises(PermissionError):
+                        vdir.rename(root / 'vectors_swapped')

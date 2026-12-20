@@ -623,8 +623,10 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     if 'vectors' in binding:
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
-    with _pin_readonly_files(files.values()):
+    vector_files = [p for p in sorted(vectors.rglob('*')) if not p.is_dir()] if vectors.is_dir() else [vectors]
+    with _pin_readonly_files(list(files.values()) + vector_files), _pin_directory(vectors):
         require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+        require(vectors_digest(vectors) == vec_sha, 'mesh vectors mismatch')
         stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
         require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
         require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
