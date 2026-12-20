@@ -3351,15 +3351,17 @@ if ($cfg.engine -eq 'claude') {
         try {
             $ev = $trimmed | ConvertFrom-Json
             $evName = $ev.PSObject.Properties['event']
-            if ($null -ne $evName -and $evName.Value -eq 'init' -and $null -ne $ev.PSObject.Properties['init']) {
+            if ($null -ne $evName -and $evName.Value -eq 'init') {
                 if ($agyResultSeen -or $agyInitSeen) { $agyOrderValid = $false }
                 $agyInitSeen = $true
-                $mProp = $ev.init.PSObject.Properties['model']
-                if ($null -ne $mProp -and $mProp.Value -is [string]) { $agyInitModel = $mProp.Value }
-            } elseif ($null -ne $evName -and $evName.Value -eq 'result' -and $null -ne $ev.PSObject.Properties['result']) {
+                if ($null -ne $ev.PSObject.Properties['init'] -and $null -ne $ev.init) {
+                    $mProp = $ev.init.PSObject.Properties['model']
+                    if ($null -ne $mProp -and $mProp.Value -is [string]) { $agyInitModel = $mProp.Value }
+                }
+            } elseif ($null -ne $evName -and $evName.Value -eq 'result') {
                 if (-not $agyInitSeen -or $agyResultSeen) { $agyOrderValid = $false }
                 $agyResultSeen = $true
-                $agyResult = $ev.result
+                if ($null -ne $ev.PSObject.Properties['result']) { $agyResult = $ev.result }
             }
         } catch { }
     }

@@ -177,3 +177,23 @@ def test_agy_lane_rejects_duplicate_null_result(tmp_path: Path):
     assert rcpt["resolvedModel"] == "unknown"
     assert rcpt["exitCode"] != 0
     assert rcpt.get("failure") == "agy-event-order"
+
+
+def test_agy_lane_rejects_malformed_pre_init_result(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'result'}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK'}}))\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["resolvedModel"] == "unknown"
+    assert rcpt["exitCode"] != 0
+    assert rcpt.get("failure") == "agy-event-order"
