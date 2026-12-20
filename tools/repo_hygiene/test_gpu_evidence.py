@@ -2151,7 +2151,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                     with self.assertRaises(PermissionError):
                         pkg.rename(Path(tmp) / 'pkg_swapped')
             else:
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, 'mesh executable mismatch'):
                     with gate._pin_readonly_files([p]):
                         p.unlink()
                         p.write_bytes(b'swapped')
@@ -2274,7 +2274,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                     with self.assertRaises(PermissionError):
                         vdir.rename(root / 'vectors_swapped')
             else:
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, 'mesh executable mismatch'):
                     with gate._pin_readonly_files([vec_file]):
                         vec_file.unlink()
                         vec_file.write_bytes(b'tampered')
@@ -2295,3 +2295,17 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(gate._read_safe_bytes(Path(tmp), p, max_bytes=10), b'0123456789')
             with self.assertRaises(ValueError):
                 gate._read_safe_bytes(Path(tmp), p, max_bytes=9)
+
+    def test_r109_luna_a1_posix_pin_readonly_files_clean_exit(self):
+        snap = os.stat_result((0o100644, 42, 7, 1, 0, 0, 12, 100, 200, 300))
+        closed = []
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'harness'
+            with mock.patch.object(gate.os, 'name', 'posix'), \
+                 mock.patch.object(gate.os, 'open', return_value=77), \
+                 mock.patch.object(gate.os, 'fstat', return_value=snap), \
+                 mock.patch.object(gate.os, 'lstat', return_value=snap), \
+                 mock.patch.object(gate.os, 'close', side_effect=closed.append):
+                with gate._pin_readonly_files([p]) as fds:
+                    self.assertEqual(fds, {p: 77})
+        self.assertEqual(closed, [77])

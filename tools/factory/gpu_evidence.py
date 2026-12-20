@@ -914,7 +914,7 @@ def _pin_readonly_files(paths):
                     'mesh executable mismatch',
                 )
         finally:
-            for _, fd, _, _ in reversed(fds):
+            for _, fd, _ in reversed(fds):
                 os.close(fd)
         return
     from ctypes import wintypes
