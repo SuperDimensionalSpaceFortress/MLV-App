@@ -115,3 +115,13 @@ def test_agy_lane_rejects_timeout_reason_even_with_success(tmp_path: Path):
     assert rcpt["resolvedModel"] == "unknown"
     assert rcpt["exitCode"] != 0
     assert rcpt.get("failure") == "agy-timeout"
+
+
+def test_agy_lane_rejects_non_string_response(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", {"text": "payload"})
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["resolvedModel"] == "unknown"
+    assert rcpt["exitCode"] != 0
+    assert rcpt.get("failure") == "agy-empty-response"

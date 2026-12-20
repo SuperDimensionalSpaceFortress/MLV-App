@@ -3350,15 +3350,15 @@ if ($cfg.engine -eq 'claude') {
             $evName = $ev.PSObject.Properties['event']
             if ($null -ne $evName -and $evName.Value -eq 'init' -and $null -ne $ev.PSObject.Properties['init']) {
                 $mProp = $ev.init.PSObject.Properties['model']
-                if ($null -ne $mProp) { $agyInitModel = [string]$mProp.Value }
+                if ($null -ne $mProp -and $mProp.Value -is [string]) { $agyInitModel = $mProp.Value }
             } elseif ($null -ne $evName -and $evName.Value -eq 'result' -and $null -ne $ev.PSObject.Properties['result']) {
                 $agyResult = $ev.result
             }
         } catch { }
     }
-    $agyStatus = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['status']) { [string]$agyResult.status } else { '' }
-    $agyReason = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['finished_reason']) { [string]$agyResult.finished_reason } else { '' }
-    $agyResponse = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['response']) { [string]$agyResult.response } else { '' }
+    $agyStatus = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['status'] -and $agyResult.status -is [string]) { $agyResult.status } else { '' }
+    $agyReason = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['finished_reason'] -and $agyResult.finished_reason -is [string]) { $agyResult.finished_reason } else { '' }
+    $agyResponse = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['response'] -and $agyResult.response -is [string]) { $agyResult.response } else { '' }
     if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['num_turns']) { $numTurns = [int]$agyResult.num_turns }
     if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['usage']) {
         $u = $agyResult.usage
