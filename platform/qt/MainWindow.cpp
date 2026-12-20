@@ -35016,7 +35016,10 @@ void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
 void MainWindow::notePlaybackSmokePainted( uint64_t serial )
 {
     if( !m_playbackSmokeActive || QThread::currentThread() != thread() ) return;
+    const uint64_t prevCredited = m_playbackSmokePaintCredit.credited();
     m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );
+    if( m_playbackSmokePaintCredit.credited() > prevCredited && m_playbackSmokeFrameTrace.size() < 4096 )
+        m_playbackSmokeFrameTrace.append( QString::number( m_playbackSmokePaintCredit.lastCreditedFrame() ) );
 }
 
 // r29 fix iteration 2 (adversary A1 on 07226bc0): every viewport grab (screenshots, contact-sheet frames) renders the GL viewport's FBO or
@@ -35130,20 +35133,21 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     }
     // r29 (adversary A1 on cf403dba, A2 on 4201a437): this is the HAND-OFF. The frame waits in the ledger for the surface's paint,
     // which credits m_playbackSmokeSourceAdvance (notePlaybackSmokePainted); replaced before that paint, it is never credited.
+    const uint64_t prevCredited = m_playbackSmokePaintCredit.credited();
     m_playbackSmokePaintCredit.noteSubmitted( static_cast<uint64_t>( readyFrame.requestSerial ),
                                               static_cast<int>( displayFrame ),
                                               sourceAdvanceWraps,
                                               sourceAdvanceHandOff.wrapsWidth,
                                               sourceAdvanceHandOff.rebase, sourceAdvanceHandOff.rebaseFrame,
                                               m_playbackSmokeSourceAdvance );
+    if( m_playbackSmokePaintCredit.credited() > prevCredited && m_playbackSmokeFrameTrace.size() < 4096 )
+        m_playbackSmokeFrameTrace.append( QString::number( m_playbackSmokePaintCredit.lastCreditedFrame() ) );
     // The engine's own wrap count (playbackHandling) is the authority; the inference above can only add.
     if( m_playbackWrapRecorder.replayCount() > 0 ) m_playbackSmokeWrapped = true;
 
     m_playbackSmokeLastPresentedTime = now;
     m_playbackSmokeLastPresentedFrame = static_cast<int>( displayFrame );
     ++m_playbackSmokePresentedFrames;
-    if( m_playbackSmokeFrameTrace.size() < 4096 )
-        m_playbackSmokeFrameTrace.append( QString::number( static_cast<qlonglong>( displayFrame ) ) );
     // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a present whose requested frame is known bad showed a substitute (r1
     // adversary A3: only when one exists; an all-bad clip has none to count).
     if( m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( displayFrame ) )

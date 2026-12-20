@@ -3174,7 +3174,7 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
 }
 
 $observedTrace = $null
-$clipFull = if ($ClipPath) { [System.IO.Path]::GetFullPath($ClipPath) } else { 'clip' }
+$clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else { 'clip' }
 if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
     $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
 } elseif ($clipLifecycleStress -and [int](Get-ObjectPropertyValue $clipLifecycleStress 'ok') -eq 1 -and
@@ -3193,14 +3193,16 @@ if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -co
             $observedTrace = @("${clipA}:$($firstCounter.value)", "${clipB}:${fB}", "${clipA}:${fA2}")
         }
     }
-} else {
-    $frameTraceLine = $recentLines | Where-Object { $_ -match 'playback_smoke\.summary_frame_trace\s' } | Select-Object -Last 1
+} elseif (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
+    $frameTraceLine = $recentLines | Where-Object {
+        $_ -match ('playback_smoke\.summary_frame_trace session=' + [regex]::Escape($loopSummarySession) + '(\s|$)')
+    } | Select-Object -Last 1
     if ($frameTraceLine) {
         $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
         $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
         if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {
             $ftIds = @($ftRaw -split ',' | Where-Object { $_ -match '^\d+$' })
-            if ($ftIds.Count -gt 0 -and ($null -eq $presentedFrames -or $ftIds.Count -eq [int]$presentedFrames)) {
+            if ($ftIds.Count -gt 0 -and ($null -eq $presentedFrames -or $ftIds.Count -le [int]$presentedFrames)) {
                 $observedTrace = @($ftIds | ForEach-Object { "${clipFull}:$_" })
             }
         }
