@@ -408,4 +408,42 @@ def test_agy_lane_timeout_without_init_does_not_report_model_mismatch(tmp_path: 
     assert proc.returncode == 124
     rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True
-    assert rcpt.get("failure") is None
+    assert "agy-model-mismatch" not in str(rcpt.get("failure") or "")
+
+
+def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
+    import hashlib
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    receipt_dir = board_dir / ".claude-state" / "coordination" / "dual-lane" / "receipts"
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    hook_sha = hashlib.sha256((REPO_ROOT / "tools" / "hooks" / "mlv-never-authorized.py").read_bytes()).hexdigest()
+    (receipt_dir / "0.05-hook-enforced.json").write_text(json.dumps({"hookSha256": hook_sha}), encoding="utf-8")
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+            "-AllowEdits",
+            "-AllowedTools", "Read",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] != "complete"
+    assert "agy-edits-unsupported" in str(rcpt.get("failure", ""))
+    assert rcpt.get("dispatchLedgerRowId") is None
+    assert not list(board_dir.glob("*.jsonl"))

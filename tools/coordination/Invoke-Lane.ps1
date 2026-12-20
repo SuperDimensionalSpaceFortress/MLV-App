@@ -1010,6 +1010,7 @@ public static class MlvLaneJob {
       BASIC_ACCOUNTING info;
       if(!QueryInformationJobObject(job,1,out info,(uint)Marshal.SizeOf(typeof(BASIC_ACCOUNTING)),IntPtr.Zero))
         throw new Win32Exception(Marshal.GetLastWin32Error(),"QueryInformationJobObject");
+      if(timeoutMs>0 && clock.ElapsedMilliseconds>=timeoutMs) return false;
       if(info.ActiveProcesses==0) return true;
       long left=timeoutMs-clock.ElapsedMilliseconds;
       if(left<=0) return false;
@@ -1213,7 +1214,9 @@ $line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
 $t=$line.Split('.')
 function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
 function Fail([string]$kind,$err){
-  $msg="${kind}: $($err.Exception.GetBaseException().Message)"
+  $baseErr = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.GetBaseException() } elseif ($err -is [Exception]) { $err.GetBaseException() } else { $err }
+  $detail = if ($baseErr -and $baseErr.Message) { $baseErr.Message } else { [string]$err }
+  $msg="${kind}: $detail"
   [Console]::Error.WriteLine($msg)
   try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path)}catch{}
   exit 127
@@ -1277,6 +1280,7 @@ function Stop-CodexDirectChildTree {
 function Stop-AgyJobTree {
     param([Parameter(Mandatory = $true)][IntPtr]$Job, [Parameter(Mandatory = $true)][double]$LimitMs, [switch]$OnlyIfActive)
     if ($Job -eq [IntPtr]::Zero) { return 'uncertain:tree-unreadable' }
+    $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
     $limit = [int][math]::Max(1.0, [math]::Floor($LimitMs))
     try {
         if ($OnlyIfActive -and [MlvLaneJob]::WaitJobEmpty($Job, 0)) { return 'empty' }
@@ -1284,8 +1288,10 @@ function Stop-AgyJobTree {
         return 'uncertain:tree-unreadable'
     }
     try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
+    $remWait = $limit - [int][math]::Ceiling($stopClock.Elapsed.TotalMilliseconds)
+    if ($remWait -le 0) { return 'uncertain:wait-timeout' }
     try {
-        if (-not [MlvLaneJob]::WaitJobEmpty($Job, $limit)) { return 'uncertain:wait-timeout' }
+        if (-not [MlvLaneJob]::WaitJobEmpty($Job, $remWait)) { return 'uncertain:wait-timeout' }
     } catch {
         return 'uncertain:tree-unreadable'
     }
@@ -3324,19 +3330,21 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
     if ($hostFailure -like 'codex-start-failed:*') { $exitCode = -999 }
 }
 if ($null -ne $agyHost -and $exitCode -eq 127) {
+    $hostFailure = $null
     if (Test-Path -LiteralPath $agyHost.FailurePath) {
-        $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath) } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
+        $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath).Trim() } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
     } elseif ($stderrText -match '(?m)^(agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)') {
         $hostFailure = $Matches[1]
-    } else {
-        $hostFailure = 'agy-host-failure-unreadable: missing marker after host exit 127'
+    }
+    if ([string]::IsNullOrWhiteSpace($hostFailure)) {
+        $hostFailure = 'agy-host-failure-invalid: empty or missing marker after host exit 127'
     }
     if ($hostFailure -like 'agy-timeout-before-start:*') {
         $timedOut = $true
         $exitCode = -1
     } else {
         $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
-        if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*' -or $hostFailure -like 'agy-host-failure-unreadable:*') { $exitCode = -999 }
+        if ($hostFailure -notmatch '^(?:codex|agy)-stdin-write-failed:') { $exitCode = -999 }
     }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
@@ -3364,7 +3372,27 @@ if ($cfg.engine -eq 'codex') {
     $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
-$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
+$agyRefusalAnswer = ''
+if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
+    foreach ($line in ($stdout -split "`r?`n")) {
+        $trimmedLine = $line.Trim()
+        if (-not $trimmedLine) { continue }
+        $rDoc = $null
+        try {
+            $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine)
+            $rRoot = $rDoc.RootElement
+            $evProp = $null; $resProp = $null; $respProp = $null
+            if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and
+                $evProp.GetString() -ceq 'result' -and
+                $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                $agyRefusalAnswer = $respProp.GetString()
+            }
+        } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
+    }
+}
+$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
 # K4-ANSWER-END
 
