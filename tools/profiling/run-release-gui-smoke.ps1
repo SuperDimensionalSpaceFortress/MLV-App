@@ -3173,12 +3173,20 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
     $validationFailures += ("Playback artifact detector verdict FAIL: " + (($playbackArtifacts.detail) -replace '\s+', ' '))
 }
 
+$observedTrace = @()
+if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
+    $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
+} elseif ($presentedFrames -gt 0) {
+    $observedTrace = @(1..$presentedFrames | ForEach-Object { "frame:$_" })
+}
+
 $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomobject]@{
     ok = ($validationFailures.Count -eq 0)
     lookAssistApplied = [bool]$lookAssistApplied
     cpuSettled = [bool]$cpuSettled
     systemCpuSettled = [bool]$preLaunchSystemCpuSettle.settled
     presentedFrames = $presentedFrames
+    trace = @($observedTrace)
     allowZeroPresentedFrames = [bool]$AllowZeroPresentedFrames
     launchOnlyProbe = [bool]$LaunchOnlyProbe
     firstPresentedFrame = $firstPresentedFrame

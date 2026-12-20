@@ -2549,7 +2549,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
             (root / 'build-manifest.json').write_text(json.dumps(dict(
                 head=SHA, provenanceStampSha=SHA, dirty=False)), encoding='utf-8')
-            stage_sha = 'b' * 64
+            (root / 'venue-stage-manifest.json').write_text(json.dumps(dict(
+                sourceCommit=SHA, staged=True)), encoding='utf-8')
+            stage_sha = gate.digest(root / 'venue-stage-manifest.json')
             self.assertNotEqual(stage_sha, gate.digest(root / 'build-manifest.json'))
             (root / 'result.json').write_text(json.dumps(dict(
                 plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z',
@@ -2706,3 +2708,58 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertNotEqual(seen_vectors_args[0].resolve(), vdir.resolve())
             self.assertEqual(saw_injected_file, [False])
             self.assertTrue((vdir / 'scalars.txt').exists())
+
+    def test_r77_sol_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Missing venue-stage-manifest.json with buildManifestSha256 present reconciles (measured and NO_MEASUREMENT)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z',
+                buildManifestSha256='a' * 64)), encoding='utf-8')
+            (root / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT', measuredRows=0,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)],
+                buildManifestSha256='a' * 64)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+            # 2. Shared-directory vectors=folder still isolates harness from concurrent mutation
+            shared = root / 'shared'
+            shared.mkdir()
+            (shared / 'v1.bin').write_bytes(b'vector-bytes')
+            dll = shared / 'igpu_recon_cuda.dll'
+            harness = shared / 'MLVApp.exe'
+            oracle = shared / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            mplan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (shared / 'plan.json').write_text(json.dumps(mplan), encoding='utf-8')
+            (shared / 'request.json').write_text(json.dumps(mplan), encoding='utf-8')
+            binding = {
+                'source': SHA, 'host': 'ultra-magnus', 'exe': gate.digest(harness), 'dll': gate.digest(dll),
+                'debayer': HEX, 'harness': gate.digest(harness), 'oracle': gate.digest(oracle),
+                'archive': HEX,
+            }
+            (shared / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {
+                'source': SHA, 'host': 'ultra-magnus', 'exe': binding['harness'], 'dll': binding['dll'],
+                'debayer': HEX, 'archive': HEX,
+            }
+            seen_vectors_args = []
+            saw_injected_file = []
+            def fake_run(cmd, **kw):
+                if '--factory-mesh' in cmd:
+                    vec_arg = Path(cmd[cmd.index('--factory-mesh') + 1])
+                    seen_vectors_args.append(vec_arg)
+                    (shared / 'scalars.txt').write_text('injected\n', encoding='utf-8')
+                    saw_injected_file.append((vec_arg / 'scalars.txt').exists())
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'ok\n')
+            with mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run', side_effect=fake_run):
+                gate.capture_mesh(shared, dll, harness, oracle, shared)
+            self.assertEqual(len(seen_vectors_args), 1)
+            self.assertNotEqual(seen_vectors_args[0].resolve(), shared.resolve())
+            self.assertEqual(saw_injected_file, [False])

@@ -610,9 +610,10 @@ def mesh_identity(folder, binding, plan):
 @contextlib.contextmanager
 def _staged_vectors(vectors, folder, vec_sha):
     """Copy validated vector files into a private staging directory so concurrent writers cannot mutate harness inputs."""
-    if not vectors.is_dir() or vectors.resolve() == folder.resolve():
+    if not vectors.is_dir():
         yield vectors
         return
+    excluded = {'mesh.log', 'oracles.log', 'mesh.stderr.txt', 'oracles.stderr.txt', 'mesh-run.json', 'result.json'}
     with tempfile.TemporaryDirectory(prefix='mlv_vectors_') as tmp:
         staged = Path(tmp) / 'vectors'
         staged.mkdir(mode=0o700)
@@ -621,6 +622,8 @@ def _staged_vectors(vectors, folder, vec_sha):
             if src.is_dir():
                 continue
             rel = src.relative_to(vectors)
+            if vectors.resolve() == folder.resolve() and rel.parts[0] in excluded:
+                continue
             dst = staged / rel
             dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             dst.write_bytes(read_no_reparse(src, label='vector'))
@@ -652,9 +655,9 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     with _staged_vectors(vectors, folder, vec_sha) as active_vectors:
         vector_files = [p for p in sorted(active_vectors.rglob('*')) if not p.is_dir()] if active_vectors.is_dir() else [active_vectors]
         with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
-             _pin_directory(active_vectors, immutable=(active_vectors.resolve() != folder.resolve())) as vec_dir_fds:
+             _pin_directory(active_vectors, immutable=True) as vec_dir_fds:
             require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
-            require(active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
+            require((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
             stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
             require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
             require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
@@ -702,11 +705,11 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                         out.write(child.stdout)
                         child.check_returncode()
                         require(all(digest(p) == record[k] for k, p in files.items()) and
-                                (active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha) and
+                                ((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha) and
                                 record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
                         record[name] = hashlib.sha256(child.stdout).hexdigest()
             require(all(digest(p) == record[k] for k, p in files.items()) and
-                    (active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha) and
+                    ((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha) and
                     record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
 
@@ -714,19 +717,17 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
 def _check_staged_manifest(folder, plan, result, summary):
     """Validate venue-stage-manifest.json (Invoke-VenueBaseline buildManifestSha256) and release build-manifest.json source."""
     stage_path = folder / 'venue-stage-manifest.json'
+    build_path = folder / 'build-manifest.json'
+    has_build_sha = ('buildManifestSha256' in result) or (summary is not None and 'buildManifestSha256' in summary)
+    r_sha = result.get('buildManifestSha256')
+    s_sha = summary.get('buildManifestSha256') if summary is not None else None
+    expected_sha = None
     if stage_path.is_file() or stage_path.is_symlink():
         _reject_reparse_point(folder, stage_path)
         stage_doc = _load_json_strict(_read_safe_text(folder, stage_path, encoding='utf-8-sig'))
         if not isinstance(stage_doc, dict) or stage_doc.get('sourceCommit') != plan['source']:
             return 'reconcile', 'venue baseline build mismatch'
-        stage_sha = digest(stage_path).lower()
-        r_sha = result.get('buildManifestSha256')
-        s_sha = summary.get('buildManifestSha256') if summary is not None else None
-        for present, build_sha in (('buildManifestSha256' in result, r_sha),
-                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
-            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != stage_sha:
-                return 'reconcile', 'venue baseline build mismatch'
-    build_path = folder / 'build-manifest.json'
+        expected_sha = digest(stage_path).lower()
     if build_path.is_file() or build_path.is_symlink():
         _reject_reparse_point(folder, build_path)
         build_doc = _load_json_strict(_read_safe_text(folder, build_path, encoding='utf-8-sig'))
@@ -736,6 +737,15 @@ def _check_staged_manifest(folder, plan, result, summary):
                 or ('provenanceStampSha' in build_doc and build_doc.get('provenanceStampSha') != plan['source'])
                 or ('dirty' in build_doc and build_doc.get('dirty') is not False)):
             return 'reconcile', 'venue baseline build mismatch'
+        if expected_sha is None:
+            expected_sha = digest(build_path).lower()
+    if expected_sha is not None:
+        for present, build_sha in (('buildManifestSha256' in result, r_sha),
+                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
+            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != expected_sha:
+                return 'reconcile', 'venue baseline build mismatch'
+    elif has_build_sha and ('preview' in plan.get('cases', ()) or (folder / 'venue-baseline.json').exists()):
+        return 'reconcile', 'venue baseline build mismatch'
     return None
 
 
