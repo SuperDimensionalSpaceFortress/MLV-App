@@ -458,6 +458,7 @@ def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Pat
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
+        "print('agy-start-failed: simulated child diagnostic', file=sys.stderr, flush=True)\n"
         "sys.exit(127)\n",
         encoding="utf-8",
     )

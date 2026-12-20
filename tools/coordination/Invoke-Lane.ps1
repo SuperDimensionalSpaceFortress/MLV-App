@@ -1217,12 +1217,12 @@ function Fail([string]$kind,$err){
   $baseErr = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.GetBaseException() } elseif ($err -is [Exception]) { $err.GetBaseException() } else { $err }
   $detail = if ($baseErr -and $baseErr.Message) { $baseErr.Message } else { [string]$err }
   $msg="${kind}: $detail"
-  [Console]::Error.WriteLine($msg)
+  [Console]::Error.WriteLine("[mlv-agy-host:$(Text 5)] $msg")
   try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path,$true)}catch{}
   exit 127
 }
 $p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
-for($i=5;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
+for($i=6;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
 $p.UseShellExecute=$false; $p.RedirectStandardInput=$true
 $dl=[long](Text 4)
 if([Diagnostics.Stopwatch]::GetTimestamp() -ge $dl){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
@@ -3207,10 +3207,12 @@ if ($cfg.engine -eq 'claude') {
     $proc.StandardInput.WriteLine($hostFrame -join '.')
     $proc.StandardInput.Close()
 } elseif ($cfg.engine -eq 'agy') {
+    $agyHostNonce = [guid]::NewGuid().ToString('N')
+    $agyHost | Add-Member -NotePropertyName Nonce -NotePropertyValue $agyHostNonce -Force
     $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
     $remQpcTicks = [long][math]::Max(0.0, (($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds) * ([System.Diagnostics.Stopwatch]::Frequency / 1000.0))
     $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + $remQpcTicks
-    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)))
+    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)), (& $hostText $agyHostNonce))
     $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
     $frameLine = $hostFrame -join '.'
     $writeRemMs = [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)
@@ -3342,7 +3344,7 @@ if ($null -ne $agyHost -and $exitCode -eq 127) {
         if ([string]::IsNullOrWhiteSpace($hostFailure)) {
             $hostFailure = 'agy-host-failure-invalid: empty marker after host exit 127'
         }
-    } elseif ($stderrText -match '(?m)^(agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)') {
+    } elseif ($agyHost.PSObject.Properties.Name -contains 'Nonce' -and $stderrText -match ("(?m)^\[mlv-agy-host:$([regex]::Escape($agyHost.Nonce))\] (agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)")) {
         $hostFailure = $Matches[1]
     }
     if ($null -ne $hostFailure) {
