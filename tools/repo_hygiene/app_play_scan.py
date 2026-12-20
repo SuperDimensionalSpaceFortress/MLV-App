@@ -610,7 +610,6 @@ PINNED_EVENT_SITES = {
     ("platform/qt/MyApplication.h", "sendEvent"): 1,
     ("platform/qt/LookAssistAnalysisPump.h", "postEvent"): 1,
     ("platform/qt/MainWindow.cpp", "postEvent"): 1,
-    ("platform/qt/FocusPixelMapManager.cpp", "notify"): 3,
     ("platform/qt/SyncDownloadWaiter.h", "notify"): 2,
     # PLAYER-FULLSCREEN-CONTROL-BAR-1 r3 (reviewed; key3 owes a look): FullscreenControlBarWidget::forwardWheelToView
     # hands a wheel the bar does not take (a gesture begun elsewhere) to the view's viewport: a QWheelEvent cloned from
