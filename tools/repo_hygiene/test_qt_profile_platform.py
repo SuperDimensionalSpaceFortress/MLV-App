@@ -483,6 +483,8 @@ $manifest = @{ deploy = $deploy }
                 finally:
                     holder.wait(timeout=20)
                     self.assertEqual(holder.returncode, 0)
+            pre_lock = build[:build.index("function Enter-BuildPackageLock")]
+            self.assertNotIn("Clear-BuildPackageLock", pre_lock)
             post_lock = build[build.index("function Clear-BuildPackageLock"):build.rindex("Exit-BuildPackageLock -LockState $pkgLock")]
             for m in re.finditer(r"(?m)^[^#\n]*\bexit\s+\d+\b", post_lock):
                 preceding = post_lock[max(0, m.start() - 280):m.start()]

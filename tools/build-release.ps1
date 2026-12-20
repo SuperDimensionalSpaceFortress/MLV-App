@@ -160,7 +160,6 @@ if ($builtOracleExe) {
     $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
     if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
         Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
-        Clear-BuildPackageLock
         exit 6
     }
 }

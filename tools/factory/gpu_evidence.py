@@ -698,6 +698,9 @@ def assess(plan, folder, read_only=False):
             r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
+        if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
+                result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
+            return 'reconcile', 'venue baseline build identity incomplete'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
         if 'measuredRows' in summary and (not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):

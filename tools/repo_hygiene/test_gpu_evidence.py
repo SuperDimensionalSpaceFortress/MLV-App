@@ -2104,3 +2104,18 @@ Add-Content "$PSScriptRoot/calls" $Id
                     startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
                     measuredRows=0, chains=[])), encoding='utf-8')
                 self.assertEqual(gate.assess(plan, empty_chains), ('reconcile', 'missing venue process history'))
+
+                for side in ('result_only', 'baseline_only'):
+                    one_side = root / f'one_side_build_{status}_{side}'
+                    one_side.mkdir()
+                    res_payload = dict(plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z')
+                    base_payload = dict(schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus',
+                                        sourceCommit=SHA, startedUtc='2026-12-17T00:00:01Z', exitCode=0,
+                                        reason='NO_MEASUREMENT', measuredRows=0, chains=chain)
+                    if side == 'result_only':
+                        res_payload['buildManifestSha256'] = 'a' * 64
+                    else:
+                        base_payload['buildManifestSha256'] = 'a' * 64
+                    (one_side / 'result.json').write_text(json.dumps(res_payload), encoding='utf-8')
+                    (one_side / 'venue-baseline.json').write_text(json.dumps(base_payload), encoding='utf-8')
+                    self.assertEqual(gate.assess(plan, one_side), ('reconcile', 'venue baseline build identity incomplete'))
