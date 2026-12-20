@@ -2923,8 +2923,8 @@ Add-Content "$PSScriptRoot/calls" $Id
     def test_r82_sol_blockers(self):
         smoke_path = Path(__file__).resolve().parents[1] / 'profiling' / 'run-release-gui-smoke.ps1'
         smoke_text = smoke_path.read_text(encoding='utf-8')
-        # Verify the selector anchors to event start, strips source location/quoted text, and rejects duplicate case-insensitive session=/frames= tokens
-        self.assertIn(r'^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=', smoke_text)
+        # Verify the selector anchors after bracketed Qt log prefixes, strips source location/quoted text, and rejects duplicate case-insensitive session=/frames= tokens
+        self.assertIn(r'^playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=', smoke_text)
         self.assertIn("RegexOptions]::IgnoreCase", smoke_text)
         self.assertIn("framesTokens=", smoke_text)
         ps_script = r"""
@@ -2939,15 +2939,17 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
     $validationFailures = @()
     $validatedFrameTraceIds = $null
     $frameTraceMatches = @($recentLines | Where-Object {
-        $candNoLoc = $_ -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $candNoPrefix = $_ -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $candNoLoc = $candNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
         $candUnquoted = [regex]::Replace($candNoLoc, '"[^"]*"', '""')
-        $candUnquoted -match ('^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+        $candUnquoted -match ('^playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
     })
     if ($frameTraceMatches.Count -gt 1) {
         $validationFailures += "Conflicting"
     } elseif ($frameTraceMatches.Count -eq 1) {
         $frameTraceLine = $frameTraceMatches[0]
-        $ftNoLoc = $frameTraceLine -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $ftNoPrefix = $frameTraceLine -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $ftNoLoc = $ftNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
         $ftUnquoted = [regex]::Replace($ftNoLoc, '"[^"]*"', '""')
         $sessionTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
         $framesTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
@@ -2970,7 +2972,7 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
 $ok = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"') '7' | ConvertFrom-Json
 if ($ok.Failures.Count -ne 0 -or ($ok.Frames -join ',') -ne '4,5,6') { throw "single-space failed: $($ok | ConvertTo-Json -Compress)" }
 $okPathLoc = Test-TraceLines @(
-    'playback_smoke.summary_frame_trace session=7 frames="4,5" (C:/build/record session=9 frames=9 checkout/MainWindow.cpp:38606)',
+    '[2026-12-20T17:14:00.000Z] [INFO] [0x1a] playback_smoke.summary_frame_trace session=7 frames="4,5" (C:/repo (staged)/unit frames=9 copy/MainWindow.cpp:38606)',
     'gui_smoke.screenshot path="C:/shots/day playback_smoke.summary_frame_trace session=7 take.png"'
 ) '7' | ConvertFrom-Json
 if ($okPathLoc.Failures.Count -ne 0 -or ($okPathLoc.Frames -join ',') -ne '4,5') { throw "path/loc failed: $($okPathLoc | ConvertTo-Json -Compress)" }

@@ -3178,15 +3178,17 @@ $clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else {
 $validatedFrameTraceIds = $null
 if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
     $frameTraceMatches = @($recentLines | Where-Object {
-        $candNoLoc = $_ -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $candNoPrefix = $_ -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $candNoLoc = $candNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
         $candUnquoted = [regex]::Replace($candNoLoc, '"[^"]*"', '""')
-        $candUnquoted -match ('^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+        $candUnquoted -match ('^playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
     })
     if ($frameTraceMatches.Count -gt 1) {
         $validationFailures += "Conflicting playback_smoke.summary_frame_trace lines for session=$loopSummarySession."
     } elseif ($frameTraceMatches.Count -eq 1) {
         $frameTraceLine = $frameTraceMatches[0]
-        $ftNoLoc = $frameTraceLine -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $ftNoPrefix = $frameTraceLine -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $ftNoLoc = $ftNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
         $ftUnquoted = [regex]::Replace($ftNoLoc, '"[^"]*"', '""')
         $sessionTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
         $framesTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
