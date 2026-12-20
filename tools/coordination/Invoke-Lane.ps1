@@ -48,7 +48,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra')]
+    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra', 'hydrogen', 'neon', 'carbon')]
     [string]$Lane,
 
     [string]$Prompt,
@@ -250,13 +250,17 @@ $LANES = @{
     # VISUAL-JUDGE-TERRA-LANE-1 (owner directive 2026-10-31): terra is the visual-judge seat -- it reads image
     # strips (-ImagePaths) and answers a JSON verdict. Read-only like every codex row (codex-lane-never-edits),
     # high effort, tier resolved at launch to the highest listed gpt-<ver>-terra slug.
-    terra  = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
+    terra    = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
+    hydrogen = @{ engine = 'agy';    model = 'gemini-4-hydrogen-high'; effort = 'high'; role = 'adversarial-diversity-hydrogen' }
+    neon     = @{ engine = 'agy';    model = 'gemini-4-neon-high';     effort = 'high'; role = 'adversarial-diversity-neon' }
+    carbon   = @{ engine = 'agy';    model = 'gemini-4-carbon-high';   effort = 'high'; role = 'adversarial-diversity-carbon' }
 }
 
 # Absolute launcher paths. NEITHER is on the Git Bash PATH on this host, and a
 # bare name resolves differently per shell - measured 2026-08-29.
 $CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
+$AGY_EXE    = if ($env:MLV_LANE_AGY_EXE) { $env:MLV_LANE_AGY_EXE } else { Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
 
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): the REAL absolute launcher paths, named and
 # computed separately from $CLAUDE_EXE/$CODEX_EXE above so the effort-must-be-high enforcement
@@ -269,6 +273,7 @@ $CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
 # its own $REAL_* twin is thereby proven incapable of ever reaching the real CLI.
 $REAL_CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $REAL_CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
+$REAL_AGY_EXE    = $AGY_EXE
 
 # LANE-NO-BACKGROUND-END-TURN-1 round 13 (hub ruling): rounds 8-12 each closed one hole in
 # proving that whichever bash.exe/powershell.exe this launcher self-tested was the SAME
@@ -2213,7 +2218,7 @@ if ($ReasoningEffort) { $cfg.effort = $ReasoningEffort }
 # copied over -- and is filled in per engine below: a codex lane fills it the instant
 # its tier resolves (or its override is accepted); a claude lane fills it only after the
 # child exits, from the canonicalModel(s) its own JSON output reports it actually ran as.
-$RequestedModel = if ($cfg.engine -eq 'claude') { $cfg.model } else { $cfg.tier }
+$RequestedModel = if ($cfg.engine -in @('claude', 'agy')) { $cfg.model } else { $cfg.tier }
 $PinnedByOverride = [bool]$ModelOverride
 $ResolvedModel = 'unknown'
 $AuxiliaryModels = @()
@@ -2262,8 +2267,8 @@ if ($cfg.engine -eq 'codex') {
             $CodexExeStamp.path, $(if ($CodexExeStamp.version) { $CodexExeStamp.version } else { 'version unknown' }))
     }
 }
-$RealExeForLane = if ($cfg.engine -eq 'claude') { $REAL_CLAUDE_EXE } else { $REAL_CODEX_EXE }
-$ConfiguredExeForLane = if ($cfg.engine -eq 'claude') { $CLAUDE_EXE } else { $CODEX_EXE }
+$RealExeForLane = switch ($cfg.engine) { 'claude' { $REAL_CLAUDE_EXE } 'agy' { $REAL_AGY_EXE } default { $REAL_CODEX_EXE } }
+$ConfiguredExeForLane = switch ($cfg.engine) { 'claude' { $CLAUDE_EXE } 'agy' { $AGY_EXE } default { $CODEX_EXE } }
 $LaneEffortMustBeHighRefusal = $null
 if ($ConfiguredExeForLane -eq $RealExeForLane -and $cfg.effort -ne 'high') {
     $LaneEffortMustBeHighRefusal = "lane-effort-must-be-high: a real lane may only run at 'high' effort (owner ruling 2026-09-26); refusing effort '$($cfg.effort)' for lane '$Lane'."
@@ -2694,7 +2699,7 @@ if ($cfg.engine -eq 'claude') {
         # rather than inventing an 'unverified' third state that would only blur the same fact.
         backgroundGateInterpreterSha256 = $backgroundInterpreterLaunchSha256
     }
-} else {
+} elseif ($cfg.engine -eq 'codex') {
     $exe  = $CODEX_EXE
     $sandbox = if ($AllowEdits) { 'workspace-write' } else { 'read-only' }
     # LANE-MODEL-CURRENCY-1: the table names a TIER, never a pinned slug, so it is
@@ -2831,6 +2836,38 @@ if ($cfg.engine -eq 'claude') {
         bulkReads      = 'ALLOWED (codex takes no settings deny-list)'
         denyRules      = @()
     }
+} elseif ($cfg.engine -eq 'agy') {
+    if ($AllowEdits) { throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)" }
+    $exe = $AGY_EXE
+    if (-not (Test-Path -LiteralPath $exe)) { throw "launcher missing: $exe" }
+    $SelectedModel = if ($ModelOverride) { $ModelOverride } else { $RequestedModel }
+    $agyWorkDir = Join-Path $RunDir ("agy-cwd-" + (Split-Path $base -Leaf))
+    New-Item -ItemType Directory -Force -Path $agyWorkDir | Out-Null
+    $launchFile = $exe
+    $launchArgv = @(
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--model', $SelectedModel,
+        '--mode', 'plan',
+        '--sandbox',
+        '--print-timeout', ("{0}s" -f $TimeoutSec),
+        '-p='
+    )
+    $stdinContent = (@{
+        event   = 'user'
+        message = @{
+            role    = 'user'
+            content = $Prompt
+        }
+    } | ConvertTo-Json -Compress -Depth 4)
+    $authority = [ordered]@{
+        permissionMode = 'plan'
+        allowedTools   = 'READ_ONLY'
+        sandbox        = 'sandbox'
+        writableRoot   = $null
+        maxTurns       = 'n/a (agy stream-json)'
+        denyRules      = @()
+    }
 }
 
 # ---------------------------------------------------------------- run, bounded
@@ -2844,7 +2881,7 @@ if ($cfg.engine -eq 'claude') {
 # ArgumentList is a real collection and .NET applies correct per-argument
 # escaping (including the special .cmd rules), so a path with spaces survives.
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
-$psi.WorkingDirectory       = $WorkDir
+$psi.WorkingDirectory       = if ($cfg.engine -eq 'agy') { $agyWorkDir } else { $WorkDir }
 $psi.UseShellExecute        = $false
 $psi.CreateNoWindow         = $true
 [void]$psi.Environment.Remove('MLV_DISPATCH_RESERVATION_ID')
@@ -2992,6 +3029,10 @@ $enc=[Text.UTF8Encoding]::new($false)
     try { $containedHost.createdUtc = $proc.StartTime.ToUniversalTime().ToString('o') } catch { }
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
+} elseif ($cfg.engine -eq 'agy') {
+    $psi.FileName = $launchFile
+    foreach ($a in $launchArgv) { [void]$psi.ArgumentList.Add($a) }
+    $proc = [Diagnostics.Process]::Start($psi)
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
@@ -3297,6 +3338,52 @@ if ($cfg.engine -eq 'claude') {
         }
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
+    Write-Utf8NoBom $lastPath $final
+} elseif ($cfg.engine -eq 'agy') {
+    $agyInitModel = $null
+    $agyResult = $null
+    foreach ($line in ($stdout -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
+        try {
+            $ev = $trimmed | ConvertFrom-Json
+            $evName = $ev.PSObject.Properties['event']
+            if ($null -ne $evName -and $evName.Value -eq 'init' -and $null -ne $ev.PSObject.Properties['init']) {
+                $mProp = $ev.init.PSObject.Properties['model']
+                if ($null -ne $mProp) { $agyInitModel = [string]$mProp.Value }
+            } elseif ($null -ne $evName -and $evName.Value -eq 'result' -and $null -ne $ev.PSObject.Properties['result']) {
+                $agyResult = $ev.result
+            }
+        } catch { }
+    }
+    $agyStatus = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['status']) { [string]$agyResult.status } else { '' }
+    $agyReason = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['finished_reason']) { [string]$agyResult.finished_reason } else { '' }
+    $agyResponse = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['response']) { [string]$agyResult.response } else { '' }
+    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['num_turns']) { $numTurns = [int]$agyResult.num_turns }
+    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['usage']) {
+        $u = $agyResult.usage
+        if ($null -ne $u.PSObject.Properties['cache_read_tokens']) { $cacheReadTokens = [int64]$u.cache_read_tokens }
+        if ($null -ne $u.PSObject.Properties['output_tokens']) { $outputTokens = [int64]$u.output_tokens }
+    }
+    $agyModelMatches = ($null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
+    $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and $agyStatus -eq 'SUCCESS' -and
+                        -not ($agyReason -in @('timeout', 'error')) -and
+                        $agyModelMatches -and
+                        -not [string]::IsNullOrWhiteSpace($agyResponse))
+    if ($agyCleanSuccess) {
+        $final = $agyResponse
+        $ResolvedModel = $agyInitModel
+    } else {
+        $final = if (-not [string]::IsNullOrWhiteSpace($agyResponse)) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
+        $ResolvedModel = 'unknown'
+        if ($exitCode -eq 0) { $exitCode = 3 }
+        if (-not $failure) {
+            if (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
+            elseif ($agyReason -eq 'timeout') { $failure = 'agy-timeout' }
+            elseif ($agyStatus -ne 'SUCCESS') { $failure = "agy-status-$agyStatus" }
+            elseif ([string]::IsNullOrWhiteSpace($agyResponse)) { $failure = 'agy-empty-response' }
+        }
+    }
     Write-Utf8NoBom $lastPath $final
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
@@ -3611,7 +3698,7 @@ if (-not $NoWorktreeSweep) {
 $processEnded = ($exitCode -ne -999)
 # K4-EVIDENCE-BEGIN
 try {
-    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $final } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
 } catch {
     $workEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
 }
@@ -3860,6 +3947,7 @@ $receipt = [ordered]@{
         # says so explicitly instead of implying a free run.
         costUnavailableWhy = if ($null -ne $costUsd) { $null }
                              elseif ($cfg.engine -eq 'codex') { 'codex exec reports no cost telemetry' }
+                             elseif ($cfg.engine -eq 'agy') { 'agy stream-json reports no cost telemetry' }
                              else { 'claude json carried no total_cost_usd (died before emitting it?)' }
         numTurns           = $numTurns
         cacheCreateTokens  = $cacheCreateTokens
