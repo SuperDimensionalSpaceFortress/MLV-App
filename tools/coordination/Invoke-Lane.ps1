@@ -1185,6 +1185,23 @@ $ImageHolds = [System.Collections.Generic.List[object]]::new()
 $imageHoldRelease = $null
 # The inert host of a codex lane with images (see the launch below); $null on every other lane.
 $codexImageHost = $null
+$agyHost = $null
+$DIRECT_JOB_HOST_SOURCE = @'
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
+$t=$line.Split('.')
+function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
+function Fail([string]$kind,$err){
+  $path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+  [IO.File]::WriteAllText($tmp,"${kind}: $($err.Exception.GetBaseException().Message)",[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path); exit 127
+}
+$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
+for($i=4;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
+$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
+try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'codex-start-failed' $_}
+try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'codex-stdin-write-failed' $_}
+$c.WaitForExit(); exit $c.ExitCode
+'@
 $IMAGE_READER_KILL_WAIT_MS = 15000
 # r13 (Dot B2): the readers of a snapshot are the members of the lane's job, not the direct process: a descendant that was handed the path can outlive
 # its parent. The tree kill runs whether or not the direct process has exited, and only the job reporting no live member answers 'released'. Never throws.
@@ -1231,6 +1248,23 @@ function Stop-CodexDirectChildTree {
         try { if (-not ($member.WaitForExit($leftMs))) { return 'uncertain:wait-timeout' } } catch { return 'uncertain:tree-unreadable' }
     }
     if ($treeWalk.Uncertain) { return "uncertain:$($treeWalk.Uncertain)" }
+    return 'killed'
+}
+function Stop-AgyJobTree {
+    param([Parameter(Mandatory = $true)][IntPtr]$Job, [Parameter(Mandatory = $true)][double]$LimitMs, [switch]$OnlyIfActive)
+    if ($Job -eq [IntPtr]::Zero) { return 'uncertain:tree-unreadable' }
+    $limit = [int][math]::Max(1.0, [math]::Floor($LimitMs))
+    try {
+        if ($OnlyIfActive -and [MlvLaneJob]::WaitJobEmpty($Job, 0)) { return 'empty' }
+    } catch {
+        return 'uncertain:tree-unreadable'
+    }
+    try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
+    try {
+        if (-not [MlvLaneJob]::WaitJobEmpty($Job, $limit)) { return 'uncertain:wait-timeout' }
+    } catch {
+        return 'uncertain:tree-unreadable'
+    }
     return 'killed'
 }
 # `pwsh -File` cannot bind an array: it hands over ONE string, and a second path would bind positionally to
@@ -3035,9 +3069,16 @@ $enc=[Text.UTF8Encoding]::new($false)
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
 } elseif ($cfg.engine -eq 'agy') {
-    $psi.FileName = $launchFile
-    foreach ($a in $launchArgv) { [void]$psi.ArgumentList.Add($a) }
+    $agyHost = [pscustomobject]@{ Program = $launchFile; Args = @($launchArgv); FailurePath = "$base.agy-host-failure.txt" }
+    $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
+    $psi.ArgumentList.Clear()
+    foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($DIRECT_JOB_HOST_SOURCE)))) {
+        [void]$psi.ArgumentList.Add($a)
+    }
+    $jobHandle = [MlvLaneJob]::CreateKillOnClose()
     $proc = [System.Diagnostics.Process]::Start($psi)
+    [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
+    $jobAssigned = $true
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
@@ -3048,25 +3089,9 @@ $enc=[Text.UTF8Encoding]::new($false)
     # coercion, no console code page): failure path, stdin bytes, cwd, program, then each argument.
     if ($ImageHolds.Count -gt 0) {
         $codexImageHost = [pscustomobject]@{ Program = [string]$psi.FileName; Args = @($psi.ArgumentList); FailurePath = "$base.codex-host-failure.txt" }
-        $codexHostSource = @'
-$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
-$t=$line.Split('.')
-function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
-function Fail([string]$kind,$err){
-  $path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
-  [IO.File]::WriteAllText($tmp,"${kind}: $($err.Exception.GetBaseException().Message)",[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path); exit 127
-}
-$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
-for($i=4;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
-$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
-try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'codex-start-failed' $_}
-try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'codex-stdin-write-failed' $_}
-$c.WaitForExit(); exit $c.ExitCode
-'@
         $psi.FileName = (Get-Command pwsh.exe -ErrorAction Stop).Source
         $psi.ArgumentList.Clear()
-        foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($codexHostSource)))) {
+        foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($DIRECT_JOB_HOST_SOURCE)))) {
             [void]$psi.ArgumentList.Add($a)
         }
         $jobHandle = [MlvLaneJob]::CreateKillOnClose()
@@ -3152,7 +3177,10 @@ if ($cfg.engine -eq 'claude') {
     if ($writeRemMs -le 0) {
         throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
     }
-    $writeTask = $proc.StandardInput.WriteAsync($stdinContent)
+    $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
+    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program))
+    $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
+    $writeTask = $proc.StandardInput.WriteLineAsync($hostFrame -join '.')
     if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeRemMs))) {
         throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
     }
@@ -3171,17 +3199,26 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     # harvesting pipes, which descendants could otherwise keep open indefinitely.
     # r13 (Dot B2): a codex lane with images keeps its job open: Stop-CodexImageReaderTree below kills the tree and must still be able to ask whether it is empty.
     if ($null -eq $codexImageHost) {
-        if ($jobHandle -ne [IntPtr]::Zero) {
-            [void][MlvLaneJob]::CloseHandle($jobHandle)
-            $jobHandle = [IntPtr]::Zero
-        }
         if ($cfg.engine -eq 'agy') {
-            try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs 15000 } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
+            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                [void][MlvLaneJob]::CloseHandle($jobHandle)
+                $jobHandle = [IntPtr]::Zero
+            }
         } else {
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                [void][MlvLaneJob]::CloseHandle($jobHandle)
+                $jobHandle = [IntPtr]::Zero
+            }
             try { $proc.Kill($true) } catch { }
             try { [void]$proc.WaitForExit(15000) } catch { }
         }
     }
+}
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and $jobHandle -ne [IntPtr]::Zero) {
+    $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000 -OnlyIfActive
+    [void][MlvLaneJob]::CloseHandle($jobHandle)
+    $jobHandle = [IntPtr]::Zero
 }
 # r13 (Dot B2 on 01fa433d): the tree before anything else: a clean exit of the direct process says nothing about a descendant it left running. r13 fix iteration 2
 # (adversary A2 on afdc228b): before the stopwatch stops, so this wait is charged to the budget the verification below is given what is left of.
@@ -3249,6 +3286,11 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
     $hostFailure = try { [System.IO.File]::ReadAllText($codexImageHost.FailurePath) } catch { "codex-host-failure-unreadable: $($_.Exception.Message)" }
     $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
     if ($hostFailure -like 'codex-start-failed:*') { $exitCode = -999 }
+}
+if ($null -ne $agyHost -and $exitCode -eq 127 -and (Test-Path -LiteralPath $agyHost.FailurePath)) {
+    $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath) } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
+    $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
+    if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*') { $exitCode = -999 }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
 $hostDrain = $null
@@ -3525,7 +3567,13 @@ catch {
     }
     # r14 (Dot B3 on afdc228b): the direct path, which has no job and no hold. Its child can be alive here, and nothing after this point would stop it. The wait is on the lane's
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
-    if (($cfg.engine -eq 'codex' -or $cfg.engine -eq 'agy') -and $null -eq $codexImageHost -and $null -ne $proc) {
+    if ($cfg.engine -eq 'agy' -and $jobHandle -ne [IntPtr]::Zero) {
+        if (-not $sw.IsRunning) { $sw.Start() }
+        $directStopLimitMs = [math]::Min([double]$CODEX_DIRECT_KILL_WAIT_MS, [math]::Max([double]$IMAGE_VERIFY_FLOOR_MS, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $directStopLimitMs
+        [void][MlvLaneJob]::CloseHandle($jobHandle)
+        $jobHandle = [IntPtr]::Zero
+    } elseif (($cfg.engine -eq 'codex' -or $cfg.engine -eq 'agy') -and $null -eq $codexImageHost -and $null -ne $proc) {
         if (-not $sw.IsRunning) { $sw.Start() }
         $directStopLimitMs = [math]::Min([double]$CODEX_DIRECT_KILL_WAIT_MS, [math]::Max([double]$IMAGE_VERIFY_FLOOR_MS, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
         try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs $directStopLimitMs } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }

@@ -335,3 +335,32 @@ def test_agy_lane_rejects_negative_telemetry_and_conflicting_event_or_status(tmp
     rcpt3 = _run_lane(sub3, c3, lane="hydrogen")
     assert rcpt3["state"] != "complete"
     assert rcpt3.get("failure") == "agy-status-"
+
+
+def test_agy_lane_kills_lingering_descendant_after_parent_exit(tmp_path: Path):
+    import ctypes
+    pid_file = tmp_path / "child_pid.txt"
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, subprocess, sys\n"
+        "sys.stdin.read()\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    assert rcpt["state"] == "complete"
+    assert rcpt["outputDrainTimedOut"] is False
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(0x1000, False, child_pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if handle:
+        exit_code = ctypes.c_ulong()
+        ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+        k32.CloseHandle(handle)
+        if ok:
+            assert exit_code.value != 259  # STILL_ACTIVE
