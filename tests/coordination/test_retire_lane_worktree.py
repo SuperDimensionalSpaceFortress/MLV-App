@@ -4664,7 +4664,8 @@ def test_launcher_census_invoke_lane_ties_its_encoded_host_child_to_the_run_dir(
     assert "-File" not in host and "Start-Process" not in host and "WaitForExit()" in host, "the encoded host must only wait on its child"
     codex_host = t.split("$codexHostSource = @'", 1)[1].split("'@", 1)[0]
     assert "-File" not in codex_host and "Start-Process" not in codex_host and "WaitForExit()" in codex_host, "the codex image host must only wait on its child"
-    assert '$agyHostSource = $codexHostSource' in t and 'FailurePath = "$base.agy-host-failure.txt"' in t, "the AGY job host must share $codexHostSource and bind its failure marker to $RunDir"
+    agy_host = t.split("$agyHostSource = @'", 1)[1].split("'@", 1)[0]
+    assert "-File" not in agy_host and "Start-Process" not in agy_host and "WaitForExit()" in agy_host and 'FailurePath = "$base.agy-host-failure.txt"' in t, "the AGY job host must only wait on its child and bind its failure marker to $RunDir"
     assert "'-o', $lastPath," in t and '$lastPath' in t and "$imageArgs += @('-i', $attachment.path)" in t, "the codex child's argv no longer names the run dir"
 
 

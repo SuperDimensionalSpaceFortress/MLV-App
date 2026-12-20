@@ -1002,13 +1002,18 @@ public static class MlvLaneJob {
   }
   public static bool WaitJobEmpty(IntPtr job, int timeoutMs) {
     Stopwatch clock=Stopwatch.StartNew();
+    bool first=true;
     while(true) {
+      long elapsed=clock.ElapsedMilliseconds;
+      if(!first && elapsed>=timeoutMs) return false;
+      first=false;
       BASIC_ACCOUNTING info;
       if(!QueryInformationJobObject(job,1,out info,(uint)Marshal.SizeOf(typeof(BASIC_ACCOUNTING)),IntPtr.Zero))
         throw new Win32Exception(Marshal.GetLastWin32Error(),"QueryInformationJobObject");
       if(info.ActiveProcesses==0) return true;
-      if(clock.ElapsedMilliseconds>=timeoutMs) return false;
-      Thread.Sleep(25);
+      long left=timeoutMs-clock.ElapsedMilliseconds;
+      if(left<=0) return false;
+      Thread.Sleep((int)Math.Min(25, left));
     }
   }
   // r13 (Dot B2): an image hold whose readers are not known gone stays open until the lane PROCESS exits. Rooted here so that neither the end of a
@@ -1202,7 +1207,25 @@ try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'codex-start-failed' $_}
 try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'codex-stdin-write-failed' $_}
 $c.WaitForExit(); exit $c.ExitCode
 '@
-$agyHostSource = $codexHostSource
+$agyHostSource = @'
+$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+$line=[Console]::In.ReadLine(); if([string]::IsNullOrEmpty($line)){exit 126}
+$t=$line.Split('.')
+function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($t[$i]))}
+function Fail([string]$kind,$err){
+  $msg="${kind}: $($err.Exception.GetBaseException().Message)"
+  [Console]::Error.WriteLine($msg)
+  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path)}catch{}
+  exit 127
+}
+$p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
+for($i=5;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
+$p.UseShellExecute=$false; $p.RedirectStandardInput=$true
+if([DateTime]::UtcNow.Ticks -ge [long](Text 4)){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
+try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'agy-start-failed' $_}
+try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'agy-stdin-write-failed' $_}
+$c.WaitForExit(); exit $c.ExitCode
+'@
 $IMAGE_READER_KILL_WAIT_MS = 15000
 # r13 (Dot B2): the readers of a snapshot are the members of the lane's job, not the direct process: a descendant that was handed the path can outlive
 # its parent. The tree kill runs whether or not the direct process has exited, and only the job reporting no live member answers 'released'. Never throws.
@@ -3076,8 +3099,8 @@ $enc=[Text.UTF8Encoding]::new($false)
     foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($agyHostSource)))) {
         [void]$psi.ArgumentList.Add($a)
     }
-    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
     $jobHandle = [MlvLaneJob]::CreateKillOnClose()
+    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
     $proc = [System.Diagnostics.Process]::Start($psi)
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
@@ -3176,7 +3199,7 @@ if ($cfg.engine -eq 'claude') {
     $proc.StandardInput.Close()
 } elseif ($cfg.engine -eq 'agy') {
     $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
-    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program))
+    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineUtc.Ticks)))
     $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
     $frameLine = $hostFrame -join '.'
     $writeRemMs = [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)
@@ -3300,10 +3323,21 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
     $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
     if ($hostFailure -like 'codex-start-failed:*') { $exitCode = -999 }
 }
-if ($null -ne $agyHost -and $exitCode -eq 127 -and (Test-Path -LiteralPath $agyHost.FailurePath)) {
-    $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath) } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
-    $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
-    if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*' -or $hostFailure -like 'agy-host-failure-unreadable:*') { $exitCode = -999 }
+if ($null -ne $agyHost -and $exitCode -eq 127) {
+    if (Test-Path -LiteralPath $agyHost.FailurePath) {
+        $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath) } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
+    } elseif ($stderrText -match '(?m)^(agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)') {
+        $hostFailure = $Matches[1]
+    } else {
+        $hostFailure = 'agy-host-failure-unreadable: missing marker after host exit 127'
+    }
+    if ($hostFailure -like 'agy-timeout-before-start:*') {
+        $timedOut = $true
+        $exitCode = -1
+    } else {
+        $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
+        if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*' -or $hostFailure -like 'agy-host-failure-unreadable:*') { $exitCode = -999 }
+    }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
 $hostDrain = $null
@@ -3331,7 +3365,7 @@ if ($cfg.engine -eq 'codex') {
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
-$providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
+$providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
 # K4-ANSWER-END
 
 $final = ''
