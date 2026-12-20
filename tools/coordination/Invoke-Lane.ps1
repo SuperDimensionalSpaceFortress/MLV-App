@@ -3221,7 +3221,7 @@ if ($cfg.engine -eq 'claude') {
     $frameLine = $hostFrame -join '.'
     $writeRemMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))
     if ($writeRemMs -le 0) {
-        throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
+        throw [TimeoutException]::new("agy stdin write budget exhausted before send (${TimeoutSec}s deadline)")
     }
     $writeTask = $proc.StandardInput.WriteLineAsync($frameLine)
     if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeRemMs))) {
@@ -3688,7 +3688,7 @@ catch {
         $timedOut = $true
         $exitCode = -1
         $failure = $null
-        if ($cfg.engine -eq 'agy' -and ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write exceeded*')) {
+        if ($cfg.engine -eq 'agy' -and ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write budget exhausted*')) {
             $agyNoChildTimeout = $true
         }
     } else {
