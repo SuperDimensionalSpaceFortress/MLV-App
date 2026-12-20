@@ -1280,27 +1280,25 @@ function Stop-CodexDirectChildTree {
     return 'killed'
 }
 function Stop-AgyJobTree {
-    param([Parameter(Mandatory = $true)][IntPtr]$Job, [Parameter(Mandatory = $true)][double]$LimitMs, [switch]$OnlyIfActive)
+    param([Parameter(Mandatory = $true)][IntPtr]$Job, [Parameter(Mandatory = $true)][long]$DeadlineQpc, [switch]$OnlyIfActive)
     if ($Job -eq [IntPtr]::Zero) { return 'uncertain:tree-unreadable' }
-    $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
-    $limit = [int][math]::Max(1.0, [math]::Floor($LimitMs))
     $isEmpty = $false
     try {
         if ($OnlyIfActive) { $isEmpty = [MlvLaneJob]::WaitJobEmpty($Job, 0) }
     } catch {
         return 'uncertain:tree-unreadable'
     }
-    if ($stopClock.Elapsed.TotalMilliseconds -ge $LimitMs) { return 'uncertain:wait-timeout' }
+    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
     if ($OnlyIfActive -and $isEmpty) { return 'empty' }
     try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
-    $remWait = $limit - [int][math]::Ceiling($stopClock.Elapsed.TotalMilliseconds)
+    $remWait = [int][math]::Min(15000.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
     if ($remWait -le 0) { return 'uncertain:wait-timeout' }
     try {
         if (-not [MlvLaneJob]::WaitJobEmpty($Job, $remWait)) { return 'uncertain:wait-timeout' }
     } catch {
         return 'uncertain:tree-unreadable'
     }
-    if ($stopClock.Elapsed.TotalMilliseconds -ge $LimitMs) { return 'uncertain:wait-timeout' }
+    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
     return 'killed'
 }
 # `pwsh -File` cannot bind an array: it hands over ONE string, and a second path would bind positionally to
@@ -3245,8 +3243,7 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     # r13 (Dot B2): a codex lane with images keeps its job open: Stop-CodexImageReaderTree below kills the tree and must still be able to ask whether it is empty.
     if ($null -eq $codexImageHost) {
         if ($cfg.engine -eq 'agy') {
-            $agyTimeoutStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
-            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyTimeoutStopLimitMs
+            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc
             if ($jobHandle -ne [IntPtr]::Zero) {
                 [void][MlvLaneJob]::CloseHandle($jobHandle)
                 $jobHandle = [IntPtr]::Zero
@@ -3266,8 +3263,7 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut) {
         $timedOut = $true
     }
     if ($jobHandle -ne [IntPtr]::Zero) {
-        $agyCleanupLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
-        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyCleanupLimitMs -OnlyIfActive:(-not $timedOut)
+        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc -OnlyIfActive:(-not $timedOut)
         [void][MlvLaneJob]::CloseHandle($jobHandle)
         $jobHandle = [IntPtr]::Zero
     }
@@ -3335,6 +3331,10 @@ $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf
     -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true
+    $exitCode = -1
+}
 # r13: what the codex image host could not do (typed, like the same throw on the direct path). A start failure means no child ever ran. The host exits 127
 # after writing this file, and only that exit makes the file evidence.
 if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPath $codexImageHost.FailurePath)) {
@@ -3661,12 +3661,12 @@ catch {
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
     if ($cfg.engine -eq 'agy') {
         if (-not $sw.IsRunning) { $sw.Start() }
-        $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
         if ($jobAssigned) {
             if ($jobHandle -ne [IntPtr]::Zero) {
-                $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $directStopLimitMs
+                $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -DeadlineQpc $deadlineQpc
             }
         } elseif ($null -ne $proc) {
+            $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
             try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs $directStopLimitMs } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
         }
         if ($jobHandle -ne [IntPtr]::Zero) {
