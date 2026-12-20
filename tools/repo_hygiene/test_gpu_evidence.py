@@ -2136,13 +2136,18 @@ Add-Content "$PSScriptRoot/calls" $Id
     @unittest.skipUnless(os.name == 'nt', 'Windows FILE_SHARE_READ handle lock')
     def test_r93_luna_a1_pin_readonly_files_blocks_swap(self):
         with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / 'harness.exe'
+            pkg = Path(tmp) / 'pkg'
+            pkg.mkdir()
+            p = pkg / 'harness.exe'
             p.write_bytes(b'original')
             with gate._pin_readonly_files([p]):
                 with self.assertRaises(PermissionError):
                     p.write_bytes(b'swapped')
                 with self.assertRaises(PermissionError):
                     p.unlink()
+                if os.name == 'nt':
+                    with self.assertRaises(PermissionError):
+                        pkg.rename(Path(tmp) / 'pkg_swapped')
 
     def test_r72_sol_malformed_build_manifest_sha_reconciles(self):
         with tempfile.TemporaryDirectory() as tmp:

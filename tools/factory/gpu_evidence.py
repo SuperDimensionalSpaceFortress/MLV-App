@@ -909,10 +909,23 @@ def _pin_readonly_files(paths):
     k32.CloseHandle.restype = wintypes.BOOL
     invalid = wintypes.HANDLE(-1).value
     handles = []
+    seen_dirs = set()
     try:
         for p in paths:
-            _reject_reparse_point(Path(p).parent, Path(p))
-            handle = k32.CreateFileW(str(p), 0x80000000, 1, None, 3, 0x00200000, None)
+            path_obj = Path(p)
+            ancestors = [a for a in [path_obj.parent, *path_obj.parent.parents] if len(a.parts) > 1]
+            for ancestor in reversed(ancestors):
+                key = str(ancestor).lower()
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                _reject_reparse_point(ancestor.parent, ancestor)
+                dir_handle = k32.CreateFileW(str(ancestor), 0x00100001, 3, None, 3, 0x02200000, None)
+                if not dir_handle or dir_handle == invalid:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                handles.append(dir_handle)
+            _reject_reparse_point(path_obj.parent, path_obj)
+            handle = k32.CreateFileW(str(path_obj), 0x80000000, 1, None, 3, 0x00200000, None)
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
