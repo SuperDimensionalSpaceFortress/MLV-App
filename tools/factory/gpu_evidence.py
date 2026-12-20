@@ -1297,6 +1297,8 @@ def main():
             p.error('--capture-mesh requires --dll --harness --oracle --vectors and no scan options')
         capture_mesh(args.capture_mesh, args.dll, args.harness, args.oracle, args.vectors)
         return
+    if args.state is None:
+        p.error('--state is required for scan and work')
     if args.base is not None or args.head is not None:
         if not args.base or not args.head:
             p.error('--base and --head must be supplied together')

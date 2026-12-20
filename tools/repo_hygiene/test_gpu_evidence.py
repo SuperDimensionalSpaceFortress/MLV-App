@@ -2825,3 +2825,9 @@ Add-Content "$PSScriptRoot/calls" $Id
         bad_base['1'] = dict(bad_base['1'], aba=dict(bad_base['1']['aba'], trace=['A:17', 'B:17', 'B:17']))
         with self.assertRaisesRegex(ValueError, 'clip reuse'):
             gate.check_preview(bad_rows, bad_base)
+
+    def test_r128_luna_a1_cli_requires_state_for_scan_and_work(self):
+        with mock.patch.object(sys, 'argv', ['gpu_evidence.py', '--base', SHA, '--head', '1' * 40]):
+            with self.assertRaises(SystemExit) as cm:
+                gate.main()
+            self.assertNotEqual(cm.exception.code, 0)
