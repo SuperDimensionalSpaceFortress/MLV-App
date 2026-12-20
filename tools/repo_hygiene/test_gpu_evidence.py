@@ -2119,3 +2119,14 @@ Add-Content "$PSScriptRoot/calls" $Id
                     (one_side / 'result.json').write_text(json.dumps(res_payload), encoding='utf-8')
                     (one_side / 'venue-baseline.json').write_text(json.dumps(base_payload), encoding='utf-8')
                     self.assertEqual(gate.assess(plan, one_side), ('reconcile', 'venue baseline build identity incomplete'))
+
+    def test_r92_luna_a1_oversized_png_refused_without_oom(self):
+        import struct
+        import zlib
+        def _chunk(ctype, payload):
+            return struct.pack('>I', len(payload)) + ctype + payload + struct.pack('>I', zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+        ihdr = struct.pack('>IIBBBBB', 2147483647, 2, 8, 0, 0, 0, 0)
+        idat = zlib.compress(b'\x00' * 1024)
+        huge_png = b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
+        with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
+            gate._check_png(huge_png, 2147483647, 2)

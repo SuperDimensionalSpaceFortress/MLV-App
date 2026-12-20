@@ -339,6 +339,8 @@ def _check_png(raw_png, expected_w, expected_h):
             need_plte = (color_type == 3)
             stride = 1 + (w * channels[color_type] * bit_depth + 7) // 8
             expected_bytes = h * stride
+            require(w <= 16384 and h <= 16384 and expected_bytes <= 128 * 1024 * 1024,
+                    'preview screenshot file mismatch')
             saw_ihdr = True
         elif ctype == b'PLTE':
             require(not saw_plte and not saw_idat and not saw_iend and length % 3 == 0 and 3 <= length <= 768,
@@ -367,7 +369,7 @@ def _check_png(raw_png, expected_w, expected_h):
         raw_pixels = decomp.decompress(bytes(idat), expected_bytes)
         if not decomp.unconsumed_tail and not decomp.eof:
             raw_pixels += decomp.flush(max(1, expected_bytes - len(raw_pixels)))
-    except zlib.error as exc:
+    except (zlib.error, MemoryError) as exc:
         raise ValueError('preview screenshot file mismatch') from exc
     require(decomp.eof and not decomp.unconsumed_tail and not decomp.unused_data and len(raw_pixels) == expected_bytes,
             'preview screenshot file mismatch')
