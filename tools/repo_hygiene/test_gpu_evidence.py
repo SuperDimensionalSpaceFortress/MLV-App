@@ -339,7 +339,8 @@ function Get-Process {
                 self.assertEqual(gate.decision(plan, route)[0], 'pending')
                 gate.publish(route / 'result.json', dict(plan, status='timeout', running=True))
                 self.assertEqual(gate.work(state)[0]['role'], 'RECONCILE')
-                gate.publish(route / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False))
+                gate.publish(route / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False,
+                                                         buildManifestSha256=HEX))
                 item, = gate.work(state)
                 self.assertEqual(item['role'], 'BENCH' if i < 3 else 'REVIEW')
             gate.publish(route / 'result.json', dict(plan, status='measured', running=False))
@@ -2165,3 +2166,24 @@ Add-Content "$PSScriptRoot/calls" $Id
                 plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z',
                 buildManifestSha256='pending')), encoding='utf-8')
             self.assertEqual(gate.assess(plan, no_base), ('reconcile', 'venue baseline build identity incomplete'))
+
+    def test_r96_luna_a1_no_measurement_missing_build_manifest_sha_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview'])
+            no_base = root / 'no_baseline_missing_sha'
+            no_base.mkdir()
+            (no_base / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, no_base), ('reconcile', 'venue baseline build identity incomplete'))
+
+            both_missing = root / 'both_missing_sha'
+            both_missing.mkdir()
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            (both_missing / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+            (both_missing / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                measuredRows=0, chains=chain)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, both_missing), ('reconcile', 'venue baseline build identity incomplete'))

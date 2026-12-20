@@ -755,6 +755,10 @@ def assess(plan, folder, read_only=False):
             if summary.get('reason') == 'NO_MEASUREMENT' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
+        if status == 'NO_MEASUREMENT':
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
