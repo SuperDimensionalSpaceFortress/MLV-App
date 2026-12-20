@@ -3197,16 +3197,24 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
         if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
             $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
+        } elseif ($ftNoLoc -notmatch '^playback_smoke\.summary_frame_trace(?:\s+[A-Za-z0-9_-]+=(?:"[^"]*"|[^\s"]+))*\s*$') {
+            $validationFailures += "Malformed playback_smoke.summary_frame_trace record for session=$loopSummarySession."
         } else {
-            $ftRaw = ''
-            foreach ($ftFieldMatch in [regex]::Matches($ftNoLoc, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')) {
+            $ftRaw = $null
+            foreach ($ftFieldMatch in [regex]::Matches($ftNoLoc, '(?:^|\s)(?<key>[A-Za-z0-9_-]+)=(?:(?<quoted>"[^"]*")|(?<unquoted>[^\s"]+))(?=\s|$)')) {
                 if ($ftFieldMatch.Groups['key'].Value -ieq 'frames') {
-                    $ftRaw = $ftFieldMatch.Groups['value'].Value.Trim('"')
+                    $ftRaw = if ($ftFieldMatch.Groups['quoted'].Success) {
+                        $ftFieldMatch.Groups['quoted'].Value.Substring(1, $ftFieldMatch.Groups['quoted'].Value.Length - 2)
+                    } else {
+                        $ftFieldMatch.Groups['unquoted'].Value
+                    }
                     break
                 }
             }
-            if ([string]::IsNullOrWhiteSpace($ftRaw)) {
-                if ($null -eq $presentedFrames -or [int]$presentedFrames -gt 0) {
+            if ($null -eq $ftRaw) {
+                $validationFailures += "Malformed playback_smoke.summary_frame_trace frames field for session=$loopSummarySession."
+            } elseif ([string]::IsNullOrWhiteSpace($ftRaw)) {
+                if ($null -eq $presentedFrames -or [long]$presentedFrames -gt 0) {
                     $validationFailures += "Empty frames on playback_smoke.summary_frame_trace for session=$loopSummarySession."
                 }
             } else {
@@ -3214,7 +3222,7 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
                 $badTokens = @($rawTokens | Where-Object { $_ -notmatch '^\d+$' })
                 if ($badTokens.Count -gt 0) {
                     $validationFailures += "Invalid frame token(s) in playback_smoke.summary_frame_trace for session=${loopSummarySession}: $($badTokens -join ',')."
-                } elseif ($null -ne $presentedFrames -and $rawTokens.Count -gt [int]$presentedFrames) {
+                } elseif ($null -ne $presentedFrames -and [long]$rawTokens.Count -gt [long]$presentedFrames) {
                     $validationFailures += "Frame trace count ($($rawTokens.Count)) exceeds presentedFrames ($presentedFrames) on playback_smoke.summary_frame_trace for session=$loopSummarySession."
                 } else {
                     $validatedFrameTraceIds = $rawTokens

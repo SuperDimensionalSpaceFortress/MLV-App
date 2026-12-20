@@ -2940,7 +2940,7 @@ $traceBlock = [scriptblock]::Create($mTrace.Groups[1].Value)
 
 function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession, $presentedFrames = $null) {
     $validationFailures = @()
-    $inputPath = 'C:\fake\clip.MLV'
+    $inputPath = $null
     $clipLifecycleStress = $null
     . $traceBlock
     $receiptObj = [pscustomobject]@{
@@ -2957,7 +2957,7 @@ $ok = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,
 if (-not $ok.validation.ok -or ($ok.validation.trace.Count -ne 3)) { throw "single-space failed: $($ok | ConvertTo-Json -Compress)" }
 $singleJson = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4"') '7' 2
 $single = $singleJson | ConvertFrom-Json
-if (-not $single.validation.ok -or -not ($singleJson -match '"trace":\["C:\\\\fake\\\\clip\.MLV:4"\]')) {
+if (-not $single.validation.ok -or -not ($singleJson -match '"trace":\["clip:4"\]')) {
     throw "singleton trace must serialize as JSON array: $singleJson"
 }
 $okPathLoc = Test-TraceLines @(
@@ -2967,6 +2967,14 @@ $okPathLoc = Test-TraceLines @(
 if (-not $okPathLoc.validation.ok -or ($okPathLoc.validation.trace.Count -ne 2)) { throw "path/loc failed: $($okPathLoc | ConvertTo-Json -Compress)" }
 $decimalToken = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4.0"') '7' 2 | ConvertFrom-Json
 if ($decimalToken.validation.ok -or $decimalToken.failures[0] -notmatch 'Invalid frame token') { throw "decimal token 4.0 not rejected: $($decimalToken | ConvertTo-Json -Compress)" }
+$unclosedQuote = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4') '7' 2 | ConvertFrom-Json
+if ($unclosedQuote.validation.ok -or $unclosedQuote.failures[0] -notmatch 'Malformed') { throw "unclosed quote not rejected: $($unclosedQuote | ConvertTo-Json -Compress)" }
+$trailingJunk = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4"junk') '7' 2 | ConvertFrom-Json
+if ($trailingJunk.validation.ok -or $trailingJunk.failures[0] -notmatch 'Malformed') { throw "trailing junk not rejected: $($trailingJunk | ConvertTo-Json -Compress)" }
+$legacyField = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 legacy-frames="4" frames="9"') '7' 2 | ConvertFrom-Json
+if (-not $legacyField.validation.ok -or ($legacyField.validation.trace -join ',') -ne 'clip:9') { throw "legacy-frames polluted frames: $($legacyField | ConvertTo-Json -Compress)" }
+$wideCount = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4"') '7' 2147483648L | ConvertFrom-Json
+if (-not $wideCount.validation.ok -or ($wideCount.validation.trace -join ',') -ne 'clip:4') { throw "64-bit presentedFrames failed: $($wideCount | ConvertTo-Json -Compress)" }
 $dupLine = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"', 'playback_smoke.summary_frame_trace session=7 frames="7,8"') '7' | ConvertFrom-Json
 if ($dupLine.failures[0] -notmatch 'Conflicting') { throw "dup-line not rejected" }
 $caseDup = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 SESSION=7 frames="4,5,6"') '7' | ConvertFrom-Json
