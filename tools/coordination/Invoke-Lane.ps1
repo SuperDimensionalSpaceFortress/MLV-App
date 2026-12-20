@@ -3341,38 +3341,55 @@ if ($cfg.engine -eq 'claude') {
     Write-Utf8NoBom $lastPath $final
 } elseif ($cfg.engine -eq 'agy') {
     $agyInitModel = $null
-    $agyResult = $null
+    $agyStatus = ''
+    $agyReason = ''
+    $agyResponse = ''
     $agyInitSeen = $false
     $agyResultSeen = $false
     $agyOrderValid = $true
+    $strKind = [System.Text.Json.JsonValueKind]::String
+    $objKind = [System.Text.Json.JsonValueKind]::Object
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
+        $doc = $null
         try {
-            $ev = $trimmed | ConvertFrom-Json
-            $evName = $ev.PSObject.Properties['event']
-            if ($null -ne $evName -and $evName.Value -eq 'init') {
-                if ($agyResultSeen -or $agyInitSeen) { $agyOrderValid = $false }
-                $agyInitSeen = $true
-                if ($null -ne $ev.PSObject.Properties['init'] -and $null -ne $ev.init) {
-                    $mProp = $ev.init.PSObject.Properties['model']
-                    if ($null -ne $mProp -and $mProp.Value -is [string]) { $agyInitModel = $mProp.Value }
+            $doc = [System.Text.Json.JsonDocument]::Parse($trimmed)
+            $root = $doc.RootElement
+            $evProp = [System.Text.Json.JsonElement]::new()
+            if ($root.ValueKind -eq $objKind -and $root.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq $strKind) {
+                $evVal = $evProp.GetString()
+                if ($evVal -eq 'init') {
+                    if ($agyResultSeen -or $agyInitSeen) { $agyOrderValid = $false }
+                    $agyInitSeen = $true
+                    $initEl = [System.Text.Json.JsonElement]::new()
+                    $mEl = [System.Text.Json.JsonElement]::new()
+                    if ($root.TryGetProperty('init', [ref]$initEl) -and $initEl.ValueKind -eq $objKind -and $initEl.TryGetProperty('model', [ref]$mEl) -and $mEl.ValueKind -eq $strKind) {
+                        $agyInitModel = $mEl.GetString()
+                    }
+                } elseif ($evVal -eq 'result') {
+                    if (-not $agyInitSeen -or $agyResultSeen) { $agyOrderValid = $false }
+                    $agyResultSeen = $true
+                    $resEl = [System.Text.Json.JsonElement]::new()
+                    if ($root.TryGetProperty('result', [ref]$resEl) -and $resEl.ValueKind -eq $objKind) {
+                        $p = [System.Text.Json.JsonElement]::new()
+                        if ($resEl.TryGetProperty('status', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyStatus = $p.GetString() }
+                        if ($resEl.TryGetProperty('finished_reason', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyReason = $p.GetString() }
+                        if ($resEl.TryGetProperty('response', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyResponse = $p.GetString() }
+                        $nVal = [int]0
+                        if ($resEl.TryGetProperty('num_turns', [ref]$p) -and $p.TryGetInt32([ref]$nVal)) { $numTurns = $nVal }
+                        $uEl = [System.Text.Json.JsonElement]::new()
+                        if ($resEl.TryGetProperty('usage', [ref]$uEl) -and $uEl.ValueKind -eq $objKind) {
+                            $tVal = [int64]0
+                            if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.TryGetInt64([ref]$tVal)) { $cacheReadTokens = $tVal }
+                            if ($uEl.TryGetProperty('output_tokens', [ref]$p) -and $p.TryGetInt64([ref]$tVal)) { $outputTokens = $tVal }
+                        }
+                    }
                 }
-            } elseif ($null -ne $evName -and $evName.Value -eq 'result') {
-                if (-not $agyInitSeen -or $agyResultSeen) { $agyOrderValid = $false }
-                $agyResultSeen = $true
-                if ($null -ne $ev.PSObject.Properties['result']) { $agyResult = $ev.result }
             }
-        } catch { }
-    }
-    $agyStatus = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['status'] -and $agyResult.status -is [string]) { $agyResult.status } else { '' }
-    $agyReason = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['finished_reason'] -and $agyResult.finished_reason -is [string]) { $agyResult.finished_reason } else { '' }
-    $agyResponse = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['response'] -and $agyResult.response -is [string]) { $agyResult.response } else { '' }
-    try { if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['num_turns']) { $numTurns = [int]$agyResult.num_turns } } catch { }
-    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['usage'] -and $null -ne $agyResult.usage) {
-        $u = $agyResult.usage
-        try { if ($null -ne $u.PSObject.Properties['cache_read_tokens']) { $cacheReadTokens = [int64]$u.cache_read_tokens } } catch { }
-        try { if ($null -ne $u.PSObject.Properties['output_tokens']) { $outputTokens = [int64]$u.output_tokens } } catch { }
+        } catch { } finally {
+            if ($null -ne $doc) { $doc.Dispose() }
+        }
     }
     $agyModelMatches = ($agyOrderValid -and $null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
     $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and $agyStatus -eq 'SUCCESS' -and

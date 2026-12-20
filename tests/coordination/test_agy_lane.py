@@ -197,3 +197,12 @@ def test_agy_lane_rejects_malformed_pre_init_result(tmp_path: Path):
     assert rcpt["resolvedModel"] == "unknown"
     assert rcpt["exitCode"] != 0
     assert rcpt.get("failure") == "agy-event-order"
+
+
+def test_agy_lane_accepts_iso_timestamp_response(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "2026-12-20T12:34:56Z")
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] == "complete"
+    assert rcpt["complete"] is True
+    assert rcpt["exitCode"] == 0
+    assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"
