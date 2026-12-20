@@ -2141,3 +2141,20 @@ Add-Content "$PSScriptRoot/calls" $Id
                     p.write_bytes(b'swapped')
                 with self.assertRaises(PermissionError):
                     p.unlink()
+
+    def test_r72_sol_malformed_build_manifest_sha_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview'])
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            for status in ('NO_MEASUREMENT', 'busy', 'measured', 'partial'):
+                req_dir = root / f'malformed_{status}'
+                req_dir.mkdir()
+                (req_dir / 'result.json').write_text(json.dumps(dict(
+                    plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z',
+                    buildManifestSha256='pending')), encoding='utf-8')
+                (req_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                    measuredRows=0, chains=chain, buildManifestSha256='pending')), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, req_dir), ('reconcile', 'venue baseline build identity incomplete'))

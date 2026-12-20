@@ -704,6 +704,9 @@ def assess(plan, folder, read_only=False):
         if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
                 result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
             return 'reconcile', 'venue baseline build identity incomplete'
+        for build_sha in (summary.get('buildManifestSha256'), result.get('buildManifestSha256')):
+            if build_sha and (not isinstance(build_sha, str) or not HEX.fullmatch(build_sha.lower())):
+                return 'reconcile', 'venue baseline build identity incomplete'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
         if 'measuredRows' in summary and (not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
