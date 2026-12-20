@@ -627,7 +627,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
     vector_files = [p for p in sorted(vectors.rglob('*')) if not p.is_dir()] if vectors.is_dir() else [vectors]
-    with _pin_readonly_files(list(files.values()) + vector_files), _pin_directory(vectors):
+    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, _pin_directory(vectors):
         require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
         require(vectors_digest(vectors) == vec_sha, 'mesh vectors mismatch')
         stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
@@ -648,8 +648,14 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                     # Both commands have small, fixed outputs. Hash the child bytes directly,
                     # so a replacement log cannot supply its own digest after the process exits.
                     try:
-                        child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                               stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                        run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
+                                          stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                        if os.name != 'nt' and command[0] in pinned_fds:
+                            proc_fd = f'/proc/self/fd/{pinned_fds[command[0]]}'
+                            if os.path.exists(proc_fd):
+                                run_kwargs['executable'] = proc_fd
+                                run_kwargs['pass_fds'] = (pinned_fds[command[0]],)
+                        child = subprocess.run(command, **run_kwargs)
                     except subprocess.TimeoutExpired as exc:
                         if exc.stdout:
                             out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
@@ -882,7 +888,7 @@ def _pin_directory(directory, root=None):
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
-        yield
+        yield {}
     finally:
         for handle in reversed(handles):
             k32.CloseHandle(handle)
@@ -898,7 +904,7 @@ def _pin_readonly_files(paths):
                 fd = os.open(str(p), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
                 st = os.fstat(fd)
                 fds.append((p, fd, st.st_dev, st.st_ino))
-            yield
+            yield {p: fd for p, fd, _, _ in fds}
             for p, _, dev, ino in fds:
                 st = os.lstat(str(p))
                 require(st.st_dev == dev and st.st_ino == ino, 'mesh executable mismatch')
@@ -937,7 +943,7 @@ def _pin_readonly_files(paths):
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
-        yield
+        yield {}
     finally:
         for handle in reversed(handles):
             k32.CloseHandle(handle)
