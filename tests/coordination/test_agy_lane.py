@@ -371,3 +371,41 @@ def test_agy_lane_long_prompt_short_nonblank_response_completes(tmp_path: Path):
     rcpt = _run_lane(tmp_path, fake, lane="hydrogen", prompt="P" * 450)
     assert rcpt["state"] == "complete"
     assert rcpt["complete"] is True
+
+
+def test_agy_lane_timeout_without_init_does_not_report_model_mismatch(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys, time\n"
+        "sys.stdin.read()\n"
+        "time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "1",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True
+    assert rcpt.get("failure") is None

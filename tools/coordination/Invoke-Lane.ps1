@@ -3076,6 +3076,7 @@ $enc=[Text.UTF8Encoding]::new($false)
     foreach ($a in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($agyHostSource)))) {
         [void]$psi.ArgumentList.Add($a)
     }
+    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
     $jobHandle = [MlvLaneJob]::CreateKillOnClose()
     $proc = [System.Diagnostics.Process]::Start($psi)
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
@@ -3218,8 +3219,11 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     }
 }
 if ($cfg.engine -eq 'agy' -and -not $timedOut) {
+    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+        $timedOut = $true
+    }
     if ($jobHandle -ne [IntPtr]::Zero) {
-        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000 -OnlyIfActive
+        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000 -OnlyIfActive:(-not $timedOut)
         [void][MlvLaneJob]::CloseHandle($jobHandle)
         $jobHandle = [IntPtr]::Zero
     }
@@ -3294,7 +3298,7 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
 if ($null -ne $agyHost -and $exitCode -eq 127 -and (Test-Path -LiteralPath $agyHost.FailurePath)) {
     $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath) } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
     $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
-    if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*') { $exitCode = -999 }
+    if ($hostFailure -like 'codex-start-failed:*' -or $hostFailure -like 'agy-start-failed:*' -or $hostFailure -like 'agy-host-failure-unreadable:*') { $exitCode = -999 }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
 $hostDrain = $null
@@ -3499,7 +3503,7 @@ if ($cfg.engine -eq 'claude') {
         $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
-        if (-not $failure) {
+        if (-not $failure -and -not $timedOut) {
             if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key' }
             elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
             elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
