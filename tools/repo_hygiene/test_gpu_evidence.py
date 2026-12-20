@@ -2263,3 +2263,12 @@ Add-Content "$PSScriptRoot/calls" $Id
                 if os.name == 'nt':
                     with self.assertRaises(PermissionError):
                         vdir.rename(root / 'vectors_swapped')
+
+    def test_r102_luna_a1_cli_rejects_partial_scan_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for extra in (['--base', '0' * 40], ['--head', '1' * 40], ['--base', '', '--head', '1' * 40]):
+                res = subprocess.run(
+                    [sys.executable, '-B', str(ROOT / 'tools/factory/gpu_evidence.py'), '--state', tmp, *extra],
+                    capture_output=True, text=True)
+                self.assertEqual(res.returncode, 2, (extra, res.stderr))
+                self.assertIn('--base and --head must be supplied together', res.stderr)

@@ -1155,16 +1155,18 @@ def main():
         check_bench_admission(Path(request), expected_hash, card, state=args.admit_state)
         return
     if args.bind:
-        if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
+        if not (args.exe and args.dll and args.archive_sha256) or args.base is not None or args.head is not None:
             p.error('--bind requires --exe --dll --archive-sha256 and no scan options')
         bind(args.bind, args.exe, args.dll, args.archive_sha256, args.harness, args.oracle, args.vectors)
         return
     if args.capture_mesh:
-        if not (args.dll and args.harness and args.oracle and args.vectors) or args.base or args.head:
+        if not (args.dll and args.harness and args.oracle and args.vectors) or args.base is not None or args.head is not None:
             p.error('--capture-mesh requires --dll --harness --oracle --vectors and no scan options')
         capture_mesh(args.capture_mesh, args.dll, args.harness, args.oracle, args.vectors)
         return
-    if args.base or args.head:
+    if args.base is not None or args.head is not None:
+        if not args.base or not args.head:
+            p.error('--base and --head must be supplied together')
         scan(args.state, args.repo, args.base, args.head)
     print(json.dumps(work(args.state)))
 
