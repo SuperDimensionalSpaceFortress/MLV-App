@@ -281,6 +281,13 @@ def test_agy_lane_rejects_uppercase_timeout_and_zero_width_response(tmp_path: Pa
     assert rcpt1["state"] != "complete"
     assert rcpt1.get("failure") == "agy-timeout"
 
+    sub_pad = tmp_path / "pad"
+    sub_pad.mkdir()
+    fake_pad = _make_fake_agy(sub_pad, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason=" timeout ")
+    rcpt_pad = _run_lane(sub_pad, fake_pad, lane="hydrogen")
+    assert rcpt_pad["state"] != "complete"
+    assert rcpt_pad.get("failure") == "agy-timeout"
+
     sub = tmp_path / "zw"
     sub.mkdir()
     fake2 = _make_fake_agy(sub, "gemini-4-hydrogen-high", "SUCCESS", "\u200b")

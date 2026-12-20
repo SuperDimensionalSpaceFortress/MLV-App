@@ -2341,9 +2341,6 @@ $scratchDir = $null
 # the provider did no work. Detected from raw output after harvest; see lane-provider-refusal.ps1.
 $providerRefusal = $null
 # Set at the top of the try; initialised here so the finally's receipt never reads an unset variable.
-if ($cfg.engine -eq 'agy' -and $AllowEdits) {
-    throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)"
-}
 $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 # Harvested child stdout; initialised here so the finally can classify work evidence on every path.
@@ -3442,10 +3439,11 @@ if ($cfg.engine -eq 'claude') {
     }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
+    $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
     $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
-                        -not ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReason, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
+                        -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
                         $agyModelMatches -and
                         -not $agyResponseBlank)
     if ($agyCleanSuccess) {
@@ -3460,8 +3458,8 @@ if ($cfg.engine -eq 'claude') {
             elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
             elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
             elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
-            elseif ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
-            elseif ([string]::Equals($agyReason, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
+            elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
+            elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
             elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
             elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
         }
