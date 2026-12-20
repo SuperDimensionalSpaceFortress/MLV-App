@@ -34588,6 +34588,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeParityMatchCount = 0;
     m_playbackSmokeFirstPresentedFrame = -1;
     m_playbackSmokeLastPresentedFrame = -1;
+    m_playbackSmokeFrameTrace.clear();
     // Per-session flag (the contact-sheet span reads it). The engine wrap recorder is NOT reset here: it
     // is process-cumulative, so a wrap during a warm-up play (Look Assist Auto-warmup settle) still
     // reaches the summary's wrapped=/wrap_count= fields.
@@ -35141,6 +35142,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     m_playbackSmokeLastPresentedTime = now;
     m_playbackSmokeLastPresentedFrame = static_cast<int>( displayFrame );
     ++m_playbackSmokePresentedFrames;
+    if( m_playbackSmokeFrameTrace.size() < 4096 )
+        m_playbackSmokeFrameTrace.append( QString::number( static_cast<qlonglong>( displayFrame ) ) );
     // PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a present whose requested frame is known bad showed a substitute (r1
     // adversary A3: only when one exists; an all-bad clip has none to count).
     if( m_pMlvObject && mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( displayFrame ) )
@@ -38594,6 +38597,11 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( static_cast<qulonglong>( m_badFramesSkippedThisPlay ) )
                .arg( static_cast<qlonglong>( m_pMlvObject ? mlvBadFrameCount( m_pMlvObject ) : 0 ) );
+
+    qInfo().noquote()
+        << QStringLiteral( "playback_smoke.summary_frame_trace session=%1 frames=\"%2\"" )
+               .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
+               .arg( m_playbackSmokeFrameTrace.join( QLatin1Char(',') ) );
 
     // CUDA-HEADROOM-1: an unpaced run says so (the summary format string is pinned); nothing when it is not asked.
     // The nonce goes through a local: the summary's run-nonce .arg is a stop statement pinned to occur exactly once.

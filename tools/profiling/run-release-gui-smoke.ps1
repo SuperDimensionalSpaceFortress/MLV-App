@@ -3173,8 +3173,8 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
     $validationFailures += ("Playback artifact detector verdict FAIL: " + (($playbackArtifacts.detail) -replace '\s+', ' '))
 }
 
-$observedTrace = @()
-$clipLeaf = if ($ClipPath) { Split-Path -Leaf $ClipPath } else { 'clip' }
+$observedTrace = $null
+$clipFull = if ($ClipPath) { [System.IO.Path]::GetFullPath($ClipPath) } else { 'clip' }
 if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
     $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
 } elseif ($clipLifecycleStress -and [int](Get-ObjectPropertyValue $clipLifecycleStress 'ok') -eq 1 -and
@@ -3182,27 +3182,27 @@ if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -co
           [int](Get-ObjectPropertyValue $clipLifecycleStress 'reopened') -eq 1) {
     $swIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'switch_input')
     $reIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'reopen_input')
-    $clipA = if ($reIn) { Split-Path -Leaf $reIn } else { $clipLeaf }
-    $clipB = if ($swIn) { Split-Path -Leaf $swIn } else { 'switch_clip' }
     $fB = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_switch'
     $fA2 = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_reopen'
-    $fA1 = if ($null -ne $firstPresentedFrame) { $firstPresentedFrame } else { $fA2 }
-    $observedTrace = @("${clipA}:${fA1}", "${clipB}:${fB}", "${clipA}:${fA2}")
-} elseif ($presentedFrames -gt 0 -and $null -ne $firstPresentedFrame) {
     $firstCounter = Get-GuiSmokeExactCounter -Value $firstPresentedFrame
-    $lastCounter = Get-GuiSmokeExactCounter -Value $lastPresentedFrame
-    if ($firstCounter.ok -and $lastCounter.ok) {
-        $f0 = [int64]$firstCounter.value
-        $f1 = [int64]$lastCounter.value
-        if ($presentedFrames -eq 1) {
-            $observedTrace = @("${clipLeaf}:${f0}")
-        } elseif (($f1 - $f0 + 1) -eq $presentedFrames) {
-            $observedTrace = @($f0..$f1 | ForEach-Object { "${clipLeaf}:$_" })
-        } else {
-            $observedTrace = @(0..($presentedFrames - 1) | ForEach-Object {
-                $fid = if ($_ -eq ($presentedFrames - 1)) { $f1 } else { $f0 + $_ }
-                "${clipLeaf}:${fid}"
-            })
+    if (-not [string]::IsNullOrWhiteSpace($reIn) -and -not [string]::IsNullOrWhiteSpace($swIn) -and
+        $firstCounter.ok -and $null -ne $fB -and $null -ne $fA2) {
+        $clipA = [System.IO.Path]::GetFullPath($reIn)
+        $clipB = [System.IO.Path]::GetFullPath($swIn)
+        if ($clipA -ne $clipB) {
+            $observedTrace = @("${clipA}:$($firstCounter.value)", "${clipB}:${fB}", "${clipA}:${fA2}")
+        }
+    }
+} else {
+    $frameTraceLine = $recentLines | Where-Object { $_ -match 'playback_smoke\.summary_frame_trace\s' } | Select-Object -Last 1
+    if ($frameTraceLine) {
+        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
+        $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
+        if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {
+            $ftIds = @($ftRaw -split ',' | Where-Object { $_ -match '^\d+$' })
+            if ($ftIds.Count -gt 0 -and ($null -eq $presentedFrames -or $ftIds.Count -eq [int]$presentedFrames)) {
+                $observedTrace = @($ftIds | ForEach-Object { "${clipFull}:$_" })
+            }
         }
     }
 }
@@ -3213,7 +3213,7 @@ $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomo
     cpuSettled = [bool]$cpuSettled
     systemCpuSettled = [bool]$preLaunchSystemCpuSettle.settled
     presentedFrames = $presentedFrames
-    trace = @($observedTrace)
+    trace = if ($null -ne $observedTrace) { @($observedTrace) } else { $null }
     allowZeroPresentedFrames = [bool]$AllowZeroPresentedFrames
     launchOnlyProbe = [bool]$LaunchOnlyProbe
     firstPresentedFrame = $firstPresentedFrame

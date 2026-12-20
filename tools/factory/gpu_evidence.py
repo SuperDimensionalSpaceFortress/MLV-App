@@ -262,7 +262,8 @@ def check_preview(rows, baseline):
                 (r['mode'] != 'no-readback' or r['readbacks'] == 0), 'presentation regression')
         if r['mode'] == 'aba':
             a, b, c = r['trace'][:3]
-            require(a == c and a != b, 'clip reuse')
+            ca, cb, cc = (x.rsplit(':', 1)[0] for x in (a, b, c))
+            require(ca == cc and ca != cb, 'clip reuse')
 
 
 def _reject_reparse_point(root, target):

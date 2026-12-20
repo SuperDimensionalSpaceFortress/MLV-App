@@ -2792,3 +2792,36 @@ Add-Content "$PSScriptRoot/calls" $Id
                 plan, status='measured', running=False, exe=HEX, dll=HEX,
                 startedAtUtc='2026-12-17T00:00:00Z', buildManifestSha256=bm_sha)), encoding='utf-8')
             self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+    def test_r79_sol_blockers(self):
+        # ABA clip reuse accepts A:1 -> B:17 -> A:17 (different frame ids on same clip A) and still rejects A:17 -> B:17 -> B:17
+        rows = []
+        baseline = {}
+        for s in (1, 2, 4, 8):
+            baseline[str(s)] = {}
+            for mode in ('cold', 'warm', 'seek', 'pause', 'aba', 'no-readback'):
+                trace = ['A:1', 'B:17', 'A:17'] if mode == 'aba' else ['A:17']
+                cuda = mode != 'cold'
+                actual_scale = 1 if (cuda and (s == 8 or mode in ('seek', 'pause'))) else s
+                row = dict(
+                    scale=s, mode=mode, frames=len(trace), cuda_frames=(len(trace) if cuda else 0),
+                    trace=trace, display_width=1920, display_height=800,
+                    readbacks=(0 if mode == 'no-readback' else len(trace)),
+                    actual_scale=actual_scale, display_hash=HEX,
+                )
+                if actual_scale != s and cuda:
+                    row['reason'] = 'DECLARED_CLAMP'
+                if not cuda:
+                    row['reason'] = 'COLD_CPU'
+                rows.append(row)
+                baseline[str(s)][mode] = dict(
+                    backend=('cuda' if cuda else 'cpu-fallback'),
+                    trace=trace, actual_scale=actual_scale, display_hash=HEX,
+                    rawc_width=1920, rawc_height=800, reason=row.get('reason', ''),
+                )
+        gate.check_preview(rows, baseline)
+        bad_rows = [dict(r, trace=['A:17', 'B:17', 'B:17']) if (r['scale'] == 1 and r['mode'] == 'aba') else r for r in rows]
+        bad_base = {k: dict(v) for k, v in baseline.items()}
+        bad_base['1'] = dict(bad_base['1'], aba=dict(bad_base['1']['aba'], trace=['A:17', 'B:17', 'B:17']))
+        with self.assertRaisesRegex(ValueError, 'clip reuse'):
+            gate.check_preview(bad_rows, bad_base)
