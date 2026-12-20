@@ -3174,10 +3174,37 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
 }
 
 $observedTrace = @()
+$clipLeaf = if ($ClipPath) { Split-Path -Leaf $ClipPath } else { 'clip' }
 if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
     $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
-} elseif ($presentedFrames -gt 0) {
-    $observedTrace = @(1..$presentedFrames | ForEach-Object { "frame:$_" })
+} elseif ($clipLifecycleStress -and [int](Get-ObjectPropertyValue $clipLifecycleStress 'ok') -eq 1 -and
+          [int](Get-ObjectPropertyValue $clipLifecycleStress 'switched') -eq 1 -and
+          [int](Get-ObjectPropertyValue $clipLifecycleStress 'reopened') -eq 1) {
+    $swIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'switch_input')
+    $reIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'reopen_input')
+    $clipA = if ($reIn) { Split-Path -Leaf $reIn } else { $clipLeaf }
+    $clipB = if ($swIn) { Split-Path -Leaf $swIn } else { 'switch_clip' }
+    $fB = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_switch'
+    $fA2 = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_reopen'
+    $fA1 = if ($null -ne $firstPresentedFrame) { $firstPresentedFrame } else { $fA2 }
+    $observedTrace = @("${clipA}:${fA1}", "${clipB}:${fB}", "${clipA}:${fA2}")
+} elseif ($presentedFrames -gt 0 -and $null -ne $firstPresentedFrame) {
+    $firstCounter = Get-GuiSmokeExactCounter -Value $firstPresentedFrame
+    $lastCounter = Get-GuiSmokeExactCounter -Value $lastPresentedFrame
+    if ($firstCounter.ok -and $lastCounter.ok) {
+        $f0 = [int64]$firstCounter.value
+        $f1 = [int64]$lastCounter.value
+        if ($presentedFrames -eq 1) {
+            $observedTrace = @("${clipLeaf}:${f0}")
+        } elseif (($f1 - $f0 + 1) -eq $presentedFrames) {
+            $observedTrace = @($f0..$f1 | ForEach-Object { "${clipLeaf}:$_" })
+        } else {
+            $observedTrace = @(0..($presentedFrames - 1) | ForEach-Object {
+                $fid = if ($_ -eq ($presentedFrames - 1)) { $f1 } else { $f0 + $_ }
+                "${clipLeaf}:${fid}"
+            })
+        }
+    }
 }
 
 $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomobject]@{

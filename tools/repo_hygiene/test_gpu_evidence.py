@@ -339,9 +339,9 @@ function Get-Process {
                 self.assertEqual(gate.decision(plan, route)[0], 'pending')
                 gate.publish(route / 'result.json', dict(plan, status='timeout', running=True))
                 self.assertEqual(gate.work(state)[0]['role'], 'RECONCILE')
-                gate.publish(route / 'build-manifest.json', {})
+                gate.publish(route / 'venue-stage-manifest.json', dict(sourceCommit=SHA))
                 gate.publish(route / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False,
-                                                         buildManifestSha256=gate.digest(route / 'build-manifest.json')))
+                                                         buildManifestSha256=gate.digest(route / 'venue-stage-manifest.json')))
                 item, = gate.work(state)
                 self.assertEqual(item['role'], 'BENCH' if i < 3 else 'REVIEW')
             gate.publish(route / 'result.json', dict(plan, status='measured', running=False))
@@ -605,8 +605,8 @@ function Get-Process {
             # The retry was queued before the prior worker's raw evidence returned.
             gate.publish(folder.parent / '2/request.json', dict(plan, attempt=2))
             self.assertEqual([j['role'] for j in gate.work(state)], ['RECONCILE'])
-            gate.publish(folder / 'build-manifest.json', {})
-            m_sha = gate.digest(folder / 'build-manifest.json')
+            gate.publish(folder / 'venue-stage-manifest.json', dict(sourceCommit=SHA))
+            m_sha = gate.digest(folder / 'venue-stage-manifest.json')
             gate.publish(folder / 'result.json', dict(plan, status='busy', running=False, buildManifestSha256=m_sha))
             for stopped in (dict(chain, terminationConfirmed=True),
                             dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
@@ -619,8 +619,8 @@ function Get-Process {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
-            gate.publish(root / 'build-manifest.json', {})
-            m_sha = gate.digest(root / 'build-manifest.json')
+            gate.publish(root / 'venue-stage-manifest.json', dict(sourceCommit=SHA))
+            m_sha = gate.digest(root / 'venue-stage-manifest.json')
             gate.publish(root / 'result.json', dict(plan, status='measured', running=False,
                                                     exe=HEX, dll=HEX, buildManifestSha256=m_sha))
             gate.publish(root / 'binding.json', dict(source=SHA, host='bachelor', exe=HEX, dll=HEX))
@@ -2770,4 +2770,25 @@ Add-Content "$PSScriptRoot/calls" $Id
             plan = gate.plan_for(SHA, ['platform/cocoa/Export.m'], 'ultra-magnus', 1)
             (root / 'result.json').write_text(json.dumps(dict(
                 plan, status='NO_MEASUREMENT', running=False, buildManifestSha256='a' * 64)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+    def test_r78_sol_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'build-manifest.json').write_text(json.dumps(dict(
+                head=SHA, provenanceStampSha=SHA, dirty=False)), encoding='utf-8')
+            bm_sha = gate.digest(root / 'build-manifest.json')
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z',
+                buildManifestSha256=bm_sha)), encoding='utf-8')
+            (root / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT', measuredRows=0,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)],
+                buildManifestSha256=bm_sha)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='measured', running=False, exe=HEX, dll=HEX,
+                startedAtUtc='2026-12-17T00:00:00Z', buildManifestSha256=bm_sha)), encoding='utf-8')
             self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))

@@ -737,7 +737,7 @@ def _check_staged_manifest(folder, plan, result, summary):
                 or ('provenanceStampSha' in build_doc and build_doc.get('provenanceStampSha') != plan['source'])
                 or ('dirty' in build_doc and build_doc.get('dirty') is not False)):
             return 'reconcile', 'venue baseline build mismatch'
-        if expected_sha is None:
+        if expected_sha is None and result.get('status') in ('measured', 'partial') and (summary is None or summary.get('reason') != 'NO_MEASUREMENT'):
             expected_sha = digest(build_path).lower()
     if expected_sha is None and result.get('status') == 'measured' and 'preview' not in plan.get('cases', ()) and not (folder / 'venue-baseline.json').exists():
         b_path = folder / 'binding.json'
