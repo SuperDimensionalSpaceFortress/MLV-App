@@ -339,8 +339,9 @@ function Get-Process {
                 self.assertEqual(gate.decision(plan, route)[0], 'pending')
                 gate.publish(route / 'result.json', dict(plan, status='timeout', running=True))
                 self.assertEqual(gate.work(state)[0]['role'], 'RECONCILE')
+                gate.publish(route / 'build-manifest.json', {})
                 gate.publish(route / 'result.json', dict(plan, status='NO_MEASUREMENT', running=False,
-                                                         buildManifestSha256=HEX))
+                                                         buildManifestSha256=gate.digest(route / 'build-manifest.json')))
                 item, = gate.work(state)
                 self.assertEqual(item['role'], 'BENCH' if i < 3 else 'REVIEW')
             gate.publish(route / 'result.json', dict(plan, status='measured', running=False))
@@ -604,24 +605,28 @@ function Get-Process {
             # The retry was queued before the prior worker's raw evidence returned.
             gate.publish(folder.parent / '2/request.json', dict(plan, attempt=2))
             self.assertEqual([j['role'] for j in gate.work(state)], ['RECONCILE'])
-            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False, buildManifestSha256=HEX))
+            gate.publish(folder / 'build-manifest.json', {})
+            m_sha = gate.digest(folder / 'build-manifest.json')
+            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False, buildManifestSha256=m_sha))
             for stopped in (dict(chain, terminationConfirmed=True),
                             dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
                 gate.publish(folder / 'venue-baseline.json',
                              dict(baseline, exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
-                                  chains=[stopped], buildManifestSha256=HEX))
+                                  chains=[stopped], buildManifestSha256=m_sha))
                 self.assertEqual(gate.decision(plan, folder)[0], 'retry')
 
     def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
+            gate.publish(root / 'build-manifest.json', {})
+            m_sha = gate.digest(root / 'build-manifest.json')
             gate.publish(root / 'result.json', dict(plan, status='measured', running=False,
-                                                    exe=HEX, dll=HEX, buildManifestSha256=HEX))
+                                                    exe=HEX, dll=HEX, buildManifestSha256=m_sha))
             gate.publish(root / 'binding.json', dict(source=SHA, host='bachelor', exe=HEX, dll=HEX))
             baseline = dict(schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA,
                             venue='bachelor', exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
-                            chains=[{'terminationConfirmed': True}], buildManifestSha256=HEX)
+                            chains=[{'terminationConfirmed': True}], buildManifestSha256=m_sha)
             gate.publish(root / 'venue-baseline.json', baseline)
             self.assertEqual(gate.assess(plan, root)[0], 'retry')
             baseline['chains'] = [{'terminationConfirmed': False}]
@@ -2502,3 +2507,13 @@ Add-Content "$PSScriptRoot/calls" $Id
                             archive=HEX, release_manifest=gate.digest(root / 'build-manifest.json'), cuda_manifest=HEX)
             with mock.patch.object(gate, 'build_identity', return_value=identity):
                 self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+    def test_r115_luna_a1_no_measurement_omitted_build_manifest_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, buildManifestSha256='a' * 64)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build identity incomplete'))
+            (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))

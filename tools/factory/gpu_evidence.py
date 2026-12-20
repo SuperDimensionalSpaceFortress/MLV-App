@@ -751,12 +751,6 @@ def assess(plan, folder, read_only=False):
         if summary.get('reason') == 'NO_MEASUREMENT' and (
                 not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
             require(False, 'invalid baseline')
-        manifest_path = folder / 'build-manifest.json'
-        if manifest_path.is_file():
-            manifest_sha = digest(manifest_path).lower()
-            for present, build_sha in (('buildManifestSha256' in summary, s_sha), ('buildManifestSha256' in result, r_sha)):
-                if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
-                    return 'reconcile', 'venue baseline build mismatch'
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if chains is not None and not isinstance(chains, list):
@@ -780,6 +774,22 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
+    needs_manifest_bind = (
+        'buildManifestSha256' in result
+        or status == 'NO_MEASUREMENT'
+        or (summary is not None and (summary.get('reason') == 'NO_MEASUREMENT' or 'buildManifestSha256' in summary))
+    )
+    if needs_manifest_bind:
+        manifest_path = folder / 'build-manifest.json'
+        if not manifest_path.is_file():
+            return 'reconcile', 'venue baseline build identity incomplete'
+        manifest_sha = digest(manifest_path).lower()
+        r_sha = result.get('buildManifestSha256')
+        s_sha = summary.get('buildManifestSha256') if summary is not None else None
+        for present, build_sha in (('buildManifestSha256' in result, r_sha),
+                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
+            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
+                return 'reconcile', 'venue baseline build mismatch'
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
         if _is_occupied_dir(folder):
             return 'reconcile', 'occupied request directory'
