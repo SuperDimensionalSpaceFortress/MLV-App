@@ -3142,6 +3142,14 @@ if ($cfg.engine -eq 'claude') {
     $hostFrame += @($codexImageHost.Args | ForEach-Object { & $hostText $_ })
     $proc.StandardInput.WriteLine($hostFrame -join '.')
     $proc.StandardInput.Close()
+} elseif ($cfg.engine -eq 'agy') {
+    $writeRemMs = [math]::Max(1.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+    $writeTask = $proc.StandardInput.WriteAsync($stdinContent)
+    if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeRemMs))) {
+        try { $proc.Kill($true) } catch { }
+        throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
+    }
+    $proc.StandardInput.Close()
 } else {
     $proc.StandardInput.Write($stdinContent)
     $proc.StandardInput.Close()
@@ -3347,8 +3355,20 @@ if ($cfg.engine -eq 'claude') {
     $agyInitSeen = $false
     $agyResultSeen = $false
     $agyOrderValid = $true
+    $agyDuplicateKey = $false
+    $agyReasonInvalid = $false
     $strKind = [System.Text.Json.JsonValueKind]::String
     $objKind = [System.Text.Json.JsonValueKind]::Object
+    $numKind = [System.Text.Json.JsonValueKind]::Number
+    $nullKind = [System.Text.Json.JsonValueKind]::Null
+    $hasDuplicateKeys = {
+        param([System.Text.Json.JsonElement]$el)
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($prop in $el.EnumerateObject()) {
+            if (-not $seen.Add($prop.Name)) { return $true }
+        }
+        return $false
+    }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
@@ -3356,33 +3376,48 @@ if ($cfg.engine -eq 'claude') {
         try {
             $doc = [System.Text.Json.JsonDocument]::Parse($trimmed)
             $root = $doc.RootElement
+            if ($root.ValueKind -eq $objKind -and (& $hasDuplicateKeys $root)) { $agyDuplicateKey = $true }
             $evProp = [System.Text.Json.JsonElement]::new()
             if ($root.ValueKind -eq $objKind -and $root.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq $strKind) {
                 $evVal = $evProp.GetString()
-                if ($evVal -eq 'init') {
+                if ([string]::Equals($evVal, 'init', [System.StringComparison]::Ordinal)) {
                     if ($agyResultSeen -or $agyInitSeen) { $agyOrderValid = $false }
                     $agyInitSeen = $true
                     $initEl = [System.Text.Json.JsonElement]::new()
                     $mEl = [System.Text.Json.JsonElement]::new()
-                    if ($root.TryGetProperty('init', [ref]$initEl) -and $initEl.ValueKind -eq $objKind -and $initEl.TryGetProperty('model', [ref]$mEl) -and $mEl.ValueKind -eq $strKind) {
-                        $agyInitModel = $mEl.GetString()
+                    if ($root.TryGetProperty('init', [ref]$initEl) -and $initEl.ValueKind -eq $objKind) {
+                        if (& $hasDuplicateKeys $initEl) { $agyDuplicateKey = $true }
+                        if ($initEl.TryGetProperty('model', [ref]$mEl) -and $mEl.ValueKind -eq $strKind) {
+                            $agyInitModel = $mEl.GetString()
+                        }
                     }
-                } elseif ($evVal -eq 'result') {
+                } elseif ([string]::Equals($evVal, 'result', [System.StringComparison]::Ordinal)) {
                     if (-not $agyInitSeen -or $agyResultSeen) { $agyOrderValid = $false }
                     $agyResultSeen = $true
                     $resEl = [System.Text.Json.JsonElement]::new()
                     if ($root.TryGetProperty('result', [ref]$resEl) -and $resEl.ValueKind -eq $objKind) {
+                        if (& $hasDuplicateKeys $resEl) { $agyDuplicateKey = $true }
                         $p = [System.Text.Json.JsonElement]::new()
                         if ($resEl.TryGetProperty('status', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyStatus = $p.GetString() }
-                        if ($resEl.TryGetProperty('finished_reason', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyReason = $p.GetString() }
+                        if ($resEl.TryGetProperty('finished_reason', [ref]$p)) {
+                            if ($p.ValueKind -eq $strKind) { $agyReason = $p.GetString() }
+                            elseif ($p.ValueKind -ne $nullKind) { $agyReasonInvalid = $true }
+                        }
                         if ($resEl.TryGetProperty('response', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyResponse = $p.GetString() }
                         $nVal = [int]0
-                        if ($resEl.TryGetProperty('num_turns', [ref]$p) -and $p.TryGetInt32([ref]$nVal)) { $numTurns = $nVal }
+                        if ($resEl.TryGetProperty('num_turns', [ref]$p) -and $p.ValueKind -eq $numKind) {
+                            try { if ($p.TryGetInt32([ref]$nVal)) { $numTurns = $nVal } } catch { }
+                        }
                         $uEl = [System.Text.Json.JsonElement]::new()
                         if ($resEl.TryGetProperty('usage', [ref]$uEl) -and $uEl.ValueKind -eq $objKind) {
+                            if (& $hasDuplicateKeys $uEl) { $agyDuplicateKey = $true }
                             $tVal = [int64]0
-                            if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.TryGetInt64([ref]$tVal)) { $cacheReadTokens = $tVal }
-                            if ($uEl.TryGetProperty('output_tokens', [ref]$p) -and $p.TryGetInt64([ref]$tVal)) { $outputTokens = $tVal }
+                            if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
+                                try { if ($p.TryGetInt64([ref]$tVal)) { $cacheReadTokens = $tVal } } catch { }
+                            }
+                            if ($uEl.TryGetProperty('output_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
+                                try { if ($p.TryGetInt64([ref]$tVal)) { $outputTokens = $tVal } } catch { }
+                            }
                         }
                     }
                 }
@@ -3391,9 +3426,11 @@ if ($cfg.engine -eq 'claude') {
             if ($null -ne $doc) { $doc.Dispose() }
         }
     }
-    $agyModelMatches = ($agyOrderValid -and $null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
-    $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and $agyStatus -eq 'SUCCESS' -and
-                        -not ($agyReason -in @('timeout', 'error')) -and
+    $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
+    $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and
+                        [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                        -not $agyReasonInvalid -and
+                        -not ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::Ordinal) -or [string]::Equals($agyReason, 'error', [System.StringComparison]::Ordinal)) -and
                         $agyModelMatches -and
                         -not [string]::IsNullOrWhiteSpace($agyResponse))
     if ($agyCleanSuccess) {
@@ -3404,10 +3441,13 @@ if ($cfg.engine -eq 'claude') {
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure) {
-            if (-not $agyOrderValid) { $failure = 'agy-event-order' }
+            if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key' }
+            elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
             elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
-            elseif ($agyReason -eq 'timeout') { $failure = 'agy-timeout' }
-            elseif ($agyStatus -ne 'SUCCESS') { $failure = "agy-status-$agyStatus" }
+            elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
+            elseif ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::Ordinal)) { $failure = 'agy-timeout' }
+            elseif ([string]::Equals($agyReason, 'error', [System.StringComparison]::Ordinal)) { $failure = 'agy-error' }
+            elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
             elseif ([string]::IsNullOrWhiteSpace($agyResponse)) { $failure = 'agy-empty-response' }
         }
     }
@@ -3472,7 +3512,7 @@ catch {
     }
     # r14 (Dot B3 on afdc228b): the direct path, which has no job and no hold. Its child can be alive here, and nothing after this point would stop it. The wait is on the lane's
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
-    if ($cfg.engine -eq 'codex' -and $null -eq $codexImageHost -and $null -ne $proc) {
+    if (($cfg.engine -eq 'codex' -or $cfg.engine -eq 'agy') -and $null -eq $codexImageHost -and $null -ne $proc) {
         if (-not $sw.IsRunning) { $sw.Start() }
         $directStopLimitMs = [math]::Min([double]$CODEX_DIRECT_KILL_WAIT_MS, [math]::Max([double]$IMAGE_VERIFY_FLOOR_MS, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
         try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs $directStopLimitMs } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
@@ -3489,6 +3529,7 @@ catch {
         $failure = $null
     } else {
         $failure = $_.Exception.Message
+        if ($cfg.engine -eq 'agy' -and $exitCode -eq 0) { $exitCode = 1 }
         if ($noChildDeadlineExpired) {
             # A budget that ran out is a timeout whatever carried the host exit; keep the pre-card failure text.
             $timedOut = $true

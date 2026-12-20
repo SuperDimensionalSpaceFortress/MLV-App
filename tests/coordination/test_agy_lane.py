@@ -60,7 +60,11 @@ def _prepare_invoke_lane(tmp_path: Path, fake_agy: Path) -> Path:
 
 def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
     run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
     invoke_copy = _prepare_invoke_lane(tmp_path, fake_agy)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
     subprocess.run(
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -72,6 +76,7 @@ def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
             "-Card", "GEMINI-LANE-TEST-1",
             "-TimeoutSec", "30",
         ],
+        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -206,3 +211,65 @@ def test_agy_lane_accepts_iso_timestamp_response(tmp_path: Path):
     assert rcpt["complete"] is True
     assert rcpt["exitCode"] == 0
     assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"
+
+
+def test_agy_lane_rejects_malformed_finished_reason(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason=["timeout"])
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["resolvedModel"] == "unknown"
+    assert rcpt["exitCode"] != 0
+    assert rcpt.get("failure") == "agy-malformed-reason"
+
+
+def test_agy_lane_rejects_error_reason(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason="error")
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["resolvedModel"] == "unknown"
+    assert rcpt["exitCode"] != 0
+    assert rcpt.get("failure") == "agy-error"
+
+
+def test_agy_lane_rejects_nul_model_and_duplicate_json_key(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen\u0000-high", "SUCCESS", "OK")
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["resolvedModel"] == "unknown"
+    assert "agy-model-mismatch" in (rcpt.get("failure") or "")
+
+    sub = tmp_path / "dup"
+    sub.mkdir()
+    script = sub / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-flash\",\"model\":\"gemini-4-hydrogen-high\"}}')\n"
+        "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}')\n",
+        encoding="utf-8",
+    )
+    cmd = sub / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt2 = _run_lane(sub, cmd, lane="hydrogen")
+    assert rcpt2["state"] != "complete"
+    assert rcpt2["resolvedModel"] == "unknown"
+    assert rcpt2.get("failure") == "agy-duplicate-json-key"
+
+
+def test_agy_lane_preserves_valid_usage_when_preceding_counter_malformed(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK', 'num_turns': '1', 'usage': {'cache_read_tokens': None, 'output_tokens': 420}}}))\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    assert rcpt["state"] == "complete"
+    assert rcpt["exitCode"] == 0
+    assert rcpt["spend"]["outputTokens"] == 420
