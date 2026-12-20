@@ -11,19 +11,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 INVOKE_LANE = REPO_ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
 
 
-def _make_fake_agy(tmp_path: Path, init_model: str, status: str, response: str, finished_reason: str = "") -> Path:
+def _make_fake_agy(tmp_path: Path, init_model: str, status: str, response: str, finished_reason: str = "", result_before_init: bool = False) -> Path:
     script = tmp_path / "fake_agy.py"
+    init_line = f"print(json.dumps({{'event': 'init', 'init': {{'model': {init_model!r}}}}}))\n"
+    result_lines = (
+        f"res = {{'status': {status!r}, 'response': {response!r}, 'num_turns': 1, 'usage': {{'output_tokens': 42, 'cache_read_tokens': 0}}}}\n"
+        f"if {finished_reason!r}:\n"
+        f"    res['finished_reason'] = {finished_reason!r}\n"
+        "print(json.dumps({'event': 'result', 'result': res}))\n"
+    )
+    body = (result_lines + init_line) if result_before_init else (init_line + result_lines)
     script.write_text(
         "import json, sys\n"
         "raw = sys.stdin.read()\n"
         "msg = json.loads(raw)\n"
         "assert msg.get('event') == 'user'\n"
         "assert msg.get('message', {}).get('role') == 'user'\n"
-        f"print(json.dumps({{'event': 'init', 'init': {{'model': {init_model!r}}}}}))\n"
-        f"res = {{'status': {status!r}, 'response': {response!r}, 'num_turns': 1, 'usage': {{'output_tokens': 42, 'cache_read_tokens': 0}}}}\n"
-        f"if {finished_reason!r}:\n"
-        f"    res['finished_reason'] = {finished_reason!r}\n"
-        "print(json.dumps({'event': 'result', 'result': res}))\n",
+        + body,
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
@@ -125,3 +129,13 @@ def test_agy_lane_rejects_non_string_response(tmp_path: Path):
     assert rcpt["resolvedModel"] == "unknown"
     assert rcpt["exitCode"] != 0
     assert rcpt.get("failure") == "agy-empty-response"
+
+
+def test_agy_lane_rejects_result_before_init(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK", result_before_init=True)
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["resolvedModel"] == "unknown"
+    assert rcpt["exitCode"] != 0
+    assert rcpt.get("failure") == "agy-event-order"

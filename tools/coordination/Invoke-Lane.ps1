@@ -3342,6 +3342,8 @@ if ($cfg.engine -eq 'claude') {
 } elseif ($cfg.engine -eq 'agy') {
     $agyInitModel = $null
     $agyResult = $null
+    $agyInitSeen = $false
+    $agyOrderValid = $true
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
@@ -3349,9 +3351,12 @@ if ($cfg.engine -eq 'claude') {
             $ev = $trimmed | ConvertFrom-Json
             $evName = $ev.PSObject.Properties['event']
             if ($null -ne $evName -and $evName.Value -eq 'init' -and $null -ne $ev.PSObject.Properties['init']) {
+                if ($null -ne $agyResult -or $agyInitSeen) { $agyOrderValid = $false }
+                $agyInitSeen = $true
                 $mProp = $ev.init.PSObject.Properties['model']
                 if ($null -ne $mProp -and $mProp.Value -is [string]) { $agyInitModel = $mProp.Value }
             } elseif ($null -ne $evName -and $evName.Value -eq 'result' -and $null -ne $ev.PSObject.Properties['result']) {
+                if (-not $agyInitSeen -or $null -ne $agyResult) { $agyOrderValid = $false }
                 $agyResult = $ev.result
             }
         } catch { }
@@ -3365,7 +3370,7 @@ if ($cfg.engine -eq 'claude') {
         if ($null -ne $u.PSObject.Properties['cache_read_tokens']) { $cacheReadTokens = [int64]$u.cache_read_tokens }
         if ($null -ne $u.PSObject.Properties['output_tokens']) { $outputTokens = [int64]$u.output_tokens }
     }
-    $agyModelMatches = ($null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
+    $agyModelMatches = ($agyOrderValid -and $null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
     $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and $agyStatus -eq 'SUCCESS' -and
                         -not ($agyReason -in @('timeout', 'error')) -and
                         $agyModelMatches -and
@@ -3378,7 +3383,8 @@ if ($cfg.engine -eq 'claude') {
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure) {
-            if (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
+            if (-not $agyOrderValid) { $failure = 'agy-event-order' }
+            elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
             elseif ($agyReason -eq 'timeout') { $failure = 'agy-timeout' }
             elseif ($agyStatus -ne 'SUCCESS') { $failure = "agy-status-$agyStatus" }
             elseif ([string]::IsNullOrWhiteSpace($agyResponse)) { $failure = 'agy-empty-response' }
