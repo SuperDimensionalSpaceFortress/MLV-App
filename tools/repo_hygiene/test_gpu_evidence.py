@@ -2923,17 +2923,14 @@ Add-Content "$PSScriptRoot/calls" $Id
     def test_r82_sol_blockers(self):
         smoke_path = Path(__file__).resolve().parents[1] / 'profiling' / 'run-release-gui-smoke.ps1'
         smoke_text = smoke_path.read_text(encoding='utf-8')
-        # Verify the selector accepts single-space writer output and rejects duplicate case-insensitive session=/frames= tokens
-        self.assertIn(r'playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=', smoke_text)
+        # Verify the selector anchors to event start, strips source location/quoted text, and rejects duplicate case-insensitive session=/frames= tokens
+        self.assertIn(r'^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=', smoke_text)
         self.assertIn("RegexOptions]::IgnoreCase", smoke_text)
         self.assertIn("framesTokens=", smoke_text)
         ps_script = r"""
 $ErrorActionPreference = 'Stop'
-$gateText = Get-Content -LiteralPath $env:GATE_PS1 -Raw
+. $env:GATE_PS1
 $smokeText = Get-Content -LiteralPath $env:SMOKE_PS1 -Raw
-$m = [regex]::Match($gateText, '(?ms)function Convert-PlaybackLogLineToObject\s*\{.*?\n\}')
-if (-not $m.Success) { throw 'missing Convert-PlaybackLogLineToObject' }
-. ([scriptblock]::Create($m.Value))
 $m2 = [regex]::Match($smokeText, '(?ms)function Get-ObjectPropertyValue\s*\{.*?\n\}')
 if (-not $m2.Success) { throw 'missing Get-ObjectPropertyValue' }
 . ([scriptblock]::Create($m2.Value))
@@ -2942,15 +2939,19 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
     $validationFailures = @()
     $validatedFrameTraceIds = $null
     $frameTraceMatches = @($recentLines | Where-Object {
-        $_ -match ('playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+        $candNoLoc = $_ -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $candUnquoted = [regex]::Replace($candNoLoc, '"[^"]*"', '""')
+        $candUnquoted -match ('^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
     })
     if ($frameTraceMatches.Count -gt 1) {
         $validationFailures += "Conflicting"
     } elseif ($frameTraceMatches.Count -eq 1) {
         $frameTraceLine = $frameTraceMatches[0]
-        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
-        $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
-        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
+        $ftNoLoc = $frameTraceLine -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $ftUnquoted = [regex]::Replace($ftNoLoc, '"[^"]*"', '""')
+        $sessionTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $framesTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $ftObj = Convert-PlaybackLogLineToObject $ftNoLoc
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
         if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
             $validationFailures += "Ambiguous"
@@ -2968,6 +2969,11 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
 
 $ok = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"') '7' | ConvertFrom-Json
 if ($ok.Failures.Count -ne 0 -or ($ok.Frames -join ',') -ne '4,5,6') { throw "single-space failed: $($ok | ConvertTo-Json -Compress)" }
+$okPathLoc = Test-TraceLines @(
+    'playback_smoke.summary_frame_trace session=7 frames="4,5" (C:/build/record session=9 frames=9 checkout/MainWindow.cpp:38606)',
+    'gui_smoke.screenshot path="C:/shots/day playback_smoke.summary_frame_trace session=7 take.png"'
+) '7' | ConvertFrom-Json
+if ($okPathLoc.Failures.Count -ne 0 -or ($okPathLoc.Frames -join ',') -ne '4,5') { throw "path/loc failed: $($okPathLoc | ConvertTo-Json -Compress)" }
 $dupLine = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"', 'playback_smoke.summary_frame_trace session=7 frames="7,8"') '7' | ConvertFrom-Json
 if ($dupLine.Failures[0] -ne 'Conflicting') { throw "dup-line not rejected" }
 $caseDup = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 SESSION=7 frames="4,5,6"') '7' | ConvertFrom-Json

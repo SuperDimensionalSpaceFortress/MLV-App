@@ -3178,15 +3178,19 @@ $clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else {
 $validatedFrameTraceIds = $null
 if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
     $frameTraceMatches = @($recentLines | Where-Object {
-        $_ -match ('playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+        $candNoLoc = $_ -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $candUnquoted = [regex]::Replace($candNoLoc, '"[^"]*"', '""')
+        $candUnquoted -match ('^\s*playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
     })
     if ($frameTraceMatches.Count -gt 1) {
         $validationFailures += "Conflicting playback_smoke.summary_frame_trace lines for session=$loopSummarySession."
     } elseif ($frameTraceMatches.Count -eq 1) {
         $frameTraceLine = $frameTraceMatches[0]
-        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
-        $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
-        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
+        $ftNoLoc = $frameTraceLine -replace '\s+\([^()]*:\d+\)\s*$', ''
+        $ftUnquoted = [regex]::Replace($ftNoLoc, '"[^"]*"', '""')
+        $sessionTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $framesTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $ftObj = Convert-PlaybackLogLineToObject $ftNoLoc
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
         if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
             $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
