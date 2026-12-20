@@ -2436,7 +2436,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(len(seen_commands), 2)
             self.assertTrue(str(seen_commands[0][2]).replace('\\', '/').startswith('/proc/self/fd/'))
             self.assertTrue(str(seen_commands[0][3]).replace('\\', '/').startswith('/proc/self/fd/'))
-            self.assertEqual(len(seen_pass_fds[0]), 3)
+            self.assertEqual(len(seen_pass_fds[0]), 4)
             self.assertTrue(len(closed) > 0)
 
             swap_closed = []

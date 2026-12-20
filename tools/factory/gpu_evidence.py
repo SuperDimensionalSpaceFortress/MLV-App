@@ -666,6 +666,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                                 require(os.path.exists(vec_proc) and os.path.exists(dll_proc), 'pinned input fd unavailable')
                                 command = [command[0], '--factory-mesh', Path(vec_proc), Path(dll_proc)]
                                 pass_fds.extend([vec_fd, dll_fd])
+                                pass_fds.extend(pinned_fds[vf] for vf in vector_files if vf in pinned_fds)
                             run_kwargs['pass_fds'] = tuple(dict.fromkeys(pass_fds))
                         child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
                     except subprocess.TimeoutExpired as exc:
@@ -673,8 +674,11 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                             out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
                                       else exc.stdout.encode('utf-8', errors='replace'))
                         raise
-                    out.write(child.stdout)
                     child.check_returncode()
+                    require(all(digest(p) == record[k] for k, p in files.items()) and
+                            (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
+                            record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+                    out.write(child.stdout)
                     record[name] = hashlib.sha256(child.stdout).hexdigest()
         require(all(digest(p) == record[k] for k, p in files.items()) and
                 (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
