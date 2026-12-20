@@ -406,7 +406,8 @@ function Get-Process {
             dll.write_bytes(b'swapped')
             with self.assertRaises(ValueError):
                 gate.bind(root, exe, dll, HEX, harness, oracle)
-            run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'])
+            run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'],
+                       buildManifestSha256=HEX)
             gate.publish(root / 'result.json', run)
             self.assertIn('mesh.log', gate.decision(plan, root)[1])
             mesh_plan = dict(plan, cases=['mesh'])
@@ -1824,7 +1825,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 adm_dir.mkdir(parents=True)
                 exp_plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['export'])
                 (adm_dir / 'request.json').write_text(json.dumps(exp_plan), encoding='utf-8')
-                (adm_dir / 'result.json').write_text(json.dumps(dict(exp_plan, status='measured', running=False, exe=HEX, dll=HEX)), encoding='utf-8')
+                (adm_dir / 'result.json').write_text(json.dumps(dict(
+                    exp_plan, status='measured', running=False, exe=HEX, dll=HEX, buildManifestSha256=HEX)), encoding='utf-8')
                 (adm_dir / 'binding.json').write_text(json.dumps(dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, long=dict(a=1))), encoding='utf-8')
                 (adm_dir / 'long.log').write_text('ok', encoding='utf-8')
                 self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=True), ('verified', 'all requested checks passed'))
@@ -2225,3 +2227,25 @@ Add-Content "$PSScriptRoot/calls" $Id
     def test_r99_luna_a1_factory_gpu_routing_triggers_all_cases(self):
         for path in ('tools/factory/Invoke-GpuBenchDispatch.ps1', 'tools/factory/Invoke-GpuEvidence.ps1'):
             self.assertEqual(gate.affected([path]), ['export', 'mesh', 'preview'], path)
+
+    def test_r100_luna_a1_measured_missing_build_manifest_sha_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            adm_dir = root / 'adm' / SHA / 'ultra-magnus' / '1'
+            adm_dir.mkdir(parents=True)
+            exp_plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['export'])
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            (adm_dir / 'request.json').write_text(json.dumps(exp_plan), encoding='utf-8')
+            (adm_dir / 'result.json').write_text(json.dumps(dict(
+                exp_plan, status='measured', running=False, exe=HEX, dll=HEX)), encoding='utf-8')
+            (adm_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                exitCode=0, reason='OK', measuredRows=1, chains=chain)), encoding='utf-8')
+            (adm_dir / 'binding.json').write_text(json.dumps(dict(
+                source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, long=dict(a=1))), encoding='utf-8')
+            (adm_dir / 'long.log').write_text('ok', encoding='utf-8')
+            with mock.patch.object(gate, 'build_identity', return_value=dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)), \
+                 mock.patch.object(gate, 'fixture'), \
+                 mock.patch.object(gate, 'verify_export', return_value={'ok': True}):
+                self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=True),
+                                 ('reconcile', 'venue baseline build identity incomplete'))

@@ -827,6 +827,9 @@ def assess(plan, folder, read_only=False):
         for row in result['preview']:
             check_modules(folder, binding, plan, row)
     require(status == 'measured', 'incomplete measurement')
+    r_sha = result.get('buildManifestSha256')
+    if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+        return 'reconcile', 'venue baseline build identity incomplete'
     return 'verified', 'all requested checks passed'
 
 
