@@ -322,6 +322,7 @@ def _check_png(raw_png, expected_w, expected_h):
     need_plte = False
     expected_bytes = None
     stride = None
+    ancillary_total = 0
     ancillary_sizes = {b'gAMA': 4, b'cHRM': 32, b'pHYs': 9, b'sRGB': 1}
     while pos + 12 <= len(raw_png):
         length, ctype = struct.unpack_from('>I4s', raw_png, pos)
@@ -364,7 +365,8 @@ def _check_png(raw_png, expected_w, expected_h):
         else:
             if saw_idat:
                 idat_ended = True
-            require(length <= max_ancillary_bytes, 'preview screenshot file mismatch')
+            ancillary_total += length
+            require(ancillary_total <= max_ancillary_bytes, 'preview screenshot file mismatch')
             if ctype in ancillary_sizes:
                 require(length == ancillary_sizes[ctype], 'preview screenshot file mismatch')
         pos = end
