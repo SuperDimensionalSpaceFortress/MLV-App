@@ -2341,6 +2341,9 @@ $scratchDir = $null
 # the provider did no work. Detected from raw output after harvest; see lane-provider-refusal.ps1.
 $providerRefusal = $null
 # Set at the top of the try; initialised here so the finally's receipt never reads an unset variable.
+if ($cfg.engine -eq 'agy' -and $AllowEdits) {
+    throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)"
+}
 $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 # Harvested child stdout; initialised here so the finally can classify work evidence on every path.
@@ -2437,14 +2440,19 @@ if ($LaneEffortMustBeHighRefusal) { throw $LaneEffortMustBeHighRefusal }
 # writes 'reserved' and counts toward the product-ratio guard's rate; a launch that
 # Invoke-Workstream already reserved writes 'linked' and does not. A row that cannot be written
 # refuses the launch, because a launch the ledger does not show breaks coverage for seven days.
-$dispatchLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
-$dispatchLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
+if ($cfg.engine -eq 'agy' -and $AllowEdits) {
+    throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)"
+}
+$dispatchLedgerState = $null
+$dispatchLedgerReservationId = $null
+$pendingLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
+$pendingLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
 try {
     Add-DispatchLedgerRow -Path $DispatchLedgerPath -Row ([ordered]@{
         schemaVersion = 2
         venue         = 'invoke-lane'
-        reservationId = $dispatchLedgerReservationId
-        state         = $dispatchLedgerState
+        reservationId = $pendingLedgerReservationId
+        state         = $pendingLedgerState
         card          = $Card
         lane          = $Lane
         allowEdits    = [bool]$AllowEdits
@@ -2452,6 +2460,8 @@ try {
         receiptPath   = $rcptPath
         recordedUtc   = (Get-Date).ToUniversalTime().ToString('o')
     })
+    $dispatchLedgerState = $pendingLedgerState
+    $dispatchLedgerReservationId = $pendingLedgerReservationId
 } catch {
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 }
@@ -2704,8 +2714,6 @@ if ($cfg.engine -eq 'claude') {
     $exe = $AGY_EXE
     if (-not (Test-Path -LiteralPath $exe)) { throw "launcher missing: $exe" }
     $SelectedModel = if ($ModelOverride) { $ModelOverride } else { $RequestedModel }
-    $agyWorkDir = Join-Path $RunDir ("agy-cwd-" + (Split-Path $base -Leaf))
-    New-Item -ItemType Directory -Force -Path $agyWorkDir | Out-Null
     $launchFile = $exe
     $launchArgv = @(
         '--input-format', 'stream-json',
@@ -2881,7 +2889,7 @@ if ($cfg.engine -eq 'claude') {
 # ArgumentList is a real collection and .NET applies correct per-argument
 # escaping (including the special .cmd rules), so a path with spaces survives.
 $psi = [System.Diagnostics.ProcessStartInfo]::new()
-$psi.WorkingDirectory       = if ($cfg.engine -eq 'agy') { $agyWorkDir } else { $WorkDir }
+$psi.WorkingDirectory       = $WorkDir
 $psi.UseShellExecute        = $false
 $psi.CreateNoWindow         = $true
 [void]$psi.Environment.Remove('MLV_DISPATCH_RESERVATION_ID')
@@ -3143,10 +3151,12 @@ if ($cfg.engine -eq 'claude') {
     $proc.StandardInput.WriteLine($hostFrame -join '.')
     $proc.StandardInput.Close()
 } elseif ($cfg.engine -eq 'agy') {
-    $writeRemMs = [math]::Max(1.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+    $writeRemMs = [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)
+    if ($writeRemMs -le 0) {
+        throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
+    }
     $writeTask = $proc.StandardInput.WriteAsync($stdinContent)
     if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeRemMs))) {
-        try { $proc.Kill($true) } catch { }
         throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
     }
     $proc.StandardInput.Close()
@@ -3168,8 +3178,12 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
             [void][MlvLaneJob]::CloseHandle($jobHandle)
             $jobHandle = [IntPtr]::Zero
         }
-        try { $proc.Kill($true) } catch { }
-        try { [void]$proc.WaitForExit(15000) } catch { }
+        if ($cfg.engine -eq 'agy') {
+            try { $codexDirectChildStop = Stop-CodexDirectChildTree -Proc $proc -LimitMs 15000 } catch { $codexDirectChildStop = 'uncertain:tree-unreadable' }
+        } else {
+            try { $proc.Kill($true) } catch { }
+            try { [void]$proc.WaitForExit(15000) } catch { }
+        }
     }
 }
 # r13 (Dot B2 on 01fa433d): the tree before anything else: a clean exit of the direct process says nothing about a descendant it left running. r13 fix iteration 2
@@ -3406,17 +3420,17 @@ if ($cfg.engine -eq 'claude') {
                         if ($resEl.TryGetProperty('response', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyResponse = $p.GetString() }
                         $nVal = [int]0
                         if ($resEl.TryGetProperty('num_turns', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                            try { if ($p.TryGetInt32([ref]$nVal)) { $numTurns = $nVal } } catch { }
+                            try { if ($p.TryGetInt32([ref]$nVal) -and $nVal -ge 0) { $numTurns = $nVal } } catch { }
                         }
                         $uEl = [System.Text.Json.JsonElement]::new()
                         if ($resEl.TryGetProperty('usage', [ref]$uEl) -and $uEl.ValueKind -eq $objKind) {
                             if (& $hasDuplicateKeys $uEl) { $agyDuplicateKey = $true }
                             $tVal = [int64]0
                             if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                                try { if ($p.TryGetInt64([ref]$tVal)) { $cacheReadTokens = $tVal } } catch { }
+                                try { if ($p.TryGetInt64([ref]$tVal) -and $tVal -ge 0) { $cacheReadTokens = $tVal } } catch { }
                             }
                             if ($uEl.TryGetProperty('output_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                                try { if ($p.TryGetInt64([ref]$tVal)) { $outputTokens = $tVal } } catch { }
+                                try { if ($p.TryGetInt64([ref]$tVal) -and $tVal -ge 0) { $outputTokens = $tVal } } catch { }
                             }
                         }
                     }
@@ -3427,17 +3441,18 @@ if ($cfg.engine -eq 'claude') {
         }
     }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
+    $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
     $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
-                        -not ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::Ordinal) -or [string]::Equals($agyReason, 'error', [System.StringComparison]::Ordinal)) -and
+                        -not ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReason, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
                         $agyModelMatches -and
-                        -not [string]::IsNullOrWhiteSpace($agyResponse))
+                        -not $agyResponseBlank)
     if ($agyCleanSuccess) {
         $final = $agyResponse
         $ResolvedModel = $agyInitModel
     } else {
-        $final = if (-not [string]::IsNullOrWhiteSpace($agyResponse)) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
+        $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure) {
@@ -3445,10 +3460,10 @@ if ($cfg.engine -eq 'claude') {
             elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
             elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
             elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
-            elseif ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::Ordinal)) { $failure = 'agy-timeout' }
-            elseif ([string]::Equals($agyReason, 'error', [System.StringComparison]::Ordinal)) { $failure = 'agy-error' }
+            elseif ([string]::Equals($agyReason, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
+            elseif ([string]::Equals($agyReason, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
             elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
-            elseif ([string]::IsNullOrWhiteSpace($agyResponse)) { $failure = 'agy-empty-response' }
+            elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
         }
     }
     Write-Utf8NoBom $lastPath $final
@@ -3690,7 +3705,8 @@ if ([string]$imageHoldRelease -like 'uncertain:*') {
 }
 # r14 (Dot B3): this lane is already failing or timing out; what it could not stop goes on the record beside the cause.
 if ([string]$codexDirectChildStop -like 'uncertain:*') {
-    $stopProblem = "codex-direct-child-${codexDirectChildStop}: the codex child or a descendant may have outlived this lane"
+    $stopPrefix = if ($cfg.engine -eq 'agy') { 'agy' } else { 'codex' }
+    $stopProblem = "${stopPrefix}-direct-child-${codexDirectChildStop}: the ${stopPrefix} child or a descendant may have outlived this lane"
     $failure = if ($failure) { "$failure | $stopProblem" } else { $stopProblem }
 }
 # Cleanup must precede all receipt construction and I/O, including exceptional
@@ -3764,7 +3780,7 @@ if (-not $NoWorktreeSweep) {
 # `processEnded` records that the child exited; `complete` records POSITIVE evidence that the WORK
 # finished (exit 0 and, for claude, a success envelope). Until 2026-09-14 `complete` meant only the
 # former, so an exit-1 error_max_turns run was receipted state=complete, complete=true.
-$processEnded = ($exitCode -ne -999)
+$processEnded = ($exitCode -ne -999 -and -not ([string]$codexDirectChildStop -like 'uncertain:*'))
 # K4-EVIDENCE-BEGIN
 try {
     $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)

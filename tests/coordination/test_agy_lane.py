@@ -273,3 +273,58 @@ def test_agy_lane_preserves_valid_usage_when_preceding_counter_malformed(tmp_pat
     assert rcpt["state"] == "complete"
     assert rcpt["exitCode"] == 0
     assert rcpt["spend"]["outputTokens"] == 420
+
+
+def test_agy_lane_rejects_uppercase_timeout_and_zero_width_response(tmp_path: Path):
+    fake1 = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason="TIMEOUT")
+    rcpt1 = _run_lane(tmp_path, fake1, lane="hydrogen")
+    assert rcpt1["state"] != "complete"
+    assert rcpt1.get("failure") == "agy-timeout"
+
+    sub = tmp_path / "zw"
+    sub.mkdir()
+    fake2 = _make_fake_agy(sub, "gemini-4-hydrogen-high", "SUCCESS", "\u200b")
+    rcpt2 = _run_lane(sub, fake2, lane="hydrogen")
+    assert rcpt2["state"] != "complete"
+    assert rcpt2.get("failure") == "agy-empty-response"
+
+
+def test_agy_lane_rejects_negative_telemetry_and_conflicting_event_or_status(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK', 'num_turns': -1, 'usage': {'cache_read_tokens': -5, 'output_tokens': -420}}}))\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    assert rcpt["state"] == "complete"
+    assert rcpt["spend"]["numTurns"] is None
+    assert rcpt["spend"]["cacheReadTokens"] is None
+    assert rcpt["spend"]["outputTokens"] is None
+
+    sub2 = tmp_path / "err_status"
+    sub2.mkdir()
+    fake2 = _make_fake_agy(sub2, "gemini-4-hydrogen-high", "ERROR", "partial")
+    rcpt2 = _run_lane(sub2, fake2, lane="hydrogen")
+    assert rcpt2["state"] != "complete"
+    assert rcpt2.get("failure") == "agy-status-ERROR"
+
+    sub3 = tmp_path / "upper_ev"
+    sub3.mkdir()
+    s3 = sub3 / "fake_agy.py"
+    s3.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'RESULT', 'result': {'status': 'SUCCESS', 'response': 'OK'}}))\n",
+        encoding="utf-8",
+    )
+    c3 = sub3 / "fake_agy.cmd"
+    c3.write_text(f'@echo off\r\n"{sys.executable}" "{s3}" %*\r\n', encoding="utf-8")
+    rcpt3 = _run_lane(sub3, c3, lane="hydrogen")
+    assert rcpt3["state"] != "complete"
+    assert rcpt3.get("failure") == "agy-status-"

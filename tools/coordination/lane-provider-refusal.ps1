@@ -733,7 +733,7 @@ function Get-LaneWorkEvidence {
     # to a prompt that demands no verdict is still booked complete; telling that apart is the consumer's
     # parse. The floor and the verdict shape are evidence-bound (sample above), not a relevance judgement.
     # The state this yields is 'ended-incomplete', the same one a claude 'no-result-envelope' gets.
-    if ($Engine -eq 'codex') {
+    if ($Engine -eq 'codex' -or $Engine -eq 'agy') {
         $substance = Get-LaneAnswerSubstanceLength -Answer $Answer -Cap $script:CODEX_ANSWER_FLOOR_CHARS
         if ($substance -eq 0) { $rec.reason = 'codex-empty-answer'; return $rec }
         if ($substance -lt $script:CODEX_ANSWER_FLOOR_CHARS -and ($PromptChars -lt 0 -or $PromptChars -ge $script:CODEX_PROBE_PROMPT_CHARS)) {
