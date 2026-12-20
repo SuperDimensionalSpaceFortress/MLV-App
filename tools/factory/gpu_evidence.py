@@ -689,6 +689,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
 
 
 def _check_staged_manifest(folder, plan, result, summary):
+    """Validate venue-stage-manifest.json (Invoke-VenueBaseline buildManifestSha256) and release build-manifest.json source."""
     stage_path = folder / 'venue-stage-manifest.json'
     if stage_path.is_file() or stage_path.is_symlink():
         _reject_reparse_point(folder, stage_path)
