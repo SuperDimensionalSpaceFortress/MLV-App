@@ -2374,7 +2374,7 @@ def test_invoke_lane_judges_codex_completion_on_the_harvested_answer_not_on_stdo
     )
     # The evidence answer is taken BEFORE the stderr narration fallback, never after it, and before the refusal call.
     assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("$final = $stderrText")
-    assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("$providerRefusal = Get-ProviderRefusal")
+    assert body.index("$codexAnswerEvidence = Get-CodexLaneAnswer") < body.index("Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer")
 
 
 def test_codex_unrelated_nonblank_answers_under_the_floor_are_not_complete(tmp_path):
@@ -3492,7 +3492,7 @@ def test_invoke_lane_assigns_the_codex_answer_evidence_exactly_once():
     assert sorted(a.strip() for a in assigns) == sorted(["''", "Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout"]), assigns
     # both consumers read that one variable; the refusal call no longer reads stdout alone for codex
     assert "Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt" in body
-    assert "$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }" in body
+    assert "$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }" in body
     assert "Get-ProviderRefusal -Text $stderrText -Answer $stdout" not in body
 
 
@@ -6847,7 +6847,7 @@ def test_fsmonitor_end_stop_pin_catches_the_r1_order():
     lane = (ROOT / "tools" / "coordination" / "Invoke-Lane.ps1").read_text(encoding="utf-8")
     stop_block = lane[lane.index("$fsmonitorStop = $null"):lane.index("# LANE-NO-BACKGROUND-END-TURN-1 round 7 (sol major 3)")]
     moved = lane.replace(stop_block, "")
-    moved = moved.replace("$processEnded = ($exitCode -ne -999)", "try { $null = Stop-LaneWorktreeFsmonitor -WorkDir $WorkDir } catch { }\n$processEnded = ($exitCode -ne -999)", 1)
+    moved = moved.replace("$processEnded = ($exitCode -ne -999", "try { $null = Stop-LaneWorktreeFsmonitor -WorkDir $WorkDir } catch { }\n$processEnded = ($exitCode -ne -999", 1)
     assert "try { $null = Stop-LaneWorktreeFsmonitor" in moved
     assert fsmon_end_stop_violation(moved), "the pin accepts the r1 order: stop first, then the post-exit status restarts the daemon"
 
