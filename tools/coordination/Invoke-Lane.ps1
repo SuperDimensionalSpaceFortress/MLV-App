@@ -3223,9 +3223,13 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut) {
         $timedOut = $true
     }
     if ($jobHandle -ne [IntPtr]::Zero) {
-        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000 -OnlyIfActive:(-not $timedOut)
+        $agyCleanupLimitMs = if ($timedOut) { 15000.0 } else { [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)) }
+        $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyCleanupLimitMs -OnlyIfActive:(-not $timedOut)
         [void][MlvLaneJob]::CloseHandle($jobHandle)
         $jobHandle = [IntPtr]::Zero
+    }
+    if (-not $timedOut -and $sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+        $timedOut = $true
     }
 }
 # r13 (Dot B2 on 01fa433d): the tree before anything else: a clean exit of the direct process says nothing about a descendant it left running. r13 fix iteration 2
