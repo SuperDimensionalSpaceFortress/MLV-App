@@ -870,15 +870,20 @@ function Complete-BoundedOutputDrain {
         [Parameter(Mandatory = $true)]$OutTask, [Parameter(Mandatory = $true)]$ErrTask,
         [Parameter(Mandatory = $true)]$OutBuf, [Parameter(Mandatory = $true)]$ErrBuf,
         [Parameter(Mandatory = $true)]$OutStream, [Parameter(Mandatory = $true)]$ErrStream,
-        [Parameter(Mandatory = $true)][int]$GraceMs
+        [Parameter(Mandatory = $true)][int]$GraceMs,
+        [long]$DeadlineQpc = 0
     )
     $both = [System.Threading.Tasks.Task[]]@($OutTask, $ErrTask)
-    try { [void][System.Threading.Tasks.Task]::WaitAll($both, $GraceMs) } catch { }
+    $firstWait = if ($DeadlineQpc -gt 0) { [int][math]::Min([double]$GraceMs, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { $GraceMs }
+    try { [void][System.Threading.Tasks.Task]::WaitAll($both, $firstWait) } catch { }
     $outOpen = -not $OutTask.IsCompleted
     $errOpen = -not $ErrTask.IsCompleted
     if ($outOpen -or $errOpen) {
         foreach ($s in @($OutStream, $ErrStream)) { try { $s.Dispose() } catch { } }
-        try { [void][System.Threading.Tasks.Task]::WaitAll($both, 2000) } catch { }
+        $cancelWait = if ($DeadlineQpc -gt 0) { [int][math]::Min(2000.0, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { 2000 }
+        if ($cancelWait -gt 0) {
+            try { [void][System.Threading.Tasks.Task]::WaitAll($both, $cancelWait) } catch { }
+        }
     }
     $enc = [System.Text.UTF8Encoding]::new($false)
     $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
@@ -3327,8 +3332,9 @@ if ($ImageHolds.Count -gt 0) {
 # ---------------------------------------------------------------- harvest
 # Bounded: the direct child is gone (or was killed) by here, so only a descendant that inherited a pipe can still hold EOF back.
 # Never report the lane finished before its child exited (the wait above), and never drop the child's exit code ($exitCode is already read).
+$drainDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
 $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf $outBuf -ErrBuf $errBuf `
-    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS
+    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
