@@ -121,9 +121,9 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
             'stage exceeds frame total')
 
 
-def _read_safe_bytes(root, target):
+def _read_safe_bytes(root, target, max_bytes=None):
     _reject_reparse_point(root, target)
-    raw = read_no_reparse(target, label='state')
+    raw = read_no_reparse(target, label='state', max_bytes=max_bytes)
     _reject_reparse_point(root, target)
     return raw
 
@@ -446,7 +446,8 @@ def check_modules(folder, binding, plan, row):
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
             require(out_path.lstat().st_size <= 128 * 1024 * 1024, 'preview screenshot file mismatch')
-            raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path)
+            raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path,
+                                       max_bytes=128 * 1024 * 1024)
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')

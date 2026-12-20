@@ -2277,3 +2277,11 @@ Add-Content "$PSScriptRoot/calls" $Id
                     capture_output=True, text=True)
                 self.assertEqual(res.returncode, 2, (extra, res.stderr))
                 self.assertIn('--base and --head must be supplied together', res.stderr)
+
+    def test_r104_luna_a1_read_no_reparse_enforces_max_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'sample.bin'
+            p.write_bytes(b'0123456789')
+            self.assertEqual(gate._read_safe_bytes(Path(tmp), p, max_bytes=10), b'0123456789')
+            with self.assertRaises(ValueError):
+                gate._read_safe_bytes(Path(tmp), p, max_bytes=9)
