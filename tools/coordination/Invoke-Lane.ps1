@@ -896,7 +896,7 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
-function Add-DispatchLedgerRow([string]$Path, $Row) {
+function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000) {
     # MLV-DISPATCH-LEDGER-WRITER-V3-SERIALIZED - the product-ratio guard requires this exact token in BOTH ledger writer files of every
     # registered checkout. Change it only together with a change to how rows are serialized.
     # SERIALIZED with every other ledger writer by one machine-wide mutex. FileMode.Append records EOF
@@ -905,11 +905,12 @@ function Add-DispatchLedgerRow([string]$Path, $Row) {
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
+    if ($WaitTimeoutMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
     try {
-        try { $held = $mutex.WaitOne(30000) } catch [Threading.AbandonedMutexException] { $held = $true }
-        if (-not $held) { throw 'dispatch ledger lock timeout' }
+        try { $held = $mutex.WaitOne($WaitTimeoutMs) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
         try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
     } finally {
@@ -2522,7 +2523,12 @@ $dispatchLedgerReservationId = $null
 $pendingLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
 $pendingLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
 try {
-    Add-DispatchLedgerRow -Path $DispatchLedgerPath -Row ([ordered]@{
+    $ledgerWaitMs = if ($cfg.engine -eq 'agy') {
+        $remLedgerMs = [int][math]::Floor((Get-AgyRemainingMs $deadlineQpc))
+        if ($remLedgerMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+        $remLedgerMs
+    } else { 30000 }
+    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -Row ([ordered]@{
         schemaVersion = 2
         venue         = 'invoke-lane'
         reservationId = $pendingLedgerReservationId
@@ -2536,7 +2542,13 @@ try {
     })
     $dispatchLedgerState = $pendingLedgerState
     $dispatchLedgerReservationId = $pendingLedgerReservationId
+} catch [System.TimeoutException] {
+    if ($cfg.engine -eq 'agy') { throw }
+    throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 } catch {
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        throw [System.TimeoutException]::new("dispatch-ledger-budget-exhausted: $($_.Exception.Message)")
+    }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 }
 
@@ -3407,7 +3419,7 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
             $evProp = $null; $resProp = $null; $respProp = $null
             if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
                 $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and
-                $evProp.GetString() -ceq 'result' -and
+                [string]::Equals($evProp.GetString(), 'result', [System.StringComparison]::Ordinal) -and
                 $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
                 $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
                 $agyRefusalAnswer = $respProp.GetString()
@@ -3593,7 +3605,7 @@ if ($cfg.engine -eq 'claude') {
         $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
-        if (-not $failure -and -not $timedOut) {
+        if (-not $failure -and -not $timedOut -and $null -eq $providerRefusal) {
             if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key' }
             elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
             elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }

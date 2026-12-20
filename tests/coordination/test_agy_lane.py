@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -522,3 +523,135 @@ def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
     rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True
     assert rcpt["processEnded"] is False
+
+
+def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 125
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] == "refused"
+    assert rcpt["failure"] is None
+    assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
+
+
+def test_agy_lane_nul_event_result_does_not_suppress_refusal(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('{\"event\":\"res\\u0000ult\",\"result\":{\"response\":\"partial\"}}', flush=True)\n"
+        "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 125
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] == "refused"
+    assert rcpt["failure"] is None
+    assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
+
+
+def test_agy_lane_ledger_mutex_contention_respects_deadline_without_late_append(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    ready_file = tmp_path / "mutex_held.txt"
+    holder_ps = (
+        "$m = [Threading.Mutex]::new($false, 'Global\\MLV-App-DispatchLedger'); "
+        "$held = $false; "
+        "try { "
+        "try { $held = $m.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $held = $true }; "
+        f"[IO.File]::WriteAllText('{str(ready_file).replace(chr(39), chr(39)*2)}', 'held'); "
+        "Start-Sleep -Milliseconds 3500 "
+        "} finally { if ($held) { $m.ReleaseMutex() }; $m.Dispose() }"
+    )
+    holder = subprocess.Popen(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", holder_ps])
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        env = os.environ.copy()
+        env["MLV_BOARD_ROOT"] = str(board_dir)
+        proc = subprocess.run(
+            [
+                "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(invoke_copy),
+                "-Lane", "hydrogen",
+                "-Prompt", "Reply OK",
+                "-WorkDir", str(REPO_ROOT),
+                "-RunDir", str(run_dir),
+                "-Card", "GEMINI-LANE-TEST-1",
+                "-TimeoutSec", "1",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        holder.wait(timeout=15)
+    assert proc.returncode == 124
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True
+    assert rcpt["processEnded"] is False
+    assert rcpt["dispatchLedger"]["state"] is None
+    assert rcpt["dispatchLedger"]["reservationId"] is None
+    assert not list(board_dir.rglob("*.jsonl"))
