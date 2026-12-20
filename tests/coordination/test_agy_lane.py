@@ -445,8 +445,9 @@ def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
     rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert "agy-edits-unsupported" in str(rcpt.get("failure", ""))
-    assert rcpt.get("dispatchLedgerRowId") is None
-    assert not list(board_dir.glob("*.jsonl"))
+    assert rcpt["dispatchLedger"]["state"] is None
+    assert rcpt["dispatchLedger"]["reservationId"] is None
+    assert not list(board_dir.rglob("*.jsonl"))
 
 
 def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Path):

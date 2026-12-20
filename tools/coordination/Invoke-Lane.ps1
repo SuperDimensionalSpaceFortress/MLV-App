@@ -1284,11 +1284,14 @@ function Stop-AgyJobTree {
     if ($Job -eq [IntPtr]::Zero) { return 'uncertain:tree-unreadable' }
     $stopClock = [System.Diagnostics.Stopwatch]::StartNew()
     $limit = [int][math]::Max(1.0, [math]::Floor($LimitMs))
+    $isEmpty = $false
     try {
-        if ($OnlyIfActive -and [MlvLaneJob]::WaitJobEmpty($Job, 0)) { return 'empty' }
+        if ($OnlyIfActive) { $isEmpty = [MlvLaneJob]::WaitJobEmpty($Job, 0) }
     } catch {
         return 'uncertain:tree-unreadable'
     }
+    if ($stopClock.Elapsed.TotalMilliseconds -ge $LimitMs) { return 'uncertain:wait-timeout' }
+    if ($OnlyIfActive -and $isEmpty) { return 'empty' }
     try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
     $remWait = $limit - [int][math]::Ceiling($stopClock.Elapsed.TotalMilliseconds)
     if ($remWait -le 0) { return 'uncertain:wait-timeout' }
@@ -2394,6 +2397,7 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 # receipt and a failed run was indistinguishable from one that never ran. That
 # is the exact defect this runner's own card list called SWEEP-RECEIPT-1.
 $startedUtc = (Get-Date).ToUniversalTime()
+$swStartQpc = [System.Diagnostics.Stopwatch]::GetTimestamp()
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
 $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 $exitCode   = -999
@@ -3210,8 +3214,7 @@ if ($cfg.engine -eq 'claude') {
     $agyHostNonce = [guid]::NewGuid().ToString('N')
     $agyHost | Add-Member -NotePropertyName Nonce -NotePropertyValue $agyHostNonce -Force
     $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
-    $remQpcTicks = [long][math]::Max(0.0, (($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds) * ([System.Diagnostics.Stopwatch]::Frequency / 1000.0))
-    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + $remQpcTicks
+    $deadlineQpc = $swStartQpc + [long]($TimeoutSec * [System.Diagnostics.Stopwatch]::Frequency)
     $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)), (& $hostText $agyHostNonce))
     $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
     $frameLine = $hostFrame -join '.'
