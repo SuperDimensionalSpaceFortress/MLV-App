@@ -2827,7 +2827,16 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.check_preview(bad_rows, bad_base)
 
     def test_r128_luna_a1_cli_requires_state_for_scan_and_work(self):
+        import argparse
         with mock.patch.object(sys, 'argv', ['gpu_evidence.py', '--base', SHA, '--head', '1' * 40]):
             with self.assertRaises(SystemExit) as cm:
                 gate.main()
-            self.assertNotEqual(cm.exception.code, 0)
+            self.assertEqual(cm.exception.code, 2)
+        ns = argparse.Namespace(state=None, admit_bench=None, bind=None, capture_mesh=None,
+                                base=SHA, head='1' * 40, repo=Path('.'), harness=None,
+                                oracle=None, vectors=None, exe=None, dll=None,
+                                archive_sha256=None, admit_state=None)
+        with mock.patch.object(argparse.ArgumentParser, 'parse_args', return_value=ns):
+            with self.assertRaises(SystemExit) as cm2:
+                gate.main()
+            self.assertEqual(cm2.exception.code, 2)

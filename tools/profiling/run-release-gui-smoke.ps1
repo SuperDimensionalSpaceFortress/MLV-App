@@ -3175,6 +3175,34 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
 
 $observedTrace = $null
 $clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else { 'clip' }
+$validatedFrameTraceIds = $null
+if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
+    $frameTraceMatches = @($recentLines | Where-Object {
+        $_ -match ('playback_smoke\.summary_frame_trace\s.*?(?:^|\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+    })
+    if ($frameTraceMatches.Count -gt 1) {
+        $validationFailures += "Conflicting playback_smoke.summary_frame_trace lines for session=$loopSummarySession."
+    } elseif ($frameTraceMatches.Count -eq 1) {
+        $frameTraceLine = $frameTraceMatches[0]
+        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=')).Count
+        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
+        $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
+        if ($sessionTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
+            $validationFailures += "Ambiguous session on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession tokens=$sessionTokenCount."
+        } else {
+            $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
+            if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {
+                $rawTokens = @($ftRaw -split ',')
+                $badTokens = @($rawTokens | Where-Object { $_ -notmatch '^\d+$' })
+                if ($badTokens.Count -gt 0) {
+                    $validationFailures += "Invalid frame token(s) in playback_smoke.summary_frame_trace for session=${loopSummarySession}: $($badTokens -join ',')."
+                } elseif ($null -eq $presentedFrames -or $rawTokens.Count -le [int]$presentedFrames) {
+                    $validatedFrameTraceIds = $rawTokens
+                }
+            }
+        }
+    }
+}
 if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
     $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
 } elseif ($clipLifecycleStress -and [int](Get-ObjectPropertyValue $clipLifecycleStress 'ok') -eq 1 -and
@@ -3184,29 +3212,17 @@ if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -co
     $reIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'reopen_input')
     $fB = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_switch'
     $fA2 = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_reopen'
-    $firstCounter = Get-GuiSmokeExactCounter -Value $firstPresentedFrame
     if (-not [string]::IsNullOrWhiteSpace($reIn) -and -not [string]::IsNullOrWhiteSpace($swIn) -and
-        $firstCounter.ok -and $null -ne $fB -and $null -ne $fA2) {
+        $null -ne $validatedFrameTraceIds -and $validatedFrameTraceIds.Count -gt 0 -and
+        $null -ne $fB -and $null -ne $fA2) {
         $clipA = [System.IO.Path]::GetFullPath($reIn)
         $clipB = [System.IO.Path]::GetFullPath($swIn)
         if ($clipA -ne $clipB) {
-            $observedTrace = @("${clipA}:$($firstCounter.value)", "${clipB}:${fB}", "${clipA}:${fA2}")
+            $observedTrace = @("${clipA}:$($validatedFrameTraceIds[0])", "${clipB}:${fB}", "${clipA}:${fA2}")
         }
     }
-} elseif (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
-    $frameTraceLine = $recentLines | Where-Object {
-        $_ -match ('playback_smoke\.summary_frame_trace session=' + [regex]::Escape($loopSummarySession) + '(\s|$)')
-    } | Select-Object -Last 1
-    if ($frameTraceLine) {
-        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
-        $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
-        if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {
-            $ftIds = @($ftRaw -split ',' | Where-Object { $_ -match '^\d+$' })
-            if ($ftIds.Count -gt 0 -and ($null -eq $presentedFrames -or $ftIds.Count -le [int]$presentedFrames)) {
-                $observedTrace = @($ftIds | ForEach-Object { "${clipFull}:$_" })
-            }
-        }
-    }
+} elseif ($null -ne $validatedFrameTraceIds) {
+    $observedTrace = @($validatedFrameTraceIds | ForEach-Object { "${clipFull}:$_" })
 }
 
 $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomobject]@{
