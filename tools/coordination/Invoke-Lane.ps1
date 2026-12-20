@@ -1218,7 +1218,7 @@ function Fail([string]$kind,$err){
   $detail = if ($baseErr -and $baseErr.Message) { $baseErr.Message } else { [string]$err }
   $msg="${kind}: $detail"
   [Console]::Error.WriteLine($msg)
-  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path)}catch{}
+  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path,$true)}catch{}
   exit 127
 }
 $p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
@@ -3038,7 +3038,7 @@ if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
 # by an earlier attempt read as a start failure of a clean child, an output-drain timeout, or the child's answer. Removed before any process can write one; a file
 # that cannot be removed fails the launch.
 $hostDrainPath = "$base.host-drain.json"
-foreach ($sidecar in @($hostDrainPath, "$base.codex-host-failure.txt", $lastPath)) {
+foreach ($sidecar in @($hostDrainPath, "$base.codex-host-failure.txt", "$base.agy-host-failure.txt", $lastPath)) {
     if ($sidecar -and (Test-Path -LiteralPath $sidecar)) { Remove-Item -LiteralPath $sidecar -Force -ErrorAction Stop }
 }
 
@@ -3336,20 +3336,23 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
 }
 if ($null -ne $agyHost -and $exitCode -eq 127) {
     $hostFailure = $null
-    if (Test-Path -LiteralPath $agyHost.FailurePath) {
+    $hasHostMarker = (Test-Path -LiteralPath $agyHost.FailurePath)
+    if ($hasHostMarker) {
         $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath).Trim() } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
+        if ([string]::IsNullOrWhiteSpace($hostFailure)) {
+            $hostFailure = 'agy-host-failure-invalid: empty marker after host exit 127'
+        }
     } elseif ($stderrText -match '(?m)^(agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)') {
         $hostFailure = $Matches[1]
     }
-    if ([string]::IsNullOrWhiteSpace($hostFailure)) {
-        $hostFailure = 'agy-host-failure-invalid: empty or missing marker after host exit 127'
-    }
-    if ($hostFailure -like 'agy-timeout-before-start:*') {
-        $timedOut = $true
-        $exitCode = -1
-    } else {
-        $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
-        if ($hostFailure -notmatch '^(?:codex|agy)-stdin-write-failed:') { $exitCode = -999 }
+    if ($null -ne $hostFailure) {
+        if ($hostFailure -like 'agy-timeout-before-start:*') {
+            $timedOut = $true
+            $exitCode = -1
+        } else {
+            $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
+            if ($hostFailure -notmatch '^(?:codex|agy)-stdin-write-failed:') { $exitCode = -999 }
+        }
     }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.

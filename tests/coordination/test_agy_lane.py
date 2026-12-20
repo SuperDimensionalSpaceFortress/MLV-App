@@ -447,3 +447,46 @@ def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
     assert "agy-edits-unsupported" in str(rcpt.get("failure", ""))
     assert rcpt.get("dispatchLedgerRowId") is None
     assert not list(board_dir.glob("*.jsonl"))
+
+
+def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    stale_marker = run_dir / "hydrogen-001.agy-host-failure.txt"
+    stale_marker.write_text("agy-timeout-before-start: prior budget exhausted", encoding="utf-8")
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "sys.exit(127)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 127
+    assert not stale_marker.exists()
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is False
+    assert rcpt["exitCode"] == 127
+    assert rcpt["processEnded"] is True
