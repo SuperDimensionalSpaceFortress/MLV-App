@@ -2935,7 +2935,7 @@ $m2 = [regex]::Match($smokeText, '(?ms)function Get-ObjectPropertyValue\s*\{.*?\
 if (-not $m2.Success) { throw 'missing Get-ObjectPropertyValue' }
 . ([scriptblock]::Create($m2.Value))
 
-function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
+function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession, $presentedFrames = $null) {
     $validationFailures = @()
     $validatedFrameTraceIds = $null
     $frameTraceMatches = @($recentLines | Where-Object {
@@ -2960,9 +2960,16 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
             if ([string]::IsNullOrWhiteSpace($ftRaw)) {
-                $validationFailures += "Empty"
+                if ($null -eq $presentedFrames -or [int]$presentedFrames -gt 0) {
+                    $validationFailures += "Empty"
+                }
             } else {
-                $validatedFrameTraceIds = @($ftRaw -split ',')
+                $rawTokens = @($ftRaw -split ',')
+                if ($null -ne $presentedFrames -and $rawTokens.Count -gt [int]$presentedFrames) {
+                    $validationFailures += "CountMismatch"
+                } else {
+                    $validatedFrameTraceIds = $rawTokens
+                }
             }
         }
     }
@@ -2984,8 +2991,10 @@ $dupFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 fra
 if ($dupFrames.Failures[0] -ne 'Ambiguous') { throw "dup frames not rejected" }
 $missingFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7') '7' | ConvertFrom-Json
 if ($missingFrames.Failures[0] -ne 'Ambiguous') { throw "missing frames not rejected" }
-$emptyFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames=""') '7' | ConvertFrom-Json
+$emptyFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames=""') '7' 2 | ConvertFrom-Json
 if ($emptyFrames.Failures[0] -ne 'Empty') { throw "empty frames not rejected" }
+$countMismatch = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5"') '7' 1 | ConvertFrom-Json
+if ($countMismatch.Failures[0] -ne 'CountMismatch') { throw "count mismatch not rejected" }
 Write-Output 'R82_PWSH_OK'
 """
         env = os.environ.copy()

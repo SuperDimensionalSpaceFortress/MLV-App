@@ -3207,7 +3207,9 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
                 $badTokens = @($rawTokens | Where-Object { $_ -notmatch '^\d+$' })
                 if ($badTokens.Count -gt 0) {
                     $validationFailures += "Invalid frame token(s) in playback_smoke.summary_frame_trace for session=${loopSummarySession}: $($badTokens -join ',')."
-                } elseif ($null -eq $presentedFrames -or $rawTokens.Count -le [int]$presentedFrames) {
+                } elseif ($null -ne $presentedFrames -and $rawTokens.Count -gt [int]$presentedFrames) {
+                    $validationFailures += "Frame trace count ($($rawTokens.Count)) exceeds presentedFrames ($presentedFrames) on playback_smoke.summary_frame_trace for session=$loopSummarySession."
+                } else {
                     $validatedFrameTraceIds = $rawTokens
                 }
             }
