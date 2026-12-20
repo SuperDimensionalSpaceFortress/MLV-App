@@ -2142,14 +2142,19 @@ Add-Content "$PSScriptRoot/calls" $Id
             pkg.mkdir()
             p = pkg / 'harness.exe'
             p.write_bytes(b'original')
-            with gate._pin_readonly_files([p]):
-                with self.assertRaises(PermissionError):
-                    p.write_bytes(b'swapped')
-                with self.assertRaises(PermissionError):
-                    p.unlink()
-                if os.name == 'nt':
+            if os.name == 'nt':
+                with gate._pin_readonly_files([p]):
+                    with self.assertRaises(PermissionError):
+                        p.write_bytes(b'swapped')
+                    with self.assertRaises(PermissionError):
+                        p.unlink()
                     with self.assertRaises(PermissionError):
                         pkg.rename(Path(tmp) / 'pkg_swapped')
+            else:
+                with self.assertRaises(ValueError):
+                    with gate._pin_readonly_files([p]):
+                        p.unlink()
+                        p.write_bytes(b'swapped')
 
     def test_r72_sol_malformed_build_manifest_sha_reconciles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2262,12 +2267,17 @@ Add-Content "$PSScriptRoot/calls" $Id
             vdir.mkdir()
             vec_file = vdir / 'v1.bin'
             vec_file.write_bytes(b'vector-bytes')
-            with gate._pin_readonly_files([vec_file]):
-                with self.assertRaises(PermissionError):
-                    vec_file.write_bytes(b'tampered')
-                if os.name == 'nt':
+            if os.name == 'nt':
+                with gate._pin_readonly_files([vec_file]):
+                    with self.assertRaises(PermissionError):
+                        vec_file.write_bytes(b'tampered')
                     with self.assertRaises(PermissionError):
                         vdir.rename(root / 'vectors_swapped')
+            else:
+                with self.assertRaises(ValueError):
+                    with gate._pin_readonly_files([vec_file]):
+                        vec_file.unlink()
+                        vec_file.write_bytes(b'tampered')
 
     def test_r102_luna_a1_cli_rejects_partial_scan_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
