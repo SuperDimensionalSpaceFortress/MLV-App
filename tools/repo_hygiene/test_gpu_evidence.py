@@ -1123,7 +1123,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
-            # Standard smoke receipt without validation.trace is accepted; mismatched trace is rejected
+            # Receipt without validation.trace is rejected when row carries trace; matching trace is accepted
             gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
                 binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
                 processCreationTimeUtc='2026-11-19T07:00:00Z',
@@ -1132,6 +1132,15 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc_with_ct, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
+                gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc_with_ct, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, trace=['A:17', 'B:17', 'A:17']),
                 gpu_summary=good_gpu,
                 log=dict(summary=dict(session=1, scale_active_last=2)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
@@ -1157,7 +1166,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                                              image=dict(sha256=row['display_hash'], width=2, height=2)))))
             with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary count'):
                 gate.check_modules(proot, binding, plan, row)
-            # Standard smoke receipt without validation.trace is accepted; mismatched trace is rejected
+            # Receipt without validation.trace is rejected when row carries trace; matching trace is accepted
             gate.publish(proot / 'preview-2-no-readback.modules.json', dict(
                 binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
                 processCreationTimeUtc='2026-11-19T07:00:00Z',
@@ -1166,6 +1175,15 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc_with_ct, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
+                gpu_summary=good_gpu,
+                log=dict(summary=dict(session=1, scale_active_last=2)),
+                screenshot=dict(capture=dict(outputPath=str(png_path),
+                                             image=dict(sha256=row['display_hash'], width=2, height=2)))))
+            with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
+                gate.check_modules(proot, binding, plan, dict(row, trace=['A:17', 'B:17', 'A:17']))
+            gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
+                process=proc_with_ct, inputBindings=dict(executable=app),
+                validation=dict(ok=True, presentedFrames=3, trace=['A:17', 'B:17', 'A:17']),
                 gpu_summary=good_gpu,
                 log=dict(summary=dict(session=1, scale_active_last=2)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
@@ -1589,7 +1607,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
                 inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
                 visualQuality=dict(scaleRequestStart=1, scaleRequestLast=1, scaleActiveLast=1),
-                validation=dict(ok=True, scale=1, presentedFrames=1))), encoding='utf-8')
+                validation=dict(ok=True, scale=1, presentedFrames=1, trace=['a']))), encoding='utf-8')
             row = dict(scale=8, mode='pause', actual_scale=1, reason='DECLARED_CLAMP', frames=1, cuda_frames=1,
                        display_width=1920, display_height=1080, readbacks=0, trace=['a'])
             with self.assertRaisesRegex(ValueError, 'preview receipt requested scale mismatch'):
@@ -1783,7 +1801,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             (pv_dir / 'preview-1-pause.receipt.json').write_text(json.dumps(dict(
                 process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
                 inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
-                validation=dict(ok=True, scale=1, presentedFrames=1))), encoding='utf-8')
+                validation=dict(ok=True, scale=1, presentedFrames=1, trace=['a']))), encoding='utf-8')
             row = dict(scale=1, mode='pause', actual_scale=1, frames=1, cuda_frames=1,
                        display_width=1920, display_height=1080, readbacks=0, trace=['a'])
             with self.assertRaisesRegex(ValueError, 'preview process mismatch'):
@@ -1966,7 +1984,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                     process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
                     inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
                     log=log_obj,
-                    validation=dict(ok=True, scale=1, presentedFrames=3),
+                    validation=dict(ok=True, scale=1, presentedFrames=3, trace=['a']),
                 )
                 if top_gpu is not None:
                     rec['gpu_summary'] = top_gpu
