@@ -250,7 +250,7 @@ $LANES = @{
     # VISUAL-JUDGE-TERRA-LANE-1 (owner directive 2026-10-31): terra is the visual-judge seat -- it reads image
     # strips (-ImagePaths) and answers a JSON verdict. Read-only like every codex row (codex-lane-never-edits),
     # high effort, tier resolved at launch to the highest listed gpt-<ver>-terra slug.
-    terra    = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
+    terra  = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
     hydrogen = @{ engine = 'agy';    model = 'gemini-4-hydrogen-high'; effort = 'high'; role = 'adversarial-diversity-hydrogen' }
     neon     = @{ engine = 'agy';    model = 'gemini-4-neon-high';     effort = 'high'; role = 'adversarial-diversity-neon' }
     carbon   = @{ engine = 'agy';    model = 'gemini-4-carbon-high';   effort = 'high'; role = 'adversarial-diversity-carbon' }
@@ -2699,7 +2699,39 @@ if ($cfg.engine -eq 'claude') {
         # rather than inventing an 'unverified' third state that would only blur the same fact.
         backgroundGateInterpreterSha256 = $backgroundInterpreterLaunchSha256
     }
-} elseif ($cfg.engine -eq 'codex') {
+} elseif ($cfg.engine -eq 'agy') {
+    if ($AllowEdits) { throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)" }
+    $exe = $AGY_EXE
+    if (-not (Test-Path -LiteralPath $exe)) { throw "launcher missing: $exe" }
+    $SelectedModel = if ($ModelOverride) { $ModelOverride } else { $RequestedModel }
+    $agyWorkDir = Join-Path $RunDir ("agy-cwd-" + (Split-Path $base -Leaf))
+    New-Item -ItemType Directory -Force -Path $agyWorkDir | Out-Null
+    $launchFile = $exe
+    $launchArgv = @(
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--model', $SelectedModel,
+        '--mode', 'plan',
+        '--sandbox',
+        '--print-timeout', ("{0}s" -f $TimeoutSec),
+        '-p='
+    )
+    $stdinContent = (@{
+        event   = 'user'
+        message = @{
+            role    = 'user'
+            content = $Prompt
+        }
+    } | ConvertTo-Json -Compress -Depth 4)
+    $authority = [ordered]@{
+        permissionMode = 'plan'
+        allowedTools   = 'READ_ONLY'
+        sandbox        = 'sandbox'
+        writableRoot   = $null
+        maxTurns       = 'n/a (agy stream-json)'
+        denyRules      = @()
+    }
+} else {
     $exe  = $CODEX_EXE
     $sandbox = if ($AllowEdits) { 'workspace-write' } else { 'read-only' }
     # LANE-MODEL-CURRENCY-1: the table names a TIER, never a pinned slug, so it is
@@ -2834,38 +2866,6 @@ if ($cfg.engine -eq 'claude') {
         writableRoot   = if ($AllowEdits) { $WorkDir } else { $null }
         maxTurns       = 'n/a (codex exec has no turn cap)'
         bulkReads      = 'ALLOWED (codex takes no settings deny-list)'
-        denyRules      = @()
-    }
-} elseif ($cfg.engine -eq 'agy') {
-    if ($AllowEdits) { throw "agy-edits-unsupported: agy diversity lanes are read-only (--mode plan --sandbox)" }
-    $exe = $AGY_EXE
-    if (-not (Test-Path -LiteralPath $exe)) { throw "launcher missing: $exe" }
-    $SelectedModel = if ($ModelOverride) { $ModelOverride } else { $RequestedModel }
-    $agyWorkDir = Join-Path $RunDir ("agy-cwd-" + (Split-Path $base -Leaf))
-    New-Item -ItemType Directory -Force -Path $agyWorkDir | Out-Null
-    $launchFile = $exe
-    $launchArgv = @(
-        '--input-format', 'stream-json',
-        '--output-format', 'stream-json',
-        '--model', $SelectedModel,
-        '--mode', 'plan',
-        '--sandbox',
-        '--print-timeout', ("{0}s" -f $TimeoutSec),
-        '-p='
-    )
-    $stdinContent = (@{
-        event   = 'user'
-        message = @{
-            role    = 'user'
-            content = $Prompt
-        }
-    } | ConvertTo-Json -Compress -Depth 4)
-    $authority = [ordered]@{
-        permissionMode = 'plan'
-        allowedTools   = 'READ_ONLY'
-        sandbox        = 'sandbox'
-        writableRoot   = $null
-        maxTurns       = 'n/a (agy stream-json)'
         denyRules      = @()
     }
 }
@@ -3385,6 +3385,7 @@ if ($cfg.engine -eq 'claude') {
         }
     }
     Write-Utf8NoBom $lastPath $final
+    $stdout = $final
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).
@@ -3698,7 +3699,7 @@ if (-not $NoWorktreeSweep) {
 $processEnded = ($exitCode -ne -999)
 # K4-EVIDENCE-BEGIN
 try {
-    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $final } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
 } catch {
     $workEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
 }
