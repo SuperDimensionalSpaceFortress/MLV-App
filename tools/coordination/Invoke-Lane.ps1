@@ -1224,8 +1224,10 @@ function Fail([string]$kind,$err){
 $p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
 for($i=5;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
 $p.UseShellExecute=$false; $p.RedirectStandardInput=$true
-if([Diagnostics.Stopwatch]::GetTimestamp() -ge [long](Text 4)){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
+$dl=[long](Text 4)
+if([Diagnostics.Stopwatch]::GetTimestamp() -ge $dl){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
 try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'agy-start-failed' $_}
+if([Diagnostics.Stopwatch]::GetTimestamp() -ge $dl){try{$c.Kill($true)}catch{}; Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
 try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'agy-stdin-write-failed' $_}
 $c.WaitForExit(); exit $c.ExitCode
 '@
@@ -3110,6 +3112,7 @@ $enc=[Text.UTF8Encoding]::new($false)
     $proc = [System.Diagnostics.Process]::Start($psi)
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
+    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
