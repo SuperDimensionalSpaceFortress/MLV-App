@@ -751,6 +751,12 @@ def assess(plan, folder, read_only=False):
         if summary.get('reason') == 'NO_MEASUREMENT' and (
                 not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
             require(False, 'invalid baseline')
+        manifest_path = folder / 'build-manifest.json'
+        if manifest_path.is_file():
+            manifest_sha = digest(manifest_path).lower()
+            for present, build_sha in (('buildManifestSha256' in summary, s_sha), ('buildManifestSha256' in result, r_sha)):
+                if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
+                    return 'reconcile', 'venue baseline build mismatch'
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if chains is not None and not isinstance(chains, list):
@@ -821,6 +827,11 @@ def assess(plan, folder, read_only=False):
     require(all(binding[k] == v for k, v in identity.items()) and
             all(binding[k] == result[k] for k in ('exe', 'dll')),
             'source or binary mismatch')
+    r_sha = result.get('buildManifestSha256')
+    if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+        return 'reconcile', 'venue baseline build identity incomplete'
+    if r_sha.lower() != identity['release_manifest'].lower():
+        return 'reconcile', 'venue baseline build mismatch'
     if 'mesh' in plan['cases']:
         expected = mesh_identity(folder, binding, plan)
         for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):

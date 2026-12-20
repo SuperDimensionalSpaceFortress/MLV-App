@@ -407,7 +407,7 @@ function Get-Process {
             with self.assertRaises(ValueError):
                 gate.bind(root, exe, dll, HEX, harness, oracle)
             run = dict(plan, status='measured', running=False, exe=binding['exe'], dll=binding['dll'],
-                       buildManifestSha256=HEX)
+                       buildManifestSha256=gate.digest(root / 'build-manifest.json'))
             gate.publish(root / 'result.json', run)
             self.assertIn('mesh.log', gate.decision(plan, root)[1])
             mesh_plan = dict(plan, cases=['mesh'])
@@ -1818,7 +1818,7 @@ Add-Content "$PSScriptRoot/calls" $Id
 
             import unittest.mock as _mock
             with _mock.patch.object(gate, 'publish') as mock_pub, \
-                 _mock.patch.object(gate, 'build_identity', return_value=dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)), \
+                 _mock.patch.object(gate, 'build_identity', return_value=dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, release_manifest=HEX)), \
                  _mock.patch.object(gate, 'fixture'), \
                  _mock.patch.object(gate, 'verify_export', return_value={'ok': True}):
                 adm_dir = root / 'adm' / SHA / 'ultra-magnus' / '1'
@@ -2479,3 +2479,26 @@ Add-Content "$PSScriptRoot/calls" $Id
                     with gate._pin_directory(vdir, immutable=True):
                         pass
             self.assertEqual(closed, [91])
+
+    def test_r114_luna_a1_measured_false_build_manifest_sha_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
+            (root / 'binding.json').write_text(json.dumps(dict(
+                source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX,
+                archive=HEX, release_manifest=HEX, cuda_manifest=HEX)), encoding='utf-8')
+            false_sha = 'a' * 64
+            self.assertNotEqual(false_sha, gate.digest(root / 'build-manifest.json'))
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='measured', running=False, exe=HEX, dll=HEX,
+                startedAtUtc='2026-12-17T00:00:00Z', buildManifestSha256=false_sha)), encoding='utf-8')
+            (root / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='OK', measuredRows=1,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)],
+                buildManifestSha256=false_sha)), encoding='utf-8')
+            identity = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX,
+                            archive=HEX, release_manifest=gate.digest(root / 'build-manifest.json'), cuda_manifest=HEX)
+            with mock.patch.object(gate, 'build_identity', return_value=identity):
+                self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
