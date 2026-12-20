@@ -160,6 +160,7 @@ if ($builtOracleExe) {
     $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
     if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
         Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        Clear-BuildPackageLock
         exit 6
     }
 }
@@ -338,7 +339,10 @@ public static class MLVBuildReleaseFinalPath {
                     cur = fin.TrimEnd('\\', '/');
                     break;
                 }
-                if (!Directory.Exists(cur) && !File.Exists(cur)) continue;
+                if (!Directory.Exists(cur)) {
+                    if (expired()) return null;
+                    if (!File.Exists(cur)) continue;
+                }
                 string root = Path.GetPathRoot(cur);
                 string rel = cur.Substring(root.Length);
                 string resolved = root;
@@ -499,6 +503,12 @@ $null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action {
 trap {
     if ($script:pkgLock) { Exit-BuildPackageLock -LockState $script:pkgLock }
 }
+function Clear-BuildPackageLock {
+    if ($script:pkgLock) {
+        Exit-BuildPackageLock -LockState $script:pkgLock
+        $script:pkgLock = $null
+    }
+}
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
@@ -518,6 +528,7 @@ if ($builtOracleExe) {
     $oracleStamp = [regex]::Match($oracleText, 'MLVAPP_BUILDSTAMP_v1\|sha=([0-9a-f]{40})\|dirty=([01])')
     if (-not $oracleStamp.Success -or $oracleStamp.Groups[1].Value -ne $head -or [int]$oracleStamp.Groups[2].Value -ne [int]$dirty) {
         Write-Host "FAIL: oracle provenance stamp mismatch in $builtOracleExe" -ForegroundColor Red
+        Clear-BuildPackageLock
         exit 6
     }
     $destOracleExe = Join-Path $dest 'pipeline_tests.exe'
@@ -548,15 +559,17 @@ $deploy = [ordered]@{
 $windeployqt = Join-Path $QtBin "windeployqt.exe"
 if (-not (Test-Path -LiteralPath $windeployqt)) {
     Write-Host "FAIL: windeployqt not found at $windeployqt -- cannot make the artifact self-contained" -ForegroundColor Red
+    Clear-BuildPackageLock
     exit 7
 }
 & $windeployqt --release --no-translations --compiler-runtime $destExe 2>&1 | Out-Host
-if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: windeployqt failed ($LASTEXITCODE)" -ForegroundColor Red; exit 7 }
+if ($LASTEXITCODE -ne 0) { Write-Host "FAIL: windeployqt failed ($LASTEXITCODE)" -ForegroundColor Red; Clear-BuildPackageLock; exit 7 }
 $deploy.windeployqt = $true
 try {
     $deploy['qtPlatforms'] = & (Join-Path $PSScriptRoot 'Install-QtProfilePlatform.ps1') -QtBin $QtBin -Package $dest
 } catch {
     Write-Host "FAIL: Qt platform deployment failed: $_" -ForegroundColor Red
+    Clear-BuildPackageLock
     exit 7
 }
 
@@ -567,6 +580,7 @@ foreach ($dll in $mingwRuntime) {
     $src = Join-Path $MingwBin $dll
     if (-not (Test-Path -LiteralPath $src)) {
         Write-Host "FAIL: required MinGW runtime DLL not found: $src" -ForegroundColor Red
+        Clear-BuildPackageLock
         exit 7
     }
     Copy-Item -LiteralPath $src -Destination (Join-Path $dest $dll) -Force
@@ -613,6 +627,7 @@ $ffmpegRows = @($ffmpegInstall.installed | Where-Object { [string]::Equals([stri
 if (-not $ffmpegInstall.ok -or $ffmpegRows.Count -ne 1 -or -not (Test-Path -LiteralPath $ffmpegExePath -PathType Leaf)) {
     Write-Host "FAIL: ffmpeg.exe was not installed from the pinned payload ffmpeg-windows-x86_64: $($ffmpegInstall.reason)" -ForegroundColor Red
     if ($ffmpegInstall.stderr) { Write-Host $ffmpegInstall.stderr }
+    Clear-BuildPackageLock
     exit 9
 }
 try {
@@ -624,10 +639,12 @@ try {
 } catch {
     # A locked installed file is the typed failure, never an exception past it (adversary 32bf39a9-A2).
     Write-Host "FAIL: the installed $ffmpegExePath could not be read back: $($_.Exception.Message)" -ForegroundColor Red
+    Clear-BuildPackageLock
     exit 9
 }
 if ($deploy.ffmpegExe.sha256 -cne [string]$ffmpegRows[0].sha256 -or $deploy.ffmpegExe.bytes -ne [long]$ffmpegRows[0].bytes) {
     Write-Host "FAIL: $ffmpegExePath changed after the extractor verified it" -ForegroundColor Red
+    Clear-BuildPackageLock
     exit 9
 }
 Write-Host "OK: ffmpeg.exe installed from the pinned payload (sha256 $($deploy.ffmpegExe.sha256))" -ForegroundColor Green
@@ -696,11 +713,13 @@ if ($probeDllFailure) {
     # X8 format of the Int32 itself prints its two's-complement hex.
     Write-Host ("FAIL: artifact is NOT self-contained -- launch probe exited 0x{0:X8} (DLL load failure)" -f ([int]$probeExit)) -ForegroundColor Red
     # Adversary bf1ac39c-A8 (sibling of a7bf472f-A2): exit 8 is IMMEDIATE, ahead of the ffmpeg hold below (exit 9).
+    Clear-BuildPackageLock
     exit 8
 } elseif ($probeStopUnconfirmed) {
     # Adversary a7bf472f-A2: exit 10 is IMMEDIATE, so neither the ffmpeg hold below (exit 9) nor a manifest write that throws can end
     # the script first with another code.
     Write-Host "FAIL: launch probe timed out after 30s and its stop was NOT confirmed (root-only kill; pid $($p.Id) or a descendant may still run$(if ($probeKillError) { ": $probeKillError" })); exit 10, nothing recovered" -ForegroundColor Red
+    Clear-BuildPackageLock
     exit 10
 } elseif ($probeTimedOut) {
     # PR 862 r11 (Grok G8): a confirmed stop means the root was killed and no tree member was still LISTED; it does not prove that no
@@ -731,7 +750,7 @@ $manifest = [ordered]@{
 # held handle is the file entry at $ffmpegExePath, which can be neither renamed, unlinked nor rewritten until it is released.
 $ffmpegHold = Open-PinnedFileHold -Path $ffmpegExePath -ExpectedSha256 $deploy.ffmpegExe.sha256 -ExpectedBytes $deploy.ffmpegExe.bytes
 if (-not $ffmpegHold.ok) {
-    Write-Host "FAIL: ffmpeg.exe changed before build-manifest.json was written: $($ffmpegHold.reason)" -ForegroundColor Red
+    Clear-BuildPackageLock; Write-Host "FAIL: ffmpeg.exe changed before build-manifest.json was written: $($ffmpegHold.reason)" -ForegroundColor Red
     exit 9
 }
 try {
@@ -750,4 +769,5 @@ try {
 Write-Host "OK -> $destExe" -ForegroundColor Green
 Write-Host "    embedded-SHA==HEAD: $shaOk ; self-contained: $($deploy.selfContained) ; manifest written"
 Exit-BuildPackageLock -LockState $pkgLock
+$script:pkgLock = $null
 if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }

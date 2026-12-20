@@ -617,7 +617,8 @@ function Get-Process {
                                                     exe=HEX, dll=HEX))
             gate.publish(root / 'binding.json', dict(source=SHA, host='bachelor', exe=HEX, dll=HEX))
             baseline = dict(schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA,
-                            venue='bachelor', exitCode=0, measuredRows=0, reason='NO_MEASUREMENT', chains=[])
+                            venue='bachelor', exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
+                            chains=[{'terminationConfirmed': True}])
             gate.publish(root / 'venue-baseline.json', baseline)
             self.assertEqual(gate.assess(plan, root)[0], 'retry')
             baseline['chains'] = [{'terminationConfirmed': False}]
@@ -2065,3 +2066,41 @@ Add-Content "$PSScriptRoot/calls" $Id
                                                    FAKE_GIT_DIR=tmp))
                     self.assertIn(want, proc.stdout + proc.stderr)
                     self.assertEqual(proc.returncode == 0, want.startswith('stamp='), proc.stdout + proc.stderr)
+
+    def test_r70_sol_no_measurement_omits_and_chains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview'])
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            for status in ('busy', 'measured'):
+                req_dir = root / f'omit_exit_{status}'
+                req_dir.mkdir()
+                (req_dir / 'result.json').write_text(json.dumps(dict(
+                    plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+                (req_dir / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    startedUtc='2026-12-17T00:00:01Z', reason='NO_MEASUREMENT',
+                    measuredRows=0, chains=chain)), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, req_dir), ('reconcile', 'unexpected NO_MEASUREMENT exit code'))
+
+                omit_rows = root / f'omit_rows_{status}'
+                omit_rows.mkdir()
+                (omit_rows / 'result.json').write_text(json.dumps(dict(
+                    plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+                (omit_rows / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                    chains=chain)), encoding='utf-8')
+                with self.assertRaisesRegex(ValueError, 'invalid baseline'):
+                    gate.assess(plan, omit_rows)
+
+            for status in ('measured', 'partial'):
+                empty_chains = root / f'empty_chains_{status}'
+                empty_chains.mkdir()
+                (empty_chains / 'result.json').write_text(json.dumps(dict(
+                    plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+                (empty_chains / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                    measuredRows=0, chains=[])), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, empty_chains), ('reconcile', 'missing venue process history'))

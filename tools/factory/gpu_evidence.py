@@ -702,6 +702,9 @@ def assess(plan, folder, read_only=False):
             require(False, 'invalid baseline')
         if 'measuredRows' in summary and (not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
             require(False, 'invalid baseline')
+        if summary.get('reason') == 'NO_MEASUREMENT' and (
+                not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
+            require(False, 'invalid baseline')
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
         if chains is not None and not isinstance(chains, list):
@@ -745,6 +748,8 @@ def assess(plan, folder, read_only=False):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
         if summary['reason'] == 'NO_MEASUREMENT':
+            if not chains:
+                return 'reconcile', 'missing venue process history'
             if not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0:
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
             if _is_occupied_dir(folder):

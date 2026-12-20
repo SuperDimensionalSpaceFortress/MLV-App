@@ -483,3 +483,8 @@ $manifest = @{ deploy = $deploy }
                 finally:
                     holder.wait(timeout=20)
                     self.assertEqual(holder.returncode, 0)
+            post_lock = build[build.index("function Clear-BuildPackageLock"):build.rindex("Exit-BuildPackageLock -LockState $pkgLock")]
+            for m in re.finditer(r"(?m)^[^#\n]*\bexit\s+\d+\b", post_lock):
+                preceding = post_lock[max(0, m.start() - 280):m.start()]
+                self.assertIn("Clear-BuildPackageLock", preceding, f"missing Clear-BuildPackageLock before {m.group(0)}")
+            self.assertIn("if (!Directory.Exists(cur)) {\n                    if (expired()) return null;\n                    if (!File.Exists(cur)) continue;", build.replace("\r\n", "\n"))
