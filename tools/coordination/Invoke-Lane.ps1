@@ -3203,7 +3203,8 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     # r13 (Dot B2): a codex lane with images keeps its job open: Stop-CodexImageReaderTree below kills the tree and must still be able to ask whether it is empty.
     if ($null -eq $codexImageHost) {
         if ($cfg.engine -eq 'agy') {
-            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs 15000
+            $agyTimeoutStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+            $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyTimeoutStopLimitMs
             if ($jobHandle -ne [IntPtr]::Zero) {
                 [void][MlvLaneJob]::CloseHandle($jobHandle)
                 $jobHandle = [IntPtr]::Zero
@@ -3223,7 +3224,7 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut) {
         $timedOut = $true
     }
     if ($jobHandle -ne [IntPtr]::Zero) {
-        $agyCleanupLimitMs = if ($timedOut) { 15000.0 } else { [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)) }
+        $agyCleanupLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
         $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyCleanupLimitMs -OnlyIfActive:(-not $timedOut)
         [void][MlvLaneJob]::CloseHandle($jobHandle)
         $jobHandle = [IntPtr]::Zero
@@ -3581,7 +3582,7 @@ catch {
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
     if ($cfg.engine -eq 'agy') {
         if (-not $sw.IsRunning) { $sw.Start() }
-        $directStopLimitMs = [math]::Min([double]$CODEX_DIRECT_KILL_WAIT_MS, [math]::Max([double]$IMAGE_VERIFY_FLOOR_MS, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
         if ($jobAssigned) {
             if ($jobHandle -ne [IntPtr]::Zero) {
                 $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $directStopLimitMs
