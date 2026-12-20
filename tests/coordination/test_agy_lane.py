@@ -139,3 +139,21 @@ def test_agy_lane_rejects_result_before_init(tmp_path: Path):
     assert rcpt["resolvedModel"] == "unknown"
     assert rcpt["exitCode"] != 0
     assert rcpt.get("failure") == "agy-event-order"
+
+
+def test_agy_lane_handles_overflow_telemetry(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\",\"num_turns\":1e100,\"usage\":{\"output_tokens\":1e100,\"cache_read_tokens\":1e100}}}')\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    assert rcpt["state"] == "complete"
+    assert rcpt["complete"] is True
+    assert rcpt["exitCode"] == 0
+    assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"

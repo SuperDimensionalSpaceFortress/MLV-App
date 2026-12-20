@@ -3364,11 +3364,11 @@ if ($cfg.engine -eq 'claude') {
     $agyStatus = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['status'] -and $agyResult.status -is [string]) { $agyResult.status } else { '' }
     $agyReason = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['finished_reason'] -and $agyResult.finished_reason -is [string]) { $agyResult.finished_reason } else { '' }
     $agyResponse = if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['response'] -and $agyResult.response -is [string]) { $agyResult.response } else { '' }
-    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['num_turns']) { $numTurns = [int]$agyResult.num_turns }
-    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['usage']) {
+    try { if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['num_turns']) { $numTurns = [int]$agyResult.num_turns } } catch { }
+    if ($null -ne $agyResult -and $null -ne $agyResult.PSObject.Properties['usage'] -and $null -ne $agyResult.usage) {
         $u = $agyResult.usage
-        if ($null -ne $u.PSObject.Properties['cache_read_tokens']) { $cacheReadTokens = [int64]$u.cache_read_tokens }
-        if ($null -ne $u.PSObject.Properties['output_tokens']) { $outputTokens = [int64]$u.output_tokens }
+        try { if ($null -ne $u.PSObject.Properties['cache_read_tokens']) { $cacheReadTokens = [int64]$u.cache_read_tokens } } catch { }
+        try { if ($null -ne $u.PSObject.Properties['output_tokens']) { $outputTokens = [int64]$u.output_tokens } } catch { }
     }
     $agyModelMatches = ($agyOrderValid -and $null -ne $agyInitModel -and $agyInitModel -eq $SelectedModel)
     $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and $agyStatus -eq 'SUCCESS' -and
