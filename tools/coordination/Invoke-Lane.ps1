@@ -1224,7 +1224,7 @@ function Fail([string]$kind,$err){
 $p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
 for($i=5;$i -lt $t.Count;$i++){[void]$p.ArgumentList.Add((Text $i))}
 $p.UseShellExecute=$false; $p.RedirectStandardInput=$true
-if([DateTime]::UtcNow.Ticks -ge [long](Text 4)){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
+if([Diagnostics.Stopwatch]::GetTimestamp() -ge [long](Text 4)){Fail 'agy-timeout-before-start' ([TimeoutException]::new('launch-budget-exhausted'))}
 try{$c=[Diagnostics.Process]::Start($p)}catch{Fail 'agy-start-failed' $_}
 try{$b=[Convert]::FromBase64String($t[1]);$c.StandardInput.BaseStream.Write($b,0,$b.Length);$c.StandardInput.Close()}catch{Fail 'agy-stdin-write-failed' $_}
 $c.WaitForExit(); exit $c.ExitCode
@@ -3205,7 +3205,9 @@ if ($cfg.engine -eq 'claude') {
     $proc.StandardInput.Close()
 } elseif ($cfg.engine -eq 'agy') {
     $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
-    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineUtc.Ticks)))
+    $remQpcTicks = [long][math]::Max(0.0, (($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds) * ([System.Diagnostics.Stopwatch]::Frequency / 1000.0))
+    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + $remQpcTicks
+    $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)))
     $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
     $frameLine = $hostFrame -join '.'
     $writeRemMs = [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)
