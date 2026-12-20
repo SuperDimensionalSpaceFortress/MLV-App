@@ -260,7 +260,7 @@ $LANES = @{
 # bare name resolves differently per shell - measured 2026-08-29.
 $CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
-$AGY_EXE    = if ($env:MLV_LANE_AGY_EXE) { $env:MLV_LANE_AGY_EXE } else { Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe' }
+$AGY_EXE    = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 
 # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 1): the REAL absolute launcher paths, named and
 # computed separately from $CLAUDE_EXE/$CODEX_EXE above so the effort-must-be-high enforcement
@@ -273,7 +273,7 @@ $AGY_EXE    = if ($env:MLV_LANE_AGY_EXE) { $env:MLV_LANE_AGY_EXE } else { Join-P
 # its own $REAL_* twin is thereby proven incapable of ever reaching the real CLI.
 $REAL_CLAUDE_EXE = Join-Path $env:APPDATA 'npm\claude.cmd'
 $REAL_CODEX_EXE  = Join-Path $env:APPDATA 'npm\codex.cmd'
-$REAL_AGY_EXE    = $AGY_EXE
+$REAL_AGY_EXE    = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 
 # LANE-NO-BACKGROUND-END-TURN-1 round 13 (hub ruling): rounds 8-12 each closed one hole in
 # proving that whichever bash.exe/powershell.exe this launcher self-tested was the SAME

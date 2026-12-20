@@ -31,14 +31,36 @@ def _make_fake_agy(tmp_path: Path, init_model: str, status: str, response: str, 
     return cmd
 
 
+def _prepare_invoke_lane(tmp_path: Path, fake_agy: Path) -> Path:
+    root = tmp_path / "coord"
+    root.mkdir(parents=True, exist_ok=True)
+    needle = "$AGY_EXE    = Join-Path $env:LOCALAPPDATA 'agy\\bin\\agy.exe'"
+    text = INVOKE_LANE.read_text(encoding="utf-8")
+    assert needle in text, "expected $AGY_EXE definition in Invoke-Lane.ps1"
+    escaped = str(fake_agy).replace("'", "''")
+    script = root / "Invoke-Lane.ps1"
+    script.write_text(text.replace(needle, f"$AGY_EXE = '{escaped}'", 1), encoding="utf-8")
+    coord_dir = REPO_ROOT / "tools" / "coordination"
+    for name in ("lane-provider-refusal.ps1", "lane-no-background.py", "resolve-codex-tier.py"):
+        (root / name).write_bytes((coord_dir / name).read_bytes())
+    lint_text = (coord_dir / "lane-local-playback-lint.ps1").read_text(encoding="utf-8")
+    hosts_needle = "(Join-Path $PSScriptRoot '..\\profiling\\dual-venue\\hub-hosts.json')"
+    assert hosts_needle in lint_text
+    (root / "lane-local-playback-lint.ps1").write_text(
+        lint_text.replace(hosts_needle, "(Join-Path $PSScriptRoot 'hub-hosts.json')"),
+        encoding="utf-8",
+    )
+    (root / "hub-hosts.json").write_bytes((REPO_ROOT / "tools" / "profiling" / "dual-venue" / "hub-hosts.json").read_bytes())
+    return script
+
+
 def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
     run_dir = tmp_path / "run"
-    env = os.environ.copy()
-    env["MLV_LANE_AGY_EXE"] = str(fake_agy)
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake_agy)
     subprocess.run(
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", str(INVOKE_LANE),
+            "-File", str(invoke_copy),
             "-Lane", lane,
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
@@ -46,7 +68,6 @@ def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
             "-Card", "GEMINI-LANE-TEST-1",
             "-TimeoutSec", "30",
         ],
-        env=env,
         capture_output=True,
         text=True,
         check=False,
