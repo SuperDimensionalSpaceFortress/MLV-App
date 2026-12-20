@@ -307,7 +307,11 @@ def _parse_utc(value):
 
 
 def _check_png(raw_png, expected_w, expected_h):
-    require(raw_png.startswith(b'\x89PNG\r\n\x1a\n'), 'preview screenshot file mismatch')
+    max_png_bytes = 128 * 1024 * 1024
+    max_ancillary_bytes = 16 * 1024 * 1024
+    require(len(raw_png) <= max_png_bytes and raw_png.startswith(b'\x89PNG\r\n\x1a\n'),
+            'preview screenshot file mismatch')
+    mv = memoryview(raw_png)
     pos = 8
     idat = bytearray()
     saw_ihdr = False
@@ -323,10 +327,10 @@ def _check_png(raw_png, expected_w, expected_h):
         length, ctype = struct.unpack_from('>I4s', raw_png, pos)
         end = pos + 12 + length
         require(end <= len(raw_png), 'preview screenshot file mismatch')
-        crc_actual = zlib.crc32(raw_png[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
+        crc_actual = zlib.crc32(mv[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
         crc_expected, = struct.unpack_from('>I', raw_png, pos + 8 + length)
         require(crc_actual == crc_expected, 'preview screenshot file mismatch')
-        payload = raw_png[pos + 8:pos + 8 + length]
+        payload = mv[pos + 8:pos + 8 + length]
         if not saw_ihdr:
             require(ctype == b'IHDR' and length == 13, 'preview screenshot file mismatch')
             w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack_from('>IIBBBBB', payload, 0)
@@ -349,6 +353,7 @@ def _check_png(raw_png, expected_w, expected_h):
         elif ctype == b'IDAT':
             require(not idat_ended and not saw_iend and (not need_plte or saw_plte),
                     'preview screenshot file mismatch')
+            require(len(idat) + length <= max_png_bytes, 'preview screenshot file mismatch')
             saw_idat = True
             idat.extend(payload)
         elif ctype == b'IEND':
@@ -359,6 +364,7 @@ def _check_png(raw_png, expected_w, expected_h):
         else:
             if saw_idat:
                 idat_ended = True
+            require(length <= max_ancillary_bytes, 'preview screenshot file mismatch')
             if ctype in ancillary_sizes:
                 require(length == ancillary_sizes[ctype], 'preview screenshot file mismatch')
         pos = end
@@ -437,6 +443,7 @@ def check_modules(folder, binding, plan, row):
         if isinstance(capture.get('outputPath'), str) and capture['outputPath']:
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
+            require(out_path.lstat().st_size <= 128 * 1024 * 1024, 'preview screenshot file mismatch')
             raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path)
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
@@ -755,7 +762,7 @@ def assess(plan, folder, read_only=False):
             if summary.get('reason') == 'NO_MEASUREMENT' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
-        if status == 'NO_MEASUREMENT':
+        if status == 'NO_MEASUREMENT' or (summary is not None and summary.get('reason') == 'NO_MEASUREMENT'):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
@@ -772,6 +779,9 @@ def assess(plan, folder, read_only=False):
                 return 'reconcile', 'occupied request directory'
             if _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and

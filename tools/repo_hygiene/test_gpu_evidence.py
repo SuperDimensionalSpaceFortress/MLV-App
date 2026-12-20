@@ -603,11 +603,12 @@ function Get-Process {
             # The retry was queued before the prior worker's raw evidence returned.
             gate.publish(folder.parent / '2/request.json', dict(plan, attempt=2))
             self.assertEqual([j['role'] for j in gate.work(state)], ['RECONCILE'])
-            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
+            gate.publish(folder / 'result.json', dict(plan, status='busy', running=False, buildManifestSha256=HEX))
             for stopped in (dict(chain, terminationConfirmed=True),
                             dict(timedOut=False, killAttempted=False, terminationConfirmed=None)):
                 gate.publish(folder / 'venue-baseline.json',
-                             dict(baseline, exitCode=0, measuredRows=0, reason='NO_MEASUREMENT', chains=[stopped]))
+                             dict(baseline, exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
+                                  chains=[stopped], buildManifestSha256=HEX))
                 self.assertEqual(gate.decision(plan, folder)[0], 'retry')
 
     def test_zero_exit_unmeasured_and_build_only_do_not_pass(self):
@@ -615,11 +616,11 @@ function Get-Process {
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'bachelor')
             gate.publish(root / 'result.json', dict(plan, status='measured', running=False,
-                                                    exe=HEX, dll=HEX))
+                                                    exe=HEX, dll=HEX, buildManifestSha256=HEX))
             gate.publish(root / 'binding.json', dict(source=SHA, host='bachelor', exe=HEX, dll=HEX))
             baseline = dict(schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA,
                             venue='bachelor', exitCode=0, measuredRows=0, reason='NO_MEASUREMENT',
-                            chains=[{'terminationConfirmed': True}])
+                            chains=[{'terminationConfirmed': True}], buildManifestSha256=HEX)
             gate.publish(root / 'venue-baseline.json', baseline)
             self.assertEqual(gate.assess(plan, root)[0], 'retry')
             baseline['chains'] = [{'terminationConfirmed': False}]
@@ -2187,3 +2188,31 @@ Add-Content "$PSScriptRoot/calls" $Id
                 startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
                 measuredRows=0, chains=chain)), encoding='utf-8')
             self.assertEqual(gate.assess(plan, both_missing), ('reconcile', 'venue baseline build identity incomplete'))
+
+    def test_r97_luna_a1_a2_oversized_ancillary_and_partial_no_measurement_missing_sha(self):
+        import struct
+        import zlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview'])
+            chain = [dict(timedOut=False, killAttempted=False, terminationConfirmed=None)]
+            for status in ('partial', 'measured', 'busy'):
+                d = root / f'missing_sha_{status}'
+                d.mkdir()
+                (d / 'result.json').write_text(json.dumps(dict(
+                    plan, status=status, running=False, startedAtUtc='2026-12-17T00:00:00Z')), encoding='utf-8')
+                (d / 'venue-baseline.json').write_text(json.dumps(dict(
+                    schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                    startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT',
+                    measuredRows=0, chains=chain)), encoding='utf-8')
+                self.assertEqual(gate.assess(plan, d), ('reconcile', 'venue baseline build identity incomplete'))
+
+            def chunk(ctype, data):
+                return struct.pack('>I', len(data)) + ctype + data + struct.pack('>I', zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)
+            idat = zlib.compress(b'\x00\x00\x00\x00')
+            big_anc = chunk(b'tEXt', b'a' * (16 * 1024 * 1024 + 1))
+            png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + big_anc + chunk(b'IDAT', idat) + chunk(b'IEND', b'')
+            with self.assertRaises(ValueError):
+                gate._check_png(png, 1, 1)
