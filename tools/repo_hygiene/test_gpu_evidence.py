@@ -2454,3 +2454,28 @@ Add-Content "$PSScriptRoot/calls" $Id
                     with gate._pin_directory(vdir):
                         pass
             self.assertEqual(swap_closed, [88])
+
+    def test_r113_luna_a1_posix_immutable_pin_directory_catches_entry_rename_restore(self):
+        snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300), {'st_mtime_ns': 200, 'st_ctime_ns': 300})
+        snap_ctime_bumped = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 301), {'st_mtime_ns': 200, 'st_ctime_ns': 301})
+        closed = []
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / 'vectors'
+            vdir.mkdir()
+            calls = {'n': 0}
+            def fstat_seq(fd):
+                calls['n'] += 1
+                return snap_orig if calls['n'] == 1 else snap_ctime_bumped
+            fake_os = type('FakeOsImmutable', (), {
+                'name': 'posix',
+                'open': staticmethod(lambda *a, **kw: 91),
+                'fstat': staticmethod(fstat_seq),
+                'lstat': staticmethod(lambda p: snap_ctime_bumped),
+                'close': staticmethod(closed.append),
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(gate, 'os', fake_os):
+                with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
+                    with gate._pin_directory(vdir, immutable=True):
+                        pass
+            self.assertEqual(closed, [91])

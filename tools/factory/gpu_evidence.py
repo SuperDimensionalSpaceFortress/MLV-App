@@ -627,7 +627,8 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
     vector_files = [p for p in sorted(vectors.rglob('*')) if not p.is_dir()] if vectors.is_dir() else [vectors]
-    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, _pin_directory(vectors) as vec_dir_fds:
+    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
+         _pin_directory(vectors, immutable=(vectors.resolve() != folder.resolve())) as vec_dir_fds:
         require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
         require(vectors_digest(vectors) == vec_sha, 'mesh vectors mismatch')
         stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
@@ -873,7 +874,7 @@ def plan_for(sha, paths, host, attempt=1):
 
 
 @contextlib.contextmanager
-def _pin_directory(directory, root=None):
+def _pin_directory(directory, root=None, immutable=False):
     """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
     targets = []
     if root is not None:
@@ -884,19 +885,22 @@ def _pin_directory(directory, root=None):
             targets.append(cur)
     else:
         targets.append(directory)
+        if immutable and directory.is_dir():
+            targets.extend(p for p in sorted(directory.rglob('*')) if p.is_dir())
     if os.name != 'nt':
         fds = []
+        def _dir_snap(st):
+            if immutable:
+                return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+            return (st.st_dev, st.st_ino)
         try:
             for target in targets:
                 fd = os.open(str(target), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-                st = os.fstat(fd)
-                fds.append((target, fd, (st.st_dev, st.st_ino)))
+                fds.append((target, fd, _dir_snap(os.fstat(fd))))
             yield {target: fd for target, fd, _ in fds}
             for target, fd, snap in fds:
-                st_fd = os.fstat(fd)
-                st_path = os.lstat(str(target))
                 require(
-                    (st_fd.st_dev, st_fd.st_ino) == snap and (st_path.st_dev, st_path.st_ino) == snap,
+                    _dir_snap(os.fstat(fd)) == snap and _dir_snap(os.lstat(str(target))) == snap,
                     'pinned directory changed',
                 )
         finally:
