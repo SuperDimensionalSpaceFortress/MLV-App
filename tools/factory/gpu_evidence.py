@@ -903,11 +903,16 @@ def _pin_readonly_files(paths):
             for p in paths:
                 fd = os.open(str(p), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
                 st = os.fstat(fd)
-                fds.append((p, fd, st.st_dev, st.st_ino))
-            yield {p: fd for p, fd, _, _ in fds}
-            for p, _, dev, ino in fds:
-                st = os.lstat(str(p))
-                require(st.st_dev == dev and st.st_ino == ino, 'mesh executable mismatch')
+                fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+            yield {p: fd for p, fd, _ in fds}
+            for p, fd, snap in fds:
+                st_fd = os.fstat(fd)
+                st_path = os.lstat(str(p))
+                require(
+                    (st_fd.st_dev, st_fd.st_ino, st_fd.st_size, st_fd.st_mtime_ns, st_fd.st_ctime_ns) == snap
+                    and (st_path.st_dev, st_path.st_ino, st_path.st_size, st_path.st_mtime_ns, st_path.st_ctime_ns) == snap,
+                    'mesh executable mismatch',
+                )
         finally:
             for _, fd, _, _ in reversed(fds):
                 os.close(fd)
