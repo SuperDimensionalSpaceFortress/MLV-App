@@ -736,7 +736,7 @@ function Get-LaneWorkEvidence {
     if ($Engine -eq 'codex' -or $Engine -eq 'agy') {
         $substance = Get-LaneAnswerSubstanceLength -Answer $Answer -Cap $script:CODEX_ANSWER_FLOOR_CHARS
         if ($substance -eq 0) { $rec.reason = 'codex-empty-answer'; return $rec }
-        if ($substance -lt $script:CODEX_ANSWER_FLOOR_CHARS -and ($PromptChars -lt 0 -or $PromptChars -ge $script:CODEX_PROBE_PROMPT_CHARS)) {
+        if ($Engine -eq 'codex' -and $substance -lt $script:CODEX_ANSWER_FLOOR_CHARS -and ($PromptChars -lt 0 -or $PromptChars -ge $script:CODEX_PROBE_PROMPT_CHARS)) {
             $rec.reason = 'codex-answer-too-short'; return $rec
         }
         if ($RequireVerdict) {

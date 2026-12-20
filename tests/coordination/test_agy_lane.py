@@ -58,7 +58,7 @@ def _prepare_invoke_lane(tmp_path: Path, fake_agy: Path) -> Path:
     return script
 
 
-def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
+def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen", prompt: str = "Reply OK") -> dict:
     run_dir = tmp_path / "run"
     board_dir = tmp_path / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
@@ -70,7 +70,7 @@ def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen") -> dict:
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
             "-Lane", lane,
-            "-Prompt", "Reply OK",
+            "-Prompt", prompt,
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
             "-Card", "GEMINI-LANE-TEST-1",
@@ -364,3 +364,10 @@ def test_agy_lane_kills_lingering_descendant_after_parent_exit(tmp_path: Path):
         k32.CloseHandle(handle)
         if ok:
             assert exit_code.value != 259  # STILL_ACTIVE
+
+
+def test_agy_lane_long_prompt_short_nonblank_response_completes(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    rcpt = _run_lane(tmp_path, fake, lane="hydrogen", prompt="P" * 450)
+    assert rcpt["state"] == "complete"
+    assert rcpt["complete"] is True
