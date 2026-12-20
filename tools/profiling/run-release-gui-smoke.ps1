@@ -3173,6 +3173,7 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
     $validationFailures += ("Playback artifact detector verdict FAIL: " + (($playbackArtifacts.detail) -replace '\s+', ' '))
 }
 
+# TRACE-VALIDATION-BEGIN
 $observedTrace = $null
 $clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else { 'clip' }
 $validatedFrameTraceIds = $null
@@ -3197,7 +3198,13 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
         if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
             $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
         } else {
-            $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
+            $ftRaw = ''
+            foreach ($ftFieldMatch in [regex]::Matches($ftNoLoc, '(?<key>[A-Za-z0-9_]+)=(?<value>"[^"]*"|\S+)')) {
+                if ($ftFieldMatch.Groups['key'].Value -ieq 'frames') {
+                    $ftRaw = $ftFieldMatch.Groups['value'].Value.Trim('"')
+                    break
+                }
+            }
             if ([string]::IsNullOrWhiteSpace($ftRaw)) {
                 if ($null -eq $presentedFrames -or [int]$presentedFrames -gt 0) {
                     $validationFailures += "Empty frames on playback_smoke.summary_frame_trace for session=$loopSummarySession."
@@ -3237,6 +3244,11 @@ if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -co
 } elseif ($null -ne $validatedFrameTraceIds) {
     $observedTrace = @($validatedFrameTraceIds | ForEach-Object { "${clipFull}:$_" })
 }
+$traceForReceipt = $null
+if ($null -ne $observedTrace) {
+    $traceForReceipt = [string[]]@($observedTrace)
+}
+# TRACE-VALIDATION-END
 
 $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomobject]@{
     ok = ($validationFailures.Count -eq 0)
@@ -3244,7 +3256,7 @@ $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomo
     cpuSettled = [bool]$cpuSettled
     systemCpuSettled = [bool]$preLaunchSystemCpuSettle.settled
     presentedFrames = $presentedFrames
-    trace = if ($null -ne $observedTrace) { @($observedTrace) } else { $null }
+    trace = $traceForReceipt
     allowZeroPresentedFrames = [bool]$AllowZeroPresentedFrames
     launchOnlyProbe = [bool]$LaunchOnlyProbe
     firstPresentedFrame = $firstPresentedFrame
