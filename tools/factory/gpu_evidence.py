@@ -649,13 +649,13 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                     # so a replacement log cannot supply its own digest after the process exits.
                     try:
                         run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
-                                          stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                                          stderr=err, timeout=600)
                         if os.name != 'nt' and command[0] in pinned_fds:
                             proc_fd = f'/proc/self/fd/{pinned_fds[command[0]]}'
                             if os.path.exists(proc_fd):
                                 run_kwargs['executable'] = proc_fd
                                 run_kwargs['pass_fds'] = (pinned_fds[command[0]],)
-                        child = subprocess.run(command, **run_kwargs)
+                        child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
                     except subprocess.TimeoutExpired as exc:
                         if exc.stdout:
                             out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
