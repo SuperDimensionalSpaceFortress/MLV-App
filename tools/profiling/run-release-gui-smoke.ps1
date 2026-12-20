@@ -3188,8 +3188,8 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
         $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
         $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
-        if ($sessionTokenCount -ne 1 -or $framesTokenCount -gt 1 -or $parsedSession -ne $loopSummarySession) {
-            $validationFailures += "Ambiguous fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
+        if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
+            $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
             if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {

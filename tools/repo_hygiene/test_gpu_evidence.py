@@ -2952,7 +2952,7 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
         $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
         $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
-        if ($sessionTokenCount -ne 1 -or $framesTokenCount -gt 1 -or $parsedSession -ne $loopSummarySession) {
+        if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
             $validationFailures += "Ambiguous"
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
@@ -2970,6 +2970,8 @@ $caseDup = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 SESSI
 if ($caseDup.Failures[0] -ne 'Ambiguous') { throw "mixed-case session not rejected" }
 $dupFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,bad,6" frames="4,5,6"') '7' | ConvertFrom-Json
 if ($dupFrames.Failures[0] -ne 'Ambiguous') { throw "dup frames not rejected" }
+$missingFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7') '7' | ConvertFrom-Json
+if ($missingFrames.Failures[0] -ne 'Ambiguous') { throw "missing frames not rejected" }
 Write-Output 'R82_PWSH_OK'
 """
         env = os.environ.copy()
