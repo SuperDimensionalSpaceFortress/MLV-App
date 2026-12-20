@@ -3178,17 +3178,18 @@ $clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else {
 $validatedFrameTraceIds = $null
 if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
     $frameTraceMatches = @($recentLines | Where-Object {
-        $_ -match ('playback_smoke\.summary_frame_trace\s.*?(?:^|\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+        $_ -match ('playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
     })
     if ($frameTraceMatches.Count -gt 1) {
         $validationFailures += "Conflicting playback_smoke.summary_frame_trace lines for session=$loopSummarySession."
     } elseif ($frameTraceMatches.Count -eq 1) {
         $frameTraceLine = $frameTraceMatches[0]
-        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=')).Count
+        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
         $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
         $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
-        if ($sessionTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
-            $validationFailures += "Ambiguous session on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession tokens=$sessionTokenCount."
+        if ($sessionTokenCount -ne 1 -or $framesTokenCount -gt 1 -or $parsedSession -ne $loopSummarySession) {
+            $validationFailures += "Ambiguous fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
             if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {

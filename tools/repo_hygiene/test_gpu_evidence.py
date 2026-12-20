@@ -2919,3 +2919,62 @@ Add-Content "$PSScriptRoot/calls" $Id
                     (root / 'preview-1-no-readback.receipt.json').write_text(json.dumps(rec), encoding='utf-8')
                     with self.assertRaisesRegex(ValueError, 'invalid preview gpu_summary shape'):
                         gate.check_modules(root, binding, plan, row)
+
+    def test_r82_sol_blockers(self):
+        smoke_path = Path(__file__).resolve().parents[1] / 'profiling' / 'run-release-gui-smoke.ps1'
+        smoke_text = smoke_path.read_text(encoding='utf-8')
+        # Verify the selector accepts single-space writer output and rejects duplicate case-insensitive session=/frames= tokens
+        self.assertIn(r'playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=', smoke_text)
+        self.assertIn("RegexOptions]::IgnoreCase", smoke_text)
+        self.assertIn("framesTokens=", smoke_text)
+        ps_script = r"""
+$ErrorActionPreference = 'Stop'
+$gateText = Get-Content -LiteralPath $env:GATE_PS1 -Raw
+$smokeText = Get-Content -LiteralPath $env:SMOKE_PS1 -Raw
+$m = [regex]::Match($gateText, '(?ms)function Convert-PlaybackLogLineToObject\s*\{.*?\n\}')
+if (-not $m.Success) { throw 'missing Convert-PlaybackLogLineToObject' }
+. ([scriptblock]::Create($m.Value))
+$m2 = [regex]::Match($smokeText, '(?ms)function Get-ObjectPropertyValue\s*\{.*?\n\}')
+if (-not $m2.Success) { throw 'missing Get-ObjectPropertyValue' }
+. ([scriptblock]::Create($m2.Value))
+
+function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
+    $validationFailures = @()
+    $validatedFrameTraceIds = $null
+    $frameTraceMatches = @($recentLines | Where-Object {
+        $_ -match ('playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+    })
+    if ($frameTraceMatches.Count -gt 1) {
+        $validationFailures += "Conflicting"
+    } elseif ($frameTraceMatches.Count -eq 1) {
+        $frameTraceLine = $frameTraceMatches[0]
+        $sessionTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $framesTokenCount = ([regex]::Matches($frameTraceLine, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $ftObj = Convert-PlaybackLogLineToObject $frameTraceLine
+        $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
+        if ($sessionTokenCount -ne 1 -or $framesTokenCount -gt 1 -or $parsedSession -ne $loopSummarySession) {
+            $validationFailures += "Ambiguous"
+        } else {
+            $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
+            $validatedFrameTraceIds = @($ftRaw -split ',')
+        }
+    }
+    [pscustomobject]@{ Failures = $validationFailures; Frames = $validatedFrameTraceIds } | ConvertTo-Json -Compress
+}
+
+$ok = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"') '7' | ConvertFrom-Json
+if ($ok.Failures.Count -ne 0 -or ($ok.Frames -join ',') -ne '4,5,6') { throw "single-space failed: $($ok | ConvertTo-Json -Compress)" }
+$dupLine = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5,6"', 'playback_smoke.summary_frame_trace session=7 frames="7,8"') '7' | ConvertFrom-Json
+if ($dupLine.Failures[0] -ne 'Conflicting') { throw "dup-line not rejected" }
+$caseDup = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 SESSION=7 frames="4,5,6"') '7' | ConvertFrom-Json
+if ($caseDup.Failures[0] -ne 'Ambiguous') { throw "mixed-case session not rejected" }
+$dupFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,bad,6" frames="4,5,6"') '7' | ConvertFrom-Json
+if ($dupFrames.Failures[0] -ne 'Ambiguous') { throw "dup frames not rejected" }
+Write-Output 'R82_PWSH_OK'
+"""
+        env = os.environ.copy()
+        env['GATE_PS1'] = str(Path(__file__).resolve().parents[1] / 'profiling' / 'gui-smoke-length-gate.ps1')
+        env['SMOKE_PS1'] = str(smoke_path)
+        proc = subprocess.run(['pwsh', '-NoProfile', '-Command', ps_script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn('R82_PWSH_OK', proc.stdout)
