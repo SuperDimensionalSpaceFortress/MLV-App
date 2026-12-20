@@ -2490,11 +2490,12 @@ Add-Content "$PSScriptRoot/calls" $Id
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
             (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
+            manifest_sha = gate.digest(root / 'build-manifest.json')
             (root / 'binding.json').write_text(json.dumps(dict(
                 source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX,
-                archive=HEX, release_manifest=HEX, cuda_manifest=HEX)), encoding='utf-8')
+                archive=HEX, release_manifest=manifest_sha, cuda_manifest=HEX)), encoding='utf-8')
             false_sha = 'a' * 64
-            self.assertNotEqual(false_sha, gate.digest(root / 'build-manifest.json'))
+            self.assertNotEqual(false_sha, manifest_sha)
             (root / 'result.json').write_text(json.dumps(dict(
                 plan, status='measured', running=False, exe=HEX, dll=HEX,
                 startedAtUtc='2026-12-17T00:00:00Z', buildManifestSha256=false_sha)), encoding='utf-8')
@@ -2504,7 +2505,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)],
                 buildManifestSha256=false_sha)), encoding='utf-8')
             identity = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX,
-                            archive=HEX, release_manifest=gate.digest(root / 'build-manifest.json'), cuda_manifest=HEX)
+                            archive=HEX, release_manifest=manifest_sha, cuda_manifest=HEX)
             with mock.patch.object(gate, 'build_identity', return_value=identity):
                 self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
 
