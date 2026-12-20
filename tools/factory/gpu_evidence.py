@@ -715,8 +715,8 @@ def assess(plan, folder, read_only=False):
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
         summary = _load_json_strict(_read_safe_text(folder, baseline, encoding='utf-8-sig'))
-        require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
-                summary['venue'].lower() == plan['host'], 'wrong venue baseline')
+        require(isinstance(summary, dict) and summary.get('schema') == 'mlv-app/venue-baseline-result/v1' and
+                isinstance(summary.get('venue'), str) and summary['venue'].lower() == plan['host'], 'wrong venue baseline')
         if summary.get('sourceCommit') is not None:
             require(summary['sourceCommit'] == plan['source'], 'wrong venue baseline source')
         elif summary.get('reason') != 'AGENT_BUSY':

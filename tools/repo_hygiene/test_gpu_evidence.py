@@ -2518,3 +2518,14 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build identity incomplete'))
             (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
             self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+    def test_r118_luna_a1_non_string_venue_raises_value_error_not_attribute_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='measured', running=False)), encoding='utf-8')
+            (root / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue=None)), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'wrong venue baseline'):
+                gate.assess(plan, root)
