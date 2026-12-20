@@ -517,9 +517,8 @@ def check_modules(folder, binding, plan, row):
     log_gpu_summary = gui.get('log', {}).get('gpuSummary')
     for candidate in gpu_summary_candidates:
         g_sess = candidate.get('session')
-        if candidate is log_gpu_summary or g_sess is not None:
-            require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
-                    f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
+        require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
+                f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
     if 'display_hash' in row:
         require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
                 'missing preview screenshot path')

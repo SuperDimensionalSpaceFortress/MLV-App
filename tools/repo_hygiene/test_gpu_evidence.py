@@ -1026,8 +1026,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
                 process=proc, inputBindings=dict(executable=app),
                 validation=dict(ok=True, presentedFrames=3),
-                gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                gpu_summary=dict(session=1, cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
                                  gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3),
+                log=dict(summary=dict(session=1)),
                 screenshot=dict(capture=dict(outputPath=str(png_path),
                                              image=dict(sha256=row['display_hash'], width=1920, height=1536)))))
             with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
@@ -1053,7 +1054,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             good_mod = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='no-readback',
                             binding=gate.digest(proot / 'binding.json'), observedUtc='2026-11-19T07:00:01Z',
                             processCreationTimeUtc='2026-11-19T07:00:00Z')
-            good_gpu = dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+            good_gpu = dict(session=1, cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
                             gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3)
             gate.publish(proot / 'preview-2-no-readback.modules.json', good_mod)
             gate.publish(proot / 'preview-2-no-readback.receipt.json', dict(
@@ -1892,9 +1893,10 @@ Add-Content "$PSScriptRoot/calls" $Id
                 (gpv_dir / f'preview-1-{mode}.receipt.json').write_text(json.dumps(dict(
                     process=dict(exitCode=0, timedOut=False, id=1234, startedAtUtc='2026-12-17T00:00:00Z', endedAtUtc='2026-12-17T00:00:10Z'),
                     inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
-                    gpu_summary=dict(cpu_frames=(0 if cuda_f else 3), gpu_preview_frames=1,
+                    gpu_summary=dict(session=1, cpu_frames=(0 if cuda_f else 3), gpu_preview_frames=1,
                                      gpu_recon_readback_frames=0, gpu_texture_readback_frames=0,
                                      gpu_texture_no_readback_frames=(3 if cuda_f else 0)),
+                    log=dict(summary=dict(session=1)),
                     validation=dict(ok=True, scale=1, presentedFrames=4))), encoding='utf-8')
                 gpv_row = dict(scale=1, mode=mode, actual_scale=1, frames=3, cuda_frames=cuda_f,
                                display_width=1920, display_height=1080, readbacks=0, trace=['a'])
@@ -2840,3 +2842,35 @@ Add-Content "$PSScriptRoot/calls" $Id
             with self.assertRaises(SystemExit) as cm2:
                 gate.main()
             self.assertEqual(cm2.exception.code, 2)
+
+    def test_r130_luna_a1_gpu_summary_without_session_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            png_path = root / 'shot.png'
+            import zlib
+            def _chunk(ctype, data):
+                return struct.pack('>I4s', len(data), ctype) + data + struct.pack('>I', zlib.crc32(ctype + data) & 0xFFFFFFFF)
+            ihdr = struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)
+            raw = b'\x00\x00\x00\x00\x00\x00\x00' * 2
+            png_path.write_bytes(b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', zlib.compress(raw)) + _chunk(b'IEND', b''))
+            png_sha = gate.digest(png_path)
+            binding = dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX)
+            (root / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            b_sha = gate.digest(root / 'binding.json')
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview'])
+            row = dict(scale=1, mode='no-readback', actual_scale=1, frames=3, cuda_frames=3,
+                       display_width=2, display_height=2, display_hash=png_sha, readbacks=0, trace=['a'])
+            (root / 'preview-1-no-readback.modules.json').write_text(json.dumps(dict(
+                pid=101, processCreationTimeUtc='2026-12-20T00:00:00Z', binding=b_sha,
+                host='ultra-magnus', attempt=1, scale=1, mode='no-readback',
+                exe=HEX, dll=HEX, debayer=HEX, observedUtc='2026-12-20T00:00:01Z')), encoding='utf-8')
+            (root / 'preview-1-no-readback.receipt.json').write_text(json.dumps(dict(
+                process=dict(id=101, exitCode=0, timedOut=False, creationTimeUtc='2026-12-20T00:00:00Z',
+                             startedAtUtc='2026-12-20T00:00:00Z', endedAtUtc='2026-12-20T00:00:10Z'),
+                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                validation=dict(ok=True, presentedFrames=3, displayWidth=2, displayHeight=2, displayHash=png_sha, trace=['a']),
+                screenshot=dict(capture=dict(outputPath=str(png_path), image=dict(sha256=png_sha, width=2, height=2))),
+                gpu_summary=dict(cpu_frames=0, gpu_preview_frames=0, gpu_recon_readback_frames=0,
+                                 gpu_texture_readback_frames=0, gpu_texture_no_readback_frames=3))), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'preview gpu_summary session mismatch'):
+                gate.check_modules(root, binding, plan, row)
