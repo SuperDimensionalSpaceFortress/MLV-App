@@ -2366,3 +2366,91 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.assertRaisesRegex(ValueError, 'pinned executable fd unavailable'):
                     gate.capture_mesh(root, dll, harness, oracle, vdir)
                 mock_run.assert_not_called()
+
+    def test_r111_luna_a1_posix_pin_directory_and_capture_mesh_pins_vectors_fd(self):
+        snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300))
+        snap_swap = os.stat_result((0o040755, 999, 7, 2, 0, 0, 0, 100, 200, 300))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / 'vectors'
+            vdir.mkdir()
+            (vdir / 'v1.bin').write_bytes(b'vector-bytes')
+            dll = root / 'igpu_recon_cuda.dll'
+            harness = root / 'MLVApp.exe'
+            oracle = root / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (root / 'plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            (root / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+            binding = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': gate.digest(harness),
+                'dll': gate.digest(dll),
+                'debayer': HEX,
+                'harness': gate.digest(harness),
+                'oracle': gate.digest(oracle),
+                'vectors': gate.vectors_digest(vdir),
+                'archive': HEX,
+            }
+            (root / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': binding['harness'],
+                'dll': binding['dll'],
+                'debayer': HEX,
+                'archive': HEX,
+            }
+            next_fd = {'n': 100}
+            closed = []
+            def fake_open(path, flags):
+                next_fd['n'] += 1
+                return next_fd['n']
+            fake_path = type('FakePath', (), {
+                'exists': staticmethod(lambda p: True if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
+                '__getattr__': lambda self, item: getattr(os.path, item),
+            })()
+            fake_os = type('FakeOs', (), {
+                'name': 'posix',
+                'open': staticmethod(fake_open),
+                'fstat': staticmethod(lambda fd: snap_orig),
+                'lstat': staticmethod(lambda p: snap_orig),
+                'close': staticmethod(closed.append),
+                'path': fake_path,
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            seen_commands = []
+            seen_pass_fds = []
+            def fake_run(cmd, **kw):
+                seen_commands.append(cmd)
+                seen_pass_fds.append(kw.get('pass_fds'))
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'ok\n')
+            with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run', side_effect=fake_run):
+                gate.capture_mesh(root, dll, harness, oracle, vdir)
+            self.assertEqual(len(seen_commands), 2)
+            self.assertTrue(str(seen_commands[0][2]).replace('\\', '/').startswith('/proc/self/fd/'))
+            self.assertTrue(str(seen_commands[0][3]).replace('\\', '/').startswith('/proc/self/fd/'))
+            self.assertEqual(len(seen_pass_fds[0]), 3)
+            self.assertTrue(len(closed) > 0)
+
+            swap_closed = []
+            fake_os_swap = type('FakeOsSwap', (), {
+                'name': 'posix',
+                'open': staticmethod(lambda *a, **kw: 88),
+                'fstat': staticmethod(lambda fd: snap_orig),
+                'lstat': staticmethod(lambda p: snap_swap),
+                'close': staticmethod(swap_closed.append),
+                'path': fake_path,
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(gate, 'os', fake_os_swap):
+                with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
+                    with gate._pin_directory(vdir):
+                        pass
+            self.assertEqual(swap_closed, [88])

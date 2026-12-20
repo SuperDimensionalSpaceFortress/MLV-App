@@ -627,7 +627,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
     vector_files = [p for p in sorted(vectors.rglob('*')) if not p.is_dir()] if vectors.is_dir() else [vectors]
-    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, _pin_directory(vectors):
+    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, _pin_directory(vectors) as vec_dir_fds:
         require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
         require(vectors_digest(vectors) == vec_sha, 'mesh vectors mismatch')
         stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
@@ -656,7 +656,17 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                             proc_fd = f'/proc/self/fd/{fd}'
                             require(os.path.exists(proc_fd), 'pinned executable fd unavailable')
                             run_kwargs['executable'] = proc_fd
-                            run_kwargs['pass_fds'] = (fd,)
+                            pass_fds = [fd]
+                            if name == 'mesh':
+                                vec_fd = vec_dir_fds.get(vectors) if vectors.is_dir() else pinned_fds.get(vectors)
+                                dll_fd = pinned_fds.get(dll)
+                                require(vec_fd is not None and dll_fd is not None, 'pinned input fd missing')
+                                vec_proc = f'/proc/self/fd/{vec_fd}'
+                                dll_proc = f'/proc/self/fd/{dll_fd}'
+                                require(os.path.exists(vec_proc) and os.path.exists(dll_proc), 'pinned input fd unavailable')
+                                command = [command[0], '--factory-mesh', Path(vec_proc), Path(dll_proc)]
+                                pass_fds.extend([vec_fd, dll_fd])
+                            run_kwargs['pass_fds'] = tuple(dict.fromkeys(pass_fds))
                         child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
                     except subprocess.TimeoutExpired as exc:
                         if exc.stdout:
@@ -861,8 +871,33 @@ def plan_for(sha, paths, host, attempt=1):
 @contextlib.contextmanager
 def _pin_directory(directory, root=None):
     """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
+    targets = []
+    if root is not None:
+        cur = root
+        targets.append(cur)
+        for part in directory.relative_to(root).parts:
+            cur = cur / part
+            targets.append(cur)
+    else:
+        targets.append(directory)
     if os.name != 'nt':
-        yield
+        fds = []
+        try:
+            for target in targets:
+                fd = os.open(str(target), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                st = os.fstat(fd)
+                fds.append((target, fd, (st.st_dev, st.st_ino)))
+            yield {target: fd for target, fd, _ in fds}
+            for target, fd, snap in fds:
+                st_fd = os.fstat(fd)
+                st_path = os.lstat(str(target))
+                require(
+                    (st_fd.st_dev, st_fd.st_ino) == snap and (st_path.st_dev, st_path.st_ino) == snap,
+                    'pinned directory changed',
+                )
+        finally:
+            for _, fd, _ in reversed(fds):
+                os.close(fd)
         return
     from ctypes import wintypes
     k32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -874,15 +909,6 @@ def _pin_directory(directory, root=None):
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
     invalid = wintypes.HANDLE(-1).value
-    targets = []
-    if root is not None:
-        cur = root
-        targets.append(cur)
-        for part in directory.relative_to(root).parts:
-            cur = cur / part
-            targets.append(cur)
-    else:
-        targets.append(directory)
     handles = []
     try:
         for target in targets:
