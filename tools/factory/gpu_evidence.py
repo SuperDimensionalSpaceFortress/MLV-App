@@ -691,8 +691,11 @@ def assess(plan, folder, read_only=False):
                 return 'reconcile', 'venue baseline runDir mismatch'
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
-        if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
-            if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
+        s_sha = summary.get('buildManifestSha256')
+        r_sha = result.get('buildManifestSha256')
+        if (isinstance(s_sha, str) and HEX.fullmatch(s_sha.lower())
+                and isinstance(r_sha, str) and HEX.fullmatch(r_sha.lower())):
+            if s_sha.lower() != r_sha.lower():
                 return 'reconcile', 'venue baseline build mismatch'
         if bool(summary.get('startedUtc')) != bool(result.get('startedAtUtc')):
             return 'reconcile', 'incomplete venue baseline timestamp'
@@ -701,11 +704,10 @@ def assess(plan, folder, read_only=False):
             r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
-        if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
-                result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
+        if ('buildManifestSha256' in summary) != ('buildManifestSha256' in result):
             return 'reconcile', 'venue baseline build identity incomplete'
-        for build_sha in (summary.get('buildManifestSha256'), result.get('buildManifestSha256')):
-            if build_sha and (not isinstance(build_sha, str) or not HEX.fullmatch(build_sha.lower())):
+        for present, build_sha in (('buildManifestSha256' in summary, s_sha), ('buildManifestSha256' in result, r_sha)):
+            if present and (not isinstance(build_sha, str) or not HEX.fullmatch(build_sha.lower())):
                 return 'reconcile', 'venue baseline build identity incomplete'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
@@ -733,15 +735,16 @@ def assess(plan, folder, read_only=False):
                     return 'reconcile', 'baseline process unresolved'
     else:
         summary = None
+        if 'buildManifestSha256' in result:
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
         if _is_occupied_dir(folder):
             return 'reconcile', 'occupied request directory'
         if summary is not None:
             if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
-            if (summary.get('buildManifestSha256') and not result.get('buildManifestSha256')) or (
-                    result.get('buildManifestSha256') and not summary.get('buildManifestSha256')):
-                return 'reconcile', 'venue baseline build identity incomplete'
             if summary.get('reason') not in ('AGENT_BUSY', 'NO_MEASUREMENT'):
                 return 'reconcile', 'unexpected baseline reason for non-measurement status'
             if summary.get('reason') != 'AGENT_BUSY' and not chains:
