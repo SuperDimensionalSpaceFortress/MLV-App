@@ -616,38 +616,39 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     if 'vectors' in binding:
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
-    require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
-    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
-    require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
-    require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
-    require(not any((folder / name).exists() for name in
-                    ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
-    cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
-    with _pin_directory(folder):
-        _reject_reparse_point(folder, folder)
-        for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
-                              ('oracles', [oracle, '--gtest_filter=' + cases])]:
-            log = folder / (name + '.log')
-            err_path = folder / (name + '.stderr.txt')
-            _reject_reparse_point(folder, log)
-            _reject_reparse_point(folder, err_path)
-            with log.open('xb') as out, err_path.open('xb') as err:
-                # Both commands have small, fixed outputs. Hash the child bytes directly,
-                # so a replacement log cannot supply its own digest after the process exits.
-                try:
-                    child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                           stderr=err, timeout=600, creationflags=_NO_WINDOW)
-                except subprocess.TimeoutExpired as exc:
-                    if exc.stdout:
-                        out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
-                                  else exc.stdout.encode('utf-8', errors='replace'))
-                    raise
-                out.write(child.stdout)
-                child.check_returncode()
-                record[name] = hashlib.sha256(child.stdout).hexdigest()
-    require(all(digest(p) == record[k] for k, p in files.items()) and
-            (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
-            record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+    with _pin_readonly_files(files.values()):
+        require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+        stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+        require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+        require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
+        require(not any((folder / name).exists() for name in
+                        ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
+        cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
+        with _pin_directory(folder):
+            _reject_reparse_point(folder, folder)
+            for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
+                                  ('oracles', [oracle, '--gtest_filter=' + cases])]:
+                log = folder / (name + '.log')
+                err_path = folder / (name + '.stderr.txt')
+                _reject_reparse_point(folder, log)
+                _reject_reparse_point(folder, err_path)
+                with log.open('xb') as out, err_path.open('xb') as err:
+                    # Both commands have small, fixed outputs. Hash the child bytes directly,
+                    # so a replacement log cannot supply its own digest after the process exits.
+                    try:
+                        child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
+                                               stderr=err, timeout=600, creationflags=_NO_WINDOW)
+                    except subprocess.TimeoutExpired as exc:
+                        if exc.stdout:
+                            out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
+                                      else exc.stdout.encode('utf-8', errors='replace'))
+                        raise
+                    out.write(child.stdout)
+                    child.check_returncode()
+                    record[name] = hashlib.sha256(child.stdout).hexdigest()
+        require(all(digest(p) == record[k] for k, p in files.items()) and
+                (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
+                record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
 
 
@@ -850,6 +851,48 @@ def _pin_directory(directory, root=None):
     try:
         for target in targets:
             handle = k32.CreateFileW(str(target), 0x00100001, 3, None, 3, 0x02200000, None)
+            if not handle or handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
+        yield
+    finally:
+        for handle in reversed(handles):
+            k32.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def _pin_readonly_files(paths):
+    """Hold non-share-write/delete handles for bound executables/DLLs while running."""
+    if os.name != 'nt':
+        fds = []
+        try:
+            for p in paths:
+                fd = os.open(str(p), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                st = os.fstat(fd)
+                fds.append((p, fd, st.st_dev, st.st_ino))
+            yield
+            for p, _, dev, ino in fds:
+                st = os.lstat(str(p))
+                require(st.st_dev == dev and st.st_ino == ino, 'mesh executable mismatch')
+        finally:
+            for _, fd, _, _ in reversed(fds):
+                os.close(fd)
+        return
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    invalid = wintypes.HANDLE(-1).value
+    handles = []
+    try:
+        for p in paths:
+            _reject_reparse_point(Path(p).parent, Path(p))
+            handle = k32.CreateFileW(str(p), 0x80000000, 1, None, 3, 0x00200000, None)
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)

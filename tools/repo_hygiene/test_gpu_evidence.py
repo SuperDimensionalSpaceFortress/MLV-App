@@ -2130,3 +2130,14 @@ Add-Content "$PSScriptRoot/calls" $Id
         huge_png = b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', idat) + _chunk(b'IEND', b'')
         with self.assertRaisesRegex(ValueError, 'preview screenshot file mismatch'):
             gate._check_png(huge_png, 2147483647, 2)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows FILE_SHARE_READ handle lock')
+    def test_r93_luna_a1_pin_readonly_files_blocks_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'harness.exe'
+            p.write_bytes(b'original')
+            with gate._pin_readonly_files([p]):
+                with self.assertRaises(PermissionError):
+                    p.write_bytes(b'swapped')
+                with self.assertRaises(PermissionError):
+                    p.unlink()
