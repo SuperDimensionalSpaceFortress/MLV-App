@@ -79,8 +79,8 @@ def affected(paths):
         # includes. A filename alone cannot rule out a display or export change.
         if p.startswith('src/'):
             cases.update(('mesh', 'export', 'preview'))
-        if p.startswith('tools/factory/gpu-'):
-            cases.add('export')
+        if p.startswith('tools/factory/gpu-') or (p.startswith('tools/factory/') and re.search('gpu|bench|evidence', p)):
+            cases.update(('mesh', 'export', 'preview'))
         if re.search('dual_?iso|recon|llraw|video_mlv|gpu_|gpu/|shframestate|demosaic|debayer|'
                      'processing|mlv_object|pixel|raw|cuda|cache|amaze|look_?assist', p):
             cases.update(('mesh', 'export', 'preview'))

@@ -2221,3 +2221,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) + big_anc + chunk(b'IDAT', idat) + chunk(b'IEND', b'')
             with self.assertRaises(ValueError):
                 gate._check_png(png, 1, 1)
+
+    def test_r99_luna_a1_factory_gpu_routing_triggers_all_cases(self):
+        for path in ('tools/factory/Invoke-GpuBenchDispatch.ps1', 'tools/factory/Invoke-GpuEvidence.ps1'):
+            self.assertEqual(gate.affected([path]), ['export', 'mesh', 'preview'], path)
