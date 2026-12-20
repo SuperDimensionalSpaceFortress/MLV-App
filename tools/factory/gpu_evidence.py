@@ -774,22 +774,6 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
-    needs_manifest_bind = (
-        'buildManifestSha256' in result
-        or status == 'NO_MEASUREMENT'
-        or (summary is not None and (summary.get('reason') == 'NO_MEASUREMENT' or 'buildManifestSha256' in summary))
-    )
-    if needs_manifest_bind:
-        manifest_path = folder / 'build-manifest.json'
-        if not manifest_path.is_file():
-            return 'reconcile', 'venue baseline build identity incomplete'
-        manifest_sha = digest(manifest_path).lower()
-        r_sha = result.get('buildManifestSha256')
-        s_sha = summary.get('buildManifestSha256') if summary is not None else None
-        for present, build_sha in (('buildManifestSha256' in result, r_sha),
-                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
-            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
-                return 'reconcile', 'venue baseline build mismatch'
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
         if _is_occupied_dir(folder):
             return 'reconcile', 'occupied request directory'
@@ -810,6 +794,18 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
+        if ('buildManifestSha256' in result or status == 'NO_MEASUREMENT'
+                or (summary is not None and (summary.get('reason') == 'NO_MEASUREMENT' or 'buildManifestSha256' in summary))):
+            manifest_path = folder / 'build-manifest.json'
+            if not manifest_path.is_file():
+                return 'reconcile', 'venue baseline build identity incomplete'
+            manifest_sha = digest(manifest_path).lower()
+            r_sha = result.get('buildManifestSha256')
+            s_sha = summary.get('buildManifestSha256') if summary is not None else None
+            for present, build_sha in (('buildManifestSha256' in result, r_sha),
+                                       (summary is not None and 'buildManifestSha256' in summary, s_sha)):
+                if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
+                    return 'reconcile', 'venue baseline build mismatch'
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
@@ -826,6 +822,11 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
+            manifest_path = folder / 'build-manifest.json'
+            if not manifest_path.is_file():
+                return 'reconcile', 'venue baseline build identity incomplete'
+            if r_sha.lower() != digest(manifest_path).lower():
+                return 'reconcile', 'venue baseline build mismatch'
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and
