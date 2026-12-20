@@ -739,12 +739,19 @@ def _check_staged_manifest(folder, plan, result, summary):
             return 'reconcile', 'venue baseline build mismatch'
         if expected_sha is None:
             expected_sha = digest(build_path).lower()
+    if expected_sha is None and result.get('status') == 'measured' and 'preview' not in plan.get('cases', ()) and not (folder / 'venue-baseline.json').exists():
+        b_path = folder / 'binding.json'
+        if b_path.is_file() or b_path.is_symlink():
+            _reject_reparse_point(folder, b_path)
+            b_doc = _load_json_strict(_read_safe_text(folder, b_path, encoding='utf-8-sig'))
+            if isinstance(b_doc, dict) and isinstance(b_doc.get('release_manifest'), str) and HEX.fullmatch(b_doc['release_manifest'].lower()):
+                expected_sha = b_doc['release_manifest'].lower()
     if expected_sha is not None:
         for present, build_sha in (('buildManifestSha256' in result, r_sha),
                                    (summary is not None and 'buildManifestSha256' in summary, s_sha)):
             if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != expected_sha:
                 return 'reconcile', 'venue baseline build mismatch'
-    elif has_build_sha and ('preview' in plan.get('cases', ()) or (folder / 'venue-baseline.json').exists()):
+    elif has_build_sha:
         return 'reconcile', 'venue baseline build mismatch'
     return None
 

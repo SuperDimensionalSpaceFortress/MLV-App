@@ -2763,3 +2763,11 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(len(seen_vectors_args), 1)
             self.assertNotEqual(seen_vectors_args[0].resolve(), shared.resolve())
             self.assertEqual(saw_injected_file, [False])
+
+    def test_r124_luna_a1_export_no_measurement_missing_manifest_reconciles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['platform/cocoa/Export.m'], 'ultra-magnus', 1)
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, buildManifestSha256='a' * 64)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
