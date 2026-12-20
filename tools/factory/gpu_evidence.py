@@ -456,7 +456,11 @@ def check_modules(folder, binding, plan, row):
     log_obj = gui.get('log', {})
     if isinstance(log_obj, dict) and 'gpuSummary' in log_obj:
         require(isinstance(log_obj.get('gpuSummary'), dict), 'invalid preview gpuSummary shape')
+    if 'gpu_summary' in gui:
+        require(isinstance(gui.get('gpu_summary'), dict), 'invalid preview gpu_summary shape')
     summary_obj = log_obj.get('summary') if isinstance(log_obj, dict) else None
+    if isinstance(summary_obj, dict) and 'gpu_summary' in summary_obj:
+        require(isinstance(summary_obj.get('gpu_summary'), dict), 'invalid preview gpu_summary shape')
     s_sess = summary_obj.get('session') if isinstance(summary_obj, dict) else None
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
