@@ -1827,7 +1827,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 (adm_dir / 'request.json').write_text(json.dumps(exp_plan), encoding='utf-8')
                 (adm_dir / 'result.json').write_text(json.dumps(dict(
                     exp_plan, status='measured', running=False, exe=HEX, dll=HEX, buildManifestSha256=HEX)), encoding='utf-8')
-                (adm_dir / 'binding.json').write_text(json.dumps(dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, long=dict(a=1))), encoding='utf-8')
+                (adm_dir / 'binding.json').write_text(json.dumps(dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX, archive=HEX, release_manifest=HEX, long=dict(a=1))), encoding='utf-8')
                 (adm_dir / 'long.log').write_text('ok', encoding='utf-8')
                 self.assertEqual(gate.decision(exp_plan, adm_dir, read_only=True), ('verified', 'all requested checks passed'))
                 mock_pub.assert_not_called()
