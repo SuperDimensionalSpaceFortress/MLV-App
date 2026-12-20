@@ -650,11 +650,13 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                     try:
                         run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
                                           stderr=err, timeout=600)
-                        if os.name != 'nt' and command[0] in pinned_fds:
-                            proc_fd = f'/proc/self/fd/{pinned_fds[command[0]]}'
-                            if os.path.exists(proc_fd):
-                                run_kwargs['executable'] = proc_fd
-                                run_kwargs['pass_fds'] = (pinned_fds[command[0]],)
+                        if os.name != 'nt':
+                            fd = pinned_fds.get(command[0])
+                            require(fd is not None, 'pinned executable fd missing')
+                            proc_fd = f'/proc/self/fd/{fd}'
+                            require(os.path.exists(proc_fd), 'pinned executable fd unavailable')
+                            run_kwargs['executable'] = proc_fd
+                            run_kwargs['pass_fds'] = (fd,)
                         child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
                     except subprocess.TimeoutExpired as exc:
                         if exc.stdout:

@@ -2309,3 +2309,60 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with gate._pin_readonly_files([p]) as fds:
                     self.assertEqual(fds, {p: 77})
         self.assertEqual(closed, [77])
+
+    def test_r110_luna_a1_capture_mesh_refuses_missing_proc_fd_on_posix(self):
+        snap = os.stat_result((0o100644, 42, 7, 1, 0, 0, 12, 100, 200, 300))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dll = root / 'igpu_recon_cuda.dll'
+            harness = root / 'MLVApp.exe'
+            oracle = root / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            vdir = root / 'vectors'
+            vdir.mkdir()
+            (vdir / 'v1.bin').write_bytes(b'vector-bytes')
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (root / 'plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            (root / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+            binding = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': gate.digest(harness),
+                'dll': gate.digest(dll),
+                'debayer': HEX,
+                'harness': gate.digest(harness),
+                'oracle': gate.digest(oracle),
+                'vectors': gate.vectors_digest(vdir),
+                'archive': HEX,
+            }
+            (root / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': binding['harness'],
+                'dll': binding['dll'],
+                'debayer': HEX,
+                'archive': HEX,
+            }
+            fake_path = type('FakePath', (), {
+                'exists': staticmethod(lambda p: False if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
+                '__getattr__': lambda self, item: getattr(os.path, item),
+            })()
+            fake_os = type('FakeOs', (), {
+                'name': 'posix',
+                'open': staticmethod(lambda *a, **kw: 77),
+                'fstat': staticmethod(lambda *a, **kw: snap),
+                'lstat': staticmethod(lambda *a, **kw: snap),
+                'close': staticmethod(lambda *a, **kw: None),
+                'path': fake_path,
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run') as mock_run:
+                with self.assertRaisesRegex(ValueError, 'pinned executable fd unavailable'):
+                    gate.capture_mesh(root, dll, harness, oracle, vdir)
+                mock_run.assert_not_called()
