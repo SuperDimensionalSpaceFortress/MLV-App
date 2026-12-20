@@ -492,3 +492,33 @@ def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Pat
     assert rcpt["timedOut"] is False
     assert rcpt["exitCode"] == 127
     assert rcpt["processEnded"] is True
+
+
+def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
+    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "0",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True
+    assert rcpt["processEnded"] is False

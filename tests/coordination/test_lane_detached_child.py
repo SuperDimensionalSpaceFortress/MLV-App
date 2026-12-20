@@ -484,7 +484,7 @@ JOB_CALL_SITES = {
     # the Codex image host: the last statement of the branch that only a lane with image holds enters; the Start after it is shared with a no-image lane
     "codex-image-host": re.compile(_JOB_STATEMENT + r"[ \t]*\}\r?\n" + _THEN_START + r"\}"),
     # the AGY job host: deadline guard then Start follows CreateKillOnClose, then AssignOrThrow
-    "agy-job-host": re.compile(_JOB_STATEMENT + r"[ \t]*if \(\$sw\.Elapsed\.TotalMilliseconds -ge \(\$TimeoutSec \* 1000\.0\)\) \{ throw \[TimeoutException\]::new\('launch-budget-exhausted'\) \}\r?\n[ \t]*\$proc = \[System\.Diagnostics\.Process\]::Start\(\$psi\)\r?\n"),
+    "agy-job-host": re.compile(_JOB_STATEMENT + r"[ \t]*if \(\(Get-AgyRemainingMs \$deadlineQpc\) -le 0\) \{ throw \[TimeoutException\]::new\('launch-budget-exhausted'\) \}\r?\n[ \t]*\$proc = \[System\.Diagnostics\.Process\]::Start\(\$psi\)\r?\n"),
 }
 SITE_NAMES = sorted(JOB_CALL_SITES)
 

@@ -1300,6 +1300,7 @@ function Stop-AgyJobTree {
     } catch {
         return 'uncertain:tree-unreadable'
     }
+    if ($stopClock.Elapsed.TotalMilliseconds -ge $LimitMs) { return 'uncertain:wait-timeout' }
     return 'killed'
 }
 # `pwsh -File` cannot bind an array: it hands over ONE string, and a second path would bind positionally to
@@ -2399,6 +2400,9 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 $startedUtc = (Get-Date).ToUniversalTime()
 $swStartQpc = [System.Diagnostics.Stopwatch]::GetTimestamp()
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
+$deadlineQpc = $swStartQpc + [long]($TimeoutSec * [System.Diagnostics.Stopwatch]::Frequency)
+$agyNoChildTimeout = $false
+function Get-AgyRemainingMs { param([long]$Deadline) (([double]($Deadline - [System.Diagnostics.Stopwatch]::GetTimestamp())) * 1000.0) / [double][System.Diagnostics.Stopwatch]::Frequency }
 $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 $exitCode   = -999
 $timedOut   = $false
@@ -3034,7 +3038,7 @@ $psi.RedirectStandardError  = $true
 $psi.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $psi.StandardErrorEncoding  = [System.Text.UTF8Encoding]::new($false)
 
-if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+if (($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) -or $sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
     throw [TimeoutException]::new('launch-budget-exhausted')
 }
 
@@ -3112,11 +3116,11 @@ $enc=[Text.UTF8Encoding]::new($false)
         [void]$psi.ArgumentList.Add($a)
     }
     $jobHandle = [MlvLaneJob]::CreateKillOnClose()
-    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) { throw [TimeoutException]::new('launch-budget-exhausted') }
     $proc = [System.Diagnostics.Process]::Start($psi)
     [MlvLaneJob]::AssignOrThrow($jobHandle, $proc.Handle)
     $jobAssigned = $true
-    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) { throw [TimeoutException]::new('launch-budget-exhausted') }
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) { throw [TimeoutException]::new('launch-budget-exhausted') }
 } else {
     # r11 (sol r10 B2): the shim bytes Resolve-CodexShimLaunch read must still be the bytes on disk now; a change is refused, typed.
     Set-CodexLaunchStartInfo -Psi $psi -Launch $codexLaunch -Argv $argv -ImageCount @($ImageAttachments).Count
@@ -3214,11 +3218,10 @@ if ($cfg.engine -eq 'claude') {
     $agyHostNonce = [guid]::NewGuid().ToString('N')
     $agyHost | Add-Member -NotePropertyName Nonce -NotePropertyValue $agyHostNonce -Force
     $hostText = { param([string]$s) [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($s)) }
-    $deadlineQpc = $swStartQpc + [long]($TimeoutSec * [System.Diagnostics.Stopwatch]::Frequency)
     $hostFrame = @((& $hostText $agyHost.FailurePath), [Convert]::ToBase64String($proc.StandardInput.Encoding.GetBytes($stdinContent)), (& $hostText $WorkDir), (& $hostText $agyHost.Program), (& $hostText ([string]$deadlineQpc)), (& $hostText $agyHostNonce))
     $hostFrame += @($agyHost.Args | ForEach-Object { & $hostText $_ })
     $frameLine = $hostFrame -join '.'
-    $writeRemMs = [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)
+    $writeRemMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))
     if ($writeRemMs -le 0) {
         throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
     }
@@ -3233,7 +3236,7 @@ if ($cfg.engine -eq 'claude') {
 }
 
 $timedOut = $false
-$remainingMs = [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+$remainingMs = if ($cfg.engine -eq 'agy') { [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc))) } else { [math]::Max(0.0, [math]::Floor(($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds)) }
 if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0, $remainingMs))) {
     $timedOut = $true
     # Closing the job is the authoritative descendant cleanup for a Claude-engine lane (a Codex lane with no image has
@@ -3242,7 +3245,7 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     # r13 (Dot B2): a codex lane with images keeps its job open: Stop-CodexImageReaderTree below kills the tree and must still be able to ask whether it is empty.
     if ($null -eq $codexImageHost) {
         if ($cfg.engine -eq 'agy') {
-            $agyTimeoutStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+            $agyTimeoutStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
             $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyTimeoutStopLimitMs
             if ($jobHandle -ne [IntPtr]::Zero) {
                 [void][MlvLaneJob]::CloseHandle($jobHandle)
@@ -3259,16 +3262,16 @@ if ($remainingMs -eq 0 -or -not $proc.WaitForExit([int][math]::Min(2147483647.0,
     }
 }
 if ($cfg.engine -eq 'agy' -and -not $timedOut) {
-    if ($sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+    if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true
     }
     if ($jobHandle -ne [IntPtr]::Zero) {
-        $agyCleanupLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        $agyCleanupLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
         $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $agyCleanupLimitMs -OnlyIfActive:(-not $timedOut)
         [void][MlvLaneJob]::CloseHandle($jobHandle)
         $jobHandle = [IntPtr]::Zero
     }
-    if (-not $timedOut -and $sw.Elapsed.TotalMilliseconds -ge ($TimeoutSec * 1000.0)) {
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true
     }
 }
@@ -3354,6 +3357,7 @@ if ($null -ne $agyHost -and $exitCode -eq 127) {
         if ($hostFailure -like 'agy-timeout-before-start:*') {
             $timedOut = $true
             $exitCode = -1
+            $agyNoChildTimeout = $true
         } else {
             $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
             if ($hostFailure -notmatch '^(?:codex|agy)-stdin-write-failed:') { $exitCode = -999 }
@@ -3657,7 +3661,7 @@ catch {
     # own stopwatch, restarted if the throw came after it stopped (adversary A2 on afdc228b), and what is left of the lane's budget bounds it, down to the floor a stop needs to be observed at all.
     if ($cfg.engine -eq 'agy') {
         if (-not $sw.IsRunning) { $sw.Start() }
-        $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, ($TimeoutSec * 1000.0) - $sw.Elapsed.TotalMilliseconds))
+        $directStopLimitMs = [math]::Min(15000.0, [math]::Max(1.0, (Get-AgyRemainingMs $deadlineQpc)))
         if ($jobAssigned) {
             if ($jobHandle -ne [IntPtr]::Zero) {
                 $codexDirectChildStop = Stop-AgyJobTree -Job $jobHandle -LimitMs $directStopLimitMs
@@ -3684,6 +3688,9 @@ catch {
         $timedOut = $true
         $exitCode = -1
         $failure = $null
+        if ($cfg.engine -eq 'agy' -and ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write exceeded*')) {
+            $agyNoChildTimeout = $true
+        }
     } else {
         $failure = $_.Exception.Message
         if ($cfg.engine -eq 'agy' -and $exitCode -eq 0) { $exitCode = 1 }
@@ -3923,7 +3930,7 @@ if (-not $NoWorktreeSweep) {
 # `processEnded` records that the child exited; `complete` records POSITIVE evidence that the WORK
 # finished (exit 0 and, for claude, a success envelope). Until 2026-09-14 `complete` meant only the
 # former, so an exit-1 error_max_turns run was receipted state=complete, complete=true.
-$processEnded = ($exitCode -ne -999 -and -not ([string]$codexDirectChildStop -like 'uncertain:*'))
+$processEnded = ($exitCode -ne -999 -and -not $agyNoChildTimeout -and -not ([string]$codexDirectChildStop -like 'uncertain:*'))
 # K4-EVIDENCE-BEGIN
 try {
     $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
