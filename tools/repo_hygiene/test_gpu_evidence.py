@@ -2653,3 +2653,56 @@ Add-Content "$PSScriptRoot/calls" $Id
                 schema='mlv-app/venue-baseline-result/v1', venue=None)), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'wrong venue baseline'):
                 gate.assess(plan, root)
+
+    def test_r122_luna_a1_capture_mesh_isolates_vectors_from_concurrent_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vdir = root / 'vectors'
+            vdir.mkdir()
+            (vdir / 'v1.bin').write_bytes(b'vector-bytes')
+            dll = root / 'igpu_recon_cuda.dll'
+            harness = root / 'MLVApp.exe'
+            oracle = root / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (root / 'plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            (root / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+            binding = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': gate.digest(harness),
+                'dll': gate.digest(dll),
+                'debayer': HEX,
+                'harness': gate.digest(harness),
+                'oracle': gate.digest(oracle),
+                'vectors': gate.vectors_digest(vdir),
+                'archive': HEX,
+            }
+            (root / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {
+                'source': SHA,
+                'host': 'ultra-magnus',
+                'exe': binding['harness'],
+                'dll': binding['dll'],
+                'debayer': HEX,
+                'archive': HEX,
+            }
+            seen_vectors_args = []
+            saw_injected_file = []
+            def fake_run(cmd, **kw):
+                if '--factory-mesh' in cmd:
+                    vec_arg = Path(cmd[cmd.index('--factory-mesh') + 1])
+                    seen_vectors_args.append(vec_arg)
+                    (vdir / 'scalars.txt').write_text('injected\n', encoding='utf-8')
+                    saw_injected_file.append((vec_arg / 'scalars.txt').exists())
+                return subprocess.CompletedProcess(cmd, 0, stdout=b'ok\n')
+            with mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run', side_effect=fake_run):
+                gate.capture_mesh(root, dll, harness, oracle, vdir)
+            self.assertEqual(len(seen_vectors_args), 1)
+            self.assertNotEqual(seen_vectors_args[0].resolve(), vdir.resolve())
+            self.assertEqual(saw_injected_file, [False])
+            self.assertTrue((vdir / 'scalars.txt').exists())

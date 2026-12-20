@@ -12,6 +12,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -606,6 +607,27 @@ def mesh_identity(folder, binding, plan):
     return identity
 
 
+@contextlib.contextmanager
+def _staged_vectors(vectors, folder, vec_sha):
+    """Copy validated vector files into a private staging directory so concurrent writers cannot mutate harness inputs."""
+    if not vectors.is_dir() or vectors.resolve() == folder.resolve():
+        yield vectors
+        return
+    with tempfile.TemporaryDirectory(prefix='mlv_vectors_') as tmp:
+        staged = Path(tmp) / 'vectors'
+        staged.mkdir(mode=0o700)
+        for src in sorted(vectors.rglob('*')):
+            _reject_reparse_point(vectors, src)
+            if src.is_dir():
+                continue
+            rel = src.relative_to(vectors)
+            dst = staged / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_bytes(read_no_reparse(src, label='vector'))
+        require(vectors_digest(staged) == vec_sha, 'mesh vectors mismatch')
+        yield staged
+
+
 def capture_mesh(folder, dll, harness, oracle, vectors):
     """Venue only. A failed or interrupted attempt keeps its files for reconciliation."""
     _reject_reparse_point(folder, folder / 'request.json')
@@ -627,64 +649,65 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     if 'vectors' in binding:
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
-    vector_files = [p for p in sorted(vectors.rglob('*')) if not p.is_dir()] if vectors.is_dir() else [vectors]
-    with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
-         _pin_directory(vectors, immutable=(vectors.resolve() != folder.resolve())) as vec_dir_fds:
-        require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
-        require(vectors_digest(vectors) == vec_sha, 'mesh vectors mismatch')
-        stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
-        require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
-        require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
-        require(not any((folder / name).exists() for name in
-                        ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
-        cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
-        with _pin_directory(folder):
-            _reject_reparse_point(folder, folder)
-            for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
-                                  ('oracles', [oracle, '--gtest_filter=' + cases])]:
-                log = folder / (name + '.log')
-                err_path = folder / (name + '.stderr.txt')
-                _reject_reparse_point(folder, log)
-                _reject_reparse_point(folder, err_path)
-                with log.open('xb') as out, err_path.open('xb') as err:
-                    # Both commands have small, fixed outputs. Hash the child bytes directly,
-                    # so a replacement log cannot supply its own digest after the process exits.
-                    try:
-                        run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
-                                          stderr=err, timeout=600)
-                        if os.name != 'nt':
-                            fd = pinned_fds.get(command[0])
-                            require(fd is not None, 'pinned executable fd missing')
-                            proc_fd = f'/proc/self/fd/{fd}'
-                            require(os.path.exists(proc_fd), 'pinned executable fd unavailable')
-                            run_kwargs['executable'] = proc_fd
-                            pass_fds = [fd]
-                            if name == 'mesh':
-                                vec_fd = vec_dir_fds.get(vectors) if vectors.is_dir() else pinned_fds.get(vectors)
-                                dll_fd = pinned_fds.get(dll)
-                                require(vec_fd is not None and dll_fd is not None, 'pinned input fd missing')
-                                vec_proc = f'/proc/self/fd/{vec_fd}'
-                                dll_proc = f'/proc/self/fd/{dll_fd}'
-                                require(os.path.exists(vec_proc) and os.path.exists(dll_proc), 'pinned input fd unavailable')
-                                command = [command[0], '--factory-mesh', Path(vec_proc), Path(dll_proc)]
-                                pass_fds.extend([vec_fd, dll_fd])
-                                pass_fds.extend(pinned_fds[vf] for vf in vector_files if vf in pinned_fds)
-                            run_kwargs['pass_fds'] = tuple(dict.fromkeys(pass_fds))
-                        child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
-                    except subprocess.TimeoutExpired as exc:
-                        if exc.stdout:
-                            out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
-                                      else exc.stdout.encode('utf-8', errors='replace'))
-                        raise
-                    out.write(child.stdout)
-                    child.check_returncode()
-                    require(all(digest(p) == record[k] for k, p in files.items()) and
-                            (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
-                            record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
-                    record[name] = hashlib.sha256(child.stdout).hexdigest()
-        require(all(digest(p) == record[k] for k, p in files.items()) and
-                (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
-                record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+    with _staged_vectors(vectors, folder, vec_sha) as active_vectors:
+        vector_files = [p for p in sorted(active_vectors.rglob('*')) if not p.is_dir()] if active_vectors.is_dir() else [active_vectors]
+        with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
+             _pin_directory(active_vectors, immutable=(active_vectors.resolve() != folder.resolve())) as vec_dir_fds:
+            require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+            require(active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+            require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+            require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
+            require(not any((folder / name).exists() for name in
+                            ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
+            cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
+            with _pin_directory(folder):
+                _reject_reparse_point(folder, folder)
+                for name, command in [('mesh', [harness, '--factory-mesh', active_vectors, dll]),
+                                      ('oracles', [oracle, '--gtest_filter=' + cases])]:
+                    log = folder / (name + '.log')
+                    err_path = folder / (name + '.stderr.txt')
+                    _reject_reparse_point(folder, log)
+                    _reject_reparse_point(folder, err_path)
+                    with log.open('xb') as out, err_path.open('xb') as err:
+                        # Both commands have small, fixed outputs. Hash the child bytes directly,
+                        # so a replacement log cannot supply its own digest after the process exits.
+                        try:
+                            run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
+                                              stderr=err, timeout=600)
+                            if os.name != 'nt':
+                                fd = pinned_fds.get(command[0])
+                                require(fd is not None, 'pinned executable fd missing')
+                                proc_fd = f'/proc/self/fd/{fd}'
+                                require(os.path.exists(proc_fd), 'pinned executable fd unavailable')
+                                run_kwargs['executable'] = proc_fd
+                                pass_fds = [fd]
+                                if name == 'mesh':
+                                    vec_fd = vec_dir_fds.get(active_vectors) if active_vectors.is_dir() else pinned_fds.get(active_vectors)
+                                    dll_fd = pinned_fds.get(dll)
+                                    require(vec_fd is not None and dll_fd is not None, 'pinned input fd missing')
+                                    vec_proc = f'/proc/self/fd/{vec_fd}'
+                                    dll_proc = f'/proc/self/fd/{dll_fd}'
+                                    require(os.path.exists(vec_proc) and os.path.exists(dll_proc), 'pinned input fd unavailable')
+                                    command = [command[0], '--factory-mesh', Path(vec_proc), Path(dll_proc)]
+                                    pass_fds.extend([vec_fd, dll_fd])
+                                    pass_fds.extend(pinned_fds[vf] for vf in vector_files if vf in pinned_fds)
+                                run_kwargs['pass_fds'] = tuple(dict.fromkeys(pass_fds))
+                            child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
+                        except subprocess.TimeoutExpired as exc:
+                            if exc.stdout:
+                                out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
+                                          else exc.stdout.encode('utf-8', errors='replace'))
+                            raise
+                        out.write(child.stdout)
+                        child.check_returncode()
+                        require(all(digest(p) == record[k] for k, p in files.items()) and
+                                (active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha) and
+                                record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+                        record[name] = hashlib.sha256(child.stdout).hexdigest()
+            require(all(digest(p) == record[k] for k, p in files.items()) and
+                    (active_vectors.resolve() == folder.resolve() or vectors_digest(active_vectors) == vec_sha) and
+                    record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
 
 
@@ -959,9 +982,10 @@ def _pin_directory(directory, root=None, immutable=False):
     k32.CloseHandle.restype = wintypes.BOOL
     invalid = wintypes.HANDLE(-1).value
     handles = []
+    share = 1 if immutable else 3
     try:
         for target in targets:
-            handle = k32.CreateFileW(str(target), 0x00100001, 3, None, 3, 0x02200000, None)
+            handle = k32.CreateFileW(str(target), 0x00100001, share, None, 3, 0x02200000, None)
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
