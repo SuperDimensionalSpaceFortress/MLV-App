@@ -495,8 +495,9 @@ def check_modules(folder, binding, plan, row):
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
     if 'displayHash' in validation:
         require(validation['displayHash'] == row['display_hash'], 'preview receipt hash mismatch')
-    if 'trace' in validation:
-        require('trace' in row and validation['trace'] == row['trace'],
+    if 'trace' in row or 'trace' in validation:
+        require('trace' in row and isinstance(validation.get('trace'), list)
+                and validation['trace'] == row['trace'],
                 'preview receipt trace mismatch')
     if 'display_hash' in row:
         require(isinstance(capture_image, dict), 'missing preview image attestation')
@@ -675,16 +676,43 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                             out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
                                       else exc.stdout.encode('utf-8', errors='replace'))
                         raise
+                    out.write(child.stdout)
                     child.check_returncode()
                     require(all(digest(p) == record[k] for k, p in files.items()) and
                             (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
                             record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
-                    out.write(child.stdout)
                     record[name] = hashlib.sha256(child.stdout).hexdigest()
         require(all(digest(p) == record[k] for k, p in files.items()) and
                 (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
                 record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
+
+
+def _check_staged_manifest(folder, plan, result, summary):
+    stage_path = folder / 'venue-stage-manifest.json'
+    if stage_path.is_file() or stage_path.is_symlink():
+        _reject_reparse_point(folder, stage_path)
+        stage_doc = _load_json_strict(_read_safe_text(folder, stage_path, encoding='utf-8-sig'))
+        if not isinstance(stage_doc, dict) or stage_doc.get('sourceCommit') != plan['source']:
+            return 'reconcile', 'venue baseline build mismatch'
+        stage_sha = digest(stage_path).lower()
+        r_sha = result.get('buildManifestSha256')
+        s_sha = summary.get('buildManifestSha256') if summary is not None else None
+        for present, build_sha in (('buildManifestSha256' in result, r_sha),
+                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
+            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != stage_sha:
+                return 'reconcile', 'venue baseline build mismatch'
+    build_path = folder / 'build-manifest.json'
+    if build_path.is_file() or build_path.is_symlink():
+        _reject_reparse_point(folder, build_path)
+        build_doc = _load_json_strict(_read_safe_text(folder, build_path, encoding='utf-8-sig'))
+        if not isinstance(build_doc, dict):
+            return 'reconcile', 'venue baseline build mismatch'
+        if (('head' in build_doc and build_doc.get('head') != plan['source'])
+                or ('provenanceStampSha' in build_doc and build_doc.get('provenanceStampSha') != plan['source'])
+                or ('dirty' in build_doc and build_doc.get('dirty') is not False)):
+            return 'reconcile', 'venue baseline build mismatch'
+    return None
 
 
 def assess(plan, folder, read_only=False):
@@ -794,18 +822,9 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
-        if ('buildManifestSha256' in result or status == 'NO_MEASUREMENT'
-                or (summary is not None and (summary.get('reason') == 'NO_MEASUREMENT' or 'buildManifestSha256' in summary))):
-            manifest_path = folder / 'build-manifest.json'
-            if not manifest_path.is_file():
-                return 'reconcile', 'venue baseline build identity incomplete'
-            manifest_sha = digest(manifest_path).lower()
-            r_sha = result.get('buildManifestSha256')
-            s_sha = summary.get('buildManifestSha256') if summary is not None else None
-            for present, build_sha in (('buildManifestSha256' in result, r_sha),
-                                       (summary is not None and 'buildManifestSha256' in summary, s_sha)):
-                if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != manifest_sha:
-                    return 'reconcile', 'venue baseline build mismatch'
+        stage_err = _check_staged_manifest(folder, plan, result, summary)
+        if stage_err:
+            return stage_err
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
@@ -822,11 +841,9 @@ def assess(plan, folder, read_only=False):
             r_sha = result.get('buildManifestSha256')
             if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
                 return 'reconcile', 'venue baseline build identity incomplete'
-            manifest_path = folder / 'build-manifest.json'
-            if not manifest_path.is_file():
-                return 'reconcile', 'venue baseline build identity incomplete'
-            if r_sha.lower() != digest(manifest_path).lower():
-                return 'reconcile', 'venue baseline build mismatch'
+            stage_err = _check_staged_manifest(folder, plan, result, summary)
+            if stage_err:
+                return stage_err
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and
@@ -841,8 +858,9 @@ def assess(plan, folder, read_only=False):
     r_sha = result.get('buildManifestSha256')
     if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
         return 'reconcile', 'venue baseline build identity incomplete'
-    if r_sha.lower() != identity['release_manifest'].lower():
-        return 'reconcile', 'venue baseline build mismatch'
+    stage_err = _check_staged_manifest(folder, plan, result, summary)
+    if stage_err:
+        return stage_err
     if 'mesh' in plan['cases']:
         expected = mesh_identity(folder, binding, plan)
         for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):

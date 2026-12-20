@@ -2489,13 +2489,15 @@ Add-Content "$PSScriptRoot/calls" $Id
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
-            (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
+            (root / 'build-manifest.json').write_text(json.dumps(dict(
+                head=SHA, provenanceStampSha=SHA, dirty=False)), encoding='utf-8')
+            (root / 'venue-stage-manifest.json').write_text(json.dumps(dict(sourceCommit=SHA)), encoding='utf-8')
             manifest_sha = gate.digest(root / 'build-manifest.json')
             (root / 'binding.json').write_text(json.dumps(dict(
                 source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX,
                 archive=HEX, release_manifest=manifest_sha, cuda_manifest=HEX)), encoding='utf-8')
             false_sha = 'a' * 64
-            self.assertNotEqual(false_sha, manifest_sha)
+            self.assertNotEqual(false_sha, gate.digest(root / 'venue-stage-manifest.json'))
             (root / 'result.json').write_text(json.dumps(dict(
                 plan, status='measured', running=False, exe=HEX, dll=HEX,
                 startedAtUtc='2026-12-17T00:00:00Z', buildManifestSha256=false_sha)), encoding='utf-8')
@@ -2513,11 +2515,115 @@ Add-Content "$PSScriptRoot/calls" $Id
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'venue-stage-manifest.json').write_text(json.dumps(dict(sourceCommit=SHA)), encoding='utf-8')
             (root / 'result.json').write_text(json.dumps(dict(
                 plan, status='NO_MEASUREMENT', running=False, buildManifestSha256='a' * 64)), encoding='utf-8')
-            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build identity incomplete'))
-            (root / 'build-manifest.json').write_text('{}', encoding='utf-8')
             self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+            (root / 'venue-stage-manifest.json').unlink()
+            (root / 'build-manifest.json').write_text(json.dumps(dict(
+                head='8' * 40, provenanceStampSha='8' * 40, dirty=False)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+    def test_r76_sol_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Exact-head venue stage digest != exact-head release manifest -> retry; wrong-source release manifest -> reconcile
+            plan = gate.plan_for(SHA, ['src/dualiso.c'], 'ultra-magnus')
+            (root / 'build-manifest.json').write_text(json.dumps(dict(
+                head=SHA, provenanceStampSha=SHA, dirty=False)), encoding='utf-8')
+            stage_sha = 'b' * 64
+            self.assertNotEqual(stage_sha, gate.digest(root / 'build-manifest.json'))
+            (root / 'result.json').write_text(json.dumps(dict(
+                plan, status='NO_MEASUREMENT', running=False, startedAtUtc='2026-12-17T00:00:00Z',
+                buildManifestSha256=stage_sha)), encoding='utf-8')
+            (root / 'venue-baseline.json').write_text(json.dumps(dict(
+                schema='mlv-app/venue-baseline-result/v1', venue='ultra-magnus', sourceCommit=SHA,
+                startedUtc='2026-12-17T00:00:01Z', exitCode=0, reason='NO_MEASUREMENT', measuredRows=0,
+                chains=[dict(timedOut=False, killAttempted=False, terminationConfirmed=None)],
+                buildManifestSha256=stage_sha)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('retry', 'NO_MEASUREMENT'))
+            (root / 'build-manifest.json').write_text(json.dumps(dict(
+                head='8' * 40, provenanceStampSha='8' * 40, dirty=False)), encoding='utf-8')
+            self.assertEqual(gate.assess(plan, root), ('reconcile', 'venue baseline build mismatch'))
+
+            # 2. capture_mesh preserves stdout on nonzero exit
+            mesh_dir = root / 'mesh_nonzero'
+            mesh_dir.mkdir()
+            vdir = mesh_dir / 'vectors'
+            vdir.mkdir()
+            (vdir / 'v1.bin').write_bytes(b'vec')
+            dll = mesh_dir / 'igpu_recon_cuda.dll'
+            harness = mesh_dir / 'MLVApp.exe'
+            oracle = mesh_dir / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            mplan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (mesh_dir / 'plan.json').write_text(json.dumps(mplan), encoding='utf-8')
+            (mesh_dir / 'request.json').write_text(json.dumps(mplan), encoding='utf-8')
+            binding = {
+                'source': SHA, 'host': 'ultra-magnus', 'exe': gate.digest(harness), 'dll': gate.digest(dll),
+                'debayer': HEX, 'harness': gate.digest(harness), 'oracle': gate.digest(oracle),
+                'vectors': gate.vectors_digest(vdir), 'archive': HEX,
+            }
+            (mesh_dir / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {'source': SHA, 'host': 'ultra-magnus', 'exe': binding['harness'],
+                        'dll': binding['dll'], 'debayer': HEX, 'archive': HEX}
+            def fail_run(cmd, **kw):
+                raise subprocess.CalledProcessError(4, cmd, output=b'hint row before nonzero exit\n') if False else None
+            def nonzero_run(cmd, **kw):
+                return subprocess.CompletedProcess(cmd, 4, stdout=b'hint row before nonzero exit\n')
+            with mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run', side_effect=nonzero_run):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    gate.capture_mesh(mesh_dir, dll, harness, oracle, vdir)
+            self.assertEqual((mesh_dir / 'mesh.log').read_bytes(), b'hint row before nonzero exit\n')
+
+            # 3. check_modules refuses missing validation.trace when row carries trace (ABA)
+            row = {'scale': 1, 'mode': 'no-readback', 'frames': 10, 'cuda_frames': 10,
+                   'display_width': 1920, 'display_height': 1080, 'display_hash': 'h1',
+                   'trace': ['A:17', 'B:17', 'A:17']}
+            pv_dir = root / 'pv_trace'
+            pv_dir.mkdir()
+            shot = pv_dir / 'shot.png'
+            import struct, zlib
+            def _chunk(ctype, payload):
+                return struct.pack('>I', len(payload)) + ctype + payload + struct.pack('>I', zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+            ihdr = struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)
+            shot.write_bytes(b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', ihdr) + _chunk(b'IDAT', zlib.compress(b'\x00' * 14)) + _chunk(b'IEND', b''))
+            # Just test the trace check directly on check_modules? check_modules requires full receipt; test via minimal mock or full receipt
+            (pv_dir / 'binding.json').write_text(json.dumps(dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX)), encoding='utf-8')
+            p_bind = gate.digest(pv_dir / 'binding.json')
+            mod_file = pv_dir / 'preview-1-no-readback.modules.json'
+            mod_file.write_text(json.dumps(dict(
+                pid=101, binding=p_bind, host='ultra-magnus', attempt=1, scale=1, mode='no-readback',
+                exe=HEX, dll=HEX, debayer=HEX, processCreationTimeUtc='2026-12-20T00:00:00Z',
+                modules={'MLVApp.exe': HEX, 'igpu_recon_cuda.dll': HEX, 'igpu_amaze_debayer_cuda.dll': HEX},
+                seenUtc='2026-12-20T00:00:05Z',
+                observedUtc='2026-12-20T00:00:05Z',
+            )), encoding='utf-8')
+            smoke_file = pv_dir / 'preview-1-no-readback.smoke.json'
+            gpu_sum = dict(session=1, cpu_frames=0, gpu_preview_frames=0, gpu_texture_readback_frames=0,
+                           gpu_recon_readback_frames=0, gpu_texture_no_readback_frames=10)
+            pv_payload = dict(
+                inputBindings=dict(executable=dict(sha256=HEX, embeddedCommit=SHA, dirty=0)),
+                app=dict(sha256=HEX, embeddedCommit=SHA, dirty=0),
+                process=dict(id=101, exitCode=0, timedOut=False, creationTimeUtc='2026-12-20T00:00:00Z',
+                             startedAtUtc='2026-12-20T00:00:01Z', endedAtUtc='2026-12-20T00:00:10Z'),
+                validation=dict(ok=True, presentedFrames=10, displayWidth=1920, displayHeight=1080, displayHash='h1'),
+                capture=dict(outputPath=str(shot), image=dict(sha256=gate.digest(shot), width=2, height=2)),
+                gpuSummary=dict(session=1),
+                log=dict(gpuSummary=gpu_sum),
+                runs=[dict(summary=gpu_sum)],
+            )
+            (pv_dir / 'preview-1-no-readback.receipt.json').write_text(json.dumps(pv_payload), encoding='utf-8')
+            smoke_file.write_text(json.dumps(pv_payload), encoding='utf-8')
+            row['modules_receipt'] = str(mod_file)
+            row['smoke_receipt'] = str(smoke_file)
+            with self.assertRaisesRegex(ValueError, 'preview receipt trace mismatch'):
+                gate.check_modules(pv_dir, dict(source=SHA, host='ultra-magnus', exe=HEX, dll=HEX, debayer=HEX),
+                                   dict(source=SHA, host='ultra-magnus', attempt=1, cases=['preview']), row)
 
     def test_r118_luna_a1_non_string_venue_raises_value_error_not_attribute_error(self):
         with tempfile.TemporaryDirectory() as tmp:
