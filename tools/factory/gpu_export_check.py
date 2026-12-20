@@ -66,8 +66,13 @@ def _verify_nt_handle_path(fd, abs_p, label, expected=None):
         raise ValueError(f'reparse point race under {label}: {abs_p} -> {final}')
 
 
-def read_no_reparse(path, label='path', max_bytes=None):
+DEFAULT_MAX_NO_REPARSE_BYTES = 256 * 1024 * 1024
+
+
+def read_no_reparse(path, label='path', max_bytes=DEFAULT_MAX_NO_REPARSE_BYTES):
     """Read file bytes without following symlinks or junctions, verifying handle identity after open."""
+    if max_bytes is None:
+        max_bytes = DEFAULT_MAX_NO_REPARSE_BYTES
     p = Path(path)
     abs_p = reject_reparse_ancestors(p, label=label)
     preopen_expected = _nt_preopen_expected_path(abs_p) if os.name == 'nt' else None
@@ -393,7 +398,7 @@ def read_tags(path, expected_compression=None, expected_width=None, expected_hei
 
 def read_tags_and_digest(path, expected_compression=None, expected_width=None, expected_height=None, expected_bps=None):
     """Read tags and compute SHA-256 from one atomic no-reparse read of a DNG."""
-    raw = read_no_reparse(path, label='dng')
+    raw = read_no_reparse(path, label='dng', max_bytes=128 * 1024 * 1024)
     return (
         read_tags(
             raw,

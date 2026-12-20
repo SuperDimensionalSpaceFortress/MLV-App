@@ -2994,3 +2994,12 @@ Write-Output 'R82_PWSH_OK'
         proc = subprocess.run(['pwsh', '-NoProfile', '-Command', ps_script], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn('R82_PWSH_OK', proc.stdout)
+
+    def test_r137_luna_a1_oversized_dng_rejected_without_oom(self):
+        from tools.factory import gpu_export_check
+        with tempfile.TemporaryDirectory() as tmp:
+            dng = Path(tmp) / 'huge.dng'
+            with dng.open('wb') as f:
+                f.truncate(129 * 1024 * 1024)
+            with self.assertRaisesRegex(ValueError, 'oversized dng'):
+                gpu_export_check.read_tags_and_digest(dng)
