@@ -2956,7 +2956,11 @@ function Test-TraceLines([string[]]$recentLines, [string]$loopSummarySession) {
             $validationFailures += "Ambiguous"
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
-            $validatedFrameTraceIds = @($ftRaw -split ',')
+            if ([string]::IsNullOrWhiteSpace($ftRaw)) {
+                $validationFailures += "Empty"
+            } else {
+                $validatedFrameTraceIds = @($ftRaw -split ',')
+            }
         }
     }
     [pscustomobject]@{ Failures = $validationFailures; Frames = $validatedFrameTraceIds } | ConvertTo-Json -Compress
@@ -2972,6 +2976,8 @@ $dupFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 fra
 if ($dupFrames.Failures[0] -ne 'Ambiguous') { throw "dup frames not rejected" }
 $missingFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7') '7' | ConvertFrom-Json
 if ($missingFrames.Failures[0] -ne 'Ambiguous') { throw "missing frames not rejected" }
+$emptyFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames=""') '7' | ConvertFrom-Json
+if ($emptyFrames.Failures[0] -ne 'Empty') { throw "empty frames not rejected" }
 Write-Output 'R82_PWSH_OK'
 """
         env = os.environ.copy()

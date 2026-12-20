@@ -3192,7 +3192,11 @@ if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
             $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
         } else {
             $ftRaw = [string](Get-ObjectPropertyValue $ftObj 'frames')
-            if (-not [string]::IsNullOrWhiteSpace($ftRaw)) {
+            if ([string]::IsNullOrWhiteSpace($ftRaw)) {
+                if ($null -eq $presentedFrames -or [int]$presentedFrames -gt 0) {
+                    $validationFailures += "Empty frames on playback_smoke.summary_frame_trace for session=$loopSummarySession."
+                }
+            } else {
                 $rawTokens = @($ftRaw -split ',')
                 $badTokens = @($rawTokens | Where-Object { $_ -notmatch '^\d+$' })
                 if ($badTokens.Count -gt 0) {
