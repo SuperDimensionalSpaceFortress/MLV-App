@@ -3569,8 +3569,8 @@ function Stop-HeavySlotCli {
 }
 
 function Complete-HeavySlotCli {
-    # Waits up to TimeoutSec for a Start-HeavySlotCli call, heartbeating every 5 s (the VM reads a heartbeat older than 30 s
-    # as a possibly-dead agent). Returns Receive-HeavySlotCli's record, or done=$false (the call was killed) when it is slow.
+    # Waits up to TimeoutSec for a Start-HeavySlotCli call, polling every 1 s and heartbeating after each poll that finds it still running (the VM
+    # reads a heartbeat older than 30 s as a possibly-dead agent). Returns Receive-HeavySlotCli's record, or done=$false (the call was killed) when it is slow.
     # r2 (sol r1 B4-post-start): a failed start that still carries a process is stopped again here (the release and pre-launch renew callers),
     # and a wait that throws stops its call before the exception goes on, so no caller of this waiter is left with a live call.
     param([Parameter(Mandatory = $true)]$Call, [int]$TimeoutSec = 30, [string]$HeartbeatActivity = "")
@@ -3594,6 +3594,10 @@ function Complete-HeavySlotCli {
     # int.MaxValue) and a frequency up to about 4.29 GHz fits a long; the sweep pins TimeoutSec 0 and int.MaxValue at each frequency.
     # r4 pass 2 A1: the bound is computed BEFORE the start tick is read, so a stall in the frequency lookup is not charged to the wait: nothing
     # but the polls and heartbeats runs between the start tick and the kill (at most TimeoutSec plus one poll and one heartbeat after it).
+    # r5 (r4 pass 3 A1) THE BOUND, stated exactly: it counts the waiter's own running time. A thread suspended between a clock read and its use
+    # compares a reading as old as the suspension, so the kill comes late by that suspension; no waiter can bound itself against being
+    # descheduled after its own clock read, and the base's Get-Date waiter had the identical window. The samplestall rows pin it: from the start
+    # sample, the kill is never before TimeoutSec and never later than TimeoutSec plus one poll, one heartbeat and the suspension.
     try {
         $waitBoundTicks = [long]$TimeoutSec * [long](& ${function:Get-AgentMonotonicFrequency})
         $waitStartTicks = & ${function:Get-AgentMonotonicTicks}
