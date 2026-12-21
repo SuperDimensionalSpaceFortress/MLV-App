@@ -904,6 +904,12 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+public sealed class MlvLedgerAppendResult {
+    public bool RowWritten;
+    public bool IoCompleted;
+    public Exception Error;
+}
+
 public static class MlvLedgerIo {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CancelSynchronousIo(IntPtr hThread);
@@ -916,10 +922,12 @@ public static class MlvLedgerIo {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    public static void AppendBounded(string path, byte[] bytes, int timeoutMs, out bool rowWritten, out bool ioCompleted) {
-        rowWritten = false;
-        ioCompleted = true;
-        if (timeoutMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+    public static MlvLedgerAppendResult AppendBounded(string path, byte[] bytes, int timeoutMs) {
+        var res = new MlvLedgerAppendResult { RowWritten = false, IoCompleted = true, Error = null };
+        if (timeoutMs <= 0) {
+            res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+            return res;
+        }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int openGate = 0; // 0 = opening, 1 = handed off to caller, 2 = caller timed out
         object handleLock = new object();
@@ -940,7 +948,7 @@ public static class MlvLedgerIo {
                     var dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     token.ThrowIfCancellationRequested();
-                    fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, true);
+                    fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 1, true);
                     if (Interlocked.CompareExchange(ref openGate, 1, 0) != 0) {
                         fs.Dispose();
                         fs = null;
@@ -962,7 +970,6 @@ public static class MlvLedgerIo {
                 if (!openTask.Wait(timeoutMs)) {
                     cts.Cancel();
                     if (Interlocked.CompareExchange(ref openGate, 2, 0) != 0) {
-                        // Worker won the race to hand off; if it completed, dispose the stream safely.
                         if (openTask.IsCompleted && openTask.Status == TaskStatus.RanToCompletion && openTask.Result != null) {
                             openTask.Result.Dispose();
                         }
@@ -971,41 +978,52 @@ public static class MlvLedgerIo {
                             if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
                         }
                     }
-                    ioCompleted = openTask.IsCompleted;
-                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
                 }
                 openedStream = openTask.GetAwaiter().GetResult();
                 int remWriteMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
-                if (remWriteMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                if (remWriteMs <= 0) {
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
                 cts.CancelAfter(remWriteMs);
                 writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
                 if (!writeTask.Wait(remWriteMs)) {
                     cts.Cancel();
-                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
                 }
                 writeTask.GetAwaiter().GetResult();
-                rowWritten = true;
+                res.RowWritten = true;
                 int remFlushMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
-                if (remFlushMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                if (remFlushMs <= 0) {
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
                 cts.CancelAfter(remFlushMs);
                 flushTask = openedStream.FlushAsync(token);
                 if (!flushTask.Wait(remFlushMs)) {
                     cts.Cancel();
-                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
                 }
                 flushTask.GetAwaiter().GetResult();
             } catch (OperationCanceledException) {
-                throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+            } catch (Exception ex) {
+                res.Error = ex;
             } finally {
                 if (writeTask != null && (!writeTask.IsCompleted || writeTask.Status == TaskStatus.RanToCompletion)) {
-                    rowWritten = true;
+                    res.RowWritten = true;
                 }
-                ioCompleted = openTask.IsCompleted &&
-                              (writeTask == null || writeTask.IsCompleted) &&
-                              (flushTask == null || flushTask.IsCompleted);
-                if (openedStream != null && ioCompleted) openedStream.Dispose();
+                res.IoCompleted = openTask.IsCompleted &&
+                                  (writeTask == null || writeTask.IsCompleted) &&
+                                  (flushTask == null || flushTask.IsCompleted);
+                if (openedStream != null && res.IoCompleted) openedStream.Dispose();
             }
         }
+        return res;
     }
 }
 '@
@@ -1029,12 +1047,10 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
         if ($DeadlineQpc -gt 0) {
             $remIoMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
             if ($remIoMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-            $didWrite = $false
-            try {
-                [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs, [ref]$didWrite, [ref]$ioCompleted)
-            } finally {
-                if ($didWrite -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
-            }
+            $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs)
+            $ioCompleted = $appendRes.IoCompleted
+            if ($appendRes.RowWritten -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
+            if ($null -ne $appendRes.Error) { throw $appendRes.Error }
         } else {
             $dir = Split-Path -Parent $Path
             if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
@@ -3576,7 +3592,7 @@ function Test-JsonHasDuplicateKeys([System.Text.Json.JsonElement]$Element) {
     return $false
 }
 $agyRefusalAnswer = ''
-if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreInitSeen = $false
     $agyPreResultSeen = $false
     $agyPreOrderValid = $true
@@ -3587,7 +3603,8 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreReason = ''
     $agyPreReasonInvalid = $false
     foreach ($line in ($stdout -split "`r?`n")) {
-        if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        if ($timedOut) { break }
+        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
             $timedOut = $true; $exitCode = -1; break
         }
         $trimmedLine = $line.Trim()
@@ -3735,11 +3752,13 @@ if ($cfg.engine -eq 'claude') {
     $numKind = [System.Text.Json.JsonValueKind]::Number
     $nullKind = [System.Text.Json.JsonValueKind]::Null
     $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
-    foreach ($line in ($stdout -split "`r?`n")) {
-        if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
-            $timedOut = $true; $exitCode = -1; break
-        }
-        $trimmed = $line.Trim()
+    if (-not $timedOut) {
+        foreach ($line in ($stdout -split "`r?`n")) {
+            if ($timedOut) { break }
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; break
+            }
+            $trimmed = $line.Trim()
         if (-not $trimmed) { continue }
         $doc = $null
         try {
@@ -3791,10 +3810,12 @@ if ($cfg.engine -eq 'claude') {
         } catch { } finally {
             if ($null -ne $doc) { $doc.Dispose() }
         }
+        }
     }
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
-        $timedOut = $true; $exitCode = -1
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null
     }
+    if ($timedOut) { $providerRefusal = $null }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
