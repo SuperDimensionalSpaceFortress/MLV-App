@@ -419,6 +419,44 @@ class ProfilePlatform(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("HELD_WITH_CURRENT_HELPER", proc.stdout)
 
+    @unittest.skipUnless(os.name == "nt", "Windows junctions and lock helper")
+    def test_an_out_root_junction_repointed_after_the_lock_never_moves_the_package(self):
+        """adversary 0f93efd6 A1 (RED on 0f93efd6): -OutRoot is a junction to A when the lock is taken; it is repointed to
+        B right after acquisition (B is another builder's locked package parent). This script's own code from the lock
+        acquisition through the package-directory resolution must keep publishing into A, the directory the lock is keyed
+        by, and never create or resolve the package under B."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        acquire = build[build.index("$pkgLock = Enter-BuildPackageLock -DestPath $dest"):
+                        build.index("$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting")]
+        resolve = build[build.index("$null = Register-EngineEvent -SourceIdentifier PowerShell.Exiting"):
+                        build.index("# This tag may already have a successful release.")]
+        ok_line = build.index('Write-Host "    embedded-SHA==HEAD:')
+        epilogue = build[build.index("\n", ok_line) + 1:build.rindex("if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }")]
+        with tempfile.TemporaryDirectory() as tmp:
+            real_a, real_b, alias = Path(tmp) / "A", Path(tmp) / "B", Path(tmp) / "out-current"
+            real_a.mkdir()
+            real_b.mkdir()
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(real_a)], capture_output=True, check=True)
+            harness = Path(tmp) / "harness.ps1"
+            harness.write_text(
+                "$ErrorActionPreference = 'Stop'\n" + lock_src + "\n"
+                "$dest = Join-Path $env:OUT_ROOT 'pkg'\n" + acquire + "\n"
+                "cmd /c rmdir \"$env:OUT_ROOT\" | Out-Null\n"
+                "cmd /c mklink /J \"$env:OUT_ROOT\" \"$env:B_ROOT\" | Out-Null\n"
+                + resolve + "\n"
+                "'DEST=' + $dest\n" + epilogue + "\n", encoding="utf-8")
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(harness)], capture_output=True,
+                                  text=True, timeout=120,
+                                  env=dict(os.environ, OUT_ROOT=str(alias), B_ROOT=str(real_b)))
+            out = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertEqual(os.path.realpath(alias), os.path.realpath(real_b), "the junction was not repointed")
+            dest = next(l[len("DEST="):].strip() for l in proc.stdout.splitlines() if l.startswith("DEST="))
+            self.assertEqual(os.path.normcase(os.path.realpath(dest)), os.path.normcase(os.path.realpath(real_a / "pkg")), out)
+            self.assertTrue((real_a / "pkg").is_dir(), out)
+            self.assertFalse((real_b / "pkg").exists(), out)
+
     @unittest.skipUnless(os.name == "nt", "Windows lock helper (kernel32 bounded I/O worker)")
     def test_an_in_process_early_exit_releases_the_package_lock_and_the_same_session_reacquires_it(self):
         """Grok ask 7875742249 G1 (PR 1098 r3; RED on 535e2d4c, whose script-scope trap never runs on `exit`): THIS script's
@@ -633,7 +671,8 @@ class ProfilePlatform(unittest.TestCase):
             target.mkdir()
             script = package / "publish.ps1"
             build = (ROOT / "tools/build-release.ps1").read_text()
-            begin = build.index("$dest = (Resolve-Path -LiteralPath $dest).Path")
+            # PR 1098 r3 (adversary 0f93efd6 A1): $dest is the lock's canonical target now; the harness sets it itself.
+            begin = build.index("$priorManifest = Join-Path $dest 'build-manifest.json'")
             mutate = build.index("$destExe = Join-Path", begin)
             start = build.index("$ffmpegHold = Open-PinnedFileHold")
             end = build.index('Write-Host "OK -> $destExe"', start)

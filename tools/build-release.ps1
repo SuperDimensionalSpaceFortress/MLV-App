@@ -410,7 +410,9 @@ public static class MLVBuildReleaseFinalPath {
                 Directory.CreateDirectory(lockParent);
             }
             string lockPath = Path.Combine(lockParent, ".MLVAppBuildRelease-" + destHash + ".lock");
-            return new[] { lockPath, destHash };
+            // adversary 0f93efd6 A1: the canonical path the lock is keyed by is returned too, so the script publishes into
+            // exactly that directory and never re-resolves an alias (a junction repointed after acquisition).
+            return new[] { lockPath, destHash, full };
         });
     }
     public static FileStream TryOpenLockFile(string path, long deadlineTicks, out bool timedOut) {
@@ -445,6 +447,7 @@ public static class MLVBuildReleaseFinalPath {
     }
     $lockPath = $prep[0]
     $destHash = $prep[1]
+    $lockTarget = $prep[2]
     while ($true) {
         if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) { break }
         $timedOut = $false
@@ -517,6 +520,7 @@ public static class MLVBuildReleaseFinalPath {
         mutex  = $mutex
         stream = $lockStream
         held   = $held
+        target = $lockTarget
     }
 }
 
@@ -564,13 +568,22 @@ function Clear-BuildPackageLock {
 # exits). The try has no catch, so nothing in it is swallowed or made conditional
 # (test_venue_package_ffmpeg_layout treats a catch-less try body as unconditional).
 try {
+# adversary 0f93efd6 A1: publish into the canonical directory the lock is keyed by (every junction resolved at
+# acquisition), never into a fresh resolution of the alias, so an -OutRoot junction repointed after the lock was taken
+# cannot send this build into another builder's locked package.
+if ([string]::IsNullOrEmpty([string]$pkgLock.target)) {
+    Write-Host "FAIL: build-release lock carries no canonical target for $dest" -ForegroundColor Red
+    Clear-BuildPackageLock
+    exit 11
+}
+$dest = [string]$pkgLock.target
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-$dest = (Resolve-Path -LiteralPath $dest).Path
 # This tag may already have a successful release. Retire its receipt before
 # the first payload change so a failed rebuild cannot advertise the old kit.
 $priorManifest = Join-Path $dest 'build-manifest.json'
 if (Test-Path -LiteralPath $priorManifest) {
-    $outFull = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutRoot))
+    # Sibling :573: the history sits beside the canonical package, not under a re-resolved -OutRoot alias.
+    $outFull = Split-Path -Parent $dest
     $history = Join-Path $outFull '.manifest-history'
     [void][IO.Directory]::CreateDirectory($history)
     [IO.File]::Move($priorManifest, (Join-Path $history "$tag-$([guid]::NewGuid()).json"))
