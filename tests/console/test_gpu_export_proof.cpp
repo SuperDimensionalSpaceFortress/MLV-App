@@ -1880,6 +1880,55 @@ TEST(GpuExportProof, R11AReceiptRevocationThatLeftTheProofOnDiskKeepsTheGateLock
 #endif
 }
 
+/* r11 fix iteration 1 (adversary c551d834 A4): the setup fails (its scratch folder's name is a file) under the start's
+ * maps, and its revocation cannot remove the passing proof (held open without delete sharing); the maps change after that
+ * revocation and before the setup's completion. With the revocation's other writes lost (marker and settings cleared) and
+ * the file let go, the old passing proof must not unlock GPU export. */
+TEST(GpuExportProof, R11BSetupRevocationThatLeftTheProofOnDiskKeepsTheGateLocked)
+{
+#ifdef Q_OS_WIN
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> changeAtCompletion{ false };
+    /* look 0: the start; look 1: the setup worker's revocation; look 2 on: the completion and later */
+    m.setMapStateGeneration([&]() -> unsigned long long { return ( calls++ >= 2 && changeAtCompletion.load() ) ? 8 : 7; });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+    {
+        QFile squat(QDir(scratchParent.path()).filePath(QStringLiteral(".mlvapp-gpu-proof")));
+        ASSERT_TRUE(squat.open(QIODevice::WriteOnly));
+        squat.write("x", 1);
+    }
+    std::unique_ptr<QFile> held(new QFile(m.gpuProofPath()));
+    ASSERT_TRUE(held->open(QIODevice::ReadOnly));
+    calls = 0;
+    changeAtCompletion = true;
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    const int looks = calls.load();
+    const bool proofStayed = QFileInfo::exists(m.gpuProofPath());
+    held.reset();
+    gpu_export_proof::clearRevocationMarker(m.gpuProofPath());
+    const bool allowed = m.gpuExportAllowed();
+    ASSERT_TRUE(looks >= 3);
+    ASSERT_TRUE(proofStayed);
+    ASSERT_FALSE(allowed);
+#endif
+}
+
 /* r11 (adversary d79713ec A3): another holder keeps the map state lock (no map changes) when the GPU child's failing
  * receipt arrives, so the receipt ends the run as a cancellation; the child's own exit (code 4, not stopped) is then
  * delivered before the stop, with the lock free again. The run still ends as a cancellation: the previous proof stands. */
@@ -2363,6 +2412,77 @@ TEST(GpuExportProof, R11AMapChangedPastTheByteCapIsAChange)
     ASSERT_TRUE(restamped);
     ASSERT_TRUE(sameStamp);
     ASSERT_TRUE(before != after);
+}
+
+/* r11 fix iteration 1 (adversary c551d834 A3): this process's proof worker holds the map state lock for H ms and lets go
+ * while another holder (a QLockFile on the same path, as another process) keeps the cross-process lock throughout. A look
+ * that waits W = 200 ms is refused within W plus a slack, whatever H (swept 0 to 175 ms in 25 ms steps): the cross-process
+ * wait gets only what the in-process wait left of the one deadline, never a fresh W. */
+TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
+{
+    const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
+    QLockFile other(fpmMapStateLockPath());
+    other.setStaleLockTime(0);
+    ASSERT_TRUE(other.tryLock(1000));
+    const int waitMs = 200;
+    int points = 0;
+    qint64 worst = 0;
+    bool allRefused = true;
+    for( int holdMs = 0; holdMs <= 175; holdMs += 25 )
+    {
+        std::atomic<bool> holding{ false };
+        fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
+        std::thread worker([&]() {
+            const FpmMapStateLock hold;   /* not held across processes (the other holder), but this process's hold is taken */
+            holding = true;
+            QThread::msleep(static_cast<unsigned long>(holdMs));
+        });
+        while( !holding.load() ) QThread::msleep(1);
+        QElapsedTimer waited;
+        waited.start();
+        bool held = true;
+        {
+            const FpmMapStateLock look(waitMs);
+            held = look.held();
+        }
+        const qint64 took = waited.elapsed();
+        worker.join();
+        if( held ) allRefused = false;
+        worst = qMax(worst, took);
+        ++points;
+    }
+    other.unlock();
+    fpmMapStateLockTimeoutMs() = defaultTimeout;
+    ASSERT_EQ(8, points);
+    ASSERT_TRUE(allRefused);
+    ASSERT_TRUE(worst <= waitMs + 120);
+}
+
+/* r11 fix iteration 1 (adversary c551d834 A5): a map another program holds open without read sharing cannot be read, so
+ * its bytes cannot be compared: every look is a change (a verification then ends as a cancellation, never as a proof). */
+TEST(GpuExportProof, R11BAMapThatCannotBeReadIsAChangeAtEveryLook)
+{
+#ifdef Q_OS_WIN
+    const QString path = QDir(QCoreApplication::applicationDirPath()).filePath(
+        QStringLiteral("r11b-unreadable-%1.fpm").arg(QCoreApplication::applicationPid()));
+    {
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("100 100\n", 8);
+    }
+    const std::wstring pathW = QDir::toNativeSeparators(path).toStdWString();
+    HANDLE exclusive = CreateFileW(pathW.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool opened = exclusive != INVALID_HANDLE_VALUE;
+    const unsigned long long first = fpmMapStateFingerprint();
+    const unsigned long long second = fpmMapStateFingerprint();
+    if( opened ) CloseHandle(exclusive);
+    const unsigned long long readable = fpmMapStateFingerprint();
+    const unsigned long long readableAgain = fpmMapStateFingerprint();
+    QFile::remove(path);
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE(first != second);
+    ASSERT_EQ(readable, readableAgain);   /* control: the same map, readable, is the same state at every look */
+#endif
 }
 
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
