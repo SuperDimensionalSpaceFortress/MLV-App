@@ -1097,9 +1097,11 @@ public static class MlvLedgerIo {
                 if (!openTask.Wait(timeoutMs)) {
                     cts.Cancel();
                     if (Interlocked.CompareExchange(ref openGate, 2, 0) != 0) {
-                        if (openTask.IsCompleted && openTask.Status == TaskStatus.RanToCompletion && openTask.Result != null) {
-                            openTask.Result.Dispose();
-                        }
+                        openTask.ContinueWith(t => {
+                            if (t.Status == TaskStatus.RanToCompletion && t.Result != null) {
+                                try { t.Result.Dispose(); } catch { }
+                            }
+                        }, TaskScheduler.Default);
                     } else {
                         lock (handleLock) {
                             if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
