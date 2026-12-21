@@ -2417,9 +2417,10 @@ TEST(GpuExportProof, R11AMapChangedPastTheByteCapIsAChange)
 
 /* r11 fix iteration 1 (adversary c551d834 A3): this process's proof worker holds the map state lock for H ms and lets go
  * while another holder (a QLockFile on the same path, as another process) keeps the cross-process lock throughout. A look
- * that waits W = 400 ms is refused within W plus a 200 ms slack (the lock file's own back-off and a loaded host), whatever
- * H (swept 0 to 350 ms in 50 ms steps): the cross-process wait gets only what the in-process wait left of the one deadline,
- * never a fresh W (which takes H + W: 650 ms and more for H >= 250 ms, over the bound). */
+ * that waits W = 400 ms is refused, and waits no more than 150 ms longer than a look under no in-process hold (H = 0)
+ * measured in the same iteration, whatever H (swept 0 to 350 ms in 50 ms steps): the cross-process wait gets only what the
+ * in-process wait left of the one deadline, never a fresh W (which takes H + W: H more than the baseline, 250 ms and more
+ * for H >= 250 ms, over the bound). r13: the bound is relative, so a loaded host that slows every look does not fail it. */
 TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
 {
     const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
@@ -2429,41 +2430,63 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     const int waitMs = 400;
     int points = 0;
     qint64 worst = 0;
+    qint64 worstExcess = std::numeric_limits<qint64>::min();
+    int worstExcessHoldMs = -1;
     bool allRefused = true;
+    /* one look at this hold: true when it was refused; *took is how long it waited */
+    const auto lookOnce = [&]( int holdMs, qint64 *took ) {
+        std::atomic<bool> holding{ false };
+        fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
+        std::thread worker([&]() {
+            const FpmMapStateLock hold;   /* not held across processes (the other holder), but this process's hold is taken */
+            holding = true;
+            QThread::msleep(static_cast<unsigned long>(holdMs));
+        });
+        while( !holding.load() ) QThread::msleep(1);
+        QElapsedTimer waited;
+        waited.start();
+        bool held = true;
+        {
+            const FpmMapStateLock look(waitMs);
+            held = look.held();
+        }
+        *took = waited.elapsed();
+        worker.join();
+        return !held;
+    };
     for( int holdMs = 0; holdMs <= 350; holdMs += 50 )
     {
         /* each point is the fastest of three trials: a one-off host stall (seen once, 200 ms and more, with two Codex
-         * passes and a suite batch on the host) lands in one trial, while a fresh second wait (the defect) is in all */
+         * passes and a suite batch on the host) lands in one trial, while a fresh second wait (the defect) is in all.
+         * r13 (r12 R11B-LOAD-FLAKE): a loaded host slowed every look, past the fixed 600 ms bound in all three runs of one
+         * build, so each point is compared with an H = 0 baseline taken in the same iteration, between its trials: the
+         * host's load slows both alike, while a fresh second wait adds H to the point alone (250 ms and more for H >= 250) */
         qint64 took = std::numeric_limits<qint64>::max();
+        qint64 base = std::numeric_limits<qint64>::max();
         for( int trial = 0; trial < 3; ++trial )
         {
-            std::atomic<bool> holding{ false };
-            fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
-            std::thread worker([&]() {
-                const FpmMapStateLock hold;   /* not held across processes (the other holder), but this process's hold is taken */
-                holding = true;
-                QThread::msleep(static_cast<unsigned long>(holdMs));
-            });
-            while( !holding.load() ) QThread::msleep(1);
-            QElapsedTimer waited;
-            waited.start();
-            bool held = true;
-            {
-                const FpmMapStateLock look(waitMs);
-                held = look.held();
-            }
-            took = qMin(took, waited.elapsed());
-            worker.join();
-            if( held ) allRefused = false;
+            qint64 t = 0;
+            if( !lookOnce( holdMs, &t ) ) allRefused = false;
+            took = qMin(took, t);
+            if( !lookOnce( 0, &t ) ) allRefused = false;
+            base = qMin(base, t);
         }
         worst = qMax(worst, took);
+        if( took - base > worstExcess )
+        {
+            worstExcess = took - base;
+            worstExcessHoldMs = holdMs;
+        }
         ++points;
     }
     other.unlock();
     fpmMapStateLockTimeoutMs() = defaultTimeout;
+    if( worstExcess > 150 )
+        fprintf(stderr, "R11B worst excess over the same-iteration baseline: %lld ms at H = %d ms (worst %lld ms)\n",
+                static_cast<long long>(worstExcess), worstExcessHoldMs, static_cast<long long>(worst));
     ASSERT_EQ(8, points);
     ASSERT_TRUE(allRefused);
-    ASSERT_TRUE(worst <= waitMs + 200);
+    ASSERT_TRUE(worstExcess <= 150);
 }
 
 /* r11 fix iteration 1 (adversary c551d834 A5): a map another program holds open without read sharing cannot be read, so

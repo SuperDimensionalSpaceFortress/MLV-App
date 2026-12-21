@@ -338,6 +338,96 @@ TEST(FpmAsync, R11AnUpdateThatSavesNoMapCountsNothing)
     }
 }
 
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 1e3caeb0 A3): a catalog entry whose download link names another valid
+// map (80000301_1920x1080.fpm for the entry 80000301_1808x1007.fpm) is not that entry's map: it is never requested, the
+// other map is not written, and an update counts nothing for it (expected 1, installed 0, a failure). The same for a single
+// map download (it fails) and a camera's whole set (that entry is skipped). Control: a link that names the entry's own map
+// is requested, written and counted.
+TEST(FpmAsync, R13ALinkThatNamesAnotherMapIsNotRequested)
+{
+    for (const bool sameName : { false, true }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        const QString fpmPath = dir.filePath(QStringLiteral("80000301_1808x1007.fpm"));
+        const QString otherPath = dir.filePath(QStringLiteral("80000301_1920x1080.fpm"));
+        {
+            QFile f(fpmPath);
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("100 100\n");
+        }
+        const QByteArray newBytes("104 100\n");
+        const QString link = sameName ? QStringLiteral("https://example.invalid/80000301_1808x1007.fpm")
+                                      : QStringLiteral("https://example.invalid/80000301_1920x1080.fpm");
+        const QByteArray catalog = QString(
+            R"([{"name":"80000301_1808x1007.fpm","sha":"%1","download_url":"%2"}])")
+            .arg(QString::fromLatin1(gitBlobSha1(newBytes)), link).toUtf8();
+
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        bool done = false;
+        int installed = -1;
+        int expected = -1;
+        bool installOk = !sameName;
+        QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+            done = true;
+            installed = inst;
+            expected = exp;
+            installOk = success;
+        });
+        fpm.installUpdatesAsync();
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies[0]->finishNow(true, catalog);
+        const int requested = nam.replies.size();
+        if (requested == 2) nam.replies[1]->finishNow(true, newBytes);   /* the defect: the other map is requested */
+        ASSERT_TRUE(done);
+        ASSERT_EQ(expected, 1);
+        QFile current(fpmPath);
+        ASSERT_TRUE(current.open(QIODevice::ReadOnly));
+        const QByteArray now = current.readAll();
+        if (sameName) {
+            ASSERT_EQ(2, requested);
+            ASSERT_EQ(installed, 1);
+            ASSERT_TRUE(installOk);
+            ASSERT_TRUE(now == newBytes);
+        } else {
+            ASSERT_EQ(1, requested);
+            ASSERT_EQ(installed, 0);
+            ASSERT_FALSE(installOk);
+            ASSERT_FALSE(QFile::exists(otherPath));
+            ASSERT_TRUE(now == QByteArray("100 100\n"));
+        }
+    }
+
+    /* a single map download and a camera's whole set */
+    for (const bool all : { false, true }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        mlvObject_t mlv = makeFakeMlv(0x80000331u, 1920, 1080);
+        const QByteArray catalog =
+            R"([{"name":"80000331_1920x1080.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1808x1007.fpm"}])";
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        bool dlDone = false;
+        bool dlOk = true;
+        QObject::connect(&fpm, &FocusPixelMapManager::downloadFinished, &fpm, [&](bool success) {
+            dlDone = true;
+            dlOk = success;
+        });
+        if (all) fpm.downloadAllMapsAsync(&mlv);
+        else fpm.downloadMapAsync(&mlv);
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies[0]->finishNow(true, catalog);
+        const int requested = nam.replies.size();
+        if (requested == 2) nam.replies[1]->finishNow(true, QByteArray("1 2\n"));   /* the defect */
+        ASSERT_EQ(1, requested);
+        ASSERT_TRUE(dlDone);
+        ASSERT_FALSE(dlOk);
+        ASSERT_FALSE(QFile::exists(dir.filePath(QStringLiteral("80000331_1808x1007.fpm"))));
+    }
+}
+
 TEST(FpmAsync, TimeoutAndCancelSuppressLateCallbacks)
 {
     QTemporaryDir dir;

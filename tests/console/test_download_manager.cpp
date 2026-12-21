@@ -1,6 +1,8 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/DownloadManager.h"
+#include "../../platform/qt/FpmInstaller.h"   // r13: fpmMapStateLockAfterAttemptForTest
 
+#include <atomic>
 #include <QByteArray>
 #include <QDir>
 #include <QEventLoop>
@@ -162,7 +164,35 @@ bool waitForCompletion(DownloadManager &manager, bool *outSuccess, int timeoutMs
     return fired;
 }
 
+std::atomic<int> g_r13MapLockAttempts{ 0 };
+void r13CountMapLockAttempt() { ++g_r13MapLockAttempts; }
+
 } // namespace
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 0616f786 A6): a metadata cache save (the map catalog pixel_maps, the
+// release list releases) changes no map, so it does not take the map state lock: a second instance's map download that
+// lands during it still finds the lock free. Control: a map save takes it exactly once.
+TEST(DownloadManager, R13AMetadataSaveTakesNoMapLock)
+{
+    const char *const replies[] = { "https://example.invalid/pixel_maps", "https://example.invalid/releases",
+                                    "https://example.invalid/80000301_1808x1007.fpm" };
+    for (int k = 0; k < 3; ++k) {
+        const bool mapReply = k == 2;
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedCurrentDir cwd(dir.path());
+        FakeNetworkAccessManager net;
+        DownloadManager manager(&net);
+        manager.doDownload(QUrl(QString::fromLatin1(replies[k])));
+        ASSERT_EQ(1, net.createdReplies.size());
+        g_r13MapLockAttempts = 0;
+        fpmMapStateLockAfterAttemptForTest() = &r13CountMapLockAttempt;
+        net.createdReplies.last()->succeedNow(mapReply ? QByteArray("104 100\n") : QByteArray("[]"));
+        fpmMapStateLockAfterAttemptForTest() = nullptr;
+        ASSERT_TRUE(manager.downloadSuccess());
+        ASSERT_EQ(mapReply ? 1 : 0, g_r13MapLockAttempts.load());
+    }
+}
 
 TEST(DownloadManager, NormalDelayedSuccessWritesFileToDisk)
 {
