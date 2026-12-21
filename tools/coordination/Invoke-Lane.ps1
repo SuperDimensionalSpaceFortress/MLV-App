@@ -896,7 +896,7 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
-function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [ref]$RowWritten = $null) {
+function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [hashtable]$WriteState = $null) {
     # MLV-DISPATCH-LEDGER-WRITER-V3-SERIALIZED - the product-ratio guard requires this exact token in BOTH ledger writer files of every
     # registered checkout. Change it only together with a change to how rows are serialized.
     # SERIALIZED with every other ledger writer by one machine-wide mutex. FileMode.Append records EOF
@@ -925,7 +925,7 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
                     $writeTask = $stream.WriteAsync($bytes, 0, $bytes.Length, $cts.Token)
                     if (-not $writeTask.Wait($remWriteMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                     $writeTask.GetAwaiter().GetResult()
-                    if ($null -ne $RowWritten) { $RowWritten.Value = $true }
+                    if ($null -ne $WriteState) { $WriteState['rowWritten'] = $true }
                     $remFlushMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
                     if ($remFlushMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                     $cts.CancelAfter($remFlushMs)
@@ -2550,11 +2550,11 @@ $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 $pendingLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
 $pendingLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
-$ledgerRowWritten = $false
+$ledgerWriteState = @{ rowWritten = $false }
 try {
     $ledgerWaitMs = 30000
     $ledgerDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
-    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -DeadlineQpc $ledgerDeadlineQpc -RowWritten ([ref]$ledgerRowWritten) -Row ([ordered]@{
+    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -DeadlineQpc $ledgerDeadlineQpc -WriteState $ledgerWriteState -Row ([ordered]@{
         schemaVersion = 2
         venue         = 'invoke-lane'
         reservationId = $pendingLedgerReservationId
@@ -2572,14 +2572,14 @@ try {
         throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
     }
 } catch [System.TimeoutException] {
-    if ($ledgerRowWritten) {
+    if ($ledgerWriteState['rowWritten']) {
         $dispatchLedgerState = $pendingLedgerState
         $dispatchLedgerReservationId = $pendingLedgerReservationId
     }
     if ($cfg.engine -eq 'agy') { throw }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 } catch {
-    if ($ledgerRowWritten) {
+    if ($ledgerWriteState['rowWritten']) {
         $dispatchLedgerState = $pendingLedgerState
         $dispatchLedgerReservationId = $pendingLedgerReservationId
     }
