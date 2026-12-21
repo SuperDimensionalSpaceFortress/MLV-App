@@ -207,8 +207,8 @@ private:
         bool cleaned = false;
         bool createdScratchParent = false;
         bool confirmedReceiptFailure = false;
-        bool receiptLeftProofOnDisk = false;
-        bool receiptCancelled = false;   /* r11 (adversary d79713ec A3): a receipt ended the run as a cancellation */   /* r11 (adversary d79713ec A7): the receipt's revocation could not remove it */
+        bool revocationLeftProofOnDisk = false;   /* r11 (d79713ec A7, c551d834 A4): a revocation of this run could not remove it */
+        bool receiptCancelled = false;   /* r11 (adversary d79713ec A3): a receipt ended the run as a cancellation */
         QString base;
         QString root;
         QString cpuJobFile;

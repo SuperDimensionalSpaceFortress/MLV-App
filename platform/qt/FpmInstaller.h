@@ -20,8 +20,9 @@
 #include <QFile>
 #include <QLockFile>
 #include <QSaveFile>
-#include <QRecursiveMutex>
+#include <QElapsedTimer>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 
@@ -73,16 +74,21 @@ public:
         const int waitMs = timeoutMs < 0 ? fpmMapStateLockTimeoutMs().load() : timeoutMs;
         // this process's threads (the GUI thread installs, the proof workers look and write). r11 (adversary d79713ec
         // A1): the same bounded wait as the other processes' hold, so a 0 ms caller on the event loop never waits for a
-        // proof worker's hold either; a hold not taken by then is not held and is not released
-        m_owns = s.mutex.tryLock( waitMs );
+        // proof worker's hold either; a hold not taken by then is not held and is not released. r11 fix iteration 1
+        // (adversary c551d834 A2): a standard timed mutex (no Qt 5.14 API); A3: ONE deadline for both waits, so the
+        // other processes' hold gets only what this process's hold left of it
+        QElapsedTimer waited;
+        waited.start();
+        m_owns = s.mutex.try_lock_for( std::chrono::milliseconds( waitMs ) );
         if( !m_owns ) return;
+        const int fileWaitMs = static_cast<int>( qMax<qint64>( 0, waitMs - waited.elapsed() ) );
         if( s.depth++ == 0 )
         {
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
-            s.held = s.file->tryLock( waitMs );
+            s.held = s.file->tryLock( fileWaitMs );
             if( !s.held )
             {
                 // r11 (adversary d79713ec A2): a lock file this user cannot create (a folder it cannot write) is not held
@@ -112,7 +118,7 @@ private:
     bool m_owns = false;
     struct State
     {
-        QRecursiveMutex mutex;
+        std::recursive_timed_mutex mutex;
         int depth = 0;
         bool held = false;
         std::unique_ptr<QLockFile> file;
@@ -193,16 +199,19 @@ inline unsigned long long fpmMapStateFingerprint()
         hash.addData( QByteArray::number( map.lastModified().toMSecsSinceEpoch() ) );
         // r9 fix iteration 1 (adversary 17fcbe38 A2): and its bytes, so another map of the same size written with the
         // old modification time is seen too (a map that cannot be read hashes as unreadable, which is a change too)
+        // r11 (adversary d79713ec A6): a map longer than the cap would hide a change past it, so it is a change at every
+        // look (a verification with such a map ends as a cancellation, never as a proof). r11 fix iteration 1 (adversary
+        // c551d834 A5): so is one whose listed size is over the cap, one that cannot be read, and one whose read comes
+        // back shorter than its listed size: none of their bytes can be compared
+        const QByteArray unhashable = QByteArray( "unhashable:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) );
         QFile bytes( map.absoluteFilePath() );
-        if( bytes.open( QIODevice::ReadOnly ) )
+        if( map.size() > kFpmFingerprintByteCap || !bytes.open( QIODevice::ReadOnly ) ) hash.addData( unhashable );
+        else
         {
-            // r11 (adversary d79713ec A6): a map longer than the cap would hide a change past it, so it is a change at
-            // every look (a verification with such a map ends as a cancellation, never as a proof)
             const QByteArray head = bytes.read( kFpmFingerprintByteCap + 1 );
-            if( head.size() > kFpmFingerprintByteCap ) hash.addData( QByteArray( "oversized:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
+            if( head.size() > kFpmFingerprintByteCap || head.size() < map.size() ) hash.addData( unhashable );
             else hash.addData( head );
         }
-        else hash.addData( QByteArrayLiteral( "unreadable" ) );
     }
     const QByteArray digest = hash.result();
     unsigned long long value = 0;
