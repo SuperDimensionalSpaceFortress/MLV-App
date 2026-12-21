@@ -1011,9 +1011,9 @@ public static class MlvAgyParser {
             int lineEnd = (nl >= 0) ? nl : len;
             if (lineEnd > lineStart && stdout[lineEnd - 1] == '\r') lineEnd--;
             int tStart = lineStart;
-            while (tStart < lineEnd && char.IsWhiteSpace(stdout[tStart])) tStart++;
+            while (tStart < lineEnd && (stdout[tStart] == ' ' || stdout[tStart] == '\t' || stdout[tStart] == '\r' || stdout[tStart] == '\n')) tStart++;
             int tEnd = lineEnd;
-            while (tEnd > tStart && char.IsWhiteSpace(stdout[tEnd - 1])) tEnd--;
+            while (tEnd > tStart && (stdout[tEnd - 1] == ' ' || stdout[tEnd - 1] == '\t' || stdout[tEnd - 1] == '\r' || stdout[tEnd - 1] == '\n')) tEnd--;
             lineStart = (nl >= 0) ? (nl + 1) : len;
             if (tEnd <= tStart) continue;
             var trimmed = stdout.Substring(tStart, tEnd - tStart);
