@@ -5889,13 +5889,18 @@ def test_codex_pin_promoter_decides_a_differently_cased_pin_spelling_by_the_file
     # equates the distinct siblings evidence and Evidence of a case-sensitive directory. Only an exact-case prefix is
     # refused lexically now; a differently cased spelling reaches the file-system marker, which applies the file
     # system's own case rules (here, case-insensitive NTFS: the same directory, so still refused, but BY THE MARKER).
+    # r15 (CI run 50538408477): r14 fix iteration 1 (8b989104e, r14 pass A3) moved that file-system decision before anything is created:
+    # the pre-creation case rule reads the directory's own FileCaseSensitiveInfo flag, so the refusal is still the file system's, now
+    # with its message. The exact-case text check (a string compare) must not be what refused it, and no probe may run.
     ev_dir = tmp_path / "evidence"; ev_dir.mkdir()
     pin_file = Path(str(ev_dir).upper()) / "codex-pin.json"
     pin_file.write_text(_R4_OLD_PIN, encoding="utf-8")
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", pin_file=pin_file, read_evidence=False)
     assert code == 2, log
-    assert "through another spelling of it" in log, log
+    assert "under this file system's case rules, inside -EvidenceDir" in log and "nothing created" in log, log
+    assert "[promote-codex-pin] install" not in log and "[promote-codex-pin] version" not in log, log
     assert pin_file.read_text(encoding="utf-8") == _R4_OLD_PIN
+    assert [p.name for p in ev_dir.iterdir()] == ["codex-pin.json"], "an argument refusal writes nothing beside the pin"
 
 
 def test_codex_pin_promoter_accepts_a_pin_file_beside_the_evidence_dir_through_a_junction(tmp_path):
