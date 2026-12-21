@@ -3,6 +3,7 @@
 #include "../../platform/qt/FocusPixelMapManager.h"
 #include "../../platform/qt/ClipOpenAbortPolicy.h"
 #include "../../platform/qt/FpmClipKey.h"
+#include "../../platform/qt/FpmInstaller.h"   // r11: fpmMapStateGeneration
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -283,6 +284,58 @@ TEST(FpmAsync, CheckAndInstallUpdates)
     ASSERT_TRUE(installOk);
     ASSERT_EQ(installed, 1);
     ASSERT_EQ(expected, 1);
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11 (adversary d79713ec A5): an outdated map's download link names the catalog
+// endpoint (/pixel_maps), whose reply is saved as a catalog: no map changed, so the map state does not move and nothing
+// is counted as installed. Control: a correctly named map reply moves the map state exactly once and is counted once.
+TEST(FpmAsync, R11AnUpdateThatSavesNoMapCountsNothing)
+{
+    for (const bool mapReply : { false, true }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        const QString fpmPath = dir.filePath(QStringLiteral("80000301_1808x1007.fpm"));
+        {
+            QFile f(fpmPath);
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("old-map\n");
+        }
+        const QByteArray newBytes("104 100\n");
+        const QString link = mapReply ? QStringLiteral("https://example.invalid/80000301_1808x1007.fpm")
+                                      : QStringLiteral("https://example.invalid/pixel_maps");
+        const QByteArray catalog = QString(
+            R"([{"name":"80000301_1808x1007.fpm","sha":"%1","download_url":"%2"}])")
+            .arg(QString::fromLatin1(gitBlobSha1(newBytes)), link).toUtf8();
+
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        int installed = -1;
+        int expected = -1;
+        bool installOk = !mapReply;
+        QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+            installed = inst;
+            expected = exp;
+            installOk = success;
+        });
+        fpm.installUpdatesAsync();
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies[0]->finishNow(true, catalog);
+        ASSERT_EQ(nam.replies.size(), 2);
+        const unsigned long long generation = fpmMapStateGeneration();
+        nam.replies[1]->finishNow(true, mapReply ? newBytes : QByteArray("[]"));
+        const unsigned long long moved = fpmMapStateGeneration() - generation;
+        ASSERT_EQ(expected, 1);
+        if (mapReply) {
+            ASSERT_EQ(1ull, moved);
+            ASSERT_EQ(installed, 1);
+            ASSERT_TRUE(installOk);
+        } else {
+            ASSERT_EQ(0ull, moved);
+            ASSERT_EQ(installed, 0);
+            ASSERT_FALSE(installOk);
+        }
+    }
 }
 
 TEST(FpmAsync, TimeoutAndCancelSuppressLateCallbacks)
@@ -1692,12 +1745,12 @@ TEST(FpmDialogWiring, R7AClipFreeHoldsDispatchUntilTheNewClipsCheckOrTopLevelIdl
     ASSERT_EQ(3, static_cast<int>(installer.count(QStringLiteral("fpmInstallSequenceSettle( "))));
     const QString fpmManager = fpmReadRepoFile(QStringLiteral("platform/qt/FocusPixelMapManager.cpp"));
     // r10 (adversary 17fcbe38 A6): only a download that wrote a map counts; a failed or abandoned one changes the state
-    // only through the bytes it left on disk, which the fingerprint reads
-    ASSERT_EQ(1, static_cast<int>(fpmManager.count(QStringLiteral("fpmMapStateChanged();"))));
+    // only through the bytes it left on disk, which the fingerprint reads. r11 (adversary d79713ec A5): it is counted
+    // once, in the download's save under the lock (fpmInstallSequenceSettle), so the manager itself counts nothing
+    ASSERT_EQ(0, static_cast<int>(fpmManager.count(QStringLiteral("fpmMapStateChanged();"))));
     const QStringList finished = fpmCodeLines(fpmFunctionBody(fpmManager, QStringLiteral("void FocusPixelMapManager::onDownloadsFinished(")));
-    const int stopped = finished.indexOf(QStringLiteral("m_timeoutTimer.stop();"));
-    ASSERT_TRUE(stopped > 0);
-    ASSERT_EQ(std::string("if( success && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7, r10 (17fcbe38 A6): a map file was written"), finished[stopped + 1].toStdString());
+    ASSERT_TRUE(finished.indexOf(QStringLiteral("m_timeoutTimer.stop();")) > 0);
+    ASSERT_TRUE(finished.contains(QStringLiteral("if( manager->mapsSaved() > m_mapsSavedBefore ) ++m_installedCount;")));
 }
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r8 (adversary a4af68d1 A5): the loaded clip's key was recomputed from its path at
@@ -1820,9 +1873,22 @@ TEST(FpmDialogWiring, R10BDownloadsCompletionsAndTheLookFollowTheLock)
     ASSERT_TRUE(persisted.indexOf(QStringLiteral("reflectPersistedRevocation( reason );")) < persisted.indexOf(QStringLiteral("invalidateGpuProofOnFailure( reason );")));
 
     const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
-    ASSERT_TRUE(installer.contains(QStringLiteral("if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( bytes.read( kFpmFingerprintByteCap ) );")));
+    // r11 (adversary d79713ec A6): one byte past the cap is read, so a longer map is told apart from one at the cap
+    ASSERT_TRUE(installer.contains(QStringLiteral("const QByteArray head = bytes.read( kFpmFingerprintByteCap + 1 );")));
     ASSERT_TRUE(installer.contains(QStringLiteral("constexpr qint64 kFpmFingerprintByteCap = 4 * 1024 * 1024;")));
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("hash.addData( &bytes );"))));
+}
+
+// r11 (adversary d79713ec A2): the lock's constructor decides held only through fpmMapStateLockTaken, and no lock error
+// (PermissionError included) stands in for a lock taken.
+TEST(FpmDialogWiring, R11ALockIsHeldOnlyWhenTaken)
+{
+    const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
+    ASSERT_TRUE(installer.contains(QStringLiteral("s.held = fpmMapStateLockTaken( false, s.file->error() );")));
+    ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("== QLockFile::PermissionError"))));
+    // r11 (adversary d79713ec A1): this process's hold is bounded by the same wait
+    ASSERT_TRUE(installer.contains(QStringLiteral("m_owns = s.mutex.tryLock( waitMs );")));
+    ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("s.mutex.lock();"))));
 }
 
 #include "test_focus_pixel_map_async.moc"

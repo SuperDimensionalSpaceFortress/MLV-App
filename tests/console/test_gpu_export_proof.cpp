@@ -2153,6 +2153,105 @@ TEST(GpuExportProof, R10CAListInstallInstallsTheMapAfterAFileThatIsNotAMap)
     ASSERT_TRUE(list.at(1).endsWith(names[2]));
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11 (adversary d79713ec A1): a proof worker of this process holds the map state lock
+ * throughout. A look on the event loop with its own wait (swept from 0 to 200 ms in 25 ms steps) is refused once that
+ * wait ends, never after the worker lets go; a wait longer than the worker's hold (the other side of the bound) is held. */
+TEST(GpuExportProof, R11AThisProcesssHoldBoundsTheWaitToo)
+{
+    std::atomic<bool> holding{ false };
+    std::atomic<bool> release{ false };
+    std::thread worker([&]() {
+        const FpmMapStateLock hold;
+        holding = true;
+        QElapsedTimer held;
+        held.start();
+        while( !release.load() && held.elapsed() < 3000 ) QThread::msleep(1);
+    });
+    while( !holding.load() ) QThread::msleep(1);
+    int points = 0;
+    bool allBounded = true;
+    for( int waitMs = 0; waitMs <= 200; waitMs += 25 )
+    {
+        QElapsedTimer waited;
+        waited.start();
+        bool held = true;
+        {
+            const FpmMapStateLock look(waitMs);
+            held = look.held();
+        }
+        if( held || waited.elapsed() > waitMs + 250 ) allBounded = false;
+        ++points;
+    }
+    release = true;
+    worker.join();
+    ASSERT_EQ(9, points);
+    ASSERT_TRUE(allBounded);
+
+    std::atomic<bool> holding2{ false };
+    std::thread brief([&]() {
+        const FpmMapStateLock hold;
+        holding2 = true;
+        QThread::msleep(50);
+    });
+    while( !holding2.load() ) QThread::msleep(1);
+    bool heldAfter = false;
+    {
+        const FpmMapStateLock look(2000);
+        heldAfter = look.held();
+    }
+    brief.join();
+    ASSERT_TRUE(heldAfter);
+}
+
+/* r11 (adversary d79713ec A2): only a lock taken is held. Every lock error, the permission error of a folder this user
+ * cannot write included (another user who can write it can still install), leaves the lock not held. */
+#ifdef MLVAPP_FPM_MAP_STATE_LOCK_ONLY_TAKEN_IS_HELD
+TEST(GpuExportProof, R11AALockFileThatCannotBeCreatedIsNotHeld)
+{
+    const QLockFile::LockError errors[] = { QLockFile::NoError, QLockFile::LockFailedError, QLockFile::PermissionError,
+                                            QLockFile::UnknownError };
+    for( const QLockFile::LockError e : errors ) ASSERT_FALSE(fpmMapStateLockTaken(false, e));
+    ASSERT_TRUE(fpmMapStateLockTaken(true, QLockFile::NoError));
+}
+#else
+TEST(GpuExportProof, R11AALockFileThatCannotBeCreatedIsNotHeld)
+{
+    ASSERT_TRUE(false);   /* this FpmInstaller.h holds a lock it could not create (PermissionError counts as held) */
+}
+#endif
+
+/* r11 (adversary d79713ec A6): a map whose first 4 MiB are a padded header and whose last coordinate changes, with its
+ * size and modification time kept, is a changed map state. */
+TEST(GpuExportProof, R11AMapChangedPastTheByteCapIsAChange)
+{
+    const QString path = QDir(QCoreApplication::applicationDirPath()).filePath(
+        QStringLiteral("r11-oversized-%1.fpm").arg(QCoreApplication::applicationPid()));
+    QByteArray head("#FPM 80000301");
+    head.append(QByteArray(static_cast<int>(kFpmFingerprintByteCap) - head.size(), ' '));
+    ASSERT_EQ(kFpmFingerprintByteCap, static_cast<qint64>(head.size()));
+    const auto writeMap = [&](const QByteArray &tail) {
+        QFile f(path);
+        if( !f.open(QIODevice::WriteOnly) ) return false;
+        return f.write(head + QByteArrayLiteral("\n") + tail) == head.size() + 1 + tail.size();
+    };
+    ASSERT_TRUE(writeMap(QByteArrayLiteral("100 100\n")));
+    const QDateTime stamp = QFileInfo(path).lastModified();
+    const unsigned long long before = fpmMapStateFingerprint();
+    const bool rewritten = writeMap(QByteArrayLiteral("104 100\n"));
+    bool restamped = false;
+    {
+        QFile f(path);
+        restamped = f.open(QIODevice::ReadWrite) && f.setFileTime(stamp, QFileDevice::FileModificationTime);
+    }
+    const bool sameStamp = QFileInfo(path).lastModified() == stamp;
+    const unsigned long long after = fpmMapStateFingerprint();
+    ASSERT_TRUE(QFile::remove(path));
+    ASSERT_TRUE(rewritten);
+    ASSERT_TRUE(restamped);
+    ASSERT_TRUE(sameStamp);
+    ASSERT_TRUE(before != after);
+}
+
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
 {
     ScopedSettings settings;
