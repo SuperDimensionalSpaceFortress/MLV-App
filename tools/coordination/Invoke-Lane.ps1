@@ -3306,7 +3306,11 @@ if ($cfg.engine -eq 'claude') {
         }
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
-    Write-Utf8NoBom $lastPath $final
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (r5b OPEN, the codex arm's 360a7ab6 A2 / a7b54f9b A1 class): Write-Utf8NoBom threw on a read-only,
+    # locked or gone key file, and the finally's receipt then hashed $final, bytes never written. Write-LaneAnswerFile writes the same UTF-8 (no
+    # BOM) bytes and returns the bytes on disk (empty when gone, $null with LaneAnswerFileBytesUnknown when unreadable); its error fails the receipt.
+    $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final
+    if ($null -ne $script:LaneAnswerFileWriteError) { $failure = if ($failure) { "$failure | $($script:LaneAnswerFileWriteError)" } else { $script:LaneAnswerFileWriteError } }
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).

@@ -3579,6 +3579,131 @@ def test_codex_key_file_write_back_failure_with_an_unreadable_file_leaves_no_dig
     assert not bad, bad[:4]
 
 
+def _claude_harvest_files(tmp_path, cases):
+    """r6 (r5b OPEN Invoke-Lane.ps1:3309): drive the REAL claude arm of the answer selection (extracted from Invoke-Lane.ps1, from the json
+    parse to the `} else {` of the codex arm) and then the receipt's own outputSha256 / outputBytes lines, as the runner's finally does after
+    its catch. `cases` maps a name to (stdout STRING, key-file bytes before or None, mode): mode 'free', 'readonly' (chmod read-only),
+    'locked' (another handle holds FileShare.None through the receipt lines) or 'gone' (the key file's directory does not exist)."""
+    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    m = re.search(r"\nif \(\$cfg\.engine -eq 'claude'\) \{\n(    # --output-format json wraps the answer;.*?)\n\} else \{\n    # K4: the codex answer", body, re.S)
+    assert m, "Invoke-Lane.ps1's claude answer arm lost its anchors"
+    sha_rhs = re.search(r"^\s*outputSha256\s*=\s*(.+)$", body, re.M).group(1)
+    bytes_rhs = re.search(r"^\s*outputBytes\s*=\s*(.+)$", body, re.M).group(1)
+    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
+    d = tmp_path / "claude-files"
+    d.mkdir()
+    manifest, ro = [], []
+    for k, (so, b, mode) in cases.items():
+        p = (d / "no-such-dir" / (k + ".last.txt")) if mode == "gone" else (d / (k + ".last.txt"))
+        if b is not None and mode != "gone":
+            p.write_bytes(b)
+            if mode == "readonly":
+                ro.append(p)
+        manifest.append({"name": k, "path": str(p), "mode": mode, "stdout": base64.b64encode(so.encode("utf-8")).decode("ascii")})
+    (tmp_path / "c-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    (tmp_path / "c-branch.ps1").write_text(m.group(1) + "\n", encoding="utf-8")
+    script = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        + helpers + "\n"
+        "function Get-B64([string]$P) { if ([IO.File]::Exists($P)) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($P)) }; return '' }\n"
+        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'c-manifest.json')}') | ConvertFrom-Json)) {{\n"
+        "    $name = [string]$c.name; $lastPath = [string]$c.path\n"
+        "    $stdout = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stdout))\n"
+        "    $cfg = @{ engine = 'claude' }; $RequestedModel = 'opus'; $ResolvedModel = 'unknown'; $AuxiliaryModels = @()\n"
+        "    $costUsd = $null; $numTurns = $null; $cacheCreateTokens = $null; $cacheReadTokens = $null; $outputTokens = $null\n"
+        "    $outputFileBytes = $null; $final = ''; $failure = $null; $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
+        "    $sha = $null; $n = $null; $err = $null; $lock = $null\n"
+        "    if ([string]$c.mode -eq 'locked') { $lock = [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }\n"
+        "    try {\n"
+        f"        try {{ . '{_psq(tmp_path / 'c-branch.ps1')}' }} catch {{ $err = $_.Exception.Message; $failure = $err }}\n"
+        f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
+        f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
+        "    } finally { if ($null -ne $lock) { $lock.Dispose() } }\n"
+        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; failure = $failure; final = $final; existsAfter = [IO.File]::Exists($lastPath); after = (Get-B64 $lastPath) }\n"
+        "    [Console]::Out.WriteLine($name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
+        "}\n"
+    )
+    (tmp_path / "c-harvest.ps1").write_text(script, encoding="utf-8")
+    for p in ro:
+        os.chmod(p, stat.S_IREAD)
+    try:
+        out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "c-harvest.ps1")], capture_output=True)
+    finally:
+        for p in ro:
+            os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    got = {}
+    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            r = json.loads(v)
+            r["after"] = base64.b64decode(r["after"])
+            got[k] = r
+    assert set(got) == set(cases), sorted(set(cases) - set(got))
+    return got
+
+
+def _claude_final_oracle(stdout):
+    # the claude arm's answer: the json `result` when stdout parses to an object carrying a non-empty one, else the raw stdout
+    try:
+        j = json.loads(stdout)
+    except ValueError:
+        return stdout
+    if isinstance(j, dict) and isinstance(j.get("result"), str) and j["result"]:
+        return j["result"]
+    return stdout
+
+
+def test_claude_key_file_write_back_failure_leaves_the_receipt_describing_the_bytes_on_disk(tmp_path):
+    # r5b OPEN (pre-existing, Invoke-Lane.ps1:3309), the same class as adversary 360a7ab6 A2 / a7b54f9b A1 / 52b50670 A2 on the codex arm: the
+    # claude arm wrote its answer with Write-Utf8NoBom, which THREW on a read-only, locked or gone key file; the main catch failed the run and the
+    # finally's receipt hashed $final, bytes that were never written. The claude write now goes through Write-LaneAnswerFile, like every codex
+    # write-back: the failure is folded into `failure` (state failed, as the throw made it) and the digest is the bytes on disk, empty when the
+    # file is gone, null (UNKNOWN) when the reread fails too. Exact oracle over generated answers and prior key-file bytes (FIX-ROUND-CLASS-SWEEP-1).
+    import random
+    lit = '{"type":"result","result":"saved\\n"}'
+    cases = {"lit-readonly": (lit, b"\xef\xbf\xbd", "readonly"), "lit-locked": (lit, b"\xef\xbf\xbd", "locked"),
+             "lit-gone": (lit, None, "gone"), "lit-free": (lit, b"\xef\xbf\xbd", "free")}
+    answers = ["saved\n", "﻿APPROVE\n", "café \U0001F600\r\n", "x" * 130, "a b"]
+    priors = [b"", b"\xef\xbf\xbd", b"\xef\xbb\xbfold\n", b"\xff\xfe(\x20", ("y" * 40).encode("ascii")]
+    rnd = random.Random(20261221)
+    modes = ["free", "readonly", "locked", "gone"]
+    for i in range(40):
+        a = rnd.choice(answers)
+        so = rnd.choice([json.dumps({"type": "result", "result": a}), a, json.dumps({"type": "result", "result": ""}), ""])
+        cases["rnd-%02d" % i] = (so, rnd.choice(priors), modes[i % 4])
+    got = _claude_harvest_files(tmp_path, cases)
+    bad = []
+    for k, (so, b, mode) in cases.items():
+        r, w = got[k], _claude_final_oracle(so).encode("utf-8")
+        if mode == "free":
+            want = (w, hashlib.sha256(w).hexdigest().upper(), len(w), False)
+        elif mode == "readonly":
+            want = (b, hashlib.sha256(b).hexdigest().upper(), len(b), True)
+        elif mode == "locked":
+            want = (b, None, None, True)
+        else:
+            want = (b"", hashlib.sha256(b"").hexdigest().upper(), 0, True)
+        failed = bool(r["failure"]) and "answer-file-write-failed" in r["failure"]
+        ok = (r["err"] is None and r["after"] == want[0] and r["sha"] == want[1] and r["n"] == want[2] and failed == want[3]
+              and (mode != "locked" or "answer-file-unreadable" in r["failure"]) and (mode != "gone" or not r["existsAfter"]))
+        if not ok:
+            bad.append((k, mode, b[:6] if b else b, r["sha"], r["n"], r["failure"], r["err"]))
+    assert not bad, bad[:4]
+    assert got["lit-free"]["after"] == b"saved\n" and got["lit-readonly"]["n"] == 3 and got["lit-locked"]["sha"] is None, "the literal inputs"
+
+
+def test_claude_answer_arm_writes_through_write_lane_answer_file_and_folds_its_failure():
+    # r6 sibling pin: no answer-file write in Invoke-Lane.ps1 bypasses Write-LaneAnswerFile, and the claude arm folds its error into `failure`
+    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert not re.search(r"Write-Utf8NoBom(Atomic)? \$lastPath\b", body), "an answer-file write that throws past the receipt's digest"
+    arm = re.search(r"\nif \(\$cfg\.engine -eq 'claude'\) \{\n(    # --output-format json wraps the answer;.*?)\n\} else \{\n    # K4: the codex answer", body, re.S).group(1)
+    assert "    $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final\n" in arm
+    assert "if ($null -ne $script:LaneAnswerFileWriteError) { $failure = " in arm
+
+
 def test_write_back_failure_decides_a_gone_key_file_by_the_reread_error_never_by_file_exists(tmp_path):
     # adversary 52b50670 A2 (introduced major): exit 0, .last.txt EF BF BD, stdout 'saved' LF; after harvest the lane loses access to the file,
     # which is still present. [IO.File]::Exists answers $false for a file it cannot inspect, so the failed write-back returned an empty array
