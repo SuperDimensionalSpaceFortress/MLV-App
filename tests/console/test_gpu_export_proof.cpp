@@ -2416,19 +2416,20 @@ TEST(GpuExportProof, R11AMapChangedPastTheByteCapIsAChange)
 
 /* r11 fix iteration 1 (adversary c551d834 A3): this process's proof worker holds the map state lock for H ms and lets go
  * while another holder (a QLockFile on the same path, as another process) keeps the cross-process lock throughout. A look
- * that waits W = 200 ms is refused within W plus a slack, whatever H (swept 0 to 175 ms in 25 ms steps): the cross-process
- * wait gets only what the in-process wait left of the one deadline, never a fresh W. */
+ * that waits W = 400 ms is refused within W plus a 200 ms slack (the lock file's own back-off and a loaded host), whatever
+ * H (swept 0 to 350 ms in 50 ms steps): the cross-process wait gets only what the in-process wait left of the one deadline,
+ * never a fresh W (which takes H + W: 650 ms and more for H >= 250 ms, over the bound). */
 TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
 {
     const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
     QLockFile other(fpmMapStateLockPath());
     other.setStaleLockTime(0);
     ASSERT_TRUE(other.tryLock(1000));
-    const int waitMs = 200;
+    const int waitMs = 400;
     int points = 0;
     qint64 worst = 0;
     bool allRefused = true;
-    for( int holdMs = 0; holdMs <= 175; holdMs += 25 )
+    for( int holdMs = 0; holdMs <= 350; holdMs += 50 )
     {
         std::atomic<bool> holding{ false };
         fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
@@ -2455,7 +2456,7 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     fpmMapStateLockTimeoutMs() = defaultTimeout;
     ASSERT_EQ(8, points);
     ASSERT_TRUE(allRefused);
-    ASSERT_TRUE(worst <= waitMs + 120);
+    ASSERT_TRUE(worst <= waitMs + 200);
 }
 
 /* r11 fix iteration 1 (adversary c551d834 A5): a map another program holds open without read sharing cannot be read, so
