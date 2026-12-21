@@ -925,6 +925,8 @@ public static class MlvLedgerIo {
         object handleLock = new object();
         IntPtr workerHandle = IntPtr.Zero;
         FileStream openedStream = null;
+        Task writeTask = null;
+        Task flushTask = null;
         using (var cts = new CancellationTokenSource(timeoutMs)) {
             var token = cts.Token;
             var openTask = Task.Run(() => {
@@ -976,7 +978,7 @@ public static class MlvLedgerIo {
                 int remWriteMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
                 if (remWriteMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
                 cts.CancelAfter(remWriteMs);
-                var writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
+                writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
                 if (!writeTask.Wait(remWriteMs)) {
                     cts.Cancel();
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
@@ -986,7 +988,7 @@ public static class MlvLedgerIo {
                 int remFlushMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
                 if (remFlushMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
                 cts.CancelAfter(remFlushMs);
-                var flushTask = openedStream.FlushAsync(token);
+                flushTask = openedStream.FlushAsync(token);
                 if (!flushTask.Wait(remFlushMs)) {
                     cts.Cancel();
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
@@ -995,8 +997,13 @@ public static class MlvLedgerIo {
             } catch (OperationCanceledException) {
                 throw new TimeoutException("dispatch-ledger-budget-exhausted");
             } finally {
-                if (openedStream != null) openedStream.Dispose();
-                ioCompleted = openTask.IsCompleted;
+                if (writeTask != null && (!writeTask.IsCompleted || writeTask.Status == TaskStatus.RanToCompletion)) {
+                    rowWritten = true;
+                }
+                ioCompleted = openTask.IsCompleted &&
+                              (writeTask == null || writeTask.IsCompleted) &&
+                              (flushTask == null || flushTask.IsCompleted);
+                if (openedStream != null && ioCompleted) openedStream.Dispose();
             }
         }
     }
