@@ -40,6 +40,7 @@
 #include <QTimer>
 
 #include <atomic>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <thread>
@@ -2643,12 +2644,15 @@ TEST(GpuExportProof, R12BSetupRevocationThatPersistedNothingKeepsTheGateLocked)
         const bool movedBack = QFile::rename(away, proofPath);
         const bool revokedOnDisk = gpu_export_proof::isRevoked(proofPath);
         const bool allowed = m.gpuExportAllowed();
-        ASSERT_TRUE(movedAway) << "case " << changeCase;
-        ASSERT_TRUE(started) << "case " << changeCase;
-        ASSERT_TRUE(finished) << "case " << changeCase;
-        ASSERT_TRUE(movedBack) << "case " << changeCase;
-        ASSERT_FALSE(revokedOnDisk) << "case " << changeCase;
-        ASSERT_FALSE(allowed) << "case " << changeCase;
+        /* the console harness's ASSERT takes no message: a failing case prints its number first */
+        if( !movedAway || !started || !finished || !movedBack || revokedOnDisk || allowed )
+            std::printf("R12BSetupRevocationThatPersistedNothingKeepsTheGateLocked case %d failed\n", changeCase);
+        ASSERT_TRUE(movedAway);
+        ASSERT_TRUE(started);
+        ASSERT_TRUE(finished);
+        ASSERT_TRUE(movedBack);
+        ASSERT_FALSE(revokedOnDisk);
+        ASSERT_FALSE(allowed);
     }
 }
 
