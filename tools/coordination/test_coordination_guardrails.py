@@ -2724,15 +2724,17 @@ def _glued_fence_eval(tmp_path, answer):
     asrc.write_bytes(answer.encode("utf-8"))
     cmd = (
         f". '{_psq(REFUSAL_HELPER)}'; "
-        f"$a = [IO.File]::ReadAllText('{_psq(asrc)}'); "
+        f"$a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes('{_psq(asrc)}')); "
         "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
         "$o = Get-LaneFinalJsonObject -Answer $a; "
         "$v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }; "
-        "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v } | ConvertTo-Json -Compress"
+        "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v; text = $a } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
     )
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
     assert out.returncode == 0, out.stderr
     r = json.loads(out.stdout.strip().splitlines()[-1])
+    # the harness judges the EXACT text it was given: a leading U+FEFF is text here, not a BOM to strip (adversary 5562bd44 A4)
+    assert r["text"] == answer, ("harness read back a different text", answer[:8], (r["text"] or "")[:8])
     return r["workCompleted"], r["reason"], r["verdict"]
 
 
@@ -2984,26 +2986,23 @@ GLUED_FENCE_GRAMMAR = ROOT / "tools" / "coordination" / "testdata" / "glued-fenc
 GLUED_FENCE_GRAMMAR_SHA256 = "8d93fba3428009140c60b9eef4794df510be9fd6d1124b5b65d43e460aaff550"  # r5: + rule R0 and the G7 body-digit-run clause; r9: + cases acc-digit-run-4300, ref-body-digit-run
 
 
-def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_path):
-    # exact raw bytes: .gitattributes pins this file to eol=lf (an autocrlf checkout no longer rewrites it), so a CRLF copy must fail the pin (adversary A5, r1)
-    raw = GLUED_FENCE_GRAMMAR.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_GRAMMAR_SHA256, "the grammar table is not the pinned shared table"
-    cases = json.loads(raw.decode("ascii"))["cases"]
-    assert len(cases) >= 40
-    d = tmp_path / "gf-table"
+def _glued_fence_scan_texts(tmp_path, texts, name="gf-table"):
+    """For each text, written as exact UTF-8 bytes: [scan state, scan reason, scan verdict, final verdict, workCompleted, work reason, the text
+    the harness judged]. The last field lets every caller prove the harness judged the exact text it was given (adversary 5562bd44 A4)."""
+    d = tmp_path / name
     d.mkdir()
-    for i, c in enumerate(cases):
-        (d / ("%03d.txt" % i)).write_bytes(c["text"].encode("utf-8"))
+    for i, t in enumerate(texts):
+        (d / ("%03d.txt" % i)).write_bytes(t.encode("utf-8"))
     cmd = (
         f". '{_psq(REFUSAL_HELPER)}'; "
         f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.txt' | Sort-Object Name)) {{ "
-        "$a = [IO.File]::ReadAllText($f.FullName, [Text.UTF8Encoding]::new($false)); "
+        "$a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($f.FullName)); "
         "$s = Get-LaneGluedFenceScan -Answer $a; $sv = $null; "
         "if ($s.state -eq 'accept') { $o = ConvertFrom-LaneJsonObject -Text $s.body; if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $sv = $o['verdict'] } }; "
         "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
         "$fo = Get-LaneFinalJsonObject -Answer $a; "
         "$fv = if ($null -ne $fo -and $fo.ContainsKey('verdict') -and $fo['verdict'] -is [string]) { $fo['verdict'] } else { $null }; "
-        "[Console]::Out.WriteLine($f.BaseName + [char]9 + (@($s.state, $s.reason, $sv, $fv, $w.workCompleted, $w.reason) | ConvertTo-Json -Compress)) }"
+        "[Console]::Out.WriteLine($f.BaseName + [char]9 + (@($s.state, $s.reason, $sv, $fv, $w.workCompleted, $w.reason, $a) | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii)) }"
     )
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
@@ -3012,7 +3011,18 @@ def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_p
         if "\t" in ln:
             k, v = ln.split("\t", 1)
             got[int(k)] = json.loads(v)
-    assert len(got) == len(cases)
+    assert sorted(got) == list(range(len(texts))), sorted(got)
+    return [got[i] for i in range(len(texts))]
+
+
+def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_path):
+    # exact raw bytes: .gitattributes pins this file to eol=lf (an autocrlf checkout no longer rewrites it), so a CRLF copy must fail the pin (adversary A5, r1)
+    raw = GLUED_FENCE_GRAMMAR.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_GRAMMAR_SHA256, "the grammar table is not the pinned shared table"
+    cases = json.loads(raw.decode("ascii"))["cases"]
+    assert len(cases) >= 40
+    got = _glued_fence_scan_texts(tmp_path, [c["text"] for c in cases])
+    assert [g[6] for g in got] == [c["text"] for c in cases], "the harness judged a different text than the table holds"
     bad_scan = [c["id"] for i, c in enumerate(cases) if got[i][:3] != [c["state"], c["reason"], c["verdict"]]]
     assert not bad_scan, bad_scan
     # every text that ends glued: the final verdict is the accepted block's, else None, and a refuse books codex-no-verdict (a refuse is final)
@@ -3024,7 +3034,30 @@ def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_p
     ids = {c["id"]: i for i, c in enumerate(cases)}
     # the three r1 key blockers and the no-open-fence row: the receipt is never complete and no verdict stands in
     for k in ("ref-luna-outer-4backtick-text", "ref-opus-outer-tilde-unclosed", "ref-fable-tilde-glued-after-approve", "ref-no-open-fence-after-block"):
-        assert got[ids[k]][3:] == [None, False, "codex-no-verdict"], (k, got[ids[k]])
+        assert got[ids[k]][3:6] == [None, False, "codex-no-verdict"], (k, got[ids[k]])
+
+
+def test_glued_fence_harnesses_judge_the_exact_text_a_leading_u_feff_included(tmp_path):
+    # adversary 5562bd44 A4: both harnesses read their input file with ReadAllText, which drops a leading EF BB BF, so a text that BEGINS with
+    # U+FEFF was judged without it. U+FEFF before a fence opener is not a U+0020 indent, so G refuses it (fence-indent) and no verdict stands.
+    obj = '{"verdict":"CHANGES_REQUESTED","notes":"' + "n" * 130 + '"}'
+    literal = "﻿```json\n" + obj + "```"
+    assert _glued_fence_eval(tmp_path, literal) == (False, "codex-no-verdict", None)
+    row = _glued_fence_scan_texts(tmp_path, [literal], name="gf-a4")[0]
+    assert row[:2] == ["refuse", "fence-indent"] and row[3:6] == [None, False, "codex-no-verdict"], row
+    # generated texts, exact oracle: the text the harness judged IS the Python string written (code point for code point)
+    import random
+    rnd = random.Random(20261221)
+    leads = ["", "﻿", "﻿﻿", " ", "﻿ ", " ﻿", " ", "﻿x" * 3 + "\n"]
+    shapes = ["```json\n" + obj + "```", "```json\n" + obj + "\n```\n", "x" * 130 + "\n\n```json\n" + obj + "```", "plain prose " * 12]
+    texts = [rnd.choice(leads) + rnd.choice(shapes) + rnd.choice(["", "\n", "﻿", " \t\r\n"]) for _ in range(60)]
+    texts += [literal, "﻿", "﻿﻿", "﻿A", ""]
+    got = _glued_fence_scan_texts(tmp_path, texts, name="gf-a4-gen")
+    bad = [(i, texts[i][:6], g[6][:6] if g[6] else g[6]) for i, g in enumerate(got) if (g[6] or "") != texts[i]]
+    assert not bad, bad[:4]
+    # a text that begins U+FEFF and then a fence opener is refused fence-indent, whatever follows
+    feff_fence = [g for t, g in zip(texts, got) if t.startswith("﻿```")]
+    assert feff_fence and all(g[:2] == ["refuse", "fence-indent"] for g in feff_fence if g[0] != "not_glued"), feff_fence[:2]
 
 
 # KEY-PUBLISH-GLUED-FENCE-1 r5, rule R0 of the shared table (keys fable B1 = opus B1, opus B2 on pkg-r3): the receipt reader and hub-tools
