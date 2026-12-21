@@ -998,8 +998,14 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         }
     } finally {
-        if ($held -and $ioCompleted) { $mutex.ReleaseMutex() }
-        $mutex.Dispose()
+        if (-not $held -or $ioCompleted) {
+            if ($held) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        } else {
+            # Keep the mutex held (and un-disposed) until process exit so a still-running I/O worker
+            # cannot race with any concurrent writer; OS process teardown ends both together.
+            $script:heldInflightLedgerMutex = $mutex
+        }
     }
 }
 
