@@ -1403,8 +1403,11 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     ASSERT_EQ(std::string("const bool mapsChanged = proofMapsChanged();"), proofHeld[2].toStdString());
     // r7 fix iteration 1 (adversary a4af68d1 A2, A4): no outcome under changed maps is recorded or revoked
     const QStringList finish = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::finishProof(")));
-    ASSERT_TRUE(finish.size() > 3);
-    ASSERT_EQ(std::string("if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */"), finish[2].toStdString());
+    // r10 (adversary 17fcbe38 A3 sibling): under the map state lock from the look to the save or revocation
+    ASSERT_TRUE(finish.size() > 6);
+    ASSERT_EQ(std::string("std::unique_ptr<FpmMapStateLock> mapsHeld;"), finish[3].toStdString());
+    ASSERT_EQ(std::string("if( record ) mapsHeld.reset( new FpmMapStateLock );"), finish[4].toStdString());
+    ASSERT_EQ(std::string("if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */"), finish[5].toStdString());
     // r9: a receipt failure under changed maps revokes nothing and ends the run at once, as a cancellation
     const QString jobEvent = fpmFunctionBody(manager, QStringLiteral("void BatchManager::onJobEvent("));
     const int mapsAtReceipt = jobEvent.indexOf(QStringLiteral("if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */"));
@@ -1683,11 +1686,13 @@ TEST(FpmDialogWiring, R7AClipFreeHoldsDispatchUntilTheNewClipsCheckOrTopLevelIdl
     const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
     ASSERT_EQ(2, static_cast<int>(installer.count(QStringLiteral("fpmMapStateChanged();"))));
     const QString fpmManager = fpmReadRepoFile(QStringLiteral("platform/qt/FocusPixelMapManager.cpp"));
-    ASSERT_EQ(3, static_cast<int>(fpmManager.count(QStringLiteral("fpmMapStateChanged();"))));
+    // r10 (adversary 17fcbe38 A6): only a download that wrote a map counts; a failed or abandoned one changes the state
+    // only through the bytes it left on disk, which the fingerprint reads
+    ASSERT_EQ(1, static_cast<int>(fpmManager.count(QStringLiteral("fpmMapStateChanged();"))));
     const QStringList finished = fpmCodeLines(fpmFunctionBody(fpmManager, QStringLiteral("void FocusPixelMapManager::onDownloadsFinished(")));
     const int stopped = finished.indexOf(QStringLiteral("m_timeoutTimer.stop();"));
     ASSERT_TRUE(stopped > 0);
-    ASSERT_EQ(std::string("if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file was written or abandoned"), finished[stopped + 1].toStdString());
+    ASSERT_EQ(std::string("if( success && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7, r10 (17fcbe38 A6): a map file was written"), finished[stopped + 1].toStdString());
 }
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r8 (adversary a4af68d1 A5): the loaded clip's key was recomputed from its path at
@@ -1759,6 +1764,27 @@ TEST(FpmDialogWiring, R8TheLoadedClipKeyIsTakenAtOpenFromTheOpenFile)
 
     const QString header = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
     ASSERT_TRUE(header.contains(QStringLiteral("QString m_loadedClipKey;")));
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r10 (adversary 17fcbe38 A5): the export preparation and the final gate look at the
+// file a queued job's path names before the batch starts; the job's own open, later, can hold another file (the path
+// retargeted while an earlier job exported). The export looks at the file the open holds (m_loadedClipKey, taken at the
+// open) right after the open and before anything is applied or rendered, and a file whose decision is open is skipped
+// as a job that was not exported.
+TEST(FpmDialogWiring, R10AnExportJobLooksAtTheFileItsOpenHolds)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString handler = fpmFunctionBody(source, QStringLiteral("void MainWindow::exportHandler( void )"));
+    ASSERT_FALSE(handler.isEmpty());
+    const int open = handler.indexOf(QStringLiteral("const int openResult = openMlv( m_exportQueue.first()->fileName() );"));
+    const int look = handler.indexOf(QStringLiteral("if( m_fpmUndecidedClips.contains( m_loadedClipKey ) )"));
+    const int applied = handler.indexOf(QStringLiteral("setSliders( m_exportQueue.first(), false );"));
+    ASSERT_TRUE(open > 0);
+    ASSERT_TRUE(look > open);
+    ASSERT_TRUE(applied > look);
+    const QString skipped = handler.mid(look, applied - look);
+    ASSERT_TRUE(skipped.contains(QStringLiteral("emit exportReady();\n            return;")));
+    ASSERT_EQ(1, static_cast<int>(handler.count(QStringLiteral("m_fpmUndecidedClips.contains( m_loadedClipKey )"))));
 }
 
 #include "test_focus_pixel_map_async.moc"

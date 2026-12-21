@@ -59,7 +59,7 @@ void FocusPixelMapManager::cancel()
     ++m_generation;
     m_timeoutTimer.stop();
     const bool wasActive = m_operationInProgress;
-    if( wasActive && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file write is abandoned
+    // r10 (adversary 17fcbe38 A6): an abandoned write changes the state only through the bytes it left (the fingerprint)
     resetOperation();
     if( wasActive && manager )
     {
@@ -148,7 +148,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
 
 void FocusPixelMapManager::startDownloadUrl( const QUrl &url )
 {
-    if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file is about to be written
+    // r10 (adversary 17fcbe38 A6): a download that is only about to start changes no map; a written one is counted when it ends
     if( m_downloadTimeoutMs > 0 )
     {
         m_timeoutTimer.start( m_downloadTimeoutMs );
@@ -224,7 +224,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         return;
     }
     m_timeoutTimer.stop();
-    if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file was written or abandoned
+    if( success && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7, r10 (17fcbe38 A6): a map file was written
 
     if( !success )
     {

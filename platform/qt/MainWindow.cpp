@@ -33740,6 +33740,17 @@ void MainWindow::exportHandler( void )
             return;
         }
         m_exportOpenAbortRetries = 0;
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r10 (adversary 17fcbe38 A5): the file this job's open holds can be another file
+        // than the one its preparation and the export gate saw (its path retargeted while an earlier job exported); a file
+        // whose focus pixel map decision is still open is not rendered
+        if( m_fpmUndecidedClips.contains( m_loadedClipKey ) )
+        {
+            QMessageBox::warning( this, tr( "Export" ),
+                                  tr( "%1 was not exported: the focus pixel map check for the file it names has not finished." )
+                                  .arg( QFileInfo( m_exportQueue.first()->fileName() ).fileName() ) );
+            emit exportReady();
+            return;
+        }
         // r12b (adversary r12 A1): the job grades this clone, not the row's receipt, so its outcome is read under the clone
         // until the next open records a row. A failed final reopen keeps this clip and grade loaded.
         m_lookLabelAppliedReceipt = m_exportQueue.first();
