@@ -1232,6 +1232,9 @@ private:
     quint64 m_fpmReopenSerial = 0;
     // r6 (adversary 9c383c74 A2/A3): editor clip opens under way (FpmClipOpenHold); batch dispatch waits for them
     int m_fpmClipOpenHold = 0;
+    // r7 (adversary c918ce8b A1): a clip free or session clear retired the request outside an editor open; batch dispatch
+    // waits until the new clip's check has started, or the event loop is about to block at the top level
+    bool m_fpmClipFreeGap = false;
     // r6 (adversary c918ce8b A4): the export preparation's open and event pump run; a FileOpen event is skipped
     bool m_exportPreparationOpen = false;
     // r2 (adversary cfa1c673 A4): the clip path the current request decides for, and the clips whose request was retired
@@ -2840,6 +2843,10 @@ private:
     // decision was released (the held batch jobs are dispatched again), and a reopen that started no check resumes one
     bool fpmDispatchHeld( void ) const;
     void abandonFpmRequest( void );
+    // r7 (adversary c918ce8b A1): the gap from a clip free or session clear to the new clip's check holds batch dispatch
+    void beginFpmClipFreeGap( void );
+    void endFpmClipFreeGap( void );
+    void fpmClipFreeGapIdle( void );
     // r6 (adversary 9c383c74 A2/A3): held for the whole of an editor clip open; its end releases the batch hold
     struct FpmClipOpenHold
     {

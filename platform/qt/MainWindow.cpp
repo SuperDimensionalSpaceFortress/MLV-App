@@ -5509,6 +5509,8 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
 
     // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 0d187240 A1): every clip free (open, rename, delete, export reopen)
     // retires the clip FPM request, so no prompt, dialog, download or failure message outlives its clip
+    // r7 (adversary c918ce8b A1): batch dispatch stays held from here to the new clip's check (or top-level idle)
+    beginFpmClipFreeGap();
     retireFpmRequest();
     m_fileLoaded = false;
     m_dontDraw = true;
@@ -19529,6 +19531,8 @@ void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSett
 void MainWindow::deleteSession()
 {
     // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A3): no FPM prompt or download outlives the session's clips
+    // r7 (adversary c918ce8b A1): a session replaced next holds batch dispatch until its clip's check
+    beginFpmClipFreeGap();
     retireFpmRequest();
     m_sessionThumbnailLookAssistWorker.cancelAll();
     m_preGradedThumbnailClips.clear();
@@ -46516,6 +46520,7 @@ void MainWindow::focusPixelCheckAndInstallation()
     if( !m_pMlvObject || llrpDetectFocusDotFixMode( m_pMlvObject ) == 0 )
     {
         if( m_pMlvObject ) m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );   // adversary cfa1c673 A4: no map needed
+        endFpmClipFreeGap();   // r7 (adversary c918ce8b A1): the new clip owes no decision
         return;
     }
 
@@ -46529,6 +46534,7 @@ void MainWindow::focusPixelCheckAndInstallation()
     if( m_pFpmManager->isDownloaded( targetMlv ) )
     {
         m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );   // adversary cfa1c673 A4: its map is installed
+        endFpmClipFreeGap();   // r7: its map is installed
         return;
     }
     // adversary cfa1c673 A4: this request decides for the loaded clip until it settles or is retired (r3, adversary
@@ -46640,6 +46646,7 @@ void MainWindow::focusPixelCheckAndInstallation()
     });
 
     m_pFpmManager->checkMapAvailabilityAsync( targetMlv );
+    endFpmClipFreeGap();   // r7: the request is pending now, so dispatch stays held by it
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: close the clip FPM progress dialog, if one is open
@@ -46751,6 +46758,7 @@ void MainWindow::settleFpmRequest( void )
 bool MainWindow::fpmDispatchHeld( void ) const
 {
     if( m_fpmClipOpenHold > 0 ) return true;
+    if( m_fpmClipFreeGap ) return true;
     if( !m_fpmRequestClipPath.isEmpty() && fpmRequestPending() ) return true;
     // r5 (adversary 941c03a0 A1): the request's installed map is not applied until its deferred reopen runs
     return m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial;
@@ -46767,6 +46775,36 @@ MainWindow::FpmClipOpenHold::FpmClipOpenHold( MainWindow *window ) : m_window( w
 MainWindow::FpmClipOpenHold::~FpmClipOpenHold()
 {
     if( --m_window->m_fpmClipOpenHold == 0 ) m_window->fpmDecisionReleased();
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r7 (adversary c918ce8b A1): a clip free or session clear retires the loaded clip's
+//request, and outside an editor open (the preview open, the import route, Windows delete, a reopen after a deletion, a
+//session replaced) that released the batch hold at once, before the new clip's check started. The gap holds dispatch
+//until that check has started or found no decision owed (focusPixelCheckAndInstallation), or until the event loop is
+//about to block at the top level with nothing that frees or opens a clip on the stack (fpmClipFreeGapIdle). No timer
+//ends it, so a nested pump cannot.
+void MainWindow::beginFpmClipFreeGap( void )
+{
+    if( m_fpmWindowClosing ) return;
+    m_fpmClipFreeGap = true;
+    connect( QAbstractEventDispatcher::instance(), &QAbstractEventDispatcher::aboutToBlock, this, &MainWindow::fpmClipFreeGapIdle, Qt::UniqueConnection );
+}
+
+void MainWindow::endFpmClipFreeGap( void )
+{
+    if( !m_fpmClipFreeGap ) return;
+    m_fpmClipFreeGap = false;
+    fpmDecisionReleased();
+}
+
+//r7: the dispatcher is about to wait for events. A modal dialog's or any other nested event loop runs at a level above
+//the main one, an editor open holds its own gap end, and the gui-smoke event wait (the one nested pump that blocks at
+//the main level) is in flight; none of them ends the gap.
+void MainWindow::fpmClipFreeGapIdle( void )
+{
+    if( !m_fpmClipFreeGap || m_fpmClipOpenHold > 0 || m_smokeEventWaitInFlight ) return;
+    if( QThread::currentThread()->loopLevel() > 1 ) return;
+    endFpmClipFreeGap();
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A4): the request's clip was replaced before its decision was
@@ -46934,6 +46972,8 @@ void MainWindow::showBatchQueue( void )
         // r3 (adversary d0f0204d A2): every dispatch (Start, a finished job, add, resume, retry, a GPU gate refresh) waits
         // while a focus pixel map decision is open (r6: and Verify GPU export); settling the decision dispatches the queue
         m_pBatchManager->setDispatchHold( [this]() { return fpmDispatchHeld(); } );
+        // r7 (adversary c918ce8b A3): a GPU verification is cancelled when the installed maps change inside it
+        m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateGeneration(); } );
     }
     m_pBatchPanel->show();
     m_pBatchPanel->raise();

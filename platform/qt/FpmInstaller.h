@@ -13,12 +13,24 @@
 #include <QDir>
 #include <QCoreApplication>
 #include <QDebug>
+#include <atomic>
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r7 (adversary c918ce8b A3): the installed focus pixel map state changes with every
+// map write (a manual install, a clip's download, an update); a GPU verification compares it across its two renders.
+inline std::atomic<unsigned long long> &fpmMapStateGenerationCounter()
+{
+    static std::atomic<unsigned long long> generation{ 0 };
+    return generation;
+}
+inline unsigned long long fpmMapStateGeneration() { return fpmMapStateGenerationCounter().load( std::memory_order_acquire ); }
+inline void fpmMapStateChanged() { fpmMapStateGenerationCounter().fetch_add( 1, std::memory_order_acq_rel ); }
 
 class FpmInstaller
 {
 public:
   static bool installFpm( QString fileName )
   {
+      fpmMapStateChanged();
       //Where to install it?
       QString newFileName = QCoreApplication::applicationDirPath().append( "/" ).append( QFileInfo(fileName).fileName() );
       //Remove existing script
@@ -32,6 +44,7 @@ public:
   }
   static void installFpm( QStringList *fileNameList )
   {
+      fpmMapStateChanged();
       for( int i = 0; i < fileNameList->count(); i++ )
       {
           QString fileName = fileNameList->at(i);

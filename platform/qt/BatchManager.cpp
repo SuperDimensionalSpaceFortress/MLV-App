@@ -1835,6 +1835,8 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     m_proofRun = ProofRun();
     m_proofRun.active = true;
     m_proofRun.settingUp = true;
+    /* r7 (adversary c918ce8b A3): both renders and the comparison must see this map state (verifyProofHeld) */
+    m_proofMapStateGeneration = m_mapStateGeneration ? m_mapStateGeneration() : 0;
 
     const BatchJob sourceJob = q->job;
     const qint64 framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
@@ -2208,11 +2210,16 @@ void BatchManager::cancelGpuVerification()
 /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): a focus pixel map decision opened in the
  * window while the verification was set up or ran its CPU reference. Its next render could run before the decision, or
  * with another map state than the run it is compared with, so the verification ends as a cancellation: nothing is
- * recorded and no earlier proof is revoked. */
-bool BatchManager::verifyProofHeld()
+ * recorded and no earlier proof is revoked. r7 (adversary c918ce8b A3): a decision that opened and closed inside one leg,
+ * a manual install or an update changed the maps without a hold at either launch; the map state recorded at the start is
+ * compared at both launches and, with decisionHolds false, before the comparison (an open decision there changed
+ * nothing the renders used). */
+bool BatchManager::verifyProofHeld( bool decisionHolds )
 {
-    if( !dispatchHeld() ) return false;
-    emit gpuProofStatus( tr( "GPU verification cancelled: a focus pixel map decision is open in the window" ) );
+    const bool mapsChanged = m_mapStateGeneration && m_mapStateGeneration() != m_proofMapStateGeneration;
+    if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;
+    emit gpuProofStatus( mapsChanged ? tr( "GPU verification cancelled: the focus pixel maps changed while it ran" )
+                                     : tr( "GPU verification cancelled: a focus pixel map decision is open in the window" ) );
     finishProof( false );
     return true;
 }
@@ -2416,6 +2423,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         finishProof( true );
         return;
     }
+    if( verifyProofHeld( false ) ) return;   /* r7 (adversary c918ce8b A3): the maps changed during the GPU run */
     compareProof();
 }
 

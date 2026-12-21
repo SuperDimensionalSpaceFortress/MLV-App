@@ -6,6 +6,7 @@
  */
 
 #include "FocusPixelMapManager.h"
+#include "FpmInstaller.h"   // r7: fpmMapStateChanged
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -58,6 +59,7 @@ void FocusPixelMapManager::cancel()
     ++m_generation;
     m_timeoutTimer.stop();
     const bool wasActive = m_operationInProgress;
+    if( wasActive && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file write is abandoned
     resetOperation();
     if( wasActive && manager )
     {
@@ -146,6 +148,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
 
 void FocusPixelMapManager::startDownloadUrl( const QUrl &url )
 {
+    if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file is about to be written
     if( m_downloadTimeoutMs > 0 )
     {
         m_timeoutTimer.start( m_downloadTimeoutMs );
@@ -221,6 +224,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         return;
     }
     m_timeoutTimer.stop();
+    if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file was written or abandoned
 
     if( !success )
     {

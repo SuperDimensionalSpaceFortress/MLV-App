@@ -91,6 +91,10 @@ public:
      * path, spelling or file identity has to match the window's clip, and no file is resolved while the queue schedules.
      * No hold set: every queued job is eligible, as before. */
     void setDispatchHold( std::function<bool()> hold ) { m_dispatchHold = std::move( hold ); }
+    /* r7 (adversary c918ce8b A3): the focus pixel map state the clips render with (fpmMapStateGeneration, which every map
+     * writer changes). A GPU verification records it at its start; a change at its CPU launch, its GPU launch or before
+     * its comparison cancels it (nothing recorded, the previous proof kept). No generation set: never changes. */
+    void setMapStateGeneration( std::function<unsigned long long()> generation ) { m_mapStateGeneration = std::move( generation ); }
     void resumeHeldDispatch() { schedule(); }
     bool dispatchHeld() const;
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
@@ -224,7 +228,7 @@ private:
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record, bool confirmedFailure = false );
-    bool verifyProofHeld();
+    bool verifyProofHeld( bool decisionHolds = true );
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
     ProofProbeConfig currentProbeConfig() const;
@@ -280,6 +284,8 @@ private:
     QString m_scratchParentForTest;
     std::function<void()> m_setupDoneHookForTest;
     std::function<bool()> m_dispatchHold;
+    std::function<unsigned long long()> m_mapStateGeneration;
+    unsigned long long m_proofMapStateGeneration = 0;   /* r7: the map state at the verification's start */
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;

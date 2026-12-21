@@ -1467,6 +1467,91 @@ TEST(GpuExportProof, AnOpenFpmDecisionHoldsGpuVerificationAtEntryAndAtEachLaunch
     ASSERT_TRUE(m.gpuExportAllowed());
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r7 (adversary c918ce8b A3): the hold is looked at only at the two launches, so a
+ * decision that opened, installed a map and closed inside one leg (or a manual install, or an update) went unseen and the
+ * two renders were compared under two map states. The window now gives the manager the map state (a generation every map
+ * writer changes); a change since the verification started cancels it at the CPU launch, at the GPU launch and before the
+ * comparison: no proof is recorded and the previous passing proof survives untouched. */
+TEST(GpuExportProof, R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePreviousProof)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });   // no decision is open at any checkpoint
+    unsigned long long generation = 7;
+    m.setMapStateGeneration([&]() { return generation; });
+
+    /* 0) A passing proof to keep. */
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+    QFile proofFile(m.gpuProofPath());
+    ASSERT_TRUE(proofFile.open(QIODevice::ReadOnly));
+    const QByteArray passingProof = proofFile.readAll();
+    proofFile.close();
+    ASSERT_FALSE(passingProof.isEmpty());
+
+    bool cpuStarted = false;
+    bool gpuStarted = false;
+    bool changedStatus = false;
+    QMetaObject::Connection status = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) {
+        if( s.endsWith(QStringLiteral(": CPU run")) ) cpuStarted = true;
+        if( s.endsWith(QStringLiteral(": GPU run")) ) gpuStarted = true;
+        if( s.contains(QStringLiteral("focus pixel map")) ) changedStatus = true;
+    });
+    auto proofKept = [&]() {
+        QFile kept(m.gpuProofPath());
+        if( !kept.open(QIODevice::ReadOnly) ) return false;
+        return kept.readAll() == passingProof && m.gpuExportAllowed();
+    };
+
+    /* 1) The maps change during the setup: the CPU run never starts. */
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ++generation;
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_FALSE(cpuStarted);
+    ASSERT_TRUE(changedStatus);
+    ASSERT_TRUE(proofKept());
+
+    /* 2) and 3) The maps change when the CPU run, then the GPU run, reports done: no later leg or comparison runs. */
+    for( const char *leg : { BatchManager::kProofCpuId, BatchManager::kProofGpuId } )
+    {
+        cpuStarted = gpuStarted = changedStatus = false;
+        QMetaObject::Connection legDone = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+            [&](const QString &id, const QJsonObject &ev) {
+                if( id == QLatin1String(leg) && ev.value(QStringLiteral("event")).toString() == QStringLiteral("done") )
+                    ++generation;
+            });
+        ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+        ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        QObject::disconnect(legDone);
+        ASSERT_TRUE(cpuStarted);
+        ASSERT_EQ(leg == BatchManager::kProofGpuId, gpuStarted);
+        ASSERT_TRUE(changedStatus);
+        ASSERT_TRUE(proofKept());
+    }
+
+    /* 4) Unchanged maps: the same job verifies again. */
+    cpuStarted = gpuStarted = changedStatus = false;
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(status);
+    ASSERT_TRUE(cpuStarted);
+    ASSERT_TRUE(gpuStarted);
+    ASSERT_FALSE(changedStatus);
+    ASSERT_TRUE(m.gpuExportAllowed());
+}
+
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
 {
     ScopedSettings settings;
