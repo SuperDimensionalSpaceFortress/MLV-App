@@ -11452,7 +11452,8 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
                 f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @('{psq(share)}')\n"
                 "[bool]$v\n"
             )
-            got = self.run_ps(script)
+            got = (self.run_ps(script).splitlines() or [""])[-1]
+            self.assertIn(got, ("True", "False"), f"{name}: the child did not answer a boolean: {got!r}")
             self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} -> certified={got}")
 
     def test_adv_a2_r1_pass1_letters_of_one_volume_and_links_composed_with_substitutions_are_judged_on_the_final_location(self) -> None:
@@ -11490,7 +11491,8 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
                 f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
                 "[bool]$v\n"
             )
-            got = self.run_ps(script)
+            got = (self.run_ps(script).splitlines() or [""])[-1]
+            self.assertIn(got, ("True", "False"), f"{name}: the child did not answer a boolean: {got!r}")
             self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
 
     def test_adv_a2_r1_pass2_a_volume_root_share_keeps_other_volumes_usable_and_the_link_budget_spans_substitutions(self) -> None:
