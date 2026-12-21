@@ -921,6 +921,7 @@ public static class MlvLedgerIo {
         ioCompleted = true;
         if (timeoutMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
         bool written = false;
+        int gate = 0; // 0 = pre-write, 1 = entered fs.Write, 2 = timed out before fs.Write
         object handleLock = new object();
         IntPtr workerHandle = IntPtr.Zero;
         using (var cts = new CancellationTokenSource(timeoutMs)) {
@@ -936,9 +937,11 @@ public static class MlvLedgerIo {
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     token.ThrowIfCancellationRequested();
                     using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) {
-                        token.ThrowIfCancellationRequested();
-                        written = true;
+                        if (Interlocked.CompareExchange(ref gate, 1, 0) != 0) {
+                            throw new OperationCanceledException(token);
+                        }
                         fs.Write(bytes, 0, bytes.Length);
+                        Volatile.Write(ref written, true);
                         fs.Flush(true);
                     }
                 } finally {
@@ -950,8 +953,10 @@ public static class MlvLedgerIo {
             try {
                 if (!task.Wait(timeoutMs)) {
                     cts.Cancel();
-                    lock (handleLock) {
-                        if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
+                    if (Interlocked.CompareExchange(ref gate, 2, 0) != 0) {
+                        lock (handleLock) {
+                            if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
+                        }
                     }
                     ioCompleted = task.IsCompleted;
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
