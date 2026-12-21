@@ -4959,11 +4959,9 @@ function Invoke-QueuedJob {
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
         # r2 pass 2 A2: the clock is read BEFORE the exit is looked at, so an exit first SEEN at or after the bound (say during the launched-marker
         # retries above) is a timeout, never a success: late completion cannot succeed. Each slice's WaitForExit wakes at the exit or at the bound,
-        # so a child that ends inside its bound is seen inside it.
+        # so a child that ends inside its bound is seen inside it. (-and short-circuits: once the bound is reached the exit is not looked at.)
         $deadlineHit = $false
-        while ($true) {
-            if ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) { $deadlineHit = $true; break }
-            if ($jobProcess.HasExited) { break }
+        while (-not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks)) -and -not $jobProcess.HasExited) {
             if (-not $launchedPersisted) {
                 $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker
                 if ($launchedPersisted) { Add-AgentLogLine "launched marker job=$jobId pid=$($jobProcess.Id) verified on retry" }

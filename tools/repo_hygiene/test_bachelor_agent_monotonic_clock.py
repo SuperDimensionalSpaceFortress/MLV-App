@@ -581,7 +581,7 @@ class StaticGuardTests(unittest.TestCase):
         self.assertRegex(qj, r"\$jobStartTicks = & \$\{function:Get-AgentMonotonicTicks\}\n\s*try \{\n\s*\$launch = Start-WindowlessRedirectedProcess")
         self.assertLess(qj.index("$jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), qj.index("$jobStartTicks = "))
         # r2 pass 2 A2: the clock is read before the exit is looked at, and an exit first seen at or after the bound is not a success
-        self.assertRegex(qj, r"while \(\$true\) \{\n\s*if \(\(& \$\{function:Get-AgentMonotonicTicks\}\) -ge \$deadlineTicks\) \{ \$deadlineHit = \$true; break \}\n\s*if \(\$jobProcess\.HasExited\) \{ break \}")
+        self.assertIn("while (-not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks)) -and -not $jobProcess.HasExited) {", qj)
         self.assertIn("elseif ($jobProcess.HasExited -and -not $deadlineHit) {", qj)
         ad = self.function("Invoke-AdoptStartedJob")
         # pass 2 A1: the wall sample first, then the monotonic start (the tick bound is never before the stored instant on stable clocks), and
