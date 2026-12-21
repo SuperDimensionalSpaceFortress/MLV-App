@@ -146,8 +146,29 @@ PY_PRIMITIVE = re.compile(r"\bos\.(?:remove|unlink|rename|replace)\(|\bshutil\.(
 # NO side file for a dual-venue leg (Invoke-VenueLeg.ps1 passes -ScriptPath/-JobId only). Everything below lives in the
 # venue AGENT SHARE's inbox/outbox (job scripts and claim metadata) or in the run's own output directory.
 ROUTE_DELETE_ALLOWED = {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A4, A5): the leg-set planner host loader takes the host's command copies back out of PowerShell's
+    # Function: drive (a session's function table, no file system); r12 lists them here (adversary e7b67917 A1: r11 added both without a row)
+    ("VenueLegSpecPreflight.psm1", "if ($null -ne $gSeen -and $null -ne $gSeen.Module -and $gSeen.Module -eq $gHostModule) { Microsoft.PowerShell.Management\\Remove-Item -LiteralPath ('Function:\\' + $gHostFn) -Force -ErrorAction Ignore } } } $HostModule"):
+        "Remove-VenueLegSetPlanHostRunnerCopies: removes, from the runner module's own scope, a FUNCTION the host loader copied there ('Function:\\' + one of the "
+        "planner's eight command names), only while it is still the removed host module's copy; the Function: provider names no file, so no owner footage.",
+    ("VenueLegSpecPreflight.psm1", "if ($null -ne $fnLeft -and $null -ne $fnLeft.Module -and $fnLeft.Module -eq $mod) { try { Remove-Item -LiteralPath ('Function:\\' + $fnName) -Force -ErrorAction Stop } catch { } }"):
+        "Import-VenueLegSetPlanHostWithin's rollback: removes a global FUNCTION a refused host publication defined ('Function:\\' + a command name), only while it is "
+        "still that host module's; the Function: provider names no file, so no owner footage.",
     ("DualVenueRunner.psm1", "Remove-Item -LiteralPath `$scratch -Force"):
         "the health-probe job text: removes the 4 MiB `dve-health-<guid>.bin` the probe itself wrote under the agent root one line earlier.",
+    ("DualVenueRunner.psm1", "[IO.File]::Move([string]$seam['vanishPath'], $vanishTo, $false)"):
+        "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the leg-set planner's OFFLINE test seam (a file gone mid-plan). It runs only when Get-DvLegSetPlan is handed "
+        "-TestSeam @{ vanishStep; vanishPath }, and every route that plans a set (Invoke-VenueChain.ps1, Invoke-VenueLeaseBatch.ps1, Invoke-VenueLeg.ps1) hands "
+        "-TestSeam $null explicitly, which outranks any $PSDefaultParameterValues entry (r2, test_legset_planner_r2_a9_...); the planner moves only a test fixture's file. "
+        "r7 (adversary 663fdb9b A7): a no-overwrite file rename to `<spec>.vanished`, which must not exist at all (never a move INTO a folder or junction).",
+    ("DualVenueRunner.psm1", "try { [IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true) }"):
+        "VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the same offline seam (a link flipped in between the walk and the read), reached only through -TestSeam "
+        "@{ linkStep; linkPath; linkTo }, which no route can bind (every route passes -TestSeam $null); it replaces only a test fixture's spec file. "
+        "r5 (adversary 55a889bf A7): the link is made first under a fresh name and moved over the file (was a delete, then the create), and both seams "
+        "refuse a folder target and any path through a link or junction below the planned set's tree.",
+    ("DualVenueRunner.psm1", "catch { try { [IO.File]::Delete($linkFresh) } catch { }; throw }"):
+        "VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A8): the same offline link seam removing ONLY the fresh `.<guid>.link` it made one line earlier, "
+        "when the replace of the fixture's spec by it failed; never a spec, never owner footage.",
     ("um-run.ps1", "Move-Item -LiteralPath $jobFile -Destination $retractedTmp -ErrorAction Stop"):
         "retraction: renames this submission's own job script (inbox\\<id>.job.ps1) aside, no -Force; a job script is never footage.",
     ("um-run.ps1", "Remove-Item -LiteralPath $retractedTmp -Force -ErrorAction Stop"):

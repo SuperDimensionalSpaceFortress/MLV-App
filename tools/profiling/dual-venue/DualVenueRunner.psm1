@@ -2977,14 +2977,610 @@ function Test-DvPathHasLinkBelow {
     point: a symlink or a junction)? A link's own leaf says nothing about the file it reads, so a twin-named target behind a neutral link name would pass a leaf check. Committed leg specs
     and legs/ are plain files and a plain directory.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root, [hashtable]$Gate = $null)
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
     $p = [IO.Path]::GetFullPath($Path)
     while ($p -and $p.Length -ge $rootFull.Length) {
+        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (adversary dde0f984 A2): under the leg-set planner's gate, no attribute read of the walk starts once the gate closed
+        if ($null -ne $Gate) { Assert-DvLegSetPlanGate -Gate $Gate -Step "the link walk at '$p'" -StepId 'spec-linkwalk' }
         if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
         $p = [IO.Path]::GetDirectoryName($p)
     }
     $false
+}
+
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the reserve the planner leaves before its caller's deadline (the chain's and the lease batch's spec reads leave the same 2 s:
+# VenueLegSpecPreflight.psm1 Get-VenueLegSpecReadBoundSec), so the caller's typed answer still lands before the deadline.
+$script:LegSetPlanReadReserveSec = 2.0
+
+function ConvertTo-DvLegSetPlanDeadline {
+    # the caller's deadline as a UTC DateTime, or $null (no deadline). A Local value is converted; an Unspecified one is read as UTC (the callers hand UTC values).
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc)
+    if ($null -eq $NotAfterUtc) { return $null }
+    $t = [datetime]$NotAfterUtc   # (PowerShell hands a Nullable[datetime] parameter over as the plain DateTime: no .Value)
+    if ($t.Kind -eq [DateTimeKind]::Local) { return $t.ToUniversalTime() }
+    [DateTime]::SpecifyKind($t, [DateTimeKind]::Utc)
+}
+
+function New-DvLegSetPlanGate {
+    <#
+    .SYNOPSIS
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r1 fix 1 (adversary dde0f984 A2, A3, A4, A7): the ONE gate every filesystem step of one leg-set plan passes. Fixed at entry: the
+    ABSOLUTE end is the caller's deadline less the 2 s reserve (a wall-clock instant, so no stale relative bound is ever handed on), and the cap is counted on a monotonic
+    stopwatch started here. Shared by reference between the caller (the waiter) and the planner's worker runspace.
+    #>
+    param([AllowNull()][Nullable[datetime]]$NotAfterUtc, [double]$CapSec, [string]$LegSetPath, [hashtable]$Seam, [Diagnostics.Stopwatch]$Clock = $null)
+    $na = ConvertTo-DvLegSetPlanDeadline $NotAfterUtc
+    # r1 fix 2 (adversary dfb7ac4f A5): the reserve is taken off in TICKS, clamped, so a deadline at the start of the calendar (0001-01-01) is an end already passed (1 tick), never an
+    # AddSeconds underflow that threw before any typed answer existed
+    $reserveTicks = [long]($script:LegSetPlanReadReserveSec * [TimeSpan]::TicksPerSecond)
+    $endTicks = $(if ($null -ne $na) { [long][Math]::Max(1L, $na.Ticks - $reserveTicks) } else { [long]0 })
+    # r1 fix 2 (adversary dfb7ac4f A6): the cap is never more than the documented 120 s and never rounded up (a fractional cap is floored, at least 1 ms)
+    $capMs = [long][Math]::Max(1.0, [Math]::Floor([Math]::Min(120.0, $CapSec) * 1000.0))
+    # r3 (adversary 57dd17e4 A4): the stopwatch starts FIRST and the wall clock is sampled after it, at stopwatch time >= e0, so the end's projection on the cap's clock
+    # (e0 + the room seen at the sample) is NEVER later than the true one: a pause between the two samples can only move the projection earlier (a tie names DEADLINE), and
+    # TIMEOUT is named only when the cap truly ran out first on the steady clock. (A wall clock stepped after entry is not observable on the steady clock: DISTINGUISHED.)
+    # r8 pass 1 (adversary 0d8c3676 A5): a RUNNING clock the caller hands in (its bounded host load's) is the cap's clock, counted from that clock's own start
+    # r9 (adversary 851a3c12 A7): the caller's clock is READ, never kept: a caller that stopped (or reset) its stopwatch after this gate adopted it froze the cap. The gate
+    # keeps its OWN stopwatch, started here, plus the caller clock's elapsed time at adoption (swOffsetMs; 0 with no caller clock), and the cap is counted on the sum. The
+    # offset is sampled as a bracket (own clock, caller clock, own clock), retaken while wider than 0.5 ms, at most 4 times, and taken against the bracket's FIRST read,
+    # so a pause inside it can only make the offset larger (the cap counted earlier), never smaller.
+    $gateClock = [Diagnostics.Stopwatch]::StartNew()
+    $capClockOffsetMs = 0.0
+    if ($null -ne $Clock -and $Clock.IsRunning) {
+        $capClockBestGapMs = [double]::PositiveInfinity
+        for ($capClockTry = 0; $capClockTry -lt 4 -and $capClockBestGapMs -gt 0.5; $capClockTry++) {
+            $capClockLoMs = $gateClock.Elapsed.TotalMilliseconds
+            $capClockSeenMs = $Clock.Elapsed.TotalMilliseconds
+            $capClockHiMs = $gateClock.Elapsed.TotalMilliseconds
+            if (($capClockHiMs - $capClockLoMs) -lt $capClockBestGapMs) { $capClockBestGapMs = $capClockHiMs - $capClockLoMs; $capClockOffsetMs = $capClockSeenMs - $capClockLoMs }
+        }
+    }
+    # r4 (adversary 55a889bf A3, the sample gap): the entry sample is a BRACKET (stopwatch, wall, stopwatch), retaken while it is wider than 0.5 ms, at most 4 times (a count,
+    # no sleep), and the tightest bracket is kept: a thread paused between the stopwatch read and the wall read (40 ms, say) no longer moves the end's projection by the pause.
+    # What is left is the kept bracket's width (recorded as entryGapMs), the resolution of the projection. (wallClock is an offline seam: a fake wall, $null in production.)
+    $entryWallSeam = $(if ($null -ne $Seam) { $Seam['wallClock'] } else { $null })
+    $entryBestGapMs = [double]::PositiveInfinity; $entryBestLoMs = [double]0; $entryBestWallTicks = [long]0
+    for ($entryTry = 0; $entryTry -lt 4 -and $entryBestGapMs -gt 0.5; $entryTry++) {
+        $entryLoMs = $gateClock.Elapsed.TotalMilliseconds + $capClockOffsetMs
+        $entryWallTicks = $(if ($null -ne $entryWallSeam) { [long]$entryWallSeam.Ticks } else { [DateTime]::UtcNow.Ticks })
+        $entryHiMs = $gateClock.Elapsed.TotalMilliseconds + $capClockOffsetMs
+        if (($entryHiMs - $entryLoMs) -lt $entryBestGapMs) { $entryBestGapMs = $entryHiMs - $entryLoMs; $entryBestLoMs = $entryLoMs; $entryBestWallTicks = $entryWallTicks }
+    }
+    [hashtable]::Synchronized(@{
+        # r4 (adversary 55a889bf A2): the close is ONE first-writer-wins latch that is WAIT-FREE for every observer: a ConcurrentStack, whose Push is one compare-exchange that
+        # publishes the closer's node in the same instruction (TaskCompletionSource.TrySetResult reserved first and published after, and a loser spun inside .NET until the
+        # winner published). The reason is the FIRST one pushed, the stack's bottom (Get-DvLegSetPlanGateReason); a later push never changes it.
+        closed = [System.Collections.Concurrent.ConcurrentStack[string]]::new()
+        step = 'the plan'; legSet = $LegSetPath; deadline = $na; endTicks = $endTicks
+        # (adversary dfb7ac4f A3: how far the end was at entry, on the same clock as the cap, so a gate seen closed on BOTH counts names the one that ran out first)
+        endMsAtEntry = $(if ($endTicks -gt 0) { $entryBestLoMs + [double](($endTicks - $entryBestWallTicks) / [TimeSpan]::TicksPerMillisecond) } else { [double]::PositiveInfinity })
+        entryGapMs = $entryBestGapMs; wallClock = $entryWallSeam
+        capSec = ($capMs / 1000.0); capMs = $capMs; sw = $gateClock; swOffsetMs = $capClockOffsetMs
+        # r9 (adversary 6bd99af6 A6): what the WORKER records goes into one-element arrays made here, written by element (no table lock), so the worker never takes the
+        # synchronized table's lock and no waiter write can ever wait on a worker suspended inside a setter. stepSlot[0] is the step the worker is starting ($null: the
+        # table's own step, which only the waiter writes), linkSlot[0] the link seam's once flag.
+        stepSlot = [string[]]::new(1); linkSlot = [bool[]]::new(1)
+        seam = $(if ($null -ne $Seam) { $Seam } else { @{} })
+    })
+}
+
+# (r3: the latch's locals carry names used nowhere else in this file: attr3_publish_write_scan.ps1 follows a variable's assignments file-wide BY NAME, so a shared name can
+# chain a computed member's receiver to a value it cannot clear, and the scan then enumerates no spliced body: SplicedBodyScanOnRealSourcesTests)
+function Get-DvLegSetPlanGateReason {
+    # r4 (adversary 55a889bf A2): the latched reason, '' while the gate is open: the FIRST reason pushed, the stack's bottom. Reads a snapshot of published nodes only, never waits
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $latchSeen = $Gate['closed'].ToArray()
+    if ($latchSeen.Length -gt 0) { return [string]$latchSeen[$latchSeen.Length - 1] }
+    ''
+}
+
+function Set-DvLegSetPlanGateClosed {
+    <#
+    .SYNOPSIS
+    r4 (adversary 55a889bf A2; was r3's task-completion latch, whose losing set call spun until a winner suspended between its reservation and its publication published):
+    pushes -Reason and returns the reason the gate holds, the FIRST one pushed, for every observer. A push is one compare-exchange that publishes the node it adds (a retry
+    happens only when ANOTHER push already succeeded, never while one is half done), so no closer or observer depends on another thread's progress, and nothing spins or locks.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Reason)
+    $Gate['closed'].Push($Reason)
+    Get-DvLegSetPlanGateReason -Gate $Gate
+}
+
+function Get-DvLegSetPlanGateWallTicks {
+    # r4: the wall clock a gate look reads: the offline seam's fake (wallClock, $null in production) or UtcNow
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $wallSeamClock = $Gate['wallClock']
+    if ($null -ne $wallSeamClock) { return [long]$wallSeamClock.Ticks }
+    [DateTime]::UtcNow.Ticks
+}
+
+function Get-DvLegSetPlanGateBothSeenWhy {
+    <#
+    .SYNOPSIS
+    r6 (adversary f4231a8c A4): a look saw BOTH ends passed: which ran out first? The entry sample says only that the end lies, on the cap's clock, inside the kept bracket
+    [endMsAtEntry, endMsAtEntry + entryGapMs] (the wall was read somewhere between the bracket's two stopwatch reads); judging on its low bound alone named DEADLINE for a cap
+    that truly ran out up to the bracket's width first. The answer is given only when the cap lies outside that interval (below it: TIMEOUT; at or above it: DEADLINE). When it
+    lies inside, the interval is narrowed by up to 4 fresh samples (stopwatch, wall, stopwatch: each bounds the end by the same rule; a count, no sleep), and judged again after
+    each. A sample that does not overlap the interval (a wall clock stepped since entry, which the steady clock cannot see: DISTINGUISHED since r3) narrows nothing and ends the
+    narrowing. A cap still inside the interval after that is a tie within the interval's width, which names DEADLINE (the r3 tie rule).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $bothSeenCapMs = [double]$Gate['capMs']
+    $bothSeenLoMs = [double]$Gate['endMsAtEntry']
+    $bothSeenHiMs = $bothSeenLoMs + [Math]::Max(0.0, [double]$Gate['entryGapMs'])
+    for ($bothSeenTry = 0; $bothSeenTry -le 4; $bothSeenTry++) {
+        if ($bothSeenCapMs -lt $bothSeenLoMs) { return 'TIMEOUT' }
+        if ($bothSeenCapMs -ge $bothSeenHiMs -or $bothSeenTry -eq 4) { return 'DEADLINE' }
+        $bothSeenBeforeMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+        $bothSeenWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+        $bothSeenAfterMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+        $bothSeenRoomMs = ([long]$Gate['endTicks'] - $bothSeenWallTicks) / [double][TimeSpan]::TicksPerMillisecond
+        if ($bothSeenBeforeMs + $bothSeenRoomMs -gt $bothSeenHiMs -or $bothSeenAfterMs + $bothSeenRoomMs -lt $bothSeenLoMs) { return 'DEADLINE' }
+        $bothSeenLoMs = [Math]::Max($bothSeenLoMs, $bothSeenBeforeMs + $bothSeenRoomMs)
+        $bothSeenHiMs = [Math]::Min($bothSeenHiMs, $bothSeenAfterMs + $bothSeenRoomMs)
+    }
+    'DEADLINE'
+}
+
+function Get-DvLegSetPlanGateLook {
+    <#
+    .SYNOPSIS
+    r4 (adversary 55a889bf A3, the split snapshot): ONE look at both clocks, judged together: why (DEADLINE | TIMEOUT | '' while both ends are ahead) and leftMs (the room left
+    before the nearer end, never below 0; 0 exactly when why is set). The wall is read FIRST, then the stopwatch; when the stopwatch saw the cap and that first wall read was
+    short of the end, the wall is read AGAIN, after the stopwatch: an end that passed between the two reads is then seen, and the both-seen rule (the entry projection) names
+    the one that ran out first. A wall read short of the end AFTER the stopwatch saw the cap proves the cap ran out first (TIMEOUT); a wall read past the end BEFORE a
+    stopwatch read short of the cap proves the end ran out first (DEADLINE). Judges only; latches nothing (Test-DvLegSetPlanGate and Get-DvLegSetPlanGateLeftMs latch).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $lookEndTicks = [long]$Gate['endTicks']
+    $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+    # (r2 fix 2, adversary 111b87c7 A5: the elapsed time keeps its fraction; ElapsedMilliseconds truncated 999.75 ms to 999 and granted 1 ms with 0.25 ms left)
+    $lookSteadyMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+    $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+    # r5 (adversary f4231a8c A3): the wall is read AGAIN after the stopwatch whenever the first wall read was short of the end, not only when the cap was seen: a thread
+    # paused between the first wall read (7999 ms of an 8000 ms end) and the stopwatch read (10010 ms) judged the gate open on the stale wall read. The wall read that
+    # decides is now the LAST read of the look.
+    # r5 fix 3 (adversary cd134686 A2): and the stopwatch is read AGAIN after that wall read, so the look's last read is the stopwatch and a pause before the wall re-read
+    # (stopwatch 990 ms, a 20 ms pause, the wall still short of the end) cannot hide a cap that ran out: the cap is judged on the LAST stopwatch read. The wall read is then
+    # at most lookWallGapMs old (the time between the two stopwatch reads around it), so the end counts as seen when the room the wall showed is within that gap, and the
+    # room granted is the wall's room less that gap: neither end is ever judged on a read older than the look's last one.
+    # r6 (adversary 83e30456 A2): a pause BEFORE the wall re-read (stopwatch 100 ms, a 400 ms pause, the wall re-read at 500 ms with 300 ms of room, the stopwatch at 501 ms)
+    # made the bracket 401 ms wide, and the end counted as seen with 299 ms of room left. The (wall, stopwatch) pair is now RETAKEN while its bracket is wider than 0.5 ms
+    # (no sleep): each retake's bracket starts at the previous stopwatch read, and the last pair decides both ends.
+    # r7 (adversary 663fdb9b A3, A4): the retakes are no longer COUNTED. Four wide pairs in a row ended the retakes with the last pair still wide, and its 350 ms bracket
+    # counted the end as seen with 50 ms of wall room left (A3); and a retake overwrote a pair whose wall read was AT the end with one read after the wall stepped back,
+    # so the look answered open (A4). A pair is now retaken while its bracket is wider than 0.5 ms and the stopwatch has not seen the cap, and a pair whose wall read is at
+    # or past the end ENDS the retakes: an end actually read stays seen. Bounded by the cap, never by a count or a sleep: each wide pair is one the stopwatch saw take more
+    # than 0.5 ms, so the retakes end once the cap is seen at the latest. A pair still wide when the cap was seen counts the end by its width only when both ends are then
+    # judged together (the both-seen rule), so no wide pair ever closes the gate on the end alone.
+    $lookWallGapMs = 0.0
+    if ($lookEndTicks -gt 0 -and $lookWallTicks -lt $lookEndTicks) {
+        do {
+            $lookWallTicks = Get-DvLegSetPlanGateWallTicks -Gate $Gate
+            $lookSteadyLastMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+            $lookWallGapMs = [Math]::Max(0.0, $lookSteadyLastMs - $lookSteadyMs)
+            $lookSteadyMs = $lookSteadyLastMs
+            $lookCapSeen = ($lookSteadyMs -ge [double]$Gate['capMs'])
+            if ($lookWallTicks -ge $lookEndTicks) { break }
+        } while ($lookWallGapMs -gt 0.5 -and -not $lookCapSeen)
+    }
+    $lookEndSeen = ($lookEndTicks -gt 0 -and ($lookWallTicks -ge $lookEndTicks -or (($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond) -le $lookWallGapMs))
+    # r1 fix 2 (adversary dfb7ac4f A3): both seen at one look (a wait slice crossed both) -> the one that ran out FIRST, by the entry-time projection on the monotonic clock
+    # r6 (adversary f4231a8c A4): judged on BOTH bounds of the kept entry bracket, narrowed by fresh samples when the cap lies inside it (Get-DvLegSetPlanGateBothSeenWhy)
+    $lookWhy = $(if ($lookEndSeen -and $lookCapSeen) { Get-DvLegSetPlanGateBothSeenWhy -Gate $Gate }
+        elseif ($lookEndSeen) { 'DEADLINE' } elseif ($lookCapSeen) { 'TIMEOUT' } else { '' })
+    $lookLeftMs = [double]$Gate['capMs'] - $lookSteadyMs
+    if ($lookEndTicks -gt 0) { $lookLeftMs = [Math]::Min($lookLeftMs, ($lookEndTicks - $lookWallTicks) / [double][TimeSpan]::TicksPerMillisecond - $lookWallGapMs) }
+    # (r7 fix 2, adversary 5034ba9b A3: atMs is the look's LAST stopwatch read, the instant leftMs is measured from, so a due time is atMs + leftMs on the gate's own clock)
+    [pscustomobject]@{ why = $lookWhy; leftMs = $(if ($lookWhy) { 0.0 } else { [Math]::Max(0.0, $lookLeftMs) }); atMs = $lookSteadyMs }
+}
+
+function Get-DvLegSetPlanGateLeftMs {
+    # what is left before the gate's nearer end (the cap on the monotonic clock, the absolute end on the wall clock), in ms, never below 0.
+    # r4 (adversary 55a889bf A4): a look that sees an end passed LATCHES it, as Test-DvLegSetPlanGate does, so a wall clock stepped back after it cannot reopen the gate; a
+    # latched gate has no room left
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    if (Get-DvLegSetPlanGateReason -Gate $Gate) { return 0.0 }
+    $leftLook = Get-DvLegSetPlanGateLook -Gate $Gate
+    if ($leftLook.why) { [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $leftLook.why); return 0.0 }
+    # r5 (adversary f4231a8c A5): another observer may have latched the gate WHILE this look ran (this thread paused after its empty latch read, the worker latched DEADLINE,
+    # the wall clock stepped back): the latch is read again after the look, and a latched gate grants no room
+    if (Get-DvLegSetPlanGateReason -Gate $Gate) { return 0.0 }
+    $leftLook.leftMs
+}
+
+function Test-DvLegSetPlanGate {
+    <#
+    .SYNOPSIS
+    '' while the gate is open, else why it closed: DEADLINE (the absolute end was seen reached) or TIMEOUT (the monotonic cap ran out first). STICKY (adversary dde0f984 A7):
+    the reason is the one observed when the gate closed, so a wall clock stepped back afterwards can neither reopen it nor turn a deadline into a cap timeout.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    # r3 (adversary 57dd17e4 A2, A3; was r2 fix 2's TryEnter(10 ms), which could wait 10 ms with 0.25 ms left, and whose unlocked fallback could publish a reason the lock
+    # holder then overwrote): no lock at all. A latched reason is returned as it is; else the clocks are judged and the FIRST closer's reason is the one every observer gets.
+    $latchedReason = Get-DvLegSetPlanGateReason -Gate $Gate
+    if ($latchedReason) { return $latchedReason }
+    $why = Get-DvLegSetPlanGateClosedReason -Gate $Gate
+    # r5 (adversary f4231a8c A5): a look that saw both ends ahead is not the answer when another observer latched the gate while it ran: the latch is read again
+    if (-not $why) { return [string](Get-DvLegSetPlanGateReason -Gate $Gate) }
+    Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $why
+}
+
+function Get-DvLegSetPlanGateClosedReason {
+    # '' while both ends are ahead, else the one that ran out: DEADLINE (the absolute end seen reached) or TIMEOUT (the monotonic cap). Judges only; latches nothing.
+    # (r4, adversary 55a889bf A3: one look of both clocks, Get-DvLegSetPlanGateLook)
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    [string](Get-DvLegSetPlanGateLook -Gate $Gate).why
+}
+
+function Close-DvLegSetPlanGate {
+    # the waiter gave up (or the plan ended): close the gate with the reason it saw, so the worker starts no further step. r3 (adversary 57dd17e4 A2, A3): the latch takes no
+    # lock, and a reason latched first stays the reason
+    param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Reason)
+    # (a [void] cast, never `$null = ...`: attr3_publish_write_scan.ps1 reads `$null = <x -Reason $Reason>` as an assignment to a variable named null, and other `$null`
+    # readers then chain through $Reason to a module value it cannot clear, so the splice scan of this file enumerated nothing)
+    [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $Reason)
+}
+
+function Format-DvLegSetPlanLine {
+    # r5 (adversary 55a889bf A11): a typed planner line is ONE line: every control character and line or paragraph separator in it (an LF in a caller's path, a CR, a NEL, U+2028)
+    # becomes one space, so no text interpolated into it (a path, a step naming a path, an error message) can split it
+    # (the parameter's name is used nowhere else in this file: attr3_publish_write_scan.ps1 follows a variable's assignments file-wide by name)
+    param([AllowNull()][AllowEmptyString()][string]$PlanLineText)
+    [string]$PlanLineText -replace '[\p{Cc}\p{Zl}\p{Zp}]+', ' '
+}
+
+function Get-DvLegSetPlanGateStep {
+    # r9 (adversary 6bd99af6 A6): the step a gate's line names: the worker's latest (its lock-free slot) once it recorded one, else the table's own step (the waiter's)
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $stepSeenSlot = $Gate['stepSlot']
+    if ($null -ne $stepSeenSlot -and $null -ne $stepSeenSlot[0]) { return [string]$stepSeenSlot[0] }
+    [string]$Gate['step']
+}
+
+function Get-DvLegSetPlanGateRefusal {
+    # the ONE typed line of a closed gate: DVE_LEGSET_READ_DEADLINE (the caller's deadline path) or DVE_LEGSET_READ_TIMEOUT (the cap, with the deadline still further off)
+    # (r5, adversary 55a889bf A11: one line whatever the path or the step holds: Format-DvLegSetPlanLine)
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    if ((Get-DvLegSetPlanGateReason -Gate $Gate) -ceq 'TIMEOUT') { return (Format-DvLegSetPlanLine "DVE_LEGSET_READ_TIMEOUT the leg set '$($Gate['legSet'])' could not be planned within $($Gate['capSec']) s ($(Get-DvLegSetPlanGateStep -Gate $Gate) did not answer in time)") }
+    Format-DvLegSetPlanLine "DVE_LEGSET_READ_DEADLINE the leg set '$($Gate['legSet'])' was not planned before its deadline $(([datetime]$Gate['deadline']).ToString('o')) less $($script:LegSetPlanReadReserveSec) s ($(Get-DvLegSetPlanGateStep -Gate $Gate) was not started or not answered in time)"
+}
+
+function Assert-DvLegSetPlanGate {
+    <#
+    .SYNOPSIS
+    Called by the worker BEFORE every filesystem step of a leg-set plan (a path check, a resolve, a link-walk attribute read, a read, a module load): throws the gate's typed line
+    when it is closed, so no step starts after the end. Records the step, so an error names it. -StepId keys the offline seams (TestSeam): <kind>DelayMs makes the step take
+    that much longer (a stalled share), after which the gate is asked again; vanishStep/vanishPath moves a file aside just before the named step (a file gone mid-plan).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Step, [Parameter(Mandatory)][string]$StepId)
+    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    # (adversary dfb7ac4f A2, DISTINGUISHED: the step this admits may physically start just after the gate closes, if this thread is suspended between the check and the
+    # call; every step is read-only, and the CALLER's contract is held by the waiter, which never waits past either end and never takes an answer after one)
+    # (r9, adversary 6bd99af6 A6: written by ELEMENT into the slot the gate made, never through the synchronized table's setter, which takes its lock)
+    $Gate['stepSlot'][0] = $Step
+    $seam = $Gate['seam']
+    $delay = [int]$(if ($StepId -like '*-read') { $seam['readDelayMs'] } elseif (-not $seam['metadataDelayStep'] -or [string]$seam['metadataDelayStep'] -ceq $StepId) { $seam['metadataDelayMs'] } else { 0 })
+    if ($delay -gt 0) {
+        Start-Sleep -Milliseconds $delay
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    }
+    # r2 fix 2 (adversary 111b87c7 A11): a mutation seam acts only on a file of the planned set's own tree (the folder above legsets/), and a link flip needs a target, checked
+    # BEFORE anything is moved or deleted
+    foreach ($pair in @(@('vanishStep', 'vanishPath'), @('linkStep', 'linkPath'))) {
+        if (-not ($seam[$pair[0]] -and [string]$seam[$pair[0]] -ceq $StepId)) { continue }
+        $tree = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$Gate['legSet']))).TrimEnd('\') + '\'
+        $target = [string]$seam[$pair[1]]
+        if ([string]::IsNullOrWhiteSpace($target) -or -not [IO.Path]::GetFullPath($target).StartsWith($tree, [StringComparison]::OrdinalIgnoreCase)) {
+            throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) is not a file of the planned set's tree '$tree'")
+        }
+        # r5 (adversary 55a889bf A7, 57dd17e4 A10): the prefix is lexical, so the PHYSICAL path is checked too: no folder from the tree down to the target's parent may be a link
+        # or junction (one leads out of the tree), and the target is a file, never a folder (moving legs\ aside is no file vanishing)
+        $seamFull = [IO.Path]::GetFullPath($target)
+        if ([IO.Directory]::Exists($seamFull)) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) is a folder, not a file of the planned set's tree '$tree'") }
+        for ($seamDir = [IO.Path]::GetDirectoryName($seamFull); $null -ne $seamDir -and $seamDir.Length -gt $tree.TrimEnd('\').Length; $seamDir = [IO.Path]::GetDirectoryName($seamDir)) {
+            if ([IO.Directory]::Exists($seamDir) -and ([IO.File]::GetAttributes($seamDir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam $($pair[1]) passes through the link or junction '$seamDir', which may lead out of the planned set's tree '$tree'")
+            }
+        }
+        if ($pair[0] -ceq 'linkStep' -and [string]::IsNullOrWhiteSpace([string]$seam['linkTo'])) { throw 'DVE_LEGSET_USAGE the offline seam linkTo names no link target' }
+        # (r2 fix 3, adversary 57dd17e4 A11: the link target must be a path at all, a NUL say is none, checked before the spec is deleted)
+        if ($pair[0] -ceq 'linkStep') { try { $null = [IO.Path]::GetFullPath([string]$seam['linkTo']) } catch { throw 'DVE_LEGSET_USAGE the offline seam linkTo is not a path' } }
+    }
+    if ($seam['vanishStep'] -and [string]$seam['vanishStep'] -ceq $StepId -and (Test-Path -LiteralPath ([string]$seam['vanishPath']))) {
+        # r7 (adversary 663fdb9b A7): the DESTINATION is checked too: `<spec>.vanished` must not exist at all (a file, a folder, or a link or junction, which may lead out
+        # of the tree: Move-Item moved the file INTO such a folder). The move is a plain file rename that never overwrites and never moves into a folder.
+        $vanishTo = [string]$seam['vanishPath'] + '.vanished'
+        if ([IO.FileInfo]::new($vanishTo).Exists -or [IO.DirectoryInfo]::new($vanishTo).Exists) {
+            throw (Format-DvLegSetPlanLine "DVE_LEGSET_USAGE the offline seam vanishPath's destination '$vanishTo' already exists (a file, folder or link); the seam moves a file aside only to a free name")
+        }
+        [IO.File]::Move([string]$seam['vanishPath'], $vanishTo, $false)
+    }
+    # (linkStep/linkPath/linkTo: once, just before the named step, linkPath becomes a symbolic link to linkTo: a link flipped in between the walk and the read. The planner runs
+    # in its own worker runspace, so a test can no longer replace a module function in the caller's copy of the module to make that interleaving exact.)
+    if ($seam['linkStep'] -and [string]$seam['linkStep'] -ceq $StepId -and -not $Gate['linkSlot'][0]) {
+        $Gate['linkSlot'][0] = $true
+        # r5 (adversary 55a889bf A7): the link is made FIRST under a fresh name beside linkPath and then moved over it (MoveFileEx, replace), so a host that may not create a
+        # symbolic link fails before linkPath is touched: the fixture is never left deleted
+        $linkFresh = [string]$seam['linkPath'] + '.' + [guid]::NewGuid().ToString('N') + '.link'
+        $null = [IO.File]::CreateSymbolicLink($linkFresh, [string]$seam['linkTo'])
+        # r7 (adversary 663fdb9b A8): a replace that fails (a holder without delete sharing) removes the fresh link it made, so no failed flip leaves a sibling behind
+        try { [IO.File]::Move($linkFresh, [string]$seam['linkPath'], $true) }
+        catch { try { [IO.File]::Delete($linkFresh) } catch { }; throw }
+    }
+}
+
+function ConvertFrom-DvLegSetPlanBytes {
+    # decoded BOM-detected, as File.ReadAllText does (UTF-8 when there is no mark)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][byte[]]$Bytes)
+    $rdr = [IO.StreamReader]::new([IO.MemoryStream]::new($Bytes), [Text.Encoding]::UTF8, $true)
+    try { $rdr.ReadToEnd() } finally { $rdr.Dispose() }
+}
+
+function ConvertTo-DvLegSetPlanError {
+    <#
+    .SYNOPSIS
+    adversary dde0f984 A5: the ONE typed line for an error inside the planner worker. A DVE_LEGSET_* line is kept; a file system failure anywhere (a read, a path check, a resolve, a
+    link-walk attribute read: a sharing violation, a file renamed away mid-plan, a denied folder) is DVE_LEGSET_UNREADABLE naming the step; anything else (a JSON parse) is kept.
+    #>
+    param([Parameter(Mandatory)]$ErrorRecord, [Parameter(Mandatory)][hashtable]$Gate)
+    $msg = [string]$ErrorRecord.Exception.Message
+    if ($msg -cmatch '^DVE_LEGSET_') { return (Format-DvLegSetPlanLine $msg) }   # (r5, adversary 55a889bf A11: one line)
+    $io = $false
+    for ($e = $ErrorRecord.Exception; $null -ne $e; $e = $e.InnerException) {
+        if ($e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e -is [Management.Automation.ItemNotFoundException]) { $io = $true; break }
+    }
+    if (-not $io -and $ErrorRecord.CategoryInfo -and [string]$ErrorRecord.CategoryInfo.Category -in @('ObjectNotFound', 'ReadError', 'PermissionDenied', 'ResourceUnavailable')) { $io = $true }
+    if ($io) { return (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: $(Get-DvLegSetPlanGateStep -Gate $Gate) failed ($($msg -replace '\s+', ' '))") }
+    $msg
+}
+
+function Invoke-DvLegSetPlanWorker {
+    # the worker runspace's entry: the plan, or its one typed error line (never a raw exception across the runspace boundary)
+    param([string]$LegSetPath, [int]$Repeats, [string]$Backend, [hashtable]$Gate)
+    try { [pscustomobject]@{ plan = (Get-DvLegSetPlanCore -LegSetPath $LegSetPath -Repeats $Repeats -Backend $Backend -Gate $Gate); error = $null } }
+    catch { [pscustomobject]@{ plan = $null; error = (ConvertTo-DvLegSetPlanError -ErrorRecord $_ -Gate $Gate) } }
+}
+
+# The worker: a FRESH runspace (no profile, no caller function can stand in for a planner command: adversary dde0f984 A6) imports this module by its own path and plans there.
+# r1 fix 2 (adversary dfb7ac4f A7): that path is fixed HERE, at module load, from the module's own file, never joined at call time through a command a caller could replace
+$script:LegSetPlanModuleFile = [string]$PSCommandPath
+# r2: the worker's runspace HOST (its script, the runspace, the abandonment count) is DvLegSetPlanHost.psm1, kept out of this splice source (attr3_publish_write_scan.ps1 cannot
+# prove a spliced body's binding in a file that names an engine type or a session root).
+# r3 (adversary 57dd17e4 A1): it is NO LONGER loaded at this module's load (that opened a new file on every importer, the chain's preflight import included, before any
+# deadline was parsed or any gate existed). Get-DvLegSetPlan loads it on first use, AFTER its gate was asked (Import-DvLegSetPlanHost), so an expired caller never opens it and a
+# held or vanished host file is the typed DVE_LEGSET_UNREADABLE. The worker runspace never plans through Get-DvLegSetPlan, so it never loads it.
+# r7 (adversary 663fdb9b A1): and this module never OPENS it either: the planner caller loads it beside this module, and Get-DvLegSetPlan attaches the loaded module.
+$script:LegSetPlanHostLoaded = $false
+
+function Import-DvLegSetPlanHost {
+    <#
+    .SYNOPSIS
+    r3 (adversary 57dd17e4 A1): makes the planner's runspace host usable in this module, once, as a gated step: the gate is asked before and again after.
+    r7 (adversary 663fdb9b A1 = 83e30456 A1 = f4231a8c A1 = cd134686 A1, blocker): NO host file is opened here. r4-r6 read the host on a thread-pool task under the gate
+    and then Import-Module opened it AGAIN, synchronously and unbounded, so a share that answered the first read and stalled the next held the caller past its gate; and
+    the read task itself could start (663fdb9b A2) or read on (83e30456 A4) after the end. Every in-memory load route is unprovable in this splice source
+    (attr3_publish_write_scan.ps1), so the host is loaded by the PLANNER CALLER beside this module, before any gate exists (the leg, chain and lease-batch wrappers load
+    it after their own import of this module, from the same folder; no other importer opens it: 57dd17e4 A1). r8 (adversary 40cfccfe A1): each loads it through ONE
+    bounded read under its deadline and this planner's cap (VenueLegSpecPreflight.psm1's Import-VenueLegSetPlanHostWithin) and hands the cap left on. Under the gate,
+    this only CHECKS that loaded host, without touching its file: its commands in the session's function table, and its own path (r7 fix 4: no module-table command
+    here, see below). Only the host loaded from THIS module's own folder is used; a caller that did not load it (or loaded another copy) gets the typed
+    DVE_LEGSET_UNREADABLE naming the host, after the gate's own answer.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    # (r8 pass 1, adversary 0d8c3676 A7: no cached first attach; every plan checks the path and exports of the host it is about to call, since another host module of
+    # that name can be loaded between two plans)
+    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+    $Gate['step'] = 'the attach of the planner host module'
+    # (joined by the cmdlet's module-qualified name, so a caller's Join-Path function never moves it: r2 fix 3, adversary 57dd17e4 A7; a string join, no file access)
+    $hostWantPath = [string](Microsoft.PowerShell.Management\Join-Path $PSScriptRoot 'DvLegSetPlanHost.psm1')
+    # r7 fix 4 (the splice scan, SplicedBodyScanOnRealSourcesTests on b59197700): this splice source names NO module-table command (Get-Module) and no module object
+    # (Import-Module -ModuleInfo): attr3_publish_write_scan.ps1 reads either as a session carrier, after which every computed member name in the file is unprovable. The
+    # caller's import already put the host's commands in the session (a script's Import-Module imports into the global scope, which this module's commands resolve
+    # through). So the planner only asks the host itself: Get-DvLegSetPlanHostPath answers the host's own file and the commands it exports (the host may name the
+    # session; this file may not, and a Function: drive path is read as a possible shadow too). r7 fix 3 (adversary 40cfccfe A3): every host command the planner calls
+    # must be exported, or the answer is typed here. The host must also be the one from THIS module's folder, compared as a string.
+    # (r8 pass 2, adversary 6bd99af6 A7: every host command is called MODULE-QUALIFIED, DvLegSetPlanHost\..., so the commands checked here are the ones the plan calls:
+    # a global function of the same name, defined after the import, never stands in for one)
+    # r9 (adversary 851a3c12 A6): a module-qualified call to a host module that is NOT loaded makes PowerShell discover and IMPORT one of that name from PSModulePath
+    # (even with module auto-loading off), a file open this gate cannot bound. So the host is called only once its command is seen ALREADY IMPORTED in the session
+    # (Test-DvLegSetPlanHostImported: a listing of imported commands, no discovery); else it is not loaded, the typed refusal below.
+    $hostSeen = $(if (Test-DvLegSetPlanHostImported) { try { DvLegSetPlanHost\Get-DvLegSetPlanHostPath } catch { $null } } else { $null })
+    if ($null -eq $hostSeen) {
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' is not loaded (a planner caller loads it beside DualVenueRunner.psm1, before any gate)")
+    }
+    $hostMissing = @(@('Resolve-DvLegSetPlanHostPath', 'New-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostWorkerState', 'Start-DvLegSetPlanHostWorker', 'Stop-DvLegSetPlanHostWorker',
+            'Complete-DvLegSetPlanHostWorker', 'Get-DvLegSetPlanHostAbandonedCount') | Where-Object { @($hostSeen.exports) -notcontains $_ })
+    if ($hostMissing.Count -gt 0) {
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the planner host module '$hostWantPath' does not export $($hostMissing -join ', ')")
+    }
+    $hostSeenPath = [string]$hostSeen.path
+    if (-not [string]::Equals($hostSeenPath, $hostWantPath, [StringComparison]::OrdinalIgnoreCase)) {
+        if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$($Gate['legSet'])' could not be planned: the loaded planner host module '$hostSeenPath' is not this runner's '$hostWantPath'")
+    }
+    $script:LegSetPlanHostLoaded = $true
+    if (Test-DvLegSetPlanGate -Gate $Gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $Gate) }
+}
+
+# r2 (adversary 034e4899 A12): every offline seam that holds or delays is a whole number of ms in [0, 600000], checked before any step (an unchecked [int] cast threw raw)
+$script:LegSetPlanSeamMsKeys = @('holdBeforeStartMs', 'holdAnswerMs', 'readDelayMs', 'metadataDelayMs', 'holdSliceMs')   # (r7: r4's hostLoadDelayMs is gone with the host read it held; holdSliceMs, adversary 5034ba9b A3)
+$script:LegSetPlanLegTypeReaderLoaded = $false   # (set once the worker has loaded the strict leg-type reader: r2, adversary dc761279 A5)
+
+function Get-DvLegSetPlanWaitSliceMs {
+    # r2 (adversary dc761279 A6): one wait slice of the waiter, in whole ms: at most 50 and never more than the room left (floored, so 0.25 ms or no room left is a 0 ms look)
+    param([Parameter(Mandatory)][double]$LeftMs)
+    if (-not ($LeftMs -gt 0)) { return 0 }
+    [int][Math]::Floor([Math]::Min(50.0, $LeftMs))
+}
+
+function New-DvLegSetPlanGateWake {
+    <#
+    .SYNOPSIS
+    r7 (adversary 663fdb9b A5): arms the gate's END WAKE: a cancellation source whose timer fires when the room the gate has left now (Get-DvLegSetPlanGateLeftMs, rounded
+    up to a whole ms) has run out, i.e. at the gate's nearer end. Every wait slice of the waiter also waits on it (Wait-DvLegSetPlanGateSlice), so a waiter descheduled
+    between computing a slice and entering its wait (a 50 ms slice computed at 940 ms of a 1 s cap, entered at 999 ms) is woken at the end, not up to a whole slice after it.
+    The wake is a hint: the gate's own look stays the only answer (a wall clock stepped back can make it fire early; the slice that sees it fired with the gate still open
+    arms a new one, so no waiter spins on a fired wake). The source it replaces is disposed.
+    #>
+    # r7 fix 2 (adversary 5034ba9b A3): the wake is due at the LOOK's own instant plus the room it saw (atMs + leftMs, on the gate's stopwatch), never at the arming: a room
+    # sampled at t=100 (900 ms) and handed to the timer at t=700 was due at t=1600. The timer gets the due time less a stopwatch read taken right before arming, and the
+    # arming is retaken while the two reads around it are more than 0.5 ms apart (a pause there), up to the due time. A gate the look saw closed (latched here, as
+    # Get-DvLegSetPlanGateLeftMs does) or already latched is due now: cancelled at once. It is re-armed at the start of every slice (Wait-DvLegSetPlanGateSlice), so a
+    # wall clock stepped forward since the last look moves the due time too; a fired wake is replaced, an unfired one rescheduled.
+    param([Parameter(Mandatory)][hashtable]$Gate)
+    $wakeArmed = $Gate['wake']
+    if ($null -eq $wakeArmed -or $wakeArmed.IsCancellationRequested) {
+        $wakeBefore = $wakeArmed
+        $wakeArmed = [Threading.CancellationTokenSource]::new()
+        $Gate['wake'] = $wakeArmed
+        if ($null -ne $wakeBefore) { $wakeBefore.Dispose() }
+    }
+    # (r7 fix 3, adversary 40cfccfe A2: the room left from the arming on is recorded as wakeLeftMs, and the slice is taken from it, never from a second look: a wall clock
+    # stepped forward between two looks left a short slice on a wake still due at the old end. 0 when the gate is closed or the due time was reached.)
+    $Gate['wakeLeftMs'] = 0.0
+    $wakeLook = Get-DvLegSetPlanGateLook -Gate $Gate
+    if ($wakeLook.why) { [void](Set-DvLegSetPlanGateClosed -Gate $Gate -Reason $wakeLook.why) }
+    if (Get-DvLegSetPlanGateReason -Gate $Gate) { $wakeArmed.Cancel(); return }
+    $wakeDueMs = [double]$wakeLook.atMs + [double]$wakeLook.leftMs
+    do {
+        $wakeFromMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+        if ($wakeFromMs -ge $wakeDueMs) { $wakeArmed.Cancel(); return }
+        $wakeArmed.CancelAfter([int][Math]::Min([double][int]::MaxValue, [Math]::Ceiling($wakeDueMs - $wakeFromMs)))
+        $wakeToMs = ([double]$Gate['sw'].Elapsed.TotalMilliseconds + [double]$Gate['swOffsetMs'])
+    } while ($wakeToMs - $wakeFromMs -gt 0.5)
+    $Gate['wakeLeftMs'] = [Math]::Max(0.0, $wakeDueMs - $wakeToMs)
+}
+
+function Wait-DvLegSetPlanGateSlice {
+    <#
+    .SYNOPSIS
+    r7 (adversary 663fdb9b A5): ONE wait slice of the waiter: at most -SliceMaxMs and never more than the room left (Get-DvLegSetPlanWaitSliceMs), on -SliceWaitHandle (the
+    worker's answer; none for the open poll) AND the gate's end wake, whichever comes first. The slice is computed before the wait is entered, so a pause in between could
+    carry a plain relative wait up to one slice past the end; the end wake, already fired or firing at the end, ends that wait there. A wake that fired while the gate is
+    still open (an early hint) is re-armed for the room left now. (The parameter names are used nowhere else in this file.)
+    #>
+    param([Parameter(Mandatory)][hashtable]$Gate, [AllowNull()][Threading.WaitHandle]$SliceWaitHandle, [ValidateRange(0, 50)][int]$SliceMaxMs = 50)
+    # (r7 fix 2, adversary 5034ba9b A3: the wake is re-armed for THIS slice from a fresh look's due time, before the slice is computed)
+    New-DvLegSetPlanGateWake -Gate $Gate
+    # (r7 fix 3, adversary 40cfccfe A2: the slice is taken from the room the wake's own look saw, so the slice and its wake come from ONE look)
+    $sliceMs = [Math]::Min($SliceMaxMs, (Get-DvLegSetPlanWaitSliceMs -LeftMs ([double]$Gate['wakeLeftMs'])))
+    $sliceHandles = [Collections.Generic.List[Threading.WaitHandle]]::new()
+    if ($null -ne $SliceWaitHandle) { $sliceHandles.Add($SliceWaitHandle) }
+    $sliceHandles.Add($Gate['wake'].Token.WaitHandle)
+    # (offline seam holdSliceMs: this waiter paused between computing its slice and entering the wait; 0 in production)
+    if ([int]$Gate['seam']['holdSliceMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$Gate['seam']['holdSliceMs']) }
+    [void][Threading.WaitHandle]::WaitAny($sliceHandles.ToArray(), $sliceMs)
+}
+
+function Get-DvLegSetPlanAbandonedCount {
+    # r2 (adversary dc761279 A2): how many planner workers this process abandoned; a caller with no VenueChain Complete-VenueProcess ends the process itself when it is above 0
+    # (r3: 0 while the host was never loaded: no worker was ever created)
+    if (-not $script:LegSetPlanHostLoaded) { return 0 }
+    # (r9, adversary 851a3c12 A6 sibling: never a module-qualified call to a host that is no longer imported, which would discover and import one)
+    if (-not (Test-DvLegSetPlanHostImported)) { return 0 }
+    try { [int](DvLegSetPlanHost\Get-DvLegSetPlanHostAbandonedCount) } catch { 0 }
+}
+
+function Test-DvLegSetPlanHostImported {
+    # r9 (adversary 851a3c12 A6): is the host's command ALREADY IMPORTED in this session? It is looked up in the session's function table by its provider path, which
+    # discovers, analyses and imports no module (a module-qualified call, and even Get-Command -ListImported, imported one of that name from PSModulePath: a file open
+    # no gate bounds). A function of that name that no DvLegSetPlanHost module defines is no host.
+    $hostImportedSeen = Microsoft.PowerShell.Management\Get-Item -LiteralPath 'Function:\Get-DvLegSetPlanHostPath' -ErrorAction Ignore
+    ($null -ne $hostImportedSeen -and [string]::Equals([string]$hostImportedSeen.ModuleName, 'DvLegSetPlanHost', [StringComparison]::Ordinal))
+}
+
+function Read-DvLegSetPlanFileBytes {
+    <#
+    .SYNOPSIS
+    r2 (adversary dc761279 A4, 034e4899 A2): one gated read of a planner file. The gate is asked before the open, again once the open answered (an open that returned after the
+    end starts no content read), and before EVERY buffer read, as VenueLegSpecNative.ReadWithin does; ReadAllBytes was one check before an open and its content reads together.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][hashtable]$Gate, [Parameter(Mandatory)][string]$Step, [Parameter(Mandatory)][string]$StepId)
+    Assert-DvLegSetPlanGate -Gate $Gate -Step $Step -StepId $StepId
+    $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Assert-DvLegSetPlanGate -Gate $Gate -Step "$Step (after its open answered)" -StepId "$StepId-open"
+        $ms = [IO.MemoryStream]::new()
+        $buf = [byte[]]::new(81920)
+        while ($true) {
+            Assert-DvLegSetPlanGate -Gate $Gate -Step "$Step (a content read)" -StepId "$StepId-chunk"
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+        }
+        , $ms.ToArray()
+    } finally { $fs.Dispose() }
+}
+
+function Test-DvLegSetPlanShape {
+    # r5 (adversary 55a889bf A8): $true only for the shape Get-DvLegSetPlanCore returns: legSet, card and clipId strings, repeats an [int], and cells and plan arrays (an empty
+    # one included). Member presence alone took plan = 42 and cells = $null as a plan. (The parameter's name is used nowhere else in this file.)
+    # r7 (adversary 663fdb9b A6): and the plan is for THIS request: its repeats are the requested repeats, and with a backend requested every cell is that backend (the
+    # core keeps only the cells whose backend equals it, ordinally). A coherent one-repeat CPU plan crossed for a `-Repeats 2 -Backend cuda` request. (The parameter names
+    # are used nowhere else in this file either.)
+    # r7 fix 2 (adversary 5034ba9b A5): and of THIS set: the core names the set file it read (setPath, the path it was handed), and it must be the requested set's own path
+    # (ordinal, case-insensitive, as Windows resolves it). A coherent plan of another committed set, with the requested repeats and backend, crossed as the requested one.
+    param([AllowNull()]$PlanShapeSeen, [Parameter(Mandatory)][int]$PlanShapeAskedRepeats, [AllowEmptyString()][string]$PlanShapeAskedBackend = '',
+        [Parameter(Mandatory)][AllowEmptyString()][string]$PlanShapeAskedSetPath)
+    if ($null -eq $PlanShapeSeen) { return $false }
+    $shapeProps = $PlanShapeSeen.PSObject.Properties
+    if ($null -eq $shapeProps['setPath'] -or $shapeProps['setPath'].Value -isnot [string] -or $PlanShapeAskedSetPath.Length -eq 0 -or
+        -not [string]::Equals([string]$shapeProps['setPath'].Value, $PlanShapeAskedSetPath, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    foreach ($shapeName in @('legSet', 'card', 'clipId')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [string]) { return $false } }
+    if ($null -eq $shapeProps['repeats'] -or $shapeProps['repeats'].Value -isnot [int]) { return $false }
+    if ([int]$shapeProps['repeats'].Value -ne $PlanShapeAskedRepeats) { return $false }
+    foreach ($shapeName in @('cells', 'plan')) { if ($null -eq $shapeProps[$shapeName] -or $shapeProps[$shapeName].Value -isnot [object[]]) { return $false } }
+    # r5 fix 2 (adversary f4231a8c A7): and only a plan the core COULD return: a non-empty legSet, repeats in [1, 20], at least one cell (the core refuses a set with none), a
+    # walk of exactly cells x repeats entries numbered 1..n, and every cell and entry carrying the core's members with their types (strings non-empty, a 64-hex specSha256,
+    # an [int] scaleFactor). repeats = 0 with empty lists, or a cell of 42 or $null, was accepted as a plan of no legs.
+    $shapeRepeats = [int]$shapeProps['repeats'].Value
+    $shapeCells = [object[]]$shapeProps['cells'].Value; $shapeWalk = [object[]]$shapeProps['plan'].Value
+    if ([string]::IsNullOrEmpty([string]$shapeProps['legSet'].Value) -or $shapeRepeats -lt 1 -or $shapeRepeats -gt 20 -or $shapeCells.Length -lt 1 -or
+        $shapeWalk.Length -ne ($shapeCells.Length * $shapeRepeats)) { return $false }
+    $shapeEntries = @($shapeCells | ForEach-Object { [pscustomobject]@{ entry = $_; walk = $false } }) + @($shapeWalk | ForEach-Object { [pscustomobject]@{ entry = $_; walk = $true } })
+    $shapeSeq = 0
+    foreach ($shapeOne in $shapeEntries) {
+        $shapeItem = $shapeOne.entry
+        if ($shapeItem -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+        $shapeItemProps = $shapeItem.PSObject.Properties
+        foreach ($shapeName in @('cellId', 'legId', 'specPath', 'specSha256', 'backend', 'displayMode', 'plannedLegType')) {
+            # (displayMode is the spec's own string when present, so the core can carry an empty one; every other member is never empty there)
+            if ($null -eq $shapeItemProps[$shapeName] -or $shapeItemProps[$shapeName].Value -isnot [string] -or ($shapeItemProps[$shapeName].Value.Length -eq 0 -and $shapeName -cne 'displayMode')) { return $false }
+        }
+        if ($shapeItemProps['specSha256'].Value -cnotmatch '\A[0-9a-f]{64}\z' -or   # (r7 fix 3, adversary 40cfccfe A8: to the END; '$' admitted a final LF)
+ $null -eq $shapeItemProps['scaleFactor'] -or $shapeItemProps['scaleFactor'].Value -isnot [int]) { return $false }
+        if ($shapeOne.walk) {
+            $shapeSeq++
+            if ($null -eq $shapeItemProps['seq'] -or $shapeItemProps['seq'].Value -isnot [int] -or $shapeItemProps['seq'].Value -ne $shapeSeq) { return $false }
+            if ($null -eq $shapeItemProps['repeat'] -or $shapeItemProps['repeat'].Value -isnot [int] -or $shapeItemProps['repeat'].Value -lt 1 -or $shapeItemProps['repeat'].Value -gt $shapeRepeats) { return $false }
+        }
+    }
+    # r6 (adversary 83e30456 A5, was cd134686 A3): and the walk is the core's OWN walk of these cells: the cell ids are unique (the core refuses a repeat, case-folded as its
+    # table is), and entry i is repeat floor(i / n) + 1, walking the cells forward on an odd repeat and back on an even one, with every member equal to that cell's. Counts,
+    # types and ranges alone took a walk of [A, A] for the cells [A, B].
+    $shapeIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($shapeCell in $shapeCells) {
+        if (-not $shapeIds.Add([string]$shapeCell.cellId)) { return $false }
+        # (r7, A6; r7 fix 2, adversary 5034ba9b A6: by the CORE's own filter, -ceq, so the two agree on every spelling the binding admits: 'c<U+00AD>pu' kept the cpu
+        # cells there and was refused here as a malformed reply)
+        if ($PlanShapeAskedBackend.Length -gt 0 -and -not ([string]$shapeCell.backend -ceq $PlanShapeAskedBackend)) { return $false }
+    }
+    for ($shapeAt = 0; $shapeAt -lt $shapeWalk.Length; $shapeAt++) {
+        $shapeRound = [Math]::Floor($shapeAt / $shapeCells.Length) + 1
+        $shapeK = $shapeAt % $shapeCells.Length
+        $shapeWant = $shapeCells[$(if ($shapeRound % 2 -eq 1) { $shapeK } else { $shapeCells.Length - 1 - $shapeK })]
+        $shapeGot = $shapeWalk[$shapeAt]
+        if ([int]$shapeGot.repeat -ne $shapeRound) { return $false }
+        foreach ($shapeName in @('cellId', 'legId', 'specPath', 'specSha256', 'backend', 'displayMode', 'plannedLegType')) {
+            if (-not [string]::Equals([string]$shapeGot.$shapeName, [string]$shapeWant.$shapeName, [StringComparison]::Ordinal)) { return $false }
+        }
+        if ([int]$shapeGot.scaleFactor -ne [int]$shapeWant.scaleFactor) { return $false }
+    }
+    $true
 }
 
 function Get-DvLegSetPlan {
@@ -2997,15 +3593,164 @@ function Get-DvLegSetPlan {
     neighbour's job) lands on both ends of every comparison instead of on one arm. Every spec of a set must name the set's clip and card (fail closed: a set that mixed clips would
     not be one matrix), and the cell ids must be unique.
     Returns [pscustomobject]@{ legSet; card; clipId; repeats; cells (the forward list); plan (the walk, in run order) }.
+    VENUE-LEGSET-PLANNER-BOUNDED-READ-1 (#1000 adversary 8fbc12ff A2 and its repeats; r1 fix 1, adversary dde0f984 A2-A7): EVERY file system step of the plan (the path checks,
+    the resolve, the link walk, the reads, the module loads) runs in a worker runspace behind ONE gate (New-DvLegSetPlanGate), and this caller waits for it under that gate:
+    no step starts, and no answer is taken, once the gate closed. -NotAfterUtc is the caller's deadline (the gate closes 2 s before it); -ReadCapSec caps the whole plan
+    (120 s, also with no deadline), on a monotonic clock. A plan that cannot answer is one typed throw: DVE_LEGSET_READ_DEADLINE (the deadline's: the caller's deadline path),
+    DVE_LEGSET_READ_TIMEOUT (the cap ran out first) or DVE_LEGSET_UNREADABLE (a file system step failed: a sharing violation, a file gone, a denied folder). A caller tells them
+    apart by that first token. -ReadDelayMs and -TestSeam are offline test seams (0 and none in production).
+    r8 pass 1 (adversary 0d8c3676 A5): -CapClock is the RUNNING clock the cap is counted on, from its own start: a planner caller hands the clock its bounded host load
+    started (Import-VenueLegSetPlanHostWithin), so the load and the plan share ONE -ReadCapSec and no pause between them is uncounted. None (or a stopped clock): a fresh one.
     #>
-    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '')
+    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '',
+        [Nullable[datetime]]$NotAfterUtc = $null, [ValidateRange(0.001, 120.0)][double]$ReadCapSec = 120.0, [ValidateRange(0, 600000)][int]$ReadDelayMs = 0, [hashtable]$TestSeam = $null,
+        [Diagnostics.Stopwatch]$CapClock = $null)
+    $seam = @{}
+    # (r7 fix 2, adversary 5034ba9b A10: the KEY LIST by its method; $TestSeam.Keys read an entry named 'Keys', so the other entries were never copied or checked)
+    if ($null -ne $TestSeam) { foreach ($k in @($TestSeam.get_Keys())) { $seam[[string]$k] = $TestSeam[$k] } }
+    # (r7 fix 3, adversary 40cfccfe A7: no supplied seam value is dropped before it is checked: two keys that differ only in case collapsed here to the last one, and
+    # -ReadDelayMs replaced a readDelayMs entry; either is a typed usage refusal)
+    if ($null -ne $TestSeam -and $seam.Count -ne @($TestSeam.get_Keys()).Count) { throw 'DVE_LEGSET_USAGE two offline seam keys differ only in case' }
+    if ($ReadDelayMs -gt 0 -and $seam.ContainsKey('readDelayMs')) { throw 'DVE_LEGSET_USAGE the offline seam readDelayMs is given twice (-ReadDelayMs and -TestSeam)' }
+    if ($ReadDelayMs -gt 0) { $seam['readDelayMs'] = $ReadDelayMs }
+    # r2 (adversary 034e4899 A12): a seam hold or delay that is not a whole number of ms in [0, 600000] is refused, typed, before any step (never cast unchecked later)
+    foreach ($k in $script:LegSetPlanSeamMsKeys) {
+        if (-not $seam.ContainsKey($k)) { continue }
+        $v = $seam[$k]; $n = [long]0
+        if (-not (($v -is [int] -or $v -is [long] -or $v -is [string]) -and [long]::TryParse([string]$v, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n) -and $n -le 600000)) {
+            throw "DVE_LEGSET_USAGE the offline seam $k is not a whole number of ms from 0 to 600000"
+        }
+        $seam[$k] = [int]$n
+    }
+    # the set path as a file system path, without touching the file system (adversary dde0f984 A10: a FileSystem:: spelling is the native path; a relative one is the PowerShell location's)
+    # r1 fix 2 (adversary dfb7ac4f A8): the provider is asked too: an item of another provider (Env:, Variable:, ...) is no leg set, never its internal name read as a file
+    # r3 (adversary 57dd17e4 A1): the gate exists FIRST and the host module (which also resolves the path) loads behind it, so an expired caller opens no file at all
+    $gate = New-DvLegSetPlanGate -NotAfterUtc $NotAfterUtc -CapSec $ReadCapSec -LegSetPath $LegSetPath -Seam $seam -Clock $CapClock
+    if (Test-DvLegSetPlanGate -Gate $gate) { throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }   # no room: no host load, no worker, no step
+    Import-DvLegSetPlanHost -Gate $gate
+    $resolved = try { DvLegSetPlanHost\Resolve-DvLegSetPlanHostPath -Path $LegSetPath } catch { throw "DVE_LEGSET_INVALID no leg set at the given path ($($_.Exception.Message -replace '\s+', ' '))" }
+    $setPathFs = [string]$resolved.path
+    if (-not [string]::Equals([string]$resolved.provider, 'FileSystem', [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID no leg set at the given path (it names an item of the $([string]$resolved.provider) provider, not a file)" }
+    $gate['legSet'] = $setPathFs
+    if ([int]$seam['holdBeforeStartMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdBeforeStartMs']) }   # offline seam: this caller suspended between the gate and the worker
+    # r7 (adversary 663fdb9b A5): the end wake every wait slice below also waits on (disposed once both waits are over)
+    New-DvLegSetPlanGateWake -Gate $gate
+    # r2 fix 2 (adversary 111b87c7 A3): asked again right before the worker is created, so a caller held past the end creates and opens no runspace
+    # (r7 fix 2, adversary 5034ba9b A4: AFTER the wake is armed, whose own look may have latched the gate)
+    if (Test-DvLegSetPlanGate -Gate $gate) { $gate['wake'].Dispose(); throw (Get-DvLegSetPlanGateRefusal -Gate $gate) }
+    # r2 (adversary dc761279 A3): the worker runspace OPENS asynchronously, and this caller waits for the open under the gate, as for the plan itself
+    $worker = DvLegSetPlanHost\New-DvLegSetPlanHostWorker -ModulePath $script:LegSetPlanModuleFile -Arguments @{ LegSetPath = $setPathFs; Repeats = $Repeats; Backend = $Backend; Gate = $gate }
+    $why = ''
+    while ($true) {
+        $why = Test-DvLegSetPlanGate -Gate $gate
+        $state = DvLegSetPlanHost\Get-DvLegSetPlanHostWorkerState -Worker $worker
+        if ($why -or ($state -cne 'BeforeOpen' -and $state -cne 'Opening')) { break }
+        # (r7, A5 sibling: the 5 ms open poll is a wait on the end wake, never a sleep a pause could carry past the end)
+        Wait-DvLegSetPlanGateSlice -Gate $gate -SliceWaitHandle $null -SliceMaxMs 5
+    }
+    # r5 (adversary f4231a8c A6): the open's result is judged against the gate as it is NOW, not as the last poll saw it: a runspace seen Broken (or Opened) after the end is the
+    # gate's refusal, and the pipeline is never started then. A worker that did not open is stopped and counted before the typed line, as an abandoned one is.
+    if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
+    if (-not $why -and $state -cne 'Opened') {
+        DvLegSetPlanHost\Stop-DvLegSetPlanHostWorker -Worker $worker
+        throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker runspace did not open (state $state)")
+    }
+    if (-not $why) {
+        DvLegSetPlanHost\Start-DvLegSetPlanHostWorker -Worker $worker
+        while ($true) {
+            $why = Test-DvLegSetPlanGate -Gate $gate
+            if ($why -or $worker.async.IsCompleted) { break }
+            # r1 fix 2 (adversary dfb7ac4f A3) and r2 (adversary dc761279 A6): a wait slice never runs past the nearer end (at most 50 ms, and 0 ms when under 1 ms is left)
+            # r7 (adversary 663fdb9b A5): and it also ends on the gate's end wake, so a pause between computing the slice and entering it cannot carry it past the end
+            Wait-DvLegSetPlanGateSlice -Gate $gate -SliceWaitHandle $worker.async.AsyncWaitHandle
+        }
+    }
+    $gate['wake'].Dispose()
+    if (-not $why -and [int]$seam['holdAnswerMs'] -gt 0) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds ([int]$seam['holdAnswerMs']) }   # offline seam: this caller suspended after the worker answered
+    $answer = $null
+    if (-not $why) { $answer = DvLegSetPlanHost\Complete-DvLegSetPlanHostWorker -Worker $worker }
+    $res = $(if ($null -ne $answer -and @($answer.out).Count -gt 0) { @($answer.out)[0] } else { $null })
+    # r2 fix 2 (adversary 111b87c7 A8): only the worker's own envelope is an answer: ONE object carrying plan and error, exactly one of them set. Anything else (a bare 42 from a
+    # module replaced under its path, an envelope with neither) is the typed unreadable below, never a strict-mode member error
+    # (r2 fix 3, adversary 57dd17e4 A8: and its members are what the worker answers: a plan is the planner's object (its plan and cells members), an error is one non-empty string)
+    # (r5, adversary 55a889bf A8: a plan is the planner's WHOLE object: legSet, card and clipId strings, repeats a whole number, plan and cells lists; plan = 42 or cells = $null
+    # inside an envelope was taken as a plan)
+    $shapeOk = ($null -ne $res -and @($answer.out).Count -eq 1 -and $null -ne $res.PSObject.Properties['plan'] -and $null -ne $res.PSObject.Properties['error'] -and
+        (($null -ne $res.plan -and $null -eq $res.error -and (Test-DvLegSetPlanShape -PlanShapeSeen $res.plan -PlanShapeAskedRepeats $Repeats -PlanShapeAskedBackend $Backend -PlanShapeAskedSetPath $setPathFs)) -or
+         ($null -eq $res.plan -and $res.error -is [string] -and $res.error.Length -gt 0)))
+    # adversary dde0f984 A4 / dfb7ac4f A4: the gate is asked once more AFTER the answer was collected and the worker disposed, as the LAST step before the answer (or its error) is
+    # given back, so an answer collected after the end is never used. (A caller suspended between this check and its own next statement is past any check a function can make.)
+    if (-not $why) { $why = Test-DvLegSetPlanGate -Gate $gate }
+    if ($why) {
+        Close-DvLegSetPlanGate -Gate $gate -Reason $why
+        # an abandoned worker (a stalled step, or a runspace still opening) is stopped, never joined, and COUNTED (r2, adversary dc761279 A2) so the process exit never waits for it
+        if ($null -eq $answer) { DvLegSetPlanHost\Stop-DvLegSetPlanHostWorker -Worker $worker }
+        throw (Get-DvLegSetPlanGateRefusal -Gate $gate)
+    }
+    # (r5, adversary 55a889bf A11: every line thrown from here is one line, Format-DvLegSetPlanLine)
+    if ($answer.error) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: $($answer.error)") }
+    if ($null -eq $res) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered nothing") }
+    if (-not $shapeOk) { throw (Format-DvLegSetPlanLine "DVE_LEGSET_UNREADABLE the leg set '$setPathFs' could not be planned: the planner worker answered something that is not its plan-or-error envelope") }
+    if ($res.error) { throw (Format-DvLegSetPlanLine ([string]$res.error)) }
+    $res.plan
+}
+
+function Test-DvLegSetPlanName {
+    # r7 (adversary 663fdb9b A9): the planner's ONE name rule, for a set's legSet and a spec's legId (the schema's ASCII leg-id grammar): the WHOLE text, ordinal, matched to
+    # its END (\z). '^...$' also matched a name followed by a final LF (the dollar anchor matches before it), so "display-matrix<LF>" was planned and split a summary line.
+    # (The parameter's name is used nowhere else in this file.)
+    param([AllowNull()][AllowEmptyString()][string]$PlanNameText)
+    [string]$PlanNameText -cmatch '\A[a-z0-9][a-z0-9-]{1,62}\z'
+}
+
+function Test-DvLegSetPlanTextDuplicateMember {
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r10 (adversary a4991426 A8): $true when the set TEXT names one member twice in any of its objects (case-insensitive, as a
+    # PSCustomObject reads it; ConvertFrom-Json keeps only the last, so a second "schema" passed the strict schema check), or is not strict JSON this check can read
+    # (fail closed). In memory only: no file system step.
+    param([AllowNull()][AllowEmptyString()][string]$SetText)
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse([string]$SetText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $true }
+    try {
+        $todo = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+        $todo.Push($doc.RootElement)
+        while ($todo.Count -gt 0) {
+            $el = $todo.Pop()
+            if ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($member in $el.EnumerateObject()) { if (-not $names.Add($member.Name)) { return $true }; $todo.Push($member.Value) }
+            } elseif ($el.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+                foreach ($item in $el.EnumerateArray()) { $todo.Push($item) }
+            }
+        }
+        return $false
+    } finally { $doc.Dispose() }
+}
+
+function Get-DvLegSetPlanCore {
+    # the plan itself, run ONLY in the worker runspace of Get-DvLegSetPlan: every file system step first passes the gate (Assert-DvLegSetPlanGate)
+    param([Parameter(Mandatory)][string]$LegSetPath, [int]$Repeats = 1, [string]$Backend = '', [Parameter(Mandatory)][hashtable]$Gate)
+    Assert-DvLegSetPlanGate -Gate $Gate -Step "the leg set check of '$LegSetPath'" -StepId 'set-exists'
     if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
-    $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
+    Assert-DvLegSetPlanGate -Gate $Gate -Step "the resolve of '$LegSetPath'" -StepId 'set-resolve'
+    $setFull = (Resolve-Path -LiteralPath $LegSetPath -ErrorAction Stop).ProviderPath   # (the file Test-Path judged: the read below opens THIS path)
+    $setDir = Split-Path -Parent $setFull
     $dvDir = Split-Path -Parent $setDir
-    $set = [IO.File]::ReadAllText($LegSetPath) | ConvertFrom-Json
-    if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
-    $setName = [string](Get-DvProp $set 'legSet')
-    if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
+    # (r2, adversary dc761279 A4: the gated read asks the gate before the open, after it, and before every content read)
+    # (r7 fix 3, adversary 40cfccfe A4, the base's own: the set is ONE JSON object (-NoEnumerate: a one-element array root was unwrapped into its member), its schema ONE
+    # string equal to the v1 token, ordinal (schema = [] compared to an empty, false result), and its legs a LIST (a single string was wrapped as one reference))
+    $setText = ConvertFrom-DvLegSetPlanBytes (Read-DvLegSetPlanFileBytes -Path $setFull -Gate $Gate -Step "the read of '$setFull'" -StepId 'set-read')
+    # (r10, adversary a4991426 A8: a member named twice in any object of the set (ConvertFrom-Json keeps the last, so a second schema passed) is refused on the TEXT)
+    if (Test-DvLegSetPlanTextDuplicateMember $setText) { throw 'DVE_LEGSET_INVALID the set is not strict JSON with each member named once' }
+    $set = ConvertFrom-Json -InputObject $setText -NoEnumerate
+    if ($set -isnot [System.Management.Automation.PSCustomObject]) { throw 'DVE_LEGSET_INVALID the set is not one JSON object' }
+    $setSchemaRaw = Get-DvProp $set 'schema'
+    if ($setSchemaRaw -isnot [string] -or -not [string]::Equals($setSchemaRaw, [string]$script:LegSetSchema, [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
+    if ((Get-DvProp $set 'legs') -isnot [object[]]) { throw 'DVE_LEGSET_INVALID the set lists no legs' }
+    # (r7 fix 2, adversary 5034ba9b A9, the base's own: each of the three is ONE string; ["display-matrix"] became the string display-matrix through [string])
+    $setNameRaw = Get-DvProp $set 'legSet'
+    if ($setNameRaw -isnot [string] -or -not (Test-DvLegSetPlanName $setNameRaw)) { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }   # (r7, adversary 663fdb9b A9: to the END of the text)
+    $setName = [string]$setNameRaw
+    if ((Get-DvProp $set 'card') -isnot [string] -or (Get-DvProp $set 'clipId') -isnot [string]) { throw 'DVE_LEGSET_INVALID card and clipId are each one string' }
     $card = [string](Get-DvProp $set 'card'); $clipId = [string](Get-DvProp $set 'clipId')
     $legRefs = Get-DvProp $set 'legs'   # (assigned, not wrapped in @(): Get-DvProp returns an array as ONE object)
     $legRefs = @($legRefs)
@@ -3013,27 +3758,32 @@ function Get-DvLegSetPlan {
     $legsDir = [IO.Path]::GetFullPath((Join-Path $dvDir 'legs')).TrimEnd('\') + '\'
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
+        # (r10, adversary a4991426 A8: each reference is ONE string; a nested array was cast to the string of its member and planned)
+        if ($ref -isnot [string]) { throw 'DVE_LEGSET_INVALID each leg reference is one string' }
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
-        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1: the existence check is a file system step, so it passes the gate; the two lexical tests before it touch nothing)
+        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or
+            -not $(Assert-DvLegSetPlanGate -Gate $Gate -Step "the leg spec check of '$full'" -StepId 'spec-exists'; Test-Path -LiteralPath $full -PathType Leaf)) {
             throw "DVE_LEGSET_INVALID '$ref' is not a leg spec under legs/"
         }
         # r10 (adversary r10 A2): a link that is already in place (the spec, or a directory on its way under legs/, legs/ itself included) is refused early, with its own message.
         # r11: this walk is an early refusal only, NOT the identity judgment: a link swapped in after it, or a hard link (no reparse bit), passes it. The judgment is made below,
         # from the bytes that were read.
-        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
+        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir -Gate $Gate) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
         # r7 (sol r6 INV-3): ONE read of the file's bytes serves both the judgment below and the plan entry's specSha256 (RAW sha256, no line-ending normalisation: the hash
         # Invoke-VenueLeg's -ExpectSpecSha256 takes), so the child that runs this entry is bound to the exact bytes the planner approved
         # (decoded exactly as File.ReadAllText does, BOM-detected, so a spec the base planner could read is still readable: adversary r7 A5)
         # r11 (adversary r10 pass 3 A1, A2; hub ruling 20261123T2147Z): every identity judged here (legId, twin, the name the set reached, planned hash) comes from THESE bytes.
         # r10's second link walk after this read is gone: a path probe cannot say what was read, and a link flipped in and out between two probes passed both.
-        $specBytes = [IO.File]::ReadAllBytes($full)
+        # VENUE-LEGSET-PLANNER-BOUNDED-READ-1: that one read passes the gate first, and runs in the gated worker (Get-DvLegSetPlan), so a stalled read never holds the caller
+        $specBytes = Read-DvLegSetPlanFileBytes -Path $full -Gate $Gate -Step "the read of '$full'" -StepId 'spec-read'
         $specSha256 = Get-DvSha256OfBytes $specBytes
-        $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)
-        try { $specText = $specReader.ReadToEnd() } finally { $specReader.Dispose() }
+        $specText = ConvertFrom-DvLegSetPlanBytes $specBytes
         $spec = $specText | ConvertFrom-Json
-        if ([string]$spec.clipId -cne $clipId -or [string]$spec.card -cne $card) { throw "DVE_LEGSET_INVALID leg '$($spec.legId)' does not name the set's clip and card" }
+        # (r7 fix 3, adversary 40cfccfe A9, the base's own: ORDINAL; -cne ignored a U+00AD in the set's card, so a differing card matched every spec)
+        if (-not [string]::Equals([string]$spec.clipId, $clipId, [StringComparison]::Ordinal) -or -not [string]::Equals([string]$spec.card, $card, [StringComparison]::Ordinal)) { throw "DVE_LEGSET_INVALID leg '$($spec.legId)' does not name the set's clip and card" }
         # r6: refused by the RESOLVED spec (its legId and its file leaf), so no spelling of the reference gets a visual twin into a speed-cell matrix
         if ((Test-DvVisualTwinName $spec.legId) -or (Test-DvVisualTwinName ([IO.Path]::GetFileName($full)))) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' is a visual twin: its fps is capture-perturbed and is never a measured matrix speed cell"
@@ -3045,7 +3795,7 @@ function Get-DvLegSetPlan {
         # (r11, adversary r11 A1: the WHOLE leaf is compared with "<legId>.json", never a stem GetFileNameWithoutExtension cut, which dropped a look-alike suffix; and the legId
         # must be the schema's ASCII leg-id grammar (leg-spec.schema.json), so an ordinal case-insensitive match of the two is an ASCII-only match)
         $specLegId = [string]$spec.legId
-        if ($specLegId -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$' -or -not [string]::Equals([IO.Path]::GetFileName($full), "$specLegId.json", [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not (Test-DvLegSetPlanName $specLegId) -or -not [string]::Equals([IO.Path]::GetFileName($full), "$specLegId.json", [StringComparison]::OrdinalIgnoreCase)) {
             throw "DVE_LEGSET_INVALID '$ref' read as legId '$($spec.legId)': a committed leg spec is named <legId>.json, so a spec reached under another name (an alias, a hard link, a link swapped in) is refused"
         }
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): the PLANNED leg type comes from THESE bytes (the ones the child is pinned to by
@@ -3056,10 +3806,18 @@ function Get-DvLegSetPlan {
         # strict reader the chain, the baseline, the leg job and the batch judge by (Get-VenuePlannedLegType: one JSON walk, a repeated member anywhere in any spelling is 'unknown') said
         # unknown. The planned type is now that ONE function's answer for these bytes; every consumer of plannedLegType (Invoke-VenueChain, Invoke-VenueLeg, Invoke-VenueBaseline's
         # chain rows) takes it from this plan, so none can disagree with the strict reader.
-        if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
+        # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1, adversary dde0f984 A6 sibling: this runs only in the planner's FRESH worker runspace, where no caller function can stand in for the
+        # strict reader; the module load is a file system step, so it passes the gate)
+        # r2 (adversary dc761279 A5): loaded ONCE per worker, by path, never looked up by name first (a by-name lookup autoloaded a PSModulePath module that answered for the reader),
+        # and called module-qualified; (A4 sibling) the module VenueChain loads at its top, VenueRawJson.psm1, is loaded first, behind its own gate step
+        if (-not $script:LegSetPlanLegTypeReaderLoaded) {
+            Assert-DvLegSetPlanGate -Gate $Gate -Step "the load of the strict reader's JSON module" -StepId 'legtype-import-rawjson'
+            Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
+            Assert-DvLegSetPlanGate -Gate $Gate -Step "the load of the strict spec reader" -StepId 'legtype-import'
             Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking
+            $script:LegSetPlanLegTypeReaderLoaded = $true
         }
-        $specPlannedLegType = Get-VenuePlannedLegType -SpecText $specText
+        $specPlannedLegType = VenueChain\Get-VenuePlannedLegType -SpecText $specText
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A6, NARROWED): a spec the strict reader types 'unknown' (a repeated member in any spelling, not one JSON
         # object, unreadable) is refused here, typed. It used to be planned with plannedLegType 'unknown' beside a cellId and downstream branches (preflight, dispatch) made by the
         # last-wins object, so two readers disagreed about one leg: an ambiguous ProRes spec took the 'cpu-export-prores' cell and collided with an unambiguous one.
@@ -3103,7 +3861,8 @@ function Get-DvLegSetPlan {
             $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor; plannedLegType = $c.plannedLegType })
         }
     }
-    [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
+    # (r7 fix 2, adversary 5034ba9b A5: setPath, the set file this plan read, exactly as it was handed in, so the waiter binds the plan to the requested set)
+    [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan); setPath = $LegSetPath }
 }
 
 function Get-DvSmokeSessionLineFields {
@@ -9709,7 +10468,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvLegSetPlanAbandonedCount, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

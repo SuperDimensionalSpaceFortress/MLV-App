@@ -4514,6 +4514,19 @@ UNRESOLVED_EXECUTED_SITES = {
          "beside it (:47); both are pure functions (Wait-VenueQuiet.ps1:1306-1345) scanned in their own file. Only reached with -PerCoreEnforce. "
          "Dot-sourcing a definition only defines the function, which is then called in-process at :132"),
     ],
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 0d8c3676 A1): the leg-set planner's runspace host and its bounded in-memory loader
+    "tools/profiling/dual-venue/DvLegSetPlanHost.psm1": [
+        ("[void]$ps.AddScript($script:LegSetPlanWorkerScript).AddArgument($Worker.modulePath).AddArgument($Worker.arguments)",
+         "the planner's worker: $script:LegSetPlanWorkerScript is the single-quoted here-string at the top of this module, its only writer, which "
+         "imports DualVenueRunner.psm1 by its own path and plans in a fresh in-process runspace; it launches no process. It is unresolved because "
+         "Get-DvLegSetPlanHostPath reads $ExecutionContext.SessionState.Module (the module's own export list), which taints the module's resolution"),
+    ],
+    "tools/profiling/dual-venue/VenueLegSpecPreflight.psm1": [
+        ("$mod = New-Module -Name 'DvLegSetPlanHost' -ScriptBlock ([scriptblock]::Create($text)) -ArgumentList $full",
+         "Import-VenueLegSetPlanHostWithin: $text is the tracked DvLegSetPlanHost.psm1's own bytes, read from the planner's folder through the "
+         "bounded native reader (the three wrappers pass Join-Path $here 'DvLegSetPlanHost.psm1'), so the census scans that module in its own "
+         "file; it defines functions in memory and launches no process"),
+    ],
     "tools/profiling/dual-venue/VenueChain.psm1": [
         ("[void]$ps.AddScript($ScriptText)",
          "Invoke-VenueBoundedRead runs a share read on a worker runspace; its callers in this module pass a { } literal's text or a "

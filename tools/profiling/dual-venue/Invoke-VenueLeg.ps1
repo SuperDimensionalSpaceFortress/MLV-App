@@ -57,7 +57,8 @@ param(
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][Parameter(ParameterSetName = 'Set')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue,
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][string]$LegSpec,
     # The leg set to run, by name: tools\profiling\dual-venue\legsets\<name>.json (e.g. display-matrix).
-    [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9-]{1,62}$')][string]$LegSet,
+    # (VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7, adversary 663fdb9b A9 sibling: to the END of the text, \z; '$' also matched before a final LF)
+    [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('\A[a-z0-9][a-z0-9-]{1,62}\z')][string]$LegSet,
     # How many times the set's cells are walked (repeat 1 forward, repeat 2 back, ...: the cells are interleaved across repeats).
     [Parameter(ParameterSetName = 'Set')][ValidateRange(1, 20)][int]$Repeats = 1,
     # Print the planned legs and stop: nothing is generated, probed or submitted, and no venue, commit or build is needed.
@@ -93,7 +94,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r12 (adversary bea4fc37 A3): started first, as the chain and the batch start theirs (see the r11 note below)
+$legSetPlanClock = [Diagnostics.Stopwatch]::StartNew()
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r8 (adversary 40cfccfe A5): ValidateSet binds case-insensitively, so -Backend CPU was accepted and kept as typed, and the planner
+# core's ordinal backend filter then found no cpu cell. The one canonical spelling goes on from here.
+# r8 pass 1 (adversary 0d8c3676 A6): canonical by an ORDINAL any-case match; the culture comparison also binds 'c<soft hyphen>pu' or 'cpu<zero-width space>', refused here.
+if ($Backend) { $Backend = $(if ([string]::Equals($Backend, 'cpu', [StringComparison]::OrdinalIgnoreCase)) { 'cpu' } elseif ([string]::Equals($Backend, 'cuda', [StringComparison]::OrdinalIgnoreCase)) { 'cuda' } else { throw "DVE_BACKEND_INVALID -Backend is not cuda or cpu (compared ordinally, in any letter case); ValidateSet's culture comparison let it bind" }) }
 $here = $PSScriptRoot
+# VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r11 (adversary 7ca9d1da A6): the leg-set planner's cap is counted from HERE, before this wrapper's module imports (the runner's below
+# and, on the set route, the planner loader's), and handed to that loader (-Clock), so a module open held past the cap is charged to it and the set answers its typed
+# DVE_LEGSET_READ_TIMEOUT instead of a plan made after the cap. (r12, adversary bea4fc37 A3: a synchronous import cannot be abandoned in-process; held past the cap,
+# it is charged to it, and the loader answers the typed TIMEOUT at its first look, as soon as the import returns)
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
@@ -120,7 +131,29 @@ if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
 $setPlan = $null
 if ($PSCmdlet.ParameterSetName -eq 'Set') {
     if ($HealthOnly) { throw 'DVE_LEGSET_HEALTH_ONLY_REFUSED -HealthOnly probes one venue for one leg; run it with -LegSpec' }
-    $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r7 (adversary 663fdb9b A1): the planner's runspace host is loaded HERE, from the runner's own folder, before any gate exists, and
+    # only on the set route; Get-DvLegSetPlan attaches the loaded module and opens no host file under its gate. A host that cannot be loaded is left out, and the planner
+    # answers its typed DVE_LEGSET_UNREADABLE naming it (after the gate's own answer).
+    # r8 (adversary 40cfccfe A1 sibling, blocker): through ONE bounded read under the planner's 120 s cap (VenueLegSpecPreflight.psm1's loader, from this folder), never a
+    # synchronous Import-Module of the file (a host held for 130 s spent the whole cap before the planner's own started); the plan gets the cap this load left.
+    # r9 (adversary 851a3c12 A5 = 6bd99af6 A2): that loader's module (a file of this folder, as DualVenueRunner.psm1 above is) that cannot be loaded is this set's typed
+    # DVE_LEGSET_UNREADABLE naming it, never a raw import error
+    # r12 fix 1 (adversary f548f031 A4): a cap the startup import already spent starts no further blocking import: the set answers its typed DVE_LEGSET_READ_TIMEOUT here
+    if ($legSetPlanClock.Elapsed.TotalMilliseconds -ge 120000.0) {
+        throw "DVE_LEGSET_READ_TIMEOUT the leg-set planner host module '$(Join-Path $here 'DvLegSetPlanHost.psm1')' was not loaded within the planner's 120 s cap (the startup imports spent it)"
+    }
+    try { Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -DisableNameChecking }
+    catch { throw ("DVE_LEGSET_UNREADABLE the leg-set planner loader module '$(Join-Path $here 'VenueLegSpecPreflight.psm1')' could not be loaded ($($_.Exception.Message))" -replace '\s+', ' ') }
+    # (r8 pass 1, adversary 0d8c3676 A2, A5: the loader's own typed answer is the plan's answer, and the plan counts the same cap on the loader's running clock)
+    $hostLoad = Import-VenueLegSetPlanHostWithin -Path (Join-Path $here 'DvLegSetPlanHost.psm1') -CapSec 120.0 -NotAfterUtc $null -DelayMs 0 -Clock $legSetPlanClock
+    # VENUE-LEGSET-PLANNER-BOUNDED-READ-1 r2 (adversary dc761279 A2, A9): both seams explicit (no $PSDefaultParameterValues entry binds one), and a planner whose worker was
+    # abandoned at its cap ends this process at once (no VenueChain is loaded here yet, so Complete-VenueProcess cannot): the host would otherwise wait for the stuck read at exit
+    try { if ($hostLoad.refusal) { throw $hostLoad.refusal }
+        $setPlan = Get-DvLegSetPlan -LegSetPath (Join-Path $here "legsets\$LegSet.json") -Repeats $Repeats -Backend $Backend -NotAfterUtc $null -ReadCapSec 120.0 -CapClock $hostLoad.clock -ReadDelayMs 0 -TestSeam $null }   # (r2 fix 2, adversary 111b87c7 A9: the bound explicit too)
+    catch {
+        if ((Get-DvLegSetPlanAbandonedCount) -gt 0) { [Console]::Error.WriteLine([string]$_.Exception.Message); [Console]::Out.Flush(); [Console]::Error.Flush(); [Environment]::Exit(1) }
+        throw
+    }
     Write-Output "DVE_LEGSET=$($setPlan.legSet) CARD=$($setPlan.card) CLIP=$($setPlan.clipId) CELLS=$(@($setPlan.cells).Count) REPEATS=$Repeats LEGS=$(@($setPlan.plan).Count)"
     foreach ($entry in $setPlan.plan) {
         Write-Output ('DVE_PLAN {0}/{1} repeat={2} cell={3} leg={4} backend={5} display={6} scale={7} resolution={8}' -f $entry.seq, @($setPlan.plan).Count, $entry.repeat, $entry.cellId, $entry.legId, $entry.backend, $entry.displayMode, $entry.scaleFactor, (Get-DvScaleLabel -Factor $entry.scaleFactor))
