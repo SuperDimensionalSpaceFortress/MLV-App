@@ -959,10 +959,28 @@ public static class MlvAgyParser {
             var token = cts.Token;
             var task = Task.Run(() => {
                 var opts = new JsonDocumentOptions { MaxDepth = 4096 };
-                foreach (var line in Regex.Split(stdout, "\r?\n")) {
+                int len = stdout.Length;
+                int lineStart = 0;
+                while (lineStart < len) {
                     token.ThrowIfCancellationRequested();
-                    var trimmed = line.Trim();
-                    if (trimmed.Length == 0) continue;
+                    int scan = lineStart;
+                    int nl = -1;
+                    while (scan < len) {
+                        token.ThrowIfCancellationRequested();
+                        int chunk = Math.Min(65536, len - scan);
+                        nl = stdout.IndexOf('\n', scan, chunk);
+                        if (nl >= 0) break;
+                        scan += chunk;
+                    }
+                    int lineEnd = (nl >= 0) ? nl : len;
+                    if (lineEnd > lineStart && stdout[lineEnd - 1] == '\r') lineEnd--;
+                    int tStart = lineStart;
+                    while (tStart < lineEnd && char.IsWhiteSpace(stdout[tStart])) tStart++;
+                    int tEnd = lineEnd;
+                    while (tEnd > tStart && char.IsWhiteSpace(stdout[tEnd - 1])) tEnd--;
+                    lineStart = (nl >= 0) ? (nl + 1) : len;
+                    if (tEnd <= tStart) continue;
+                    var trimmed = stdout.Substring(tStart, tEnd - tStart);
                     try {
                         using (var doc = JsonDocument.Parse(trimmed, opts)) {
                             var root = doc.RootElement;
