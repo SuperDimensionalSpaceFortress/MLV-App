@@ -3338,7 +3338,11 @@ if ($cfg.engine -eq 'claude') {
     # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
     if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
-    } elseif ($timedOut -and $null -ne $lastMessageBytes -and [string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal)) {
+    } elseif ($timedOut -and $null -ne $lastMessageBytes -and ([string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal) -or
+              ($null -ne ($lastMessageBomText = Get-LaneAnswerFileBomText -Bytes $lastMessageBytes) -and [string]::Equals($lastMessageBomText, [string]$stderrText, [StringComparison]::Ordinal)))) {
+        # r6 (adversary 83ddd6f3 A2): or whose text under its own UTF-16 / UTF-32 BOM is the stderr text (FF FE + UTF-16LE 'diagnostic' LF), which
+        # the base's Get-Content -Raw read as the stderr text and wrote back as an exact copy; R0 reads U+FFFD U+FFFD and NUL-split letters there.
+        $final = $stderrText
         # r5 (adversary ddca948f A1): on a timeout, a key file whose R0 text IS the stderr text (ordinally; -ceq ignores ZWSP and NUL) is codex's
         # diagnostic copy, so it is written back as the stderr bytes, as the base's timeout arm did: .last.txt stays a byte copy of .err.txt, the hub's
         # answer-less test (Test-ClaimLastIsErrCopy, STDERR_COPY), and a same-subject retry is admitted. $final is that stderr text, as in the fallback.
@@ -3795,6 +3799,18 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
         } else { $interpreterTamperDetail }
     }
 }
+# ANSWER-FILE-AT-RECEIPT-BEGIN
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary 83ddd6f3 A1): outputSha256 / outputBytes bind to the key file as it is NOW, on every exit path.
+# A kept file was described by its harvested bytes, and a writer that appended after the harvest read left the receipt pinning 7 bytes beside 12.
+# The file is read again here: the digest is its bytes now (empty when gone, null when unreadable), and bytes that differ from the ones the
+# runner judged or wrote ($outputFileBytes) fail the receipt. With no such belief ($null, or unknown after a failed write-back) nothing is compared.
+[byte[]]$answerFileExpected = $null
+if ($null -ne $outputFileBytes -and -not $script:LaneAnswerFileBytesUnknown) { [byte[]]$answerFileExpected = $outputFileBytes }
+$answerFileAtReceipt = Confirm-LaneAnswerFileAtReceipt -Path $lastPath -Expected $answerFileExpected
+$outputFileBytes = $answerFileAtReceipt.bytes
+$script:LaneAnswerFileBytesUnknown = [bool]$answerFileAtReceipt.unknown
+if ($answerFileAtReceipt.problem) { $failure = if ($failure) { "$failure | $($answerFileAtReceipt.problem)" } else { $answerFileAtReceipt.problem } }
+# ANSWER-FILE-AT-RECEIPT-END
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'

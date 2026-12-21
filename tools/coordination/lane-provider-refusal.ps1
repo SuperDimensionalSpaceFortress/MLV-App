@@ -268,14 +268,24 @@ function Read-LaneAnswerFileText {
 # for any other byte array (its R0 text is judged as before) and for $null (no file). UTF-32 LE is tried before UTF-16 LE, as Get-Content does.
 function Test-LaneAnswerFileBomTextHasSubstance {
     param([AllowNull()][AllowEmptyCollection()][byte[]]$Bytes)
-    if ($null -eq $Bytes) { return $true }
+    $bomText = Get-LaneAnswerFileBomText -Bytes $Bytes
+    if ($null -eq $bomText) { return $true }
+    return (Test-LaneAnswerHasSubstance -Answer $bomText)
+}
+
+# r6 (adversary 83ddd6f3 A2): the text a key file led by a UTF-16 / UTF-32 BOM holds under that BOM (the base's Get-Content -Raw read), else $null
+# ($null bytes, or no such BOM). Test-LaneAnswerFileBomTextHasSubstance judges answer-ness on it, and Invoke-Lane's timeout diagnostic-copy arm
+# compares it with stderr, so a UTF-16 copy of the stderr text is written back as the stderr bytes, as the base did.
+function Get-LaneAnswerFileBomText {
+    param([AllowNull()][AllowEmptyCollection()][byte[]]$Bytes)
+    if ($null -eq $Bytes) { return $null }
     $b = $Bytes; $enc = $null; $skip = 0
     if ($b.Length -ge 4 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE -and $b[2] -eq 0 -and $b[3] -eq 0) { $enc = [Text.UTF32Encoding]::new($false, $false, $false); $skip = 4 }
     elseif ($b.Length -ge 4 -and $b[0] -eq 0 -and $b[1] -eq 0 -and $b[2] -eq 0xFE -and $b[3] -eq 0xFF) { $enc = [Text.UTF32Encoding]::new($true, $false, $false); $skip = 4 }
     elseif ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { $enc = [Text.UnicodeEncoding]::new($false, $false, $false); $skip = 2 }
     elseif ($b.Length -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { $enc = [Text.UnicodeEncoding]::new($true, $false, $false); $skip = 2 }
-    if ($null -eq $enc) { return $true }
-    return (Test-LaneAnswerHasSubstance -Answer $enc.GetString($b, $skip, $b.Length - $skip))
+    if ($null -eq $enc) { return $null }
+    return $enc.GetString($b, $skip, $b.Length - $skip)
 }
 
 # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2; closes r1 pass-2 A1 and pass-1 advisory A4): the receipt's outputSha256 /
@@ -333,6 +343,26 @@ function Write-LaneAnswerFile {
         return , $onDisk
     }
     return , $bytes
+}
+
+# r6 (adversary 83ddd6f3 A1): the receipt's outputSha256 / outputBytes bind to the key file AS IT IS when the receipt is written, not as it was
+# at harvest: a kept file another writer appended to after the harvest read was described by its harvested bytes (7 bytes beside a 12-byte file).
+# Invoke-Lane reads the file again just before the receipt (its ANSWER-FILE-AT-RECEIPT block). Returns [pscustomobject]@{ bytes; unknown; problem }:
+# bytes = the file's bytes then (an empty array when it is gone: FileNotFound / DirectoryNotFound, as in Write-LaneAnswerFile); unknown = $true
+# (bytes $null) when the reread fails otherwise; problem = the failure text the receipt carries, or $null. -Expected = the bytes the runner judged
+# or wrote ($null: it holds no belief about the file, so there is nothing to compare); bytes that differ are answer-file-changed-after-harvest.
+function Confirm-LaneAnswerFileAtReceipt {
+    param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyCollection()][byte[]]$Expected = $null)
+    try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch {
+        $base = $_.Exception.GetBaseException()
+        if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException]) { [byte[]]$onDisk = @() }
+        else { return [pscustomobject]@{ bytes = $null; unknown = $true; problem = "answer-file-unreadable-at-receipt: $($_.Exception.Message)" } }
+    }
+    $problem = $null
+    if ($null -ne $Expected -and -not [Convert]::ToHexString($onDisk).Equals([Convert]::ToHexString($Expected), [StringComparison]::Ordinal)) {
+        $problem = "answer-file-changed-after-harvest: the runner judged or wrote $($Expected.Length) bytes, the file holds $($onDisk.Length)"
+    }
+    return [pscustomobject]@{ bytes = $onDisk; unknown = $false; problem = $problem }
 }
 
 # KERNEL-K4-CODEX-SILENT-EXIT0-COMPLETED-1 r2 (sol r1 B1). The codex answer must have substance, not only
