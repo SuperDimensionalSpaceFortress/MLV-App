@@ -48,6 +48,11 @@
 #include "ResizePlaybackPolicy.h"
 #include "SmokeWindowToggleSchedule.h"
 #include "debug/StageTiming.h"
+// convert_rgb16_to_rgb8 / convert_rgb16_to_rgb8_avx2_chunk: CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1 moved them to this private header
+// so a console test runs the production converter. The chunk size now comes from the actual OpenMP team, and the AVX2 path is guarded
+// for GNU/Clang on x86 only. Its functions are static: include it once, here at file scope before any namespace body, never inside
+// one (r2 had it inside the anonymous namespace opened further down; it only worked through earlier transitive includes).
+#include "PlaybackRgb16ToRgb8.h"
 extern "C" {
 #include "../../src/mlv/pipeline_stage_capture.h"
 }
@@ -2423,11 +2428,7 @@ static QString phase3ClipFingerprintForPath( const QString & path )
     return QString::fromLatin1( digest.left( 16 ) );
 }
 
-// convert_rgb16_to_rgb8 / convert_rgb16_to_rgb8_avx2_chunk: CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1 moved them to the private header
-// below so a console test runs the production converter. The move also changed them: the chunk size now comes from the actual
-// OpenMP team, and the AVX2 path is guarded for GNU/Clang on x86 only. File scope, internal linkage.
-#include "PlaybackRgb16ToRgb8.h"
-
+// convert_rgb16_to_rgb8 / convert_rgb16_to_rgb8_avx2_chunk live in PlaybackRgb16ToRgb8.h, included in the top-level include block above.
 static QImage build_fast_playback_scaled_image(const uint8_t * source,
                                                int sourceWidth,
                                                int sourceHeight,

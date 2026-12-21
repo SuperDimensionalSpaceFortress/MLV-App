@@ -28,6 +28,59 @@ of the expected output and has a guard band on both sides. A test-only seam (`ML
   serialized inner region is the observed team of 1 under `max-active-levels 1`.
 - Without AVX2 the vector cases are skipped with a reason, not passed.
 
+## Where the header is included, and why
+
+`platform/qt/MainWindow.cpp` includes `PlaybackRgb16ToRgb8.h` exactly once, in its leading top-level include block, before the
+first namespace body. The header defines `static` functions and says to include it at file scope, never inside an anonymous
+namespace. r2 had the include at line 2429, inside an anonymous namespace (brace depth 1). It compiled only because every system
+and project header the converter header pulls in had already been included earlier, so their include guards turned the nested
+includes into no-ops. Reordering an earlier include would have put those headers inside `namespace { }`. Moving the one line to
+the top-level block removes that dependency. The converter header, its callers, the worker-count policy and the output are
+unchanged; this is a placement change only, with no behaviour or performance change.
+
+### Structural test
+
+`tools/repo_hygiene/test_playback_rgb16_include_scope.py` pins the placement. It requires, together: exactly one include of the
+header (any path prefix, quote or angle form) outside comments; brace depth 0, so not inside a namespace, `extern "C"`, function
+or class; and a position before the first namespace BODY (`namespace [name] {`; `using namespace x;` and `namespace a = b;` do
+not count). The before-first-namespace clause is stricter than "not inside a namespace": an include placed after an earlier
+namespace has been opened and closed is file scope but is rejected as late. No line number is pinned.
+
+It is a structural checker, not a C++ parser. It strips `//` and `/* */` comments and string, char and raw-string literals, reads
+directives as whole lines and counts braces and `namespace` tokens. Known limits:
+
+- no preprocessor-condition evaluation: an include under `#if 0` or in either branch of an `#if` still counts as one include;
+- no macro expansion and no digraph or trigraph handling: a brace written through a macro or as `<%` is not seen;
+- directive state follows translation phase 3: a comment is one space, so a multi-line block comment neither starts nor ends a
+  line. A directive counts only when nothing but whitespace and comments precede it on its logical line. Code before the
+  comment on the opening line makes a `#include` on the closing line plain text (the compiler reports a stray `#`), and the scan
+  does not count it. A fixture pins this.
+
+## Evidence
+
+Measured in r4 on source pinned by SHA-256 (`MainWindow.cpp` `9f8eff0c`, test `f6939c9c`), each step run through the bounded
+helper in the r4 run directory with a 4 GiB job limit and a `*.validation.json` record carrying actual and expected exit:
+
+- `scope-edge-red`: a suspected scanner edge (line-start state not restored after a multi-line block comment, hiding a duplicate
+  directive after earlier code) did NOT reproduce. Actual exit 0, expected 1, 16 tests OK. The scanner is correct as written, so
+  it was left unchanged and no RED was forced. One pin test, which fails if a later change makes the scan disagree with the
+  preprocessor, was added.
+- `scope-green` exit 0 (16 tests). `collection` (`test_ci_collects_every_test`) exit 0 (37 tests).
+- `console-focused` exit 0: `PlaybackRgb16ToRgb8.*` including the thread-limit-2 child (observed team 2) and the nested child
+  (observed team 1), `failed=0`. It reused an existing console executable built after the converter header and console test
+  sources were last written; those files are unchanged in git.
+- `mainwindow` exit 0: `obj/MainWindow.o` compiled from the working-tree `MainWindow.cpp` with one requested job.
+- Ad hoc, not saved as a receipt: running the guard on f97's `MainWindow.cpp` reports the include at line 2429, depth 1, in a
+  namespace body (first namespace body at line 125); on the working tree it reports line 55, depth 0, with the first namespace body
+  at line 130 and no violations.
+
+Producer-reported only, from the r3 transcript: a RED of the new include-scope test on f97 and a GREEN after the move. No raw
+output for those two runs was saved, so they are narrative and not independent receipts; the r4 steps above replace them as the
+measured evidence.
+
+Not done: no full linked build or startup, no playback, no benchmark, no GUI, no ARM build or run, no output or hardware proof,
+and no independent adversary, review or CI on this head. Those remain owed.
+
 ## Limits
 
 - The AVX2 leaf and its dispatch share one predicate, `(__GNUC__ || __clang__) && (x86_64 || i386)`
