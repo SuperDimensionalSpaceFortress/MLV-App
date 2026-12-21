@@ -45,7 +45,7 @@ public static class BoundedIoProbe {
     }
     public static bool HoldsNoCaller() {
         return Mode == "preempt-before-cancel" || Mode == "uncancellable" || Mode == "open-after-grace"
-            || Mode.StartsWith("open-after-cancel-");
+            || Mode.StartsWith("open-after-cancel-") || Mode.StartsWith("pause-before-join-");
     }
     // Cancels issued before the caller returned (the caller's own bounded loop), summed over iterations.
     public static int CallerCancels;
@@ -90,13 +90,28 @@ public static class BoundedIoProbe {
         return long.Parse(Mode.Substring("resume-at-".Length, at - "resume-at-".Length));
     }
     public static long LeadUs() { return long.Parse(Mode.Substring(Mode.IndexOf("-lead-") + "-lead-".Length)); }
+    // PR 1098 r4 (adversary b32ea695 A1): the build joins in slices (JoinSliceMs seam present: SlicedJoin), so a Join that
+    // returns false BEFORE the deadline is a slice end, not the caller's timeout. ResumeForced: resume-at forces only the
+    // first Join of an iteration. "pause-before-join-<ms>": the caller is descheduled right before its first Join and
+    // resumes <ms> past the deadline (BeforeJoin), while the worker sits in a call no cancel ends.
+    public static bool SlicedJoin, ResumeForced, PauseDone;
+    public static int BeforeJoin(int waitMs) {
+        if (Mode.StartsWith("pause-before-join-") && !PauseDone) {
+            PauseDone = true;
+            long pauseMs = long.Parse(Mode.Substring("pause-before-join-".Length));
+            SpinPast(DeadlineTicks + pauseMs * System.Diagnostics.Stopwatch.Frequency / 1000L);
+        }
+        return waitMs;
+    }
     public static bool CallerWait(bool finished) {
-        if (Mode.StartsWith("resume-at-")) {
+        if (Mode.StartsWith("resume-at-") && !ResumeForced) {
+            ResumeForced = true;
             WorkerClosed.Wait(5000);
             SpinPast(DeadlineTicks + ResumeOffsetUs() * System.Diagnostics.Stopwatch.Frequency / 1000000L);
             ResumeTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             return false;
         }
+        if (!finished && SlicedJoin && System.Diagnostics.Stopwatch.GetTimestamp() < DeadlineTicks) return false;
         if (!finished) {
             CallerTimedOut.Set();
             // Hold the caller after its wait timed out until the worker has closed its handle.
@@ -106,20 +121,30 @@ public static class BoundedIoProbe {
     }
 }
 public static class BoundedIoDriver {
-    public static string Run(string mode, int iterations, int budgetMs) { return Run(mode, iterations, budgetMs, -1, -1); }
+    public static string Run(string mode, int iterations, int budgetMs) { return Run(mode, iterations, budgetMs, -1, -1, -1); }
+    public static string Run(string mode, int iterations, int budgetMs, int retryMs, int graceMs) { return Run(mode, iterations, budgetMs, retryMs, graceMs, -1); }
     // retryMs/graceMs > 0 set the caller's re-cancel seam (PR 1098 r2); a build without the seam reports seam=0.
-    public static string Run(string mode, int iterations, int budgetMs, int retryMs, int graceMs) {
+    // sliceMs > 0 sets the caller's Join slice (PR 1098 r4); a build without it reports sliceSeam=0.
+    public static string Run(string mode, int iterations, int budgetMs, int retryMs, int graceMs, int sliceMs) {
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static;
         var retryField = typeof(MLVBuildReleaseFinalPath).GetField("CancelRetryMs", flags);
         var graceField = typeof(MLVBuildReleaseFinalPath).GetField("CancelGraceMs", flags);
+        var sliceField = typeof(MLVBuildReleaseFinalPath).GetField("JoinSliceMs", flags);
+        BoundedIoProbe.SlicedJoin = sliceField != null;
         object savedRetry = retryField == null ? null : retryField.GetValue(null);
         object savedGrace = graceField == null ? null : graceField.GetValue(null);
+        object savedSlice = sliceField == null ? null : sliceField.GetValue(null);
         if (retryField != null && retryMs > 0) retryField.SetValue(null, retryMs);
         if (graceField != null && graceMs > 0) graceField.SetValue(null, graceMs);
-        try { return RunCases(mode, iterations, budgetMs, retryField != null && graceField != null); }
+        if (sliceField != null && sliceMs > 0) sliceField.SetValue(null, sliceMs);
+        try {
+            string row = RunCases(mode, iterations, budgetMs, retryField != null && graceField != null);
+            return row.Substring(0, row.Length - 1) + ",\"sliceSeam\":" + (sliceField != null ? 1 : 0) + "}";
+        }
         finally {
             if (retryField != null) retryField.SetValue(null, savedRetry);
             if (graceField != null) graceField.SetValue(null, savedGrace);
+            if (sliceField != null) sliceField.SetValue(null, savedSlice);
         }
     }
     static string RunCases(string mode, int iterations, int budgetMs, bool seam) {
@@ -136,6 +161,8 @@ public static class BoundedIoDriver {
             long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)budgetMs * System.Diagnostics.Stopwatch.Frequency / 1000L;
             BoundedIoProbe.DeadlineTicks = deadline;
             BoundedIoProbe.ResumeTicks = 0;
+            BoundedIoProbe.ResumeForced = false;
+            BoundedIoProbe.PauseDone = false;
             var res = new ProbeRes();
             bool to = false;
             ProbeRes ret = null;
@@ -174,6 +201,11 @@ public static class BoundedIoDriver {
                             return res;
                         }
                         default:
+                            if (mode.StartsWith("pause-before-join-")) {
+                                // A call no cancel ends; the driver releases it after the caller returned.
+                                BoundedIoProbe.ReleaseWork.Wait(10000);
+                                return res;
+                            }
                             if (mode.StartsWith("resume-at-")) {
                                 long lead = BoundedIoProbe.LeadUs();
                                 if (lead >= 0) {
@@ -203,7 +235,7 @@ public static class BoundedIoDriver {
             double overMs = (System.Diagnostics.Stopwatch.GetTimestamp() - deadline) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             if (to) { maxOverMs = Math.Max(maxOverMs, overMs); minOverMs = Math.Min(minOverMs, overMs); }
             BoundedIoProbe.CallerCancels += System.Threading.Volatile.Read(ref BoundedIoProbe.Cancels) - BoundedIoProbe.IterBase;
-            if (mode == "uncancellable" || mode == "open-after-grace") BoundedIoProbe.ReleaseWork.Set();
+            if (mode == "uncancellable" || mode == "open-after-grace" || mode.StartsWith("pause-before-join-")) BoundedIoProbe.ReleaseWork.Set();
             if (to) timedOutCount++;
             if (ret != null) { nonNull++; if (!object.ReferenceEquals(ret, res)) wrongResult++; }
             if (!BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
@@ -239,8 +271,9 @@ _PROBE_REWRITES = (
      "public static bool DuplicateHandle(IntPtr a, IntPtr b, IntPtr c, out IntPtr d, uint e, bool f, uint o) "
      "{ return BoundedIoProbe.Dup(a, b, c, out d, e, f, o); }"),
     (r"private static T RunBoundedIo<T>", "public static T RunBoundedIo<T>"),
-    # The caller's timed wait: done.Wait(waitMs) on e4e9ad13, th.Join(waitMs) after the G3 fix.
-    (r"\b((?:done\.Wait|th\.Join)\(waitMs\))", r"BoundedIoProbe.CallerWait(\1)"),
+    # The caller's timed wait: done.Wait(waitMs) on e4e9ad13, th.Join(waitMs) after the G3 fix (one Join per slice since
+    # PR 1098 r4). BeforeJoin is the descheduling seam between the sampled wait and the Join (adversary b32ea695 A1).
+    (r"\b(done\.Wait|th\.Join)\(waitMs\)", r"BoundedIoProbe.CallerWait(\1(BoundedIoProbe.BeforeJoin(waitMs)))"),
 )
 
 # (mode, budget ms): every interleaving at a 5 ms budget, 200 iterations each (the forced RED cases),
@@ -297,7 +330,8 @@ def run_bounded_io_probe(build_text: str, cases, timeout: int = 240) -> list:
             "$ErrorActionPreference = 'Stop'\n"
             "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:PROBE_CS))\n"
             "foreach ($case in ($env:PROBE_CASES | ConvertFrom-Json)) {\n"
-            "    if ($case.Count -ge 5) { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2], [int]$case[3], [int]$case[4]) }\n"
+            "    if ($case.Count -ge 6) { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2], [int]$case[3], [int]$case[4], [int]$case[5]) }\n"
+            "    elseif ($case.Count -ge 5) { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2], [int]$case[3], [int]$case[4]) }\n"
             "    else { [BoundedIoDriver]::Run([string]$case[0], [int]$case[1], [int]$case[2]) }\n"
             "}\n", encoding="utf-8")
         proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
@@ -453,6 +487,35 @@ class ProfilePlatform(unittest.TestCase):
                     early_results += r["nonNull"]
         self.assertGreater(early_results, 0, "no caller that resumed before the deadline got its result (vacuous sweep)")
         self.assertGreater(late_work, 0, "no worker reached its work on a late-resume point (vacuous sweep)")
+
+    @unittest.skipUnless(os.name == "nt", "kernel32 thread handles")
+    def test_bounded_io_a_caller_paused_before_its_join_returns_within_one_slice(self):
+        """TIMING-BOUND sweep (adversary b32ea695 A1, RED on b32ea695): the caller samples its wait, is descheduled right
+        before the Join and resumes <pause> ms past the deadline while the worker sits in a call no cancel ends. Swept over
+        budget {100, 600} ms x pause {0, 30, 150} ms x Join slice {5, 25} ms (retry 5, grace 20). The caller returns within
+        pause + slice + grace + retry (+ scheduling tolerance), never a fresh wait of the sampled remainder, and that bound
+        does not grow with the budget (the 100 vs 600 ms pin)."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        retry, grace, tol = 5, 20, 120.0
+        cases = [(f"pause-before-join-{p}", 3, budget, retry, grace, sl)
+                 for budget in (100, 600) for p in (0, 30, 150) for sl in (5, 25)]
+        rows = run_bounded_io_probe(build, cases, timeout=480)
+        self.assertEqual(len(rows), len(cases))
+        worst = {}
+        for (mode, it, budget, _r, _g, sl), r in zip(cases, rows):
+            p = int(mode[len("pause-before-join-"):])
+            with self.subTest(budget=budget, pause=p, slice=sl):
+                self.assertEqual((r["mode"], r["violations"], r["unclosed"], r["nonNull"], r["timedOut"]), (mode, 0, 0, 0, it), r)
+                self.assertLessEqual(r["maxOverMs"], p + sl + grace + retry + tol,
+                                     f"a caller paused before its Join waited a fresh sampled remainder: {r}")
+                self.assertGreaterEqual(r["minOverMs"], max(p, grace) - 2.0, f"returned before the pause/grace ended: {r}")
+                self.assertEqual(r["sliceSeam"], 1, r)
+                worst[(p, sl, budget)] = r["maxOverMs"]
+        for p in (0, 30, 150):
+            for sl in (5, 25):
+                with self.subTest(scaling=(p, sl)):
+                    self.assertLessEqual(worst[(p, sl, 600)] - worst[(p, sl, 100)], tol,
+                                         f"the overshoot grows with the budget: {worst}")
 
     @unittest.skipUnless(os.name == "nt", "Windows lock helper")
     def test_a_live_session_with_an_older_lock_helper_loaded_runs_this_revisions_helper(self):

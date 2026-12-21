@@ -222,6 +222,8 @@ public static class MLVBuildReleaseFinalPath {
     // CancelGraceMs + CancelRetryMs after it timed out, after at most CancelGraceMs / CancelRetryMs + 2 cancels.
     internal static int CancelRetryMs = 5;
     internal static int CancelGraceMs = 2000;
+    // PR 1098 r4 (adversary b32ea695 A1): the longest single Join of the caller's deadline wait (also a test seam).
+    internal static int JoinSliceMs = 25;
     private static T RunBoundedIo<T>(long deadlineTicks, out bool timedOut, Func<Func<bool>, T> work) where T : class {
         timedOut = false;
         long remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
@@ -274,9 +276,21 @@ public static class MLVBuildReleaseFinalPath {
         // adversary A2 (r1): the wait is re-derived from the absolute deadline right before Join, so a
         // caller descheduled after the first sample never waits a full fresh budget past the deadline.
         // adversary 0c125ea4 A2: the wait is FLOORED (never rounded up past the deadline).
-        remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
-        waitMs = remTicks <= 0 ? 0 : (int)Math.Min((long)int.MaxValue, remTicks * 1000L / System.Diagnostics.Stopwatch.Frequency);
-        if (!th.Join(waitMs)) {
+        // PR 1098 r4 (adversary b32ea695 A1): ONE relative Join of the whole remainder restarted a full fresh wait
+        // when the caller was descheduled between sampling it and the Join (600 s past a deadline already passed).
+        // The caller now joins in slices of at most JoinSliceMs, each re-derived from the absolute deadline, so a
+        // caller resumed after a pause returns at most one slice past the pause (then the grace below). The last Join
+        // is always one made at or past the deadline (a zero wait), so the timeout is decided by a Join, never by a
+        // clock read after it.
+        bool finished;
+        while (true) {
+            remTicks = deadlineTicks - System.Diagnostics.Stopwatch.GetTimestamp();
+            bool last = remTicks <= 0;
+            waitMs = last ? 0 : (int)Math.Min((long)Math.Max(1, JoinSliceMs), remTicks * 1000L / System.Diagnostics.Stopwatch.Frequency);
+            finished = th.Join(waitMs);
+            if (finished || last) break;
+        }
+        if (!finished) {
             if (System.Threading.Interlocked.CompareExchange(ref state, 2, 0) == 0) {
                 timedOut = true;
                 // adversary A1 (r1): never block on the gate. The worker holds it only to publish its
