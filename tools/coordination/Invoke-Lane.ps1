@@ -905,7 +905,7 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     $dir = Split-Path -Parent $Path
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
-    $effectiveWaitMs = if ($DeadlineQpc -gt 0) { [int][math]::Floor((Get-AgyRemainingMs $DeadlineQpc)) } else { $WaitTimeoutMs }
+    $effectiveWaitMs = if ($DeadlineQpc -gt 0) { [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))) } else { $WaitTimeoutMs }
     if ($effectiveWaitMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
@@ -918,14 +918,14 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
         $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4096, ($DeadlineQpc -gt 0))
         try {
             if ($DeadlineQpc -gt 0) {
-                $remWriteMs = [int][math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                $remWriteMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
                 if ($remWriteMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                 $cts = [System.Threading.CancellationTokenSource]::new($remWriteMs)
                 try {
                     $writeTask = $stream.WriteAsync($bytes, 0, $bytes.Length, $cts.Token)
                     if (-not $writeTask.Wait($remWriteMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                     $writeTask.GetAwaiter().GetResult()
-                    $remFlushMs = [int][math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                    $remFlushMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
                     if ($remFlushMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                     $cts.CancelAfter($remFlushMs)
                     $flushTask = $stream.FlushAsync($cts.Token)
