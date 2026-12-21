@@ -11430,6 +11430,16 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, 4096)
         return buf.value if 0 < n < 4096 else str(p)
 
+    @staticmethod
+    def long_name(p: Path) -> str:
+        """ADV-A2 r3 (hosted CI, TEMP = C:\\Users\\RUNNER~1\\...): the long spelling of an existing path, through GetLongPathNameW, the expansion Test-DvLocalReceiptRoot applies to the path it certifies.
+        A certificate is compared to this, never to the caller's TEMP spelling. Fails the test when the path cannot be expanded (it must exist)."""
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetLongPathNameW(str(p), buf, 32768)
+        if not 0 < n < 32768:
+            raise AssertionError(f"GetLongPathNameW({p}) failed")
+        return buf.value
+
     def test_adv_a2_a_drive_letter_is_judged_on_its_final_physical_location_not_on_its_spelling(self) -> None:
         # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): containment was judged on the GetFullPath SPELLING (`Q:\x\.claude-state\r`), so a SUBST letter that resolves into an agentShare or board
         # path, a letter mapped to a network location, and a letter whose mapping cannot be read were all certified (DriveInfo reports a SUBST letter as Fixed and an unmapped one as NoRootDirectory).
@@ -11629,10 +11639,11 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         # A6: a local floppy / optical letter plans, and the certificate is the path it judged (A8: the value, not only success)
         for dev in ("\\Device\\Floppy0", "\\Device\\CdRom0"):
             self.assertEqual(judge({q: dev}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {q}:\\x\\.claude-state\\r", dev)
-        # A8: a SUBST control certifies its SETTLED physical path, not its spelling
+        # A8: a SUBST control certifies its SETTLED physical path, not its spelling. r3 (hosted CI): that path is the LONG form (the runner's TEMP is spelled RUNNER~1, the certificate says runneradmin),
+        # so the expectation is derived per host through the same long-name expansion, never the TEMP spelling
         other = base / "elsewhere"
         other.mkdir()
-        self.assertEqual(judge({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {other}\\x\\.claude-state\\r")
+        self.assertEqual(judge({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {self.long_name(other)}\\x\\.claude-state\\r")
         # A5: the share is reached through a substituted letter whose route has 17 junctions; its location cannot be settled, so nothing is certified against it
         landing = base / "landing"
         (landing / "share").mkdir(parents=True)
