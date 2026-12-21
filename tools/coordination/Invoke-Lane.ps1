@@ -984,8 +984,9 @@ public static class MlvAgyParser {
         if (!isEscaped) return sb.ToString();
         var raw = sb.ToString();
         var unescaped = new System.Text.StringBuilder(raw.Length);
+        int uSteps = 0;
         for (int i = 0; i < raw.Length; i++) {
-            if ((i & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+            if ((++uSteps & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
             char ch = raw[i];
             if (ch != '\\' || i + 1 >= raw.Length) { unescaped.Append(ch); continue; }
             char esc = raw[++i];
@@ -1058,8 +1059,9 @@ public static class MlvAgyParser {
         if (pos >= len || utf8[pos] != (byte)'"') return false;
         pos++;
         strStart = pos;
+        int sSteps = 0;
         while (pos < len) {
-            if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+            if ((++sSteps & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
             byte b = utf8[pos];
             if (b == (byte)'"') {
                 strLen = pos - strStart;
@@ -4737,9 +4739,6 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
             "$($authority.backgroundGateTamperDetail) | $interpreterTamperDetail"
         } else { $interpreterTamperDetail }
     }
-}
-if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
-    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $failure = $null; $ResolvedModel = 'unknown'
 }
 if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated) -and -not $failure) {
     $failure = 'lane-output-truncated'

@@ -838,7 +838,7 @@ function Get-ProviderRefusal {
     }
     if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
     $scan = $Text
-    if (-not [string]::IsNullOrEmpty($Prompt)) {
+    if ($Engine -ne 'agy' -and -not [string]::IsNullOrEmpty($Prompt)) {
         $needle = $Prompt -replace "`r`n", "`n"
         $hay    = $scan   -replace "`r`n", "`n"
         $i = $hay.IndexOf($needle, [System.StringComparison]::Ordinal)
