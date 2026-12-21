@@ -11669,6 +11669,166 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             self.assertEqual(judge({q: vol}, f"{q}:{tail}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "a second letter spelled through a short alias without '~' was certified")
             self.assertEqual(judge({}, f"{base}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "the share's own letter spelled through a short alias without '~' was certified")
 
+    def judge_real(self, path: str, shares: list) -> str:
+        """ADV-A2 r6: Test-DvLocalReceiptRoot with NO seam (the real QueryDosDevice, attribute and long-name lookups): 'CERT <path>' or 'REFUSED'."""
+        sh = ", ".join(f"'{psq(s)}'" for s in shares)
+        script = (
+            f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+            "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+        )
+        out = self.run_ps(script).splitlines()
+        self.assertTrue(out and (out[-1] == "REFUSED" or out[-1].startswith("CERT ")), out)
+        return out[-1]
+
+    def test_adv_a2_r6_a1_links_inside_a_real_subst_letter_count_toward_the_one_link_budget(self) -> None:
+        # adversary pass 4 A1 (head 4e07734c): after a link rewrite onto a SUBST letter spelling, the walk examined `Q:\exit` directly. Windows followed the junctions hidden inside Q:'s target and
+        # resolved the exit link, so 16 of 18 links never reached the budget and the route was certified. The QueryDosDevice seam cannot reproduce that hidden traversal, so a REAL `subst` letter is
+        # mapped (no admin needed) and removed in a finally. Junctions only (no symlink privilege): head -> Q:\exit, Q: = subst of j01, j01 -> ... -> jNN -> landing, landing\exit -> safe.
+        # NN = 16 is 18 links: refused. NN = 14 is 16 links: certified, as the long form of safe\receipts. A share that is the 18-link head refuses the whole judgement.
+        if not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no junction support")
+        subst = shutil.which("subst")
+        if subst is None:
+            self.skipTest("no subst on this host")
+        import _winapi
+        base = Path(self.long_name(self.clean_base()))
+
+        def route(n_junctions: int, name: str):
+            case = base / name
+            landing = case / "landing"
+            landing.mkdir(parents=True)
+            safe = case / ".claude-state" / "safe"
+            safe.mkdir(parents=True)
+            _winapi.CreateJunction(str(safe), str(landing / "exit"))
+            prev = landing
+            for i in range(n_junctions, 0, -1):
+                j = case / f"j{i:02d}"
+                _winapi.CreateJunction(str(prev), str(j))
+                prev = j
+            return case, safe
+
+        def with_letter(target: Path, body):
+            free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
+            if not free:
+                self.skipTest("no unused drive letter")
+            q = free[0]
+            made = subprocess.run([subst, f"{q}:", str(target)], capture_output=True, text=True, timeout=60)
+            if made.returncode != 0:
+                self.skipTest(f"subst failed on this host: {made.stdout}{made.stderr}")
+            try:
+                return body(q)
+            finally:
+                subprocess.run([subst, f"{q}:", "/D"], capture_output=True, text=True, timeout=60)
+
+        def run(n_junctions: int, name: str):
+            case, safe = route(n_junctions, name)
+
+            def body(q: str):
+                self.assertTrue(Path(f"{q}:\\exit").exists(), f"the subst letter {q}: does not reach the route")
+                head = case / ".claude-state" / "head"
+                _winapi.CreateJunction(f"{q}:\\exit", str(head))
+                outside = base / f"{name}-elsewhere" / ".claude-state" / "r"
+                return (self.judge_real(f"{head}\\receipts", [str(base / "agent-share")]),
+                        self.judge_real(str(outside), [str(head)]), safe, outside)
+            return with_letter(case / "j01", body)
+
+        cert, share_row, safe, outside = run(14, "ok")
+        self.assertEqual(cert, f"CERT {safe}\\receipts", "head + 14 junctions + exit = 16 links must settle on the physical safe path")
+        self.assertEqual(share_row, f"CERT {outside}", "a share whose route is 16 links settles; an unrelated receipt root stays certified")
+        cert, share_row, _safe, _outside = run(16, "bad")
+        self.assertEqual(cert, "REFUSED", "head + 16 junctions inside a subst letter + exit = 18 links was certified")
+        self.assertEqual(share_row, "REFUSED", "a share whose route is 18 links through a subst letter was settled instead of refusing the judgement")
+
+    def test_adv_a2_r6_a2_an_existing_prefix_whose_long_name_cannot_be_read_is_refused(self) -> None:
+        # adversary pass 4 A2 (head 4e07734c): when GetLongPathNameW fails for an EXISTING prefix (ERROR_ACCESS_DENIED under a parent that allows traversal but not listing), the normaliser returned the
+        # unexpanded spelling as the comparison key, so a short alias compared unequal to the share's long form and a path inside the share was certified. Without SeRestorePrivilege the alias is the
+        # natural 8.3 one; denying Everyone (RD) on the parent makes the long-name lookup fail while the attributes stay readable. The deny is removed in a finally.
+        base = Path(self.long_name(self.clean_base()))
+        share = base / "agent-share-long-name"
+        (share / ".claude-state").mkdir(parents=True)
+        alias = Path(self.short_form(share)).name
+        if alias.lower() == share.name.lower():
+            self.skipTest("this volume makes no 8.3 short names")
+        cand = f"{base}\\{alias}\\.claude-state\\r"
+        self.assertEqual(self.judge_real(cand, [str(share)]), "REFUSED", "control: the short alias of the share, readable, is the share")
+        icacls = shutil.which("icacls")
+        if icacls is None:
+            self.skipTest("no icacls on this host")
+        denied = subprocess.run([icacls, str(base), "/deny", "*S-1-1-0:(RD)"], capture_output=True, text=True, timeout=60)
+        if denied.returncode != 0:
+            self.skipTest(f"icacls could not deny listing: {denied.stdout}{denied.stderr}")
+        try:
+            buf = ctypes.create_unicode_buffer(32768)
+            if 0 < ctypes.windll.kernel32.GetLongPathNameW(f"{base}\\{alias}", buf, 32768) < 32768:
+                self.skipTest("this host still expands the short name under a list deny")
+            self.assertTrue(os.path.isdir(f"{base}\\{alias}"), "the alias must stay readable under the list deny")
+            self.assertEqual(self.judge_real(cand, [str(share)]), "REFUSED", "an existing prefix whose long name cannot be read was certified inside the share")
+        finally:
+            subprocess.run([icacls, str(base), "/remove:d", "*S-1-1-0"], capture_output=True, text=True, timeout=60)
+
+    def test_adv_a2_r6_a2_property_a_failed_lookup_on_any_judged_prefix_is_never_a_certificate(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4 for the class of pass 4 A2 ("a lookup failure read as a usable answer"): seeded trials inject OS lookup failures through the module's
+        # $script:DvLookupFault seam ('long': GetLongPathNameW fails for a path at or under a faulted prefix, the way a parent that denies listing fails it; 'exists': the attribute lookup of
+        # exactly that path fails with an error that is not "not found"). The oracle does not read the implementation: a failed long-name lookup on an EXISTING prefix of the candidate or a
+        # share, or a failed attribute lookup on ANY prefix of them, is REFUSED; failures injected only on unrelated paths give the seam-off verdict.
+        import random
+        base = Path(self.long_name(self.clean_base()))
+        share = base / "agent-share"
+        (share / "x").mkdir(parents=True)
+        (base / "tree" / ".claude-state" / "a" / "b").mkdir(parents=True)
+        (base / "decoy" / "d").mkdir(parents=True)
+        shares = [str(share), str(base / "gone" / "share")]
+        cands = {
+            "outside-existing": (str(base / "tree" / ".claude-state" / "a" / "b"), "CERT"),
+            "outside-partly-new": (str(base / "tree" / ".claude-state" / "a" / "new" / "r"), "CERT"),
+            "inside-share": (str(share / "x" / ".claude-state" / "r"), "REFUSED"),
+        }
+
+        def prefixes(p: str) -> list:
+            parts = p.split("\\")
+            return ["\\".join(parts[:i]) for i in range(2, len(parts) + 1)]
+
+        decoys = [str(base / "decoy"), str(base / "decoy" / "d"), str(base / "zzz" / "q")]
+        rng = random.Random(20261221)
+        trials = []
+        for _ in range(60):
+            name = rng.choice(sorted(cands))
+            cand, baseline = cands[name]
+            judged = sorted(set(prefixes(cand)).union(*[prefixes(s) for s in shares]))
+            pool = judged + decoys
+            f_long = rng.sample(pool, rng.choice((0, 1, 1, 2)))
+            f_exists = rng.sample(pool, rng.choice((0, 0, 1)))
+            if rng.random() < 0.3:   # a third of the trials fault only unrelated paths: the verdict must not move
+                f_long, f_exists = rng.sample(decoys, 1), rng.sample(decoys, rng.choice((0, 1)))
+            existing = {p for p in judged if os.path.exists(p)}
+            refused = bool(set(f_exists) & set(judged)) or bool(set(f_long) & existing)
+            trials.append({"name": name, "path": cand, "long": f_long, "exists": f_exists, "expect": "REFUSED" if refused else baseline})
+        self.assertTrue(any(t["expect"] == "REFUSED" and cands[t["name"]][1] == "CERT" for t in trials), "the seed must fault a certified candidate")
+        self.assertTrue(any(t["expect"] == "CERT" for t in trials), "the seed must keep some certified trials")
+        spec = base / "trials.json"
+        spec.write_text(json.dumps({"shares": shares, "trials": trials, "baselines": {k: v[0] for k, v in cands.items()}}), encoding="utf-8")
+        script = (
+            f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+            f"$spec = [IO.File]::ReadAllText('{psq(spec)}') | ConvertFrom-Json\n"
+            "$shares = @($spec.shares)\n"
+            "$out = [ordered]@{ baseline = [ordered]@{}; trials = @() }\n"
+            "foreach ($p in $spec.baselines.PSObject.Properties) { $v = Test-DvLocalReceiptRoot -Path ([string]$p.Value) -AgentShares $shares; $out.baseline[$p.Name] = $(if ($null -ne $v) { 'CERT' } else { 'REFUSED' }) }\n"
+            "foreach ($t in $spec.trials) {\n"
+            "  $fault = { param($kind, $p) $p = ([string]$p).TrimEnd('\\'); if ($kind -eq 'long') { foreach ($f in @($t.long)) { if ($p.Equals([string]$f, [StringComparison]::OrdinalIgnoreCase) -or $p.StartsWith([string]$f + '\\', [StringComparison]::OrdinalIgnoreCase)) { return $true } } }\n"
+            "    else { foreach ($f in @($t.exists)) { if ($p.Equals([string]$f, [StringComparison]::OrdinalIgnoreCase)) { return $true } } }; return $false }.GetNewClosure()\n"
+            "  & (Get-Module DualVenueRunner) { param($f) $script:DvLookupFault = $f } $fault\n"
+            "  $v = Test-DvLocalReceiptRoot -Path ([string]$t.path) -AgentShares $shares\n"
+            "  $out.trials += $(if ($null -ne $v) { 'CERT' } else { 'REFUSED' })\n"
+            "  & (Get-Module DualVenueRunner) { $script:DvLookupFault = $null }\n"
+            "}\n"
+            "$out | ConvertTo-Json -Compress -Depth 4\n"
+        )
+        got = json.loads(self.run_ps(script).splitlines()[-1])
+        self.assertEqual(got["baseline"], {k: v[1] for k, v in cands.items()}, "seam-off baseline")
+        bad = [(t["name"], t["long"], t["exists"], t["expect"], g) for t, g in zip(trials, got["trials"]) if g != t["expect"]]
+        self.assertEqual(bad, [], f"{len(bad)} of {len(trials)} trials disagree with the oracle")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"

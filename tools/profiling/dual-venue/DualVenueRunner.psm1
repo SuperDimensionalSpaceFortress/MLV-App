@@ -788,6 +788,11 @@ $script:DvCultureFreeIgnoreCase = [System.Text.RegularExpressions.RegexOptions]'
 # 'NO_SUCH_DOS_DEVICE' is a letter with no DOS device at all (QueryDosDeviceW ERROR_FILE_NOT_FOUND), judged on its spelling (ADV-A2 r2).
 $script:DvDosDeviceQuery = $null
 
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 r6 (adversary pass 4 A2): a TEST SEAM only. $null (always, outside a test) leaves every attribute and long-name lookup of Test-DvLocalReceiptRoot to the OS; a test
+# assigns `{ param($kind, $path) <$true when that lookup must fail> }` in this module's scope: 'long' makes GetLongPathNameW fail for that path, 'exists' makes GetFileAttributesW fail with an
+# error that is not "not found". It lets a property test fault any prefix without changing an ACL.
+$script:DvLookupFault = $null
+
 function Test-DvUnderClaudeState {
     # Owner footage (a contact sheet, a receipt that names it) is only ever written where it stays local: a path with a
     # `.claude-state` segment (gitignored; never committed, PR-attached, bus-published or published as an artifact).
@@ -896,22 +901,40 @@ function Test-DvLocalReceiptRoot {
         }
         # ADV-A2 r2 (adversary pass 3 A1): GetFullPath expands a short name only when the spelling holds '~', and only through a letter that exists, but NTFS short aliases need not contain '~'
         # (SetFileShortName). $longOf long-normalises the longest EXISTING prefix of `X:\...` with GetLongPathNameW (the rest does not exist yet and is kept as spelled); used for COMPARISON keys only.
+        # r6 (adversary pass 4 A2): GetFileAttributesW is declared too, so an attribute lookup that FAILS is told apart from a path that is absent. A path of 248 characters or more is passed with the
+        # `\\?\` prefix (what .NET does), so a long path is looked up, never misread as an error.
         $dvNative = {
-            if (-not ('DvA2DosR2.Native' -as [type])) {
-                Add-Type -Namespace DvA2DosR2 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder l, uint n); public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); } public static string Long(string p) { var sb = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(p, sb, 32768); return (n == 0 || n >= 32768) ? null : sb.ToString(); }'
+            if (-not ('DvA2DosR6.Native' -as [type])) {
+                Add-Type -Namespace DvA2DosR6 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder l, uint n); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetFileAttributesW(string p); static string Ext(string p) { return (p.Length >= 248 && !p.StartsWith(@"\\?\")) ? @"\\?\" + p : p; } public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); } public static string Long(string p) { var sb = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(Ext(p), sb, 32768); if (n == 0 || n >= 32768) { return null; } var s = sb.ToString(); return s.StartsWith(@"\\?\") ? s.Substring(4) : s; } public static long Attr(string p, out int err) { uint a = GetFileAttributesW(Ext(p)); if (a == 0xFFFFFFFF) { err = System.Runtime.InteropServices.Marshal.GetLastWin32Error(); return -1; } err = 0; return (long)a; }'
             }
+        }
+        # r6 (adversary pass 4 A2 sibling, same class "a lookup failure read as a usable answer"): [IO.Directory]::Exists answered $false for ACCESS_DENIED, so a path that exists but cannot be
+        # read was treated as absent. $attrOf returns the attributes of an existing path, -1 for an ABSENT one (ERROR_FILE_NOT_FOUND 2, ERROR_PATH_NOT_FOUND 3, ERROR_INVALID_DRIVE 15,
+        # ERROR_NOT_READY 21), and THROWS for any other failure: the judgement's catch then refuses (fail closed).
+        $attrOf = {
+            param($p)
+            if ($null -ne $script:DvLookupFault -and (& $script:DvLookupFault 'exists' $p)) { throw "the attributes of $p cannot be read (test fault)" }
+            & $dvNative
+            $err = 0
+            $a = [DvA2DosR6.Native]::Attr($p, [ref]$err)
+            if ($a -ge 0) { return $a }
+            if ($err -in 2, 3, 15, 21) { return -1 }
+            throw "the attributes of $p cannot be read (Win32 error $err)"
         }
         $longOf = {
             param($p)
             $whole = $p.TrimEnd('\')
             if ($whole -notmatch '^[A-Za-z]:\\.') { return $whole }
             $head = $whole; $rest = ''
-            while ($head.Length -gt 3 -and -not ([IO.Directory]::Exists($head) -or [IO.File]::Exists($head))) {
+            while ($head.Length -gt 3 -and (& $attrOf $head) -lt 0) {
                 $i = $head.LastIndexOf('\'); $rest = $head.Substring($i) + $rest; $head = $head.Substring(0, $i)
             }
             if ($head.Length -le 3) { return $whole }
-            try { & $dvNative; $l = [DvA2DosR2.Native]::Long($head) } catch { $l = $null }
-            if ([string]::IsNullOrEmpty($l) -or $l -notmatch '^[A-Za-z]:\\') { return $whole }
+            $l = $null
+            if (-not ($null -ne $script:DvLookupFault -and (& $script:DvLookupFault 'long' $head))) { & $dvNative; $l = [DvA2DosR6.Native]::Long($head) }
+            # r6 (adversary pass 4 A2): an EXISTING prefix whose long name cannot be read (GetLongPathNameW fails, for example ERROR_ACCESS_DENIED under a parent that allows traversal but not
+            # listing) leaves the comparison key UNKNOWN: a short alias would compare unequal to the share's long form. It throws, so the judgement refuses (fail closed), never certifies.
+            if ([string]::IsNullOrEmpty($l) -or $l -notmatch '^[A-Za-z]:\\') { throw "the long name of $head cannot be read" }
             return ($l.TrimEnd('\') + $rest)
         }
         $norm = { param($x) & $longOf ([IO.Path]::GetFullPath(($x -replace '/', '\'))) }
@@ -938,9 +961,11 @@ function Test-DvLocalReceiptRoot {
                 $moved = $false
                 for ($i = 0; $i -lt $parts.Count; $i++) {
                     $acc = $acc + '\' + $parts[$i]
-                    if (-not [IO.Directory]::Exists($acc) -and -not [IO.File]::Exists($acc)) { break }
-                    if (([IO.File]::GetAttributes($acc) -band [IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
-                    $info = $(if ([IO.Directory]::Exists($acc)) { [IO.DirectoryInfo]::new($acc) } else { [IO.FileInfo]::new($acc) })
+                    # r6: an absent component ends the existing part; an existing one that cannot be read throws ($attrOf), so the walk never passes over it as absent
+                    $attr = & $attrOf $acc
+                    if ($attr -lt 0) { break }
+                    if (($attr -band [long][IO.FileAttributes]::ReparsePoint) -eq 0) { continue }
+                    $info = $(if (($attr -band [long][IO.FileAttributes]::Directory) -ne 0) { [IO.DirectoryInfo]::new($acc) } else { [IO.FileInfo]::new($acc) })
                     $target = $info.ResolveLinkTarget($false)
                     if ($null -eq $target) { continue }   # a reparse point that is not a link (a cloud placeholder, a dedup stub): not a redirect
                     $tail = @($(if ($i + 1 -lt $parts.Count) { $parts[($i + 1)..($parts.Count - 1)] } else { @() }))
@@ -958,6 +983,12 @@ function Test-DvLocalReceiptRoot {
                 $state.n = $state.n + 1
                 if ($state.n -gt 16) { return $null }   # this was the 17th link on the way (across every walk of the same judgement)
                 if ($judge -and -not (& $isLocal $cur)) { return $null }
+                # r6 (adversary pass 4 A1): a rewrite can land on a SUBST letter spelling (`head -> Q:\exit`). Windows follows the links inside that letter's target out of sight, so walking on
+                # through `Q:\...` counted none of them. The walk hands such a spelling back to $settle at once; $settle settles the letter and walks the PHYSICAL path with the same $state, so
+                # every link on the route is counted. An unreadable mapping is a refusal.
+                $phNow = & $physicalOf $cur
+                if ($null -eq $phNow) { return $null }
+                if (-not [string]::Equals($phNow, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $cur }
             }
         }
         # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): a drive letter is a SPELLING. `subst Q: D:\agent-share` (DriveInfo says Fixed), a letter mapped to a network location, and a letter whose mapping cannot be read
@@ -974,7 +1005,7 @@ function Test-DvLocalReceiptRoot {
             try {
                 & $dvNative
                 $err = 0
-                $t = [DvA2DosR2.Native]::Target(([string]$letter).ToUpperInvariant() + ':', [ref]$err)
+                $t = [DvA2DosR6.Native]::Target(([string]$letter).ToUpperInvariant() + ':', [ref]$err)
                 if ($null -eq $t -and $err -eq 2) { return 'NO_SUCH_DOS_DEVICE' }
                 return $t
             } catch { return $null }
@@ -1000,7 +1031,7 @@ function Test-DvLocalReceiptRoot {
         }
         # ADV-A2 r1 pass 1 (sol A1, A2): (A2) two letters can name ONE volume (C: and Q: both \Device\HarddiskVolume3), so the letter of a physical path is still a spelling. $deviceKey turns `X:\tail` into the VOLUME's own
         # name plus the tail (`\Device\HarddiskVolume3\tail`) after the letter is settled; shares and candidates are compared in that form too. (A1) links and substitutions COMPOSE: a SUBST target can be a junction,
-        # and a link target can be spelled through a SUBST letter. $settle alternates the link walk and the letter resolution until the path stops moving (at most 9 rounds; a path that is still moving is a refusal).
+        # and a link target can be spelled through a SUBST letter. $settle alternates the link walk and the letter resolution until the path stops moving (at most 19 rounds since r6; a path that is still moving is a refusal).
         $deviceKey = {
             param($p)
             if ($p.Length -eq 2) { $p = $p + '\' }   # ADV-A2 r1 pass 2 (sol A1): `D:` is what a normalised volume root trims to; it is the drive root `D:\` (a whole-volume share), not a malformed path
@@ -1028,11 +1059,13 @@ function Test-DvLocalReceiptRoot {
         }
         # pass 3 A3: the LETTER is settled before the links are walked, every round. Windows follows the links inside a SUBST target transparently, so a walk over the `Q:\...` spelling never saw them
         # and the 16-link budget missed them; walking the physical path counts every link on the route.
+        # r6 (pass 4 A1): the walk now stops at every letter change, so a round follows at least one link except the last two (a letter settled with no link behind it, then the fixed point):
+        # 16 links (the budget) + 2 settle-only rounds + 1 spare = 19 rounds at most; a path still moving after them is a refusal.
         $settle = {
             param($start, $judge)
             $cur = $start
             $linkState = @{ n = 0 }
-            for ($round = 0; $round -le 8; $round++) {
+            for ($round = 0; $round -le 18; $round++) {
                 $ph = & $physicalOf $cur
                 if ($null -eq $ph) { return $null }
                 if ($judge -and -not [string]::Equals($ph, $cur, [StringComparison]::OrdinalIgnoreCase) -and -not (& $isLocal $ph)) { return $null }
