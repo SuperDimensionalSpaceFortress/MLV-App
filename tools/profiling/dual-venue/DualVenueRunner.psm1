@@ -975,9 +975,9 @@ function Test-DvLocalReceiptRoot {
                         $t = $t.Substring(4)
                     }
                     if ($t -match '^[\\/]{2}') { return $null }
-                    # r6 (adversary pass 5 A5): the tail is joined as TEXT. Join-Path asks the PowerShell provider for the target's drive and threw DriveNotFound for a letter with no DOS device and no
-                    # PowerShell drive, so a link onto such a letter was refused before the no-device rule ($physicalOf) could judge its spelling.
-                    $cur = [IO.Path]::GetFullPath($(if ($tail.Count -gt 0) { $t.TrimEnd('\') + '\' + ($tail -join '\') } else { $t }))
+                    # r6 (adversary pass 5 A5 / pass 6 A2): Join-Path stays. On a letter with no DOS device and no PowerShell drive it throws DriveNotFound, so a link onto such a letter is REFUSED
+                    # (fail closed) here; certifying it would hand every caller a certificate whose own Join-Path (the evidence sibling, the leg, the strip preflight) throws raw instead of typed.
+                    $cur = [IO.Path]::GetFullPath($(if ($tail.Count -gt 0) { Join-Path $t ($tail -join '\') } else { $t }))
                     $moved = $true
                     break
                 }
@@ -1138,8 +1138,10 @@ function Test-DvLocalReceiptRoot {
         # r6 G7 / Dot 6546717175 / ADV-A3: the FINAL path is judged by the WHOLE rule again -- the `.claude-state` marker too, not only locality -- so a `.claude-state` component that is a
         # junction onto a directory outside every `.claude-state` is refused, and the certificate re-judges to itself (idempotent). A drive root is never a certificate.
         $final = $final.TrimEnd([char]92)
-        # r6 (adversary pass 5 A1): the certificate is the LONG form of the settled path. A SUBST target or a link target can spell an existing directory through a short alias without '~', which
-        # GetFullPath keeps; $longOf expands the existing prefix (one that cannot be read throws: refused), so the value written is the one canonical spelling and re-judges to itself.
+        # r6 (adversary pass 5 A1): the certificate is the LONG form of the settled path: no 8.3 alias survives in its existing prefix. A SUBST target or a link target can spell an existing directory
+        # through a short alias without '~', which GetFullPath keeps; $longOf expands it with GetLongPathNameW (an existing prefix that cannot be read throws: refused). It is NOT a case
+        # canonicaliser (pass 6 A3): GetLongPathNameW looks up only components that could be 8.3 names, so a longer component keeps the caller's case; NTFS compares names case-insensitively, so
+        # both spellings name one directory, and each certificate re-judges to itself.
         $final = & $longOf $final
         if ($final -notmatch '^[A-Za-z]:\\.') { return $null }
         if (-not (Test-DvUnderClaudeState -Path $final)) { return $null }

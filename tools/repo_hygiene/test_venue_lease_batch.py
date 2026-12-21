@@ -11717,13 +11717,12 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             if made.returncode != 0:
                 self.skipTest(f"subst failed on this host: {made.stdout}{made.stderr}")
             try:
-                result = body(q)
+                return body(q)
             finally:
                 undo = subprocess.run([subst, f"{q}:", "/D"], capture_output=True, text=True, timeout=60)
-            # pass 5 A3: the mapping this test made is proven gone, not assumed
-            self.assertEqual(undo.returncode, 0, f"subst {q}: /D failed: {undo.stdout}{undo.stderr}")
-            self.assertFalse(Path(f"{q}:\\").exists(), f"the subst letter {q}: is still mapped")
-            return result
+                # pass 5 A3 / pass 6 A4: the mapping is proven gone INSIDE the finally, so a cleanup failure is raised even when the body failed or skipped
+                if undo.returncode != 0 or Path(f"{q}:\\").exists():
+                    raise AssertionError(f"subst {q}: /D did not remove the mapping (exit {undo.returncode}): {undo.stdout}{undo.stderr}")
 
         def run(n_junctions: int, name: str):
             case, safe = route(n_junctions, name)
@@ -11770,11 +11769,10 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             self.assertEqual(self.judge_real(cand, [str(share)]), "REFUSED", "an existing prefix whose long name cannot be read was certified inside the share")
         finally:
             undo = subprocess.run([icacls, str(base), "/remove:d", "*S-1-1-0"], capture_output=True, text=True, timeout=60)
-        # pass 5 A4: the deny entry this test added is proven gone (exit code and an ACL read-back), not assumed
-        self.assertEqual(undo.returncode, 0, f"icacls /remove:d failed: {undo.stdout}{undo.stderr}")
-        acl = subprocess.run([icacls, str(base)], capture_output=True, text=True, timeout=60)
-        self.assertEqual(acl.returncode, 0, acl.stdout + acl.stderr)
-        self.assertNotIn("DENY", acl.stdout.upper(), f"the list deny is still on {base}: {acl.stdout}")
+            # pass 5 A4 / pass 6 A4: the deny entry is proven gone (exit code and an ACL read-back) INSIDE the finally, so a cleanup failure is raised even when the body skipped or failed
+            acl = subprocess.run([icacls, str(base)], capture_output=True, text=True, timeout=60)
+            if undo.returncode != 0 or acl.returncode != 0 or "DENY" in acl.stdout.upper():
+                raise AssertionError(f"the list deny is still on {base} (remove exit {undo.returncode}): {undo.stdout}{undo.stderr}{acl.stdout}")
 
     def test_adv_a2_r6_a2_property_a_failed_lookup_on_any_judged_prefix_is_never_a_certificate(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4 for the class of pass 4 A2 ("a lookup failure read as a usable answer"): seeded trials inject OS lookup failures through the module's
@@ -11873,34 +11871,26 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         self.assertEqual(judge({}, f"{base}\\RTREE\\.claude-state\\receipts"), want, "a direct spelling in another case was certified as spelled")
         self.assertEqual(judge({}, want[len("CERT "):]), want, "the certificate re-judges to itself")
         with self.subTest(row="short-alias-without-tilde"):
+            # pass 6 A5: the token is never adjusted (no privilege state outlives this row); like the pass 3 fixture, the row runs only where SetFileShortNameW already works
             k = ctypes.WinDLL("kernel32", use_last_error=True)
-            a = ctypes.WinDLL("advapi32", use_last_error=True)
             aliased = base / "local-receipt-tree"
             (aliased / ".claude-state").mkdir(parents=True)
-            tok = ctypes.c_void_p()
-            luid = (ctypes.c_uint32 * 2)()
-            enabled = False
-            if a.OpenProcessToken(ctypes.c_void_p(k.GetCurrentProcess()), 0x0020 | 0x0008, ctypes.byref(tok)) and a.LookupPrivilegeValueW(None, "SeRestorePrivilege", luid):
-                tp = (ctypes.c_uint32 * 4)(1, luid[0], luid[1], 2)
-                a.AdjustTokenPrivileges(tok, False, tp, 0, None, None)
-                enabled = ctypes.get_last_error() == 0
-                k.CloseHandle(tok)
             k.CreateFileW.restype = ctypes.c_void_p
             k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
             k.SetFileShortNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
             named = False
-            if enabled:
-                h = k.CreateFileW(str(aliased), 0x40000000 | 0x00010000, 0x7, None, 3, 0x02000000, None)
-                if h not in (None, ctypes.c_void_p(-1).value):
-                    named = bool(k.SetFileShortNameW(ctypes.c_void_p(h), "LOCALX"))
-                    k.CloseHandle(ctypes.c_void_p(h))
+            h = k.CreateFileW(str(aliased), 0x40000000 | 0x00010000, 0x7, None, 3, 0x02000000, None)
+            if h not in (None, ctypes.c_void_p(-1).value):
+                named = bool(k.SetFileShortNameW(ctypes.c_void_p(h), "LOCALX"))
+                k.CloseHandle(ctypes.c_void_p(h))
             if not named:
-                self.skipTest("this token cannot set a short name (SeRestorePrivilege)")
+                self.skipTest("this token cannot set a short name (SeRestorePrivilege not enabled)")
             self.assertEqual(judge({q: f"\\??\\{base}\\LOCALX"}, f"{q}:\\.claude-state\\receipts"), f"CERT {aliased}\\.claude-state\\receipts", "a SUBST target spelled through a short alias without '~' was certified as spelled")
 
-    def test_adv_a2_r6_pass5_a5_a_link_onto_a_letter_with_no_dos_device_is_judged_on_its_spelling(self) -> None:
-        # adversary pass 5 A5 (pre-existing): the link walk joined the tail with Join-Path, which asks the PowerShell provider for the target's drive and threw DriveNotFound for a letter with no DOS
-        # device and no PowerShell drive, so the link was refused before the no-device rule (ADV-A1: such a letter names no location and is judged on its spelling) could apply. No seam: a real free letter.
+    def test_adv_a2_r6_pass6_a2_a_link_onto_a_letter_with_no_dos_device_is_refused(self) -> None:
+        # adversary pass 5 A5 (pre-existing) asked for a link onto a letter with no DOS device and no PowerShell drive to be judged on its spelling; pass 6 A2 showed that certificate breaks every
+        # caller's own Join-Path (the batch's evidence sibling, the leg, the strip preflight: DriveNotFound, raw, not typed). The link walk keeps Join-Path, so such a link is REFUSED (fail closed)
+        # and the callers keep their typed refusal. No seam: a real free letter.
         free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
         if not free:
             self.skipTest("no unused drive letter")
@@ -11911,8 +11901,8 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             os.symlink(f"{q}:\\.claude-state", str(base / ".claude-state" / "head"), target_is_directory=True)
         except OSError:
             self.skipTest("directory symlinks are not permitted for this user")
-        self.assertEqual(self.judge_real(f"{base}\\.claude-state\\head\\receipts", [str(base / "agent-share")]), f"CERT {q}:\\.claude-state\\receipts")
-        self.assertEqual(self.judge_real(f"{base}\\.claude-state\\head\\receipts", [f"{q}:\\.claude-state"]), "REFUSED", "the spelled no-device target is still held to the shares")
+        self.assertEqual(self.judge_real(f"{base}\\.claude-state\\head\\receipts", [str(base / "agent-share")]), "REFUSED", "a link onto a letter with no DOS device was certified")
+        self.assertTrue(self.judge_real(f"{base}\\.claude-state\\receipts", [str(base / "agent-share")]).startswith("CERT "), "control: the same tree without the link is certified")
 
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
