@@ -102,16 +102,19 @@ public:
             // r12 (adversary 0616f786 A3 = ca447318 A1): the remainder is read right before the attempt, and a positive
             // deadline is checked on both sides of it: one already spent makes no attempt, and a lock taken after it
             // passed (a caller descheduled before or inside the attempt) is let go again, not held. A 0 ms caller is a
-            // probe with no deadline to keep, so its one attempt stands.
-            const qint64 fileWaitMs = qMax<qint64>( 0, waitMs - waited.elapsed() );
-            const bool deadlineSpent = waitMs > 0 && fileWaitMs == 0;
+            // probe with no deadline to keep, so its one attempt stands. r12 fix iteration 1 (adversary 1e3caeb0 A1): in
+            // nanoseconds, so a lock taken in the deadline's own millisecond, after it, is not read as on time.
+            const qint64 deadlineNs = static_cast<qint64>( waitMs ) * 1000000;
+            const qint64 leftNs = deadlineNs - waited.nsecsElapsed();
+            const bool deadlineSpent = waitMs > 0 && leftNs <= 0;
+            const qint64 fileWaitMs = qMax<qint64>( 0, leftNs / 1000000 );
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
             s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );
             if( void ( *after )() = fpmMapStateLockAfterAttemptForTest().load() ) after();
-            if( s.held && waitMs > 0 && waited.elapsed() > waitMs )
+            if( s.held && waitMs > 0 && waited.nsecsElapsed() > deadlineNs )
             {
                 s.file->unlock();
                 s.held = false;
