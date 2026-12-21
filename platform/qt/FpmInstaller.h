@@ -138,9 +138,15 @@ public:
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
+            // r14 (adversary 475c6a5b A4): the deadline is read again at the attempt itself, so a caller paused after the
+            // first sample (descheduled, or held up making the lock file) makes no attempt once it is spent and is given
+            // only what is left of it, never the first sample's stale budget
+            const qint64 attemptLeftNs = deadlineNs - elapsedNs();
+            const bool spentAtAttempt = deadlineSpent || ( waitMs > 0 && attemptLeftNs <= 0 );
+            const qint64 attemptWaitMs = qMin<qint64>( fileWaitMs, qMax<qint64>( 0, attemptLeftNs / 1000000 ) );
             if( void ( *attempt )( qint64, qint64 ) = fpmMapStateLockAttemptForTest().load() )
-                attempt( elapsedNs(), deadlineSpent ? -1 : fileWaitMs );
-            s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );
+                attempt( deadlineNs - attemptLeftNs, spentAtAttempt ? -1 : attemptWaitMs );
+            s.held = !spentAtAttempt && s.file->tryLock( static_cast<int>( attemptWaitMs ) );
             if( void ( *after )() = fpmMapStateLockAfterAttemptForTest().load() ) after();
             if( s.held && waitMs > 0 && elapsedNs() > deadlineNs )
             {
@@ -209,13 +215,17 @@ inline bool fpmReadAllChecked( QFile &file, QByteArray *bytes )
 // r10 fix iteration 1 (adversary 3f01d227 A3, A6): the install sequence moves BEFORE the maps change, under the lock, and
 // an install whose sequence cannot be written changes no map; one that then changed nothing puts the sequence back (no
 // look runs in between: every look that acts holds the lock; a put-back that fails leaves only a spurious cancellation).
-inline QByteArray fpmInstallSequenceRead()
+// r14 (adversary 475c6a5b A2): *ok is false when the sequence exists but cannot be read (it does not open, or its read
+// fails), which is not the same as an absent or empty sequence
+inline QByteArray fpmInstallSequenceRead( bool *ok = nullptr )
 {
     QFile current( fpmInstallSequencePath() );
-    if( !current.open( QIODevice::ReadOnly ) ) return QByteArray();
     QByteArray bytes;
-    fpmReadAllChecked( current, &bytes );
-    return bytes;
+    bool readOk = true;
+    if( current.open( QIODevice::ReadOnly ) ) readOk = fpmReadAllChecked( current, &bytes );
+    else readOk = !QFileInfo::exists( fpmInstallSequencePath() );
+    if( ok ) *ok = readOk;
+    return readOk ? bytes : QByteArray();
 }
 inline bool fpmInstallSequenceStore( const QByteArray &value )
 {
@@ -229,7 +239,15 @@ inline bool fpmInstallSequenceStore( const QByteArray &value )
 // called under a held FpmMapStateLock before a write that may change the maps; false: nothing may be written
 inline bool fpmInstallSequenceAdvance( QByteArray *before )
 {
-    *before = fpmInstallSequenceRead();
+    // r14 (adversary 475c6a5b A2): a sequence that cannot be read is not advanced from nothing (that would store 1 over
+    // it, and a put-back would remove it): nothing may be written
+    bool readOk = false;
+    *before = fpmInstallSequenceRead( &readOk );
+    if( !readOk )
+    {
+        qWarning().noquote() << "FpmInstaller: could not read the install sequence" << fpmInstallSequencePath();
+        return false;
+    }
     if( !fpmInstallSequenceStore( QByteArray::number( before->trimmed().toULongLong() + 1 ) ) )
     {
         qWarning().noquote() << "FpmInstaller: could not advance the install sequence" << fpmInstallSequencePath();
@@ -264,15 +282,19 @@ inline std::atomic<void ( * )( QFileInfoList * )> &fpmMapListingForTest()
 // test lists a folder whose executable name carries wildcard characters.
 inline QFileInfoList fpmMapListing( const QString &dirPath, const QString &executable, bool *listed )
 {
-    QFileInfoList maps = QDir( dirPath )
-        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ) << executable, QDir::Files | QDir::Hidden, QDir::Name );
+    // r14 (adversary 475c6a5b A3): no name filter: a filter is a wildcard pattern, so an executable named with wildcard
+    // characters (MLVApp[stable].exe) would not match its own literal name and every look would read as unlisted. The
+    // whole folder is listed and each name is compared literally.
+    QFileInfoList maps = QDir( dirPath ).entryInfoList( QDir::Files | QDir::Hidden, QDir::Name );
     if( void ( *listing )( QFileInfoList * ) = fpmMapListingForTest().load() ) listing( &maps );
     *listed = false;
     for( int i = maps.size() - 1; i >= 0; --i )
     {
-        if( maps[i].fileName().compare( executable, Qt::CaseInsensitive ) != 0 ) continue;
-        if( !executable.endsWith( QStringLiteral( ".fpm" ), Qt::CaseInsensitive ) ) maps.removeAt( i );
-        *listed = true;
+        const QString name = maps[i].fileName();
+        const bool isMap = name.endsWith( QStringLiteral( ".fpm" ), Qt::CaseInsensitive );
+        if( name.compare( executable, Qt::CaseInsensitive ) == 0 ) *listed = true;
+        else if( isMap ) continue;
+        if( !isMap ) maps.removeAt( i );
     }
     return maps;
 }
@@ -290,14 +312,14 @@ inline unsigned long long fpmMapStateFingerprint()
         // r10 (adversary c2d337df A2): every install by any MLV App process, including one undone before this look
         QFile sequence( fpmInstallSequencePath() );
         hash.addData( QByteArrayLiteral( "sequence:" ) );
+        // r13 (adversary 1e3caeb0 A6): a sequence that exists but cannot be read hides every install: a change at every look.
+        // r14 (adversary 475c6a5b A2): so is one that opens but whose read fails (an empty result is not an empty sequence)
         QByteArray bytes;
-        if( sequence.open( QIODevice::ReadOnly ) )
-        {
-            fpmReadAllChecked( sequence, &bytes );
-            hash.addData( bytes );
-        }
-        // r13 (adversary 1e3caeb0 A6): a sequence that exists but cannot be read hides every install: a change at every look
-        else if( QFileInfo::exists( fpmInstallSequencePath() ) )
+        bool readOk = true;
+        if( sequence.open( QIODevice::ReadOnly ) ) readOk = fpmReadAllChecked( sequence, &bytes );
+        else readOk = !QFileInfo::exists( fpmInstallSequencePath() );
+        if( readOk ) hash.addData( bytes );
+        else
             hash.addData( QByteArray( "unreadable-sequence:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
     }
     // r13 (adversary 1e3caeb0 A6): the listing also asks for the running executable, which sits in this folder, so a

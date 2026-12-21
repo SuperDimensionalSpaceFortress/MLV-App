@@ -100,6 +100,7 @@ private:
     QList<bool> m_pendingCounted;
     int m_expectedCount = 0;
     int m_installedCount = 0;
+    int m_skippedCount = 0;   // r14 (adversary 475c6a5b A1): DownloadAll entries of the camera whose link names another map
     unsigned long long m_mapsSavedBefore = 0;   // r11 (adversary d79713ec A5): the manager's map count at a download's start
 };
 

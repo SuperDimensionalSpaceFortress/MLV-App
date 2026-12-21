@@ -91,6 +91,7 @@ void FocusPixelMapManager::resetOperation()
     m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
+    m_skippedCount = 0;
 }
 
 void FocusPixelMapManager::checkMapAvailabilityAsync(mlvObject_t *pMlvObject)
@@ -153,6 +154,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
+    m_skippedCount = 0;
     ++m_generation;
     startDownloadUrl( QUrl( QString::fromLatin1( kFocusPixelCatalogUrl ) ) );
 }
@@ -297,12 +299,13 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         {
             for( const QJsonValue &entry : files )
             {
-                // r13 (adversary 1e3caeb0 A3): an entry whose link names another map is skipped
+                // r13 (adversary 1e3caeb0 A3): an entry whose link names another map is skipped. r14 (adversary 475c6a5b
+                // A1): and counted, so the set is not reported as installed (success tells the caller the camera's maps,
+                // the current clip's among them, are in place)
+                if( !entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) ) continue;
                 const QUrl url = entryMapUrl( entry.toObject() );
-                if( entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) && url.isValid() )
-                {
-                    m_pendingUrls.append( url );
-                }
+                if( url.isValid() ) m_pendingUrls.append( url );
+                else ++m_skippedCount;
             }
             if( m_pendingUrls.isEmpty() )
             {
@@ -373,6 +376,7 @@ void FocusPixelMapManager::advanceDownloadQueue()
     const Mode mode = m_mode;
     const int installed = m_installedCount;
     const int expected = m_expectedCount;
+    const int skipped = m_skippedCount;
     resetOperation();
     if( mode == Mode::InstallUpdates )
     {
@@ -380,7 +384,7 @@ void FocusPixelMapManager::advanceDownloadQueue()
     }
     else
     {
-        emit downloadFinished( installed > 0 );
+        emit downloadFinished( installed > 0 && skipped == 0 );   // r14 (adversary 475c6a5b A1)
     }
 }
 
@@ -392,8 +396,10 @@ bool FocusPixelMapManager::installedMapOutdated( const QString &path, const QByt
     QCryptographicHash hash( QCryptographicHash::Sha1 );
     const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
     hash.addData( header.data(), header.size() + 1 );
+    // r14 (adversary 475c6a5b A2): a map whose read fails is not compared as an empty map (which every catalog blob id
+    // differs from): like one that cannot be opened, it is not outdated
     QByteArray bytes;
-    fpmReadAllChecked( f, &bytes );
+    if( !fpmReadAllChecked( f, &bytes ) ) return false;
     hash.addData( bytes );
     return hash.result().toHex() != catalogSha;
 }
