@@ -70,6 +70,13 @@ inline std::atomic<void ( * )()> &fpmMapStateLockBetweenWaitsForTest()
     static std::atomic<void ( * )()> hook{ nullptr };
     return hook;
 }
+// r12 fix iteration 1 (adversary 1e3caeb0 A1): a test seam run right after the cross-process attempt, where a caller can be
+// held up past its deadline inside the attempt. Only tests set it.
+inline std::atomic<void ( * )()> &fpmMapStateLockAfterAttemptForTest()
+{
+    static std::atomic<void ( * )()> hook{ nullptr };
+    return hook;
+}
 
 class FpmMapStateLock
 {
@@ -103,6 +110,7 @@ public:
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
             s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );
+            if( void ( *after )() = fpmMapStateLockAfterAttemptForTest().load() ) after();
             if( s.held && waitMs > 0 && waited.elapsed() > waitMs )
             {
                 s.file->unlock();

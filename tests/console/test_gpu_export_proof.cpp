@@ -2541,6 +2541,64 @@ TEST(GpuExportProof, R12AALockTakenAfterThePositiveDeadlineIsRefused)
     ASSERT_TRUE(probeHeld);
 }
 
+/* r12 fix iteration 1 (adversary 1e3caeb0 A1): the deadline is not rounded to whole milliseconds. A look with W = 20 ms
+ * samples its remainder at W - 0.5 ms (a spin between the waits, no sleep, so no timer granularity: a whole-millisecond
+ * clock reads 19 and leaves 1 ms, so the attempt is made), takes the free cross-process lock, and is then held up inside
+ * the attempt (a spin through the after-attempt seam) until W + d, d swept from 0.1 to 0.9 ms in 0.1 ms steps (9 points,
+ * the deadline's own millisecond). The lock was taken after the deadline: it is refused at every point, in every trial (a
+ * whole-millisecond check reads W there and lets it through). The other side of the bound: a look whose attempt ends at
+ * W - 5 ms is held (fastest of three trials). */
+static QElapsedTimer g_r12LookClock;
+static std::atomic<long long> g_r12SampleAtNs{ 0 };
+static std::atomic<long long> g_r12AttemptEndsAtNs{ 0 };
+static void r12SpinToSample()
+{
+    g_r12LookClock.start();
+    while( g_r12LookClock.nsecsElapsed() < g_r12SampleAtNs.load() ) {}
+}
+static void r12SpinToAttemptEnd()
+{
+    while( g_r12LookClock.nsecsElapsed() < g_r12AttemptEndsAtNs.load() ) {}
+}
+
+TEST(GpuExportProof, R12BALockTakenWithinAMillisecondPastTheDeadlineIsRefused)
+{
+    const int waitMs = 20;
+    const long long msNs = 1000000LL;
+    int points = 0;
+    bool lateRefused = true;
+    g_r12SampleAtNs = waitMs * msNs - msNs / 2;
+    fpmMapStateLockBetweenWaitsForTest() = &r12SpinToSample;
+    fpmMapStateLockAfterAttemptForTest() = &r12SpinToAttemptEnd;
+    for( int tenthMs = 1; tenthMs <= 9; ++tenthMs )
+    {
+        g_r12AttemptEndsAtNs = waitMs * msNs + tenthMs * ( msNs / 10 );
+        for( int trial = 0; trial < 3; ++trial )
+        {
+            bool held = false;
+            {
+                const FpmMapStateLock look(waitMs);
+                held = look.held();
+            }
+            if( held ) lateRefused = false;
+        }
+        ++points;
+    }
+    g_r12SampleAtNs = 10 * msNs;
+    g_r12AttemptEndsAtNs = ( waitMs - 5 ) * msNs;
+    bool insideHeld = false;
+    for( int trial = 0; trial < 3 && !insideHeld; ++trial )
+    {
+        const FpmMapStateLock look(waitMs);
+        insideHeld = look.held();
+    }
+    fpmMapStateLockBetweenWaitsForTest() = nullptr;
+    fpmMapStateLockAfterAttemptForTest() = nullptr;
+    ASSERT_EQ(9, points);
+    ASSERT_TRUE(lateRefused);
+    ASSERT_TRUE(insideHeld);
+}
+
 /* r12 (adversary 0616f786 A7): the proof store is out of reach when clip A's failing receipt arrives (the passing proof is
  * not visible: moved away), and the revocation's marker and settings writes both fail (the seam). The maps then change
  * and the run ends as a cancellation. When the store comes back with the old passing proof, nothing on disk revokes it,
