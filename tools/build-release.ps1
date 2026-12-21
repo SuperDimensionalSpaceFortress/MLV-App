@@ -58,7 +58,10 @@ $describe += $(if ($dirty) { '-dirty' } else { '' })
 $tag = $head.Substring(0,12) + $(if ($dirty) { '-dirty' } else { '' })
 # adversary A8 (r1): the scratch build dir is per process, so two concurrent releases of one tag
 # (separate -OutRoot) never delete each other's finished app or oracle.
-$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag + "-" + $PID)
+# PR 1098 r4 (adversary b32ea695 A2): per INVOCATION, not per process: two runspaces of one pwsh share $PID,
+# so a per-run nonce keeps their scratch build and launch-probe dirs apart.
+$runNonce = [guid]::NewGuid().ToString('N')
+$bd  = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvbuild-" + $tag + "-" + $PID + "-" + $runNonce)
 if (Test-Path -LiteralPath $bd) { Remove-Item -LiteralPath $bd -Recurse -Force }   # fresh, no object reuse
 New-Item -ItemType Directory -Force -Path $bd | Out-Null
 Write-Host "Clean build: HEAD=$head dirty=$dirty -> $bd"
@@ -514,6 +517,16 @@ public static class MLVBuildReleaseFinalPath {
             if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                 $held = $false
             }
+        } catch {
+            # PR 1098 r4 (adversary b32ea695 A7): any other mutex failure (WaitHandleCannotBeOpenedException for a
+            # same-named object of another type, an I/O error) releases the exclusive lock stream before it escapes,
+            # so an in-process caller never keeps the lock file open until finalization.
+            if ($null -ne $mutex) { try { $mutex.Dispose() } catch {} }
+            $mutex = $null
+            if ($null -ne $lockStream) { try { $lockStream.Dispose() } catch {} }
+            $lockStream = $null
+            $held = $false
+            throw
         }
         if ($held -and ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
             if ($null -ne $mutex) {
@@ -734,7 +747,7 @@ Write-Host "OK: ffmpeg.exe installed from the pinned payload (sha256 $($deploy.f
 #    Qt6/MinGW import AND load the platforms/ plugin), prints help, and exits 0. A DLL-load
 #    NTSTATUS here (0xC0000135 etc.) proves the deploy is incomplete -> fail closed.
 $dllLoadFailures = @(-1073741515, -1073741701, -1073741511)  # 0xC0000135, 0xC000007B, 0xC0000139
-$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag + "-" + $PID)
+$probeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mlvprobe-" + $tag + "-" + $PID + "-" + $runNonce)
 if (Test-Path -LiteralPath $probeDir) { Remove-Item -LiteralPath $probeDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
 $cleanPath = @(

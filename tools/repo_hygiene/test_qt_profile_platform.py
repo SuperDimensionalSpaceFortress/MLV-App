@@ -482,6 +482,68 @@ class ProfilePlatform(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("HELD_WITH_CURRENT_HELPER", proc.stdout)
 
+    @unittest.skipUnless(os.name == "nt", "Windows named objects and lock helper")
+    def test_a_mutex_failure_after_the_file_lock_releases_the_lock_stream(self):
+        """adversary b32ea695 A7 (RED on b32ea695): the exclusive lock file is open and the named mutex constructor then
+        throws (a same-named event exists: WaitHandleCannotBeOpenedException). The failure escapes, and the SAME session
+        can open the lock file exclusively right after it, so no stream was left for finalization."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "mutex_fault.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + lock_src + "\n"
+                "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "if (-not $l.held) { throw 'lock not held' }\n"
+                "$full = [string]$l.target\n"
+                "Exit-BuildPackageLock -LockState $l\n"
+                "$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant()))).Replace('-', '').Substring(0, 16)\n"
+                "$lockFile = Join-Path (Split-Path -Parent $full) ('.MLVAppBuildRelease-' + $hash + '.lock')\n"
+                "if (-not (Test-Path -LiteralPath $lockFile)) { throw \"probe drift: no lock file $lockFile\" }\n"
+                "$evt = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, \"Global\\MLVAppBuildRelease-$hash\")\n"
+                "$threw = $false\n"
+                "$open = $false\n"
+                # No GC between the fault and the reopen: a leaked stream would otherwise be closed by its finalizer
+                # at a random time, so only an explicit dispose on the fault path lets the reopen succeed.
+                "$noGc = [GC]::TryStartNoGCRegion(100MB)\n"
+                "try { $l2 = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; if ($l2) { Exit-BuildPackageLock -LockState $l2 } }\n"
+                "catch { $threw = $true; \"THREW $($_.Exception.GetType().Name)\" }\n"
+                "try { $s = [IO.File]::Open($lockFile, 'Open', 'ReadWrite', 'None'); $s.Dispose(); $open = $true } catch { \"OPEN_FAILED $($_.Exception.Message)\" }\n"
+                "$gcHeld = $noGc -and ([System.Runtime.GCSettings]::LatencyMode -eq [System.Runtime.GCLatencyMode]::NoGCRegion)\n"
+                "if ($gcHeld) { [GC]::EndNoGCRegion() }\n"
+                "$evt.Dispose()\n"
+                "\"RESULT threw=$threw open=$open nogc=$gcHeld\"\n", encoding="utf-8")
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True,
+                                  timeout=60, env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out" / "pkg")))
+            out = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertIn("RESULT threw=True", proc.stdout, f"non-vacuity: the mutex fault was not injected: {out}")
+            self.assertIn("RESULT threw=True open=True", proc.stdout, f"the exclusive lock stream leaked past the mutex fault: {out}")
+            self.assertIn("nogc=True", proc.stdout, f"non-vacuity: a GC ran between the fault and the reopen: {out}")
+
+    @unittest.skipUnless(os.name == "nt", "Windows lock helper")
+    def test_two_invocations_in_one_process_get_separate_scratch_dirs(self):
+        """adversary b32ea695 A2 (RED on b32ea695): two runspaces of one pwsh share $PID and the tag, so the scratch build and
+        launch-probe dirs must also carry a per-invocation part; the script's own assignment lines, run twice in one session,
+        name different directories."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lines = build.split("\n")
+        wanted = [ln for ln in lines if ln.startswith(("$runNonce = ", "$bd  = ", "$probeDir = "))]
+        self.assertTrue(any(ln.startswith("$bd  = ") for ln in wanted) and any(ln.startswith("$probeDir = ") for ln in wanted), wanted)
+        body = "\n".join(wanted)
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "scratch_names.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n$tag = '0123456789ab'\n"
+                "foreach ($run in 1, 2) {\n" + body + "\n\"NAMES $bd|$probeDir\"\n}\n", encoding="utf-8")
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            names = [ln[len("NAMES "):].split("|") for ln in proc.stdout.splitlines() if ln.startswith("NAMES ")]
+            self.assertEqual(len(names), 2, proc.stdout)
+            self.assertNotEqual(names[0][0], names[1][0], f"two invocations share the scratch build dir: {names}")
+            self.assertNotEqual(names[0][1], names[1][1], f"two invocations share the launch-probe dir: {names}")
+
     @unittest.skipUnless(os.name == "nt", "Windows junctions and lock helper")
     def test_an_out_root_junction_repointed_after_the_lock_never_moves_the_package(self):
         """adversary 0f93efd6 A1 (RED on 0f93efd6): -OutRoot is a junction to A when the lock is taken; it is repointed to
@@ -597,8 +659,9 @@ class ProfilePlatform(unittest.TestCase):
         self.assertIn("if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }", build)
         self.assertIn("[int]$oracleStamp.Groups[2].Value -ne [int]$dirty", build)
         # A8: per-process scratch dirs.
-        self.assertIn('("mlvbuild-" + $tag + "-" + $PID)', build)
-        self.assertIn('("mlvprobe-" + $tag + "-" + $PID)', build)
+        # PR 1098 r4 (adversary b32ea695 A2): per invocation, not only per process (two runspaces share $PID).
+        self.assertIn('("mlvbuild-" + $tag + "-" + $PID + "-" + $runNonce)', build)
+        self.assertIn('("mlvprobe-" + $tag + "-" + $PID + "-" + $runNonce)', build)
 
     @unittest.skipUnless(os.name == "nt", "native git.cmd stand-in")
     def test_failed_git_status_is_dirty_unknown_never_clean(self):
@@ -806,6 +869,33 @@ $manifest = @{ deploy = $deploy }
             (target / "qoffscreen.dll").mkdir()
             proc = launch()
             self.assertNotEqual(proc.returncode, 0, "a target that cannot be replaced must still fail")
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ["qoffscreen.dll", "qwindows.dll"])
+
+    def test_a_linked_offscreen_plugin_is_replaced_by_a_regular_file(self):
+        """adversary b32ea695 A6 (RED on b32ea695): on a rebuild, qoffscreen.dll is a symbolic link to the active kit's exact
+        plugin, so its hash matches through the link. The installer must still replace the link with a regular file (the
+        publication hold refuses any reparse entry), and the result is the kit's bytes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "kit"
+            package = Path(tmp) / "pkg"
+            source = kit / "plugins" / "platforms"
+            target = package / "platforms"
+            for d in (source, target, kit / "bin"):
+                d.mkdir(parents=True)
+            (source / "qwindows.dll").write_bytes(b"windows-K")
+            (source / "qoffscreen.dll").write_bytes(b"offscreen-K")
+            (target / "qwindows.dll").write_bytes(b"windows-K")
+            try:
+                os.symlink(source / "qoffscreen.dll", target / "qoffscreen.dll")
+            except OSError as exc:
+                self.skipTest(f"cannot create a file symlink here: {exc}")
+            script = ROOT / "tools" / "Install-QtProfilePlatform.ps1"
+            proc = subprocess.run(["pwsh", "-NoProfile", "-File", str(script), "-QtBin", str(kit / "bin"),
+                                   "-Package", str(package)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertFalse((target / "qoffscreen.dll").is_symlink(), "the linked plugin was left in place")
+            self.assertEqual((target / "qoffscreen.dll").read_bytes(), b"offscreen-K")
+            self.assertEqual((source / "qoffscreen.dll").read_bytes(), b"offscreen-K", "the kit's own plugin was changed")
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["qoffscreen.dll", "qwindows.dll"])
 
     def test_only_matched_plugins_can_pass(self):

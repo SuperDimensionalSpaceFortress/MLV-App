@@ -17,7 +17,13 @@ $sha = (Get-FileHash -LiteralPath $plugin).Hash
 # refused: build-release.ps1 has already retired the old manifest, so a refusal made the tag unbuildable.
 # The copy goes to a temp name beside it and is moved over the old entry (a link there is replaced, not
 # followed); the hash check below still refuses anything that is not the active kit's plugin.
-$targetSha = if (Test-Path -LiteralPath $target -PathType Leaf) { (Get-FileHash -LiteralPath $target).Hash } else { $null }
+# PR 1098 r4 (adversary b32ea695 A6): a link is never "already the active kit's plugin", even when the file it
+# points at hashes right (the publication hold refuses any reparse entry), so it is replaced like a stale file.
+function Test-RegularPluginFile([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($null -ne $item -and -not $item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))
+}
+$targetSha = if (Test-RegularPluginFile $target) { (Get-FileHash -LiteralPath $target).Hash } else { $null }
 if ($targetSha -ne $sha) {
     $staged = Join-Path $platforms ('.qoffscreen-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
@@ -27,7 +33,7 @@ if ($targetSha -ne $sha) {
         if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force }
     }
 }
-if ((Get-FileHash -LiteralPath $target).Hash -ne $sha) {
+if (-not (Test-RegularPluginFile $target) -or (Get-FileHash -LiteralPath $target).Hash -ne $sha) {
     throw 'QT_PLATFORM_KIT_MISMATCH qoffscreen.dll differs from the active Qt kit'
 }
 [ordered]@{ windows = $expected; offscreen = $sha }
