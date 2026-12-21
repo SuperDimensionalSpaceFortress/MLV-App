@@ -783,6 +783,10 @@ function Resolve-DvAdmissionSources {
 # that must hold on every host builds its regex with this option instead (IgnoreCase + CultureInvariant).
 $script:DvCultureFreeIgnoreCase = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase,CultureInvariant'
 
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2: a TEST SEAM only. $null (always, outside a test) reads a drive letter's target with QueryDosDeviceW; a test assigns a scriptblock `{ param($letter) <target string or $null> }`
+# in this module's scope so a SUBST-style or network-mapped letter can be injected without ever running `subst` or `net use` on the host.
+$script:DvDosDeviceQuery = $null
+
 function Test-DvUnderClaudeState {
     # Owner footage (a contact sheet, a receipt that names it) is only ever written where it stays local: a path with a
     # `.claude-state` segment (gitignored; never committed, PR-attached, bus-published or published as an artifact).
@@ -931,7 +935,41 @@ function Test-DvLocalReceiptRoot {
                 if ($judge -and -not (& $isLocal $cur)) { return $null }
             }
         }
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): a drive letter is a SPELLING. `subst Q: D:\agent-share` (DriveInfo says Fixed), a letter mapped to a network location, and a letter whose mapping cannot be read
+        # all passed a judgement made on `Q:\...`. $physicalOf follows the letter's QueryDosDevice target to the FINAL physical `<letter>:\...` path (a SUBST letter is rewritten to the path it stands for, again for as many
+        # substitutions as are chained, at most 8) and returns $null -- a REFUSAL, fail closed -- for a network target (\Device\LanmanRedirector, \Device\Mup, \??\UNC\...), a target that is not a local disk volume, an
+        # unreadable mapping, or a cycle. Only a real local volume (\Device\HarddiskVolumeN, \Device\HarddiskN\PartitionM) ends the walk. The result is judged against the shares and the drive type by $isLocal.
+        # The target comes from QueryDosDeviceW (declared here, like GetVolumeInformationW above, so this function stays self-contained); a test injects it through $script:DvDosDeviceQuery.
+        $dosTarget = {
+            param($letter)
+            if ($null -ne $script:DvDosDeviceQuery) { return (& $script:DvDosDeviceQuery $letter) }
+            try {
+                if (-not ('DvA2Dos.Native' -as [type])) {
+                    Add-Type -Namespace DvA2Dos -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max);'
+                }
+                $sb = [System.Text.StringBuilder]::new(4096)
+                if ([DvA2Dos.Native]::QueryDosDeviceW(([string]$letter).ToUpperInvariant() + ':', $sb, 4096) -eq 0) { return $null }
+                return $sb.ToString()
+            } catch { return $null }
+        }
+        $physicalOf = {
+            param($p)
+            $cur = $p
+            for ($sub = 0; $sub -le 8; $sub++) {
+                $t = & $dosTarget $cur.Substring(0, 1)
+                if ([string]::IsNullOrEmpty($t)) { return $null }
+                if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Harddisk\d+\\Partition\d+)$') { return $cur }
+                if ($t -cmatch '^\\\?\?\\([A-Za-z]):(\\.*)?$') {
+                    $rest = $(if ($null -ne $Matches[2]) { $Matches[2].TrimEnd('\') } else { '' })
+                    $cur = [IO.Path]::GetFullPath($Matches[1].ToUpperInvariant() + ':' + $rest + '\' + $cur.Substring(3).TrimStart('\'))
+                    continue
+                }
+                return $null   # \Device\LanmanRedirector, \Device\Mup, \??\UNC\..., any other device: not a plain local disk
+            }
+            return $null   # more than 8 substitutions: a cycle or a chain nobody wrote on purpose
+        }
         # the share keys: each share as spelled (canonical form) AND, for a drive-letter share, after its own links are followed (a share reached through a link is the same share)
+        # AND after its own drive letter is followed to its physical location (a share spelled through a SUBST letter is the same share as the path it stands for)
         $shareKeys = @()
         foreach ($s in @($AgentShares)) {
             $k = & $shareForm $s
@@ -940,6 +978,8 @@ function Test-DvLocalReceiptRoot {
                 $kr = & $walk $k $false
                 if ($null -eq $kr) { return $null }
                 $shareKeys += (& $norm $kr)
+                $kp = & $physicalOf $k
+                if ($null -ne $kp) { $shareKeys += (& $norm $kp) }   # an unreadable share letter adds no key (the candidate side below is the one that fails closed)
             }
         }
         $isLocal = {
@@ -962,6 +1002,16 @@ function Test-DvLocalReceiptRoot {
                 if ($k.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $k.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
             }
             if ([IO.DriveInfo]::new($p.Substring(0, 1)).DriveType -eq [IO.DriveType]::Network) { return $false }
+            # ADV-A2: the FINAL physical location of the letter. A refusal ($null) is a network / non-disk / unreadable / cyclic mapping; a SUBST letter yields the path it stands for, which is held to the same
+            # share rule (and its own drive letter, a plain volume by construction, is not a network drive).
+            $phys = & $physicalOf $p
+            if ($null -eq $phys) { return $false }
+            if (-not [string]::Equals($phys, $p, [StringComparison]::OrdinalIgnoreCase)) {
+                $pk = & $norm $phys
+                foreach ($s in $shareKeys) {
+                    if ($pk.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $pk.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+                }
+            }
             return $true
         }
         if (-not (& $isLocal $plain)) { return $null }

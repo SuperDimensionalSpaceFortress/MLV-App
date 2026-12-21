@@ -11415,6 +11415,46 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         got = json.loads(self.run_ps(stub + "$o | ConvertTo-Json -Compress\n"))
         self.assertEqual(got, {"exact": True, "lower": True, "windows": False, "windows-bare": False, "one-deep": False, "backslash-less": False})
 
+    def test_adv_a2_a_drive_letter_is_judged_on_its_final_physical_location_not_on_its_spelling(self) -> None:
+        # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): containment was judged on the GetFullPath SPELLING (`Q:\x\.claude-state\r`), so a SUBST letter that resolves into an agentShare or board
+        # path, a letter mapped to a network location, and a letter whose mapping cannot be read were all certified (DriveInfo reports a SUBST letter as Fixed and an unmapped one as NoRootDirectory).
+        # The mapping is INJECTED through the module's QueryDosDevice seam ($script:DvDosDeviceQuery): this test never runs `subst` or `net use`. A letter that is not mapped on this host stands in for the mapped one.
+        free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
+        if len(free) < 2:
+            self.skipTest("no two unused drive letters on this host")
+        q, r = free[0], free[1]
+        base = self.clean_base()
+        share = base / "agent-share"
+        share.mkdir()
+        other = base / "elsewhere"
+        other.mkdir()
+        # each case: the DOS-device targets the injected resolver answers for the letters, then the path judged
+        maps = {
+            "control-real-volume": ({q: "\\Device\\HarddiskVolume3"}, f"{q}:\\x\\.claude-state\\r", True),
+            "control-subst-to-a-local-dir-outside-every-share": ({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", True),
+            "subst-into-an-agentshare": ({q: f"\\??\\{share}"}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-into-a-subdirectory-of-an-agentshare": ({q: f"\\??\\{share}\\sub"}, f"{q}:\\.claude-state\\r", False),
+            "subst-through-a-second-subst-into-an-agentshare": ({q: f"\\??\\{r}:\\a", r: f"\\??\\{share}"}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-onto-a-unc": ({q: "\\??\\UNC\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "network-redirector-mapping": ({q: f"\\Device\\LanmanRedirector\\;{q}:0000000000012345\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "mup-mapping": ({q: "\\Device\\Mup\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
+            "mapping-cannot-be-read": ({}, f"{q}:\\x\\.claude-state\\r", False),
+            "subst-cycle": ({q: f"\\??\\{r}:\\a", r: f"\\??\\{q}:\\b"}, f"{q}:\\x\\.claude-state\\r", False),
+        }
+        for name, (mapping, path, expect) in maps.items():
+            # the real letter the temp dirs live on is a plain local volume unless a case says otherwise; every other letter answers only what the case maps (an unmapped letter reads as unreadable)
+            real = str(share)[0].upper()
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: "\\Device\\HarddiskVolume3", **mapping}.items())
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @('{psq(share)}')\n"
+                "[bool]$v\n"
+            )
+            got = self.run_ps(script)
+            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} -> certified={got}")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"
