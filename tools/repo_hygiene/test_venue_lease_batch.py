@@ -11529,8 +11529,13 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
 
         # A1: the share is the root of another volume; a receipt root on this volume is unrelated to it and stays certified, one on that volume is refused
         other = {q: "\\Device\\HarddiskVolume9"}
-        self.assertTrue(judge(other, f"{base}\\.claude-state\\r", [f"{q}:\\"]), "a root of another volume as the share refused an unrelated volume's receipt root")
-        self.assertFalse(judge(other, f"{q}:\\x\\.claude-state\\r", [f"{q}:\\"]), "a receipt root on the share's own volume root was certified")
+        whole = base / "whole-volume"   # the adversary's shape: a share that is a LINK to the root of another volume (the walk returns `Q:\`, which normalises to `Q:`)
+        try:
+            os.symlink(f"{q}:\\", str(whole), target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlinks are not permitted for this user")
+        self.assertTrue(judge(other, f"{base}\\.claude-state\\r", [str(whole)], True), "a link to another volume's root as the share refused an unrelated volume's receipt root")
+        self.assertFalse(judge(other, f"{q}:\\x\\.claude-state\\r", [str(whole)], True), "a receipt root on the share's own volume root was certified")
 
         # A2: 16 links in total settle across the substitution, a 17th is refused
         def chain(n_junctions: int, name: str) -> str:
