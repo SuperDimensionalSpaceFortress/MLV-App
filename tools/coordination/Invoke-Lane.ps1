@@ -3409,6 +3409,9 @@ if ($cfg.engine -eq 'codex') {
 }
 $agyRefusalAnswer = ''
 if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
+    $agyPreInitSeen = $false
+    $agyPreResultSeen = $false
+    $agyPreOrderValid = $true
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
@@ -3418,14 +3421,24 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
             $rRoot = $rDoc.RootElement
             $evProp = $null; $resProp = $null; $respProp = $null
             if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String -and
-                [string]::Equals($evProp.GetString(), 'result', [System.StringComparison]::Ordinal) -and
-                $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                $agyRefusalAnswer = $respProp.GetString()
+                $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                $preEv = $evProp.GetString()
+                if ([string]::Equals($preEv, 'init', [System.StringComparison]::Ordinal)) {
+                    if ($agyPreResultSeen -or $agyPreInitSeen) { $agyPreOrderValid = $false }
+                    $agyPreInitSeen = $true
+                } elseif ([string]::Equals($preEv, 'result', [System.StringComparison]::Ordinal)) {
+                    if (-not $agyPreInitSeen -or $agyPreResultSeen) { $agyPreOrderValid = $false }
+                    $agyPreResultSeen = $true
+                    if ($agyPreOrderValid -and
+                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                        $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                        $agyRefusalAnswer = $respProp.GetString()
+                    }
+                }
             }
         } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
     }
+    if (-not ($agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen)) { $agyRefusalAnswer = '' }
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
