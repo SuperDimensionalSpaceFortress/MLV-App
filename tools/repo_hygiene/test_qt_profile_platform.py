@@ -35,6 +35,7 @@ public static class BoundedIoProbe {
     // ("open-after-cancel-<k>") ends when a LATER cancel arrives (IoCancelled) or stays stuck for 2 s (IoStuck);
     // "uncancellable" ignores every cancel until the driver releases it after the caller returned.
     public static int IoStarted, IoCancelled, IoStuck, IterBase;
+    public static volatile bool WorkerStarted;
     public static bool SpinUntil(Func<bool> cond, int ms) {
         long end = System.Diagnostics.Stopwatch.GetTimestamp() + (long)ms * System.Diagnostics.Stopwatch.Frequency / 1000L;
         while (!cond()) {
@@ -163,6 +164,7 @@ public static class BoundedIoDriver {
             BoundedIoProbe.ResumeTicks = 0;
             BoundedIoProbe.ResumeForced = false;
             BoundedIoProbe.PauseDone = false;
+            BoundedIoProbe.WorkerStarted = false;
             var res = new ProbeRes();
             bool to = false;
             ProbeRes ret = null;
@@ -238,7 +240,7 @@ public static class BoundedIoDriver {
             if (mode == "uncancellable" || mode == "open-after-grace" || mode.StartsWith("pause-before-join-")) BoundedIoProbe.ReleaseWork.Set();
             if (to) timedOutCount++;
             if (ret != null) { nonNull++; if (!object.ReferenceEquals(ret, res)) wrongResult++; }
-            if (!BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
+            if (BoundedIoProbe.WorkerStarted && !BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
             if (res.Disposed) disposed++;
             if (ret != null && res.Disposed) wrongResult++;
             // A caller that resumed at or past the deadline must report a typed timeout, never a result.
@@ -271,6 +273,7 @@ _PROBE_REWRITES = (
      "public static bool DuplicateHandle(IntPtr a, IntPtr b, IntPtr c, out IntPtr d, uint e, bool f, uint o) "
      "{ return BoundedIoProbe.Dup(a, b, c, out d, e, f, o); }"),
     (r"private static T RunBoundedIo<T>", "public static T RunBoundedIo<T>"),
+    (r"\bth\.Start\(\);", "BoundedIoProbe.WorkerStarted = true; th.Start();"),
     # The caller's timed wait: done.Wait(waitMs) on e4e9ad13, th.Join(waitMs) after the G3 fix (one Join per slice since
     # PR 1098 r4). BeforeJoin is the descheduling seam between the sampled wait and the Join (adversary b32ea695 A1).
     (r"\b(done\.Wait|th\.Join)\(waitMs\)", r"BoundedIoProbe.CallerWait(\1(BoundedIoProbe.BeforeJoin(waitMs)))"),
@@ -279,7 +282,7 @@ _PROBE_REWRITES = (
 # (mode, budget ms): every interleaving at a 5 ms budget, 200 iterations each (the forced RED cases),
 # plus a budget sweep across the deadline rounding (waitMs = ceil(remaining), floor 1 ms).
 _FORCED_MODES = ("throw-at-timeout", "expired-at-start", "late-commit", "preempt-before-cancel")
-_SWEEP_BUDGETS_MS = (1, 2, 3, 5, 8, 13, 21)
+_SWEEP_BUDGETS_MS = (0, 1, 2, 3, 5, 8, 13, 21)
 _SWEEP_ITERATIONS = 10
 
 

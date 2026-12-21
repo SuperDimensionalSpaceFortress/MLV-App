@@ -2132,6 +2132,7 @@ Add-Content "$PSScriptRoot/calls" $Id
         self.assertIn("result.get('buildManifestSha256')", src)
         self.assertIn("result.get('startedAtUtc')", src)
 
+    @unittest.skipUnless(shutil.which('pwsh') and os.name == 'nt', 'needs PowerShell 7 and a native git.cmd stand-in')
     def test_grok_g4_failed_git_status_stamps_dirty_unknown(self):
         """Grok G4 (PR 1098): build-backend-dll.ps1 reads a failed `git status --porcelain -z` as dirty-unknown:
         it stamps dirty=1 and refuses a -SourceDirty 0 claim, exactly like a dirty tree; never clean."""
