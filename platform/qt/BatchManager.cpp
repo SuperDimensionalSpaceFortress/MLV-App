@@ -1308,7 +1308,12 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
              * cannot leave an older passing proof intact. */
             m_proofRun.confirmedReceiptFailure = true;
             const QString proofPath = gpuProofPath();
-            if( !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) ) QFile::remove( proofPath );
+            // r11 (adversary d79713ec A7): a passing proof the revocation could not remove is remembered, so a run that
+            // then ends without recording keeps the gate locked (invalidateGpuProofOnFailure's latch) instead of letting
+            // a fresh load of that proof unlock it
+            if( QFileInfo::exists( proofPath )
+             && ( gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) || !QFile::remove( proofPath ) ) )
+                m_proofRun.receiptLeftProofOnDisk = true;
             QString revokeErr;
             if( !gpu_export_proof::writeRevocationMarker( proofPath, m_proofRun.proof.comparisonError, &revokeErr ) )
                 qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
@@ -1702,6 +1707,7 @@ void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
  * revocation stands, so the cached gate the Batch Queue reads shows it; nothing on disk is touched again. */
 void BatchManager::reflectPersistedRevocation( const QString &reason )
 {
+    if( m_proofRun.receiptLeftProofOnDisk ) m_lastVerifySaveFailed = true;   // r11 (adversary d79713ec A7)
     m_lastVerifyError = tr( "GPU export NOT verified: %1" )
                             .arg( reason.isEmpty() ? tr( "a worker receipt of the verification failed" ) : reason );
     m_gpuLaunchRefreshGen = 0;
