@@ -1880,6 +1880,65 @@ TEST(GpuExportProof, R11AReceiptRevocationThatLeftTheProofOnDiskKeepsTheGateLock
 #endif
 }
 
+/* r11 (adversary d79713ec A3): another holder keeps the map state lock (no map changes) when the GPU child's failing
+ * receipt arrives, so the receipt ends the run as a cancellation; the child's own exit (code 4, not stopped) is then
+ * delivered before the stop, with the lock free again. The run still ends as a cancellation: the previous proof stands. */
+TEST(GpuExportProof, R11AReceiptCancellationIsNotOvertakenByTheChildsOwnExit)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    m.setMapStateGeneration([]() { return 7ull; });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+    const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
+    std::unique_ptr<QLockFile> other;
+    bool lockedAtFile = false;
+    bool exitInjected = false;
+    QMetaObject::Connection hook = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( id != QLatin1String(BatchManager::kProofGpuId) ) return;
+            const QString kind = ev.value(QStringLiteral("event")).toString();
+            if( kind == QStringLiteral("file") && !other )
+            {
+                other.reset(new QLockFile(fpmMapStateLockPath()));   /* a second holder, as another process is */
+                other->setStaleLockTime(0);
+                lockedAtFile = other->tryLock(1000);
+                fpmMapStateLockTimeoutMs() = 0;
+            }
+            else if( kind == QStringLiteral("gpu") && !exitInjected && other )
+            {
+                exitInjected = true;
+                other->unlock();
+                fpmMapStateLockTimeoutMs() = defaultTimeout;
+                emit m.pool().jobFinished(QString::fromLatin1(BatchManager::kProofGpuId), 4, false);
+            }
+        });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    const bool ended = waitUntil([&]() { return !m.gpuVerificationRunning(); });
+    QObject::disconnect(hook);
+    if( other ) other->unlock();
+    fpmMapStateLockTimeoutMs() = defaultTimeout;
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(lockedAtFile);
+    ASSERT_TRUE(exitInjected);
+    ASSERT_FALSE(gpu_export_proof::isRevoked(m.gpuProofPath()));
+    ASSERT_TRUE(m.gpuExportAllowed());
+}
+
 /* r10 (adversary c2d337df A4): the maps change after the CPU launch's look (verifyProofHeld) and the CPU child cannot
  * start (its job document is gone): the start failure is a cancellation, the previous proof is neither removed nor
  * revoked. Control: the same start failure under unchanged maps revokes it. */
