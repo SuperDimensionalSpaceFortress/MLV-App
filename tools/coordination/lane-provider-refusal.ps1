@@ -284,9 +284,11 @@ function Test-LaneAnswerFileBomTextHasSubstance {
 # -Text, and they are UTF-8 (no BOM) of -Text, exactly as Get-Sha256 / UTF8.GetByteCount computed them before. The harvested key file is NEVER
 # rewritten to match the decoded text: r1's rewrite threw on a file another handle held open for writing (A1) and turned EF BB BF EF BB BF +
 # a glued APPROVE, which the receipt reader refuses, into a one-BOM file the publisher then read as APPROVE (A2).
-# Returns [pscustomobject]@{ sha256 = <64 upper-case hex>; bytes = <count> }.
+# Returns [pscustomobject]@{ sha256 = <64 upper-case hex>; bytes = <count> }; with -BytesUnknown (r5b, adversary a7b54f9b A1: a failed write-back
+# whose reread failed too) both are $null, because no byte count or hash of the file is known.
 function Get-LaneOutputDigest {
-    param([AllowEmptyString()][AllowNull()][string]$Text = '', [AllowNull()][AllowEmptyCollection()][byte[]]$FileBytes = $null)
+    param([AllowEmptyString()][AllowNull()][string]$Text = '', [AllowNull()][AllowEmptyCollection()][byte[]]$FileBytes = $null, [switch]$BytesUnknown)
+    if ($BytesUnknown) { return [pscustomobject]@{ sha256 = $null; bytes = $null } }
     # plain assignments, never `$bytes = if (...)`: a pipeline would unroll the array (and drop an empty one to $null)
     [byte[]]$bytes = [Text.Encoding]::UTF8.GetBytes([string]$Text)
     if ($null -ne $FileBytes) { $bytes = $FileBytes }
@@ -304,18 +306,27 @@ function Get-LaneOutputDigest {
 # Both channels are now written as the runner received them; R0 of the raw stdout bytes is exactly Get-CodexLaneAnswer's stdout answer.
 # r5 (adversary 360a7ab6 A2): a write that fails (a read-only or locked key file) no longer throws past the receipt's digest. It leaves the failure in
 # $script:LaneAnswerFileWriteError (Invoke-Lane folds it into the receipt's `failure`, so the state is still failed) and returns the bytes actually on
-# disk (an empty array when the file is gone; $null when it cannot be read), so outputSha256 / outputBytes never describe bytes that were not written.
+# disk (an empty array when the file is gone), so outputSha256 / outputBytes never describe bytes that were not written.
+# r5b (adversary a7b54f9b A1): when that reread fails too (another handle holds the file with FileShare.None), the bytes on disk are UNKNOWN:
+# $script:LaneAnswerFileBytesUnknown is set and Get-LaneOutputDigest -BytesUnknown gives a null sha256 / bytes, never the intended text (the old $null
+# return let the digest fall back to it) and never the harvested bytes (the file may have changed since the harvest read).
 $script:LaneAnswerFileWriteError = $null
+$script:LaneAnswerFileBytesUnknown = $false
 function Write-LaneAnswerFile {
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
     $script:LaneAnswerFileWriteError = $null
+    $script:LaneAnswerFileBytesUnknown = $false
     [byte[]]$bytes = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
     try {
         [IO.File]::WriteAllBytes($Path, $bytes)
     } catch {
         $script:LaneAnswerFileWriteError = "answer-file-write-failed: $($_.Exception.Message)"
         if (-not [IO.File]::Exists($Path)) { return , ([byte[]]@()) }
-        try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch { return $null }
+        try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch {
+            $script:LaneAnswerFileBytesUnknown = $true
+            $script:LaneAnswerFileWriteError = "$($script:LaneAnswerFileWriteError) | answer-file-unreadable: $($_.Exception.Message)"
+            return $null
+        }
         return , $onDisk
     }
     return , $bytes

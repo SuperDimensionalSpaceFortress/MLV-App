@@ -2370,7 +2370,9 @@ def test_codex_answer_for_evidence_falls_back_to_stdout_and_never_to_stderr(tmp_
 
 def test_invoke_lane_judges_codex_completion_on_the_harvested_answer_not_on_stdout_alone():
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    assert "$codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout" in body
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary 360a7ab6 A1): the key file offers $lastMessageAnswer, its R0 text unless blank under its own BOM
+    assert "$codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessageAnswer -Stdout $stdout" in body
+    assert "$lastMessageAnswer = if (Test-LaneAnswerFileBomTextHasSubstance -Bytes $lastMessageBytes) { $lastMessage } else { '' }" in body
     assert "-Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode" in body, (
         "Get-LaneWorkEvidence must be fed the codex last-message answer; stdout alone mislabels a real answer as empty"
     )
@@ -2818,7 +2820,7 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
 # with ONE BOM that the publisher re-reads as APPROVE. r2: the harvested key file is never rewritten; the receipt describes the file's RAW bytes.
 # These rows drive the REAL code of Invoke-Lane.ps1, extracted from the file: the K4-ANSWER block, the codex branch of the answer selection
 # (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment) and the receipt's own outputSha256 / outputBytes lines.
-def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, timed_out=(), readonly=()):
+def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, timed_out=(), readonly=(), locked=()):
     """Per case: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
     (rule R0 text + its verdict) and the file's bytes before/after (b"" when absent; `existsAfter`). A case's file bytes may be None: no
     last-message file. `stdouts` maps a case to the child's stdout STRING (passed as base64 and decoded with GetString, so a leading U+FEFF is
@@ -2844,12 +2846,16 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, t
     (tmp_path / "h-k4.ps1").write_text(k4, encoding="utf-8")
     (tmp_path / "h-branch.ps1").write_text(branch + "\n", encoding="utf-8")
     held_list = ",".join("'" + _psq(k) + "'" for k in held) or "''"
+    # r5b (adversary a7b54f9b A1): `locked` names key files another handle opens EXCLUSIVELY (FileAccess.Read, FileShare.None) after the harvest
+    # read and holds through the receipt lines, so the runner's write-back AND its reread both fail
+    locked_list = ",".join("'" + _psq(k) + "'" for k in locked) or "''"
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f". '{_psq(REFUSAL_HELPER)}'\n"
         + helpers + "\n"
         f"$heldNames = @({held_list})\n"
+        f"$lockedNames = @({locked_list})\n"
         "function Get-V([AllowEmptyString()][AllowNull()][string]$A) { $o = Get-LaneFinalJsonObject -Answer $A; if ($null -eq $o -or -not $o.ContainsKey('verdict')) { return $null }; return [string]$o['verdict'] }\n"
         "function Get-B64([string]$P) { if ([IO.File]::Exists($P)) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($P)) }; return '' }\n"
         f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'h-manifest.json')}') | ConvertFrom-Json)) {{\n"
@@ -2859,15 +2865,16 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, t
         "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = $stdoutText; $Prompt = ('x' * 600); $timedOut = [bool]$c.timedOut\n"
         "    $stderrText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stderr))\n"
         "    $codexAnswerEvidence = ''; $lastMessage = $null; $lastMessageBytes = $null; $outputFileBytes = $null; $final = ''\n"
-        "    $failure = $null; $script:LaneAnswerFileWriteError = $null\n"
-        "    $sha = $null; $n = $null; $err = $null\n"
+        "    $failure = $null; $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
+        "    $sha = $null; $n = $null; $err = $null; $lock = $null\n"
         "    $hold = if ($heldNames -contains $name) { [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } else { $null }\n"
         "    try {\n"
         f"        . '{_psq(tmp_path / 'h-k4.ps1')}'\n"
+        "        if ($lockedNames -contains $name) { $lock = [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }\n"
         f"        . '{_psq(tmp_path / 'h-branch.ps1')}'\n"
         f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
         f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
-        "    } catch { $err = $_.Exception.Message } finally { if ($null -ne $hold) { $hold.Dispose() } }\n"
+        "    } catch { $err = $_.Exception.Message } finally { if ($null -ne $hold) { $hold.Dispose() }; if ($null -ne $lock) { $lock.Dispose() } }\n"
         "    $after = Get-B64 $lastPath\n"
         "    $pub = Read-LaneAnswerFileText -Path $lastPath\n"
         "    $fileAnswer = Test-LaneAnswerHasSubstance -Answer ([string]$lastMessage)\n"
@@ -3519,6 +3526,54 @@ def test_codex_key_file_write_back_failure_leaves_the_receipt_describing_the_byt
     got = _codex_harvest_files(tmp_path / "w", files, stdouts=stdouts, stderrs=stderrs, timed_out={"a2-timeout-copy"})
     for k in files:
         assert got[k]["failure"] is None and got[k]["after"] != files[k], (k, got[k]["after"][:6])
+
+
+def test_codex_key_file_write_back_failure_with_an_unreadable_file_leaves_no_digest(tmp_path):
+    # adversary a7b54f9b A1 (introduced major), its literal input: exit 0, not timed out, .last.txt EF BF BD, stdout 'saved' LF, empty stderr; after
+    # the harvest read, another handle opens the file with FileShare.None and holds it through the receipt lines. The write-back throws and so
+    # does the reread; Write-LaneAnswerFile returned $null and the receipt hashed the six intended bytes 'saved' LF against the unchanged
+    # three-byte file. A digest of bytes the runner cannot read back is UNKNOWN: outputSha256 and outputBytes are null (the receipt is failed),
+    # never the intended text and never the harvested bytes (the file may have changed since). Siblings: the timeout diagnostic-copy arm and
+    # the stderr-fallback arm. Exact oracle over generated files (FIX-ROUND-CLASS-SWEEP-1 item 4): a key file with substance (and not a timed-out
+    # diagnostic copy of stderr) is kept and
+    # described by its raw bytes with no write; any other file is written back, and under the lock that write fails with no digest.
+    import random
+    files = {"a1-lit": b"\xef\xbf\xbd", "a1-zwsp": b"\xe2\x80\x8b", "a1-timeout-copy": b"\xef\xbb\xbfdiagnostic\n", "a1-fallback": b"",
+             "a1-kept": ("x" * 130 + "\n").encode("utf-8")}
+    stdouts = {"a1-lit": "saved\n", "a1-zwsp": "saved\n"}
+    stderrs = {"a1-timeout-copy": "diagnostic\n", "a1-fallback": "codex: working\n"}
+    timed = {"a1-timeout-copy"}
+    pieces = [b"", b" ", b"\xef\xbf\xbd", b"\xe2\x80\x8b", b"\x00", b"\xef\xbb\xbf", b"\xff\xfe", b"\xff\xfe(\x20", b"\n", b"saved", ("y" * 130).encode("ascii")]
+    rnd = random.Random(20261221)
+    for i in range(60):
+        k = "rnd-%02d" % i
+        files[k] = b"".join(rnd.choice(pieces) for _ in range(rnd.randint(0, 3)))
+        stdouts[k] = rnd.choice(["", "saved\n", " \n"])
+        stderrs[k] = rnd.choice(["", "codex: working\n"])
+        if rnd.random() < 0.4:
+            timed.add(k)
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed, locked=set(files))
+    bad = []
+    for k, b in files.items():
+        r, bt = got[k], _bom_text(b)
+        kept = _key_answer_has_substance(_r0_oracle(b)) and (bt is None or _key_answer_has_substance(bt))
+        # the timeout diagnostic-copy arm (r5, adversary ddca948f A1) writes back even a substantive file whose R0 text IS the stderr text
+        kept = kept and not (k in timed and _r0_oracle(b) == stderrs.get(k, ""))
+        if kept:
+            ok = r["err"] is None and r["failure"] is None and r["sha"] == hashlib.sha256(b).hexdigest().upper() and r["n"] == len(b)
+        else:
+            ok = (r["err"] is None and r["sha"] is None and r["n"] is None
+                  and bool(r["failure"]) and "answer-file-write-failed" in r["failure"])
+        if not ok or r["after"] != b:
+            bad.append((k, kept, b[:8], r["sha"], r["n"], r["failure"], r["err"]))
+    assert not bad, bad[:4]
+    assert not got["a1-kept"]["failure"] and got["a1-lit"]["sha"] is None, "the literal input: no digest of 'saved' LF"
+    # control: the same runs with no lock write back (or keep) and the digest is exactly the bytes on disk after harvest
+    (tmp_path / "u").mkdir()
+    got = _codex_harvest_files(tmp_path / "u", files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
+    bad = [k for k in files if not (got[k]["err"] is None and got[k]["failure"] is None
+                                    and got[k]["sha"] == hashlib.sha256(got[k]["after"]).hexdigest().upper() and got[k]["n"] == len(got[k]["after"]))]
+    assert not bad, bad[:4]
 
 
 def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_like_the_publisher():

@@ -3348,7 +3348,8 @@ if ($cfg.engine -eq 'claude') {
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
     # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
-    if ($null -eq $outputFileBytes -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
+    # r5b (adversary a7b54f9b A1): never after a write-back that failed and could not read the file back; those bytes are unknown, not the harvest's.
+    if ($null -eq $outputFileBytes -and -not $script:LaneAnswerFileBytesUnknown -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
     # r5 (adversary 360a7ab6 A2): a write-back that failed returned the bytes on disk (above); its failure still fails the receipt, as the throw did.
     if ($null -ne $script:LaneAnswerFileWriteError) { $failure = if ($failure) { "$failure | $($script:LaneAnswerFileWriteError)" } else { $script:LaneAnswerFileWriteError } }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
@@ -3855,8 +3856,8 @@ $receipt = [ordered]@{
     exitCode     = $exitCode
     promptSha256 = Get-Sha256 $Prompt
     promptBytes  = [System.Text.Encoding]::UTF8.GetByteCount($Prompt)
-    outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256
-    outputBytes  = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).bytes
+    outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256
+    outputBytes  = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).bytes
     promptPath   = $promptPath
     outputPath   = $lastPath
     stdoutPath   = $outPath
