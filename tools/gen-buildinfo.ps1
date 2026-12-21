@@ -6,12 +6,23 @@ param(
     [Parameter(Mandatory = $true)][string]$OutHeader
 )
 $ErrorActionPreference = 'Continue'
-function GitOut([string[]]$a) { try { (& git -C $SrcRoot @a 2>$null) -join "`n" } catch { '' } }
+# PR 1098 r3 (adversary dc0923dc A3): every native exit code is read explicitly, so an inherited
+# $PSNativeCommandUseErrorActionPreference=$true cannot turn a failed git call into a throw either.
+$PSNativeCommandUseErrorActionPreference = $false
+$script:gitRc = 0
+function GitOut([string[]]$a) {
+    try {
+        $o = (& git -C $SrcRoot @a 2>$null) -join "`n"
+        $script:gitRc = $LASTEXITCODE
+        $o
+    } catch { $script:gitRc = -1; '' }
+}
 
 $sha = (GitOut @('rev-parse','HEAD')).Trim()
-if (-not $sha) { $sha = 'unknown' }
+if ($script:gitRc -ne 0 -or -not $sha) { $sha = 'unknown' }
 $porcelain = GitOut @('status','--porcelain')
-$dirty = if ($porcelain -and $porcelain.Trim().Length -gt 0) { 1 } else { 0 }
+# A git status that fails is dirty-UNKNOWN, never clean: the stamp says dirty=1.
+$dirty = if ($script:gitRc -ne 0 -or ($porcelain -and $porcelain.Trim().Length -gt 0)) { 1 } else { 0 }
 $desc = (GitOut @('describe','--always','--dirty','--abbrev=40')).Trim()
 if (-not $desc) { $desc = $sha }
 $utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')

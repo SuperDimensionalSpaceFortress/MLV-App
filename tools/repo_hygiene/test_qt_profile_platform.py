@@ -419,6 +419,7 @@ class ProfilePlatform(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("HELD_WITH_CURRENT_HELPER", proc.stdout)
 
+    @unittest.skipUnless(os.name == "nt", "Windows lock helper (kernel32 bounded I/O worker)")
     def test_an_in_process_early_exit_releases_the_package_lock_and_the_same_session_reacquires_it(self):
         """Grok ask 7875742249 G1 (PR 1098 r3; RED on 535e2d4c, whose script-scope trap never runs on `exit`): THIS script's
         own lock prologue (acquire through the start of the guarded region) and epilogue (the release after the manifest)
@@ -532,6 +533,39 @@ class ProfilePlatform(unittest.TestCase):
                     if want_dirty is not None:
                         self.assertIn(f"dirty={want_dirty}", proc.stdout)
                         self.assertIn("describe=" + "a" * 40 + ("-dirty" if want_dirty == "True" else ""), proc.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "native git.cmd stand-in")
+    def test_stamp_generators_read_a_failed_git_status_as_dirty_unknown(self):
+        """adversary dc0923dc A2 (tests/pipeline/pipeline_tests.pro, the oracle stamp) and A3 (tools/gen-buildinfo.ps1, the app
+        stamp), RED on dc0923dc: a git status that FAILS stamps dirty=1, never a clean stamp. The oracle is
+        dirty = (status exit != 0) or (status printed anything), checked over every status exit/output pair below."""
+        cases = [(rc, out) for rc in ("0", "1", "128") for out in ("", " M x.txt")]
+        with tempfile.TemporaryDirectory() as tmp:
+            write_fake_native_git(Path(tmp), "a" * 40)
+            base_env = dict(os.environ, PATH=tmp + os.pathsep + os.environ.get("PATH", ""))
+            for rc, out in cases:
+                want = 1 if (rc != "0" or out) else 0
+                with self.subTest(generator="gen-buildinfo.ps1", status_rc=rc, out=out):
+                    header = Path(tmp) / f"buildinfo-{rc}-{len(out)}.h"
+                    proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(ROOT / "tools/gen-buildinfo.ps1"),
+                                           "-SrcRoot", "C:\\nowhere", "-OutHeader", str(header)], capture_output=True, text=True,
+                                          timeout=60, env=dict(base_env, STATUS_RC=rc, STATUS_OUT=out))
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertIn(f"MLVAPP_BUILDSTAMP_v1|sha={'a' * 40}|dirty={want}", header.read_text(encoding="ascii"))
+            qmake = shutil.which("qmake") or next((q for q in (r"C:\Qt\6.10.2\mingw_64\bin\qmake.exe",) if Path(q).is_file()), None)
+            if qmake is None:
+                return
+            pro = (ROOT / "tests/pipeline/pipeline_tests.pro").read_text(encoding="utf-8").replace("\r\n", "\n")
+            block = pro[pro.index("win32 {\n    MLV_SHA"):pro.index('DEFINES += "MLVAPP_BUILD_SHA=')]
+            probe = Path(tmp) / "probe.pro"
+            probe.write_text("TEMPLATE = aux\nREPO_ROOT = C:/nowhere\n" + block +
+                             "message(PROBE sha=$$MLV_SHA dirty=$$MLV_DIRTY)\n", encoding="utf-8")
+            for rc, out in cases:
+                want = 1 if (rc != "0" or out) else 0
+                with self.subTest(generator="pipeline_tests.pro", status_rc=rc, out=out):
+                    proc = subprocess.run([qmake, str(probe), "-o", str(Path(tmp) / "probe.mk")], capture_output=True,
+                                          text=True, timeout=120, cwd=tmp, env=dict(base_env, STATUS_RC=rc, STATUS_OUT=out))
+                    self.assertIn(f"PROBE sha={'a' * 40} dirty={want}", proc.stdout + proc.stderr)
 
     @unittest.skipUnless(os.name == "nt", "drive-root lock key")
     def test_lock_key_of_a_package_under_a_drive_root_is_absolute(self):

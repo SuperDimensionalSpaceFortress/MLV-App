@@ -8,15 +8,21 @@ TARGET = pipeline_tests
 DEFINES += STDOUT_SILENT
 
 win32 {
-    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul)
-    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul)
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul, lines, MLV_SHA_RC)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul, lines, MLV_STATUS_RC)
 } else {
-    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>/dev/null)
-    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>/dev/null)
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>/dev/null, lines, MLV_SHA_RC)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>/dev/null, lines, MLV_STATUS_RC)
 }
+!equals(MLV_SHA_RC, 0): MLV_SHA = unknown
 isEmpty(MLV_SHA): MLV_SHA = unknown
-isEmpty(MLV_DIRTY_OUT): MLV_DIRTY = 0
-else: MLV_DIRTY = 1
+# PR 1098 r3 (adversary dc0923dc A2): a git status that fails is dirty-UNKNOWN, never clean, so the
+# oracle stamp says dirty=1 and build-release refuses it exactly like a dirty tree.
+equals(MLV_STATUS_RC, 0):isEmpty(MLV_DIRTY_OUT) {
+    MLV_DIRTY = 0
+} else {
+    MLV_DIRTY = 1
+}
 DEFINES += "MLVAPP_BUILD_SHA=$${MLV_SHA}" "MLVAPP_BUILD_DIRTY=$${MLV_DIRTY}"
 
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
