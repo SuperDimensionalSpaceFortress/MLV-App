@@ -3587,6 +3587,9 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreReason = ''
     $agyPreReasonInvalid = $false
     foreach ($line in ($stdout -split "`r?`n")) {
+        if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; break
+        }
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
         $rDoc = $null
@@ -3622,6 +3625,9 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
                 }
             }
         } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1
     }
     $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyPreReason
     $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyPreDuplicateKey -and $agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen -and
@@ -3730,6 +3736,9 @@ if ($cfg.engine -eq 'claude') {
     $nullKind = [System.Text.Json.JsonValueKind]::Null
     $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
     foreach ($line in ($stdout -split "`r?`n")) {
+        if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; break
+        }
         $trimmed = $line.Trim()
         if (-not $trimmed) { continue }
         $doc = $null
@@ -3782,6 +3791,9 @@ if ($cfg.engine -eq 'claude') {
         } catch { } finally {
             if ($null -ne $doc) { $doc.Dispose() }
         }
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1
     }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
