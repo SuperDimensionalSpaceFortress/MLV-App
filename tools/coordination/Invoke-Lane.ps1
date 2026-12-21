@@ -3212,7 +3212,9 @@ Write-Utf8NoBom $errPath $stderrText
 # file-only answer into a provider refusal. The answer is selected once, here, and never reassigned.
 # K4-ANSWER-BEGIN
 if ($cfg.engine -eq 'codex') {
-    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
+    # KEY-PUBLISH-GLUED-FENCE-1 r5 rule R0: the key file is read as BYTES (one UTF-8 BOM dropped, UTF-8 with replacement, no newline translation),
+    # the same read hub-tools publish_review_leg.py read_key_answer does; Get-Content -Raw honoured UTF-16/32 BOMs the publisher never did.
+    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Read-LaneAnswerFileText -Path $lastPath } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }

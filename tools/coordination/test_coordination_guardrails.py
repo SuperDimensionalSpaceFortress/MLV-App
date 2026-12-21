@@ -2701,6 +2701,200 @@ def test_codex_fence_closes_only_on_the_same_character_and_at_least_the_opening_
     assert done(prose + inner)["workCompleted"] is False, "the object is example text inside an md block"
 
 
+# KEY-PUBLISH-GLUED-FENCE-1 r1 (ledger QUEUED 2026-12-19T06:31:22Z): two codex keys ended with the closing fence GLUED to the last json line
+# ('}```', nothing after it): #1127 luna r5 (review-pr1127-luna-r5-20261219T0548Z, an APPROVE) and #891 luna r4 (2026-11-23). Both were booked
+# codex-no-verdict. The fixture is the #1127 key's luna-001.last.txt byte for byte (LF; receipt outputSha256 40ae4962...).
+GLUED_FENCE_FIXTURE = ROOT / "tools" / "coordination" / "testdata" / "glued-fence-pr1127-luna-r5.last.txt"
+GLUED_FENCE_FIXTURE_SHA256 = "40ae49626daf027814e6fd80ceded9767860fbc5479869319cd6158ba6e72e15"
+
+
+def _glued_fence_eval(tmp_path, answer):
+    """(workCompleted, reason, final verdict or None) for a codex key answer, written as exact UTF-8 bytes (no newline translation)."""
+    asrc = tmp_path / "gf-answer.txt"
+    asrc.write_bytes(answer.encode("utf-8"))
+    cmd = (
+        f". '{REFUSAL_HELPER}'; "
+        f"$a = [IO.File]::ReadAllText('{asrc}'); "
+        "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
+        "$o = Get-LaneFinalJsonObject -Answer $a; "
+        "$v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }; "
+        "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v } | ConvertTo-Json -Compress"
+    )
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    return r["workCompleted"], r["reason"], r["verdict"]
+
+
+def test_codex_key_closing_fence_glued_to_the_last_json_line_is_read_only_when_it_ends_the_answer(tmp_path):
+    raw = GLUED_FENCE_FIXTURE.read_bytes().replace(b"\r\n", b"\n")
+    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_FIXTURE_SHA256, "fixture is not the #1127 luna r5 last.txt"
+    fx = raw.decode("utf-8")
+    assert fx.endswith("[]}```"), "the fixture must end with the glued fence and nothing after it"
+    prose = "x" * 130 + "\n\n"
+    a = '{"verdict":"APPROVE","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":1127,"findings":[]}'
+    c = '{"verdict":"CHANGES_REQUESTED","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":1127,"findings":[{"severity":"blocker"}]}'
+    nov = ("codex-no-verdict",)
+    # (a) the lost APPROVE reads APPROVE and completes; CRLF and a trailing JSON-whitespace tail do not change that
+    assert _glued_fence_eval(tmp_path, fx) == (True, None, "APPROVE")
+    assert _glued_fence_eval(tmp_path, fx.replace("\n", "\r\n") + " \t\r\n\r\n") == (True, None, "APPROVE")
+    # (b) anything but JSON whitespace after the glued fence keeps it refused: prose, U+00A0, words on the same line
+    for tail in ("\nThanks for reading.\n", " ", " done"):
+        w, why, _ = _glued_fence_eval(tmp_path, fx + tail)
+        assert w is False and why in nov, (tail, why)
+    # (c) json that does not parse whole, or carries no verdict, stays refused
+    for body in (a + "}", a[:-1] + ",}", '{"reviewer":"luna"}'):
+        w, why, _ = _glued_fence_eval(tmp_path, prose + "```json\n" + body + "```")
+        assert w is False and why in nov, (body, why)
+    # (d) two blocks, the FIRST glued: today's rule unchanged. A glued run is not a close, so the first block runs on to the second
+    # block's own-line close; that body does not parse and NEITHER block wins (refused). Both glued: the first never closes; refused.
+    w, why, v = _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nMore prose.\n\n```json\n" + c + "\n```\n")
+    assert (w, why, v) == (False, "codex-no-verdict", None)
+    w, why, v = _glued_fence_eval(tmp_path, prose + "```json\n" + c + "```\n\nMore prose.\n\n```json\n" + a + "```")
+    assert (w, why, v) == (False, "codex-no-verdict", None)
+    # (e) a normal own-line closing fence is unchanged; two own-line blocks: the LAST decides
+    assert _glued_fence_eval(tmp_path, fx[:-3] + "\n```\n") == (True, None, "APPROVE")
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "\n```\n\n```json\n" + c + "\n```\n") == (True, None, "CHANGES_REQUESTED")
+    # (f) an own-line block then a FINAL glued block: the final block decides
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + c + "\n```\n\nRevised.\n\n```json\n" + a + "```") == (True, None, "APPROVE")
+    # (g) the glued run must be the opening character and at least the opening length
+    assert _glued_fence_eval(tmp_path, prose + "````json\n" + a + "```")[1] in nov
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "~~~")[1] in nov
+    assert _glued_fence_eval(tmp_path, prose + "````json\n" + a + "`````") == (True, None, "APPROVE")
+    # r2/r3 (fable r1 B1): grammar G5 -- a TILDE final fence is never a verdict block, whatever its info string (the publisher refuses it too)
+    assert _glued_fence_eval(tmp_path, prose + "~~~json\n" + a + "~~~") == (False, "codex-no-verdict", None)
+    # (h) a glued fence in the MIDDLE of the answer (another fenced block after it) stays refused
+    assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nNotes:\n\n```text\nx\n```\n")[1] in nov
+
+
+# KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
+# fence grammar). ONE grammar G (G0-G7, see Get-LaneGluedFenceScan) lives in ONE table, byte-identical to the hub-tools copy
+# test_publish_review_leg_p1.glued-fence-grammar.json that publish_review_leg.py glued_fence_scan is tested against (same sha256 pin there).
+# Every case's (state, reason, verdict) is HAND-SET. Both readers answering the same table the same way IS the cross-reader parity row.
+GLUED_FENCE_GRAMMAR = ROOT / "tools" / "coordination" / "testdata" / "glued-fence-grammar.json"
+GLUED_FENCE_GRAMMAR_SHA256 = "8d93fba3428009140c60b9eef4794df510be9fd6d1124b5b65d43e460aaff550"  # r5: + rule R0 and the G7 body-digit-run clause; r9: + cases acc-digit-run-4300, ref-body-digit-run
+
+
+def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_path):
+    # an autocrlf checkout may turn the table's LF line ends into CRLF; the table holds no raw CR (every CR in a case text is a json escape), so this is exact
+    raw = GLUED_FENCE_GRAMMAR.read_bytes().replace(b"\r\n", b"\n")
+    assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_GRAMMAR_SHA256, "the grammar table is not the pinned shared table"
+    cases = json.loads(raw.decode("ascii"))["cases"]
+    assert len(cases) >= 40
+    d = tmp_path / "gf-table"
+    d.mkdir()
+    for i, c in enumerate(cases):
+        (d / ("%03d.txt" % i)).write_bytes(c["text"].encode("utf-8"))
+    cmd = (
+        f". '{REFUSAL_HELPER}'; "
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{d}' -Filter '*.txt' | Sort-Object Name)) {{ "
+        "$a = [IO.File]::ReadAllText($f.FullName, [Text.UTF8Encoding]::new($false)); "
+        "$s = Get-LaneGluedFenceScan -Answer $a; $sv = $null; "
+        "if ($s.state -eq 'accept') { $o = ConvertFrom-LaneJsonObject -Text $s.body; if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $sv = $o['verdict'] } }; "
+        "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
+        "$fo = Get-LaneFinalJsonObject -Answer $a; "
+        "$fv = if ($null -ne $fo -and $fo.ContainsKey('verdict') -and $fo['verdict'] -is [string]) { $fo['verdict'] } else { $null }; "
+        "[Console]::Out.WriteLine($f.BaseName + [char]9 + (@($s.state, $s.reason, $sv, $fv, $w.workCompleted, $w.reason) | ConvertTo-Json -Compress)) }"
+    )
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    got = {}
+    for ln in out.stdout.splitlines():
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            got[int(k)] = json.loads(v)
+    assert len(got) == len(cases)
+    bad_scan = [c["id"] for i, c in enumerate(cases) if got[i][:3] != [c["state"], c["reason"], c["verdict"]]]
+    assert not bad_scan, bad_scan
+    # every text that ends glued: the final verdict is the accepted block's, else None, and a refuse books codex-no-verdict (a refuse is final)
+    bad_final = [c["id"] for i, c in enumerate(cases) if c["state"] != "not_glued" and got[i][3] != c["verdict"]]
+    assert not bad_final, bad_final
+    # (a short table text can meet the answer floor first, codex-answer-too-short; either way the receipt is never complete)
+    bad_refuse = [c["id"] for i, c in enumerate(cases) if c["state"] == "refuse" and not (got[i][4] is False and got[i][5] in ("codex-no-verdict", "codex-answer-too-short"))]
+    assert not bad_refuse, bad_refuse
+    ids = {c["id"]: i for i, c in enumerate(cases)}
+    # the three r1 key blockers and the no-open-fence row: the receipt is never complete and no verdict stands in
+    for k in ("ref-luna-outer-4backtick-text", "ref-opus-outer-tilde-unclosed", "ref-fable-tilde-glued-after-approve", "ref-no-open-fence-after-block"):
+        assert got[ids[k]][3:] == [None, False, "codex-no-verdict"], (k, got[ids[k]])
+
+
+# KEY-PUBLISH-GLUED-FENCE-1 r5, rule R0 of the shared table (keys fable B1 = opus B1, opus B2 on pkg-r3): the receipt reader and hub-tools
+# publish_review_leg.py read the SAME key file differently (Get-Content -Raw kept a bare CR, stripped a UTF-8 BOM and decoded UTF-16/32 by
+# their BOM; Path.read_text translated a bare CR to LF and kept the BOM). R0: BYTES, exactly one leading EF BB BF dropped, UTF-8 with U+FFFD
+# replacement, no newline translation, no other BOM. These rows drive the REAL K4-ANSWER block of Invoke-Lane.ps1 on key-file BYTES.
+def _k4_read_files(tmp_path, files):
+    block = _sentinel_block(LANE_RUNNER.read_text(encoding="utf-8"), "K4-ANSWER")
+    d = tmp_path / "r0-files"
+    d.mkdir()
+    for k, b in files.items():
+        (d / (k + ".last.txt")).write_bytes(b)
+    (tmp_path / "r0-block.ps1").write_text(block, encoding="utf-8")
+    script = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f". '{REFUSAL_HELPER}'\n"
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{d}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = $f.FullName; $stdout = ''; $stderrText = ''; $Prompt = ('x' * 600)\n"
+        "    $codexAnswerEvidence = ''; $lastMessage = $null\n"
+        f"    . '{tmp_path / 'r0-block.ps1'}'\n"
+        "    $o = Get-LaneFinalJsonObject -Answer $codexAnswerEvidence\n"
+        "    $v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }\n"
+        "    [Console]::Out.WriteLine($f.Name.Replace('.last.txt', '') + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject @([string]$lastMessage, $v)))\n"
+        "}\n"
+    )
+    (tmp_path / "r0.ps1").write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "r0.ps1")], capture_output=True)
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    got = {}
+    for ln in out.stdout.decode("ascii").splitlines():
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            got[k] = json.loads(v)
+    assert set(got) == set(files), sorted(set(files) - set(got))
+    return got
+
+
+def _r0_oracle(b):
+    return (b[3:] if b[:3] == b"\xef\xbb\xbf" else b).decode("utf-8", errors="replace")
+
+
+def test_codex_receipt_reader_reads_the_key_file_by_rule_r0(tmp_path):
+    import random
+    a = '{"verdict":"APPROVE","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":999,"findings":[]}'
+    prose = "x" * 130 + "\n\n"
+    g = "```json\n" + a + "```"
+    files = {
+        "b1-bare-cr": (prose + "still\rprose\n\n" + g).encode("utf-8"),
+        "b2-bom-glued": b"\xef\xbb\xbf" + (g).encode("utf-8"),
+        "b2-bom-prose-glued": b"\xef\xbb\xbf" + (prose + g).encode("utf-8"),
+        "double-bom": b"\xef\xbb\xbf\xef\xbb\xbf" + g.encode("utf-8"),
+        "utf16le-bom": b"\xff\xfe" + (prose + g).encode("utf-16-le"),
+        "utf32le-bom": b"\xff\xfe\x00\x00" + (prose + g).encode("utf-32-le"),
+        "own-line-bare-cr": (prose.replace("\n", "\r") + "```json\r" + a + "\r```\r").encode("utf-8"),
+        "digits-4300": (prose + "```json\n" + a[:-1] + ',"n":' + "7" * 4300 + "}```").encode("utf-8"),
+        "digits-4301": (prose + "```json\n" + a[:-1] + ',"n":' + "7" * 4301 + "}```").encode("utf-8"),
+    }
+    rnd = random.Random(20261219)
+    for i in range(200):
+        b = bytes(rnd.choice([rnd.randint(0, 255), 0x0D, 0x0A, 0xEF, 0xBB, 0xBF, 0x80, 0xC0, 0xED, 0xA0, 0xF4]) for _ in range(rnd.randint(0, 40)))
+        files["rnd-%03d" % i] = (b"\xef\xbb\xbf" + b) if rnd.random() < 0.35 else b
+    got = _k4_read_files(tmp_path, files)
+    # the read itself: every file decodes to exactly the R0 text (the differential row: an exact oracle from the rule's words, never a reader)
+    bad = [k for k, b in files.items() if got[k][0] != _r0_oracle(b)]
+    assert not bad, bad[:8]
+    # B1: the bare CR reaches grammar G, which refuses bare-cr (no verdict), as hub-tools publish_review_leg.py now does on the same file
+    assert got["b1-bare-cr"][1] is None
+    # B2: one UTF-8 BOM is dropped in both readers, so a glued APPROVE at column 0 reads APPROVE in both
+    assert got["b2-bom-glued"][1] == "APPROVE" and got["b2-bom-prose-glued"][1] == "APPROVE"
+    assert got["double-bom"][0].startswith("﻿") and got["double-bom"][1] is None
+    # no other BOM is honoured: UTF-16 / UTF-32 files decode as UTF-8 and read no verdict (Get-Content -Raw decoded them by their BOM)
+    assert got["utf16le-bom"][1] is None and got["utf32le-bom"][1] is None
+    # a bare CR in an answer that does NOT end glued is a line break, as before (Split-LaneJsonLines)
+    assert got["own-line-bare-cr"][1] == "APPROVE"
+    # H2: a run of 4301+ ASCII digits in the glued body is refused body-digit-run before the parse; 4300 is read
+    assert got["digits-4300"][1] == "APPROVE" and got["digits-4301"][1] is None
+
+
 def test_invoke_lane_wiring_unrelated_recovered_stderr_never_overturns_an_error_framed_answer(tmp_path):
     # r3 sol B1 / Dot item 2: the prompt asked for the literal text `ERROR: ...`; the run answered it; stderr
     # narrates an unrelated error the run recovered from. The answer must stand. Both delivery shapes.
