@@ -527,7 +527,7 @@ def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
     assert rcpt["processEnded"] is False
 
 
-def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch(tmp_path: Path):
+def _run_agy_rate_limit_empty_stdout(tmp_path: Path, prompt: str) -> tuple[int, dict]:
     script = tmp_path / "fake_agy.py"
     script.write_text(
         "import sys\n"
@@ -549,7 +549,7 @@ def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
             "-Lane", "helium",
-            "-Prompt", "Reply OK",
+            "-Prompt", prompt,
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
             "-Card", "GEMINI-LANE-TEST-1",
@@ -560,8 +560,21 @@ def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch
         text=True,
         timeout=30,
     )
-    assert proc.returncode == 125
     rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    return proc.returncode, rcpt
+
+
+def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch(tmp_path: Path):
+    returncode, rcpt = _run_agy_rate_limit_empty_stdout(tmp_path, "Reply OK")
+    assert returncode == 125
+    assert rcpt["state"] == "refused"
+    assert rcpt["failure"] is None
+    assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
+
+
+def test_agy_lane_rate_limit_stderr_matching_prompt_not_stripped(tmp_path: Path):
+    returncode, rcpt = _run_agy_rate_limit_empty_stdout(tmp_path, "ERROR: HTTP 429")
+    assert returncode == 125
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
@@ -1118,3 +1131,26 @@ def test_agy_lane_rejects_invalid_utf8_bytes_in_stdout(tmp_path: Path):
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["failure"] == "agy-malformed-json"
+
+
+def test_agy_lane_decodes_raw_4byte_utf8_split_across_4096_byte_chunk_boundary(tmp_path: Path):
+    expected = ("A" * 4093) + "\U0001F600" + ("B" * 5000)
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        "sys.stdout.buffer.write((json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}) + '\\n').encode('utf-8'))\n"
+        "payload = ('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"' + ('A' * 4093) + '\\U0001F600' + ('B' * 5000) + '\"}}\\n').encode('utf-8')\n"
+        "sys.stdout.buffer.write(payload)\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
+    assert rcpt["state"] == "complete"
+    assert rcpt["complete"] is True
+    assert rcpt["exitCode"] == 0
+    assert rcpt["failure"] is None
+    assert (tmp_path / "run" / "helium-001.last.txt").read_text(encoding="utf-8") == expected

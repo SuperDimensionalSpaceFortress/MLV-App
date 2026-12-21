@@ -969,9 +969,10 @@ public static class MlvAgyParser {
 
     private static string DecodeUtf8SliceBounded(byte[] utf8, int start, int length, bool isEscaped, long deadlineQpc, out bool timedOut) {
         timedOut = false;
-        var dec = new System.Text.UTF8Encoding(false, true).GetDecoder();
+        var enc = new System.Text.UTF8Encoding(false, true);
+        var dec = enc.GetDecoder();
         var sb = new System.Text.StringBuilder(length);
-        char[] cBuf = new char[4096];
+        char[] cBuf = new char[enc.GetMaxCharCount(4096)];
         int offset = 0;
         while (offset < length) {
             if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
