@@ -3173,12 +3173,98 @@ if ($DetectPlaybackArtifacts -and $playbackArtifacts -and $playbackArtifacts.ver
     $validationFailures += ("Playback artifact detector verdict FAIL: " + (($playbackArtifacts.detail) -replace '\s+', ' '))
 }
 
+# TRACE-VALIDATION-BEGIN
+$observedTrace = $null
+$clipFull = if ($inputPath) { [System.IO.Path]::GetFullPath($inputPath) } else { 'clip' }
+$validatedFrameTraceIds = $null
+if (-not [string]::IsNullOrWhiteSpace($loopSummarySession)) {
+    $frameTraceMatches = @($recentLines | Where-Object {
+        $candNoPrefix = $_ -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $candNoLoc = $candNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
+        $candUnquoted = [regex]::Replace($candNoLoc, '"[^"]*"', '""')
+        $candUnquoted -match ('^playback_smoke\.summary_frame_trace(?:\s|\s.*\s)session=' + [regex]::Escape($loopSummarySession) + '(?:\s|$)')
+    })
+    if ($frameTraceMatches.Count -gt 1) {
+        $validationFailures += "Conflicting playback_smoke.summary_frame_trace lines for session=$loopSummarySession."
+    } elseif ($frameTraceMatches.Count -eq 1) {
+        $frameTraceLine = $frameTraceMatches[0]
+        $ftNoPrefix = $frameTraceLine -replace '^(?:\s*\[[^\]]*\])*\s*', ''
+        $ftNoLoc = $ftNoPrefix -replace '\s+\([^\r\n]*:\d+\)\s*$', ''
+        $ftUnquoted = [regex]::Replace($ftNoLoc, '"[^"]*"', '""')
+        $sessionTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)session=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $framesTokenCount = ([regex]::Matches($ftUnquoted, '(?:^|\s)frames=', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)).Count
+        $ftObj = Convert-PlaybackLogLineToObject $ftNoLoc
+        $parsedSession = [string](Get-ObjectPropertyValue $ftObj 'session')
+        if ($sessionTokenCount -ne 1 -or $framesTokenCount -ne 1 -or $parsedSession -ne $loopSummarySession) {
+            $validationFailures += "Ambiguous or missing fields on playback_smoke.summary_frame_trace: expected=$loopSummarySession parsed=$parsedSession sessionTokens=$sessionTokenCount framesTokens=$framesTokenCount."
+        } elseif ($ftNoLoc -notmatch '^playback_smoke\.summary_frame_trace(?:\s+[A-Za-z0-9_-]+=(?:"[^"]*"|[^\s"]+))*\s*$') {
+            $validationFailures += "Malformed playback_smoke.summary_frame_trace record for session=$loopSummarySession."
+        } else {
+            $ftRaw = $null
+            foreach ($ftFieldMatch in [regex]::Matches($ftNoLoc, '(?:^|\s)(?<key>[A-Za-z0-9_-]+)=(?:(?<quoted>"[^"]*")|(?<unquoted>[^\s"]+))(?=\s|$)')) {
+                if ($ftFieldMatch.Groups['key'].Value -ieq 'frames') {
+                    $ftRaw = if ($ftFieldMatch.Groups['quoted'].Success) {
+                        $ftFieldMatch.Groups['quoted'].Value.Substring(1, $ftFieldMatch.Groups['quoted'].Value.Length - 2)
+                    } else {
+                        $ftFieldMatch.Groups['unquoted'].Value
+                    }
+                    break
+                }
+            }
+            if ($null -eq $ftRaw) {
+                $validationFailures += "Malformed playback_smoke.summary_frame_trace frames field for session=$loopSummarySession."
+            } elseif ([string]::IsNullOrWhiteSpace($ftRaw)) {
+                if ($null -eq $presentedFrames -or [long]$presentedFrames -gt 0) {
+                    $validationFailures += "Empty frames on playback_smoke.summary_frame_trace for session=$loopSummarySession."
+                }
+            } else {
+                $rawTokens = @($ftRaw -split ',')
+                $badTokens = @($rawTokens | Where-Object { $_ -notmatch '^\d+$' })
+                if ($badTokens.Count -gt 0) {
+                    $validationFailures += "Invalid frame token(s) in playback_smoke.summary_frame_trace for session=${loopSummarySession}: $($badTokens -join ',')."
+                } elseif ($null -ne $presentedFrames -and [long]$rawTokens.Count -gt [long]$presentedFrames) {
+                    $validationFailures += "Frame trace count ($($rawTokens.Count)) exceeds presentedFrames ($presentedFrames) on playback_smoke.summary_frame_trace for session=$loopSummarySession."
+                } else {
+                    $validatedFrameTraceIds = $rawTokens
+                }
+            }
+        }
+    }
+}
+if ($clipLifecycleStress -and ($clipLifecycleStress.PSObject.Properties.Name -contains 'trace') -and $clipLifecycleStress.trace) {
+    $observedTrace = @($clipLifecycleStress.trace | ForEach-Object { [string]$_ })
+} elseif ($clipLifecycleStress -and [int](Get-ObjectPropertyValue $clipLifecycleStress 'ok') -eq 1 -and
+          [int](Get-ObjectPropertyValue $clipLifecycleStress 'switched') -eq 1 -and
+          [int](Get-ObjectPropertyValue $clipLifecycleStress 'reopened') -eq 1) {
+    $swIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'switch_input')
+    $reIn = [string](Get-ObjectPropertyValue $clipLifecycleStress 'reopen_input')
+    $fB = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_switch'
+    $fA2 = Get-ObjectPropertyValue $clipLifecycleStress 'frame_after_reopen'
+    if (-not [string]::IsNullOrWhiteSpace($reIn) -and -not [string]::IsNullOrWhiteSpace($swIn) -and
+        $null -ne $validatedFrameTraceIds -and $validatedFrameTraceIds.Count -gt 0 -and
+        $null -ne $fB -and $null -ne $fA2) {
+        $clipA = [System.IO.Path]::GetFullPath($reIn)
+        $clipB = [System.IO.Path]::GetFullPath($swIn)
+        if ($clipA -ne $clipB) {
+            $observedTrace = @("${clipA}:$($validatedFrameTraceIds[0])", "${clipB}:${fB}", "${clipA}:${fA2}")
+        }
+    }
+} elseif ($null -ne $validatedFrameTraceIds) {
+    $observedTrace = @($validatedFrameTraceIds | ForEach-Object { "${clipFull}:$_" })
+}
+$traceForReceipt = $null
+if ($null -ne $observedTrace) {
+    $traceForReceipt = [string[]]@($observedTrace)
+}
+# TRACE-VALIDATION-END
+
 $result | Add-Member -NotePropertyName validation -NotePropertyValue ([pscustomobject]@{
     ok = ($validationFailures.Count -eq 0)
     lookAssistApplied = [bool]$lookAssistApplied
     cpuSettled = [bool]$cpuSettled
     systemCpuSettled = [bool]$preLaunchSystemCpuSettle.settled
     presentedFrames = $presentedFrames
+    trace = $traceForReceipt
     allowZeroPresentedFrames = [bool]$AllowZeroPresentedFrames
     launchOnlyProbe = [bool]$LaunchOnlyProbe
     firstPresentedFrame = $firstPresentedFrame

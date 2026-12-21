@@ -419,6 +419,49 @@ class ProfilePlatform(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("HELD_WITH_CURRENT_HELPER", proc.stdout)
 
+    def test_an_in_process_early_exit_releases_the_package_lock_and_the_same_session_reacquires_it(self):
+        """Grok ask 7875742249 G1 (PR 1098 r3; RED on 535e2d4c, whose script-scope trap never runs on `exit`): THIS script's
+        own lock prologue (acquire through the start of the guarded region) and epilogue (the release after the manifest)
+        wrap a body that ends with a typed `exit 6/7/9/10` or a throw and calls NO Clear-BuildPackageLock, so only the
+        structural release is exercised. One pwsh session runs `& harness` once per case: each case must leave the lock
+        released, and each next case reacquires the same package lock in that same session."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        prologue = build[build.index("$pkgLock = Enter-BuildPackageLock -DestPath $dest"):
+                         build.index("New-Item -ItemType Directory -Force -Path $dest | Out-Null")]
+        ok_line = build.index('Write-Host "    embedded-SHA==HEAD:')
+        epilogue = build[build.index("\n", ok_line) + 1:build.rindex("if (-not $shaOk -or -not $stampDirtyOk) { exit 6 }")]
+        self.assertIn("Exit-BuildPackageLock -LockState $pkgLock", epilogue)
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "harness.ps1"
+            harness.write_text(
+                "$ErrorActionPreference = 'Stop'\n" + lock_src + "\n"
+                "$dest = $env:LOCK_DEST\n" + prologue + "\n"
+                "$global:probeLock = $pkgLock\n"
+                "if ($env:BODY -eq 'throw') { throw 'early failure' }\n"
+                "exit ([int]$env:EXIT_CODE)\n" + epilogue + "\n", encoding="utf-8")
+            driver = Path(tmp) / "driver.ps1"
+            driver.write_text(
+                "foreach ($case in @('exit:6', 'exit:7', 'exit:9', 'exit:10', 'throw:0', 'exit:8')) {\n"
+                "    $kind, $code = $case.Split(':')\n"
+                "    $env:BODY = $kind; $env:EXIT_CODE = $code; $global:probeLock = $null; $global:LASTEXITCODE = 0\n"
+                "    try { & $env:HARNESS } catch { }\n"
+                "    $rc = $LASTEXITCODE\n"
+                "    $l = $global:probeLock\n"
+                "    $released = ($null -ne $l) -and (-not $l.held) -and ($null -eq $l.mutex)\n"
+                "    \"CASE $case rc=$rc acquired=$($null -ne $l) released=$released\"\n"
+                "    if (-not $released) { break }\n"
+                "}\n"
+                "'DRIVER_DONE'\n", encoding="utf-8")
+            proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(driver)], capture_output=True,
+                                  text=True, timeout=180,
+                                  env=dict(os.environ, HARNESS=str(harness), LOCK_DEST=str(Path(tmp) / "out" / "pkg")))
+            out = proc.stdout + proc.stderr
+            self.assertIn("DRIVER_DONE", out)
+            for case, rc in (("exit:6", 6), ("exit:7", 7), ("exit:9", 9), ("exit:10", 10), ("exit:8", 8)):
+                self.assertIn(f"CASE {case} rc={rc} acquired=True released=True", out, out)
+            self.assertIn("CASE throw:0 rc=0 acquired=True released=True", out, out)
+
     def test_bounded_io_creates_no_undisposed_event(self):
         """Grok G3: RunBoundedIo allocates no wait handle it cannot dispose race-free (none at all)."""
         build = (ROOT / "tools/build-release.ps1").read_text()
@@ -693,3 +736,10 @@ $manifest = @{ deploy = $deploy }
                 finally:
                     holder.wait(timeout=20)
                     self.assertEqual(holder.returncode, 0)
+            pre_lock = build[:build.index("function Enter-BuildPackageLock")]
+            self.assertNotIn("Clear-BuildPackageLock", pre_lock)
+            post_lock = build[build.index("function Clear-BuildPackageLock"):build.rindex("Exit-BuildPackageLock -LockState $pkgLock")]
+            for m in re.finditer(r"(?m)^[^#\n]*\bexit\s+\d+\b", post_lock):
+                preceding = post_lock[max(0, m.start() - 280):m.start()]
+                self.assertIn("Clear-BuildPackageLock", preceding, f"missing Clear-BuildPackageLock before {m.group(0)}")
+            self.assertIn("if (!Directory.Exists(cur)) {\n                    if (expired()) return null;\n                    if (!File.Exists(cur)) continue;", build.replace("\r\n", "\n"))

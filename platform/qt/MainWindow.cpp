@@ -34588,6 +34588,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeParityMatchCount = 0;
     m_playbackSmokeFirstPresentedFrame = -1;
     m_playbackSmokeLastPresentedFrame = -1;
+    m_playbackSmokeFrameTrace.clear();
     // Per-session flag (the contact-sheet span reads it). The engine wrap recorder is NOT reset here: it
     // is process-cumulative, so a wrap during a warm-up play (Look Assist Auto-warmup settle) still
     // reaches the summary's wrapped=/wrap_count= fields.
@@ -35015,7 +35016,10 @@ void MainWindow::playbackPaintCreditSink( void *context, uint64_t serial )
 void MainWindow::notePlaybackSmokePainted( uint64_t serial )
 {
     if( !m_playbackSmokeActive || QThread::currentThread() != thread() ) return;
+    const uint64_t prevCredited = m_playbackSmokePaintCredit.credited();
     m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );
+    if( m_playbackSmokePaintCredit.credited() > prevCredited && m_playbackSmokeFrameTrace.size() < 4096 )
+        m_playbackSmokeFrameTrace.append( QString::number( m_playbackSmokePaintCredit.lastCreditedFrame() ) );
 }
 
 // r29 fix iteration 2 (adversary A1 on 07226bc0): every viewport grab (screenshots, contact-sheet frames) renders the GL viewport's FBO or
@@ -35129,12 +35133,15 @@ void MainWindow::notePlaybackSmokePresentedFrame(
     }
     // r29 (adversary A1 on cf403dba, A2 on 4201a437): this is the HAND-OFF. The frame waits in the ledger for the surface's paint,
     // which credits m_playbackSmokeSourceAdvance (notePlaybackSmokePainted); replaced before that paint, it is never credited.
+    const uint64_t prevCredited = m_playbackSmokePaintCredit.credited();
     m_playbackSmokePaintCredit.noteSubmitted( static_cast<uint64_t>( readyFrame.requestSerial ),
                                               static_cast<int>( displayFrame ),
                                               sourceAdvanceWraps,
                                               sourceAdvanceHandOff.wrapsWidth,
                                               sourceAdvanceHandOff.rebase, sourceAdvanceHandOff.rebaseFrame,
                                               m_playbackSmokeSourceAdvance );
+    if( m_playbackSmokePaintCredit.credited() > prevCredited && m_playbackSmokeFrameTrace.size() < 4096 )
+        m_playbackSmokeFrameTrace.append( QString::number( m_playbackSmokePaintCredit.lastCreditedFrame() ) );
     // The engine's own wrap count (playbackHandling) is the authority; the inference above can only add.
     if( m_playbackWrapRecorder.replayCount() > 0 ) m_playbackSmokeWrapped = true;
 
@@ -38594,6 +38601,11 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
                .arg( static_cast<qulonglong>( m_badFramesSkippedThisPlay ) )
                .arg( static_cast<qlonglong>( m_pMlvObject ? mlvBadFrameCount( m_pMlvObject ) : 0 ) );
+
+    qInfo().noquote()
+        << QStringLiteral( "playback_smoke.summary_frame_trace session=%1 frames=\"%2\"" )
+               .arg( static_cast<qulonglong>( m_playbackSmokeSessionId ) )
+               .arg( m_playbackSmokeFrameTrace.join( QLatin1Char(',') ) );
 
     // CUDA-HEADROOM-1: an unpaced run says so (the summary format string is pinned); nothing when it is not asked.
     // The nonce goes through a local: the summary's run-nonce .arg is a stop statement pinned to occur exactly once.

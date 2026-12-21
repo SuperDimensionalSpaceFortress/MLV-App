@@ -12,6 +12,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -79,8 +80,8 @@ def affected(paths):
         # includes. A filename alone cannot rule out a display or export change.
         if p.startswith('src/'):
             cases.update(('mesh', 'export', 'preview'))
-        if p.startswith('tools/factory/gpu-'):
-            cases.add('export')
+        if p.startswith('tools/factory/gpu-') or (p.startswith('tools/factory/') and re.search('gpu|bench|evidence', p)):
+            cases.update(('mesh', 'export', 'preview'))
         if re.search('dual_?iso|recon|llraw|video_mlv|gpu_|gpu/|shframestate|demosaic|debayer|'
                      'processing|mlv_object|pixel|raw|cuda|cache|amaze|look_?assist', p):
             cases.update(('mesh', 'export', 'preview'))
@@ -121,9 +122,9 @@ def profile_ok(p, gpu, sha, compressed, max_ms=None):
             'stage exceeds frame total')
 
 
-def _read_safe_bytes(root, target):
+def _read_safe_bytes(root, target, max_bytes=None):
     _reject_reparse_point(root, target)
-    raw = read_no_reparse(target, label='state')
+    raw = read_no_reparse(target, label='state', max_bytes=max_bytes)
     _reject_reparse_point(root, target)
     return raw
 
@@ -261,7 +262,8 @@ def check_preview(rows, baseline):
                 (r['mode'] != 'no-readback' or r['readbacks'] == 0), 'presentation regression')
         if r['mode'] == 'aba':
             a, b, c = r['trace'][:3]
-            require(a == c and a != b, 'clip reuse')
+            ca, cb, cc = (x.rsplit(':', 1)[0] for x in (a, b, c))
+            require(ca == cc and ca != cb, 'clip reuse')
 
 
 def _reject_reparse_point(root, target):
@@ -307,7 +309,11 @@ def _parse_utc(value):
 
 
 def _check_png(raw_png, expected_w, expected_h):
-    require(raw_png.startswith(b'\x89PNG\r\n\x1a\n'), 'preview screenshot file mismatch')
+    max_png_bytes = 128 * 1024 * 1024
+    max_ancillary_bytes = 16 * 1024 * 1024
+    require(len(raw_png) <= max_png_bytes and raw_png.startswith(b'\x89PNG\r\n\x1a\n'),
+            'preview screenshot file mismatch')
+    mv = memoryview(raw_png)
     pos = 8
     idat = bytearray()
     saw_ihdr = False
@@ -318,15 +324,16 @@ def _check_png(raw_png, expected_w, expected_h):
     need_plte = False
     expected_bytes = None
     stride = None
+    ancillary_total = 0
     ancillary_sizes = {b'gAMA': 4, b'cHRM': 32, b'pHYs': 9, b'sRGB': 1}
     while pos + 12 <= len(raw_png):
         length, ctype = struct.unpack_from('>I4s', raw_png, pos)
         end = pos + 12 + length
         require(end <= len(raw_png), 'preview screenshot file mismatch')
-        crc_actual = zlib.crc32(raw_png[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
+        crc_actual = zlib.crc32(mv[pos + 4:pos + 8 + length]) & 0xFFFFFFFF
         crc_expected, = struct.unpack_from('>I', raw_png, pos + 8 + length)
         require(crc_actual == crc_expected, 'preview screenshot file mismatch')
-        payload = raw_png[pos + 8:pos + 8 + length]
+        payload = mv[pos + 8:pos + 8 + length]
         if not saw_ihdr:
             require(ctype == b'IHDR' and length == 13, 'preview screenshot file mismatch')
             w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack_from('>IIBBBBB', payload, 0)
@@ -339,6 +346,8 @@ def _check_png(raw_png, expected_w, expected_h):
             need_plte = (color_type == 3)
             stride = 1 + (w * channels[color_type] * bit_depth + 7) // 8
             expected_bytes = h * stride
+            require(w <= 16384 and h <= 16384 and expected_bytes <= 128 * 1024 * 1024,
+                    'preview screenshot file mismatch')
             saw_ihdr = True
         elif ctype == b'PLTE':
             require(not saw_plte and not saw_idat and not saw_iend and length % 3 == 0 and 3 <= length <= 768,
@@ -347,6 +356,7 @@ def _check_png(raw_png, expected_w, expected_h):
         elif ctype == b'IDAT':
             require(not idat_ended and not saw_iend and (not need_plte or saw_plte),
                     'preview screenshot file mismatch')
+            require(len(idat) + length <= max_png_bytes, 'preview screenshot file mismatch')
             saw_idat = True
             idat.extend(payload)
         elif ctype == b'IEND':
@@ -357,6 +367,8 @@ def _check_png(raw_png, expected_w, expected_h):
         else:
             if saw_idat:
                 idat_ended = True
+            ancillary_total += length
+            require(ancillary_total <= max_ancillary_bytes, 'preview screenshot file mismatch')
             if ctype in ancillary_sizes:
                 require(length == ancillary_sizes[ctype], 'preview screenshot file mismatch')
         pos = end
@@ -367,7 +379,7 @@ def _check_png(raw_png, expected_w, expected_h):
         raw_pixels = decomp.decompress(bytes(idat), expected_bytes)
         if not decomp.unconsumed_tail and not decomp.eof:
             raw_pixels += decomp.flush(max(1, expected_bytes - len(raw_pixels)))
-    except zlib.error as exc:
+    except (zlib.error, MemoryError) as exc:
         raise ValueError('preview screenshot file mismatch') from exc
     require(decomp.eof and not decomp.unconsumed_tail and not decomp.unused_data and len(raw_pixels) == expected_bytes,
             'preview screenshot file mismatch')
@@ -435,14 +447,20 @@ def check_modules(folder, binding, plan, row):
         if isinstance(capture.get('outputPath'), str) and capture['outputPath']:
             out_path = Path(capture['outputPath'])
             require(out_path.is_file(), 'missing preview screenshot file')
-            raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path)
+            require(out_path.lstat().st_size <= 128 * 1024 * 1024, 'preview screenshot file mismatch')
+            raw_png = _read_safe_bytes(folder if folder in out_path.parents else out_path, out_path,
+                                       max_bytes=128 * 1024 * 1024)
             _check_png(raw_png, row['display_width'], row['display_height'])
             require(hashlib.sha256(raw_png).hexdigest() == row['display_hash'],
                     'preview screenshot file mismatch')
     log_obj = gui.get('log', {})
     if isinstance(log_obj, dict) and 'gpuSummary' in log_obj:
         require(isinstance(log_obj.get('gpuSummary'), dict), 'invalid preview gpuSummary shape')
+    if 'gpu_summary' in gui:
+        require(isinstance(gui.get('gpu_summary'), dict), 'invalid preview gpu_summary shape')
     summary_obj = log_obj.get('summary') if isinstance(log_obj, dict) else None
+    if isinstance(summary_obj, dict) and 'gpu_summary' in summary_obj:
+        require(isinstance(summary_obj.get('gpu_summary'), dict), 'invalid preview gpu_summary shape')
     s_sess = summary_obj.get('session') if isinstance(summary_obj, dict) else None
     gpu_summary_candidates = [s for s in (
         gui.get('gpu_summary'),
@@ -483,8 +501,9 @@ def check_modules(folder, binding, plan, row):
                 and validation.get('displayHeight') == row['display_height'], 'preview receipt dimensions mismatch')
     if 'displayHash' in validation:
         require(validation['displayHash'] == row['display_hash'], 'preview receipt hash mismatch')
-    if 'trace' in validation:
-        require('trace' in row and validation['trace'] == row['trace'],
+    if 'trace' in row or 'trace' in validation:
+        require('trace' in row and isinstance(validation.get('trace'), list)
+                and validation['trace'] == row['trace'],
                 'preview receipt trace mismatch')
     if 'display_hash' in row:
         require(isinstance(capture_image, dict), 'missing preview image attestation')
@@ -502,9 +521,8 @@ def check_modules(folder, binding, plan, row):
     log_gpu_summary = gui.get('log', {}).get('gpuSummary')
     for candidate in gpu_summary_candidates:
         g_sess = candidate.get('session')
-        if candidate is log_gpu_summary or g_sess is not None:
-            require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
-                    f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
+        require(_is_strict_int(s_sess) and _is_strict_int(g_sess) and s_sess == g_sess,
+                f'preview gpu_summary session mismatch: summary={s_sess} gpuSummary={g_sess}')
     if 'display_hash' in row:
         require(isinstance(capture.get('outputPath'), str) and bool(capture['outputPath']),
                 'missing preview screenshot path')
@@ -593,6 +611,30 @@ def mesh_identity(folder, binding, plan):
     return identity
 
 
+@contextlib.contextmanager
+def _staged_vectors(vectors, folder, vec_sha):
+    """Copy validated vector files into a private staging directory so concurrent writers cannot mutate harness inputs."""
+    if not vectors.is_dir():
+        yield vectors
+        return
+    excluded = {'mesh.log', 'oracles.log', 'mesh.stderr.txt', 'oracles.stderr.txt', 'mesh-run.json', 'result.json'}
+    with tempfile.TemporaryDirectory(prefix='mlv_vectors_') as tmp:
+        staged = Path(tmp) / 'vectors'
+        staged.mkdir(mode=0o700)
+        for src in sorted(vectors.rglob('*')):
+            _reject_reparse_point(vectors, src)
+            if src.is_dir():
+                continue
+            rel = src.relative_to(vectors)
+            if vectors.resolve() == folder.resolve() and rel.parts[0] in excluded:
+                continue
+            dst = staged / rel
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dst.write_bytes(read_no_reparse(src, label='vector'))
+        require(vectors_digest(staged) == vec_sha, 'mesh vectors mismatch')
+        yield staged
+
+
 def capture_mesh(folder, dll, harness, oracle, vectors):
     """Venue only. A failed or interrupted attempt keeps its files for reconciliation."""
     _reject_reparse_point(folder, folder / 'request.json')
@@ -614,39 +656,108 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     if 'vectors' in binding:
         record['vectors'] = vec_sha
     files = dict(dll=dll, harness=harness, oracle=oracle)
-    require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
-    stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
-    require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
-    require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
-    require(not any((folder / name).exists() for name in
-                    ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
-    cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
-    with _pin_directory(folder):
-        _reject_reparse_point(folder, folder)
-        for name, command in [('mesh', [harness, '--factory-mesh', vectors, dll]),
-                              ('oracles', [oracle, '--gtest_filter=' + cases])]:
-            log = folder / (name + '.log')
-            err_path = folder / (name + '.stderr.txt')
-            _reject_reparse_point(folder, log)
-            _reject_reparse_point(folder, err_path)
-            with log.open('xb') as out, err_path.open('xb') as err:
-                # Both commands have small, fixed outputs. Hash the child bytes directly,
-                # so a replacement log cannot supply its own digest after the process exits.
-                try:
-                    child = subprocess.run(command, cwd=command[0].parent, stdout=subprocess.PIPE,
-                                           stderr=err, timeout=600, creationflags=_NO_WINDOW)
-                except subprocess.TimeoutExpired as exc:
-                    if exc.stdout:
-                        out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
-                                  else exc.stdout.encode('utf-8', errors='replace'))
-                    raise
-                out.write(child.stdout)
-                child.check_returncode()
-                record[name] = hashlib.sha256(child.stdout).hexdigest()
-    require(all(digest(p) == record[k] for k, p in files.items()) and
-            (vectors.resolve() == folder.resolve() or vectors_digest(vectors) == vec_sha) and
-            record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+    with _staged_vectors(vectors, folder, vec_sha) as active_vectors:
+        vector_files = [p for p in sorted(active_vectors.rglob('*')) if not p.is_dir()] if active_vectors.is_dir() else [active_vectors]
+        with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
+             _pin_directory(active_vectors, immutable=True) as vec_dir_fds:
+            require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+            require((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
+            require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+            require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
+            require(not any((folder / name).exists() for name in
+                            ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
+            cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
+            with _pin_directory(folder):
+                _reject_reparse_point(folder, folder)
+                for name, command in [('mesh', [harness, '--factory-mesh', active_vectors, dll]),
+                                      ('oracles', [oracle, '--gtest_filter=' + cases])]:
+                    log = folder / (name + '.log')
+                    err_path = folder / (name + '.stderr.txt')
+                    _reject_reparse_point(folder, log)
+                    _reject_reparse_point(folder, err_path)
+                    with log.open('xb') as out, err_path.open('xb') as err:
+                        # Both commands have small, fixed outputs. Hash the child bytes directly,
+                        # so a replacement log cannot supply its own digest after the process exits.
+                        try:
+                            run_kwargs = dict(cwd=command[0].parent, stdout=subprocess.PIPE,
+                                              stderr=err, timeout=600)
+                            if os.name != 'nt':
+                                fd = pinned_fds.get(command[0])
+                                require(fd is not None, 'pinned executable fd missing')
+                                proc_fd = f'/proc/self/fd/{fd}'
+                                require(os.path.exists(proc_fd), 'pinned executable fd unavailable')
+                                run_kwargs['executable'] = proc_fd
+                                pass_fds = [fd]
+                                if name == 'mesh':
+                                    vec_fd = vec_dir_fds.get(active_vectors) if active_vectors.is_dir() else pinned_fds.get(active_vectors)
+                                    dll_fd = pinned_fds.get(dll)
+                                    require(vec_fd is not None and dll_fd is not None, 'pinned input fd missing')
+                                    vec_proc = f'/proc/self/fd/{vec_fd}'
+                                    dll_proc = f'/proc/self/fd/{dll_fd}'
+                                    require(os.path.exists(vec_proc) and os.path.exists(dll_proc), 'pinned input fd unavailable')
+                                    command = [command[0], '--factory-mesh', Path(vec_proc), Path(dll_proc)]
+                                    pass_fds.extend([vec_fd, dll_fd])
+                                    pass_fds.extend(pinned_fds[vf] for vf in vector_files if vf in pinned_fds)
+                                run_kwargs['pass_fds'] = tuple(dict.fromkeys(pass_fds))
+                            child = subprocess.run(command, creationflags=_NO_WINDOW, **run_kwargs)
+                        except subprocess.TimeoutExpired as exc:
+                            if exc.stdout:
+                                out.write(exc.stdout if isinstance(exc.stdout, (bytes, bytearray))
+                                          else exc.stdout.encode('utf-8', errors='replace'))
+                            raise
+                        out.write(child.stdout)
+                        child.check_returncode()
+                        require(all(digest(p) == record[k] for k, p in files.items()) and
+                                ((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha) and
+                                record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
+                        record[name] = hashlib.sha256(child.stdout).hexdigest()
+            require(all(digest(p) == record[k] for k, p in files.items()) and
+                    ((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha) and
+                    record['binding'] == digest(folder / 'binding.json'), 'mesh inputs changed')
     publish(folder / 'mesh-run.json', record)
+
+
+def _check_staged_manifest(folder, plan, result, summary):
+    """Validate venue-stage-manifest.json (Invoke-VenueBaseline buildManifestSha256) and release build-manifest.json source."""
+    stage_path = folder / 'venue-stage-manifest.json'
+    build_path = folder / 'build-manifest.json'
+    has_build_sha = ('buildManifestSha256' in result) or (summary is not None and 'buildManifestSha256' in summary)
+    r_sha = result.get('buildManifestSha256')
+    s_sha = summary.get('buildManifestSha256') if summary is not None else None
+    expected_sha = None
+    if stage_path.is_file() or stage_path.is_symlink():
+        _reject_reparse_point(folder, stage_path)
+        stage_doc = _load_json_strict(_read_safe_text(folder, stage_path, encoding='utf-8-sig'))
+        if not isinstance(stage_doc, dict) or stage_doc.get('sourceCommit') != plan['source']:
+            return 'reconcile', 'venue baseline build mismatch'
+        expected_sha = digest(stage_path).lower()
+    if build_path.is_file() or build_path.is_symlink():
+        _reject_reparse_point(folder, build_path)
+        build_doc = _load_json_strict(_read_safe_text(folder, build_path, encoding='utf-8-sig'))
+        if not isinstance(build_doc, dict):
+            return 'reconcile', 'venue baseline build mismatch'
+        if (('head' in build_doc and build_doc.get('head') != plan['source'])
+                or ('provenanceStampSha' in build_doc and build_doc.get('provenanceStampSha') != plan['source'])
+                or ('dirty' in build_doc and build_doc.get('dirty') is not False)):
+            return 'reconcile', 'venue baseline build mismatch'
+        if expected_sha is None and result.get('status') in ('measured', 'partial') and (summary is None or summary.get('reason') != 'NO_MEASUREMENT'):
+            expected_sha = digest(build_path).lower()
+    if expected_sha is None and result.get('status') == 'measured' and 'preview' not in plan.get('cases', ()) and not (folder / 'venue-baseline.json').exists():
+        b_path = folder / 'binding.json'
+        if b_path.is_file() or b_path.is_symlink():
+            _reject_reparse_point(folder, b_path)
+            b_doc = _load_json_strict(_read_safe_text(folder, b_path, encoding='utf-8-sig'))
+            if isinstance(b_doc, dict) and isinstance(b_doc.get('release_manifest'), str) and HEX.fullmatch(b_doc['release_manifest'].lower()):
+                expected_sha = b_doc['release_manifest'].lower()
+    if expected_sha is not None:
+        for present, build_sha in (('buildManifestSha256' in result, r_sha),
+                                   (summary is not None and 'buildManifestSha256' in summary, s_sha)):
+            if present and isinstance(build_sha, str) and HEX.fullmatch(build_sha.lower()) and build_sha.lower() != expected_sha:
+                return 'reconcile', 'venue baseline build mismatch'
+    elif has_build_sha:
+        return 'reconcile', 'venue baseline build mismatch'
+    return None
 
 
 def assess(plan, folder, read_only=False):
@@ -682,8 +793,8 @@ def assess(plan, folder, read_only=False):
     baseline = folder / 'venue-baseline.json'
     if baseline.exists():
         summary = _load_json_strict(_read_safe_text(folder, baseline, encoding='utf-8-sig'))
-        require(summary['schema'] == 'mlv-app/venue-baseline-result/v1' and
-                summary['venue'].lower() == plan['host'], 'wrong venue baseline')
+        require(isinstance(summary, dict) and summary.get('schema') == 'mlv-app/venue-baseline-result/v1' and
+                isinstance(summary.get('venue'), str) and summary['venue'].lower() == plan['host'], 'wrong venue baseline')
         if summary.get('sourceCommit') is not None:
             require(summary['sourceCommit'] == plan['source'], 'wrong venue baseline source')
         elif summary.get('reason') != 'AGENT_BUSY':
@@ -693,8 +804,11 @@ def assess(plan, folder, read_only=False):
                 return 'reconcile', 'venue baseline runDir mismatch'
             if result.get('runDir') and summary['runDir'] != result['runDir']:
                 return 'reconcile', 'venue baseline runDir mismatch'
-        if summary.get('buildManifestSha256') and result.get('buildManifestSha256'):
-            if summary['buildManifestSha256'].lower() != result['buildManifestSha256'].lower():
+        s_sha = summary.get('buildManifestSha256')
+        r_sha = result.get('buildManifestSha256')
+        if (isinstance(s_sha, str) and HEX.fullmatch(s_sha.lower())
+                and isinstance(r_sha, str) and HEX.fullmatch(r_sha.lower())):
+            if s_sha.lower() != r_sha.lower():
                 return 'reconcile', 'venue baseline build mismatch'
         # PR 1098 r2 (adversary 6f597941 A5): the runbook's result.json carries no startedAtUtc, so a missing
         # RESULT timestamp only blocks a MEASUREMENT claim. A confirmed busy/skipped/NO_MEASUREMENT receipt
@@ -714,9 +828,17 @@ def assess(plan, folder, read_only=False):
             r_start = _parse_utc(result['startedAtUtc'])
             if s_start < r_start:
                 return 'reconcile', 'stale venue baseline timestamp'
+        if ('buildManifestSha256' in summary) != ('buildManifestSha256' in result):
+            return 'reconcile', 'venue baseline build identity incomplete'
+        for present, build_sha in (('buildManifestSha256' in summary, s_sha), ('buildManifestSha256' in result, r_sha)):
+            if present and (not isinstance(build_sha, str) or not HEX.fullmatch(build_sha.lower())):
+                return 'reconcile', 'venue baseline build identity incomplete'
         if 'exitCode' in summary and not _is_strict_int(summary.get('exitCode')):
             require(False, 'invalid baseline')
         if 'measuredRows' in summary and (not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
+            require(False, 'invalid baseline')
+        if summary.get('reason') == 'NO_MEASUREMENT' and (
+                not _is_strict_int(summary.get('measuredRows')) or summary['measuredRows'] < 0):
             require(False, 'invalid baseline')
         pre_launch_busy = summary.get('reason') == 'AGENT_BUSY' and _is_strict_int(summary.get('exitCode')) and summary.get('exitCode') == 20
         chains = summary.get('chains')
@@ -737,17 +859,16 @@ def assess(plan, folder, read_only=False):
                     return 'reconcile', 'baseline process unresolved'
     else:
         summary = None
+        if 'buildManifestSha256' in result:
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
     if status in ('busy', 'skipped', 'NO_MEASUREMENT'):
         if _is_occupied_dir(folder):
             return 'reconcile', 'occupied request directory'
         if summary is not None:
             if summary.get('reason') == 'OK' or summary.get('measuredRows', 0) > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
-            # PR 1098 r2 (adversary 040adb0f A5): the runbook's result.json carries no buildManifestSha256 while the
-            # baseline writer always emits one, so only a RESULT hash with no baseline hash is incomplete here; a
-            # present pair was compared above. Same rule as the start timestamps.
-            if result.get('buildManifestSha256') and not summary.get('buildManifestSha256'):
-                return 'reconcile', 'venue baseline build identity incomplete'
             if summary.get('reason') not in ('AGENT_BUSY', 'NO_MEASUREMENT'):
                 return 'reconcile', 'unexpected baseline reason for non-measurement status'
             if summary.get('reason') != 'AGENT_BUSY' and not chains:
@@ -758,17 +879,32 @@ def assess(plan, folder, read_only=False):
             if summary.get('reason') == 'NO_MEASUREMENT' and (
                     not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0):
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
+        if status == 'NO_MEASUREMENT' or (summary is not None and summary.get('reason') == 'NO_MEASUREMENT'):
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
+        stage_err = _check_staged_manifest(folder, plan, result, summary)
+        if stage_err:
+            return stage_err
         return ('retry' if plan['attempt'] < 3 else 'escalate'), status
     if status not in ('measured', 'partial'):
         return 'repair', 'retain original failure and reproduce'
     if summary is not None:
         if summary['reason'] == 'NO_MEASUREMENT':
+            if not chains:
+                return 'reconcile', 'missing venue process history'
             if not _is_strict_int(summary.get('exitCode')) or summary['exitCode'] != 0:
                 return 'reconcile', 'unexpected NO_MEASUREMENT exit code'
             if _is_occupied_dir(folder):
                 return 'reconcile', 'occupied request directory'
             if _is_strict_int(summary.get('measuredRows')) and summary['measuredRows'] > 0:
                 return 'reconcile', 'baseline disagrees with non-measurement status'
+            r_sha = result.get('buildManifestSha256')
+            if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+                return 'reconcile', 'venue baseline build identity incomplete'
+            stage_err = _check_staged_manifest(folder, plan, result, summary)
+            if stage_err:
+                return stage_err
             return ('retry' if plan['attempt'] < 3 else 'escalate'), 'empty baseline'
         require(_is_strict_int(summary.get('exitCode')) and summary['exitCode'] == 0
                 and summary['reason'] == 'OK' and
@@ -780,6 +916,12 @@ def assess(plan, folder, read_only=False):
     require(all(binding[k] == v for k, v in identity.items()) and
             all(binding[k] == result[k] for k in ('exe', 'dll')),
             'source or binary mismatch')
+    r_sha = result.get('buildManifestSha256')
+    if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+        return 'reconcile', 'venue baseline build identity incomplete'
+    stage_err = _check_staged_manifest(folder, plan, result, summary)
+    if stage_err:
+        return stage_err
     if 'mesh' in plan['cases']:
         expected = mesh_identity(folder, binding, plan)
         for name, check in (('mesh', check_mesh), ('oracles', check_oracles)):
@@ -814,6 +956,9 @@ def assess(plan, folder, read_only=False):
         for row in result['preview']:
             check_modules(folder, binding, plan, row)
     require(status == 'measured', 'incomplete measurement')
+    r_sha = result.get('buildManifestSha256')
+    if not isinstance(r_sha, str) or not HEX.fullmatch(r_sha.lower()):
+        return 'reconcile', 'venue baseline build identity incomplete'
     return 'verified', 'all requested checks passed'
 
 
@@ -830,10 +975,38 @@ def plan_for(sha, paths, host, attempt=1):
 
 
 @contextlib.contextmanager
-def _pin_directory(directory, root=None):
+def _pin_directory(directory, root=None, immutable=False):
     """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
+    targets = []
+    if root is not None:
+        cur = root
+        targets.append(cur)
+        for part in directory.relative_to(root).parts:
+            cur = cur / part
+            targets.append(cur)
+    else:
+        targets.append(directory)
+        if immutable and directory.is_dir():
+            targets.extend(p for p in sorted(directory.rglob('*')) if p.is_dir())
     if os.name != 'nt':
-        yield
+        fds = []
+        def _dir_snap(st):
+            if immutable:
+                return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+            return (st.st_dev, st.st_ino)
+        try:
+            for target in targets:
+                fd = os.open(str(target), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                fds.append((target, fd, _dir_snap(os.fstat(fd))))
+            yield {target: fd for target, fd, _ in fds}
+            for target, fd, snap in fds:
+                require(
+                    _dir_snap(os.fstat(fd)) == snap and _dir_snap(os.lstat(str(target))) == snap,
+                    'pinned directory changed',
+                )
+        finally:
+            for _, fd, _ in reversed(fds):
+                os.close(fd)
         return
     from ctypes import wintypes
     k32 = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -845,23 +1018,75 @@ def _pin_directory(directory, root=None):
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
     invalid = wintypes.HANDLE(-1).value
-    targets = []
-    if root is not None:
-        cur = root
-        targets.append(cur)
-        for part in directory.relative_to(root).parts:
-            cur = cur / part
-            targets.append(cur)
-    else:
-        targets.append(directory)
     handles = []
+    share = 1 if immutable else 3
     try:
         for target in targets:
-            handle = k32.CreateFileW(str(target), 0x00100001, 3, None, 3, 0x02200000, None)
+            handle = k32.CreateFileW(str(target), 0x00100001, share, None, 3, 0x02200000, None)
             if not handle or handle == invalid:
                 raise ctypes.WinError(ctypes.get_last_error())
             handles.append(handle)
-        yield
+        yield {}
+    finally:
+        for handle in reversed(handles):
+            k32.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def _pin_readonly_files(paths):
+    """Hold non-share-write/delete handles for bound executables/DLLs while running."""
+    if os.name != 'nt':
+        fds = []
+        try:
+            for p in paths:
+                fd = os.open(str(p), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                st = os.fstat(fd)
+                fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+            yield {p: fd for p, fd, _ in fds}
+            for p, fd, snap in fds:
+                st_fd = os.fstat(fd)
+                st_path = os.lstat(str(p))
+                require(
+                    (st_fd.st_dev, st_fd.st_ino, st_fd.st_size, st_fd.st_mtime_ns, st_fd.st_ctime_ns) == snap
+                    and (st_path.st_dev, st_path.st_ino, st_path.st_size, st_path.st_mtime_ns, st_path.st_ctime_ns) == snap,
+                    'mesh executable mismatch',
+                )
+        finally:
+            for _, fd, _ in reversed(fds):
+                os.close(fd)
+        return
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    invalid = wintypes.HANDLE(-1).value
+    handles = []
+    seen_dirs = set()
+    try:
+        for p in paths:
+            path_obj = Path(p)
+            ancestors = [a for a in [path_obj.parent, *path_obj.parent.parents] if len(a.parts) > 1]
+            for ancestor in reversed(ancestors):
+                key = str(ancestor).lower()
+                if key in seen_dirs:
+                    continue
+                seen_dirs.add(key)
+                _reject_reparse_point(ancestor.parent, ancestor)
+                dir_handle = k32.CreateFileW(str(ancestor), 0x00100001, 3, None, 3, 0x02200000, None)
+                if not dir_handle or dir_handle == invalid:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                handles.append(dir_handle)
+            _reject_reparse_point(path_obj.parent, path_obj)
+            handle = k32.CreateFileW(str(path_obj), 0x80000000, 1, None, 3, 0x00200000, None)
+            if not handle or handle == invalid:
+                raise ctypes.WinError(ctypes.get_last_error())
+            handles.append(handle)
+        yield {}
     finally:
         for handle in reversed(handles):
             k32.CloseHandle(handle)
@@ -1082,16 +1307,20 @@ def main():
         check_bench_admission(Path(request), expected_hash, card, state=args.admit_state)
         return
     if args.bind:
-        if not (args.exe and args.dll and args.archive_sha256) or args.base or args.head:
+        if not (args.exe and args.dll and args.archive_sha256) or args.base is not None or args.head is not None:
             p.error('--bind requires --exe --dll --archive-sha256 and no scan options')
         bind(args.bind, args.exe, args.dll, args.archive_sha256, args.harness, args.oracle, args.vectors)
         return
     if args.capture_mesh:
-        if not (args.dll and args.harness and args.oracle and args.vectors) or args.base or args.head:
+        if not (args.dll and args.harness and args.oracle and args.vectors) or args.base is not None or args.head is not None:
             p.error('--capture-mesh requires --dll --harness --oracle --vectors and no scan options')
         capture_mesh(args.capture_mesh, args.dll, args.harness, args.oracle, args.vectors)
         return
-    if args.base or args.head:
+    if args.state is None:
+        p.error('--state is required for scan and work')
+    if args.base is not None or args.head is not None:
+        if not args.base or not args.head:
+            p.error('--base and --head must be supplied together')
         scan(args.state, args.repo, args.base, args.head)
     print(json.dumps(work(args.state)))
 
