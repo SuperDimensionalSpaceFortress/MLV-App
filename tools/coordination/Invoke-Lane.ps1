@@ -996,6 +996,7 @@ public static class MlvAgyParser {
                 string lineStatus = null, lineReason = null, lineResponse = null;
                 bool lineReasonInvalid = false;
                 long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
+                bool lineParsedOk = false;
                 while (reader.Read()) {
                     if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
                     if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal) &&
@@ -1058,8 +1059,9 @@ public static class MlvAgyParser {
                             break;
                     }
                 }
-                if (lineDup) res.DuplicateKey = true;
-                if (rootIsObject && lineEvent != null) {
+                lineParsedOk = true;
+                if (lineParsedOk && lineDup) res.DuplicateKey = true;
+                if (lineParsedOk && rootIsObject && lineEvent != null) {
                     if (string.Equals(lineEvent, "init", StringComparison.Ordinal)) {
                         if (res.ResultSeen || res.InitSeen) res.OrderValid = false;
                         res.InitSeen = true;
