@@ -322,6 +322,27 @@ function Get-LaneOutputDigest {
 # return let the digest fall back to it) and never the harvested bytes (the file may have changed since the harvest read).
 $script:LaneAnswerFileWriteError = $null
 $script:LaneAnswerFileBytesUnknown = $false
+# r6 (adversary c8ac9275 A3): the codex write-backs judged the file by its HARVESTED bytes ($Harvested; $null = no file then), so a writer that
+# appended a real answer after the harvest read had it replaced. Invoke-Lane asks this first: $null when the file still holds those bytes (or
+# cannot be read here, which leaves the decision to the write); otherwise @{ bytes = the bytes on disk (empty when gone); problem = the failure
+# text }, and the runner writes nothing.
+function Get-LaneAnswerFileChangeSinceHarvest {
+    param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyCollection()][byte[]]$Harvested = $null)
+    $now = $null
+    try { [byte[]]$now = Read-LaneAnswerFileBytes -Path $Path } catch {
+        $base = $_.Exception.GetBaseException()
+        if (-not ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException])) { return $null }
+    }
+    if ($null -eq $now -and $null -eq $Harvested) { return $null }
+    if ($null -ne $now -and $null -ne $Harvested -and [Convert]::ToHexString($now).Equals([Convert]::ToHexString($Harvested), [StringComparison]::Ordinal)) { return $null }
+    $was = if ($null -eq $Harvested) { 'no file' } else { "$($Harvested.Length) bytes" }
+    $is = if ($null -eq $now) { 'no file' } else { "$($now.Length) bytes" }
+    # plain assignments, never `$x = if (...)`: a pipeline would drop an empty array to $null
+    [byte[]]$onDisk = @()
+    if ($null -ne $now) { [byte[]]$onDisk = $now }
+    return [pscustomobject]@{ bytes = $onDisk; problem = "answer-file-changed-after-harvest: judged $was, the file holds $is; not overwritten" }
+}
+
 function Write-LaneAnswerFile {
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
     $script:LaneAnswerFileWriteError = $null

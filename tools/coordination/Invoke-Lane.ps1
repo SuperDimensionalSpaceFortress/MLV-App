@@ -3226,6 +3226,13 @@ if ($cfg.engine -eq 'codex') {
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
 $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary c8ac9275 A4): a substantive key file led by a UTF-16 / UTF-32 BOM is also read for a refusal by
+# its text under that BOM, as the base's Get-Content -Raw read it: FF FE + a UTF-16LE copy of a stderr usage-limit refusal reads, by rule R0,
+# U+FFFD U+FFFD and NUL-split letters, no ERROR-framed line, so the refusal was dropped (exit 1, not 125). R0 stays the text of record for verdicts.
+if ($null -eq $providerRefusal -and $cfg.engine -eq 'codex' -and (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer) -and
+    $null -ne ($lastMessageRefusalText = Get-LaneAnswerFileBomText -Bytes $lastMessageBytes)) {
+    $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $lastMessageRefusalText -Engine $cfg.engine -Prompt $Prompt
+}
 # K4-ANSWER-END
 
 $final = ''
@@ -3336,7 +3343,13 @@ if ($cfg.engine -eq 'claude') {
     # $codexAnswerEvidence (Get-CodexLaneAnswer drops one leading U+FEFF, R0 drops one leading EF BB BF), so the receipt and the publisher read one text.
     # r4 (adversary bc75d0de A1): timed out or not. The timeout arm below used to write $final, the stdout answer with its U+FEFF dropped, so stdout and
     # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
-    if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {
+    # r6 (adversary c8ac9275 A3): every write-back below judged the file by its harvested bytes; a file that changed since (a writer appended a real
+    # answer) is never overwritten. The receipt describes the bytes on disk and fails with answer-file-changed-after-harvest.
+    $script:LaneAnswerFileWriteError = $null
+    if ($null -ne ($answerFileChange = Get-LaneAnswerFileChangeSinceHarvest -Path $lastPath -Harvested $lastMessageBytes)) {
+        $outputFileBytes = $answerFileChange.bytes
+        $script:LaneAnswerFileWriteError = $answerFileChange.problem
+    } elseif ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
     } elseif ($timedOut -and $null -ne $lastMessageBytes -and ([string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal) -or
               ($null -ne ($lastMessageBomText = Get-LaneAnswerFileBomText -Bytes $lastMessageBytes) -and [string]::Equals($lastMessageBomText, [string]$stderrText, [StringComparison]::Ordinal)))) {
@@ -3980,6 +3993,9 @@ $propagated = switch ($exitCode) {
     # First and with `break`: PowerShell evaluates EVERY matching clause, and a refusal can
     # arrive with any child exit code. "Nobody did the work" outranks how the child coded it.
     { $null -ne $providerRefusal } { 125; break }   # provider refused; see receipt.providerRefusal
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary c8ac9275 A2): a receipt this runner failed (a failed or refused answer-file write-back, a key
+    # file changed after harvest) never exits 0 because the child did; Invoke-Workstream would log laneExitCode=0 for a failed lane.
+    { $null -ne $failure -and $exitCode -eq 0 } { 1; break }
     -1      { 124 }   # timed out
     -999    { 127 }   # slot reserved, no completion recorded
     default { if ($exitCode -ge 0 -and $exitCode -le 255) { $exitCode } else { 1 } }

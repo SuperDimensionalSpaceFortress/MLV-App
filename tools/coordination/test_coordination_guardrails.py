@@ -3626,17 +3626,20 @@ def test_codex_receipt_digest_binds_to_the_key_file_as_it_is_at_receipt_time(tmp
     assert r["after"] == b"partial more" and r["n"] == 12 and r["sha"] == hashlib.sha256(b"partial more").hexdigest().upper(), (r["n"], r["after"])
     assert r["failure"] and "answer-file-changed-after-harvest" in r["failure"], r["failure"]
     assert got["a1-ctl"]["failure"] is None and got["a1-ctl"]["n"] == 7, "control: an unchanged kept file is described by its bytes, no failure"
-    assert got["a1-written"]["failure"] is None and got["a1-written"]["after"] == b"", "control: a write-back after the append replaces it"
+    # r6 fix iteration 2 (adversary c8ac9275 A3): a write-back never overwrites a file that changed after the harvest read
+    assert got["a1-written"]["after"] == b" more" and "answer-file-changed-after-harvest" in got["a1-written"]["failure"], got["a1-written"]
     bad = []
     for k, b in files.items():
         r, bt = got[k], _bom_text(b)
         kept = _key_answer_has_substance(_r0_oracle(b)) and (bt is None or _key_answer_has_substance(bt))
         kept = kept and not (k in timed and (_r0_oracle(b) == stderrs.get(k, "") or bt == stderrs.get(k, "")))
-        changed = kept and bool(appended.get(k))
+        app = appended.get(k, b"")
+        changed_flag = bool(r["failure"] and "answer-file-changed-after-harvest" in r["failure"])
+        # kept + appended: always flagged; any appended file is never overwritten; no append: never a failure
         ok = (r["err"] is None and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and (r["after"] == b + appended.get(k, b"") if kept else True)
-              and bool(r["failure"] and "answer-file-changed-after-harvest" in r["failure"]) == changed
-              and (r["failure"] is None) == (not changed))
+              and (r["after"] == b + app if app or kept else True)
+              and (changed_flag if kept and app else True)
+              and (r["failure"] is None if not app else (r["failure"] is None or changed_flag)))
         if not ok:
             bad.append((k, kept, b[:8], appended.get(k), r["n"], len(r["after"]), r["failure"]))
     assert not bad, bad[:4]
@@ -3708,6 +3711,65 @@ def test_confirm_lane_answer_file_at_receipt_reads_the_file_now(tmp_path):
     assert r["nobelief"] == {"n": 12, "unknown": False, "problem": ""}, r["nobelief"]
     assert r["gone"] == {"n": 0, "unknown": False, "problem": ""}, r["gone"]
     assert r["locked"]["n"] == -1 and r["locked"]["unknown"] and r["locked"]["problem"].startswith("answer-file-unreadable-at-receipt"), r["locked"]
+
+
+def test_codex_write_back_never_overwrites_a_key_file_that_changed_after_harvest(tmp_path):
+    # adversary c8ac9275 A3 (introduced major), its literal input: timed out, stdout '', stderr 'diagnostic' LF, .last.txt empty at harvest; a
+    # writer appends 'partial answer' LF and closes before the fallback write. The write-back judged answer-ness on the HARVESTED bytes, replaced
+    # the now-substantive file and then confirmed its own replacement. Every write-back arm now compares the file with the harvested bytes first:
+    # a file that changed is never overwritten, the receipt describes it and fails (answer-file-changed-after-harvest). Siblings: the stdout
+    # answer arm, the timeout diagnostic-copy arm and the clean-exit stderr fallback.
+    files = {"a3-lit": b"", "a3-stdout": b"\xe2\x80\x8b", "a3-copy": b"\xef\xbb\xbfdiagnostic\n", "a3-fallback": b"",
+             "a3-ctl": b"", "a3-ctl-stdout": b"\xe2\x80\x8b"}
+    appended = {"a3-lit": b"partial answer\n", "a3-stdout": b"partial answer\n", "a3-copy": b" more", "a3-fallback": b"partial answer\n"}
+    stdouts = {"a3-stdout": "saved\n", "a3-ctl-stdout": "saved\n"}
+    stderrs = {"a3-lit": "diagnostic\n", "a3-copy": "diagnostic\n", "a3-fallback": "codex: working\n", "a3-ctl": "diagnostic\n"}
+    timed = {"a3-lit", "a3-copy", "a3-ctl"}
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed, appended=appended)
+    for k, extra in appended.items():
+        r, want = got[k], files[k] + extra
+        assert r["err"] is None and r["after"] == want, (k, r["after"][:16])
+        assert r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want), (k, r["n"])
+        assert r["failure"] and "answer-file-changed-after-harvest" in r["failure"], (k, r["failure"])
+    # controls: with no append each run writes back as before and records no failure
+    assert got["a3-ctl"]["after"] == b"diagnostic\n" and got["a3-ctl"]["failure"] is None, got["a3-ctl"]
+    assert got["a3-ctl-stdout"]["after"] == b"saved\n" and got["a3-ctl-stdout"]["failure"] is None, got["a3-ctl-stdout"]
+
+
+def test_codex_bom_led_key_file_copy_of_a_stderr_refusal_is_still_a_refusal(tmp_path):
+    # adversary c8ac9275 A4 (introduced major), its literal input: exit 1, stdout '', stderr = a usage-limit refusal, .last.txt = FF FE + the
+    # same text in UTF-16LE. R0 reads U+FFFD U+FFFD and NUL-split letters, so no answer line was ERROR-framed and the refusal was dropped (exit 1);
+    # the base (Get-Content -Raw decoded the BOM) read the refusal text itself and booked provider-usage-limit (125). The refusal check now reads
+    # a substantive BOM-led key file by its text under that BOM, as the base did; R0 stays the text of record for verdicts.
+    e = "ERROR: You've hit your usage limit.\n"
+    for bom, enc in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be")):
+        w = _run_invoke_lane_codex_wiring(tmp_path, bom + e.encode(enc), "", e, "Review this change", exit_code=1, receipt=True)
+        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-usage-limit", (enc, w)
+        assert w["state"] == "refused" and w["exit"] == 125, (enc, w)
+        # control: a BOM-led file that holds a real answer is no refusal
+        w = _run_invoke_lane_codex_wiring(tmp_path, bom + "saved\n".encode(enc), "", e, "Review this change", exit_code=1, receipt=True)
+        assert w["refusal"] is None, (enc, w)
+
+
+def test_a_failed_receipt_never_propagates_exit_zero(tmp_path):
+    # adversary c8ac9275 A2 (introduced major; pass 13 / 14 advisory A3 class): a receipt failed by answer-file-changed-after-harvest (or a failed
+    # write-back) with child exit 0 made the runner exit 0, and Invoke-Workstream logged laneExitCode=0 for a failed lane. A failure with exit 0
+    # now propagates 1; every other mapping is unchanged (refusal 125 first, timeout 124, no completion 127, the child's own non-zero code).
+    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    pr = re.search(r"(\$propagated = switch \(\$exitCode\) \{.*?\n\})\nexit \$propagated", body, re.S).group(1)
+    rows = [("answer-file-changed-after-harvest: x", 0, False, 1), ("answer-file-write-failed: x", 0, False, 1), (None, 0, False, 0),
+            ("x", 3, False, 3), ("x", -1, False, 124), (None, -1, False, 124), ("x", 0, True, 125), (None, 0, True, 125), (None, -999, False, 127),
+            ("x", -999, False, 127), (None, 7, False, 7), (None, 300, False, 1)]
+    script = "Set-StrictMode -Version Latest\n$out = @()\n"
+    for failure, code, refused, _ in rows:
+        f = "$null" if failure is None else "'" + failure + "'"
+        r = "[pscustomobject]@{ kind = 'provider-usage-limit' }" if refused else "$null"
+        script += f"$failure = {f}; $exitCode = {code}; $providerRefusal = {r}\n" + pr + "\n$out += $propagated\n"
+    script += "[Console]::Out.WriteLine($out -join ',')\n"
+    (tmp_path / "propagated.ps1").write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "propagated.ps1")], text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == ",".join(str(w) for *_, w in rows), out.stdout
 
 
 def test_receipt_digest_lines_follow_the_answer_file_at_receipt_block():
