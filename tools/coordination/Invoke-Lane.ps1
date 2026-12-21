@@ -1384,6 +1384,7 @@ public static class MlvAgyParser {
                     if (checkReason) lineReasonInvalid = true;
                     pos += 5; top.State = 4;
                 } else if (pos + 4 <= uLen && utf8[pos] == (byte)'n' && utf8[pos + 1] == (byte)'u' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'l') {
+                    if (checkReason) lineReasonInvalid = true;
                     pos += 4; top.State = 4;
                 } else {
                     lineMalformed = true; break;
