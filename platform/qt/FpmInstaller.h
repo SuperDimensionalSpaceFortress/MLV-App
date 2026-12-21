@@ -77,6 +77,14 @@ inline std::atomic<void ( * )()> &fpmMapStateLockAfterAttemptForTest()
     static std::atomic<void ( * )()> hook{ nullptr };
     return hook;
 }
+// r13 (r12 R11B-LOAD-FLAKE): a test seam told, right before the cross-process attempt, how long this caller had already
+// waited (ns, as the deadline reads it) and the wait the attempt is given (ms), so a test checks the one-deadline split
+// exactly instead of against a wall-clock bound a loaded host misses. Only tests set it.
+inline std::atomic<void ( * )( qint64, qint64 )> &fpmMapStateLockAttemptBudgetForTest()
+{
+    static std::atomic<void ( * )( qint64, qint64 )> hook{ nullptr };
+    return hook;
+}
 
 class FpmMapStateLock
 {
@@ -108,6 +116,7 @@ public:
             const qint64 leftNs = deadlineNs - waited.nsecsElapsed();
             const bool deadlineSpent = waitMs > 0 && leftNs <= 0;
             const qint64 fileWaitMs = qMax<qint64>( 0, leftNs / 1000000 );
+            if( void ( *budget )( qint64, qint64 ) = fpmMapStateLockAttemptBudgetForTest().load() ) budget( deadlineNs - leftNs, fileWaitMs );
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );

@@ -2417,10 +2417,23 @@ TEST(GpuExportProof, R11AMapChangedPastTheByteCapIsAChange)
 
 /* r11 fix iteration 1 (adversary c551d834 A3): this process's proof worker holds the map state lock for H ms and lets go
  * while another holder (a QLockFile on the same path, as another process) keeps the cross-process lock throughout. A look
- * that waits W = 400 ms is refused, and waits no more than 150 ms longer than a look under no in-process hold (H = 0)
- * measured in the same iteration, whatever H (swept 0 to 350 ms in 50 ms steps): the cross-process wait gets only what the
- * in-process wait left of the one deadline, never a fresh W (which takes H + W: H more than the baseline, 250 ms and more
- * for H >= 250 ms, over the bound). r13: the bound is relative, so a loaded host that slows every look does not fail it. */
+ * that waits W = 400 ms is refused, whatever H (swept 0 to 350 ms in 50 ms steps), and the cross-process attempt is given
+ * only what the in-process wait left of the one deadline, never a fresh W. r13 (r12 R11B-LOAD-FLAKE): the split is read
+ * through a seam (how long the look had waited by the attempt, and the wait the attempt is given) and checked exactly:
+ * given <= max(0, W - waited). The wall-clock bounds it replaces (600 ms, then 150 ms over a same-iteration baseline) both
+ * failed on a loaded host, where two looks of the same kind differed by 255 ms. A fresh W (the defect) gives
+ * given = W > W - waited at every point where the look waited at all, and the sweep must include a wait of 100 ms or more.
+ * A look refused at the in-process wait itself makes no attempt, which also gives the other holder nothing fresh. */
+static std::atomic<long long> g_r13WaitedNs{ -1 };
+static std::atomic<long long> g_r13GivenMs{ -1 };
+static std::atomic<int> g_r13Attempts{ 0 };
+static void r13RecordAttemptBudget(qint64 waitedNs, qint64 givenMs)
+{
+    g_r13WaitedNs = waitedNs;
+    g_r13GivenMs = givenMs;
+    ++g_r13Attempts;
+}
+
 TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
 {
     const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
@@ -2428,13 +2441,17 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     other.setStaleLockTime(0);
     ASSERT_TRUE(other.tryLock(1000));
     const int waitMs = 400;
+    const long long deadlineNs = static_cast<long long>(waitMs) * 1000000;
     int points = 0;
-    qint64 worst = 0;
-    qint64 worstExcess = std::numeric_limits<qint64>::min();
-    int worstExcessHoldMs = -1;
+    int splitHolds = 0;
+    long long longestWaitedNs = 0;
     bool allRefused = true;
-    /* one look at this hold: true when it was refused; *took is how long it waited */
-    const auto lookOnce = [&]( int holdMs, qint64 *took ) {
+    int badHoldMs = -1;
+    long long badWaitedNs = 0;
+    long long badGivenMs = 0;
+    int badAttempts = 0;
+    for( int holdMs = 0; holdMs <= 350; holdMs += 50 )
+    {
         std::atomic<bool> holding{ false };
         fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
         std::thread worker([&]() {
@@ -2443,50 +2460,44 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
             QThread::msleep(static_cast<unsigned long>(holdMs));
         });
         while( !holding.load() ) QThread::msleep(1);
-        QElapsedTimer waited;
-        waited.start();
+        g_r13Attempts = 0;
+        g_r13WaitedNs = -1;
+        g_r13GivenMs = -1;
+        fpmMapStateLockAttemptBudgetForTest() = &r13RecordAttemptBudget;   /* after the worker's own attempt: the look's alone */
         bool held = true;
         {
             const FpmMapStateLock look(waitMs);
             held = look.held();
         }
-        *took = waited.elapsed();
+        fpmMapStateLockAttemptBudgetForTest() = nullptr;
         worker.join();
-        return !held;
-    };
-    for( int holdMs = 0; holdMs <= 350; holdMs += 50 )
-    {
-        /* each point is the fastest of three trials: a one-off host stall (seen once, 200 ms and more, with two Codex
-         * passes and a suite batch on the host) lands in one trial, while a fresh second wait (the defect) is in all.
-         * r13 (r12 R11B-LOAD-FLAKE): a loaded host slowed every look, past the fixed 600 ms bound in all three runs of one
-         * build, so each point is compared with an H = 0 baseline taken in the same iteration, between its trials: the
-         * host's load slows both alike, while a fresh second wait adds H to the point alone (250 ms and more for H >= 250) */
-        qint64 took = std::numeric_limits<qint64>::max();
-        qint64 base = std::numeric_limits<qint64>::max();
-        for( int trial = 0; trial < 3; ++trial )
+        if( held ) allRefused = false;
+        const int attempts = g_r13Attempts.load();
+        const long long waitedNs = g_r13WaitedNs.load();
+        const long long givenMs = g_r13GivenMs.load();
+        const bool split = attempts == 0
+                        || ( attempts == 1 && waitedNs >= 0 && givenMs >= 0
+                             && givenMs * 1000000 <= qMax<long long>(0, deadlineNs - waitedNs) );
+        if( split ) ++splitHolds;
+        else if( badHoldMs < 0 )
         {
-            qint64 t = 0;
-            if( !lookOnce( holdMs, &t ) ) allRefused = false;
-            took = qMin(took, t);
-            if( !lookOnce( 0, &t ) ) allRefused = false;
-            base = qMin(base, t);
+            badHoldMs = holdMs;
+            badWaitedNs = waitedNs;
+            badGivenMs = givenMs;
+            badAttempts = attempts;
         }
-        worst = qMax(worst, took);
-        if( took - base > worstExcess )
-        {
-            worstExcess = took - base;
-            worstExcessHoldMs = holdMs;
-        }
+        if( attempts == 1 ) longestWaitedNs = qMax(longestWaitedNs, waitedNs);
         ++points;
     }
     other.unlock();
     fpmMapStateLockTimeoutMs() = defaultTimeout;
-    if( worstExcess > 150 )
-        fprintf(stderr, "R11B worst excess over the same-iteration baseline: %lld ms at H = %d ms (worst %lld ms)\n",
-                static_cast<long long>(worstExcess), worstExcessHoldMs, static_cast<long long>(worst));
+    if( splitHolds != points )
+        fprintf(stderr, "R11B the attempt got more than the deadline left: H = %d ms, attempts %d, waited %lld ns, given %lld ms\n",
+                badHoldMs, badAttempts, badWaitedNs, badGivenMs);
     ASSERT_EQ(8, points);
     ASSERT_TRUE(allRefused);
-    ASSERT_TRUE(worstExcess <= 150);
+    ASSERT_EQ(8, splitHolds);
+    ASSERT_TRUE(longestWaitedNs >= 100LL * 1000000);   /* the sweep reached a point that discriminates a fresh W */
 }
 
 /* r11 fix iteration 1 (adversary c551d834 A5): a map another program holds open without read sharing cannot be read, so
