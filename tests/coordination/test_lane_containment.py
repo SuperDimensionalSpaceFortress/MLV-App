@@ -8309,3 +8309,114 @@ def test_r14_iter2_a6_the_promoter_applies_the_launchers_mcp_stream_cap():
     assert lane and promoter and lane.group(1) == promoter.group(1), (lane and lane.group(1), promoter and promoter.group(1))
     block = text[text.index("$lr = Invoke-Bounded -Step 'mcp-list'"):text.index("Stop-Promotion 17")]
     assert "([string]$lr.out).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block and "([string]$lr.err).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block
+
+
+# r15: the r15 adversary pass on 62608b11 (adversary-62608b11.json A1, A2).
+
+
+def _r15_promote_args(work, pin_root, pin_file, evidence):
+    return [PWSH, "-NoProfile", "-NonInteractive", "-File", str(PROMOTER), "-Version", PIN_VERSION, "-PinRoot", pin_root,
+            "-PinFile", pin_file, "-WorkDir", str(work), "-EvidenceDir", evidence, "-WindowsSandbox", "elevated"]
+
+
+@pytest.mark.parametrize("root_spelling", ["back", "forward"])
+def test_r15_a1_a_pin_file_naming_the_install_prefix_under_a_drive_root_pin_root_is_refused_before_anything_is_created(tmp_path, root_spelling):
+    # r15 pass A1 (Promote-CodexPin.ps1:500), its input with C:\ played by a SUBST drive root: -PinRoot X:\ -PinFile X:\<version> (absent).
+    # The trimmed root 'X:' made the preflight check the drive-RELATIVE X:<version>, so it passed, the evidence was claimed, the install
+    # created X:\<version> (the pin path, now a directory) and only then exited 2.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for SUBST on this host")
+    drive = tmp_path / "drive"; drive.mkdir(); work = tmp_path / "work"; work.mkdir()
+    made = subprocess.run(["subst", f"{letter}:", str(drive)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
+    root = f"{letter}:\\" if root_spelling == "back" else f"{letter}:/"
+    try:
+        r = subprocess.run(_r15_promote_args(work, root, f"{letter}:\\{PIN_VERSION}", f"{letter}:\\r15-evidence"),
+                           capture_output=True, text=True, timeout=120)
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    assert r.returncode == 2 and "the install prefix" in r.stdout and "nothing created" in r.stdout, (r.stdout, r.stderr)
+    assert list(drive.iterdir()) == [], "an argument refusal creates nothing (no evidence dir, no install prefix)"
+
+
+def test_r15_a1_control_a_pin_file_beside_the_install_prefix_under_a_drive_root_is_not_refused_by_the_preflight(tmp_path):
+    # The control for A1: -PinFile X:\codex-pin.json is neither the install prefix nor its ancestor, so the pre-creation checks pass it
+    # (the run then goes on to the version probe, which this test does not need to succeed).
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for SUBST on this host")
+    drive = tmp_path / "drive"; drive.mkdir(); work = tmp_path / "work"; work.mkdir()
+    made = subprocess.run(["subst", f"{letter}:", str(drive)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
+    try:
+        r = subprocess.run(_r15_promote_args(work, f"{letter}:\\", f"{letter}:\\codex-pin.json", f"{letter}:\\r15-evidence"),
+                           capture_output=True, text=True, timeout=180)
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    assert "the install prefix" not in r.stdout and "under this file system's case rules" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_r15_a2_a_pin_root_on_a_drive_that_does_not_exist_is_a_typed_refusal(tmp_path):
+    # r15 pass A2 (Promote-CodexPin.ps1:430), its input: -PinRoot Z:\pin with no Z: drive. The guarded resolution loop left -PinRoot out,
+    # so its first resolution threw outside any catch: exit 1 and a raw provider error instead of the typed exit 2.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter on this host")
+    work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    r = subprocess.run(_r15_promote_args(work, f"{letter}:\\pin", str(tmp_path / "r15-pin.json"), str(ev)),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert f"-PinRoot '{letter}:\\pin' cannot be resolved" in r.stdout, (r.stdout, r.stderr)
+    assert not ev.exists() and not (tmp_path / "r15-pin.json").exists(), "an argument refusal creates nothing"
+
+
+_R15_JOIN_HARNESS = r"""
+param([string]$Promoter, [string]$Cases, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Join-UnderDirectory' }, $true)
+if ($null -eq $fn) { throw 'missing Join-UnderDirectory' }
+. ([scriptblock]::Create($fn.Extent.Text))
+# The promoter's own spelling of $pinRootFull (the full path with its trailing separators trimmed), then the join it makes the prefix with.
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+    $full = [System.IO.Path]::GetFullPath([string]$case.root).TrimEnd('\', '/')
+    Join-UnderDirectory $full ([string]$case.leaf)
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def test_r15_a1_the_install_prefix_join_matches_an_ntpath_oracle_on_generated_roots(tmp_path):
+    # FIX-ROUND-CLASS-SWEEP-1 item 4 (a path-normalization exactness defect): the prefix the preflight checks is computed for 300 generated
+    # -PinRoot spellings (drive roots and directories, back and forward slashes, doubled and trailing separators) and compared with
+    # ntpath.join(ntpath.normpath(root), version), the path the install creates. The old Combine('X:', v) gave 'X:v' on every drive root.
+    import ntpath
+    import random
+    rng = random.Random(20261221)
+    drive = str(tmp_path)[0].upper()
+    segs = ["pin", "codex-pin", "a", "B", "x1"]
+    cases = [{"root": drive + ":\\", "leaf": PIN_VERSION}, {"root": drive + ":/", "leaf": PIN_VERSION},
+             {"root": drive + ":\\\\", "leaf": PIN_VERSION}, {"root": str(tmp_path) + "\\", "leaf": PIN_VERSION}]
+    for _ in range(300):
+        parts = [rng.choice(segs) for _ in range(rng.randint(0, 3))]
+        root = drive + ":" + rng.choice(["\\", "/"])
+        for p in parts:
+            root += p + rng.choice(["\\", "/", "\\\\", "//"])
+        if rng.random() < 0.5:
+            root = root.rstrip("\\/") or root
+            if root.endswith(":"):
+                root += "\\"
+        cases.append({"root": root, "leaf": rng.choice([PIN_VERSION, "0.168.0", "1.2.3-rc.1"])})
+    assert sum(1 for c in cases if ntpath.normpath(c["root"]) == drive + ":\\") > 20, "drive roots are well represented"
+    harness = tmp_path / "join.ps1"; harness.write_text(_R15_JOIN_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "cases.json"; cases_file.write_text(json.dumps(cases), encoding="utf-8")
+    out = tmp_path / "join.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE),
+                           "-Cases", str(cases_file), "-Out", str(out)], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    wrong = [(c, got) for c, got in zip(cases, rows) if got != ntpath.join(ntpath.normpath(c["root"]), c["leaf"])]
+    assert not wrong, wrong[:10]

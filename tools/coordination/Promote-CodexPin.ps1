@@ -405,7 +405,8 @@ if (-not $EvidenceDir) {
 # (PowerShell's location for a relative path, as Move-Item reads it) and the pin is refused, exit 2, before
 # anything is written. $PinFile stays that full path, so the staged pin and the move name one file.
 # r4 pass A10: a path PowerShell cannot resolve (a drive that does not exist) is a typed exit 2, not a raw throw.
-foreach ($pathArg in @(@('-PinFile', $PinFile), @('-EvidenceDir', $EvidenceDir))) {
+# r15 (r15 pass A2): -PinRoot too; its first resolution (for the pre-creation checks below) threw, exit 1, on a missing drive.
+foreach ($pathArg in @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot), @('-EvidenceDir', $EvidenceDir))) {
     try { [void][System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
     catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
 }
@@ -497,7 +498,10 @@ function Test-PinFoldedAncestorOnDisk([string]$Created, [string]$Pin) {
 }
 # r14 fix iteration 2 (r14 pass 11 A1): the install prefix (<-PinRoot>\<version>) is created too, so a -PinFile that names it (or an
 # ancestor of it) is refused here as well; it used to pass, claim the evidence, create the prefix and only then exit 2.
-$prefixFull = [System.IO.Path]::Combine($pinRootFull, $Version)
+# r15 (r15 pass A1): $pinRootFull has its trailing separator trimmed, so a drive-root -PinRoot (C:\) is 'C:' and Combine('C:', v)
+# is the drive-RELATIVE 'C:v', never the C:\v the install creates. A separator is always put back before the leaf.
+function Join-UnderDirectory([string]$Dir, [string]$Leaf) { return $Dir.TrimEnd('\', '/') + '\' + $Leaf }
+$prefixFull = Join-UnderDirectory $pinRootFull $Version
 foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull), @('the install prefix', $prefixFull))) {
     if (Test-PinFoldedAncestorOnDisk $foldTarget[1] $PinFile) {
         Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, -PinRoot/-EvidenceDir itself or an ancestor of $($foldTarget[0]) '$($foldTarget[1])' (creating it would turn the pin file into a directory); nothing created"; exit 2
