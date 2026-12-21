@@ -1930,6 +1930,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include <QJsonObject>
 #include <QLockFile>
 #include <QTimer>
+#include <QScopedValueRollback>
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -4042,6 +4043,13 @@ bool MainWindow::event(QEvent *event)
         if( m_exportInProgress )
         {
             logInteractionEvent( QStringLiteral("playback_prep.file_open_skipped"), QStringLiteral("reason=export-in-progress") );
+            return true;
+        }
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary c918ce8b A4, 9c383c74 A1): the export preparation opens a clip
+        // and pumps events before it copies that row's receipt and source; a clip opened there would be exported in its place
+        if( m_exportPreparationOpen )
+        {
+            logInteractionEvent( QStringLiteral("playback_prep.file_open_skipped"), QStringLiteral("reason=export-preparation") );
             return true;
         }
         // Importing can replace the clip under the analysis (the barrier wait would never return from a pump turn). The
@@ -25130,6 +25138,8 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
     const bool rowFpmUndecided = m_fpmUndecidedClips.contains( fpmClipKey( GET_CLIP( row )->getPath() ) );
     if( rowWasNeverLoaded || rowFpmUndecided )
     {
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary c918ce8b A4): no FileOpen loads another clip in this open or pump
+        const QScopedValueRollback<bool> preparationOpen( m_exportPreparationOpen, true );
         m_pStatusDialog->ui->label->setText( "Preparing export..." );
         m_pStatusDialog->ui->labelEstimatedTime->setText( "" );
         m_pStatusDialog->ui->progressBar->setValue( 0 );
@@ -28856,8 +28866,17 @@ void MainWindow::on_actionExport_triggered()
             if( !skipFile && !addClipToExportQueue( row, fileName ) ) refusedClips.append( GET_CLIP( row )->getName() );
         }
     }
+    // r4 (Dot B3): a clip the queue refused is named, and an empty queue never reaches first() below.
+    if( !refusedClips.isEmpty() )
+    {
+        QMessageBox::warning( this, tr( "Export" ),
+                              tr( "Not exported (the file could not be opened, or playback was still preparing a frame):\n%1" )
+                              .arg( refusedClips.join( QStringLiteral("\n") ) ) );
+    }
     // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1): a clip the preparation opened has an open focus pixel
-    // map decision; exporting now would retire it and render the clip without the map, so nothing is queued or started
+    // map decision; exporting now would retire it and render the clip without the map, so nothing is queued or started.
+    // r6 (adversary c918ce8b A6): checked after the warning above, the last event loop before m_exportInProgress is set (a
+    // FileOpen delivered there can open a clip whose decision the export would retire)
     if( fpmRequestBlocksExport() )
     {
         qDeleteAll( m_exportQueue );
@@ -28866,13 +28885,6 @@ void MainWindow::on_actionExport_triggered()
         m_pStatusDialog->close();
         m_pSelectionModel->select( selectionBeforeExport, QItemSelectionModel::ClearAndSelect );
         return;
-    }
-    // r4 (Dot B3): a clip the queue refused is named, and an empty queue never reaches first() below.
-    if( !refusedClips.isEmpty() )
-    {
-        QMessageBox::warning( this, tr( "Export" ),
-                              tr( "Not exported (the file could not be opened, or playback was still preparing a frame):\n%1" )
-                              .arg( refusedClips.join( QStringLiteral("\n") ) ) );
     }
     if( m_exportQueue.isEmpty() )
     {
@@ -46590,14 +46602,18 @@ void MainWindow::focusPixelCheckAndInstallation()
             // the map is applied; a request the reopen itself retired is released without settling the new one
             if( ok )
             {
-                if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
+                if( !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
                 {
-                    // adversary 3d9d3918 A4: the reopen frees the clip; while something holds it (Export Current Frame,
-                    // a batch export, any modal dialog, a Look Assist analysis) the deferred reopen waits for it
-                    const bool clipHeld = fpmClipHeld();
-                    if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );
-                    else runFpmReopen( SESSION_ACTIVE_CLIP_ROW, requestSerial );
+                    // r6 (adversary c918ce8b A5): installed for a clip that is being replaced; no reopen applied the map
+                    // to it, so it stays undecided (an export opens it again and its check finds the map)
+                    if( requestSerial == m_fpmRequestSerial ) abandonFpmRequest();
+                    return;
                 }
+                // adversary 3d9d3918 A4: the reopen frees the clip; while something holds it (Export Current Frame,
+                // a batch export, any modal dialog, a Look Assist analysis) the deferred reopen waits for it
+                const bool clipHeld = fpmClipHeld();
+                if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );
+                else runFpmReopen( SESSION_ACTIVE_CLIP_ROW, requestSerial );
                 if( requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // installed
                 else fpmDecisionReleased();   // r5: retired by its own reopen's request
             }
@@ -46696,6 +46712,9 @@ void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quin
 //the request-bound reopen is scheduled again. Any other failure ends it (after a free the generic retry reopens the clip).
 void MainWindow::runFpmReopen( int row, quint64 requestSerial )
 {
+    // r6 (adversary c918ce8b A2): held from before the open to after a refused open is scheduled again, so the open's own
+    // hold ending (showFileInEditor's return) does not dispatch a job between the refusal and the rescheduled reopen
+    const FpmClipOpenHold fpmOpenHold( this );
     // r3 (adversary d0f0204d A3): the reopen selects only its row; the user's selection (a refused multi-clip export
     // restored it for the retry) is put back, so the retry exports every clip the user chose
     const QItemSelection selectionBeforeReopen = m_pSelectionModel->selection();
@@ -46907,8 +46926,9 @@ void MainWindow::showBatchQueue( void )
         connect( m_pBatchPanel, &BatchPanel::clipFilesDropped, this, &MainWindow::batchQueueAddClips );
         // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary cfa1c673 A6): a worker would render a queued clip without the
         // map the loaded clip's open decision may still install
+        // r6 (adversary c918ce8b A10): Start always starts the queue; while a decision is open the dispatch hold below keeps
+        // every job queued, and the decision's end dispatches them (a refused Start was never started again)
         connect( m_pBatchPanel, &BatchPanel::startQueueRequested, this, [this]() {
-            if( fpmRequestBlocksExport() ) return;
             m_pBatchManager->startQueue();
         } );
         // r3 (adversary d0f0204d A2): every dispatch (Start, a finished job, add, resume, retry, a GPU gate refresh) waits

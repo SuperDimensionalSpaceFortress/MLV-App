@@ -1232,6 +1232,8 @@ private:
     quint64 m_fpmReopenSerial = 0;
     // r6 (adversary 9c383c74 A2/A3): editor clip opens under way (FpmClipOpenHold); batch dispatch waits for them
     int m_fpmClipOpenHold = 0;
+    // r6 (adversary c918ce8b A4): the export preparation's open and event pump run; a FileOpen event is skipped
+    bool m_exportPreparationOpen = false;
     // r2 (adversary cfa1c673 A4): the clip path the current request decides for, and the clips whose request was retired
     // before its decision (an export opens them again so the check runs first).
     QString m_fpmRequestClipPath;
