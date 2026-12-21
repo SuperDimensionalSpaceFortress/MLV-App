@@ -1684,6 +1684,96 @@ elseif ($Zebras -eq "off") {
     $arguments += "--no-zebras"
 }
 if ($AdditionalArgs.Count -gt 0) {
+    # GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary e5edc7ad A7): the app's evidence file is its own
+    # destination. The runner writes its result to -Output after the app exits and forwards -StageLog and the screenshot
+    # to the app, so an evidence path that is one of those would be overwritten (or overwrite them): refused here.
+    $previewEvidencePaths = @()
+    for ($i = 0; $i -lt $AdditionalArgs.Count; $i++) {
+        $arg = [string]$AdditionalArgs[$i]
+        if ($arg -eq "--preview-evidence" -and $i + 1 -lt $AdditionalArgs.Count) {
+            $previewEvidencePaths += [string]$AdditionalArgs[$i + 1]
+        }
+        elseif ($arg.StartsWith("--preview-evidence=")) {
+            $previewEvidencePaths += $arg.Substring("--preview-evidence=".Length)
+        }
+    }
+    $runnerOwnedOutputs = @($outputPath)
+    if (-not [string]::IsNullOrWhiteSpace($StageLog)) { $runnerOwnedOutputs += $stageLogPath }
+    if ($CaptureScreenshot) { $runnerOwnedOutputs += $screenshotPath }
+    # r5 (adversary 8b07f68d A5): every other file the runner writes is owned too: the run log snapshot it writes beside
+    # -Output, and the window screenshot and FPS status crop whenever they are planned.
+    $runnerOwnedOutputs += "$outputPath.run.log"
+    $runnerOwnedOutputs += @($windowScreenshotPath, $fpsStatusCropPath)
+    # r7 (adversary fc79fa4d A3): the hash trace the runner appends to (-TracePath, AppendAllText: the process directory)
+    if (-not [string]::IsNullOrWhiteSpace($TracePath)) { $runnerOwnedOutputs += [IO.Path]::GetFullPath($TracePath) }
+    # r5 (adversary 8b07f68d A5): two spellings of one file compare equal. Each existing junction or symlink on the path
+    # is replaced by its target (at most 64 hops) before the compare, so an alias directory cannot hide a shared file.
+    # r14 (adversary 57fe0914 A3): a SUBST drive is an alias with no LinkTarget on its way, so its letter is replaced by
+    # the directory QueryDosDevice names for it (\??\C:\scratch, or \??\UNC\server\share) before the link walk.
+    if ($IsWindows -and -not ('MlvSmokeDosDevice' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+public static class MlvSmokeDosDevice {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint QueryDosDeviceW(string name, StringBuilder target, uint max);
+    public static string Query(string drive) {
+        var sb = new StringBuilder(32768);
+        return QueryDosDeviceW(drive, sb, (uint)sb.Capacity) == 0 ? "" : sb.ToString();
+    }
+}
+'@
+    }
+    $resolvePreviewEvidencePath = {
+        param([string]$Path)
+        $full = [IO.Path]::GetFullPath($Path)
+        for ($hop = 0; $hop -le 64; $hop++) {
+            if ($IsWindows -and $full -match '^[A-Za-z]:') {
+                $dos = [MlvSmokeDosDevice]::Query($full.Substring(0, 2))
+                $substRoot = $null
+                if ($dos -match '^\\\?\?\\UNC\\(.+)$') { $substRoot = '\\' + $Matches[1] }
+                elseif ($dos -match '^\\\?\?\\([A-Za-z]:.*)$') { $substRoot = $Matches[1] }
+                if ($null -ne $substRoot) {
+                    $full = [IO.Path]::GetFullPath($substRoot.TrimEnd('\') + '\' + $full.Substring(2).TrimStart('\'))
+                    continue
+                }
+            }
+            $probe = $full; $tail = ''; $relinked = $false
+            while (-not [string]::IsNullOrEmpty($probe)) {
+                $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+                if ($null -ne $item -and -not [string]::IsNullOrEmpty([string]$item.LinkTarget)) {
+                    $target = [string]$item.LinkTarget
+                    if (-not [IO.Path]::IsPathRooted($target)) { $target = [IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $target) }
+                    $full = [IO.Path]::GetFullPath($target + $tail); $relinked = $true; break
+                }
+                $parent = [IO.Path]::GetDirectoryName($probe)
+                if ([string]::IsNullOrEmpty($parent)) { break }
+                $tail = [string][IO.Path]::DirectorySeparatorChar + [IO.Path]::GetFileName($probe) + $tail
+                $probe = $parent
+            }
+            if (-not $relinked) { return $full }
+        }
+        throw "PREVIEW_EVIDENCE_OUTPUT_PATH_UNRESOLVED: $Path has more than 64 links on its way"
+    }
+    foreach ($evidencePath in $previewEvidencePaths) {
+        # r7 (adversary fc79fa4d A2): the app runs in $root (the launch's WorkingDirectory) and makes a relative path
+        # absolute there (main.cpp), so a relative evidence path is resolved against $root, never the caller's directory
+        $evidenceAbsolute = if ([IO.Path]::IsPathFullyQualified($evidencePath)) { $evidencePath } else { [IO.Path]::GetFullPath($evidencePath, [string]$root) }
+        $evidenceFull = & $resolvePreviewEvidencePath $evidenceAbsolute
+        foreach ($owned in $runnerOwnedOutputs) {
+            if ([string]::IsNullOrWhiteSpace([string]$owned)) { continue }
+            $ownedFull = & $resolvePreviewEvidencePath ([string]$owned)
+            if ([string]::Equals($evidenceFull, $ownedFull, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is the runner's own output $owned"
+            }
+            # r18 (adversary 57fe0914 A4): the app creates the evidence path as a file, so a folder on the way to an
+            # output the runner writes later would make that output impossible
+            $evidenceFolder = $evidenceFull.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+            if ($ownedFull.StartsWith($evidenceFolder, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "PREVIEW_EVIDENCE_OUTPUT_PATH_SHARED: --preview-evidence $evidencePath is a folder on the way to the runner's own output $owned"
+            }
+        }
+    }
     $arguments += $AdditionalArgs
 }
 

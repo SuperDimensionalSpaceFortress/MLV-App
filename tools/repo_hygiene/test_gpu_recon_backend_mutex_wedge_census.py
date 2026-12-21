@@ -399,13 +399,23 @@ def amaze_entries_missing_a_wedge_read(debayer: str):
     return missing
 
 
-def bounded_wait_is_steady_polled(text: str) -> bool:
+STEADY_POLL_CALL = r"\bsteady_poll\s*::\s*waitSteadyPolled\s*\("
+# GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13: finishPreviewEvidenceSession's wait goes through the header helper that makes the
+# one steady poll (platform/qt/PreviewEvidenceDeadline.h), so its fake-clock sweep drives the function the app calls
+PREVIEW_ANSWER_WAIT_CALL = r"\bpreview_evidence\s*::\s*waitBackendInfoAnswer\s*\("
+
+
+def bounded_wait_is_steady_polled(text: str, poll: str = STEADY_POLL_CALL) -> bool:
     """r16 (adversary pass 28 A1 on 62bcf2f0): the file's bounded wait on its worker is the one steady poll, and nothing in it
-    is a timed condition wait (wait_until / wait_for), whose steady deadline MinGW libstdc++ hands to the wall clock."""
+    is a timed condition wait (wait_until / wait_for), whose steady deadline MinGW libstdc++ hands to the wall clock.
+    GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13: nor a std::future, whose wait_until MinGW runs on the wall clock the same way;
+    `poll` is the one call the wait goes through (the steady poll itself, or a helper that makes it)."""
     code = blank_if0(blank_comments(text))
     if re.search(r"\.\s*wait_(?:until|for)\s*\(", code) or re.search(r"\bcondition_variable\b", code):
         return False
-    return len(re.findall(r"\bsteady_poll\s*::\s*waitSteadyPolled\s*\(", code)) == 1
+    if re.search(r"\bstd::(?:shared_)?future\b", code) or re.search(r"\bstd::promise\b", code):
+        return False
+    return len(re.findall(poll, code)) == 1
 
 
 LOCK_TAKE_RE = re.compile(r"\b(?:lock_guard|unique_lock|scoped_lock)\s*<[^>]*>\s*(?:\w+\s*)?[({]([^)}]*)[)}]"
@@ -870,9 +880,28 @@ class BackendMutexWedgeCensusTests(unittest.TestCase):
         # waited with condition_variable::wait_until on a steady deadline, which MinGW libstdc++ (no pthread_cond_clockwait)
         # turns into a wall-clock deadline: a wall clock stepped back stretched the window thread's wait by the step. The
         # behavioral sweep is PlaybackBackendApply.TheBoundedWaitFollowsTheSteadyClockAcrossEveryDeadlineFinishSliceAndWallStep.
-        for rel in ("platform/qt/PlaybackBackend.cpp", "platform/qt/GpuCardIdentity.cpp"):
+        # GPU-PREVIEW-PRESENTATION-RUNTIME-1 r13 (r12 OPEN): the preview-evidence session end's backend-info wait was
+        # std::future::wait_until on its steady deadline, the same wall-clock conversion; MainWindow.cpp now waits only
+        # through preview_evidence::waitBackendInfoAnswer, whose header makes the one steady poll
+        for rel, poll in (("platform/qt/PlaybackBackend.cpp", STEADY_POLL_CALL),
+                          ("platform/qt/GpuCardIdentity.cpp", STEADY_POLL_CALL),
+                          ("platform/qt/PreviewEvidenceDeadline.h", STEADY_POLL_CALL),
+                          ("platform/qt/MainWindow.cpp", PREVIEW_ANSWER_WAIT_CALL)):
             with self.subTest(file=rel):
-                self.assertTrue(bounded_wait_is_steady_polled((REPO_ROOT / rel).read_text(encoding="utf-8")))
+                self.assertTrue(bounded_wait_is_steady_polled((REPO_ROOT / rel).read_text(encoding="utf-8"), poll))
+        main = (REPO_ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8")
+        call = re.search(PREVIEW_ANSWER_WAIT_CALL, main)
+        self.assertIsNotNone(call)
+        for name, mutated in (
+                ("future wait", main.replace("#include <thread>", "#include <thread>\nstatic bool f( std::future<void> &a, "
+                                             "std::chrono::steady_clock::time_point d ) { return a.wait_until( d ) == "
+                                             "std::future_status::ready; }", 1)),
+                ("promise only", main.replace("#include <thread>", "#include <thread>\nstatic std::promise<void> p;", 1)),
+                ("no helper", main[:call.start()] + "steady_wait_removed(" + main[call.end():]),
+                ("second helper", main + "\nstatic void g() { (void)preview_evidence::waitBackendInfoAnswer( 0 ); }\n")):
+            with self.subTest(mutant=name):
+                self.assertNotEqual(main, mutated)
+                self.assertFalse(bounded_wait_is_steady_polled(mutated, PREVIEW_ANSWER_WAIT_CALL))
         helper = blank_if0(blank_comments((REPO_ROOT / "platform" / "qt" / "DetachedThread.h").read_text(encoding="utf-8")))
         at = helper.index("bool waitSteadyPolled(")
         body = helper[at: helper.index("\n}\n", at)]

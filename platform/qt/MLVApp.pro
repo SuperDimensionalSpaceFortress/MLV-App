@@ -207,6 +207,8 @@ SOURCES += \
     GpuGlComputeRecon.cpp \
     GpuDisplayViewport.cpp \
     GpuDisplayWindow.cpp \
+    GpuPresentedFrameDigest.cpp \
+    PreviewPresentationEvidence.cpp \
     LookLabelOverlay.cpp \
     GpuFieldTelemetry.cpp \
     GpuDeviceLossBreaker.cpp \
@@ -468,6 +470,13 @@ HEADERS += MainWindow.h \
            GpuPreviewHostRoute.h \
     GpuDisplayViewport.h \
     GpuDisplayWindow.h \
+    GpuPresentedFrameDigest.h \
+    PreviewPresentationEvidence.h \
+    PreviewEvidenceDeadline.h \
+    PreviewEvidenceStretch.h \
+    PreviewEvidenceIndexBinding.h \
+    PreviewEvidenceClipHeader.h \
+    PreviewEvidenceDestination.h \
     GpuWindowViewerInput.h \
     GpuWindowViewerInputForwarder.h \
     ViewerDoubleClickPolicy.h \

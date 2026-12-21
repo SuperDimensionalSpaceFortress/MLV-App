@@ -1199,11 +1199,11 @@ void llrpGpuPlaybackReconReleaseStats(llrpGpuReconReleaseStats_t * out, int rese
     pthread_mutex_unlock(&g_llrawproc_gpu_release_ring_mutex);
 }
 
-/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. */
-static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInfo_t * info)
+/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. Copies fields only: no backend call (r20, adversary
+ * 806ed385 A1: the preview-evidence read uses this alone). */
+static void llrawproc_gpu_recon_fill_backend_fields(llrpGpuPlaybackReconBackendInfo_t * info)
 {
-    llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
-    const char * description = NULL;
+    const llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     info->available = (g->backend && !g->unavailable) ? 1 : 0;
     info->attempted = g->attempted;
     info->unavailable = g->unavailable;
@@ -1219,6 +1219,14 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
              sizeof(info->resolved_path),
              "%s",
              g->dll_resolved_path);
+}
+
+/* Caller holds g_llrawproc_gpu_recon_backend_mutex; info is zeroed. The fields, then the backend's own description. */
+static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInfo_t * info)
+{
+    llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
+    const char * description = NULL;
+    llrawproc_gpu_recon_fill_backend_fields(info);
     if(g->backend && g->describe)
     {
         description = g->describe(g->backend);
@@ -1422,6 +1430,35 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_wake_waiters();
     return 1;
+}
+
+/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r17 (adversary 3f565770 A1, 57fe0914 A2): the preview-evidence session end's read.
+ * It takes the backend mutex only if it is free, and then, HOLDING it and before any deferred release runs, asks
+ * may_enter whether the caller may still enter (its bound and its entry claim, PreviewEvidenceDeadline.h). A refusal lets
+ * the mutex go with nothing drained (as llrawproc_gpu_recon_lock_unless_wedged does on a wedge). answered runs under the
+ * mutex right after the info is filled, so the caller stamps the instant the read returned, not a later one.
+ * r20 (adversary 806ed385 A1, Dot B1): r19 gated each deferred release's start, and a start granted at 399 ms still let
+ * the caller pause before the backend call and make it at 501 ms, after its session end had revoked. No check before a
+ * call closes that gap, so this read makes NO backend call: no deferred release (the ring is left as it is, for the next
+ * acquirer's drain, as a refusal always left it) and no describe (the evidence uses the resolved path; description
+ * stays empty). Under the mutex it copies fields only, so a caller resumed after its revoke does nothing a GPU sees. */
+int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
+                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
+                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)
+{
+    int read;
+    if(!info) return 0;
+    memset(info, 0, sizeof(*info));
+    if(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0) return 0;
+    read = !llrpGpuPlaybackReconWedged() && may_enter && may_enter(ctx);
+    if(read)
+    {
+        llrawproc_gpu_recon_fill_backend_fields(info);
+        if(answered) answered(ctx);
+    }
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
+    return read;
 }
 
 #ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
@@ -5508,6 +5545,19 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
 {
     (void)wait_ms;
     return llrpGpuPlaybackReconGetBackendInfo(info);
+}
+
+/* r17: no backend mutex in this build; the same entry check and stamp, around the same answer. */
+int llrpGpuPlaybackReconGetBackendInfoGated(llrpGpuPlaybackReconBackendInfo_t * info,
+                                           llrpGpuPlaybackReconBackendInfoEntryFn may_enter,
+                                           llrpGpuPlaybackReconBackendInfoAnsweredFn answered, void * ctx)
+{
+    if(!info) return 0;
+    memset(info, 0, sizeof(*info));
+    if(!may_enter || !may_enter(ctx)) return 0;
+    (void)llrpGpuPlaybackReconGetBackendInfo(info);
+    if(answered) answered(ctx);
+    return 1;
 }
 
 int llrpGpuPlaybackReconResetGlTextureResources(void);

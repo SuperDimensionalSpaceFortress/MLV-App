@@ -19,6 +19,8 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.cpp \
     $$REPO_ROOT/platform/qt/GpuGlComputeRecon.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.cpp \
+    $$REPO_ROOT/platform/qt/GpuPresentedFrameDigest.cpp \
+    $$REPO_ROOT/platform/qt/PreviewPresentationEvidence.cpp \
     $$REPO_ROOT/platform/qt/LookLabelOverlay.cpp \
     $$REPO_ROOT/platform/qt/GpuDisplayViewport.cpp \
     $$REPO_ROOT/platform/qt/Histogram.cpp \
@@ -47,6 +49,14 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.h \
     $$REPO_ROOT/platform/qt/GpuGlComputeRecon.h \
     $$REPO_ROOT/platform/qt/GpuDisplayWindow.h \
+    $$REPO_ROOT/platform/qt/GpuPresentedFrameDigest.h \
+    $$REPO_ROOT/platform/qt/PreviewPresentationEvidence.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceDeadline.h \
+    $$REPO_ROOT/platform/qt/DetachedThread.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceStretch.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceIndexBinding.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceClipHeader.h \
+    $$REPO_ROOT/platform/qt/PreviewEvidenceDestination.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInput.h \
     $$REPO_ROOT/platform/qt/GpuWindowViewerInputForwarder.h \
     $$REPO_ROOT/platform/qt/ViewerDoubleClickPolicy.h \

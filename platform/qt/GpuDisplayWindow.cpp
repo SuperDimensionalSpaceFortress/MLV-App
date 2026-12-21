@@ -17,6 +17,7 @@
 #include "PlaybackEnvFlags.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
 #include "PreviewPaintTiming.h"
+#include "PreviewPresentationEvidence.h"
 #include "PlaybackScaling.h"
 #include "PlaybackSourceAdvanceTracker.h"
 #include "PlaybackStartupSplit.h"
@@ -2740,9 +2741,11 @@ double GpuDisplayWindow::verifyWarmOutputReuse(const uint16_t *deviceBayer16,
     std::vector<uint16_t> again(words, 0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
     m_texture->bind(0);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_SHORT, kept.data());
     m_texture->release();
     scratch->bind(0);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_SHORT, again.data());
     scratch->release();
     const GLenum error = gl->glGetError();
@@ -2837,6 +2840,7 @@ bool GpuDisplayWindow::readGpuReconSourceBayer16Texture(QByteArray *textureBytes
     textureBytes->resize(static_cast<int>(byteCount));
     m_gpuReconSourceTexture->bind(0);
     gl->glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if ( preview_evidence::enabled() ) preview_evidence::global().noteProcessingReadback();   // r3 A1: a frame download
     glGetTexImageProc(GL_TEXTURE_2D,
                       0,
                       GL_RED,
@@ -2874,6 +2878,11 @@ void GpuDisplayWindow::dumpWarmOutputReuseMiss(const uint16_t *deviceBayer16,
     QString warmWhy = QStringLiteral("no_dims");
     QString playWhy = QStringLiteral("no_dims");
     // the warm's capture (by its id) and Play's own device input, copied to the host on the backend's capture stream
+    if ( words != 0 && preview_evidence::enabled() )   // r3 A1: two frame downloads (warm and play Bayer)
+    {
+        preview_evidence::global().noteProcessingReadback();
+        preview_evidence::global().noteProcessingReadback();
+    }
     const bool warmOk = words != 0
         && gpuAmazeDebayerDownloadBayer16ForDiagnostics(nullptr, warmKey.captureId, warm.data(), width, height, &warmWhy);
     const bool playOk = words != 0
@@ -3021,6 +3030,7 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
 
     if ( !win->m_captureReadbackSucceeded )
     {
+        if ( preview_evidence::enabled() ) preview_evidence::global().dropOffscreenPaint();   // never swapped: not on screen
         if ( madeCurrent ) win->doneCurrent();
         if ( reason ) *reason = win->m_captureReadbackError.isEmpty()
             ? QStringLiteral("GPU window framebuffer readback failed")
@@ -3034,6 +3044,8 @@ bool GpuDisplayWindow::grabPresentedFramebufferIfActive(QImage *outImage,
     swapOutsidePaintEventAndRecord(win, glContext);
     if ( win->m_presentedSerialValid ) playback_paint_credit::notePainted( win->m_presentedSerial );   // r29: presented by that swap
     win->m_composedPaint.notePaint( win->m_presentedSerialValid ? win->m_presentedSerial : 0 );   // r30: composed by that swap
+    if ( preview_evidence::enabled() )   // on screen through that swap
+        preview_evidence::global().commitOffscreenPaint( win->m_presentedSerialValid ? win->m_presentedSerial : 0 );
     if ( madeCurrent ) win->doneCurrent();
 
     if ( outImage ) *outImage = win->m_captureReadbackImage;
@@ -3315,6 +3327,7 @@ void GpuDisplayWindow::cleanupGLResources()
     m_glComputeAmaze.cleanup(m_glComputeContext);
     m_glComputeContext.reset();
     m_supportsGl43Compute = false;
+    m_presentedDigest.cleanup(glContext);   // GPU-PREVIEW-PRESENTATION-RUNTIME-1: its target and programs are context-bound
 
     releaseStagedReconSlot();
     destroyTexture();
@@ -3677,6 +3690,12 @@ void GpuDisplayWindow::paintGL()
 {
     // The GL window paints the preview outside the QGraphicsView: same preview paint sink.
     const preview_paint_timing::Scope paintTiming;
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 r2 continuation (adversary 88dd8c7e A18), opt-in evidence only: an error left by
+    // an earlier call is not this paint's (bounded: a lost context repeats one forever), so the screen draw's own result
+    // can be read below
+    const bool evidenceSession = preview_evidence::enabled();
+    if ( evidenceSession )
+        for ( int i = 0; i < 8 && glGetError() != GL_NO_ERROR; ++i ) {}
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
@@ -3778,6 +3797,44 @@ void GpuDisplayWindow::paintGL()
     activeProgram->setAttributeArray(posLoc, GL_FLOAT, verts, 2, 4 * sizeof(float));
     activeProgram->setAttributeArray(texLoc, GL_FLOAT, verts + 2, 2, 4 * sizeof(float));
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D2), opt-in evidence only: the same draw, same program, uniforms, texture
+    // and LUTs, into a target of exactly the display size (no letterbox; the label and bar below are never in it).
+    const bool evidenceDigest = evidenceSession && m_pendingPresentationSerialValid;
+    bool evidenceTargetDrawn = false;
+    QString evidenceDigestFailure;
+    // r2 continuation (adversary b9f92abc A22): the target is the CLIP's display size on every route. The texture route
+    // is handed exactly that size; the host-image route is handed the scene (letterbox) size, which only fixes the fit.
+    const int evidenceWidth = evidenceSession ? preview_evidence::global().clipDisplayWidth() : 0;
+    const int evidenceHeight = evidenceSession ? preview_evidence::global().clipDisplayHeight() : 0;
+    // r2 continuation (adversary 88dd8c7e A18): the screen's own clear, upload and draw must have succeeded; the target
+    // copy below is a fresh draw, so its digest can never stand in for a screen draw that failed
+    const GLenum evidenceScreenDrawError = evidenceDigest ? glGetError() : GL_NO_ERROR;
+    if ( evidenceDigest && evidenceScreenDrawError != GL_NO_ERROR )
+        evidenceDigestFailure = QStringLiteral("gpu_digest_screen_draw_gl_error_0x%1").arg(evidenceScreenDrawError, 0, 16);
+    else if ( evidenceDigest && (evidenceWidth <= 1 || evidenceHeight <= 1) )
+        evidenceDigestFailure = QStringLiteral("gpu_digest_clip_display_size_unknown");
+    else if ( evidenceDigest )
+    {
+        static const float fullTarget[16] = {
+            -1.0f,  1.0f, 0.0f, 0.0f,
+             1.0f,  1.0f, 1.0f, 0.0f,
+            -1.0f, -1.0f, 0.0f, 1.0f,
+             1.0f, -1.0f, 1.0f, 1.0f,
+        };
+        evidenceTargetDrawn = m_presentedDigest.drawToTarget(
+            context(), evidenceWidth, evidenceHeight,
+            [&]() {
+                // zebras are a UI overlay drawn by the video shader itself: never part of the video pixels
+                if ( presentingReconTexture && m_reconPresentationOptions.showZebras )
+                    activeProgram->setUniformValue("zebraEnabled", 0.0f);
+                activeProgram->setAttributeArray(posLoc, GL_FLOAT, fullTarget, 2, 4 * sizeof(float));
+                activeProgram->setAttributeArray(texLoc, GL_FLOAT, fullTarget + 2, 2, 4 * sizeof(float));
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                if ( presentingReconTexture && m_reconPresentationOptions.showZebras )
+                    activeProgram->setUniformValue("zebraEnabled", 1.0f);
+            },
+            defaultFramebufferObject(), std::max(1, fbw), std::max(1, fbh), &evidenceDigestFailure);
+    }
     activeProgram->disableAttributeArray(posLoc);
     activeProgram->disableAttributeArray(texLoc);
     m_texture->release();
@@ -3804,6 +3861,37 @@ void GpuDisplayWindow::paintGL()
     if ( m_presentedSerialValid ) playback_paint_credit::notePainted( m_presentedSerial );
     m_composedPaint.notePaint( m_presentedSerialValid ? m_presentedSerial : 0 );   // r30: the gate's paint check; not inside the capture's scope
     if ( swapTelemetryEnabled() ) notePaintFate(true);   // GPU-WINDOW-FATE-TELEMETRY-FAIL-PATH-1: the open frame was painted
+    // GPU-PREVIEW-PRESENTATION-RUNTIME-1 (D1/D2): this paint drew m_presentedSerial; its digest is hashed on the GPU
+    // and only the 32-byte digest is mapped back. A failed digest is recorded as a failure, never substituted.
+    if ( evidenceDigest && m_presentedSerialValid )
+    {
+        preview_evidence::PaintDigest paint;
+        paint.serial = m_presentedSerial;
+        paint.width = evidenceWidth;   // r2 continuation (b9f92abc A22): the size the target was drawn at
+        paint.height = evidenceHeight;
+        paint.basis = QString::fromLatin1(preview_evidence::kBasisGpu);
+        paint.ok = evidenceTargetDrawn
+            && m_presentedDigest.digestTarget(context(), &paint.sha256, &evidenceDigestFailure);
+        paint.failure = evidenceDigestFailure;
+        preview_evidence::Writer &evidence = preview_evidence::global();
+        if ( paint.ok && evidence.wantsDigestSelfCheck() )
+        {
+            // once per cold session: the shader's digest against the CPU reference over the same target (a readback,
+            // counted as a capture; never in a no-readback phase)
+            std::vector<unsigned char> rgba;
+            QString readFailure;
+            evidence.noteCaptureReadback();
+            const bool read = m_presentedDigest.readTargetTopDown(context(), defaultFramebufferObject(), &rgba, &readFailure);
+            const QString reference = read
+                ? preview_evidence::referencePresentedDigest(rgba.data(), evidenceWidth, evidenceHeight, evidenceWidth * 4)
+                : QString();
+            evidence.noteDigestSelfCheck(read && reference == paint.sha256, read ? QStringLiteral("mismatch") : readFailure);
+        }
+        // r2 (adversary A2 on 58c1e858): a capture's offscreen paint reaches the screen only through the capture's own
+        // swap; it is held until then (grabPresentedFramebufferIfActive commits or drops it), never taken as painted
+        if ( playback_paint_credit::paintIsComposed() ) evidence.notePaint(paint);
+        else evidence.holdOffscreenPaint(paint);
+    }
 
     if ( !m_loggedPresented )
     {
@@ -3830,6 +3918,7 @@ void GpuDisplayWindow::paintGL()
         {
             QImage grabbed(fbw, fbh, QImage::Format_RGBA8888);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            if ( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // scoped capture count
             glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, grabbed.bits());
             const GLenum readbackError = glGetError();
             if ( readbackError != GL_NO_ERROR )
@@ -3860,6 +3949,7 @@ void GpuDisplayWindow::paintGL()
         if ( rbCounter < 24 && fbw > 0 && fbh > 0 )
         {
             QImage out(fbw, fbh, QImage::Format_RGBA8888);
+            if ( preview_evidence::enabled() ) preview_evidence::global().noteCaptureReadback();   // scoped capture count
             glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, out.bits());
             static const bool mk = QDir().mkpath(QString::fromLocal8Bit(rbDir));
             Q_UNUSED(mk);

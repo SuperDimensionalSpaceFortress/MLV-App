@@ -376,6 +376,9 @@ $script:GuiSmokeOptionPolicy = @{
     'exercise-clip-lifecycle-stress' = 'refuse'  # plays a SECOND clip; the runner's own switch is gated
     'stress-switch-input' = 'refuse'; 'stress-switch-at-ms' = 'refuse'; 'stress-seek-frame' = 'refuse'
     'enable-phase3-quality-modes' = 'allow'; 'zebras' = 'allow'; 'no-zebras' = 'allow'; 'stage-log' = 'allow'
+    # GPU-PREVIEW-PRESENTATION-RUNTIME-1: per-presentation evidence of the measured Play into a NEW file; never plays,
+    # never changes what is played or for how long (the app refuses it with a loop, a lifecycle stress or launch-only)
+    'preview-evidence' = 'allow'; 'preview-evidence-phase' = 'allow'
 }
 
 # The same for the headless `--profile-playback` parser (runPlaybackProfile), used by

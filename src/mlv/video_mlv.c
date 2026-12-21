@@ -14285,3 +14285,25 @@ int findMlvWhiteBalanceIsolated(mlvObject_t *video, uint64_t frameIndex, int pos
 {
     return findMlvWhiteBalanceIsolatedWithProcessing(video, NULL, frameIndex, posX, posY, wbTemp, wbTint, mode);
 }
+
+/* GPU-PREVIEW-PRESENTATION-RUNTIME-1 r7 (adversary 8b07f68d A4): the 32 bytes of the VIDF header at a video index
+ * entry's block_offset, exactly as the file holds them, read under main_file_mutex[chunk] (the lock every decoder read
+ * of that chunk takes). Nothing in the mlvObject is changed. Returns 0 and fills header; nonzero for NULL inputs, MCRAW
+ * and CinemaDNG-folder sources (no VIDF), an index out of range, a missing index, chunk or file, or a failed seek or
+ * short read. The preview-evidence session uses it to bind each entry's frame_number to the VIDF its pixels come from
+ * (preview_evidence::vidfBindingRefusal, platform/qt/PreviewEvidenceIndexBinding.h). */
+int getMlvVideoFrameHeaderBytes(mlvObject_t * video, uint64_t frameIndex, uint8_t header[32])
+{
+    if (!video || !header) return 1;
+    if ((isMcrawLoaded(video)) || (isDngFolderLoaded(video))) return 1;
+    if (frameIndex >= (uint64_t)getMlvFrames(video) || !video->video_index) return 1;
+    const frame_index_t * entry = &video->video_index[frameIndex];
+    const int chunk = (int)entry->chunk_num;
+    if (chunk < 0 || chunk >= video->filenum || !video->file || !video->file[chunk]
+        || !video->main_file_mutex) return 1;
+    pthread_mutex_lock(video->main_file_mutex + chunk);
+    const int headerRead = file_set_pos(video->file[chunk], entry->block_offset, SEEK_SET) == 0
+        && fread(header, 32, 1, video->file[chunk]) == 1;
+    pthread_mutex_unlock(video->main_file_mutex + chunk);
+    return headerRead ? 0 : 1;
+}
