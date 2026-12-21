@@ -1452,8 +1452,18 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     const QStringList proofHeld = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("bool BatchManager::verifyProofHeld(")));
     // r7 (adversary c918ce8b A3): the map state recorded at the start is compared too, and before the comparison
     // (verifyProofHeld( false )) only the map state is (R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePreviousProof).
-    ASSERT_TRUE(proofHeld.size() == 8);
-    ASSERT_EQ(std::string("const bool mapsChanged = proofMapsChanged();"), proofHeld[2].toStdString());
+    // r11 (adversary d79713ec A4): the look holds the map state lock, so an install's provisional sequence is never seen,
+    // and a lock not held is changed maps; so does the start's look, which starts nothing without the lock
+    ASSERT_TRUE(proofHeld.size() == 9);
+    ASSERT_EQ(std::string("const FpmMapStateLock look;   // r11 (adversary d79713ec A4)"), proofHeld[2].toStdString());
+    ASSERT_EQ(std::string("const bool mapsChanged = !look.held() || proofMapsChanged();"), proofHeld[3].toStdString());
+    const QStringList startVerify = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("bool BatchManager::verifyGpuExport(")));
+    const int startLook = startVerify.indexOf(QStringLiteral("const FpmMapStateLock look;   // r11 (adversary d79713ec A4)"));
+    ASSERT_TRUE(startLook > 0);
+    ASSERT_EQ(std::string("if( !look.held() )"), startVerify[startLook + 1].toStdString());
+    ASSERT_TRUE(startVerify.indexOf(QStringLiteral("lookedMapState = m_mapStateGeneration ? m_mapStateGeneration() : 0;")) > startLook);
+    ASSERT_TRUE(startVerify.contains(QStringLiteral("m_proofMapStateGeneration = lookedMapState;")));
+    ASSERT_EQ(0, static_cast<int>(manager.count(QStringLiteral("m_proofMapStateGeneration = m_mapStateGeneration ? m_mapStateGeneration() : 0;"))));
     // r7 fix iteration 1 (adversary a4af68d1 A2, A4): no outcome under changed maps is recorded or revoked
     const QStringList finish = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::finishProof(")));
     // r10 (adversary 17fcbe38 A3 sibling): under the map state lock from the look to the save or revocation
