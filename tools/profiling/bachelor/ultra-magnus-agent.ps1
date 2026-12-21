@@ -3595,7 +3595,8 @@ function Complete-HeavySlotCli {
     # r4 pass 2 A1: the bound is computed BEFORE the start tick is read, so a stall in the frequency lookup is not charged to the wait: nothing
     # but the polls and heartbeats runs between the start tick and the kill (at most TimeoutSec plus one poll and one heartbeat after it).
     # r5 (r4 pass 3 A1) THE BOUND, stated exactly: it counts the waiter's own running time. A thread suspended between a clock read and its use
-    # compares a reading as old as the suspension, so the kill comes late by that suspension; no waiter can bound itself against being
+    # compares a reading as old as the suspension, so the kill comes late by at most that suspension (less when the start read is the one
+    # suspended, since the suspension then counts toward the elapsed time); no waiter can bound itself against being
     # descheduled after its own clock read, and the base's Get-Date waiter had the identical window. The samplestall rows pin it: from the start
     # sample, the kill is never before TimeoutSec and never later than TimeoutSec plus one poll, one heartbeat and the suspension.
     try {

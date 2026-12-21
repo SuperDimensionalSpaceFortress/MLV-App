@@ -6570,7 +6570,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
     # Stopwatch frequencies (1 GHz, 3.579545 MHz, 1 kHz) run through the agent's Get-AgentMonotonicFrequency seam, never the host's. RED on
     # 82626285 on the simulated-frequency rows only; the host-frequency rows (TimeoutSec 0 and int.MaxValue included) are GREEN there too: pins.
     # r5 (r4 pass 3): A4, every collected row checks its collection tick; A6, the real frequency helper's body must read Stopwatch.Frequency;
-    # A1 (a false positive, DISTINGUISH), the samplestall rows pin a kill late by exactly a post-sample suspension, identically on base 8c6e586b.
+    # A1 (a false positive, DISTINGUISH), the samplestall rows pin a kill late by AT MOST a post-sample suspension (r5 pass 1 A4: a stall of the start read
+    # delays it by less: T 2, poll 1 s, a 3 s stall after the start sample kills 4 s after it, 2 s late), identically on base 8c6e586b.
     if (Test-Case 'heavy-slot-cli-wait-monotonic') {
         $wsRows = [System.Collections.Generic.List[object]]::new()
         $wsFail = [System.Collections.Generic.List[string]]::new()
@@ -6586,7 +6587,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 [long]$ExitPollTicks = -1,   # r4 pass 2 A5: the poll in which the call exits returns after this long (>= 0), not a full poll
                 [long]$SampleStallTicks = 0, [int]$SampleStallAt = 0)   # r5 (r4 pass 3 A1): the waiter's Nth clock read samples, then stalls this long
             $script:WsFreqStall = $FreqStallTicks; $script:WsExitPollTicks = $ExitPollTicks; $script:WsAnchor = $null; $script:WsKillTick = $null
-            $script:WsSampleStall = $SampleStallTicks; $script:WsSampleStallAt = $SampleStallAt; $script:WsReads = 0; $script:WsCollectTick = $null
+            $script:WsSampleStall = $SampleStallTicks; $script:WsSampleStallAt = $SampleStallAt; $script:WsReads = 0
             $script:WsTicks = $Origin; $script:WsFreq = $Freq; $script:WsPollTicks = [long][Math]::Round($Poll * $Freq); $script:WsHbTicks = [long][Math]::Round($Hb * $Freq)
             if ($PollTicks -ge 0) { $script:WsPollTicks = $PollTicks }
             if ($HbTicks -ge 0) { $script:WsHbTicks = $HbTicks }
@@ -6634,9 +6635,10 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $proc = [pscustomobject]@{ ExitCode = 0 }
                 $proc | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
                     param($Ms)
-                    # r5 (r4 pass 3 A4): Receive-HeavySlotCli's unbounded wait is the COLLECTION; its virtual tick is what a collected row checks.
-                    if ($null -eq $Ms -and -not $script:WsKilled -and $null -eq $script:WsCollectTick) { $script:WsCollectTick = [long]$script:WsTicks }
-                    if ($null -eq $Ms -or $script:WsKilled) { return $true }   # Receive-HeavySlotCli's unbounded wait, or Stop-HeavySlotCli's wait after Kill
+                    # r5 pass 1 A2: Receive-HeavySlotCli's unbounded wait returns NOTHING, as the real no-argument Process.WaitForExit() (void)
+                    # does; a $true here leaked into Receive's output, so the waiter returned two objects and member enumeration hid it.
+                    if ($null -eq $Ms) { return }
+                    if ($script:WsKilled) { return $true }   # Stop-HeavySlotCli's wait after Kill
                     $script:WsPollArgs.Add([int]$Ms)
                     $script:WsPolls++
                     # r4 pass 2 A5: the poll in which the call exits may return early (ExitPollTicks), as WaitForExit does on a real exit.
@@ -6651,8 +6653,15 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $call = [pscustomobject]@{ ok = $true; proc = $proc; out = [System.Threading.Tasks.Task]::FromResult([string]'ok'); err = [System.Threading.Tasks.Task]::FromResult([string]''); why = $null }
                 $thrown = $null; $r = $null
                 try { $r = Complete-HeavySlotCli -Call $call -TimeoutSec $T -HeartbeatActivity 'ws' } catch { $thrown = $_.Exception.Message }
+                # r5 pass 1 A3: a collected call's tick is read when the WAITER RETURNS its record (not when Receive starts its unbounded wait), so
+                # any wait added after the exit, inside Receive or after it, moves it. r5 pass 1 A2: the waiter returns exactly ONE record; any other
+                # count becomes a record that fails every done check (done is neither $true nor $false).
+                $wsRetTick = [long]$script:WsTicks
+                $wsRecords = @($r).Count
+                if ($null -ne $r -and $wsRecords -ne 1) { $r = [pscustomobject]@{ done = "records=$wsRecords"; rc = 'n/a'; stdout = ''; stderr = ''; why = "the waiter returned $wsRecords objects" } }
                 [pscustomobject]@{ r = $r; thrown = $thrown; polls = $script:WsPolls; beats = $script:WsBeats; kills = $script:WsKills; pollArgs = @($script:WsPollArgs)
-                    anchor = $script:WsAnchor; killTick = $script:WsKillTick; collectTick = $script:WsCollectTick; reads = $script:WsReads }
+                    anchor = $script:WsAnchor; killTick = $script:WsKillTick; reads = $script:WsReads; records = $wsRecords
+                    collectTick = $(if ($null -eq $thrown -and $wsRecords -eq 1 -and $r.done -eq $true -and -not $script:WsKilled) { $wsRetTick } else { $null }) }
             }
         }
         $wsPoints = 0; $wsEarly = 0; $wsLate = 0
@@ -6689,9 +6698,10 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # counted from the waiter's START TICK (its first tick read), on the virtual clock.
         $r4KillWindowOk = { param($O, [long]$B, [long]$P, [long]$H) ($null -ne $O.anchor -and $null -ne $O.killTick -and ($O.killTick - $O.anchor) -ge $B -and ($O.killTick - $O.anchor) -le ($B + $P + $H)) }
         $r4ExitCheck = { param([string]$Kind, [int]$K, [int]$Guard) switch ($Kind) { 'never' { $K + $Guard } 'first' { 1 } 'before-bound' { $K - 1 } 'at-bound' { $K } default { $K + 1 } } }
-        # r5 (r4 pass 3 A4, introduced minor): a collected row also checks WHEN it was collected. The call that exits in poll E is collected
-        # (Receive-HeavySlotCli) after E - 1 full polls and heartbeats plus the exiting poll's own duration X (a full poll, 0.05 s or 1 tick),
-        # counted from the start tick, so a fixture or a waiter that holds an early exit to a full poll (or adds any wait) fails here.
+        # r5 (r4 pass 3 A4, introduced minor): a collected row also checks WHEN it was collected. The call that exits in poll E is returned by
+        # the waiter (r5 pass 1 A3: the tick at its return) after E - 1 full polls and heartbeats plus the exiting poll's own duration X (a full
+        # poll, 0.05 s or 1 tick), counted from the start tick, so a fixture or a waiter that holds an early exit to a full poll (or adds any
+        # wait before it returns the record) fails here.
         $r5CollectOk = { param($O, [int]$E, [long]$P, [long]$H, [long]$X) ($null -ne $O.anchor -and $null -ne $O.collectTick -and ($O.collectTick - $O.anchor) -eq ([long]($E - 1) * ($P + $H) + $X)) }
         $wsClocks = @(@(10000000000, $wsF), @(327679999997, $wsF), @(2000000000000000, $wsF), @(4000000000000000000, $wsF),
             @(10000000000, 1000000000), @(327679999997, 3579545), @(2000000000000000, 1000))
@@ -6792,7 +6802,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             } }
         } } }
         # r5 (r4 pass 3 A1, judged a false positive: DISTINGUISH in the PR body): a clock read that samples and is then suspended before it
-        # returns. The waiter compares a reading as old as the suspension, so its kill is late BY that suspension; no waiter can bound a kill
+        # returns. The waiter compares a reading as old as the suspension, so its kill is late by AT MOST that suspension (less when the stalled
+        # read is the start, r5 pass 1 A4: the stall then also counts toward the elapsed time); no waiter can bound a kill
         # against being descheduled after its own clock read, and the base's Get-Date waiter (8c6e586b) has the identical window (the same rows
         # run against it through the Get-Date shadow, which stalls the same read index). What the code does bound, pinned here in exact ticks:
         # counted from the start SAMPLE, the kill is never before TimeoutSec and never later than TimeoutSec plus one poll, one heartbeat and the
@@ -6900,16 +6911,18 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             $wfLine = "helper=$wfX ($(if ($null -ne $wfX) { $wfX.GetType().Name } else { 'null' })) host=$([System.Diagnostics.Stopwatch]::Frequency)"
             # r5 (r4 pass 3 A6, introduced minor): on a 10 MHz host the value check above passes a body that returns a hard-coded 10000000, which
             # a 1 GHz Stopwatch would turn into a 0.3 s bound for a 30 s wait. So the helper's own body must READ the clock's frequency: it holds a
-            # static [System.Diagnostics.Stopwatch]::Frequency and no numeric literal, whatever host runs this suite.
+            # [System.Diagnostics.Stopwatch]::Frequency read and nothing else, whatever host runs this suite.
+            # r5 pass 1 A1 (introduced minor): counting reads and numeric literals passed `return [long]'10000000'; [void][...Stopwatch]::Frequency`
+            # (a string literal, and a read after the return). The body is now checked whole: no param, begin or process block, and its end
+            # block is ONE statement, `return [long][System.Diagnostics.Stopwatch]::Frequency` (whitespace aside; comments are not statements).
             $wfAst = ${function:Get-AgentMonotonicFrequency}.Ast
-            $wfReads = @($wfAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.MemberExpressionAst] -and $n.Static -and
-                        $n.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.Member.Value -eq 'Frequency' -and
-                        $n.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and
-                        ($n.Expression.TypeName.GetReflectionType() -eq [System.Diagnostics.Stopwatch] -or $n.Expression.TypeName.FullName -match '^(System\.)?Diagnostics\.Stopwatch$') }, $true)).Count
-            $wfConsts = @($wfAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ConstantExpressionAst] -and
-                        $n -isnot [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)).Count
-            $wfOk = ($wfOk -and $wfReads -ge 1 -and $wfConsts -eq 0)
-            $wfLine = "$wfLine body: Stopwatch.Frequency reads=$wfReads numeric literals=$wfConsts"
+            if ($wfAst -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $wfAst = $wfAst.Body }
+            $wfStmts = @(if ($null -ne $wfAst.EndBlock) { $wfAst.EndBlock.Statements })
+            $wfBody = (@($wfStmts | ForEach-Object { $_.Extent.Text }) -join ';') -replace '\s', ''
+            $wfShapeOk = ($null -eq $wfAst.ParamBlock -and $null -eq $wfAst.BeginBlock -and $null -eq $wfAst.ProcessBlock -and $wfStmts.Count -eq 1 -and
+                $wfBody -ceq 'return[long][System.Diagnostics.Stopwatch]::Frequency')
+            $wfOk = ($wfOk -and $wfShapeOk)
+            $wfLine = "$wfLine body: statements=$($wfStmts.Count) [$wfBody]"
         }
         Assert-True $wfOk "heavy-slot-cli-wait-monotonic (r4, luna r3): the agent's real Get-AgentMonotonicFrequency returns Stopwatch.Frequency as [long]: $wfLine"
         $results.heavySlotCliWaitMonotonic = [ordered]@{ points = $wsPoints + $wlPoints; failures = $wsFail.Count + $waFail.Count + $wlFail.Count + $wpFail.Count + $wqFail.Count; stallPoints = $wpPoints; stallFailures = $wpFail.Count
