@@ -1286,6 +1286,7 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
             if( !mapsHeld->held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): an install may be under way; nothing is revoked */
             {
                 emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps could not be locked" ) );
+                m_proofRun.receiptCancelled = true;   // r11 (adversary d79713ec A3): no later exit records this run
                 cancelGpuVerification();
                 return;
             }
@@ -1296,6 +1297,7 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
                  * for a child whose outcome would be discarded (finishProof). r10 (adversary c2d337df A1): a revocation
                  * an earlier receipt of this run persisted stands; finishProof shows it in the cached gate. */
                 emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
+                m_proofRun.receiptCancelled = true;   // r11 (adversary d79713ec A3)
                 cancelGpuVerification();
                 return;
             }
@@ -2342,6 +2344,14 @@ bool BatchManager::proofMapsChanged() const
 
 void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool stopped )
 {
+    // r11 (adversary d79713ec A3): a receipt ended this run as a cancellation (the maps changed, or the lock was not
+    // held); the child's own exit, delivered before the stop it was sent, does not turn it into a recorded failure
+    if( m_proofRun.receiptCancelled )
+    {
+        emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+        finishProof( false );
+        return;
+    }
     const bool childFailedOnOwn = !stopped && exitCode != 0;
     if( m_proofRun.confirmedReceiptFailure || childFailedOnOwn )
     {

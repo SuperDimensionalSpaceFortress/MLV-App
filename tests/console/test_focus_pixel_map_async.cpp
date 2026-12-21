@@ -1482,9 +1482,10 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")) < jobEvent.indexOf(QStringLiteral("m_proofRun.confirmedReceiptFailure = true;")));
     ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapState && mapState() != startMapState )"))
                 < manager.indexOf(QStringLiteral("ignoring any later cancelFlag so a confirmed mismatch can never be discarded.")));
-    ASSERT_EQ(std::string("if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;"), proofHeld[3].toStdString());
-    ASSERT_EQ(std::string("finishProof( false );"), proofHeld[6].toStdString());
-    ASSERT_EQ(std::string("return true;"), proofHeld[7].toStdString());
+    // r11 (adversary d79713ec A4): one line later, after the look under the lock
+    ASSERT_EQ(std::string("if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;"), proofHeld[4].toStdString());
+    ASSERT_EQ(std::string("finishProof( false );"), proofHeld[7].toStdString());
+    ASSERT_EQ(std::string("return true;"), proofHeld[8].toStdString());
     const int compareHeld = manager.indexOf(QStringLiteral("if( verifyProofHeld( false ) ) return;"));
     ASSERT_TRUE(compareHeld > gpuStart);
     ASSERT_TRUE(compareHeld < manager.indexOf(QStringLiteral("compareProof();"), compareHeld));
