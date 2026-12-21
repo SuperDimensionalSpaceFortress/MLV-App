@@ -11592,6 +11592,72 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         self.assertTrue(judge({q: f"\\??\\{ok_root}\\j01"}, f"{ok_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 15 junctions = 16 links must settle")
         self.assertFalse(judge({q: f"\\??\\{bad_root}\\j01"}, f"{bad_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 16 junctions = 17 links across a substitution must be refused")
 
+    def test_adv_a2_r2_pass3_volume_root_share_partition_alias_unsettled_share_removable_and_short_alias(self) -> None:
+        # sol pass 3 on head fcd37b5f: (A2) a direct whole-volume share `C:\` excludes the volume through its other letters; (A4) a \Device\HarddiskN\PartitionM letter is an alias of a volume device and
+        # is refused; (A5) a share whose letters and links cannot be settled refuses the whole judgement; (A6) a local floppy / optical letter still plans; (A1) a short alias with no '~' is the same share.
+        free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        base = self.clean_base()
+        real = str(base)[0].upper()
+        vol = self.volume_device(real)
+        tail = str(base)[2:]
+        share = base / "agent-share"
+        share.mkdir()
+
+        def judge(mapping: dict, path: str, shares: list) -> str:
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }\n"
+            )
+            out = self.run_ps(script).splitlines()
+            self.assertTrue(out and (out[-1] == "REFUSED" or out[-1].startswith("CERT ")), out)
+            return out[-1]
+
+        # A2: the share is the whole volume, spelled as its root
+        self.assertEqual(judge({q: vol}, f"{q}:{tail}\\x\\.claude-state\\r", [f"{real}:\\"]), "REFUSED", "a second letter of a whole-volume share was certified")
+        self.assertTrue(judge({q: vol + "9"}, f"{q}:\\x\\.claude-state\\r", [f"{real}:\\"]).startswith("CERT "), "a letter of ANOTHER volume was refused by a whole-volume share")
+        # A4: a partition alias is not a volume device
+        self.assertEqual(judge({q: "\\Device\\Harddisk0\\Partition1"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), "REFUSED", "a HarddiskN\\PartitionM letter was certified")
+        # A6: a local floppy / optical letter plans, and the certificate is the path it judged (A8: the value, not only success)
+        for dev in ("\\Device\\Floppy0", "\\Device\\CdRom0"):
+            self.assertEqual(judge({q: dev}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {q}:\\x\\.claude-state\\r", dev)
+        # A8: a SUBST control certifies its SETTLED physical path, not its spelling
+        other = base / "elsewhere"
+        other.mkdir()
+        self.assertEqual(judge({q: f"\\??\\{other}"}, f"{q}:\\x\\.claude-state\\r", [str(share)]), f"CERT {other}\\x\\.claude-state\\r")
+        # A5: the share is reached through a substituted letter whose route has 17 junctions; its location cannot be settled, so nothing is certified against it
+        landing = base / "landing"
+        (landing / "share").mkdir(parents=True)
+        prev = landing
+        for i in range(17, 0, -1):
+            j = base / f"j{i:02d}"
+            _winapi.CreateJunction(str(prev), str(j))
+            prev = j
+        self.assertEqual(judge({q: f"\\??\\{base}\\j01"}, f"{landing}\\share\\.claude-state\\r", [f"{q}:\\share"]), "REFUSED", "a share that cannot be settled was dropped and its own location certified")
+        # A1: a short alias with no '~' (SetFileShortName needs SeRestorePrivilege; skipped when this user cannot set one)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        aliased = base / "agent-share-long-name"
+        aliased.mkdir()
+        k.CreateFileW.restype = ctypes.c_void_p
+        k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        k.SetFileShortNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        h = k.CreateFileW(str(aliased), 0x40000000 | 0x00010000, 0x7, None, 3, 0x02000000, None)
+        named = False
+        if h not in (None, ctypes.c_void_p(-1).value):
+            named = bool(k.SetFileShortNameW(ctypes.c_void_p(h), "AGENTX"))
+            k.CloseHandle(ctypes.c_void_p(h))
+        if named:
+            self.assertEqual(judge({q: vol}, f"{q}:{tail}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "a second letter spelled through a short alias without '~' was certified")
+            self.assertEqual(judge({}, f"{base}\\AGENTX\\.claude-state\\r", [str(aliased)]), "REFUSED", "the share's own letter spelled through a short alias without '~' was certified")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"

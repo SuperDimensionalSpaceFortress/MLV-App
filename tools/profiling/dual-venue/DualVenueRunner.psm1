@@ -894,7 +894,27 @@ function Test-DvLocalReceiptRoot {
             $doc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'venues.json')) | ConvertFrom-Json
             $AgentShares = @($doc.venues.PSObject.Properties | ForEach-Object { [string]$_.Value.agentShare } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         }
-        $norm = { param($x) ([IO.Path]::GetFullPath(($x -replace '/', '\'))).TrimEnd('\') }
+        # ADV-A2 r2 (adversary pass 3 A1): GetFullPath expands a short name only when the spelling holds '~', and only through a letter that exists, but NTFS short aliases need not contain '~'
+        # (SetFileShortName). $longOf long-normalises the longest EXISTING prefix of `X:\...` with GetLongPathNameW (the rest does not exist yet and is kept as spelled); used for COMPARISON keys only.
+        $dvNative = {
+            if (-not ('DvA2DosR2.Native' -as [type])) {
+                Add-Type -Namespace DvA2DosR2 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint GetLongPathNameW(string s, System.Text.StringBuilder l, uint n); public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); } public static string Long(string p) { var sb = new System.Text.StringBuilder(32768); uint n = GetLongPathNameW(p, sb, 32768); return (n == 0 || n >= 32768) ? null : sb.ToString(); }'
+            }
+        }
+        $longOf = {
+            param($p)
+            $whole = $p.TrimEnd('\')
+            if ($whole -notmatch '^[A-Za-z]:\\.') { return $whole }
+            $head = $whole; $rest = ''
+            while ($head.Length -gt 3 -and -not ([IO.Directory]::Exists($head) -or [IO.File]::Exists($head))) {
+                $i = $head.LastIndexOf('\'); $rest = $head.Substring($i) + $rest; $head = $head.Substring(0, $i)
+            }
+            if ($head.Length -le 3) { return $whole }
+            try { & $dvNative; $l = [DvA2DosR2.Native]::Long($head) } catch { $l = $null }
+            if ([string]::IsNullOrEmpty($l) -or $l -notmatch '^[A-Za-z]:\\') { return $whole }
+            return ($l.TrimEnd('\') + $rest)
+        }
+        $norm = { param($x) & $longOf ([IO.Path]::GetFullPath(($x -replace '/', '\'))) }
         # a share is judged in the SAME canonical form as the candidate: extended prefix removed (\\?\UNC\h\s -> \\h\s, \\?\C:\x -> C:\x), slashes folded, full-path normalised
         $shareForm = {
             param($x)
@@ -952,9 +972,7 @@ function Test-DvLocalReceiptRoot {
             param($letter)
             if ($null -ne $script:DvDosDeviceQuery) { return (& $script:DvDosDeviceQuery $letter) }
             try {
-                if (-not ('DvA2DosR2.Native' -as [type])) {
-                    Add-Type -Namespace DvA2DosR2 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); }'
-                }
+                & $dvNative
                 $err = 0
                 $t = [DvA2DosR2.Native]::Target(([string]$letter).ToUpperInvariant() + ':', [ref]$err)
                 if ($null -eq $t -and $err -eq 2) { return 'NO_SUCH_DOS_DEVICE' }
@@ -968,7 +986,9 @@ function Test-DvLocalReceiptRoot {
                 $t = & $dosTarget $cur.Substring(0, 1)
                 if ([string]::IsNullOrEmpty($t)) { return $null }
                 if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return $cur }   # r2: no device behind the letter; the spelling is the location
-                if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Harddisk\d+\\Partition\d+)$') { return $cur }
+                # r2 (adversary pass 3 A4, A6): \Device\HarddiskN\PartitionM is an object-manager ALIAS of a HarddiskVolume device, so two letters of one volume would key differently: it is refused (fail closed;
+                # Windows names every mounted disk letter by its HarddiskVolume device). A local floppy or optical drive (\Device\FloppyN, \Device\CdRomN) is a plain local device, as it was before this card.
+                if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Floppy\d+|CdRom\d+)$') { return $cur }
                 if ($t -cmatch '^\\\?\?\\([A-Za-z]):(\\.*)?$') {
                     $rest = $(if ($null -ne $Matches[2]) { $Matches[2].TrimEnd('\') } else { '' })
                     $cur = [IO.Path]::GetFullPath($Matches[1].ToUpperInvariant() + ':' + $rest + '\' + $cur.Substring(3).TrimStart('\'))
@@ -994,26 +1014,32 @@ function Test-DvLocalReceiptRoot {
             # ADV-A2 r2 (hosted CI: the runner's temp root is C:\Users\RUNNER~1\...): GetFullPath expands an 8.3 component only through a letter that EXISTS, so `Q:\Users\RUNNER~1\x` (Q another letter of the volume)
             # and the share `C:\Users\runneradmin\x` gave two device keys for ONE directory. The tail is long-normalised through every letter whose target is this same volume device (each is a plain local
             # letter of it); the first expansion that changes the tail is the key. A tail no letter can expand (nothing on it exists yet) is kept as spelled.
-            if ($tail.Contains('~')) {
+            # pass 3 A1: long-normalised with GetLongPathNameW ($longOf), whether or not the spelling holds '~' (a short alias need not).
+            if ($tail.Length -gt 0) {
                 foreach ($c in [char[]]'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
                     if (-not [string]::Equals([string](& $dosTarget ([string]$c)), [string]$t, [StringComparison]::OrdinalIgnoreCase)) { continue }
-                    $long = [IO.Path]::GetFullPath(([string]$c) + ':\' + $tail).Substring(3).TrimEnd('\')
+                    $long = (& $longOf (([string]$c) + ':\' + $tail))
+                    if ($long.Length -lt 3) { continue }
+                    $long = $long.Substring(3).TrimEnd('\')
                     if (-not [string]::Equals($long, $tail, [StringComparison]::OrdinalIgnoreCase)) { $tail = $long; break }
                 }
             }
             return (([string]$t) + '\' + $tail).TrimEnd('\')
         }
+        # pass 3 A3: the LETTER is settled before the links are walked, every round. Windows follows the links inside a SUBST target transparently, so a walk over the `Q:\...` spelling never saw them
+        # and the 16-link budget missed them; walking the physical path counts every link on the route.
         $settle = {
             param($start, $judge)
             $cur = $start
             $linkState = @{ n = 0 }
             for ($round = 0; $round -le 8; $round++) {
-                $w = & $walk $cur $judge $linkState
-                if ($null -eq $w) { return $null }
-                $ph = & $physicalOf $w
+                $ph = & $physicalOf $cur
                 if ($null -eq $ph) { return $null }
-                if ([string]::Equals($ph, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $ph }
-                $cur = $ph
+                if ($judge -and -not [string]::Equals($ph, $cur, [StringComparison]::OrdinalIgnoreCase) -and -not (& $isLocal $ph)) { return $null }
+                $w = & $walk $ph $judge $linkState
+                if ($null -eq $w) { return $null }
+                if ([string]::Equals($w, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $w }
+                $cur = $w
             }
             return $null
         }
@@ -1023,13 +1049,17 @@ function Test-DvLocalReceiptRoot {
         foreach ($s in @($AgentShares)) {
             $k = & $shareForm $s
             $shareKeys += $k
+            # pass 3 A2: a whole-volume share `C:\` normalises to `C:`; it is the drive root, so it takes the drive-letter branch too (its other letters are keyed by device below)
+            if ($k -match '^[A-Za-z]:$') { $k = $k + '\' }
             if ($k -match '^[A-Za-z]:\\') {
                 $kr = & $walk $k $false
                 if ($null -eq $kr) { return $null }
                 $shareKeys += (& $norm $kr)
                 $ks = & $settle $k $false
-                $forms = @($k, $kr)
-                if ($null -ne $ks) { $shareKeys += (& $norm $ks); $forms += $ks }   # an unreadable share letter adds no settled key (the candidate side below is the one that fails closed)
+                # pass 3 A5: a share whose letters and links cannot be settled (unreadable mapping, more than 16 links, a cycle) leaves the share's physical location unknown: the WHOLE judgement refuses (fail closed)
+                if ($null -eq $ks) { return $null }
+                $forms = @($k, $kr, $ks)
+                $shareKeys += (& $norm $ks)
                 foreach ($f in $forms) {
                     $dk = & $deviceKey (& $norm $f)
                     if ($null -ne $dk) { $shareKeys += $dk }
