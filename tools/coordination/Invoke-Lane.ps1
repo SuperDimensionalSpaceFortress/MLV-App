@@ -3438,12 +3438,13 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreResultSeen = $false
     $agyPreOrderValid = $true
     $agyPreDuplicateKey = $false
+    $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
         $rDoc = $null
         try {
-            $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine)
+            $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine, $agyJsonOpts)
             $rRoot = $rDoc.RootElement
             if (Test-JsonHasDuplicateKeys $rRoot) { $agyPreDuplicateKey = $true }
             $evProp = $null; $resProp = $null; $respProp = $null
@@ -3564,12 +3565,13 @@ if ($cfg.engine -eq 'claude') {
     $objKind = [System.Text.Json.JsonValueKind]::Object
     $numKind = [System.Text.Json.JsonValueKind]::Number
     $nullKind = [System.Text.Json.JsonValueKind]::Null
+    $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
         $doc = $null
         try {
-            $doc = [System.Text.Json.JsonDocument]::Parse($trimmed)
+            $doc = [System.Text.Json.JsonDocument]::Parse($trimmed, $agyJsonOpts)
             $root = $doc.RootElement
             if (Test-JsonHasDuplicateKeys $root) { $agyDuplicateKey = $true }
             $evProp = [System.Text.Json.JsonElement]::new()
