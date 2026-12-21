@@ -2873,7 +2873,7 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None):
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "harvest.ps1")], capture_output=True)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
-    for ln in out.stdout.decode("ascii").splitlines():
+    for ln in out.stdout.decode("utf-8").splitlines():   # the case name is printed raw on a UTF-8 console (adversary d051528f A3)
         if "\t" in ln:
             k, v = ln.split("\t", 1)
             r = json.loads(v)
@@ -2934,6 +2934,11 @@ def test_codex_receipt_and_publisher_read_the_same_key_file_the_same_way(tmp_pat
         # a key file whose own text was the selected answer is never rewritten (an answer-less file is replaced by the fallback, as before)
         if r["fileAnswer"]:
             ok = ok and r["after"] == r["before"]
+        # r3 (adversary d051528f A1 sibling): pubVerdict above is the RECEIPT reader on the file's R0 text. When the receipt holds a verdict (the
+        # A1 direction: complete, so it is published), the text has no U+FEFF and does not end glued, the publisher's own-line rule gives that
+        # verdict. (The receipt refusing what the publisher reads, e.g. an object-like line after the final block, fails closed and is the base's.)
+        if ok and r["receiptVerdict"] is not None and "﻿" not in r["pubText"] and not _PUB_GLUED_TAIL.search(r["pubText"]):
+            ok = r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"])
         if not ok:
             bad.append(k)
     assert not bad, [(k, got[k]) for k in bad[:4]]
@@ -2964,8 +2969,10 @@ def test_codex_stdout_answer_written_back_reads_back_as_the_same_text_in_both_re
     got = _codex_harvest_files(tmp_path, files, stdouts=stdouts)
     a1 = got["a1-missing-bom-stdout"]
     assert a1["err"] is None and a1["existsAfter"], a1
-    assert a1["receiptVerdict"] is None and a1["pubVerdict"] is None, a1
-    assert a1["pubText"] == a1["receiptText"] == stdouts["a1-missing-bom-stdout"]
+    # r3 (adversary d051528f A1): the stdout answer is rule R0 of the stdout bytes, so the one leading U+FEFF is dropped and BOTH readers read the
+    # glued APPROVE, exactly as they read EF BB BF + that text in the key file (r2 kept the U+FEFF and both refused). The readers still agree.
+    assert a1["receiptVerdict"] == a1["pubVerdict"] == "APPROVE", a1
+    assert a1["pubText"] == a1["receiptText"] == stdouts["a1-missing-bom-stdout"][1:]
     assert got["missing-plain-stdout"]["receiptVerdict"] == got["missing-plain-stdout"]["pubVerdict"] == "APPROVE"
     bad = []
     for k, r in got.items():
@@ -2973,9 +2980,75 @@ def test_codex_stdout_answer_written_back_reads_back_as_the_same_text_in_both_re
               and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
               and r["pubText"] == _r0_oracle(r["after"]) == r["receiptText"]
               and r["receiptVerdict"] == r["pubVerdict"])
+        # r3 (adversary d051528f A1): and when the receipt holds a verdict, with no U+FEFF left and no glued ending, the publisher's own-line rule
+        # gives that verdict
+        if ok and r["receiptVerdict"] is not None and "﻿" not in r["pubText"] and not _PUB_GLUED_TAIL.search(r["pubText"]):
+            ok = r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"])
         if not ok:
             bad.append(k)
     assert not bad, [(k, got[k]) for k in bad[:4]]
+
+
+# hub-tools publish_review_leg.py final_verdict_block for a text that does NOT end glued: its _OWN_LINE_JSON_BLOCK (copied verbatim) over the text
+# with CRLF / bare CR read as LF; the LAST block that parses to an object with "verdict" decides.
+_PUB_OWN_LINE_JSON_BLOCK = re.compile(r"^ {0,3}`{3,}json[ \t\r]*\n(.*?)\r?\n {0,3}`{3,}[ \t\r]*$", flags=re.S | re.M)
+_PUB_GLUED_TAIL = re.compile(r"\}(`{3,}|~{3,})[ \t\r\n]*\Z")
+
+
+def _publisher_own_line_verdict(text):
+    for body in reversed(_PUB_OWN_LINE_JSON_BLOCK.findall(re.sub(r"\r\n?", "\n", text))):
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and "verdict" in obj:
+            return obj["verdict"]
+    return None
+
+
+def test_codex_stdout_answer_is_read_by_rule_r0_exactly_as_the_same_bytes_in_the_key_file(tmp_path):
+    # adversary d051528f A1 (introduced major), its literal input: exit 0, empty stderr, NO last.txt, stdout = U+FEFF + an OWN-LINE ```json
+    # CHANGES_REQUESTED block. r2 kept the U+FEFF: the receipt reader takes it as a blank fence prefix (complete, CHANGES_REQUESTED), the r2
+    # write-back keeps it in the file, and the publisher's own-line rule (0-3 spaces only) reads no verdict. The base dropped it (rule R0 on the
+    # plain write) and published CHANGES_REQUESTED. r3: the stdout answer is rule R0 of the stdout bytes, exactly one leading U+FEFF dropped, as
+    # for the key file. Exact oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): the SAME text sent as stdout (no key file) and as the key file's bytes
+    # (empty stdout) gives the receipt AND the publisher's file read the text _r0_oracle(bytes), and the receipt the same verdict.
+    import random
+    sha = "d051528fae68db32fb0363f185d013330c65469d"
+    cr = ('{"verdict":"CHANGES_REQUESTED","reviewer":"sol","subject_sha":"' + sha
+          + '","pr":999,"findings":[{"severity":"major","detail":"An ordinary test case failed."}]}')
+    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
+    prose = "x" * 130 + "\n\n"
+    lit = "﻿```json\n" + cr + "\n```\n"
+    files, stdouts = {"a1-lit": None}, {"a1-lit": lit}
+    rnd = random.Random(20261222)
+    texts = []
+    for i in range(60):
+        lead = rnd.choice(["", "﻿", "﻿﻿", " ", "﻿ "])
+        body = rnd.choice(["", prose]) + "```json\n" + rnd.choice([a, cr]) + rnd.choice(["```", "\n```\n", "\n```", "}```"])
+        texts.append(lead + body + rnd.choice(["", "\n", " \t\r\n", "﻿"]))
+    for i, s in enumerate(texts):
+        files["so-%03d" % i], stdouts["so-%03d" % i] = None, s
+        files["kf-%03d" % i] = s.encode("utf-8")
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts)
+    r = got["a1-lit"]
+    assert r["err"] is None and r["existsAfter"], r
+    assert r["receiptText"] == r["pubText"] == lit[1:], (r["receiptText"][:4], r["pubText"][:4])
+    assert r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"]) == "CHANGES_REQUESTED", r
+    bad = []
+    for i, s in enumerate(texts):
+        so, kf, want = got["so-%03d" % i], got["kf-%03d" % i], _r0_oracle(s.encode("utf-8"))
+        ok = (so["err"] is None and kf["err"] is None
+              and so["receiptText"] == kf["receiptText"] == want and so["pubText"] == kf["pubText"] == want
+              and so["receiptVerdict"] == kf["receiptVerdict"]
+              and so["sha"] == hashlib.sha256(so["after"]).hexdigest().upper() and so["n"] == len(so["after"]))
+        # where no U+FEFF is left and the text does not end glued, the receipt's verdict IS the publisher's own-line verdict (a U+FEFF left
+        # inside the text is the base's own-line parity gap, the same in both channels; a glued ending is the shared table's parity)
+        if ok and "﻿" not in want and not _PUB_GLUED_TAIL.search(want):
+            ok = so["receiptVerdict"] == _publisher_own_line_verdict(so["pubText"])
+        if not ok:
+            bad.append((i, s[:4], so["receiptText"][:4], kf["receiptText"][:4], so["receiptVerdict"], kf["receiptVerdict"]))
+    assert not bad, bad[:4]
 
 
 # KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
@@ -3088,12 +3161,21 @@ def _k4_read_files(tmp_path, files):
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "r0.ps1")], capture_output=True)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
-    for ln in out.stdout.decode("ascii").splitlines():
+    for ln in out.stdout.decode("utf-8").splitlines():   # the case name is printed raw on a UTF-8 console (adversary d051528f A3)
         if "\t" in ln:
             k, v = ln.split("\t", 1)
             got[k] = json.loads(v)
     assert set(got) == set(files), sorted(set(files) - set(got))
     return got
+
+
+def test_harvest_and_r0_harnesses_return_a_row_for_a_non_ascii_case_name(tmp_path):
+    # adversary d051528f A3: both harnesses print each case name raw (UTF-8 console) and decoded their output as ASCII, so a case named Café
+    # raised UnicodeDecodeError instead of returning its row.
+    raw = b"ok"
+    got = _codex_harvest_files(tmp_path, {"Café": raw})
+    assert got["Café"]["err"] is None and got["Café"]["after"] == raw, got
+    assert _k4_read_files(tmp_path, {"Café": raw})["Café"] == ["ok", None]
 
 
 def _r0_oracle(b):

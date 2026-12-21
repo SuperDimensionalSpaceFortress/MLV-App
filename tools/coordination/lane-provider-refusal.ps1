@@ -215,7 +215,15 @@ function Get-CodexLaneAnswer {
         [AllowEmptyString()][AllowNull()][string]$Stdout = ''
     )
     if (Test-LaneAnswerHasSubstance -Answer $LastMessage) { return $LastMessage }
-    if (Test-LaneAnswerHasSubstance -Answer $Stdout) { return $Stdout }
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r3 (adversary d051528f A1): the stdout answer is read by rule R0 too. The runner decodes stdout's
+    # bytes with GetString, which keeps a leading BOM as U+FEFF, while the key file read (Read-LaneAnswerFileText) drops exactly one. With it
+    # kept, the receipt reader took U+FEFF before an own-line ```json opener as a blank prefix (complete) while the publisher's own-line rule
+    # (0-3 spaces) read no verdict from the written-back file. Dropping exactly one leading U+FEFF here makes the same bytes give the same text
+    # whether codex sent them on stdout or in the -o file; Write-LaneAnswerFile keeps any U+FEFF that is left.
+    if (Test-LaneAnswerHasSubstance -Answer $Stdout) {
+        if ($Stdout.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { return $Stdout.Substring(1) }
+        return $Stdout
+    }
     return ''
 }
 
