@@ -3407,20 +3407,37 @@ if ($cfg.engine -eq 'codex') {
     $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
+function Test-JsonHasDuplicateKeys([System.Text.Json.JsonElement]$Element) {
+    $stack = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
+    $stack.Push($Element)
+    $objKind = [System.Text.Json.JsonValueKind]::Object
+    $arrKind = [System.Text.Json.JsonValueKind]::Array
+    while ($stack.Count -gt 0) {
+        $cur = $stack.Pop()
+        if ($cur.ValueKind -eq $objKind) {
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($prop in $cur.EnumerateObject()) {
+                if (-not $seen.Add($prop.Name)) { return $true }
+                if ($prop.Value.ValueKind -eq $objKind -or $prop.Value.ValueKind -eq $arrKind) {
+                    $stack.Push($prop.Value)
+                }
+            }
+        } elseif ($cur.ValueKind -eq $arrKind) {
+            foreach ($item in $cur.EnumerateArray()) {
+                if ($item.ValueKind -eq $objKind -or $item.ValueKind -eq $arrKind) {
+                    $stack.Push($item)
+                }
+            }
+        }
+    }
+    return $false
+}
 $agyRefusalAnswer = ''
 if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreInitSeen = $false
     $agyPreResultSeen = $false
     $agyPreOrderValid = $true
     $agyPreDuplicateKey = $false
-    $hasDuplicateKeysPre = {
-        param([System.Text.Json.JsonElement]$el)
-        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        foreach ($prop in $el.EnumerateObject()) {
-            if (-not $seen.Add($prop.Name)) { return $true }
-        }
-        return $false
-    }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
@@ -3428,29 +3445,21 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
         try {
             $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine)
             $rRoot = $rDoc.RootElement
-            if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $rRoot)) { $agyPreDuplicateKey = $true }
-            $evProp = $null; $initPreEl = $null; $resProp = $null; $respProp = $null; $uPreEl = $null
+            if (Test-JsonHasDuplicateKeys $rRoot) { $agyPreDuplicateKey = $true }
+            $evProp = $null; $resProp = $null; $respProp = $null
             if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
                 $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
                 $preEv = $evProp.GetString()
                 if ([string]::Equals($preEv, 'init', [System.StringComparison]::Ordinal)) {
                     if ($agyPreResultSeen -or $agyPreInitSeen) { $agyPreOrderValid = $false }
                     $agyPreInitSeen = $true
-                    if ($rRoot.TryGetProperty('init', [ref]$initPreEl) -and $initPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $initPreEl)) {
-                        $agyPreDuplicateKey = $true
-                    }
                 } elseif ([string]::Equals($preEv, 'result', [System.StringComparison]::Ordinal)) {
                     if (-not $agyPreInitSeen -or $agyPreResultSeen) { $agyPreOrderValid = $false }
                     $agyPreResultSeen = $true
-                    if ($rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                        if (& $hasDuplicateKeysPre $resProp) { $agyPreDuplicateKey = $true }
-                        if ($resProp.TryGetProperty('usage', [ref]$uPreEl) -and $uPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $uPreEl)) {
-                            $agyPreDuplicateKey = $true
-                        }
-                        if ($agyPreOrderValid -and -not $agyPreDuplicateKey -and
-                            $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                            $agyRefusalAnswer = $respProp.GetString()
-                        }
+                    if ($agyPreOrderValid -and -not $agyPreDuplicateKey -and
+                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                        $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                        $agyRefusalAnswer = $respProp.GetString()
                     }
                 }
             }
@@ -3555,14 +3564,6 @@ if ($cfg.engine -eq 'claude') {
     $objKind = [System.Text.Json.JsonValueKind]::Object
     $numKind = [System.Text.Json.JsonValueKind]::Number
     $nullKind = [System.Text.Json.JsonValueKind]::Null
-    $hasDuplicateKeys = {
-        param([System.Text.Json.JsonElement]$el)
-        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-        foreach ($prop in $el.EnumerateObject()) {
-            if (-not $seen.Add($prop.Name)) { return $true }
-        }
-        return $false
-    }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
         if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
@@ -3570,7 +3571,7 @@ if ($cfg.engine -eq 'claude') {
         try {
             $doc = [System.Text.Json.JsonDocument]::Parse($trimmed)
             $root = $doc.RootElement
-            if ($root.ValueKind -eq $objKind -and (& $hasDuplicateKeys $root)) { $agyDuplicateKey = $true }
+            if (Test-JsonHasDuplicateKeys $root) { $agyDuplicateKey = $true }
             $evProp = [System.Text.Json.JsonElement]::new()
             if ($root.ValueKind -eq $objKind -and $root.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq $strKind) {
                 $evVal = $evProp.GetString()
@@ -3580,7 +3581,6 @@ if ($cfg.engine -eq 'claude') {
                     $initEl = [System.Text.Json.JsonElement]::new()
                     $mEl = [System.Text.Json.JsonElement]::new()
                     if ($root.TryGetProperty('init', [ref]$initEl) -and $initEl.ValueKind -eq $objKind) {
-                        if (& $hasDuplicateKeys $initEl) { $agyDuplicateKey = $true }
                         if ($initEl.TryGetProperty('model', [ref]$mEl) -and $mEl.ValueKind -eq $strKind) {
                             $agyInitModel = $mEl.GetString()
                         }
@@ -3590,7 +3590,6 @@ if ($cfg.engine -eq 'claude') {
                     $agyResultSeen = $true
                     $resEl = [System.Text.Json.JsonElement]::new()
                     if ($root.TryGetProperty('result', [ref]$resEl) -and $resEl.ValueKind -eq $objKind) {
-                        if (& $hasDuplicateKeys $resEl) { $agyDuplicateKey = $true }
                         $p = [System.Text.Json.JsonElement]::new()
                         if ($resEl.TryGetProperty('status', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyStatus = $p.GetString() }
                         if ($resEl.TryGetProperty('finished_reason', [ref]$p)) {
@@ -3604,7 +3603,6 @@ if ($cfg.engine -eq 'claude') {
                         }
                         $uEl = [System.Text.Json.JsonElement]::new()
                         if ($resEl.TryGetProperty('usage', [ref]$uEl) -and $uEl.ValueKind -eq $objKind) {
-                            if (& $hasDuplicateKeys $uEl) { $agyDuplicateKey = $true }
                             $tVal = [int64]0
                             if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
                                 try { if ($p.TryGetInt64([ref]$tVal) -and $tVal -ge 0) { $cacheReadTokens = $tVal } } catch { }
