@@ -210,6 +210,60 @@ $r = Invoke-HeavySlotStatus
         self.assertEqual(r["error"], "status timed out after 30 s")
         self.assertLess(r["elapsedSec"], 40.0)
 
+    # ---------------------------------------------------------------- r3 pass 3 A1: an answer first seen at or after the 30 s bound
+    STATUS_LATE = r"""
+$HeavySlotPython = $env:FAKE_PY; $HeavySlotScript = $env:FAKE_SCRIPT; $HeavySlotCount = 2; $HeavySlotDir = $env:FAKE_DIR; $HeavySlotFeed = $env:FAKE_DIR
+function Write-AgentHeartbeat { param([string]$Activity = '') }
+# a virtual clock: the start tick reads 0, every later reading LATE_TICKS (the exit is first seen there)
+$script:TickReads = 0
+function Get-AgentMonotonicFrequency { return [long]$env:FREQ }
+function Get-AgentMonotonicTicks { $script:TickReads++; if ($script:TickReads -eq 1) { return [long]0 }; return [long]$env:LATE_TICKS }
+$r = Invoke-HeavySlotStatus
+[Console]::Out.WriteLine((@{ ok = [bool]$r.ok; error = $r.error; lines = @($r.lines) } | ConvertTo-Json -Compress))
+"""
+
+    def test_r3_pass3_a1_a_status_answer_first_seen_at_its_bound_is_a_timeout(self) -> None:
+        # A1's input, as a sweep at the bound: the probe answers "slot 1: free" at once (inside the first 5 s slice) and the first reading
+        # after the exit is 30 s - 1 tick, 30 s or 30 s + 1 tick (two frequencies). Below the bound the answer stands; at or past it it is a
+        # timeout (unknown occupancy). f2c9bde4 never read the clock after the exit and took every one as an answer.
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "fake_heavy_slot.py"
+            fake.write_text("print('slot 1: free')\n", encoding="utf-8")
+            got = []
+            for freq in (10_000_000, 3_579_545):
+                for off in (-1, 0, 1):
+                    r = run_ps(["Resolve-HeavySlotPython", "Invoke-HeavySlotStatus"], self.STATUS_LATE, timeout=90,
+                               env_extra={"FAKE_PY": sys.executable, "FAKE_SCRIPT": str(fake), "FAKE_DIR": d, "FREQ": str(freq), "LATE_TICKS": str(30 * freq + off)})
+                    got.append(((freq, off), r["ok"], r["error"]))
+        want = [((f, o), o < 0, None if o < 0 else "status timed out after 30 s") for f in (10_000_000, 3_579_545) for o in (-1, 0, 1)]
+        self.assertEqual(got, want)
+
+    # ---------------------------------------------------------------- r3 pass 3 A7: a stale ParentProcessId under a reused pid
+    WALK = r"""
+$parentUtc = [DateTime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc)
+function Get-CimInstance {
+    param([string]$ClassName, [string]$Filter, $ErrorAction)
+    if ($Filter -eq 'ParentProcessId=4000') {
+        # 4096 started a minute BEFORE the job (pid 4000) and keeps ParentProcessId=4000 from an earlier owner of that pid; 4097 is the job's child
+        return @([pscustomobject]@{ ProcessId = 4096; CreationDate = $parentUtc.AddSeconds(-60).ToLocalTime() }, [pscustomobject]@{ ProcessId = 4097; CreationDate = $parentUtc.AddSeconds(1).ToLocalTime() })
+    }
+    if ($Filter -eq 'ParentProcessId=4096') { return @([pscustomobject]@{ ProcessId = 5000; CreationDate = $parentUtc.AddSeconds(-30).ToLocalTime() }) }
+    return @()
+}
+function Get-ProcessIdentity { param([int]$ProcessId) [pscustomobject]@{ exists = $true; processId = $ProcessId } }
+$ms = [DateTimeOffset]::new($parentUtc).ToUnixTimeMilliseconds()
+$filtered = @(Get-DescendantProcessIdentities -ParentProcessId 4000 -ParentStartEpochMs $ms | ForEach-Object { [int]$_.processId })
+$unfiltered = @(Get-DescendantProcessIdentities -ParentProcessId 4000 | ForEach-Object { [int]$_.processId })
+[Console]::Out.WriteLine((@{ filtered = $filtered; unfiltered = $unfiltered } | ConvertTo-Json -Compress))
+"""
+
+    def test_r3_pass3_a7_a_process_older_than_its_parent_is_never_walked(self) -> None:
+        # A7's input: the exited job pid 4000 started 12:00:00Z; live pid 4096 (11:59:00Z) still names 4000 as its parent. It and its subtree
+        # (5000) are not the job's: only 4097 is returned. Without a parent start the walk is unchanged. f2c9bde4 had no parent start to filter on.
+        r = run_ps(["Get-DescendantProcessIdentities"], self.WALK)
+        self.assertEqual(r["filtered"], [4097], r)
+        self.assertEqual(sorted(r["unfiltered"]), [4096, 4097, 5000], r)
+
     # ---------------------------------------------------------------- an adopted child's deadline (Invoke-AdoptStartedJob)
     ADOPT = r"""
 $PollSeconds = 0; $StageExemptMaxSec = 7200
@@ -246,8 +300,16 @@ function Publish-JobResult { param([string]$JobId, $Result) $script:Published = 
 function Move-JobArtifacts { param($JobId, $JobPath, $DestinationDirectory) }
 function Complete-StartedMarker { param($MarkerPath, $Status, $ResultPath) }
 $fx = $env:FAKE_DIR
+# r3 (pass 3 A4, A5): the child is AGE_SEC old at recovery; the marker carries the launching agent's tick anchor (the QPC every process of
+# the boot reads) unless ANCHOR=0, a marker written by an agent that predates the anchor.
+$ageSec = if ($env:AGE_SEC) { [double]$env:AGE_SEC } else { 0.0 }
 $marker = [pscustomobject]@{ jobId = 'j-adopt'; childPid = 4242; childStartUtc = $null; childStartEpochMs = 1; childImagePath = 'C:\pwsh.exe'
-    startedUtc = [DateTime]::UtcNow.ToString('o'); timeoutSec = [int]$env:TIMEOUT_SEC; admission = $null; errFile = (Join-Path $fx 'adopt.err'); outFile = (Join-Path $fx 'adopt.out'); sourceInboxPath = '' }
+    startedUtc = [DateTime]::UtcNow.AddSeconds(-$ageSec).ToString('o'); timeoutSec = [int]$env:TIMEOUT_SEC; admission = $null; errFile = (Join-Path $fx 'adopt.err'); outFile = (Join-Path $fx 'adopt.out'); sourceInboxPath = '' }
+if ($env:ANCHOR -ne '0') {
+    $anchorFreq = if ($env:BAD_FREQ) { [long][System.Diagnostics.Stopwatch]::Frequency + 1 } else { [long][System.Diagnostics.Stopwatch]::Frequency }
+    $marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue $anchorFreq
+    $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue ([long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long]($ageSec * [System.Diagnostics.Stopwatch]::Frequency))
+}
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -259,14 +321,41 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
         with tempfile.TemporaryDirectory() as d:
             return run_ps(self.ADOPT_NAMES, self.ADOPT, env_extra={"FAKE_DIR": d, "TIMEOUT_SEC": timeout_sec, "STEP_SEC": step, "SEQ": seq, **extra})
 
-    def test_r2_a2_distinguished_a_forward_step_ends_an_adopted_wait_at_the_stored_instant(self) -> None:
-        # r2 (pass 1 A2) DISTINGUISHED (was r1's "never kills before its bound" row): an adopted child's only anchor is the marker's stored
-        # startedUtc, and the #842 Sync-NightlyDeadline rule keeps the deadline at the minimum of the monotonic and the stored-instant
-        # remainders, so it never moves LATER. A +2 h forward step therefore ends the wait at the stored instant (the child is killed), exactly
-        # as the base's wall-clock wait did; r1's head kept the child alive only because it read the wall once and never again (A2).
-        r = self.run_adopt("3600", "7200", "1,1,0,0")
-        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a +2 h wall step did not end the adopted wait at the stored instant: {r}")
+    def test_r2_a2_distinguished_a_forward_step_ends_an_unanchored_adopted_wait_at_the_stored_instant(self) -> None:
+        # r2 (pass 1 A2) DISTINGUISHED, r3: now the transition edge only. A marker with NO monotonic anchor (written by an agent that predates
+        # r3) keeps the base's wait exactly: a fresh wall read against the stored startedUtc at every poll, so a +2 h forward step ends the wait
+        # at the stored instant (the child is killed), as the base did.
+        r = self.run_adopt("3600", "7200", "1,1,0,0", ANCHOR="0")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a +2 h wall step did not end the unanchored adopted wait at the stored instant: {r}")
         self.assertLess(r["elapsedSec"], 6.0)
+
+    def test_r3_pass3_a4_a_transient_forward_reading_never_kills_an_adopted_child_early(self) -> None:
+        # r3 pass 3 A4's input, scaled: adopted with 3 s left on its marker's anchor; the wall reads +2 s at recovery (the one sample
+        # f2c9bde4 took) and is correct again by the first look; the child never exits. It is killed at its 3 s bound, never before.
+        # f2c9bde4 took 3 - 2 = 1 s as the monotonic bound from that one sample and killed the child at about 1 s.
+        r = self.run_adopt("3", "0", "1", INIT_STEP="2")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a transient forward wall reading killed the adopted child early: {r}")
+        self.assertLess(r["killedAtSec"], 4.2, r)
+
+    def test_r3_pass3_a5_a_persistent_backward_correction_never_grants_a_second_budget(self) -> None:
+        # r3 pass 3 A5's input, scaled: a 3 s child already 2 s old at recovery, the wall reading -3600 s throughout; the child never exits.
+        # It is killed 1 s after recovery (its own 3 s budget counted from its start tick). f2c9bde4 clamped the one-sample remainder to the
+        # WHOLE budget counted from the recovery and killed it at about 3 s (5 s of life).
+        r = self.run_adopt("3", "-3600", "1", INIT_STEP="-3600", AGE_SEC="2")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertLess(r["killedAtSec"], 1.9, f"a persistent backward correction gave the adopted child more than its budget: {r}")
+
+    def test_r3_a_forward_step_never_kills_an_anchored_adopted_child_before_its_bound(self) -> None:
+        # r3: with the marker's anchor no wall reading enters the bound. +2 h after the first look, 3600 s budget, the child leaves at the
+        # third look: it is never killed. f2c9bde4 ended the wait at the (stepped) stored instant and killed it.
+        r = self.run_adopt("3600", "7200", "1,1,0,0")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", False), f"a +2 h wall step killed an anchored adopted child early: {r}")
+
+    def test_r3_an_anchor_from_another_clock_falls_back_to_the_stored_instant(self) -> None:
+        # r3: an anchor whose frequency is not this boot's is not used (the base's wall wait): a +2 h step ends it at the stored instant.
+        r = self.run_adopt("3600", "7200", "1,1,0,0", BAD_FREQ="1")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
 
     def test_a_dst_fall_back_never_holds_an_adopted_child_past_its_bound(self) -> None:
         # Adopted with 2 s left; -1 h after the first look; the child never exits. It is killed at its 2 s bound. A wall-clock deadline moved an
@@ -437,8 +526,7 @@ foreach ($c in $cases) {
 # census until it is added here with its reason, so a local-time interval read cannot come back unseen (r2, pass 1 A9).
 GET_DATE_ALLOWLIST = {
     ("Get-QueueAgeSeconds", "$ageSec = ((Get-Date).ToUniversalTime() - $submitUtc).TotalSeconds"),  # stored instant, UTC
-    ("Invoke-AdoptStartedJob", "$adoptLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))"),  # stored instant, UTC
-    ("Invoke-AdoptStartedJob", "if ((Get-Date).ToUniversalTime() -ge $deadline) { break }"),  # stored instant, UTC, compared directly
+    ("Invoke-AdoptStartedJob", "elseif ((Get-Date).ToUniversalTime() -ge $deadline) { break }"),  # stored instant, UTC, compared directly (r3: a marker with no monotonic anchor only)
     ("Write-LeaseSlotSnapshotLine", "$now = Get-Date"),  # unused label variable
     ("Add-GateProbeRecord", "$now = (Get-Date).ToUniversalTime()"),  # record stamp and hour key
     ("Start-HeavySlotCli", "$startedWall = Get-Date"),  # renew gap (wall half)
@@ -580,16 +668,45 @@ class StaticGuardTests(unittest.TestCase):
         qj = self.function("Invoke-QueuedJob").replace("\r\n", "\n")
         self.assertRegex(qj, r"\$jobStartTicks = & \$\{function:Get-AgentMonotonicTicks\}\n\s*try \{\n\s*\$launch = Start-WindowlessRedirectedProcess")
         self.assertLess(qj.index("$jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), qj.index("$jobStartTicks = "))
-        # r2 pass 2 A2: the clock is read before the exit is looked at, and an exit first seen at or after the bound is not a success
-        self.assertIn("while (-not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks)) -and -not $jobProcess.HasExited) {", qj)
-        self.assertIn("elseif ($jobProcess.HasExited -and -not $deadlineHit) {", qj)
+        # r2 pass 2 A2, r3 pass 3 A2: an exit first seen at or after the bound is not a success. r3: the exit is looked at FIRST and the clock
+        # read AFTER the look (f2c9bde4 read the clock first, so an exit landing between that read and the HasExited look counted as in time),
+        # and a loop that ended on the exit reads the clock once more before the verdict.
+        self.assertIn("while (-not ($exitSeen = $jobProcess.HasExited) -and -not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks))) {", qj)
+        self.assertIn("if ($exitSeen) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }", qj)
+        self.assertLess(qj.index("if ($exitSeen) { $deadlineHit = "), qj.index("if ($cancelled) {"))
+        self.assertIn("elseif ($exitSeen -and -not $deadlineHit) {", qj)
+        self.assertNotIn("elseif ($jobProcess.HasExited -and -not $deadlineHit) {", qj)
+        # r3 pass 3 A1: the status probe reads the clock again after the exit is seen, before it takes the answer
+        self.assertLess(hs.index("while (-not $p.WaitForExit(5000)) {"), hs.rindex("if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {"))
+        self.assertLess(hs.rindex("if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {"), hs.index("$lines = @($outTask.Result"))
         ad = self.function("Invoke-AdoptStartedJob")
-        # pass 2 A1: the wall sample first, then the monotonic start (the tick bound is never before the stored instant on stable clocks), and
-        # every poll compares a fresh wall read with the stored instant directly (no wall-to-tick conversion)
-        self.assertLess(ad.index("$adoptLeftSec = "), ad.index("$adoptStartTicks = & ${function:Get-AgentMonotonicTicks}"))
-        self.assertIn("if (((& ${function:Get-AgentMonotonicTicks}) - $adoptStartTicks) -ge $adoptBoundTicks) { break }", ad)
-        self.assertIn("if ((Get-Date).ToUniversalTime() -ge $deadline) { break }", ad)
+        # r3 pass 3 A4, A5: no wall sample feeds the adopted bound; it is the marker's own tick anchor plus the budget
+        self.assertNotIn("$adoptLeftSec", ad)
+        self.assertIn("$adoptDeadlineTicks = $adoptAnchorTicks + [long][Math]::Ceiling($adoptCapSec * [double]$adoptFreq)", ad)
+        self.assertIn("if ((& ${function:Get-AgentMonotonicTicks}) -ge $adoptDeadlineTicks) { break }", ad)
         self.assertNotIn("adoptWallEndTicks", ad)
+
+    def test_r3_a4_a5_the_launch_writes_the_adopt_anchor(self) -> None:
+        # r3 pass 3 A4, A5: the launching marker carries monoFrequency + launchingMonoTicks (frequency first), and the launched write carries the
+        # job's own start tick (the monitor's $jobStartTicks), set before the ONE launched write.
+        code = self.code()
+        i = code.index('launchingUtc           = (Get-Date).ToUniversalTime().ToString("o")')
+        seg = code[i:i + 600]
+        self.assertLess(seg.index("monoFrequency          = [long](& ${function:Get-AgentMonotonicFrequency})"), seg.index("launchingMonoTicks     = [long](& ${function:Get-AgentMonotonicTicks})"))
+        qj = self.function("Invoke-QueuedJob")
+        add = "$marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue ([long]$jobStartTicks) -Force"
+        self.assertIn(add, qj)
+        self.assertIn("$marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([long]$jobFreq) -Force", qj)
+        self.assertLess(qj.index(add), qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
+
+    def test_r3_a7_every_descendant_walk_of_a_job_or_tree_passes_its_parent_start(self) -> None:
+        # r3 pass 3 A7: a walk under a root that may have exited is filtered by the root's start, so a stale ParentProcessId is never followed.
+        qj = self.function("Invoke-QueuedJob")
+        walks = re.findall(r"Get-DescendantProcessIdentities -ParentProcessId \$jobProcess\.Id[^)]*", qj)
+        self.assertEqual(len(walks), 3, walks)
+        self.assertEqual([w for w in walks if "-ParentStartEpochMs $marker.childStartEpochMs" not in w], [])
+        self.assertIn("Get-DescendantProcessIdentities -ParentProcessId $RootProcessId -ParentStartEpochMs $rootMatch.identity.startEpochMs", self.function("Stop-ProcessTree"))
+        self.assertIn("-OnEach $OnEach -ParentStartEpochMs $childStartEpochMs", self.function("Get-DescendantProcessIdentities"))
 
     def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
         for name in CLOCK_NAMES:
