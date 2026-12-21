@@ -309,17 +309,21 @@ $script:CODEX_PROBE_PROMPT_CHARS = 400
 # U+FEFF, U+2060, and the supplementary-plane tag characters U+E0001..U+E007F) are removed first, because
 # .NET IsNullOrWhiteSpace does not treat Cf as blank. Counted by code point (a surrogate pair is one
 # character, and a Cf pair is none) and capped: callers only need "0", "under the floor" or "enough".
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4): Unicode Cc (NUL and the other control characters) and U+FFFD are removed too.
+# Rule R0 decodes a key file as UTF-8 with U+FFFD where bytes were not UTF-8, so an orphan UTF-16 file FF FE 20 00 reads U+FFFD U+FFFD space NUL:
+# counted as substance, it hid a genuine stderr usage-limit refusal (125) behind exit 1. The base's Get-Content -Raw decoded it as one space.
 function Get-LaneAnswerSubstanceLength {
     param([AllowEmptyString()][AllowNull()][string]$Answer, [int]$Cap = 2147483647)
     if ([string]::IsNullOrEmpty($Answer)) { return 0 }
     if ($Cap -lt 1) { $Cap = 1 }
-    $rest = [regex]::Replace($Answer, '[\s\p{Cf}]', '')
+    $rest = [regex]::Replace($Answer, '[\s\p{Cf}\p{Cc}�]', '')
     if ($rest.Length -eq 0) { return 0 }
     if (-not [regex]::IsMatch($rest, '[\uD800-\uDFFF]')) { return [Math]::Min($rest.Length, $Cap) }
     $n = 0
     foreach ($r in $rest.EnumerateRunes()) {
         $cat = [System.Text.Rune]::GetUnicodeCategory($r)
         if ($cat -eq [System.Globalization.UnicodeCategory]::Format -or [System.Text.Rune]::IsWhiteSpace($r)) { continue }
+        if ($cat -eq [System.Globalization.UnicodeCategory]::Control -or $r.Value -eq 0xFFFD) { continue }
         $n++
         if ($n -ge $Cap) { break }
     }

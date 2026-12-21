@@ -3331,6 +3331,11 @@ if ($cfg.engine -eq 'claude') {
     # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
     if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
+    } elseif ($timedOut -and $null -ne $lastMessageBytes -and [string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal)) {
+        # r5 (adversary ddca948f A1): on a timeout, a key file whose R0 text IS the stderr text (ordinally; -ceq ignores ZWSP and NUL) is codex's
+        # diagnostic copy, so it is written back as the stderr bytes, as the base's timeout arm did: .last.txt stays a byte copy of .err.txt, the hub's
+        # answer-less test (Test-ClaimLastIsErrCopy, STDERR_COPY), and a same-subject retry is admitted. $final is that stderr text, as in the fallback.
+        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stderrText
     } elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {
         # r4 (adversary 6d777f1a A2): only an answer-less run gets the stderr fallback, timed out or not. The old `$timedOut -or` arm also rewrote a
         # SUBSTANTIVE key file on a timeout with its R0 text: EF BB BF EF BB BF + text lost one BOM, so the receipt judged U+FEFF + text while the

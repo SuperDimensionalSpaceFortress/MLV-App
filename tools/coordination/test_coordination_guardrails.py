@@ -2492,7 +2492,9 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
                + ("; state = $receiptState; complete = $workCompleted; exit = $propagated" if receipt else "")
                + " } | ConvertTo-Json -Compress -Depth 6\n")
     lf = tmp_path / "w.last.txt"
-    if last is not None:
+    if isinstance(last, bytes):
+        lf.write_bytes(last)  # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4): a key file given as raw bytes
+    elif last is not None:
         lf.write_text(last, encoding="utf-8", newline="")
     elif lf.exists():
         lf.unlink()  # a previous call in the same tmp_path must not leave an answer behind
@@ -3352,6 +3354,90 @@ def test_codex_timeout_never_rewrites_a_substantive_key_file(tmp_path):
               and r["receiptText"] == r["pubText"] == _r0_oracle(b) and r["receiptVerdict"] == r["pubVerdict"])
         if not ok:
             bad.append((k, b[:6], r["after"][:6], r["receiptText"][:3], r["pubText"][:3]))
+    assert not bad, bad[:4]
+
+
+def _key_answer_has_substance(text):
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4), the oracle from the rule's words: an answer has substance when one code point
+    # is left after whitespace, Unicode Cc / Cf / Zs / Zl / Zp and U+FFFD (what rule R0 puts where bytes were not UTF-8) are removed.
+    import unicodedata
+    return any(not (ch.isspace() or ch == "�" or unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp")) for ch in text)
+
+
+def test_codex_timeout_key_file_whose_text_is_the_stderr_text_is_written_back_as_the_stderr_bytes(tmp_path):
+    # adversary ddca948f A1 (introduced major), its literal input: timed out, stdout empty, stderr = 'diagnostic' LF, .last.txt = EF BB BF +
+    # 'diagnostic' LF. The base's timeout arm wrote the decoded text (11 bytes, a byte copy of .err.txt, which the hub's Test-ClaimLastIsErrCopy /
+    # STDERR_COPY read as answer-less, so a same-subject retry was admitted). r4 (6d777f1a A2) kept every substantive key file on a timeout, so
+    # the 14-byte file was no copy and the retry was CARD_CLAIMED. r5: on a timeout, a key file whose R0 text equals stderr ORDINALLY is the
+    # diagnostic copy, written back as the stderr bytes like the stderr fallback; any other substantive key file is still kept (never rewritten).
+    # Exact oracle over generated runs (ordinal str ==, so a ZWSP or NUL difference the invariant-culture -ceq ignores is still a difference).
+    import random
+    lit = b"\xef\xbb\xbfdiagnostic\n"
+    files, stdouts, stderrs, timed = {"a1-lit": lit, "a1-clean": lit}, {}, {"a1-lit": "diagnostic\n", "a1-clean": "diagnostic\n"}, {"a1-lit"}
+    rnd = random.Random(20261228)
+    for i in range(80):
+        k = "rnd-%03d" % i
+        core = rnd.choice(["diagnostic\n", "codex: error\r\n", "x" * 200, "﻿diag\n", "ERROR: stream ended\n"])
+        files[k] = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"]) + core.encode("utf-8")
+        stderrs[k] = rnd.choice([core, "﻿" + core, core.lstrip("﻿"), core + "​", "\u0000" + core, "codex: working\n", ""])
+        stdouts[k] = rnd.choice(["", "", "partial stdout\n"])
+        if rnd.random() < 0.7:
+            timed.add(k)
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
+    r = got["a1-lit"]
+    assert r["err"] is None and r["after"] == b"diagnostic\n", (len(r["after"]), r["after"][:4])
+    assert got["a1-clean"]["after"] == lit, "a clean exit keeps the key file, as the base did"
+    bad = []
+    for k, b in files.items():
+        r, text, e = got[k], _r0_oracle(b), stderrs[k]
+        assert _key_answer_has_substance(text), k
+        copy = k in timed and text == e
+        want, want_text = (e.encode("utf-8"), e) if copy else (b, text)
+        ok = (r["err"] is None and r["after"] == want and r["receiptText"] == want_text and r["pubText"] == _r0_oracle(want)
+              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
+        if not ok:
+            bad.append((k, k in timed, b[:6], e[:4], r["after"][:6]))
+    assert not bad, bad[:4]
+
+
+def test_codex_key_file_of_only_replacement_and_control_characters_is_answer_less(tmp_path):
+    # adversary ddca948f A4 (introduced major), its literal input: an orphan .last.txt = FF FE 20 00, exit 1, empty stdout, stderr = a usage-limit
+    # refusal. Rule R0 reads U+FFFD U+FFFD space NUL; the substance test counted U+FFFD and NUL as substance, so the stderr refusal (125) was
+    # skipped and exit 1 propagated. The base (Get-Content -Raw, which decoded UTF-16) read a space: answer-less. r5: whitespace, Cc, Cf and
+    # U+FFFD carry no answer.
+    e = "ERROR: You've hit your usage limit.\n"
+    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfe\x20\x00", "", e, "Review this change", exit_code=1, receipt=True)
+    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-usage-limit", w
+    assert w["state"] == "refused" and w["exit"] == 125, w
+    # control: one real character in the same file is an answer, so no refusal is booked from stderr
+    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfeA\x00", "", e, "Review this change", exit_code=1, receipt=True)
+    assert w["refusal"] is None, w
+    # exact oracle over generated key files (FIX-ROUND-CLASS-SWEEP-1 item 4): an answer-less file gets the stderr fallback (bytes and text), a
+    # substantive one is kept byte for byte; timed out or not.
+    import random
+    junk = [b"\xff", b"\xfe", b"\x00", b" ", b"\n", b"\r", b"\t", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b"\xc0\x80", b"\xed\xa0\x80", b"\xf0\x9f\x98",
+            b"\x01", b"\x1f", b"\x7f", b"\xc2\x85", b"\xc2\xa0", b"\xe2\x80\xa8", b"\x80"]
+    real = [b"A", b"\xc3\xa9", b"\xf0\x9f\x98\x80", b"7"]
+    files = {"a4-lit": b"\xff\xfe\x20\x00", "a4-ctl": b"\xff\xfeA\x00", "utf16-blank": b"\xff\xfe" + " \n".encode("utf-16-le")}
+    rnd = random.Random(20261227)
+    for i in range(150):
+        parts = [rnd.choice(junk) for _ in range(rnd.randint(0, 12))]
+        if rnd.random() < 0.35:
+            parts.insert(rnd.randint(0, len(parts)), rnd.choice(real))
+        files["rnd-%03d" % i] = (b"\xef\xbb\xbf" if rnd.random() < 0.3 else b"") + b"".join(parts)
+    stderrs = {k: "codex: working\n" for k in files}
+    timed = {k for i, k in enumerate(files) if i % 2}
+    got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out=timed)
+    assert got["a4-lit"]["after"] == stderrs["a4-lit"].encode("utf-8") and got["a4-ctl"]["after"] == files["a4-ctl"]
+    bad = []
+    for k, b in files.items():
+        r, text = got[k], _r0_oracle(b)
+        sub = _key_answer_has_substance(text)
+        want, want_text = (b, text) if sub else (stderrs[k].encode("utf-8"), stderrs[k])
+        ok = (r["err"] is None and r["fileAnswer"] == sub and r["after"] == want and r["receiptText"] == want_text
+              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
+        if not ok:
+            bad.append((k, sub, b[:8], r["after"][:6]))
     assert not bad, bad[:4]
 
 
