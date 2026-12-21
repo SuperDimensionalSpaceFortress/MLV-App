@@ -1236,7 +1236,7 @@ public static class MlvLedgerIo {
             } finally {
                 if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion) {
                     res.RowWritten = true;
-                } else if (writeTask != null && !writeTask.IsCompleted) {
+                } else if (writeTask != null) {
                     res.WriteUncertain = true;
                 }
                 res.IoCompleted = openTask.IsCompleted &&
