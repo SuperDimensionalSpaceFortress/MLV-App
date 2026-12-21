@@ -3412,6 +3412,15 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreInitSeen = $false
     $agyPreResultSeen = $false
     $agyPreOrderValid = $true
+    $agyPreDuplicateKey = $false
+    $hasDuplicateKeysPre = {
+        param([System.Text.Json.JsonElement]$el)
+        $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($prop in $el.EnumerateObject()) {
+            if (-not $seen.Add($prop.Name)) { return $true }
+        }
+        return $false
+    }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
@@ -3419,26 +3428,35 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
         try {
             $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine)
             $rRoot = $rDoc.RootElement
-            $evProp = $null; $resProp = $null; $respProp = $null
+            if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $rRoot)) { $agyPreDuplicateKey = $true }
+            $evProp = $null; $initPreEl = $null; $resProp = $null; $respProp = $null; $uPreEl = $null
             if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
                 $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
                 $preEv = $evProp.GetString()
                 if ([string]::Equals($preEv, 'init', [System.StringComparison]::Ordinal)) {
                     if ($agyPreResultSeen -or $agyPreInitSeen) { $agyPreOrderValid = $false }
                     $agyPreInitSeen = $true
+                    if ($rRoot.TryGetProperty('init', [ref]$initPreEl) -and $initPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $initPreEl)) {
+                        $agyPreDuplicateKey = $true
+                    }
                 } elseif ([string]::Equals($preEv, 'result', [System.StringComparison]::Ordinal)) {
                     if (-not $agyPreInitSeen -or $agyPreResultSeen) { $agyPreOrderValid = $false }
                     $agyPreResultSeen = $true
-                    if ($agyPreOrderValid -and
-                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                        $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                        $agyRefusalAnswer = $respProp.GetString()
+                    if ($rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                        if (& $hasDuplicateKeysPre $resProp) { $agyPreDuplicateKey = $true }
+                        if ($resProp.TryGetProperty('usage', [ref]$uPreEl) -and $uPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and (& $hasDuplicateKeysPre $uPreEl)) {
+                            $agyPreDuplicateKey = $true
+                        }
+                        if ($agyPreOrderValid -and -not $agyPreDuplicateKey -and
+                            $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                            $agyRefusalAnswer = $respProp.GetString()
+                        }
                     }
                 }
             }
         } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
     }
-    if (-not ($agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen)) { $agyRefusalAnswer = '' }
+    if ($agyPreDuplicateKey -or -not ($agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen)) { $agyRefusalAnswer = '' }
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
@@ -3618,15 +3636,17 @@ if ($cfg.engine -eq 'claude') {
         $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
-        if (-not $failure -and -not $timedOut -and $null -eq $providerRefusal) {
-            if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key' }
-            elseif (-not $agyOrderValid) { $failure = 'agy-event-order' }
-            elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
-            elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
-            elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
-            elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
-            elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
-            elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
+        if (-not $failure -and -not $timedOut) {
+            if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
+            elseif ($null -eq $providerRefusal) {
+                if (-not $agyOrderValid) { $failure = 'agy-event-order' }
+                elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
+                elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
+                elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
+                elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
+                elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
+                elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
+            }
         }
     }
     Write-Utf8NoBom $lastPath $final

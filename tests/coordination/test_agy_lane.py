@@ -696,3 +696,45 @@ def test_agy_lane_result_before_init_does_not_suppress_refusal(tmp_path: Path):
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
+
+
+def test_agy_lane_duplicate_key_result_reports_failure_not_refusal(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ERROR: rate limit exceeded\",\"response\":\"ERROR: rate limit exceeded\"}}', flush=True)\n"
+        "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 3
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] == "failed"
+    assert rcpt["failure"] == "agy-duplicate-json-key"
+    assert rcpt["providerRefusal"] is None
