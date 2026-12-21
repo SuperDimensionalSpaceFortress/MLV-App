@@ -120,9 +120,13 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
     // and write straddle it and another process sees it even when it is undone before its next look
     const bool isMap = filename.endsWith(QStringLiteral(".fpm"), Qt::CaseInsensitive);
     const QByteArray bytes = data->readAll();
-    const FpmMapStateLock hold(0);   // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop
+    // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop. r13 (adversary 0616f786 A6): only a map save
+    // takes the lock; a metadata cache save (pixel_maps, releases) changes no map, so another instance's map save that
+    // lands during it still finds the lock free
+    std::unique_ptr<FpmMapStateLock> hold;
+    if (isMap) hold.reset(new FpmMapStateLock(0));
     QByteArray sequenceBefore;
-    if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {
+    if (isMap && (!hold->held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {
         fprintf(stderr, "Could not take the focus pixel map lock to save %s\n", qPrintable(filename));
         return false;
     }

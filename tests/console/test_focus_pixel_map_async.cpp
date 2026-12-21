@@ -320,10 +320,12 @@ TEST(FpmAsync, R11AnUpdateThatSavesNoMapCountsNothing)
         });
         fpm.installUpdatesAsync();
         ASSERT_EQ(nam.replies.size(), 1);
-        nam.replies[0]->finishNow(true, catalog);
-        ASSERT_EQ(nam.replies.size(), 2);
         const unsigned long long generation = fpmMapStateGeneration();
-        nam.replies[1]->finishNow(true, mapReply ? newBytes : QByteArray("[]"));
+        nam.replies[0]->finishNow(true, catalog);
+        // r13 (adversary 1e3caeb0 A3): a link naming the catalog endpoint is not the entry's map, so it is not requested at
+        // all now (it was requested and saved as a catalog before); either way no map moves and nothing is counted
+        ASSERT_EQ(nam.replies.size(), mapReply ? 2 : 1);
+        if (mapReply) nam.replies[1]->finishNow(true, newBytes);
         const unsigned long long moved = fpmMapStateGeneration() - generation;
         ASSERT_EQ(expected, 1);
         if (mapReply) {
@@ -1956,8 +1958,10 @@ TEST(FpmDialogWiring, R10BDownloadsCompletionsAndTheLookFollowTheLock)
     const QStringList save = fpmCodeLines(fpmFunctionBody(download, QStringLiteral("bool DownloadManager::saveToDisk(")));
     // r10 fix iteration 2 (adversary 8dd66fc2 A3): the download's completion runs on the event loop and has its own
     // deadline, so it does not wait for another holder (0 ms)
-    const int lock = save.indexOf(QStringLiteral("const FpmMapStateLock hold(0);   // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop"));
-    const int advance = save.indexOf(QStringLiteral("if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {"));
+    // r13 (adversary 0616f786 A6): and only a map save takes it
+    const int lock = save.indexOf(QStringLiteral("if (isMap) hold.reset(new FpmMapStateLock(0));"));
+    const int advance = save.indexOf(QStringLiteral("if (isMap && (!hold->held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {"));
+    ASSERT_EQ(1, static_cast<int>(download.count(QStringLiteral("FpmMapStateLock("))));
     const int write = save.indexOf(QStringLiteral("const bool written = writeAtomically(filename, bytes);"));
     const int settle = save.indexOf(QStringLiteral("if (isMap) fpmInstallSequenceSettle(written, sequenceBefore);"));
     ASSERT_TRUE(lock > 0);

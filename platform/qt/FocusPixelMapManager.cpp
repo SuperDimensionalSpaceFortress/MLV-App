@@ -7,6 +7,7 @@
 
 #include "FocusPixelMapManager.h"
 #include "FpmInstaller.h"   // r7: fpmMapStateChanged
+#include "FpmNameValidator.h"   // r13: allowedDownloadBasenameForUrl
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -14,6 +15,16 @@
 
 namespace {
 const char *kFocusPixelCatalogUrl = "https://api.github.com/repos/ilia3101/MLV-App/contents/pixel_maps";
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 1e3caeb0 A3): a catalog entry's download link, only when it names the
+// entry's own map (a reply is saved as its link's basename); a link that names another map, or none, is not this entry's
+// map, so it is an empty (invalid) URL: never requested, and never counted as this entry's install
+QUrl entryMapUrl( const QJsonObject &entry )
+{
+    const QUrl url( entry.value( "download_url" ).toString() );
+    const QString name = entry.value( "name" ).toString();
+    return !name.isEmpty() && allowedDownloadBasenameForUrl( url ) == name ? url : QUrl();
+}
 }
 
 FocusPixelMapManager::FocusPixelMapManager(QObject *parent,
@@ -266,7 +277,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
             {
                 if( entry.toObject().value( "name" ).toString() == m_targetExactName )
                 {
-                    foundUrl = QUrl( entry.toObject().value( "download_url" ).toString() );
+                    foundUrl = entryMapUrl( entry.toObject() );   // r13 (adversary 1e3caeb0 A3)
                     break;
                 }
             }
@@ -286,9 +297,11 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         {
             for( const QJsonValue &entry : files )
             {
-                if( entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) )
+                // r13 (adversary 1e3caeb0 A3): an entry whose link names another map is skipped
+                const QUrl url = entryMapUrl( entry.toObject() );
+                if( entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) && url.isValid() )
                 {
-                    m_pendingUrls.append( QUrl( entry.toObject().value( "download_url" ).toString() ) );
+                    m_pendingUrls.append( url );
                 }
             }
             if( m_pendingUrls.isEmpty() )
@@ -349,6 +362,9 @@ void FocusPixelMapManager::advanceDownloadQueue()
         {
             if( !installedMapOutdated( localPath, catalogSha ) ) continue;
             if( !counted ) ++m_expectedCount;
+            // r13 (adversary 1e3caeb0 A3): an outdated map whose link names another map is expected but cannot be
+            // installed from that link: it is not requested, so the update reports it as not installed
+            if( !nextUrl.isValid() ) continue;
         }
         startDownloadUrl( nextUrl );
         return;
@@ -412,7 +428,7 @@ int FocusPixelMapManager::queueInstalledMapUpdates( const QJsonArray &files )
         const QByteArray shaJson = obj.value( "sha" ).toString().toUtf8();
         const bool outdated = installedMapOutdated( path, shaJson );
         if( outdated ) ++outdatedNow;
-        m_pendingUrls.append( QUrl( obj.value( "download_url" ).toString() ) );
+        m_pendingUrls.append( entryMapUrl( obj ) );   // r13 (adversary 1e3caeb0 A3): empty when it names another map
         m_pendingLocalPaths.append( path );
         m_pendingShas.append( shaJson );
         m_pendingCounted.append( outdated );
