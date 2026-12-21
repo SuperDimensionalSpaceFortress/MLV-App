@@ -1908,7 +1908,6 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include "TranscodeDialog.h"
 #include "BadPixelFileHandler.h"
 #include "FocusPixelMapManager.h"
-#include "FpmClipKey.h"
 #include "StatusFpmDialog.h"
 #include "CrashForensics.h"
 #include "RenameDialog.h"
@@ -1941,6 +1940,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #include <windows.h>
 #include <shobjidl.h>
 #endif
+#include "FpmClipKey.h"   // r5: after <windows.h>, which it includes on Windows (GetFinalPathNameByHandleW)
 #include "OutputDirIdentity.h"
 #include "ViewerMouseRetrievalHook.h"   // PLAYER-CURSOR-AUTOHIDE-1 r2: after <windows.h>, like the two above
 #include "VisualCaptureSourceGuard.h"
@@ -32857,6 +32857,8 @@ void MainWindow::renameActiveClip( void )
     QString fileName = GET_RECEIPT(row)->fileName();
     QString newFilePath = QFileInfo( fileName ).path() + "/" + newFileName;
     const QString oldClipPath = m_pModel->clip( row )->getPath();
+    // r5 (adversary 941c03a0 A2/A3): the key resolves the file on disk, so it is taken while the old name still exists
+    const QString oldClipKey = fpmClipKey( oldClipPath );
 
     //Unload clip for Windows
     freeActiveMlvObjectAfterLifecycleBarrier( "rename-clip" );
@@ -32903,7 +32905,7 @@ void MainWindow::renameActiveClip( void )
         GET_RECEIPT(row)->setFileName( newFilePath );
         m_pModel->clip( row )->setPathName( newFileName, newFilePath );
         // r3 (adversary d0f0204d A1): a decision retired by the unload above stays owed under the clip's new name
-        if( m_fpmUndecidedClips.remove( fpmClipKey( oldClipPath ) ) ) m_fpmUndecidedClips.insert( fpmClipKey( newFilePath ) );
+        if( m_fpmUndecidedClips.remove( oldClipKey ) ) m_fpmUndecidedClips.insert( fpmClipKey( newFilePath ) );
     }
     else
     {
@@ -33016,7 +33018,7 @@ void MainWindow::scheduleClipReopenRetry( int row, unsigned long long generation
         m_inClipReopenRetry = true;
         const int retryResult = showFileInEditor( row );
         m_inClipReopenRetry = false;
-        if( retryResult == 0 && !selectionBeforeRetry.isEmpty() ) m_pSelectionModel->select( selectionBeforeRetry, QItemSelectionModel::ClearAndSelect );
+        if( retryResult == 0 ) m_pSelectionModel->select( selectionBeforeRetry, QItemSelectionModel::ClearAndSelect );   // r5 (adversary 941c03a0 A4): an empty one too
     } );
 }
 
@@ -46564,7 +46566,9 @@ void MainWindow::focusPixelCheckAndInstallation()
             closeFpmStatusDialog();
             // r3 (adversary b376621e A3): a failure settles only once its message is closed, so the batch dispatch hold
             // (the request is pending while the message is open) covers it
-            if( ok && requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // installed
+            // r5 (adversary 941c03a0 A1): an install settles only after its reopen ran or was recorded as deferred, so the
+            // released batch hold sees the deferred reopen (fpmDecisionOpenFor) and a job for the clip stays held until
+            // the map is applied; a request the reopen itself retired is released without settling the new one
             if( ok )
             {
                 if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
@@ -46575,6 +46579,8 @@ void MainWindow::focusPixelCheckAndInstallation()
                     if( clipHeld ) scheduleFpmReopen( SESSION_ACTIVE_CLIP_ROW, m_clipOpenGeneration, requestSerial );
                     else runFpmReopen( SESSION_ACTIVE_CLIP_ROW, requestSerial );
                 }
+                if( requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // installed
+                else fpmDecisionReleased();   // r5: retired by its own reopen's request
             }
             else
             {
@@ -46614,6 +46620,8 @@ void MainWindow::retireFpmRequest()
     // adversary cfa1c673 A4: a request retired before its decision leaves its clip undecided; an export opens it again
     // r3 (adversary b376621e A2): the pending request held its clip's batch jobs; retired, it holds them no longer
     const bool wasPending = fpmRequestPending() && !m_fpmRequestClipPath.isEmpty();
+    // r5 (adversary 941c03a0 A1): a settled install whose deferred reopen has not run still holds its clip's jobs
+    const bool reopenHeld = m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial;
     if( wasPending ) m_fpmUndecidedClips.insert( m_fpmRequestClipPath );
     m_fpmRequestClipPath.clear();
     ++m_fpmRequestSerial;
@@ -46622,7 +46630,7 @@ void MainWindow::retireFpmRequest()
     if( !m_pFpmManager ) return;
     m_pFpmManager->cancel();
     m_pFpmManager->disconnect( this );
-    if( wasPending ) fpmDecisionReleased();
+    if( wasPending || reopenHeld ) fpmDecisionReleased();
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 (adversary 3d9d3918 A4): something holds the loaded clip, so a reopen must wait
@@ -46639,6 +46647,8 @@ void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quin
     // adversary cfa1c673 A3: until it runs, the installed map is not applied to the loaded clip, so an export waits
     m_fpmReopenScheduled = true;
     m_fpmReopenSerial = requestSerial;
+    // r5 (adversary 941c03a0 A1): the clip whose installed map waits for this reopen; its batch jobs stay held
+    m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );
     QTimer::singleShot( kClipReopenAbortRetryDelayMs, this, [this, row, generation, requestSerial]()
     {
         if( m_fpmReopenSerial == requestSerial ) m_fpmReopenScheduled = false;
@@ -46649,11 +46659,13 @@ void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quin
             scheduleFpmReopen( row, generation, requestSerial );
             return;
         case DeferredClipReopen::Drop:
+            fpmDecisionReleased();   // r5: the deferred reopen ended, so its held jobs are looked at again
             return;
         case DeferredClipReopen::Run:
             break;
         }
         runFpmReopen( row, requestSerial );
+        fpmDecisionReleased();   // r5: ran (a reopen scheduled again keeps its jobs held)
     } );
 }
 
@@ -46668,7 +46680,7 @@ void MainWindow::runFpmReopen( int row, quint64 requestSerial )
     const QItemSelection selectionBeforeReopen = m_pSelectionModel->selection();
     const int openResult = showFileInEditor( row );
     if( clipOpenAbortKeptRetainedClip( openResult ) ) scheduleFpmReopen( row, m_clipOpenGeneration, requestSerial );
-    else if( openResult == 0 && !selectionBeforeReopen.isEmpty() ) m_pSelectionModel->select( selectionBeforeReopen, QItemSelectionModel::ClearAndSelect );
+    else if( openResult == 0 ) m_pSelectionModel->select( selectionBeforeReopen, QItemSelectionModel::ClearAndSelect );   // r5 (adversary 941c03a0 A4): an empty one too
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r2 (adversary d081645f A1, cfa1c673 A3): the loaded clip's FPM decision is still open
@@ -46695,7 +46707,10 @@ void MainWindow::settleFpmRequest( void )
 //ends (answer, timeout, retirement), so a held job never waits for a decision nobody is asked for.
 bool MainWindow::fpmDecisionOpenFor( const QString &clipPath ) const
 {
-    return !m_fpmRequestClipPath.isEmpty() && fpmClipKey( clipPath ) == m_fpmRequestClipPath && fpmRequestPending();
+    const QString key = fpmClipKey( clipPath );
+    if( !m_fpmRequestClipPath.isEmpty() && key == m_fpmRequestClipPath && fpmRequestPending() ) return true;
+    // r5 (adversary 941c03a0 A1): the request's installed map is not applied until its deferred reopen runs
+    return m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial && !m_fpmReopenClipKey.isEmpty() && key == m_fpmReopenClipKey;
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a pending decision ended (settled or retired), so a batch
