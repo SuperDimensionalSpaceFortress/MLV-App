@@ -2120,6 +2120,18 @@ Add-Content "$PSScriptRoot/calls" $Id
             # A result hash with no baseline hash is still incomplete (the writer always emits the baseline hash).
             self.assertEqual(baseline(buildManifestSha256=None), ('reconcile', 'venue baseline build identity incomplete'))
 
+    def test_runbook_terminal_receipt_names_every_field_the_gate_requires(self):
+        """adversary 0f93efd6 A4 (RED on 0f93efd6): the worker's Terminal receipts contract in gpu-evidence.md names the two
+        result.json fields assess() requires, buildManifestSha256 (every status) and startedAtUtc (a measured or partial
+        result beside a baseline startedUtc), so a worker that follows the runbook is never reconciled for omitting them."""
+        doc = (ROOT / 'tools' / 'factory' / 'gpu-evidence.md').read_text(encoding='utf-8').replace('\r\n', '\n')
+        section = doc[doc.index('## Terminal receipts'):]
+        self.assertIn('buildManifestSha256', section)
+        self.assertIn('startedAtUtc', section)
+        src = (ROOT / 'tools' / 'factory' / 'gpu_evidence.py').read_text(encoding='utf-8')
+        self.assertIn("result.get('buildManifestSha256')", src)
+        self.assertIn("result.get('startedAtUtc')", src)
+
     def test_grok_g4_failed_git_status_stamps_dirty_unknown(self):
         """Grok G4 (PR 1098): build-backend-dll.ps1 reads a failed `git status --porcelain -z` as dirty-unknown:
         it stamps dirty=1 and refuses a -SourceDirty 0 claim, exactly like a dirty tree; never clean."""

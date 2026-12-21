@@ -279,7 +279,9 @@ win32{
     LIBS += -ldbghelp
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
-    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
+    # PR 1098 r3 (adversary 0f93efd6 A2): both paths are quoted, so a Qt kit or a source tree under a path with a space
+    # (-QtBin 'C:\Qt Kits\...', 'C:\!Layi Wkspc\...') reaches the deploy script as ONE argument.
+    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$shell_quote($$WINDOWS_TEST_RUNTIME_DEPLOY) -TargetDir release -QtBinDir $$shell_quote($$[QT_INSTALL_BINS]) $$escape_expand(\n\t)
 }
 
 linux-g++*{

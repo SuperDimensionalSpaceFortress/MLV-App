@@ -152,6 +152,13 @@ kill needs explicit termination confirmation before another job can run.
 Normal exits may have a null confirmation. Write result.json atomically
 last. Copy source, host, cases and attempt from
 request.json. Add status, running, exe, dll and any required preview evidence.
+Every result.json also carries buildManifestSha256, the 64-hex sha256 of the
+staged build manifest the venue ran (the value the baseline job records), on
+every status: a result without it, or with a value the baseline or the staged
+venue-stage-manifest.json disagrees with, goes to reconciliation. When a venue
+baseline job participates, add startedAtUtc, the UTC time the venue run
+started; a measured or partial result without it beside a baseline startedUtc
+goes to reconciliation (a terminal busy, skipped or NO_MEASUREMENT may omit it).
 Use measured only for finished work with running false. A confirmed terminal
 busy, skipped or NO_MEASUREMENT retries on the next scan up to three total
 attempts. A timeout, outstanding job or missing result after a day routes to

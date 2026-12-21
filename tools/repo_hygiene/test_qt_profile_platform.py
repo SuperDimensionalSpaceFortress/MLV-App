@@ -567,6 +567,36 @@ class ProfilePlatform(unittest.TestCase):
                                           text=True, timeout=120, cwd=tmp, env=dict(base_env, STATUS_RC=rc, STATUS_OUT=out))
                     self.assertIn(f"PROBE sha={'a' * 40} dirty={want}", proc.stdout + proc.stderr)
 
+    @unittest.skipUnless(os.name == "nt", "Windows post-link command")
+    def test_test_runtime_post_link_keeps_paths_with_spaces_whole(self):
+        """adversary 0f93efd6 A2 (RED on 0f93efd6): the oracle (and console) test build's post-link deploy passes the deploy
+        script and -QtBinDir as ONE argument each, so -QtBin 'C:\\Qt Kits\\...' or a source tree under a path with a space
+        never splits. Real qmake expands each .pro's own post-link line with a spaced kit and a spaced script path."""
+        import shlex
+        qmake = shutil.which("qmake") or next((q for q in (r"C:\Qt\6.10.2\mingw_64\bin\qmake.exe",) if Path(q).is_file()), None)
+        if qmake is None:
+            self.skipTest("qmake not available")
+        kit = "C:/Qt Kits/6.10.2/mingw_64/bin"
+        script = "C:/src tree/tools/testing/deploy-windows-test-runtime.ps1"
+        for rel in ("tests/pipeline/pipeline_tests.pro", "tests/console/console_tests.pro"):
+            with self.subTest(pro=rel), tempfile.TemporaryDirectory() as tmp:
+                pro = (ROOT / rel).read_text(encoding="utf-8").replace("\r\n", "\n")
+                line = next(l for l in pro.split("\n") if l.lstrip().startswith("QMAKE_POST_LINK += powershell.exe"))
+                line = line.replace("$$[QT_INSTALL_BINS]", "$$FAKE_BINS")
+                probe = Path(tmp) / "probe.pro"
+                probe.write_text("TEMPLATE = aux\n"
+                                 f"FAKE_BINS = $$clean_path(\"{kit}\")\n"
+                                 f"WINDOWS_TEST_RUNTIME_DEPLOY = $$clean_path(\"{script}\")\n"
+                                 + line.strip() + "\nmessage(POSTLINK=$$QMAKE_POST_LINK)\n", encoding="utf-8")
+                proc = subprocess.run([qmake, str(probe), "-o", str(Path(tmp) / "probe.mk")], capture_output=True, text=True,
+                                      timeout=120, cwd=tmp)
+                out = proc.stdout + proc.stderr
+                self.assertIn("POSTLINK=", out, out)
+                cmd = out[out.index("POSTLINK=") + len("POSTLINK="):].split("\n")[0].strip()
+                tokens = shlex.split(cmd, posix=True)
+                self.assertEqual(tokens[tokens.index("-File") + 1].replace("\\", "/"), script, cmd)
+                self.assertEqual(tokens[tokens.index("-QtBinDir") + 1].replace("\\", "/"), kit, cmd)
+
     @unittest.skipUnless(os.name == "nt", "drive-root lock key")
     def test_lock_key_of_a_package_under_a_drive_root_is_absolute(self):
         """adversary 0c125ea4 A1: C:\\<new tag> keys its lock under C:\\, never under the current directory."""
