@@ -4225,7 +4225,7 @@ if ($cfg.engine -eq 'claude') {
     }
     if ($timedOut) { $providerRefusal = $null }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
-    $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
+    $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
     $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $agyMalformedJson -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
