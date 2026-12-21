@@ -3094,6 +3094,8 @@ $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 # Harvested child stdout; initialised here so the finally can classify work evidence on every path.
 $stdout = ''
+$stdoutTruncated = $false
+$stderrTruncated = $false
 # Codex answer (last-message file, else stdout) set at harvest; '' on every path that never harvested one.
 $codexAnswerEvidence = ''
 $authority  =[ordered]@{ permissionMode = 'unset'; allowedTools = 'unset'; sandbox = 'unset'; writableRoot = $null }
