@@ -966,6 +966,52 @@ public static class MlvAgyParser {
         return System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineQpc;
     }
 
+    private static string DecodeSpanBounded(ReadOnlySpan<byte> span, bool isEscaped, long deadlineQpc, out bool timedOut) {
+        timedOut = false;
+        var dec = new System.Text.UTF8Encoding(false).GetDecoder();
+        var sb = new System.Text.StringBuilder(span.Length);
+        char[] cBuf = new char[4096];
+        byte[] bBuf = new byte[4096];
+        int offset = 0;
+        while (offset < span.Length) {
+            if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+            int chunk = Math.Min(4096, span.Length - offset);
+            span.Slice(offset, chunk).CopyTo(bBuf);
+            bool flush = (offset + chunk >= span.Length);
+            int chars = dec.GetChars(bBuf, 0, chunk, cBuf, 0, flush);
+            sb.Append(cBuf, 0, chars);
+            offset += chunk;
+        }
+        if (!isEscaped) return sb.ToString();
+        var raw = sb.ToString();
+        var unescaped = new System.Text.StringBuilder(raw.Length);
+        for (int i = 0; i < raw.Length; i++) {
+            if ((i & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+            char ch = raw[i];
+            if (ch != '\\' || i + 1 >= raw.Length) { unescaped.Append(ch); continue; }
+            char esc = raw[++i];
+            switch (esc) {
+                case '"': unescaped.Append('"'); break;
+                case '\\': unescaped.Append('\\'); break;
+                case '/': unescaped.Append('/'); break;
+                case 'b': unescaped.Append('\b'); break;
+                case 'f': unescaped.Append('\f'); break;
+                case 'n': unescaped.Append('\n'); break;
+                case 'r': unescaped.Append('\r'); break;
+                case 't': unescaped.Append('\t'); break;
+                case 'u':
+                    if (i + 4 < raw.Length) {
+                        int code = Convert.ToInt32(raw.Substring(i + 1, 4), 16);
+                        unescaped.Append((char)code);
+                        i += 4;
+                    }
+                    break;
+                default: unescaped.Append(esc); break;
+            }
+        }
+        return unescaped.ToString();
+    }
+
     private static byte[] EncodeBounded(string s, int start, int count, long deadlineQpc, out bool timedOut) {
         timedOut = false;
         var enc = new System.Text.UTF8Encoding(false);
@@ -1023,7 +1069,6 @@ public static class MlvAgyParser {
             byte[] utf8 = EncodeBounded(stdout, tStart, tEnd - tStart, deadlineQpc, out encTimedOut);
             if (encTimedOut) { res.TimedOut = true; return res; }
             try {
-                var reader = new Utf8JsonReader(utf8, opts);
                 var objStack = new Stack<HashSet<string>>();
                 int depth = 0;
                 string p1 = null, p2 = null, p3 = null;
@@ -1035,67 +1080,105 @@ public static class MlvAgyParser {
                 bool lineReasonInvalid = false;
                 long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
                 bool lineParsedOk = false;
-                while (reader.Read()) {
+                int pos = 0;
+                int window = Math.Min(65536, utf8.Length);
+                var state = new JsonReaderState(opts);
+                while (true) {
                     if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
-                    if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal) &&
-                        reader.TokenType != JsonTokenType.PropertyName && reader.TokenType != JsonTokenType.String && reader.TokenType != JsonTokenType.Null &&
-                        reader.TokenType != JsonTokenType.EndObject && reader.TokenType != JsonTokenType.EndArray) {
-                        lineReasonInvalid = true;
-                    }
-                    switch (reader.TokenType) {
-                        case JsonTokenType.StartObject:
-                            if (depth == 0) rootIsObject = true;
-                            depth++;
-                            objStack.Push(new HashSet<string>(StringComparer.Ordinal));
-                            break;
-                        case JsonTokenType.EndObject:
-                            if (objStack.Count > 0) objStack.Pop();
-                            depth--;
-                            break;
-                        case JsonTokenType.StartArray:
-                            depth++;
-                            objStack.Push(null);
-                            break;
-                        case JsonTokenType.EndArray:
-                            if (objStack.Count > 0) objStack.Pop();
-                            depth--;
-                            break;
-                        case JsonTokenType.PropertyName: {
-                            string name = reader.GetString();
-                            var curSet = objStack.Count > 0 ? objStack.Peek() : null;
-                            if (curSet != null && !curSet.Add(name)) lineDup = true;
-                            if (depth == 1) { p1 = name; p2 = null; p3 = null; }
-                            else if (depth == 2) { p2 = name; p3 = null; }
-                            else if (depth == 3) { p3 = name; }
-                            break;
+                    bool isFinal = (pos + window >= utf8.Length);
+                    var reader = new Utf8JsonReader(new ReadOnlySpan<byte>(utf8, pos, window), isFinal, state);
+                    while (reader.Read()) {
+                        if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                        if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal) &&
+                            reader.TokenType != JsonTokenType.PropertyName && reader.TokenType != JsonTokenType.String && reader.TokenType != JsonTokenType.Null &&
+                            reader.TokenType != JsonTokenType.EndObject && reader.TokenType != JsonTokenType.EndArray) {
+                            lineReasonInvalid = true;
                         }
-                        case JsonTokenType.String:
-                            if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) {
-                                lineEvent = reader.GetString();
-                            } else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) {
-                                lineInitModel = reader.GetString();
-                            } else if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal)) {
-                                if (string.Equals(p2, "status", StringComparison.Ordinal)) lineStatus = reader.GetString() ?? "";
-                                else if (string.Equals(p2, "finished_reason", StringComparison.Ordinal)) lineReason = reader.GetString() ?? "";
-                                else if (string.Equals(p2, "response", StringComparison.Ordinal)) lineResponse = reader.GetString() ?? "";
+                        switch (reader.TokenType) {
+                            case JsonTokenType.StartObject:
+                                if (depth == 0) rootIsObject = true;
+                                depth++;
+                                objStack.Push(new HashSet<string>(StringComparer.Ordinal));
+                                break;
+                            case JsonTokenType.EndObject:
+                                if (objStack.Count > 0) objStack.Pop();
+                                depth--;
+                                break;
+                            case JsonTokenType.StartArray:
+                                depth++;
+                                objStack.Push(null);
+                                break;
+                            case JsonTokenType.EndArray:
+                                if (objStack.Count > 0) objStack.Pop();
+                                depth--;
+                                break;
+                            case JsonTokenType.PropertyName: {
+                                string name;
+                                if (reader.ValueSpan.Length <= 4096) {
+                                    name = reader.GetString();
+                                } else {
+                                    bool strTimedOut;
+                                    name = DecodeSpanBounded(reader.ValueSpan, reader.ValueIsEscaped, deadlineQpc, out strTimedOut);
+                                    if (strTimedOut) { res.TimedOut = true; return res; }
+                                }
+                                var curSet = objStack.Count > 0 ? objStack.Peek() : null;
+                                if (curSet != null && !curSet.Add(name)) lineDup = true;
+                                if (depth == 1) { p1 = name; p2 = null; p3 = null; }
+                                else if (depth == 2) { p2 = name; p3 = null; }
+                                else if (depth == 3) { p3 = name; }
+                                break;
                             }
-                            break;
-                        case JsonTokenType.Number:
-                            if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "num_turns", StringComparison.Ordinal)) {
-                                int nt;
-                                if (reader.TryGetInt32(out nt) && nt >= 0) lineNumTurns = nt;
-                            } else if (depth == 3 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "usage", StringComparison.Ordinal)) {
-                                long tv;
-                                if (string.Equals(p3, "cache_read_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineCacheRead = tv;
-                                else if (string.Equals(p3, "output_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineOutputTokens = tv;
+                            case JsonTokenType.String: {
+                                bool needStr = (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) ||
+                                               (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) ||
+                                               (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) &&
+                                                (string.Equals(p2, "status", StringComparison.Ordinal) ||
+                                                 string.Equals(p2, "finished_reason", StringComparison.Ordinal) ||
+                                                 string.Equals(p2, "response", StringComparison.Ordinal)));
+                                if (needStr) {
+                                    string val;
+                                    if (reader.ValueSpan.Length <= 4096) {
+                                        val = reader.GetString();
+                                    } else {
+                                        bool strTimedOut;
+                                        val = DecodeSpanBounded(reader.ValueSpan, reader.ValueIsEscaped, deadlineQpc, out strTimedOut);
+                                        if (strTimedOut) { res.TimedOut = true; return res; }
+                                    }
+                                    if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) {
+                                        lineEvent = val;
+                                    } else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) {
+                                        lineInitModel = val;
+                                    } else if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal)) {
+                                        if (string.Equals(p2, "status", StringComparison.Ordinal)) lineStatus = val ?? "";
+                                        else if (string.Equals(p2, "finished_reason", StringComparison.Ordinal)) lineReason = val ?? "";
+                                        else if (string.Equals(p2, "response", StringComparison.Ordinal)) lineResponse = val ?? "";
+                                    }
+                                }
+                                break;
                             }
-                            break;
-                        default:
-                            if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal)) {
-                                if (reader.TokenType != JsonTokenType.Null) lineReasonInvalid = true;
-                            }
-                            break;
+                            case JsonTokenType.Number:
+                                if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "num_turns", StringComparison.Ordinal)) {
+                                    int nt;
+                                    if (reader.TryGetInt32(out nt) && nt >= 0) lineNumTurns = nt;
+                                } else if (depth == 3 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "usage", StringComparison.Ordinal)) {
+                                    long tv;
+                                    if (string.Equals(p3, "cache_read_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineCacheRead = tv;
+                                    else if (string.Equals(p3, "output_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineOutputTokens = tv;
+                                }
+                                break;
+                            default:
+                                if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal)) {
+                                    if (reader.TokenType != JsonTokenType.Null) lineReasonInvalid = true;
+                                }
+                                break;
+                        }
                     }
+                    state = reader.CurrentState;
+                    int consumed = (int)reader.BytesConsumed;
+                    pos += consumed;
+                    if (isFinal) break;
+                    int remainingInWindow = window - consumed;
+                    window = Math.Min(utf8.Length - pos, remainingInWindow + 65536);
                 }
                 lineParsedOk = true;
                 if (lineParsedOk && lineDup) res.DuplicateKey = true;
