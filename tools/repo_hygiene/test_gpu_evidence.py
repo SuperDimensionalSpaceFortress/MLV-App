@@ -2470,17 +2470,31 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'exists': staticmethod(lambda p: False if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
                 '__getattr__': lambda self, item: getattr(os.path, item),
             })()
+            next_fd_110 = {'n': 70}
+            fd_paths_110 = {}
+            def fake_open_110(path, flags, *a, **kw):
+                next_fd_110['n'] += 1
+                fd = next_fd_110['n']
+                dfd = kw.get('dir_fd')
+                fd_paths_110[fd] = (fd_paths_110[dfd] / path) if dfd is not None else Path(path)
+                return fd
+            def fake_fdopen_110(fd, mode='wb', closefd=True):
+                if 'r' in mode and fd in fd_paths_110 and fd_paths_110[fd].is_file():
+                    return fd_paths_110[fd].open(mode)
+                return open(root / f'.mock_fd_{fd}', mode)
             fake_os = type('FakeOs', (), {
                 'name': 'posix',
-                'open': staticmethod(lambda *a, **kw: 77),
-                'fdopen': staticmethod(lambda fd, mode='wb': open(root / f'.mock_fd_{fd}', mode)),
+                'open': staticmethod(fake_open_110),
+                'fdopen': staticmethod(fake_fdopen_110),
                 'fstat': staticmethod(lambda *a, **kw: snap),
                 'lstat': staticmethod(lambda *a, **kw: snap),
                 'close': staticmethod(lambda *a, **kw: None),
                 'path': fake_path,
                 '__getattr__': lambda self, item: getattr(os, item),
             })()
+            import tools.factory.gpu_export_check as export_check
             with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(export_check, 'os', fake_os), \
                  mock.patch.object(gate, 'build_identity', return_value=identity), \
                  mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
                  mock.patch.object(gate.subprocess, 'run') as mock_run:
@@ -2550,12 +2564,16 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'exists': staticmethod(lambda p: True if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
                 '__getattr__': lambda self, item: getattr(os.path, item),
             })()
+            def fake_fdopen_111(fd, mode='wb', closefd=True):
+                if 'r' in mode and fd in fd_paths and fd_paths[fd].is_file():
+                    return fd_paths[fd].open(mode)
+                return open(root / f'.mock_fd_{fd}', mode)
             fake_os = type('FakeOs', (), {
                 'name': 'posix',
                 'open': staticmethod(fake_open),
                 'lseek': staticmethod(fake_lseek),
                 'read': staticmethod(fake_read),
-                'fdopen': staticmethod(lambda fd, mode='wb': open(root / f'.mock_fd_{fd}', mode)),
+                'fdopen': staticmethod(fake_fdopen_111),
                 'unlink': staticmethod(lambda *a, **kw: None),
                 'replace': staticmethod(lambda *a, **kw: None),
                 'fstat': staticmethod(lambda fd: snap_orig),
@@ -2570,7 +2588,9 @@ Add-Content "$PSScriptRoot/calls" $Id
                 seen_commands.append(cmd)
                 seen_pass_fds.append(kw.get('pass_fds'))
                 return subprocess.CompletedProcess(cmd, 0, stdout=b'ok\n')
+            import tools.factory.gpu_export_check as export_check
             with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(export_check, 'os', fake_os), \
                  mock.patch.object(gate, 'build_identity', return_value=identity), \
                  mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
                  mock.patch.object(gate.subprocess, 'run', side_effect=fake_run):
@@ -2596,7 +2616,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'path': fake_path,
                 '__getattr__': lambda self, item: getattr(os, item),
             })()
-            with mock.patch.object(gate, 'os', fake_os_swap):
+            with mock.patch.object(gate, 'os', fake_os_swap), \
+                 mock.patch.object(export_check, 'os', fake_os_swap):
                 with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
                     with gate._pin_directory(vdir):
                         pass
@@ -2627,7 +2648,9 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'close': staticmethod(closed.append),
                 '__getattr__': lambda self, item: getattr(os, item),
             })()
-            with mock.patch.object(gate, 'os', fake_os):
+            import tools.factory.gpu_export_check as export_check
+            with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(export_check, 'os', fake_os):
                 with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
                     with gate._pin_directory(vdir, immutable=True):
                         pass
@@ -2635,6 +2658,7 @@ Add-Content "$PSScriptRoot/calls" $Id
 
     def test_r144_luna_a1_posix_pin_directory_blocks_ancestor_swap(self):
         """adversary 7ab2f5fd + 1840b4fd A1: every component from root anchor down through ancestors, root, and child opens strictly via dir_fd + O_NOFOLLOW."""
+        import tools.factory.gpu_export_check as export_check
         snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'safe' / 'root'
@@ -2654,7 +2678,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'close': staticmethod(closed.append),
                 '__getattr__': lambda self, item: getattr(os, item),
             })()
-            with mock.patch.object(gate, 'os', fake_os):
+            with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(export_check, 'os', fake_os):
                 with gate._pin_directory(child, root=root) as fds:
                     self.assertEqual(len(opens), len(child.parts))
                     self.assertIsNone(opens[0][2])
@@ -2753,13 +2778,19 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'exists': staticmethod(lambda p: True if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
                 '__getattr__': lambda self, item: getattr(os.path, item),
             })()
+            def fake_fdopen_144(fd, mode='wb', closefd=True):
+                if 'r' in mode and fd in fd_paths and fd_paths[fd].is_file():
+                    return fd_paths[fd].open(mode)
+                return open(root / f'.mock_fd_{fd}', mode)
             fake_os = type('FakeOsSibling', (), {
                 'name': 'posix', 'open': staticmethod(rec_open), 'lseek': staticmethod(fake_lseek),
-                'read': staticmethod(tampered_read), 'fstat': staticmethod(lambda fd: snap),
+                'read': staticmethod(tampered_read), 'fdopen': staticmethod(fake_fdopen_144), 'fstat': staticmethod(lambda fd: snap),
                 'lstat': staticmethod(lambda p: snap), 'close': staticmethod(lambda fd: None),
                 'path': fake_path, '__getattr__': lambda self, item: getattr(os, item),
             })()
+            import tools.factory.gpu_export_check as export_check
             with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(export_check, 'os', fake_os), \
                  mock.patch.object(gate, 'build_identity', return_value=identity), \
                  mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
                  mock.patch.object(gate.subprocess, 'run') as mock_run:

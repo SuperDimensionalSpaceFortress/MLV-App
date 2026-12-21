@@ -1047,14 +1047,14 @@ def _pin_directory(directory, root=None, immutable=False):
             if root is not None:
                 abs_root = root if root.is_absolute() else type(root)(os.path.abspath(str(root)))
                 require(abs_dir == abs_root or abs_root in abs_dir.parents, 'path escapes state root: ' + str(directory))
-                base_fd, _ = open_dir_chain_posix(abs_root, os_mod=os, opened=opened, fds=fds, immutable=immutable)
-                open_dir_chain_posix(abs_dir, os_mod=os, opened=opened, fds=fds, immutable=immutable)
+                base_fd, _ = open_dir_chain_posix(abs_root, opened=opened, fds=fds, immutable=immutable)
+                open_dir_chain_posix(abs_dir, opened=opened, fds=fds, immutable=immutable)
             else:
-                open_dir_chain_posix(abs_dir, os_mod=os, opened=opened, fds=fds, immutable=immutable)
+                open_dir_chain_posix(abs_dir, opened=opened, fds=fds, immutable=immutable)
                 if immutable and directory.is_dir():
                     for sub in sorted(p for p in directory.rglob('*') if p.is_dir()):
                         abs_sub = sub if sub.is_absolute() else type(sub)(os.path.abspath(str(sub)))
-                        open_dir_chain_posix(abs_sub, os_mod=os, opened=opened, fds=fds, immutable=immutable)
+                        open_dir_chain_posix(abs_sub, opened=opened, fds=fds, immutable=immutable)
             fd_map = {target: fd for target, fd, _ in fds}
             if directory not in fd_map and abs_dir in fd_map:
                 fd_map[directory] = fd_map[abs_dir]
@@ -1106,7 +1106,7 @@ def _pin_readonly_files(paths, root=None):
             for p in paths:
                 path_obj = p if hasattr(p, 'parent') else Path(p)
                 abs_parent = path_obj.parent if path_obj.parent.is_absolute() else type(path_obj.parent)(os.path.abspath(str(path_obj.parent)))
-                parent_fd, _ = open_dir_chain_posix(abs_parent, os_mod=os, opened=dir_opened, fds=dir_fds)
+                parent_fd, _ = open_dir_chain_posix(abs_parent, opened=dir_opened, fds=dir_fds)
                 fd = os.open(path_obj.name, file_flags, dir_fd=parent_fd)
                 st = os.fstat(fd)
                 file_fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
