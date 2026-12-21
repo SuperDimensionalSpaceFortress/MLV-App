@@ -69,8 +69,12 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11 (adversary d79713ec A5): focus pixel maps this manager wrote (a saved
+    // catalog or release list is not one), so a map download step counts a map only when one was written
+    unsigned long long m_mapsSaved = 0;
 
 public:
+    unsigned long long mapsSaved() const { return m_mapsSaved; }
     // externalManager: optional, not owned by DownloadManager -- purely for
     // deterministic tests with a fake QNetworkAccessManager subclass.
     // Passing nullptr (the default, matching the historic no-arg

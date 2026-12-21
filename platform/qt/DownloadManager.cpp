@@ -132,6 +132,7 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
         fprintf(stderr, "Could not atomically save %s\n", qPrintable(filename));
         return false;
     }
+    if (isMap) ++m_mapsSaved;   // r11 (adversary d79713ec A5): counted once, here, with the change settled above
 
     return true;
 }

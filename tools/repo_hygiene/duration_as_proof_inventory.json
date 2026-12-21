@@ -4632,6 +4632,16 @@
       "lines": [
         143
       ]
+    },
+    {
+      "path": "platform/qt/FpmInstaller.h",
+      "anchor": "const int waitMs = timeoutMs < 0 ? fpmMapStateLockTimeoutMs ( ) . load ( ) : timeoutMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11: a negative FpmMapStateLock wait argument selects the default lock wait (fpmMapStateLockTimeoutMs); a config selection of how long to wait for the map state lock, never a proof that a stage ran.",
+      "lines": [
+        73
+      ]
     }
   ]
 }

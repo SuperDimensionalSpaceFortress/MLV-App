@@ -20,6 +20,7 @@
 #include <QFile>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QRecursiveMutex>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -52,6 +53,15 @@ inline std::atomic<int> &fpmMapStateLockTimeoutMs()
     return timeoutMs;
 }
 
+// r11 (adversary d79713ec A2): whether a cross-process lock attempt holds the lock: only a lock taken. No error (a lock
+// that could not be created for want of permission included) stands in for a lock taken.
+#define MLVAPP_FPM_MAP_STATE_LOCK_ONLY_TAKEN_IS_HELD 1   /* tests/console/test_gpu_export_proof.cpp checks it */
+inline bool fpmMapStateLockTaken( bool taken, QLockFile::LockError error )
+{
+    Q_UNUSED( error );
+    return taken;
+}
+
 class FpmMapStateLock
 {
 public:
@@ -60,25 +70,33 @@ public:
     explicit FpmMapStateLock( int timeoutMs = -1 )
     {
         State &s = state();
-        s.mutex.lock();   // this process's threads (the GUI thread installs, the proof workers look and write)
+        const int waitMs = timeoutMs < 0 ? fpmMapStateLockTimeoutMs().load() : timeoutMs;
+        // this process's threads (the GUI thread installs, the proof workers look and write). r11 (adversary d79713ec
+        // A1): the same bounded wait as the other processes' hold, so a 0 ms caller on the event loop never waits for a
+        // proof worker's hold either; a hold not taken by then is not held and is not released
+        m_owns = s.mutex.tryLock( waitMs );
+        if( !m_owns ) return;
         if( s.depth++ == 0 )
         {
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
-            // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held. A folder the
-            // lock file cannot be created in (no write permission) takes no install by this user either, so it is held.
+            // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
-            s.held = s.file->tryLock( timeoutMs < 0 ? fpmMapStateLockTimeoutMs().load() : timeoutMs );
+            s.held = s.file->tryLock( waitMs );
             if( !s.held )
             {
-                s.held = s.file->error() == QLockFile::PermissionError;
+                // r11 (adversary d79713ec A2): a lock file this user cannot create (a folder it cannot write) is not held
+                // either: another user who can write the folder can still install there, so nothing that needs the
+                // lock proceeds (a verification ends as a cancellation, an install fails)
+                s.held = fpmMapStateLockTaken( false, s.file->error() );
                 s.file.reset();
             }
         }
     }
-    bool held() const { return state().held; }
+    bool held() const { return m_owns && state().held; }
     ~FpmMapStateLock()
     {
+        if( !m_owns ) return;
         State &s = state();
         if( --s.depth == 0 && s.file )
         {
@@ -91,9 +109,10 @@ public:
     FpmMapStateLock &operator=( const FpmMapStateLock & ) = delete;
 
 private:
+    bool m_owns = false;
     struct State
     {
-        std::recursive_mutex mutex;
+        QRecursiveMutex mutex;
         int depth = 0;
         bool held = false;
         std::unique_ptr<QLockFile> file;
@@ -144,6 +163,11 @@ inline void fpmInstallSequenceSettle( bool changed, const QByteArray &before )
 // r10 fix iteration 1 (adversary 3f01d227 A8): the look runs on the GUI thread too (the start of a verification, a receipt,
 // a launch), so it reads at most this many bytes of each map; the map's size and modification time are hashed whole.
 constexpr qint64 kFpmFingerprintByteCap = 4 * 1024 * 1024;
+inline std::atomic<unsigned long long> &fpmOversizedMapLooks()
+{
+    static std::atomic<unsigned long long> looks{ 0 };
+    return looks;
+}
 
 // r7 fix iteration 1 (adversary a4af68d1 A3): another process (a second window) installs into the same folder the batch
 // workers load maps from (the application folder) and changes no counter here, so the state is also the installed maps
@@ -170,7 +194,14 @@ inline unsigned long long fpmMapStateFingerprint()
         // r9 fix iteration 1 (adversary 17fcbe38 A2): and its bytes, so another map of the same size written with the
         // old modification time is seen too (a map that cannot be read hashes as unreadable, which is a change too)
         QFile bytes( map.absoluteFilePath() );
-        if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( bytes.read( kFpmFingerprintByteCap ) );
+        if( bytes.open( QIODevice::ReadOnly ) )
+        {
+            // r11 (adversary d79713ec A6): a map longer than the cap would hide a change past it, so it is a change at
+            // every look (a verification with such a map ends as a cancellation, never as a proof)
+            const QByteArray head = bytes.read( kFpmFingerprintByteCap + 1 );
+            if( head.size() > kFpmFingerprintByteCap ) hash.addData( QByteArray( "oversized:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
+            else hash.addData( head );
+        }
         else hash.addData( QByteArrayLiteral( "unreadable" ) );
     }
     const QByteArray digest = hash.result();

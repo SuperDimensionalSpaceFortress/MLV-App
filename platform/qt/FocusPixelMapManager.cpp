@@ -153,6 +153,7 @@ void FocusPixelMapManager::startDownloadUrl( const QUrl &url )
     {
         m_timeoutTimer.start( m_downloadTimeoutMs );
     }
+    m_mapsSavedBefore = manager->mapsSaved();
     manager->doDownload( url );
 }
 
@@ -224,7 +225,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         return;
     }
     m_timeoutTimer.stop();
-    if( success && m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7, r10 (17fcbe38 A6): a map file was written
+    // r11 (adversary d79713ec A5): a written map moved the map state once already, under the lock, in the download's save
 
     if( !success )
     {
@@ -326,7 +327,8 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
     if( m_step == Step::DownloadingFile )
     {
-        ++m_installedCount;
+        // r11 (adversary d79713ec A5): only a map written counts as installed (a reply saved as a catalog is not one)
+        if( manager->mapsSaved() > m_mapsSavedBefore ) ++m_installedCount;
         advanceDownloadQueue();
     }
 }

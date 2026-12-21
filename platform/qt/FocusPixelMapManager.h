@@ -100,6 +100,7 @@ private:
     QList<bool> m_pendingCounted;
     int m_expectedCount = 0;
     int m_installedCount = 0;
+    unsigned long long m_mapsSavedBefore = 0;   // r11 (adversary d79713ec A5): the manager's map count at a download's start
 };
 
 #endif // FOCUSPIXELMAPMANAGER_H
