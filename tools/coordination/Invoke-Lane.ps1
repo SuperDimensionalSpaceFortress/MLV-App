@@ -3323,14 +3323,15 @@ if ($cfg.engine -eq 'claude') {
     # holds exactly the bytes written. r3 (adversary 2ac8d5f3 A1) + r4 (adversary 6927b3c9 A2): each write is the UTF-8 (no BOM) of the string the
     # runner already holds, the bytes Write-Utf8NoBom gave .err.txt / .out.txt, as the base wrote: the stderr / timeout fallback stays a byte copy of
     # .err.txt (the hub's no-verdict test), and the stdout answer is the stdout bytes codex sent, never the copy of .err.txt a dropped BOM made.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     # r4 (adversary 6927b3c9 A2): it holds the RAW stdout ($stdout, a leading U+FEFF kept), and rule R0 reads those bytes back as exactly
     # $codexAnswerEvidence (Get-CodexLaneAnswer drops one leading U+FEFF, R0 drops one leading EF BB BF), so the receipt and the publisher read one text.
-    if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
+    # r4 (adversary bc75d0de A1): timed out or not. The timeout arm below used to write $final, the stdout answer with its U+FEFF dropped, so stdout and
+    # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
+    if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
-    }
+    } elseif ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
     # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.

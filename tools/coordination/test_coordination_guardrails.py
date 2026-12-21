@@ -2875,7 +2875,8 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, t
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "harvest.ps1")], capture_output=True)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
-    for ln in out.stdout.decode("utf-8").splitlines():   # the case name is printed raw on a UTF-8 console (adversary d051528f A3)
+    # the case name is printed raw on a UTF-8 console (adversary d051528f A3); records end in LF / CRLF only, never at U+2028 / U+0085 (6927b3c9 A3)
+    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
         if "\t" in ln:
             k, v = ln.split("\t", 1)
             r = json.loads(v)
@@ -2997,10 +2998,33 @@ _PUB_OWN_LINE_JSON_BLOCK = re.compile(r"^ {0,3}`{3,}json[ \t\r]*\n(.*?)\r?\n {0,
 _PUB_GLUED_TAIL = re.compile(r"\}(`{3,}|~{3,})[ \t\r\n]*\Z")
 
 
+class _PubOwnLineDigitLimit(ValueError):
+    pass
+
+
+def _pub_own_line_int(s):
+    # publish_review_leg.py _json_int_own_line: an integer of more than 4300 digits (GLUED_BODY_MAX_DIGIT_RUN) is the typed refusal
+    if len(s.lstrip("-")) > 4300:
+        raise _PubOwnLineDigitLimit(s[:8])
+    return int(s)
+
+
 def _publisher_own_line_verdict(text):
     for body in reversed(_PUB_OWN_LINE_JSON_BLOCK.findall(re.sub(r"\r\n?", "\n", text))):
         try:
-            obj = json.loads(body)
+            obj = json.loads(body, parse_int=_pub_own_line_int)
+        except _PubOwnLineDigitLimit:
+            # adversary 6927b3c9 A5: as final_verdict_block, a block that would be read (an object with "verdict") refuses the read; an earlier block
+            # never stands in for it. A block no setting would read is skipped.
+            try:
+                whole = json.loads(body, parse_int=len)
+            except ValueError:
+                continue
+            except RecursionError:
+                return None
+            if isinstance(whole, dict) and "verdict" in whole:
+                return None
+            continue
         except ValueError:
             continue
         if isinstance(obj, dict) and "verdict" in obj:
@@ -3156,14 +3180,15 @@ def _k4_read_files(tmp_path, files):
         f"    . '{_psq(tmp_path / 'r0-block.ps1')}'\n"
         "    $o = Get-LaneFinalJsonObject -Answer $codexAnswerEvidence\n"
         "    $v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }\n"
-        "    [Console]::Out.WriteLine($f.Name.Replace('.last.txt', '') + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject @([string]$lastMessage, $v)))\n"
+        "    [Console]::Out.WriteLine($f.Name.Substring(0, $f.Name.Length - '.last.txt'.Length) + [char]9 +(ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject @([string]$lastMessage, $v)))\n"
         "}\n"
     )
     (tmp_path / "r0.ps1").write_text(script, encoding="utf-8")
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "r0.ps1")], capture_output=True)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
-    for ln in out.stdout.decode("utf-8").splitlines():   # the case name is printed raw on a UTF-8 console (adversary d051528f A3)
+    # the case name is printed raw on a UTF-8 console (adversary d051528f A3); records end in LF / CRLF only, never at U+2028 / U+0085 (6927b3c9 A3)
+    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
         if "\t" in ln:
             k, v = ln.split("\t", 1)
             got[k] = json.loads(v)
@@ -3178,6 +3203,14 @@ def test_harvest_and_r0_harnesses_return_a_row_for_a_non_ascii_case_name(tmp_pat
     got = _codex_harvest_files(tmp_path, {"Café": raw})
     assert got["Café"]["err"] is None and got["Café"]["after"] == raw, got
     assert _k4_read_files(tmp_path, {"Café": raw})["Café"] == ["ok", None]
+    # adversary 6927b3c9 A3 = bc75d0de A4: a case name holding U+2028 or U+0085 (legal in a Windows file name) was split by Python splitlines();
+    # 6927b3c9 A4 = bc75d0de A5: the R0 harness removed EVERY '.last.txt' from the file name, not only the suffix it added
+    names = {"a b": raw, "a\u0085b": raw, "a.last.txt.b": raw}
+    (tmp_path / "h2").mkdir()
+    got = _codex_harvest_files(tmp_path / "h2", names)
+    assert set(got) == set(names) and all(got[k]["err"] is None and got[k]["after"] == raw for k in names), sorted(got)
+    r0 = _k4_read_files(tmp_path / "h2", names)
+    assert r0 == {k: ["ok", None] for k in names}, r0
 
 
 def test_codex_stderr_fallback_output_file_is_a_byte_copy_of_the_err_transcript(tmp_path):
@@ -3250,6 +3283,53 @@ def test_codex_stdout_answer_output_file_holds_the_stdout_bytes_so_it_is_never_t
         if not ok:
             bad.append((k, s[:3], stderrs[k][:3], r["after"][:6]))
     assert not bad, bad[:4]
+
+
+def test_codex_timeout_output_file_keeps_the_channel_bytes_so_a_true_err_copy_stays_one(tmp_path):
+    # adversary bc75d0de A1 (introduced major), its literal input: timed out, NO last.txt, stdout and stderr BOTH = EF BB BF + 'diagnostic' + LF.
+    # .err.txt holds those 14 bytes. The selected stdout answer has its U+FEFF dropped (rule R0, d051528f A1), and the timeout arm wrote that
+    # TEXT (11 bytes), so the true err copy the base left (14 = 14) was no longer one. Exact oracle over generated timed-out and clean runs: when
+    # stdout is the selected answer the file is UTF-8 of the stdout string, else (no substantive key file) UTF-8 of stderr; R0 of the file is the
+    # receipt's text; and .last.txt is a byte copy of .err.txt exactly when the written channel's string equals stderr.
+    import random
+    lit = "﻿diagnostic\n"
+    files, stdouts, stderrs, timed = {"a1-lit": None}, {"a1-lit": lit}, {"a1-lit": lit}, {"a1-lit"}
+    rnd = random.Random(20261225)
+    for i in range(60):
+        k = "rnd-%03d" % i
+        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b"])
+        s = rnd.choice(["", "﻿", "﻿﻿", " "]) + rnd.choice(["diagnostic", "x" * 200, "codex: error\r\n"]) + rnd.choice(["", "\n"])
+        stdouts[k] = rnd.choice([s, "", " \n", "﻿"])
+        stderrs[k] = rnd.choice([s, s.lstrip("﻿"), "codex: working\n", ""])
+        if rnd.random() < 0.6:
+            timed.add(k)
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
+    r = got["a1-lit"]
+    assert r["err"] is None and r["after"] == lit.encode("utf-8"), (len(r["after"]), r["after"][:4])
+    assert r["receiptText"] == lit[1:] and r["pubText"] == lit[1:]
+    bad = []
+    for k in stdouts:
+        r = got[k]
+        so_selected = bool(re.sub(r"[\s​﻿]", "", stdouts[k]))
+        chan = stdouts[k] if so_selected else stderrs[k]
+        want = chan.encode("utf-8")
+        ok = (r["err"] is None and r["after"] == want and r["pubText"] == _r0_oracle(want)
+              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+              and (r["after"] == stderrs[k].encode("utf-8")) == (chan == stderrs[k]))
+        if not ok:
+            bad.append((k, k in timed, stdouts[k][:3], stderrs[k][:3], r["after"][:6]))
+    assert not bad, bad[:4]
+
+
+def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_like_the_publisher():
+    # adversary 6927b3c9 A5 = bc75d0de A6: the oracle skipped an own-line verdict block whose integer exceeds the 4300-digit limit (json.loads
+    # ValueError) and returned an EARLIER APPROVE, where publish_review_leg.py final_verdict_block refuses the read (None, hub ruling r9 (a)).
+    ap = "```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
+    cr = "```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 4301 + "}" + "\n```\n"
+    assert _publisher_own_line_verdict("x\n" + ap + cr) is None
+    # controls: a long integer in a block with no "verdict" is skipped as before; 4300 digits still parse
+    assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"n":' + "7" * 4301 + "}\n```\n") == "APPROVE"
+    assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 4300 + "}\n```\n") == "CHANGES_REQUESTED"
 
 
 def _r0_oracle(b):
@@ -4074,7 +4154,8 @@ def test_r3c_a4_an_array_typed_result_line_is_not_the_envelope_and_hides_no_refu
 def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last_message_has_no_substance():
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
+    # r4 (adversary bc75d0de A1): timed out or not, so the old `-not $timedOut -and` guard is gone and the fallback below is its elseif
+    needle = ("if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
               "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout")
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile and the receipt line is Get-LaneOutputDigest's.
