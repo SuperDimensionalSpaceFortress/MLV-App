@@ -1636,11 +1636,132 @@ TEST(GpuExportProof, R7MapStateFingerprintSeesAnInstallByAnotherProcess)
         rewritten.write("other map", 9);
     }
     const unsigned long long replaced = fpmMapStateFingerprint();
+    /* r9 fix iteration 1 (adversary 17fcbe38 A2): another map of the same size with the modification time put back */
+    const QDateTime replacedAt = QFileInfo(fixture).lastModified();
+    {
+        QFile sameSize(fixture);
+        ASSERT_TRUE(sameSize.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        sameSize.write("other map", 9);
+        sameSize.close();
+        ASSERT_TRUE(sameSize.open(QIODevice::ReadWrite));
+        sameSize.write("OTHER MAP", 9);
+        ASSERT_TRUE(sameSize.setFileTime(replacedAt, QFileDevice::FileModificationTime));
+    }
+    ASSERT_EQ(replacedAt.toMSecsSinceEpoch(), QFileInfo(fixture).lastModified().toMSecsSinceEpoch());
+    ASSERT_EQ(9, static_cast<int>(QFileInfo(fixture).size()));
+    const unsigned long long sameSizeSameTime = fpmMapStateFingerprint();
     ASSERT_TRUE(QFile::remove(fixture));
     const unsigned long long removed = fpmMapStateFingerprint();
     ASSERT_TRUE(installed != before);
     ASSERT_TRUE(replaced != installed);
+    ASSERT_TRUE(sameSizeSameTime != replaced);
     ASSERT_EQ(before, removed);
+}
+
+/* r9 fix iteration 1 (adversary 17fcbe38 A1): a receipt failure that comes after an earlier one (a later clip of the same
+ * run) under maps that changed in between ends the run at once, as a cancellation, like the first failure would. */
+TEST(GpuExportProof, R9ALaterReceiptFailureUnderChangedMapsEndsTheRun)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    std::atomic<unsigned long long> generation{ 7 };
+    m.setMapStateGeneration([&]() { return generation.load(); });
+    bool changedStatus = false;
+    QMetaObject::Connection status = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) {
+        if( s.contains(QStringLiteral("focus pixel maps changed")) ) changedStatus = true;
+    });
+    bool injected = false;
+    QMetaObject::Connection firstReceipt = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( injected || id != QLatin1String(BatchManager::kProofGpuId) || ev.value(QStringLiteral("event")).toString() != QStringLiteral("gpu") )
+                return;
+            injected = true;
+            ++generation;   /* the maps change after clip A's failing receipt and before clip B's */
+            QJsonObject b = ev;
+            b.insert(QStringLiteral("clip"), QStringLiteral("B"));
+            emit m.pool().jobEvent(QString::fromLatin1(BatchManager::kProofGpuId), b);
+        });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(firstReceipt);
+    QObject::disconnect(status);
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(changedStatus);
+    ASSERT_FALSE(m.gpuExportAllowed());   /* clip A failed under the start's maps: its revocation stands */
+}
+
+/* r9 fix iteration 1 (adversary 17fcbe38 A4): a setup failure after the maps changed is a cancellation: the previous
+ * proof is neither removed nor revoked. Control: the same failure under unchanged maps revokes it. */
+TEST(GpuExportProof, R9ASetupFailureUnderChangedMapsKeepsThePreviousProof)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    std::atomic<int> calls{ 0 };
+    std::atomic<bool> changeAfterStart{ false };
+    m.setMapStateGeneration([&]() -> unsigned long long { return ( calls++ > 0 && changeAfterStart.load() ) ? 8 : 7; });
+
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+    QFile proofFile(m.gpuProofPath());
+    ASSERT_TRUE(proofFile.open(QIODevice::ReadOnly));
+    const QByteArray passingProof = proofFile.readAll();
+    proofFile.close();
+
+    /* the scratch folder's name is a regular file: the setup fails */
+    {
+        QFile squat(QDir(scratchParent.path()).filePath(QStringLiteral(".mlvapp-gpu-proof")));
+        ASSERT_TRUE(squat.open(QIODevice::WriteOnly));
+        squat.write("x", 1);
+    }
+    bool changedStatus = false;
+    QMetaObject::Connection status = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) {
+        if( s.contains(QStringLiteral("focus pixel maps changed")) ) changedStatus = true;
+    });
+    calls = 0;
+    changeAfterStart = true;   /* every look after the start sees other maps */
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(changedStatus);
+    {
+        QFile kept(m.gpuProofPath());
+        ASSERT_TRUE(kept.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(kept.readAll() == passingProof);
+    }
+    ASSERT_FALSE(gpu_export_proof::isRevoked(m.gpuProofPath()));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    /* control: unchanged maps */
+    changedStatus = false;
+    changeAfterStart = false;
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(status);
+    ASSERT_FALSE(changedStatus);
+    ASSERT_FALSE(m.gpuExportAllowed());
 }
 
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)

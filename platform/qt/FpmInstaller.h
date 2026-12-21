@@ -17,6 +17,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QFile>
 #include <atomic>
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r7 (adversary c918ce8b A3): the installed focus pixel map state changes with every
@@ -45,6 +46,11 @@ inline unsigned long long fpmMapStateFingerprint()
         hash.addData( map.fileName().toUtf8() );
         hash.addData( QByteArray::number( map.size() ) );
         hash.addData( QByteArray::number( map.lastModified().toMSecsSinceEpoch() ) );
+        // r9 fix iteration 1 (adversary 17fcbe38 A2): and its bytes, so another map of the same size written with the
+        // old modification time is seen too (a map that cannot be read hashes as unreadable, which is a change too)
+        QFile bytes( map.absoluteFilePath() );
+        if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( &bytes );
+        else hash.addData( QByteArrayLiteral( "unreadable" ) );
     }
     const QByteArray digest = hash.result();
     unsigned long long value = 0;

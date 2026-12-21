@@ -1274,7 +1274,9 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
         const bool hadReceiptError = !m_proofRun.proof.comparisonError.isEmpty();
         if( id == QLatin1String( kProofCpuId ) ) m_proofRun.proof.addCpuEvent( event );
         else m_proofRun.proof.addGpuEvent( event );
-        if( !hadReceiptError && !m_proofRun.proof.comparisonError.isEmpty()
+        /* r9 fix iteration 1 (adversary 17fcbe38 A1): every event of a run that holds a receipt failure looks at the maps,
+         * not only the event that brought the first failure (a later clip's receipt, after the maps changed) */
+        if( !m_proofRun.proof.comparisonError.isEmpty()
          && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
         {
             if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */
@@ -1286,6 +1288,10 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
                 cancelGpuVerification();
                 return;
             }
+        }
+        if( !hadReceiptError && !m_proofRun.proof.comparisonError.isEmpty()
+         && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
+        {
             /* A non-cancelled worker receipt recorded a definitive failure (e.g. skipped frames or
              * contradictory telemetry): persist revocation immediately so a late cancel or exit
              * cannot leave an older passing proof intact. */
@@ -1860,6 +1866,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         bool cancelled = false;
         bool claimed = false;
         bool hasProbedIdentity = false;
+        bool mapsChanged = false;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
         GpuExportIdentity identity;
         QString error;
         QString base;
@@ -1886,8 +1893,18 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     std::function<void()> setupDoneHook = m_setupDoneHookForTest;
     const QString proofPath = gpuProofPath();
 
-    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, proofPath, cancelFlag, setupDoneHook]() {
+    const std::function<unsigned long long()> mapState = m_mapStateGeneration;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
+    const unsigned long long startMapState = m_proofMapStateGeneration;
+
+    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, proofPath, cancelFlag, setupDoneHook, mapState, startMapState]() {
         auto persistSetupRevocation = [&]( const QString &errMsg ) {
+            /* r9 fix iteration 1 (adversary 17fcbe38 A4): a setup that fails after the maps changed is a cancellation:
+             * the previous proof is neither removed nor revoked */
+            if( mapState && mapState() != startMapState )
+            {
+                res->mapsChanged = true;
+                return;
+            }
             /* Persist failure revocation on the worker BEFORE cleanup/exit so closing the window
              * mid-cleanup can never let a previous passing proof survive restart. */
             if( QFileInfo::exists( proofPath ) && !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) )
@@ -2146,6 +2163,13 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
             m_identityKnown = true;
         }
 
+        if( !res->ok && !res->cancelled && res->mapsChanged )   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
+        {
+            m_proofRun.cleanupRefused = res->cleanupRefused;
+            emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
+            finalizeProofCleanupDone();
+            return;
+        }
         if( !res->ok && !res->cancelled )
         {
             /* Confirmed setup failure strictly beats a late cancellation arriving while setup exited. */
@@ -2290,6 +2314,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             bool cleaned = false;
             bool claimed = false;
             bool hasProbedIdentity = false;
+            bool mapsChanged = false;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
             QString base;
             QString root;
             bool createdScratchParent = false;
@@ -2312,9 +2337,17 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         res->createdScratchParent = createdParent;
         res->runDirPin = std::move( m_proofRun.runDirPin );
 
+        const std::function<unsigned long long()> mapState = m_mapStateGeneration;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
+        const unsigned long long startMapState = m_proofMapStateGeneration;
         QThread *thread = QThread::create(
-            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, proofPath, createdParent, cancelFlag]() {
+            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, proofPath, createdParent, cancelFlag, mapState, startMapState]() {
             auto cleanAndFail = [&]( const QString &errMsg, bool wasCancelled ) {
+                /* r9 fix iteration 1 (adversary 17fcbe38 A4): a failure found after the maps changed is a cancellation */
+                if( !wasCancelled && mapState && mapState() != startMapState )
+                {
+                    res->mapsChanged = true;
+                    wasCancelled = true;
+                }
                 if( !wasCancelled )
                 {
                     /* Confirmed failure strictly beats any late cancel: persist revocation BEFORE cleanup! */
@@ -2407,7 +2440,8 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             }
             if( res->cancelled || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
             {
-                emit gpuProofStatus( tr( "GPU verification cancelled" ) );
+                emit gpuProofStatus( res->mapsChanged ? tr( "GPU verification cancelled: the focus pixel maps changed while it ran" )
+                                                      : tr( "GPU verification cancelled" ) );   /* r9 fix iteration 1 (17fcbe38 A4) */
                 finishProof( false );
                 return;
             }
