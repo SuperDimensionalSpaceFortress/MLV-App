@@ -289,6 +289,14 @@ if ($env:BAD_TICKS) {
     $badTick = switch ($env:BAD_TICKS) { 'empty' { '' } 'false' { $false } 'digits0' { '0' } 'zero' { [long]0 } 'text' { [string][System.Diagnostics.Stopwatch]::GetTimestamp() } }
     $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue $badTick -Force
 }
+if ($env:ARRAY_FIELD) {
+    # r4b (pass 6 A1's input): a one-element array where a whole number belongs; the anchor it would give is 10 s older than the stored instant
+    $oldTick = [long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long](10 * [System.Diagnostics.Stopwatch]::Frequency)
+    $tickValue = $oldTick
+    if ($env:ARRAY_FIELD -eq 'ticks') { $tickValue = [object[]]@($oldTick) }
+    $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue $tickValue -Force
+    if ($env:ARRAY_FIELD -eq 'freq') { $marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([object[]]@([long][System.Diagnostics.Stopwatch]::Frequency)) -Force }
+}
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -386,6 +394,17 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
                 r = self.run_adopt("3", "0", "1", BAD_TICKS=bad)
                 self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
                 self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a malformed anchor ({bad}) killed the adopted child before its stored deadline: {r}")
+                self.assertLess(r["killedAtSec"], 4.2, r)
+
+    def test_r4b_pass6_a1_a_one_element_array_is_no_anchor(self) -> None:
+        # r4b pass 6 A1's input, scaled: monoFrequency (or startMonoTicks) is a one-element array, the anchor 10 s older than the stored instant,
+        # 3 s budget. It is no anchor: the wait is the base's, toward the stored instant (killed at ~3 s). b4a95da1 took the frequency from an
+        # if-expression, which unrolled [freq] to the whole number, accepted the 10 s old anchor and killed the child at once.
+        for field in ("freq", "ticks"):
+            with self.subTest(field=field):
+                r = self.run_adopt("3", "0", "1", ARRAY_FIELD=field)
+                self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+                self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a one-element array {field} was taken as an anchor: {r}")
                 self.assertLess(r["killedAtSec"], 4.2, r)
 
     # ---------------------------------------------------------------- r4b pass 5 A3: a status budget spent before the first wait
@@ -835,6 +854,50 @@ class StaticGuardTests(unittest.TestCase):
         t = t[:t.index("timed out after ${effectiveTimeoutSec}s")]
         self.assertIn("if ($exitSeen) {", t)
         self.assertNotIn("HasExited", t)
+
+    def test_r4b_pass6_a2_a3_no_wait_ends_past_its_bound_or_starts_after_it(self) -> None:
+        # r4b pass 6 A2, A3: the three budget waits (status probe, adopted child, job monitor) read what is left right before the wait, start
+        # none once it is spent, and convert it to whole milliseconds rounded DOWN (b4a95da1 rounded up, or to nearest, with a 1 ms floor, so
+        # 1.2 ms left waited 2 ms and a spent budget still slept 1 ms).
+        hs = self.function("Invoke-HeavySlotStatus").replace("\r\n", "\n")
+        self.assertIn("$statusWaitMs = [int][Math]::Min(5000.0, [Math]::Floor($statusLeftTicks * 1000.0 / [double]$statusFreq))", hs)
+        ad = self.function("Invoke-AdoptStartedJob").replace("\r\n", "\n")
+        self.assertRegex(ad, r"\$adoptLeftTicks = \$adoptDeadlineTicks - \(& \$\{function:Get-AgentMonotonicTicks\}\)\n\s*if \(\$adoptLeftTicks -le 0\) \{ break \}\n"
+                             r"\s*\$adoptSleepMs = \[int\]\[Math\]::Min\(\[double\]\$waitSliceMs, \[Math\]::Floor\(\$adoptLeftTicks \* 1000\.0 / \[double\]\$adoptFreq\)\)")
+        self.assertIn("if ($adoptSleepMs -gt 0) { Start-Sleep -Milliseconds $adoptSleepMs }", ad)
+        self.assertNotIn("$adoptFreqValue = if (", ad)
+        qj = self.function("Invoke-QueuedJob").replace("\r\n", "\n")
+        self.assertRegex(qj, r"\$remainingTicks = \$deadlineTicks - \(& \$\{function:Get-AgentMonotonicTicks\}\)\n\s*if \(\$remainingTicks -le 0\) \{ continue \}\n"
+                             r"\s*\$remainingMs = \[int\]\[Math\]::Min\(\[double\]\$waitSliceMs, \[Math\]::Floor\(\$remainingTicks \* 1000\.0 / \[double\]\$jobFreq\)\)\n"
+                             r"\s*if \(\$remainingMs -gt 0\) \{ \$remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs \$remainingMs \}")
+        for body in (hs, ad, qj):
+            self.assertNotRegex(body, r"Max\(1, \[(?:int\]\[)?Math\]::Min\([^\n]*(?:Ticks|statusLeft|adoptLeft)")
+
+    def test_r4b_pass6_the_wait_conversion_rounds_down_against_an_exact_oracle(self) -> None:
+        # The conversion the three waits use, [int][Math]::Min(cap, [Math]::Floor(left * 1000.0 / freq)), checked against Fraction for left ticks
+        # around every whole-millisecond edge (and the 5 s cap) at four frequencies: never above the exact milliseconds left, never more than
+        # one below them, and zero when under 1 ms is left (pass 6 A2's 12000 ticks at 10 MHz is 1 ms, not 2).
+        cases = []
+        for f in (10_000_000, 3_579_545, 1_000_000_000, 1000):
+            for ms in (0, 1, 2, 30, 4999, 5000, 5001):
+                edge = ms * f // 1000
+                for off in (-1, 0, 1):
+                    left = edge + off
+                    if left > 0:
+                        cases.append((left, f))
+        cases.append((12000, 10_000_000))
+        body = "\n".join(f"[Console]::Out.WriteLine(([int][Math]::Min(5000.0, [Math]::Floor([long]{l} * 1000.0 / [double][long]{f}))))" for l, f in cases)
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", body], capture_output=True, text=True, timeout=60)
+        got = [int(x) for x in p.stdout.split()]
+        self.assertEqual(len(got), len(cases), p.stderr)
+        for (left, f), ms in zip(cases, got):
+            exact = Fraction(left * 1000, f)
+            with self.subTest(left=left, f=f):
+                self.assertLessEqual(ms, min(Fraction(5000), exact))
+                self.assertGreater(ms, min(Fraction(5000), exact) - 1)
+                if exact < 1:
+                    self.assertEqual(ms, 0)
+        self.assertEqual(got[-1], 1)
 
     def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
         for name in CLOCK_NAMES:

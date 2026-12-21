@@ -1636,7 +1636,9 @@ function Invoke-AdoptStartedJob {
         # r4b (adversary pass 5 A4): an anchor is a whole number as the launching agent wrote it (a [long], which the marker's JSON reads back as
         # one) and a positive tick: a string, a boolean, an empty value or a zero tick is no anchor, so the wait is the base's (b66b13b4 cast ''
         # and $false to tick zero, read the deadline as long passed and killed a healthy child at once). The frequency is held to the same rule.
-        $adoptFreqValue = if ($null -ne $adoptAnchorFreq) { $adoptAnchorFreq.Value } else { $null }
+        # r4b (pass 6 A1): assigned, never taken from an if-expression's output, which unrolls a one-element array into the whole number it holds.
+        $adoptFreqValue = $null
+        if ($null -ne $adoptAnchorFreq) { $adoptFreqValue = $adoptAnchorFreq.Value }
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
             if ($null -eq $anchorProp) { continue }
@@ -1661,10 +1663,13 @@ function Invoke-AdoptStartedJob {
             Write-AgentHeartbeat -Activity "adopt job=$jobId"
             $adoptSleepMs = $waitSliceMs
             if ($null -ne $adoptDeadlineTicks) {
-                # wake at the bound, not a whole slice past it
-                $adoptSleepMs = [int][Math]::Max(1, [Math]::Min([double]$waitSliceMs, [Math]::Ceiling(($adoptDeadlineTicks - (& ${function:Get-AgentMonotonicTicks})) * 1000.0 / [double]$adoptFreq)))
+                # wake at the bound, not a whole slice past it. r4b (pass 6 A2, A3): never past it either (whole milliseconds rounded DOWN), and a
+                # budget the look and the heartbeat already spent starts no sleep at all (b4a95da1 slept at least 1 ms after the bound).
+                $adoptLeftTicks = $adoptDeadlineTicks - (& ${function:Get-AgentMonotonicTicks})
+                if ($adoptLeftTicks -le 0) { break }
+                $adoptSleepMs = [int][Math]::Min([double]$waitSliceMs, [Math]::Floor($adoptLeftTicks * 1000.0 / [double]$adoptFreq))
             }
-            Start-Sleep -Milliseconds $adoptSleepMs
+            if ($adoptSleepMs -gt 0) { Start-Sleep -Milliseconds $adoptSleepMs }
         }
         $finalMatch = Test-ProcessIdentityMatch -ProcessId ([int]$Marker.childPid) -ExpectedStartUtc ([string]$Marker.childStartUtc) -ExpectedStartEpochMs $Marker.childStartEpochMs -ExpectedImagePath $Marker.childImagePath
         if ($finalMatch.matches) {
@@ -2410,7 +2415,8 @@ function Invoke-HeavySlotStatus {
                 try { $p.Kill($true) } catch { }
                 return @{ ok = $false; lines = @(); error = "status timed out after 30 s" }
             }
-            $statusWaitMs = [int][Math]::Max(1, [Math]::Min(5000.0, [Math]::Ceiling($statusLeftTicks * 1000.0 / [double]$statusFreq)))
+            # r4b (pass 6 A2): whole milliseconds rounded DOWN, so no wait ends past the bound; under 1 ms left is a zero-length look.
+            $statusWaitMs = [int][Math]::Min(5000.0, [Math]::Floor($statusLeftTicks * 1000.0 / [double]$statusFreq))
             if ($p.WaitForExit($statusWaitMs)) { break }
             Write-AgentHeartbeat -Activity $HeartbeatActivity
         }
@@ -5038,8 +5044,13 @@ function Invoke-QueuedJob {
             $leaseStop = Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease
             if ($null -ne $leaseStop) { break }
             Write-AgentHeartbeat -Activity "job=$jobId"
-            $remainingMs = [Math]::Max(1, [int][Math]::Min($waitSliceMs, ($deadlineTicks - (& ${function:Get-AgentMonotonicTicks})) * 1000.0 / [double]$jobFreq))
-            $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
+            # r4b (pass 6 A2, A3 siblings): what is left is read before the wait; a budget the slice's work already spent starts no wait (the
+            # loop top decides), and the wait is whole milliseconds rounded DOWN, so it never ends past the bound (b4a95da1 rounded to nearest
+            # and waited at least 1 ms). Under 1 ms left is a zero-length look.
+            $remainingTicks = $deadlineTicks - (& ${function:Get-AgentMonotonicTicks})
+            if ($remainingTicks -le 0) { continue }
+            $remainingMs = [int][Math]::Min([double]$waitSliceMs, [Math]::Floor($remainingTicks * 1000.0 / [double]$jobFreq))
+            if ($remainingMs -gt 0) { $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs }   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
             # r4b (adversary pass 5 A2): the slice wait's own answer is kept. An exit the wait saw is timed by a clock read made straight after
             # it, with nothing between (b66b13b4 dropped the answer and looked again at the loop top, so a HasExited look and the loop's work ran
             # before the timing read, and an exit inside the budget could read as a timeout). The read still decides: a late exit stays late.
