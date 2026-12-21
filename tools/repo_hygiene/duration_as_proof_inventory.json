@@ -4655,12 +4655,62 @@
     },
     {
       "path": "platform/qt/FpmInstaller.h",
-      "anchor": "if ( s . held && waitMs > 0 && waited . nsecsElapsed ( ) > deadlineNs )",
+      "anchor": "if ( s . held && waitMs > 0 && elapsedNs ( ) > deadlineNs )",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3): a map state lock taken after its positive deadline passed is let go and is not held (fail closed); a lock-wait bound, never a proof that a stage ran.",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3): a map state lock taken after its positive deadline passed is let go and is not held (fail closed); a lock-wait bound, never a proof that a stage ran. r14 (adversary 475c6a5b A4): the elapsed time is read through elapsedNs (a real timer, or the test clock in tests).",
       "lines": [
-        117
+        151
+      ]
+    },
+    {
+      "path": "platform/qt/FpmInstaller.h",
+      "anchor": "const bool spentAtAttempt = deadlineSpent || ( waitMs > 0 && attemptLeftNs <= 0 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A4): the map state lock deadline read again at the cross-process attempt; a spent one makes no attempt (the lock is then not held, which fails closed); a lock-wait bound, never a proof that a stage ran.",
+      "lines": [
+        145
+      ]
+    },
+    {
+      "path": "tests/console/test_focus_pixel_map_async.cpp",
+      "anchor": "ASSERT_TRUE ( installer . contains ( QStringLiteral ( \"const bool spentAtAttempt = deadlineSpent || ( waitMs > 0 && attemptLeftNs <= 0 );\" ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14: a source-text pin (FpmDialogWiring.R11ALockIsHeldOnlyWhenTaken) that the lock's attempt reads its deadline again; the comparison is inside a string literal, never a duration test.",
+      "lines": [
+        2092
+      ]
+    },
+    {
+      "path": "tests/console/test_focus_pixel_map_async.cpp",
+      "anchor": "ASSERT_EQ ( 0 , static_cast < int > ( installer . count ( QStringLiteral ( \"s.file->tryLock( static_cast<int>( fileWaitMs ) )\" ) ) ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14: a source-text pin that the stale-budget lock attempt is gone (counts a string, compares a count with 0); never a duration test.",
+      "lines": [
+        2093
+      ]
+    },
+    {
+      "path": "tests/console/test_gpu_export_proof.cpp",
+      "anchor": "|| ( attempts == 1 && waitedNs >= 0 && givenMs >= 0",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (r12 R11B-LOAD-FLAKE): the R11B sweep checks that its seam recorded a value (-1 is the unset sentinel) before it checks the budget split exactly; a sentinel check, never a proof that a stage ran.",
+      "lines": [
+        2479
+      ]
+    },
+    {
+      "path": "tests/console/test_gpu_export_proof.cpp",
+      "anchor": "const bool attempted = givenMs >= 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A4): the R14A sweep's attempt seam reports -1 when no attempt is made, so givenMs >= 0 reads whether an attempt was made; a sentinel check on a test clock, never a proof that a stage ran.",
+      "lines": [
+        2699
       ]
     }
   ]
