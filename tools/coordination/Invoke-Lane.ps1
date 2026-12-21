@@ -3766,10 +3766,9 @@ $p.CreateNoWindow=$true
 $p.RedirectStandardInput=$true; $p.RedirectStandardOutput=$true; $p.RedirectStandardError=$true
 $p.StandardOutputEncoding=[Text.UTF8Encoding]::new($false); $p.StandardErrorEncoding=[Text.UTF8Encoding]::new($false)
 $child=[Diagnostics.Process]::Start($p);
-$ob=[IO.MemoryStream]::new(); $eb=[IO.MemoryStream]::new(); $os=$child.StandardOutput.BaseStream; $es=$child.StandardError.BaseStream
-$capMax=16777216
-$ot=[Threading.Tasks.Task]::Run([Action]{ $b=[byte[]]::new(65536); try{ while(($n=$os.Read($b,0,$b.Length)) -gt 0){ if($ob.Length -lt $capMax){ $ob.Write($b,0,[Math]::Min($n,$capMax-[int]$ob.Length)) } } }catch{} })
-$et=[Threading.Tasks.Task]::Run([Action]{ $b=[byte[]]::new(65536); try{ while(($n=$es.Read($b,0,$b.Length)) -gt 0){ if($eb.Length -lt $capMax){ $eb.Write($b,0,[Math]::Min($n,$capMax-[int]$eb.Length)) } } }catch{} })
+Add-Type -TypeDefinition 'using System; using System.IO; using System.Threading; using System.Threading.Tasks; public sealed class MlvHostCapStream : MemoryStream { private readonly int _m; public MlvHostCapStream(int m){_m=m;} public override void Write(byte[] b,int o,int c){if(c<=0)return;int r=_m-(int)Math.Min((long)_m,Length);if(r<=0)return;base.Write(b,o,Math.Min(c,r));} public override void WriteByte(byte v){if(Length<_m)base.WriteByte(v);} public override Task WriteAsync(byte[] b,int o,int c,CancellationToken t){Write(b,o,c);return Task.CompletedTask;} public override ValueTask WriteAsync(ReadOnlyMemory<byte> b,CancellationToken t=default){if(b.Length>0){int r=_m-(int)Math.Min((long)_m,Length);if(r>0)base.Write(b.Slice(0,Math.Min(b.Length,r)).Span);}return default;} }'
+$ob=[MlvHostCapStream]::new(16777216); $eb=[MlvHostCapStream]::new(16777216); $os=$child.StandardOutput.BaseStream; $es=$child.StandardError.BaseStream
+$ot=$os.CopyToAsync($ob); $et=$es.CopyToAsync($eb)
 $control=[ordered]@{schema='mlv-lane-child/v1';pid=$child.Id;createdUtc=$child.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress
 $tmp=[string]$launch.controlPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
 [IO.File]::WriteAllText($tmp,$control,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,[string]$launch.controlPath)
