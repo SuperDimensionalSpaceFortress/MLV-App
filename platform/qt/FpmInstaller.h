@@ -226,10 +226,25 @@ inline unsigned long long fpmMapStateFingerprint()
         QFile sequence( fpmInstallSequencePath() );
         hash.addData( QByteArrayLiteral( "sequence:" ) );
         if( sequence.open( QIODevice::ReadOnly ) ) hash.addData( sequence.readAll() );
+        // r13 (adversary 1e3caeb0 A6): a sequence that exists but cannot be read hides every install: a change at every look
+        else if( QFileInfo::exists( fpmInstallSequencePath() ) )
+            hash.addData( QByteArray( "unreadable-sequence:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
     }
+    // r13 (adversary 1e3caeb0 A6): the listing also asks for the running executable, which sits in this folder, so a
+    // listing without it is one that failed (a folder that permits traversal, known files and the lock but denies
+    // listing comes back empty): no map in it is observable, so the look is a change at every look, never a snapshot
+    const QString executable = QFileInfo( QCoreApplication::applicationFilePath() ).fileName();
     QFileInfoList maps = QDir( QCoreApplication::applicationDirPath() )
-        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ), QDir::Files | QDir::Hidden, QDir::Name );
+        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ) << executable, QDir::Files | QDir::Hidden, QDir::Name );
     if( void ( *listing )( QFileInfoList * ) = fpmMapListingForTest().load() ) listing( &maps );
+    bool listed = false;
+    for( int i = maps.size() - 1; i >= 0; --i )
+    {
+        if( maps[i].fileName().compare( executable, Qt::CaseInsensitive ) != 0 ) continue;
+        if( !executable.endsWith( QStringLiteral( ".fpm" ), Qt::CaseInsensitive ) ) maps.removeAt( i );
+        listed = true;
+    }
+    if( !listed ) hash.addData( QByteArray( "unlisted:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
     for( const QFileInfo &map : maps )
     {
         hash.addData( map.fileName().toUtf8() );
