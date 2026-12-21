@@ -1491,7 +1491,8 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     ASSERT_TRUE(compareHeld < manager.indexOf(QStringLiteral("compareProof();"), compareHeld));
     ASSERT_EQ(1, static_cast<int>(manager.count(QStringLiteral("if( verifyProofHeld( false ) ) return;"))));
     const QString verifyStart = fpmFunctionBody(manager, QStringLiteral("bool BatchManager::verifyGpuExport("));
-    ASSERT_TRUE(verifyStart.indexOf(QStringLiteral("m_proofMapStateGeneration = m_mapStateGeneration ? m_mapStateGeneration() : 0;"))
+    // r11 (adversary d79713ec A4): the start's map state is the one its look took under the lock
+    ASSERT_TRUE(verifyStart.indexOf(QStringLiteral("m_proofMapStateGeneration = lookedMapState;"))
                 > verifyStart.indexOf(QStringLiteral("m_proofRun.settingUp = true;")));
 }
 
