@@ -320,7 +320,17 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 return null;
             }
-            return System.Threading.Volatile.Read(ref result);
+            // PR 1098 r4 (adversary 0f93efd6 A6): the timeout CAS failed because the worker committed after the floored
+            // Join timer fired. The deadline is still authoritative: a caller that reads that commit at or past the
+            // deadline returns a typed timeout and disposes the result, exactly as the completed-Join path below does.
+            T committed = System.Threading.Volatile.Read(ref result);
+            if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineTicks) {
+                timedOut = true;
+                var lateCommit = committed as IDisposable;
+                if (lateCommit != null) { try { lateCommit.Dispose(); } catch {} }
+                return null;
+            }
+            return committed;
         }
         // adversary 0c125ea4 A2: the deadline is authoritative after a completed Join too. A worker that
         // finished (result, null or exception) past the deadline is a timeout: its result is disposed and

@@ -81,7 +81,22 @@ public static class BoundedIoProbe {
         }
         return RealCancel(h);
     }
+    // PR 1098 r4 (adversary 0f93efd6 A6): "resume-at-<offsetUs>-lead-<leadUs>". The worker commits <leadUs> before the
+    // deadline (lead < 0: at once); the caller's floored Join timer fired before that commit, and the caller resumes
+    // only at DeadlineTicks + offsetUs, after the worker committed and closed its handle. ResumeTicks is when it resumed.
+    public static long ResumeTicks;
+    public static long ResumeOffsetUs() {
+        int at = Mode.IndexOf("-lead-");
+        return long.Parse(Mode.Substring("resume-at-".Length, at - "resume-at-".Length));
+    }
+    public static long LeadUs() { return long.Parse(Mode.Substring(Mode.IndexOf("-lead-") + "-lead-".Length)); }
     public static bool CallerWait(bool finished) {
+        if (Mode.StartsWith("resume-at-")) {
+            WorkerClosed.Wait(5000);
+            SpinPast(DeadlineTicks + ResumeOffsetUs() * System.Diagnostics.Stopwatch.Frequency / 1000000L);
+            ResumeTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            return false;
+        }
         if (!finished) {
             CallerTimedOut.Set();
             // Hold the caller after its wait timed out until the worker has closed its handle.
@@ -108,7 +123,7 @@ public static class BoundedIoDriver {
         }
     }
     static string RunCases(string mode, int iterations, int budgetMs, bool seam) {
-        int timedOutCount = 0, nonNull = 0, errors = 0, unclosed = 0, disposed = 0, wrongResult = 0;
+        int timedOutCount = 0, nonNull = 0, errors = 0, unclosed = 0, disposed = 0, wrongResult = 0, resumedEarly = 0, lateResult = 0;
         double maxOverMs = double.MinValue, minOverMs = double.MaxValue;
         BoundedIoProbe.Violations = 0; BoundedIoProbe.Cancels = 0; BoundedIoProbe.LiveCancels = 0; BoundedIoProbe.WorkCalls = 0;
         BoundedIoProbe.IoStarted = 0; BoundedIoProbe.IoCancelled = 0; BoundedIoProbe.IoStuck = 0; BoundedIoProbe.CallerCancels = 0;
@@ -120,6 +135,7 @@ public static class BoundedIoDriver {
             BoundedIoProbe.ReleaseWork = new System.Threading.ManualResetEventSlim(false);
             long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)budgetMs * System.Diagnostics.Stopwatch.Frequency / 1000L;
             BoundedIoProbe.DeadlineTicks = deadline;
+            BoundedIoProbe.ResumeTicks = 0;
             var res = new ProbeRes();
             bool to = false;
             ProbeRes ret = null;
@@ -158,6 +174,14 @@ public static class BoundedIoDriver {
                             return res;
                         }
                         default:
+                            if (mode.StartsWith("resume-at-")) {
+                                long lead = BoundedIoProbe.LeadUs();
+                                if (lead >= 0) {
+                                    long until = deadline - lead * System.Diagnostics.Stopwatch.Frequency / 1000000L;
+                                    while (System.Diagnostics.Stopwatch.GetTimestamp() < until) System.Threading.Thread.SpinWait(64);
+                                }
+                                return res;
+                            }
                             if (mode.StartsWith("open-after-cancel-")) {
                                 int k = int.Parse(mode.Substring("open-after-cancel-".Length));
                                 BoundedIoProbe.CallerTimedOut.Wait(5000);
@@ -185,6 +209,11 @@ public static class BoundedIoDriver {
             if (!BoundedIoProbe.WorkerClosed.Wait(5000)) unclosed++;
             if (res.Disposed) disposed++;
             if (ret != null && res.Disposed) wrongResult++;
+            // A caller that resumed at or past the deadline must report a typed timeout, never a result.
+            if (BoundedIoProbe.ResumeTicks != 0) {
+                if (BoundedIoProbe.ResumeTicks < deadline) resumedEarly++;
+                else if (ret != null || !to) lateResult++;
+            }
         }
         return "{\"mode\":\"" + mode + "\",\"budgetMs\":" + budgetMs + ",\"iterations\":" + iterations
             + ",\"violations\":" + BoundedIoProbe.Violations + ",\"cancels\":" + BoundedIoProbe.Cancels
@@ -193,6 +222,7 @@ public static class BoundedIoDriver {
             + ",\"errors\":" + errors + ",\"unclosed\":" + unclosed + ",\"disposed\":" + disposed
             + ",\"ioStarted\":" + BoundedIoProbe.IoStarted + ",\"ioCancelled\":" + BoundedIoProbe.IoCancelled
             + ",\"ioStuck\":" + BoundedIoProbe.IoStuck + ",\"seam\":" + (seam ? 1 : 0) + ",\"callerCancels\":" + BoundedIoProbe.CallerCancels
+            + ",\"resumedEarly\":" + resumedEarly + ",\"lateResult\":" + lateResult
             + ",\"maxOverMs\":" + (timedOutCount > 0 ? maxOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture)
             + ",\"minOverMs\":" + (timedOutCount > 0 ? minOverMs : 0).ToString("F3", System.Globalization.CultureInfo.InvariantCulture) + "}";
     }
@@ -390,6 +420,39 @@ class ProfilePlatform(unittest.TestCase):
                 self.assertEqual(r["ioCancelled"], it, r)
                 self.assertEqual((r["violations"], r["unclosed"]), (0, 0), r)
                 self.assertEqual(r["liveCancels"], r["cancels"], r)
+
+    @unittest.skipUnless(os.name == "nt", "kernel32 thread handles")
+    def test_bounded_io_a_commit_the_caller_reads_past_the_deadline_is_a_typed_timeout(self):
+        """TIMING-BOUND sweep (adversary 0f93efd6 A6, RED on ce20c071): the caller's floored Join timer fires, the worker
+        commits before the deadline, and the caller resumes at deadline + offset. Swept over budget x resume offset (both
+        sides of the deadline) x the worker's commit lead (at once, or 300 us before the deadline). A caller that resumed at
+        or past the deadline reports timedOut and no result, and the committed result is disposed; one that resumed before
+        it may still return the result (non-vacuity: some do)."""
+        build = (ROOT / "tools/build-release.ps1").read_text()
+        it = 8
+        offsets_us = (-20000, -2000, -200, 0, 200, 2000, 20000)
+        cases = [(f"resume-at-{off}-lead-{lead}", it, budget)
+                 for budget in (5, 21, 50) for off in offsets_us for lead in (-1, 300)]
+        rows = run_bounded_io_probe(build, cases, timeout=480)
+        self.assertEqual(len(rows), len(cases))
+        early_results = 0
+        late_work = 0
+        for (mode, n, budget), r in zip(cases, rows):
+            off = int(mode[len("resume-at-"):mode.index("-lead-")])
+            with self.subTest(mode=mode, budget=budget):
+                self.assertEqual((r["mode"], r["violations"], r["unclosed"], r["wrongResult"], r["errors"]),
+                                 (mode, 0, 0, 0, 0), r)
+                self.assertEqual(r["timedOut"] + r["nonNull"], n, r)
+                self.assertEqual(r["lateResult"], 0, f"a result read at or past the deadline was not a typed timeout: {r}")
+                self.assertLessEqual(r["nonNull"], r["resumedEarly"], r)
+                if off >= 0:
+                    self.assertEqual((r["nonNull"], r["timedOut"]), (0, n), r)
+                    self.assertEqual(r["disposed"], r["workCalls"], f"a late committed result was leaked: {r}")
+                    late_work += r["workCalls"]
+                else:
+                    early_results += r["nonNull"]
+        self.assertGreater(early_results, 0, "no caller that resumed before the deadline got its result (vacuous sweep)")
+        self.assertGreater(late_work, 0, "no worker reached its work on a late-resume point (vacuous sweep)")
 
     @unittest.skipUnless(os.name == "nt", "Windows lock helper")
     def test_a_live_session_with_an_older_lock_helper_loaded_runs_this_revisions_helper(self):
