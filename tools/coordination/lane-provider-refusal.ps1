@@ -321,8 +321,11 @@ function Write-LaneAnswerFile {
         [IO.File]::WriteAllBytes($Path, $bytes)
     } catch {
         $script:LaneAnswerFileWriteError = "answer-file-write-failed: $($_.Exception.Message)"
-        if (-not [IO.File]::Exists($Path)) { return , ([byte[]]@()) }
+        # r5b (adversary 52b50670 A2): "gone" is decided by the reread's own error, never by [IO.File]::Exists, which also answers $false for a file
+        # that is present but cannot be inspected (the receipt then claimed an empty file). Only FileNotFound / DirectoryNotFound mean no file.
         try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch {
+            $base = $_.Exception.GetBaseException()
+            if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException]) { return , ([byte[]]@()) }
             $script:LaneAnswerFileBytesUnknown = $true
             $script:LaneAnswerFileWriteError = "$($script:LaneAnswerFileWriteError) | answer-file-unreadable: $($_.Exception.Message)"
             return $null
@@ -355,7 +358,9 @@ function Get-LaneAnswerSubstanceLength {
     param([AllowEmptyString()][AllowNull()][string]$Answer, [int]$Cap = 2147483647)
     if ([string]::IsNullOrEmpty($Answer)) { return 0 }
     if ($Cap -lt 1) { $Cap = 1 }
-    $rest = [regex]::Replace($Answer, '[\s\p{Cf}\p{Cc}�]', '')
+    # r5b (adversary 52b50670 A5): U+FFFD is spliced in as [char]0xFFFD, so this BOM-less source stays ASCII (a Windows-1252 read of a literal
+    # U+FFFD gave three other characters and left U+FFFD counted)
+    $rest = [regex]::Replace($Answer, ('[\s\p{Cf}\p{Cc}' + [char]0xFFFD + ']'), '')
     if ($rest.Length -eq 0) { return 0 }
     if (-not [regex]::IsMatch($rest, '[\uD800-\uDFFF]')) { return [Math]::Min($rest.Length, $Cap) }
     $n = 0

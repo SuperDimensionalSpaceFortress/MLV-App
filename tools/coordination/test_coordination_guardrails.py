@@ -3442,16 +3442,19 @@ def test_codex_key_file_of_only_replacement_and_control_characters_is_answer_les
         if rnd.random() < 0.35:
             parts.insert(rnd.randint(0, len(parts)), rnd.choice(real))
         files["rnd-%03d" % i] = (b"\xef\xbb\xbf" if rnd.random() < 0.3 else b"") + b"".join(parts)
+    # r5b (adversary 52b50670 A4): a UTF-16 BOM-led file blank under its own BOM (U+2028) is answer-less, so the oracle honours the BOM rule too
+    files["a4-bom-blank"] = b"\xff\xfe\x28\x20"
     stderrs = {k: "codex: working\n" for k in files}
     timed = {k for i, k in enumerate(files) if i % 2}
     got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out=timed)
     assert got["a4-lit"]["after"] == stderrs["a4-lit"].encode("utf-8") and got["a4-ctl"]["after"] == files["a4-ctl"]
+    assert got["a4-bom-blank"]["after"] == stderrs["a4-bom-blank"].encode("utf-8")
     bad = []
     for k, b in files.items():
-        r, text = got[k], _r0_oracle(b)
-        sub = _key_answer_has_substance(text)
+        r, text, bt = got[k], _r0_oracle(b), _bom_text(b)
+        sub = _key_answer_has_substance(text) and (bt is None or _key_answer_has_substance(bt))
         want, want_text = (b, text) if sub else (stderrs[k].encode("utf-8"), stderrs[k])
-        ok = (r["err"] is None and r["fileAnswer"] == sub and r["after"] == want and r["receiptText"] == want_text
+        ok = (r["err"] is None and r["fileAnswer"] == _key_answer_has_substance(text) and r["after"] == want and r["receiptText"] == want_text
               and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
         if not ok:
             bad.append((k, sub, b[:8], r["after"][:6]))
@@ -3574,6 +3577,45 @@ def test_codex_key_file_write_back_failure_with_an_unreadable_file_leaves_no_dig
     bad = [k for k in files if not (got[k]["err"] is None and got[k]["failure"] is None
                                     and got[k]["sha"] == hashlib.sha256(got[k]["after"]).hexdigest().upper() and got[k]["n"] == len(got[k]["after"]))]
     assert not bad, bad[:4]
+
+
+def test_write_back_failure_decides_a_gone_key_file_by_the_reread_error_never_by_file_exists(tmp_path):
+    # adversary 52b50670 A2 (introduced major): exit 0, .last.txt EF BF BD, stdout 'saved' LF; after harvest the lane loses access to the file,
+    # which is still present. [IO.File]::Exists answers $false for a file it cannot inspect, so the failed write-back returned an empty array
+    # before trying the reread, and the receipt claimed a zero-byte file. "Gone" is now decided only by the reread's own FileNotFound /
+    # DirectoryNotFound error; any other reread error makes the bytes UNKNOWN (null digest).
+    body = REFUSAL_HELPER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    fn = re.search(r"(?ms)^function Write-LaneAnswerFile\b.*?^\}", body).group(0)
+    fn = "\n".join(ln for ln in fn.split("\n") if not ln.lstrip().startswith("#"))
+    assert "[IO.File]::Exists" not in fn and "Test-Path" not in fn, "an existence probe answers 'gone' for a present file it cannot inspect"
+    locked, free = tmp_path / "locked.last.txt", tmp_path / "free.last.txt"
+    locked.write_bytes(b"\xef\xbf\xbd")
+    free.write_bytes(b"\xef\xbf\xbd")
+    gone = tmp_path / "no-such-dir" / "k.last.txt"
+    cmd = (
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        "function Rec($b) { [ordered]@{ isNull = ($null -eq $b); n = $(if ($null -eq $b) { -1 } else { $b.Length }); unknown = [bool]$script:LaneAnswerFileBytesUnknown; err = [string]$script:LaneAnswerFileWriteError } }; "
+        f"$h = [IO.File]::Open('{_psq(locked)}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
+        f"try {{ $a = Rec (Write-LaneAnswerFile -Path '{_psq(locked)}' -Text 'saved') }} finally {{ $h.Dispose() }}; "
+        f"$g = Rec (Write-LaneAnswerFile -Path '{_psq(gone)}' -Text 'saved'); "
+        f"$f = Rec (Write-LaneAnswerFile -Path '{_psq(free)}' -Text 'saved'); "
+        "[ordered]@{ locked = $a; gone = $g; free = $f } | ConvertTo-Json -Compress -Depth 4"
+    )
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r["locked"]["isNull"] and r["locked"]["unknown"] and "answer-file-unreadable" in r["locked"]["err"], r["locked"]
+    assert locked.read_bytes() == b"\xef\xbf\xbd"
+    assert not r["gone"]["isNull"] and r["gone"]["n"] == 0 and not r["gone"]["unknown"] and "answer-file-write-failed" in r["gone"]["err"], r["gone"]
+    assert free.read_bytes() == b"saved" and r["free"]["n"] == 5 and not r["free"]["unknown"] and r["free"]["err"] == "", r["free"]
+
+
+def test_lane_provider_refusal_helper_source_is_ascii():
+    # adversary 52b50670 A5: the BOM-less helper carried a literal U+FFFD in the substance regex; a Windows-1252 read of the source (Windows
+    # PowerShell 5.1) turns it into U+00EF U+00BF U+00BD and leaves U+FFFD counted as substance. The source stays ASCII.
+    raw = REFUSAL_HELPER.read_bytes()
+    bad = [i for i, b in enumerate(raw) if b > 127]
+    assert not bad, (len(bad), raw[max(0, bad[0] - 40):bad[0] + 8] if bad else b"")
 
 
 def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_like_the_publisher():
@@ -4303,7 +4345,7 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     needle = ("} elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
     assert "        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final\n    }" in body[body.index(needle):]
-    assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
+    assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256")
 
 
 def test_r5_adv_a1_contract_strings_compare_ordinally_so_an_ignorable_character_never_matches(tmp_path):
@@ -4425,7 +4467,7 @@ def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile and the receipt line is Get-LaneOutputDigest's.
     # r4 (adversary 6927b3c9 A2): it writes the raw stdout, whose R0 read is the selected answer (test_..._never_taken_for_an_err_copy).
-    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
+    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256")
 
 
 def test_invoke_lane_assigns_the_codex_answer_evidence_exactly_once():
