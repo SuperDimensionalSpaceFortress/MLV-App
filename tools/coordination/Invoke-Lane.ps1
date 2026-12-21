@@ -920,30 +920,36 @@ public static class MlvLedgerIo {
         rowWritten = false;
         ioCompleted = true;
         if (timeoutMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
-        bool written = false;
-        int gate = 0; // 0 = pre-write, 1 = entered fs.Write, 2 = timed out before fs.Write
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int openGate = 0; // 0 = opening, 1 = handed off to caller, 2 = caller timed out
         object handleLock = new object();
         IntPtr workerHandle = IntPtr.Zero;
+        FileStream openedStream = null;
         using (var cts = new CancellationTokenSource(timeoutMs)) {
             var token = cts.Token;
-            var task = Task.Run(() => {
+            var openTask = Task.Run(() => {
                 IntPtr hDup = IntPtr.Zero;
                 if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), out hDup, 0, false, 2)) {
                     lock (handleLock) { workerHandle = hDup; }
                 }
+                FileStream fs = null;
                 try {
                     token.ThrowIfCancellationRequested();
                     var dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     token.ThrowIfCancellationRequested();
-                    using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) {
-                        if (Interlocked.CompareExchange(ref gate, 1, 0) != 0) {
-                            throw new OperationCanceledException(token);
-                        }
-                        fs.Write(bytes, 0, bytes.Length);
-                        Volatile.Write(ref written, true);
-                        fs.Flush(true);
+                    fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 4096, true);
+                    if (Interlocked.CompareExchange(ref openGate, 1, 0) != 0) {
+                        fs.Dispose();
+                        fs = null;
+                        throw new OperationCanceledException(token);
                     }
+                    var handoff = fs;
+                    fs = null;
+                    return handoff;
+                } catch {
+                    if (fs != null) fs.Dispose();
+                    throw;
                 } finally {
                     lock (handleLock) {
                         if (workerHandle != IntPtr.Zero) { CloseHandle(workerHandle); workerHandle = IntPtr.Zero; }
@@ -951,20 +957,46 @@ public static class MlvLedgerIo {
                 }
             });
             try {
-                if (!task.Wait(timeoutMs)) {
+                if (!openTask.Wait(timeoutMs)) {
                     cts.Cancel();
-                    if (Interlocked.CompareExchange(ref gate, 2, 0) != 0) {
+                    if (Interlocked.CompareExchange(ref openGate, 2, 0) != 0) {
+                        // Worker won the race to hand off; if it completed, dispose the stream safely.
+                        if (openTask.IsCompleted && openTask.Status == TaskStatus.RanToCompletion && openTask.Result != null) {
+                            openTask.Result.Dispose();
+                        }
+                    } else {
                         lock (handleLock) {
                             if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
                         }
                     }
-                    ioCompleted = task.IsCompleted;
+                    ioCompleted = openTask.IsCompleted;
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
                 }
-                task.GetAwaiter().GetResult();
+                openedStream = openTask.GetAwaiter().GetResult();
+                int remWriteMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
+                if (remWriteMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                cts.CancelAfter(remWriteMs);
+                var writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
+                if (!writeTask.Wait(remWriteMs)) {
+                    cts.Cancel();
+                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                }
+                writeTask.GetAwaiter().GetResult();
+                rowWritten = true;
+                int remFlushMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
+                if (remFlushMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                cts.CancelAfter(remFlushMs);
+                var flushTask = openedStream.FlushAsync(token);
+                if (!flushTask.Wait(remFlushMs)) {
+                    cts.Cancel();
+                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                }
+                flushTask.GetAwaiter().GetResult();
+            } catch (OperationCanceledException) {
+                throw new TimeoutException("dispatch-ledger-budget-exhausted");
             } finally {
-                ioCompleted = task.IsCompleted;
-                rowWritten = Volatile.Read(ref written);
+                if (openedStream != null) openedStream.Dispose();
+                ioCompleted = openTask.IsCompleted;
             }
         }
     }
