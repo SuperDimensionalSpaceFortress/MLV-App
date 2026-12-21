@@ -2085,8 +2085,12 @@ TEST(FpmDialogWiring, R11ALockIsHeldOnlyWhenTaken)
     // r11 fix iteration 1 (adversary c551d834 A2, A3): a standard timed mutex (no Qt 5.14 QRecursiveMutex), and the
     // other processes' hold waits only for what is left of the one deadline
     ASSERT_TRUE(installer.contains(QStringLiteral("m_owns = s.mutex.try_lock_for( std::chrono::milliseconds( waitMs ) );")));
-    // r12 (adversary 0616f786 A3): ... and a positive deadline already spent makes no attempt
-    ASSERT_TRUE(installer.contains(QStringLiteral("s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );")));
+    // r12 (adversary 0616f786 A3): ... and a positive deadline already spent makes no attempt. r14 (adversary 475c6a5b A4):
+    // spent as read again at the attempt itself, which is given only what is left then (behavior swept by
+    // GpuExportProof.R14AOneDeadlineIsReadAgainAtTheAttempt)
+    ASSERT_TRUE(installer.contains(QStringLiteral("s.held = !spentAtAttempt && s.file->tryLock( static_cast<int>( attemptWaitMs ) );")));
+    ASSERT_TRUE(installer.contains(QStringLiteral("const bool spentAtAttempt = deadlineSpent || ( waitMs > 0 && attemptLeftNs <= 0 );")));
+    ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("s.file->tryLock( static_cast<int>( fileWaitMs ) )"))));
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("QRecursiveMutex"))));
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("s.mutex.lock();"))));
 }
