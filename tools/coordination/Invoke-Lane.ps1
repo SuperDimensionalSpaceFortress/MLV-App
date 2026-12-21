@@ -916,7 +916,12 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
         }
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        try {
+            if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+                throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+            }
+            $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
+        } finally { $stream.Dispose() }
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
@@ -3440,6 +3445,10 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
     $agyPreOrderValid = $true
     $agyPreDuplicateKey = $false
     $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
+    $agyPreInitModel = $null
+    $agyPreStatus = ''
+    $agyPreReason = ''
+    $agyPreReasonInvalid = $false
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmedLine = $line.Trim()
         if (-not $trimmedLine) { continue }
@@ -3448,26 +3457,42 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
             $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine, $agyJsonOpts)
             $rRoot = $rDoc.RootElement
             if (Test-JsonHasDuplicateKeys $rRoot) { $agyPreDuplicateKey = $true }
-            $evProp = $null; $resProp = $null; $respProp = $null
+            $evProp = $null; $initPreEl = $null; $mPreEl = $null; $resProp = $null; $respProp = $null; $stPreEl = $null; $rsPreEl = $null
             if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
                 $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
                 $preEv = $evProp.GetString()
                 if ([string]::Equals($preEv, 'init', [System.StringComparison]::Ordinal)) {
                     if ($agyPreResultSeen -or $agyPreInitSeen) { $agyPreOrderValid = $false }
                     $agyPreInitSeen = $true
+                    if ($rRoot.TryGetProperty('init', [ref]$initPreEl) -and $initPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
+                        $initPreEl.TryGetProperty('model', [ref]$mPreEl) -and $mPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                        $agyPreInitModel = $mPreEl.GetString()
+                    }
                 } elseif ([string]::Equals($preEv, 'result', [System.StringComparison]::Ordinal)) {
                     if (-not $agyPreInitSeen -or $agyPreResultSeen) { $agyPreOrderValid = $false }
                     $agyPreResultSeen = $true
                     if ($agyPreOrderValid -and -not $agyPreDuplicateKey -and
-                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                        $resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                        $agyRefusalAnswer = $respProp.GetString()
+                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+                        if ($resProp.TryGetProperty('status', [ref]$stPreEl) -and $stPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $agyPreStatus = $stPreEl.GetString() }
+                        if ($resProp.TryGetProperty('finished_reason', [ref]$rsPreEl)) {
+                            if ($rsPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $agyPreReason = $rsPreEl.GetString() }
+                            elseif ($rsPreEl.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) { $agyPreReasonInvalid = $true }
+                        }
+                        if ($resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
+                            $agyRefusalAnswer = $respProp.GetString()
+                        }
                     }
                 }
             }
         } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
     }
-    if ($agyPreDuplicateKey -or -not ($agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen)) { $agyRefusalAnswer = '' }
+    $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyPreReason
+    $agyPreCleanResult = (-not $agyPreDuplicateKey -and $agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen -and
+                          $null -ne $agyPreInitModel -and [string]::Equals($agyPreInitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
+                          [string]::Equals($agyPreStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                          -not $agyPreReasonInvalid -and
+                          -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
+    if (-not $agyPreCleanResult) { $agyRefusalAnswer = '' }
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
@@ -3569,7 +3594,7 @@ if ($cfg.engine -eq 'claude') {
     $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
     foreach ($line in ($stdout -split "`r?`n")) {
         $trimmed = $line.Trim()
-        if (-not $trimmed -or -not $trimmed.StartsWith('{')) { continue }
+        if (-not $trimmed) { continue }
         $doc = $null
         try {
             $doc = [System.Text.Json.JsonDocument]::Parse($trimmed, $agyJsonOpts)
