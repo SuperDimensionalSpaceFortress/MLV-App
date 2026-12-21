@@ -899,10 +899,137 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
 if (-not ('MlvLedgerIo' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+
+public sealed class MlvAgyParseResult {
+    public bool TimedOut;
+    public string InitModel;
+    public string Status = "";
+    public string Reason = "";
+    public string Response = "";
+    public bool InitSeen;
+    public bool ResultSeen;
+    public bool OrderValid = true;
+    public bool DuplicateKey;
+    public bool ReasonInvalid;
+    public long? NumTurns;
+    public long? CacheReadTokens;
+    public long? OutputTokens;
+}
+
+public static class MlvAgyParser {
+    private static bool HasDuplicateKeys(JsonElement root, CancellationToken token) {
+        var stack = new Stack<JsonElement>();
+        stack.Push(root);
+        while (stack.Count > 0) {
+            token.ThrowIfCancellationRequested();
+            var cur = stack.Pop();
+            if (cur.ValueKind == JsonValueKind.Object) {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var prop in cur.EnumerateObject()) {
+                    token.ThrowIfCancellationRequested();
+                    if (!seen.Add(prop.Name)) return true;
+                    if (prop.Value.ValueKind == JsonValueKind.Object || prop.Value.ValueKind == JsonValueKind.Array) {
+                        stack.Push(prop.Value);
+                    }
+                }
+            } else if (cur.ValueKind == JsonValueKind.Array) {
+                foreach (var item in cur.EnumerateArray()) {
+                    token.ThrowIfCancellationRequested();
+                    if (item.ValueKind == JsonValueKind.Object || item.ValueKind == JsonValueKind.Array) {
+                        stack.Push(item);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static MlvAgyParseResult ParseStdoutBounded(string stdout, int timeoutMs) {
+        var res = new MlvAgyParseResult();
+        if (string.IsNullOrWhiteSpace(stdout)) return res;
+        if (timeoutMs <= 0) { res.TimedOut = true; return res; }
+        using (var cts = new CancellationTokenSource(timeoutMs)) {
+            var token = cts.Token;
+            var task = Task.Run(() => {
+                var opts = new JsonDocumentOptions { MaxDepth = 4096 };
+                foreach (var line in Regex.Split(stdout, "\r?\n")) {
+                    token.ThrowIfCancellationRequested();
+                    var trimmed = line.Trim();
+                    if (trimmed.Length == 0) continue;
+                    try {
+                        using (var doc = JsonDocument.Parse(trimmed, opts)) {
+                            var root = doc.RootElement;
+                            if (HasDuplicateKeys(root, token)) res.DuplicateKey = true;
+                            JsonElement evProp;
+                            if (root.ValueKind == JsonValueKind.Object &&
+                                root.TryGetProperty("event", out evProp) &&
+                                evProp.ValueKind == JsonValueKind.String) {
+                                var evVal = evProp.GetString();
+                                if (string.Equals(evVal, "init", StringComparison.Ordinal)) {
+                                    if (res.ResultSeen || res.InitSeen) res.OrderValid = false;
+                                    res.InitSeen = true;
+                                    JsonElement initEl, mEl;
+                                    if (root.TryGetProperty("init", out initEl) && initEl.ValueKind == JsonValueKind.Object &&
+                                        initEl.TryGetProperty("model", out mEl) && mEl.ValueKind == JsonValueKind.String) {
+                                        res.InitModel = mEl.GetString();
+                                    }
+                                } else if (string.Equals(evVal, "result", StringComparison.Ordinal)) {
+                                    if (!res.InitSeen || res.ResultSeen) res.OrderValid = false;
+                                    res.ResultSeen = true;
+                                    JsonElement resEl;
+                                    if (root.TryGetProperty("result", out resEl) && resEl.ValueKind == JsonValueKind.Object) {
+                                        JsonElement p;
+                                        if (resEl.TryGetProperty("status", out p) && p.ValueKind == JsonValueKind.String) res.Status = p.GetString() ?? "";
+                                        if (resEl.TryGetProperty("finished_reason", out p)) {
+                                            if (p.ValueKind == JsonValueKind.String) res.Reason = p.GetString() ?? "";
+                                            else if (p.ValueKind != JsonValueKind.Null) res.ReasonInvalid = true;
+                                        }
+                                        if (resEl.TryGetProperty("response", out p) && p.ValueKind == JsonValueKind.String) res.Response = p.GetString() ?? "";
+                                        int nVal;
+                                        if (resEl.TryGetProperty("num_turns", out p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt32(out nVal) && nVal >= 0) {
+                                            res.NumTurns = nVal;
+                                        }
+                                        JsonElement uEl;
+                                        if (resEl.TryGetProperty("usage", out uEl) && uEl.ValueKind == JsonValueKind.Object) {
+                                            long tVal;
+                                            if (uEl.TryGetProperty("cache_read_tokens", out p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt64(out tVal) && tVal >= 0) {
+                                                res.CacheReadTokens = tVal;
+                                            }
+                                            if (uEl.TryGetProperty("output_tokens", out p) && p.ValueKind == JsonValueKind.Number && p.TryGetInt64(out tVal) && tVal >= 0) {
+                                                res.OutputTokens = tVal;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (OperationCanceledException) {
+                        throw;
+                    } catch {
+                    }
+                }
+            });
+            try {
+                if (!task.Wait(timeoutMs)) {
+                    cts.Cancel();
+                    res.TimedOut = true;
+                    return res;
+                }
+                task.GetAwaiter().GetResult();
+            } catch (OperationCanceledException) {
+                res.TimedOut = true;
+            }
+        }
+        return res;
+    }
+}
 
 public sealed class MlvLedgerAppendResult {
     public bool RowWritten;
@@ -3566,96 +3693,32 @@ if ($cfg.engine -eq 'codex') {
     $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
-function Test-JsonHasDuplicateKeys([System.Text.Json.JsonElement]$Element) {
-    $stack = [System.Collections.Generic.Stack[System.Text.Json.JsonElement]]::new()
-    $stack.Push($Element)
-    $objKind = [System.Text.Json.JsonValueKind]::Object
-    $arrKind = [System.Text.Json.JsonValueKind]::Array
-    while ($stack.Count -gt 0) {
-        $cur = $stack.Pop()
-        if ($cur.ValueKind -eq $objKind) {
-            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-            foreach ($prop in $cur.EnumerateObject()) {
-                if (-not $seen.Add($prop.Name)) { return $true }
-                if ($prop.Value.ValueKind -eq $objKind -or $prop.Value.ValueKind -eq $arrKind) {
-                    $stack.Push($prop.Value)
-                }
-            }
-        } elseif ($cur.ValueKind -eq $arrKind) {
-            foreach ($item in $cur.EnumerateArray()) {
-                if ($item.ValueKind -eq $objKind -or $item.ValueKind -eq $arrKind) {
-                    $stack.Push($item)
-                }
-            }
-        }
-    }
-    return $false
-}
+$agyParsed = $null
 $agyRefusalAnswer = ''
-if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not [string]::IsNullOrWhiteSpace($stdout)) {
-    $agyPreInitSeen = $false
-    $agyPreResultSeen = $false
-    $agyPreOrderValid = $true
-    $agyPreDuplicateKey = $false
-    $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
-    $agyPreInitModel = $null
-    $agyPreStatus = ''
-    $agyPreReason = ''
-    $agyPreReasonInvalid = $false
-    foreach ($line in ($stdout -split "`r?`n")) {
-        if ($timedOut) { break }
-        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
-            $timedOut = $true; $exitCode = -1; break
-        }
-        $trimmedLine = $line.Trim()
-        if (-not $trimmedLine) { continue }
-        $rDoc = $null
-        try {
-            $rDoc = [System.Text.Json.JsonDocument]::Parse($trimmedLine, $agyJsonOpts)
-            $rRoot = $rDoc.RootElement
-            if (Test-JsonHasDuplicateKeys $rRoot) { $agyPreDuplicateKey = $true }
-            $evProp = $null; $initPreEl = $null; $mPreEl = $null; $resProp = $null; $respProp = $null; $stPreEl = $null; $rsPreEl = $null
-            if ($rRoot.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                $rRoot.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                $preEv = $evProp.GetString()
-                if ([string]::Equals($preEv, 'init', [System.StringComparison]::Ordinal)) {
-                    if ($agyPreResultSeen -or $agyPreInitSeen) { $agyPreOrderValid = $false }
-                    $agyPreInitSeen = $true
-                    if ($rRoot.TryGetProperty('init', [ref]$initPreEl) -and $initPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::Object -and
-                        $initPreEl.TryGetProperty('model', [ref]$mPreEl) -and $mPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                        $agyPreInitModel = $mPreEl.GetString()
-                    }
-                } elseif ([string]::Equals($preEv, 'result', [System.StringComparison]::Ordinal)) {
-                    if (-not $agyPreInitSeen -or $agyPreResultSeen) { $agyPreOrderValid = $false }
-                    $agyPreResultSeen = $true
-                    if ($agyPreOrderValid -and -not $agyPreDuplicateKey -and
-                        $rRoot.TryGetProperty('result', [ref]$resProp) -and $resProp.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
-                        if ($resProp.TryGetProperty('status', [ref]$stPreEl) -and $stPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $agyPreStatus = $stPreEl.GetString() }
-                        if ($resProp.TryGetProperty('finished_reason', [ref]$rsPreEl)) {
-                            if ($rsPreEl.ValueKind -eq [System.Text.Json.JsonValueKind]::String) { $agyPreReason = $rsPreEl.GetString() }
-                            elseif ($rsPreEl.ValueKind -ne [System.Text.Json.JsonValueKind]::Null) { $agyPreReasonInvalid = $true }
-                        }
-                        if ($resProp.TryGetProperty('response', [ref]$respProp) -and $respProp.ValueKind -eq [System.Text.Json.JsonValueKind]::String) {
-                            $agyRefusalAnswer = $respProp.GetString()
-                        }
-                    }
-                }
-            }
-        } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
-    }
-    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+if ($cfg.engine -eq 'agy' -and -not $timedOut) {
+    $remParseMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc)))
+    if ($remParseMs -le 0) {
         $timedOut = $true; $exitCode = -1
+    } else {
+        $agyParsed = [MlvAgyParser]::ParseStdoutBounded($stdout, $remParseMs)
+        if ($agyParsed.TimedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1
+        } else {
+            $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyParsed.Reason
+            $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
+                                  $null -ne $agyParsed.InitModel -and [string]::Equals($agyParsed.InitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
+                                  [string]::Equals($agyParsed.Status, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                                  -not $agyParsed.ReasonInvalid -and
+                                  -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
+            if ($agyPreCleanResult) { $agyRefusalAnswer = [string]$agyParsed.Response }
+        }
     }
-    $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyPreReason
-    $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyPreDuplicateKey -and $agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen -and
-                          $null -ne $agyPreInitModel -and [string]::Equals($agyPreInitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
-                          [string]::Equals($agyPreStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
-                          -not $agyPreReasonInvalid -and
-                          -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
-    if (-not $agyPreCleanResult) { $agyRefusalAnswer = '' }
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null
+}
 # K4-ANSWER-END
 
 $final = ''
@@ -3738,79 +3801,19 @@ if ($cfg.engine -eq 'claude') {
     if (-not $final) { $final = $stdout }
     Write-Utf8NoBom $lastPath $final
 } elseif ($cfg.engine -eq 'agy') {
-    $agyInitModel = $null
-    $agyStatus = ''
-    $agyReason = ''
-    $agyResponse = ''
-    $agyInitSeen = $false
-    $agyResultSeen = $false
-    $agyOrderValid = $true
-    $agyDuplicateKey = $false
-    $agyReasonInvalid = $false
-    $strKind = [System.Text.Json.JsonValueKind]::String
-    $objKind = [System.Text.Json.JsonValueKind]::Object
-    $numKind = [System.Text.Json.JsonValueKind]::Number
-    $nullKind = [System.Text.Json.JsonValueKind]::Null
-    $agyJsonOpts = [System.Text.Json.JsonDocumentOptions]@{ MaxDepth = 4096 }
-    if (-not $timedOut) {
-        foreach ($line in ($stdout -split "`r?`n")) {
-            if ($timedOut) { break }
-            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
-                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; break
-            }
-            $trimmed = $line.Trim()
-        if (-not $trimmed) { continue }
-        $doc = $null
-        try {
-            $doc = [System.Text.Json.JsonDocument]::Parse($trimmed, $agyJsonOpts)
-            $root = $doc.RootElement
-            if (Test-JsonHasDuplicateKeys $root) { $agyDuplicateKey = $true }
-            $evProp = [System.Text.Json.JsonElement]::new()
-            if ($root.ValueKind -eq $objKind -and $root.TryGetProperty('event', [ref]$evProp) -and $evProp.ValueKind -eq $strKind) {
-                $evVal = $evProp.GetString()
-                if ([string]::Equals($evVal, 'init', [System.StringComparison]::Ordinal)) {
-                    if ($agyResultSeen -or $agyInitSeen) { $agyOrderValid = $false }
-                    $agyInitSeen = $true
-                    $initEl = [System.Text.Json.JsonElement]::new()
-                    $mEl = [System.Text.Json.JsonElement]::new()
-                    if ($root.TryGetProperty('init', [ref]$initEl) -and $initEl.ValueKind -eq $objKind) {
-                        if ($initEl.TryGetProperty('model', [ref]$mEl) -and $mEl.ValueKind -eq $strKind) {
-                            $agyInitModel = $mEl.GetString()
-                        }
-                    }
-                } elseif ([string]::Equals($evVal, 'result', [System.StringComparison]::Ordinal)) {
-                    if (-not $agyInitSeen -or $agyResultSeen) { $agyOrderValid = $false }
-                    $agyResultSeen = $true
-                    $resEl = [System.Text.Json.JsonElement]::new()
-                    if ($root.TryGetProperty('result', [ref]$resEl) -and $resEl.ValueKind -eq $objKind) {
-                        $p = [System.Text.Json.JsonElement]::new()
-                        if ($resEl.TryGetProperty('status', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyStatus = $p.GetString() }
-                        if ($resEl.TryGetProperty('finished_reason', [ref]$p)) {
-                            if ($p.ValueKind -eq $strKind) { $agyReason = $p.GetString() }
-                            elseif ($p.ValueKind -ne $nullKind) { $agyReasonInvalid = $true }
-                        }
-                        if ($resEl.TryGetProperty('response', [ref]$p) -and $p.ValueKind -eq $strKind) { $agyResponse = $p.GetString() }
-                        $nVal = [int]0
-                        if ($resEl.TryGetProperty('num_turns', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                            try { if ($p.TryGetInt32([ref]$nVal) -and $nVal -ge 0) { $numTurns = $nVal } } catch { }
-                        }
-                        $uEl = [System.Text.Json.JsonElement]::new()
-                        if ($resEl.TryGetProperty('usage', [ref]$uEl) -and $uEl.ValueKind -eq $objKind) {
-                            $tVal = [int64]0
-                            if ($uEl.TryGetProperty('cache_read_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                                try { if ($p.TryGetInt64([ref]$tVal) -and $tVal -ge 0) { $cacheReadTokens = $tVal } } catch { }
-                            }
-                            if ($uEl.TryGetProperty('output_tokens', [ref]$p) -and $p.ValueKind -eq $numKind) {
-                                try { if ($p.TryGetInt64([ref]$tVal) -and $tVal -ge 0) { $outputTokens = $tVal } } catch { }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch { } finally {
-            if ($null -ne $doc) { $doc.Dispose() }
-        }
-        }
+    $agyInitModel = if ($null -ne $agyParsed) { $agyParsed.InitModel } else { $null }
+    $agyStatus = if ($null -ne $agyParsed) { [string]$agyParsed.Status } else { '' }
+    $agyReason = if ($null -ne $agyParsed) { [string]$agyParsed.Reason } else { '' }
+    $agyResponse = if ($null -ne $agyParsed) { [string]$agyParsed.Response } else { '' }
+    $agyInitSeen = if ($null -ne $agyParsed) { [bool]$agyParsed.InitSeen } else { $false }
+    $agyResultSeen = if ($null -ne $agyParsed) { [bool]$agyParsed.ResultSeen } else { $false }
+    $agyOrderValid = if ($null -ne $agyParsed) { [bool]$agyParsed.OrderValid } else { $true }
+    $agyDuplicateKey = if ($null -ne $agyParsed) { [bool]$agyParsed.DuplicateKey } else { $false }
+    $agyReasonInvalid = if ($null -ne $agyParsed) { [bool]$agyParsed.ReasonInvalid } else { $false }
+    if ($null -ne $agyParsed) {
+        if ($null -ne $agyParsed.NumTurns) { $numTurns = [int]$agyParsed.NumTurns }
+        if ($null -ne $agyParsed.CacheReadTokens) { $cacheReadTokens = [int64]$agyParsed.CacheReadTokens }
+        if ($null -ne $agyParsed.OutputTokens) { $outputTokens = [int64]$agyParsed.OutputTokens }
     }
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null
