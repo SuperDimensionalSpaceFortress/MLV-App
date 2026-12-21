@@ -1192,6 +1192,7 @@ function Get-DvSmokeSummaryFields {
     $sessionUnreadable = $false
     $isolated = $false
     $conformLine = $null
+    $conformMentionText = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
         # PLAYBACK-PREP-CONFLATED-MOVE-FR1B-AB-1 r4 (r3 adversary A2 and advisory A3 on #726): every line is read as its record body, so a build path in a Qt
         # location suffix never selects the session or a line, and never adds a summary or conform field.
@@ -1214,12 +1215,18 @@ function Get-DvSmokeSummaryFields {
         # r12 (pass 13 A2): case-insensitive reads are culture-invariant ($script:DvCi), never -match or (?i)
         $wordCount = { param([string]$x, [string]$w) [regex]::Matches($x, '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count }
         $located = { param([string]$x) -not $x.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) }
-        foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.measured_session(?!' + $script:DvNameChar + ')'), $script:DvCi)) { $token = $(if ((& $located $line) -and (& $wordCount $line 'id') -eq 1 -and (& $wordCount $line 'session') -eq 0 -and $line -cmatch ($rs + 'playback_smoke\.measured_session id=(?<s>\S*)')) { $Matches['s'] } else { '' }); break } }
-        if ($null -eq $token) { foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.summary(?!' + $script:DvNameChar + ')'), $script:DvCi)) { $token = $(if ((& $located $line) -and (& $wordCount $line 'session') -eq 1 -and $line -cmatch ($rs + 'playback_smoke\.summary session=(?<s>\S*)')) { $Matches['s'] } else { '' }); break } } }
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A2 and its siblings :1217, :1218): the identity words are counted on the RAW line minus only a tail that is one
+        # readable Qt location (Get-DvRecordMentionText), never on the cut body alone: a second `id=4` / `session=4` after an unquoted ` (` in a value was dropped with no sentinel.
+        # The raw lines are index for index with the bodies (both split by $script:DvLogLineBreak)
+        $rawLines = $LogText -split $script:DvLogLineBreak
+        $mention = { param([int]$i) Get-DvRecordMentionText -Line $rawLines[$i] }
+        for ($li = 0; $li -lt $lines.Count; $li++) { $line = $lines[$li]; if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.measured_session(?!' + $script:DvNameChar + ')'), $script:DvCi)) { $mt = & $mention $li; $token = $(if ((& $located $line) -and (& $wordCount $mt 'id') -eq 1 -and (& $wordCount $mt 'session') -eq 0 -and $line -cmatch ($rs + 'playback_smoke\.measured_session id=(?<s>\S*)')) { $Matches['s'] } else { '' }); break } }
+        if ($null -eq $token) { for ($li = 0; $li -lt $lines.Count; $li++) { $line = $lines[$li]; if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.summary(?!' + $script:DvNameChar + ')'), $script:DvCi)) { $mt = & $mention $li; $token = $(if ((& $located $line) -and (& $wordCount $mt 'session') -eq 1 -and $line -cmatch ($rs + 'playback_smoke\.summary session=(?<s>\S*)')) { $Matches['s'] } else { '' }); break } } }
         if ($null -ne $token) { if ($token -cmatch '^[0-9]+$') { $session = $token } else { $sessionUnreadable = $true } }
         if ($null -ne $session) {
             $summaryLine = $null
-            foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.summary session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $summaryLine = $line } }
+            $summaryIndex = -1
+            for ($li = 0; $li -lt $lines.Count; $li++) { if ([regex]::IsMatch($lines[$li], ($rs + 'playback_smoke\.summary session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $summaryLine = $lines[$li]; $summaryIndex = $li } }
             # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker; r24 adversary A1 on c1b10b4f): a summary record that holds a
             # MASKED `=` (a `<key>=` inside a quoted span, ConvertTo-DvQuoteMaskedBody) is refused whole: no field is read from it, so the quoted text never
             # supplies a field (the key3 repro's `source_advanced=600`) and a stray quote never hides a real field while the rest still reads (fields empty,
@@ -1227,14 +1234,17 @@ function Get-DvSmokeSummaryFields {
             # r24 (r24 adversary pass 2 A1 on d89dc086, its input: an =-free quoted ` (` first, then the proof fields, then `diagnostic='prefix (
             # fps_override=1`): a summary record that lost its tail to the LOCATION_UNREADABLE sentinel ($located false) is refused whole too, as the
             # session readers already refuse it, so a field in the cut tail is never hidden while the fields before it still read
-            if ($null -ne $summaryLine -and $summaryLine.IndexOf($script:DvQuotedEqualsMask) -lt 0 -and (& $located $summaryLine)) {
+            # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A1 sibling DualVenueRunner.psm1:1222): and a summary record that names the word session more than once
+            # (`session=3 session=4 ...`) is refused whole too: its first token selected it, its second names another session (Test-DvRecordNamesSessionOnce)
+            # r4 (adversary-7474d496.json A2): counted on the raw line (Get-DvRecordMentionText), so a `session=4` the body cut dropped is still a second mention
+            if ($null -ne $summaryLine -and $summaryLine.IndexOf($script:DvQuotedEqualsMask) -lt 0 -and (& $located $summaryLine) -and (Test-DvRecordNamesSessionOnce (& $mention $summaryIndex))) {
                 # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2 sibling): a key the summary carries twice with different values is
                 # left out (absent, so its proof field is INVALID), never last-value-wins
                 $read = ConvertFrom-DvRecordKeyValues -Record $summaryLine
                 $fields = $read.fields
                 $fieldConflicts = @($read.conflicts)
             }
-            foreach ($line in $lines) { if ([regex]::IsMatch($line, ($rs + 'playback_smoke\.conform session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $conformLine = $line } }
+            for ($li = 0; $li -lt $lines.Count; $li++) { if ([regex]::IsMatch($lines[$li], ($rs + 'playback_smoke\.conform session=' + [regex]::Escape($session) + '(\s|$)'), $script:DvCi)) { $conformLine = $lines[$li]; $conformMentionText = & $mention $li } }
         }
         # Master isolates an automation run's settings store (the venue's persisted settings are never read or rewritten).
         # A build that predates that, or a line that says otherwise, leaves the venue's QSettings exposed: not evidence.
@@ -1256,7 +1266,8 @@ function Get-DvSmokeSummaryFields {
         }
         $isolated = ($iso.Count -gt 0) -and (@($iso | Where-Object { -not (& $runScoped $_) }).Count -eq 0)
     }
-    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; settingsIsolated = $isolated; conformLine = $conformLine }
+    # (r4, adversary-7474d496.json A2: conformMentionText is the conform record's raw line for its session-word count, Get-DvRecordMentionText)
+    [pscustomobject]@{ session = $session; sessionUnreadable = $sessionUnreadable; fields = $fields; fieldConflicts = $fieldConflicts; settingsIsolated = $isolated; conformLine = $conformLine; conformMentionText = $conformMentionText }
 }
 
 function Get-DvConformPaceProof {
@@ -1578,7 +1589,9 @@ function Get-DvPlaybackEvidence {
     $conformFields = @{}
     # r24 (r24 adversary pass 2 A1 sibling): a conform record that holds a masked `=` or lost its tail to the LOCATION_UNREADABLE sentinel supplies no
     # conform field (refused whole, like the summary record), so the conform proof reads it as absent and is not proven
-    $conformReadable = ($null -ne $parsed.conformLine) -and ([string]$parsed.conformLine).IndexOf($script:DvQuotedEqualsMask) -lt 0 -and -not ([string]$parsed.conformLine).EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A1 sibling DualVenueRunner.psm1:1237): and a conform record that names the word session more than once is refused whole
+    # r4 (adversary-7474d496.json A2): the words are counted on its RAW line (conformMentionText, Get-DvRecordMentionText), so a `session=4` the body cut dropped still counts
+    $conformReadable = ($null -ne $parsed.conformLine) -and ([string]$parsed.conformLine).IndexOf($script:DvQuotedEqualsMask) -lt 0 -and -not ([string]$parsed.conformLine).EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -and (Test-DvRecordNamesSessionOnce ([string]$parsed.conformMentionText))
     # EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1 r2 (sol r1 B2): a key the conform line carries twice with different values (`repeats=1 repeats=0`,
     # `last_frame=478 last_frame=479`, `backward=1 backward=0`) is left out, so every criterion that reads it is CouldNotCheck, never last-value-wins
     $conformConflicts = @()
@@ -3131,6 +3144,7 @@ function Get-DvSmokeSessionLineRead {
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unreadableRecord = $false
     $found = $null
+    $foundMentionText = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
@@ -3139,10 +3153,17 @@ function Get-DvSmokeSessionLineRead {
             # r4 (r3 adversary A2 on #726): the marker is matched on each line's record body, so a later line whose build path holds
             # `playback_smoke.<Marker> session=<n>` is never selected
             # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
-            foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) { if ([regex]::IsMatch($line, $pattern, $script:DvCi)) { $found = $line } }
+            # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A2): and the raw line of the record found, index for index ($script:DvLogLineBreak), for its session-word count
+            $bodies = Get-DvLogRecordBodies -LogText $LogText
+            $foundIndex = -1
+            for ($li = 0; $li -lt $bodies.Count; $li++) { if ([regex]::IsMatch($bodies[$li], $pattern, $script:DvCi)) { $found = $bodies[$li]; $foundIndex = $li } }
+            if ($foundIndex -ge 0) { $foundMentionText = Get-DvRecordMentionText -Line (($LogText -split $script:DvLogLineBreak)[$foundIndex]) }
         }
     }
     if ($null -ne $found) {
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 fix 1 (adversary-83bea53f.json A2 sibling DualVenueRunner.psm1:3152): the log prefix's bracket groups before the marker are no part of the
+        # record, so `[ pace_fps=24.000 ] playback_smoke.pace_summary session=3` supplies no pace_fps (ConvertFrom-DvRecordKeyValues' rule; the selector allows the prefix)
+        $found = [regex]::Replace($found, $script:DvRecordStart, '')
         $seen = @{}
         # r3 (sol ADV-A2 on #726): a key counts whatever its value, EMPTY included, so `worker_threads=8 worker_threads=` (either order, either case) is a
         # duplicate too; $found is already the record body (no Qt location suffix), so a build path never adds a token.
@@ -3160,7 +3181,11 @@ function Get-DvSmokeSessionLineRead {
         # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
         # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
         # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
-        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
+        # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A1 sibling DualVenueRunner.psm1:3138): a record that names the word session more than once (`session=3 session=4`)
+        # is not unambiguously the measured session's, so it is UNREADABLE whole the same way (Test-DvRecordNamesSessionOnce)
+        # r4 (adversary-7474d496.json A2): counted on the record's RAW line (Get-DvRecordMentionText), never on the cut body alone
+        # r7 (adversary-117c2e92.json A1; pass 2 A5): the start record is the one that echoes the environment, so only there an env value is set aside
+        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or -not (Test-DvRecordNamesSessionOnce $foundMentionText -EnvFieldsEchoed:([string]::Equals($Marker, 'start', [StringComparison]::Ordinal)))) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
         foreach ($k in $seen.Keys) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
     @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
@@ -3309,6 +3334,55 @@ function Get-DvLogRecordDiscardedText {
     $open = Get-DvLocationOpenIndex -Line $Line
     if ($open -lt 0) { return '' }
     $Line.Substring($open)
+}
+
+function Get-DvRecordMentionText {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A2, its input: `playback_smoke.summary session=3 presented_fps=99.000 diagnostic=transform (pending) session=4
+    (C:/build/MainWindow.cpp:7)`): the text of ONE RAW run-log line in which a reader counts its identity words (session, id). The body cut (Get-DvLogRecordBody) starts at the first
+    ` (`, so an unquoted app value with ` (` (`transform (upside down) enabled`) makes it drop body text with a readable `:<line>)` ending and NO sentinel, and a second `session=4`
+    there was never counted. The text is the raw line itself, minus ONLY a tail that IS a Qt location as the app writes one ($script:DvGenuineLocation).
+    r4 pass 9 (adversary-2ff6327f.json A1, A2): which tail is a location is decided by the writer's own grammar, never by counting ` (`. LogLineField.h locationSuffix writes
+    ` (<__FILE__>:<line>)`, and __FILE__ is a source file's path. So the tail is a location only when it is ` (`, a path that is legal on Windows (no `<>"|?*`, no control character,
+    a colon only as the drive separator, nested parentheses allowed: `C:/!build (id)/MainWindow.cpp`) ending in a source extension, then `:<digits>)` (or `:%2)`, the old writer's
+    one other ending, Get-DvLogRecordBody r5). A1: a genuine path with a nested ` (` contributes no identity word. A2: `(pending) session=4|x:7)` (a `|`) or `(pending) session=4
+    (C:/build/MainWindow.cpp:7)` (a second colon) is no location, so it is counted whole. The location's own path (`C:/session/MainWindow.cpp:1`) is still no mention (the r12 controls).
+    It may refuse; it never forges: it only ever counts more text than the body.
+    r5 fix 1 (adversary-a88bc688.json A2): any parenthesis Windows allows (`C:/build (id/...`, unclosed) is a path's, and a path holds no `=` (Test-DvGenuineLocation).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return $Line }
+    $discarded = Get-DvLogRecordDiscardedText -Line $Line
+    if ($discarded.Length -eq 0) { return $Line }
+    $(if (Test-DvGenuineLocation $discarded) { $Line.Substring(0, $Line.Length - $discarded.Length) } else { $Line })
+}
+
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 9 (adversary-2ff6327f.json A1, A2): the WHOLE text of one Qt location as LogLineField.h locationSuffix writes it, ` (<__FILE__>:<line>)`:
+# an optional drive (`C:`), then path characters that are legal on Windows (no `<>"|?*`, no control character, no further colon), ending in a source file's extension, then the
+# line number (or `%2`, the pre-r5 writer's ending). Culture-free; only the extension is matched in any case.
+# r4 pass 10 (adversary-9208e2fc.json A2): and the optional extended-length prefix `\\?\` before the drive (its `?` is the prefix's own, not a path character)
+# r5 fix 1 (adversary-a88bc688.json A2): and no `=`. A path may hold ANY parenthesis Windows allows (an unclosed `C:/build (id/...` or an early-closed `C:/build x)/...`: the #726 ruling,
+# test_dual_venue_evidence.py:21611), so parentheses never tell a location from body text; `=` does: every record field needs one, and a source path the app is built from holds none.
+# A location-shaped tail with an `=` (`(pending) session=4/MainWindow.cpp:7)`) is counted whole, so a field in it is never hidden (the reader may refuse; it never forges)
+$script:DvGenuineLocation = [regex]::new('\A \((?<path>(?:\\\\\?\\)?(?:[A-Za-z]:)?[^<>"|?*:=\x00-\x1F]*\.(?i:c|cc|cpp|cxx|h|hh|hpp|hxx|inl|m|mm)):(?<line>0|[1-9][0-9]{0,9}|%2)\)\z', [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Test-DvGenuineLocation {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 pass 10 (adversary-9208e2fc.json A1, A2): is this discarded tail (Get-DvLogRecordDiscardedText) the whole text of ONE Qt location as the writer emits
+    it ($script:DvGenuineLocation)? Plus the fact the regex cannot hold: the line is the writer's `int` (QMessageLogContext::line, printed by QString::number), so at most 2147483647
+    (A1, its input `...session=4/MainWindow.cpp:2147483648)`).
+    r5 fix 1 (adversary-a88bc688.json A2): the r4 pass 10 balance fact is gone. Windows allows an unclosed or early-closed parenthesis in a directory name and the writer emits __FILE__
+    verbatim (LogLineField.h:89), so `C:/build (id/platform/qt/MainWindow.cpp` is a genuine path; the tail that opens with a body value's own ` (` -- `(pending) session=4/MainWindow.cpp:7)`
+    -- is told apart by its `=` instead ($script:DvGenuineLocation admits none in a path).
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Tail)
+    if ([string]::IsNullOrEmpty($Tail)) { return $false }
+    $m = $script:DvGenuineLocation.Match($Tail)
+    if (-not $m.Success) { return $false }
+    $ln = $m.Groups['line'].Value
+    -not ($ln -cne '%2' -and ($ln.Length -gt 10 -or ($ln.Length -eq 10 -and [string]::CompareOrdinal($ln, '2147483647') -gt 0)))
 }
 
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (opus key3 r23 blocker on b8f8e6e6, sol r23 blocker, r23 adversary A1): what an `=` inside a quoted
@@ -9705,7 +9779,169 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+function Get-DvLj92PrefetchAvg {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1: the run's raw_prefetch_worker_lj92_ms_avg (the mean LJ92 decode time on the raw prefetch workers) from the app's own run log. It is WALL-CLOCK time,
+    so it includes any preemption of the worker, by other processes or by the app's own threads (r2, adversary-66e6f9e7.json A3): it is a host-speed measure only BETWEEN legs that run the
+    same code on the same spec, which is why the caller compares a leg only with earlier legs of its own cell (same build manifest, source commit and spec bytes, VenueChain.psm1
+    Get-VenueHostSpeedTag). Returns { ms; ... ; why }: ms is a [decimal] > 0 read from the LAST record whose body STARTS with
+    `playback_smoke.overlap_summary` (Get-DvLogRecordBodies: a Qt location suffix is cut, a bare CR ends a record, a quoted `=` is masked), else $null with why naming the reason:
+    no such record, a record that lost its tail (LOCATION_UNREADABLE) or holds a masked `=`, the key absent or present more than once, or a value that is not a plain positive decimal
+    (a 0 avg is a run whose prefetch decoded nothing, which says nothing about the host). Decimal, never double: the app logs three decimals (MainWindow.cpp) and the 1.3x rule is
+    compared exactly in those units (25.400 x 1.3 = 33.020 is not above it).
+    #>
+    # r1 fix 2 (adversary-8d8a7762.json A2): ONLY the measured session's record (the session Get-DvSmokeSummaryFields selects for the performance result, as Get-DvConformPaceProof
+    # does): a later Play's overlap record is another session's counters (the app resets them per session), never this leg's. No readable session is no value.
+    # r2 (adversary-66e6f9e7.json A2): the record's raw_prefetch_worker_lj92_ms_max, raw_prefetch_worker_decodes and raw_prefetch_decoders are read too (same whole-token rule; all four or
+    # no value), because the avg alone cannot be attributed to the measured Play: a decode a worker started before the session reset is charged after it (video_mlv.c, the stats block
+    # after the decode), so the caller bounds the clean mean from the four (VenueChain.psm1 Get-VenueLj92StraddleBounds). Returns { ms; maxMs; decodes; decoders; why }.
+    # r2 (adversary-66e6f9e7.json A1): a record that names the word session more than once (`session=3 session=4`) is not unambiguously the measured session's: no value
+    # (Test-DvRecordNamesSessionOnce, the rule the measured-session readers apply).
+    # r2 (adversary-66e6f9e7.json A4): -Session is the measured session the caller already derived (Invoke-VenueLeg passes its receipt's playback.summarySession, from the same log
+    # text), so the read does not parse the summary records a second time; and only the raw lines that hold `overlap_summary` (the same culture-free ignore-case match the marker uses,
+    # so no line the marker could select is dropped) are cut into record bodies. Omitted, -Session is derived here as before.
+    # r3 (adversary-2a050564.json A2, A5, advisory A7): every overlap record that names the measured session's number in ANY spelling is a claim (two claims: no value); a max no
+    # record can carry (below the avg, or above the sum of all decodes) is no value; a -Session that is no plain number is no session.
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session)
+    $none = { param([string]$Why) [pscustomobject]@{ ms = $null; maxMs = $null; decodes = $null; decoders = $null; why = $Why } }
+    if ([string]::IsNullOrEmpty($LogText)) { return (& $none 'no-run-log') }
+    # (a local of another name: $session IS the [string] parameter $Session, which would turn $null into '')
+    $measured = $(if ($PSBoundParameters.ContainsKey('Session')) { $(if ([string]::IsNullOrEmpty($Session)) { $null } else { $Session }) } else { (Get-DvSmokeSummaryFields -LogText $LogText).session })
+    # r3 (adversary-2a050564.json advisory A7): an app session id is a plain decimal number (MainWindow.cpp prints it with %1 from an integer), so a -Session that is none (' ', '3x') is
+    # no measured session, never a pattern that matches whitespace
+    if ([string]::IsNullOrEmpty([string]$measured) -or -not ([string]$measured -cmatch '\A[0-9]+\z')) { return (& $none 'no-measured-session') }
+    # r4 (adversary-7474d496.json A1, its input: a measured session 0, derived or passed): the measured id must be one the app can EMIT, the same domain the claim exemption below
+    # uses for another session (MainWindow.h:1518 a uint64, printed plainly; MainWindow.cpp:34498-34499 never 0): no leading zero, not 0, at most 18446744073709551615
+    if (-not ([string]$measured -cmatch '\A[1-9][0-9]{0,19}\z') -or ($measured.Length -eq 20 -and [string]::CompareOrdinal([string]$measured, '18446744073709551615') -gt 0)) {
+        return (& $none 'measured-session-is-no-id-the-app-emits')
+    }
+    $pattern = $script:DvRecordStart + 'playback_smoke\.overlap_summary session=' + [regex]::Escape([string]$measured) + '(\s|$)'
+    $candidates = @(($LogText -split $script:DvLogLineBreak) | Where-Object { [regex]::IsMatch($_, 'overlap_summary', $script:DvCi) })
+    # r2 fix 1 (adversary-83bea53f.json A4): the app emits ONE overlap record per session (MainWindow.cpp, the finish path), so a second record that claims the measured session (a
+    # later line after another session started, two records joined by a bare CR) makes the reading ambiguous: no value, never last-wins
+    # r3 (adversary-2a050564.json A2): a CLAIM is any overlap record (its body, after the log prefix, opens with the marker) that names the measured session's NUMBER in any spelling:
+    # any session word (ignore-case, $script:DvNameChar boundary) whose value, after optional blanks around `=` and leading zeros, is the measured id. `overlap_summary  session=3`,
+    # `session=03` and `session=4 session=3` are claims as much as the canonical record, so two claims are ambiguous whatever their spelling; only the one canonical record
+    # ($pattern) is ever read, and a lone claim that is not canonical is no reading
+    # (a foreach, never a pipeline: Get-DvLogRecordBodies returns its array comma-wrapped, so a pipeline would see the whole array as ONE item)
+    # r3 pass 6 (adversary-d1fb1bf8.json A2, A3): the claim is judged on the RAW line (only the log prefix cut), never on the record body: the body cut drops a Qt-location-shaped
+    # tail and the quote mask hides an `=`, and a `session=4` or a second record's `session=3` sat in exactly that text. And it is INVERTED, as Test-DvRecordMentionsSession is
+    # (the r14 ruling): a raw line whose body opens with the marker (any case) is a claim UNLESS it is provably the app's own canonical record of ANOTHER session -- the case-sensitive
+    # `playback_smoke.overlap_summary session=<sign?><ASCII digits>` then a space or the end, naming the word session exactly once in the whole raw line, whose integer
+    # (ConvertTo-DvSessionKey: 04 is 4) is not the measured one. So `+3`, a full-width 3, `3x`, `3.4`, a doubled space or a second session word all count (fail closed).
+    $want = ConvertTo-DvSessionKey -Sign '' -Digits ([string]$measured)
+    $marker = '\Aplayback_smoke\.overlap_summary(?!' + $script:DvNameChar + ')'
+    $sessionWord = '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')'
+    $claimed = [Collections.Generic.List[string]]::new()
+    foreach ($raw in $candidates) {
+        $rawBody = [regex]::Replace([string]$raw, $script:DvRecordStart, '')
+        if (-not [regex]::IsMatch($rawBody, $marker, $script:DvCi)) { continue }
+        # r3 pass 7 (adversary-ba570653.json A8): and only an id the app can EMIT is another session's: it prints its uint64 session id plainly (MainWindow.h:1518, MainWindow.cpp
+        # :38795) and never uses 0 (:34498-34499), so no sign, no leading zero, not 0 and at most 18446744073709551615; `session=0`, `04`, `+4` or a 20-digit id past uint64 is a claim
+        $other = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[1-9][0-9]{0,19})(?= |\z)')
+        $emittable = $other.Success -and ($other.Groups['dg'].Value.Length -lt 20 -or [string]::CompareOrdinal($other.Groups['dg'].Value, '18446744073709551615') -le 0)
+        # r4 pass 9 (adversary-2ff6327f.json A1 sibling): the session words are counted on the raw line minus only a GENUINE Qt location (Get-DvRecordMentionText), so a build path
+        # that names session is no second word, and any other tail still is
+        $mentionBody = [regex]::Replace((Get-DvRecordMentionText -Line ([string]$raw)), $script:DvRecordStart, '')
+        if ($emittable -and [regex]::Matches($mentionBody, $sessionWord, $script:DvCi).Count -eq 1 -and
+            -not [string]::Equals($other.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { continue }
+        $claimed.Add([string]$raw)
+    }
+    if ($claimed.Count -gt 1) { return (& $none 'overlap-summary-record-repeated-for-the-measured-session') }
+    if ($claimed.Count -eq 0) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    # the one claim is read only when it is the canonical record of the measured session (plain digits, no sign, no leading zero), and names the word session once in the WHOLE raw
+    # line (a `session=4` in a Qt-location-shaped tail or a quoted value is a second session word: ambiguous)
+    $rawBody = [regex]::Replace($claimed[0], $script:DvRecordStart, '')
+    $canon = [regex]::Match($rawBody, '\Aplayback_smoke\.overlap_summary session=(?<dg>[0-9]+)(?= |\z)')
+    if (-not $canon.Success -or -not [string]::Equals($canon.Groups['dg'].Value, $want, [StringComparison]::Ordinal)) { return (& $none 'no-overlap-summary-record-for-the-measured-session') }
+    # r4 pass 9 (adversary-2ff6327f.json A1 sibling): on the raw line minus only a genuine Qt location (Get-DvRecordMentionText)
+    $mentionRecord = [regex]::Replace((Get-DvRecordMentionText -Line $claimed[0]), $script:DvRecordStart, '')
+    if (-not (Test-DvRecordNamesSessionOnce $mentionRecord)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
+    # (a foreach, never @(): Get-DvLogRecordBodies returns its array comma-wrapped)
+    $bodies = [Collections.Generic.List[string]]::new()
+    foreach ($b in (Get-DvLogRecordBodies -LogText $claimed[0])) { $bodies.Add([string]$b) }
+    if ($bodies.Count -ne 1 -or -not [regex]::IsMatch($bodies[0], $pattern, $script:DvCi)) { return (& $none 'overlap-summary-record-unreadable') }
+    $line = [string]$bodies[0]
+    if ($line.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal) -or $line.IndexOf($script:DvQuotedEqualsMask) -ge 0) { return (& $none 'overlap-summary-record-unreadable') }
+    # r2 fix 1 (adversary-83bea53f.json A2): the log prefix's bracket groups before the marker ($script:DvRecordStart) are no part of the record: no field and no session word is read
+    # from them (ConvertFrom-DvRecordKeyValues' rule), so `[ raw_prefetch_worker_lj92_ms_avg=45.680 ] playback_smoke.overlap_summary ...` supplies no avg
+    $line = [regex]::Replace($line, $script:DvRecordStart, '')
+    if (-not (Test-DvRecordNamesSessionOnce $line)) { return (& $none 'overlap-summary-record-names-session-more-than-once') }
+    # r1 fix 2 (adversary-8d8a7762.json advisory A6): the key is counted in ANY case (a second spelling is a conflict, never ignored), and a value is a whole token between ASCII spaces
+    # (the app's only delimiter, MainWindow.cpp), so a token joined by another whitespace character is no field
+    # r2 fix 1 (adversary-83bea53f.json A3): the key's boundary is $script:DvNameChar (ASCII, matched case-sensitively), never a bare [A-Za-z0-9_] under ignore-case, which folds U+212A
+    # (Kelvin sign) into a name character and hid a second mention such as `<U+212A>raw_prefetch_worker_lj92_ms_avg=27.430`
+    # r3 pass 7 (adversary-ba570653.json A3): each key is counted on the RAW record too (only the log prefix cut), so a second mention in a Qt-location-shaped tail the body cut
+    # drops, or inside a quoted value, is a repeat as well
+    # r4 pass 9 (adversary-2ff6327f.json A1 sibling): the raw record minus only a genuine Qt location, so a key named in a build path is no repeat and any other tail's key is
+    $rawRecord = $mentionRecord
+    $read = {
+        param([string]$Key, [string]$ValuePattern)
+        $m = [regex]::Matches($line, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi)
+        if ($m.Count -eq 1 -and [regex]::Matches($rawRecord, '(?<!' + $script:DvNameChar + ')' + $Key + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count -gt 1) { return "$Key-key-repeated" }
+        if ($m.Count -ne 1) { return $(if ($m.Count -eq 0) { "no-$Key-key" } else { "$Key-key-repeated" }) }
+        $v = [regex]::Match($line, '(?:^| )' + $Key + '=(?<v>' + $ValuePattern + ')(?= |$)')
+        $d = [decimal]0
+        if (-not $v.Success -or -not [decimal]::TryParse($v.Groups['v'].Value, [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return "$Key-not-a-plain-number" }
+        $d
+    }
+    # r4 (adversary-7474d496.json A4, its input: avg 27.430000001): the app prints avg and max with QString::arg(x, 0, 'f', 3) (MainWindow.cpp :38774-38775), so a value has EXACTLY
+    # three decimals and no leading zero but a lone 0, and the counts are plain unsigned integers (:38770, :38773): any other text is a record no run can produce, no reading
+    $ms3 = '(?:0|[1-9][0-9]{0,8})\.[0-9]{3}'
+    $avg = & $read 'raw_prefetch_worker_lj92_ms_avg' $ms3
+    if ($avg -isnot [decimal]) { return (& $none $avg) }
+    # (a 0 avg is a run whose prefetch decoded nothing, which says nothing about the host)
+    if ($avg -le 0) { return (& $none 'lj92-avg-not-a-positive-number') }
+    $max = & $read 'raw_prefetch_worker_lj92_ms_max' $ms3
+    if ($max -isnot [decimal]) { return (& $none $max) }
+    $decodes = & $read 'raw_prefetch_worker_decodes' '(?:0|[1-9][0-9]{0,8})'
+    if ($decodes -isnot [decimal]) { return (& $none $decodes) }
+    $decoders = & $read 'raw_prefetch_decoders' '(?:0|[1-9][0-9]{0,3})'
+    if ($decoders -isnot [decimal]) { return (& $none $decoders) }
+    if ($decodes -le 0 -or $decoders -le 0) { return (& $none 'no-prefetch-worker-decode-counted') }
+    # r3 (adversary-2a050564.json A5): a record no run can produce is no reading HERE, where the leg prints it, not only in the batch's bound helper (VenueChain.psm1
+    # Get-VenueLj92StraddleBounds, the same exact rule): the app prints avg and max to 3 decimals (each within 0.0005), so a max below the avg, or above the largest sum the avg
+    # allows ((avg + 0.0005) x decodes: one decode never takes longer than all of them together), cannot exist. Exact in [decimal]: avg and max < 1e9, decodes < 1e9.
+    # r3 pass 6 (adversary-d1fb1bf8.json A1): the app prints avg and max with the SAME 3-place formatter (MainWindow.cpp :38774-38775) and a mean never exceeds its max, so the printed
+    # max is never below the printed avg (rounding is monotone): any printed max < printed avg is refused, with no half-unit tolerance (27.430 / 27.429 touched at 27.4295). (A
+    # double sum's last-ulp error could in principle lift a mean of equal decodes across a 0.0005 boundary; that is refused too: the fail-closed side.)
+    $half = [decimal]0.0005
+    if ($max -lt $avg) { return (& $none 'lj92-max-below-avg') }
+    # r3 pass 7 (adversary-ba570653.json A1, A2): one decode puts the same duration in sum and max (video_mlv.c:1987-1989), formatted twice by the same formatter, so with one decode the
+    # printed max IS the printed avg; and the app runs at most MLV_RAW_UINT16_PREFETCH_MAX_DECODERS = 4 prefetch decoders (src/mlv/mlv_object.h:31)
+    if ($decodes -eq 1 -and $max -ne $avg) { return (& $none 'lj92-one-decode-max-is-not-its-avg') }
+    if ($decoders -gt 4) { return (& $none 'lj92-decoders-above-the-app-cap-of-4') }
+    if ($max - $half -gt ($avg + $half) * $decodes) { return (& $none 'lj92-max-above-the-sum-of-all-decodes') }
+    # r4 pass 10 (adversary-9208e2fc.json A3, its input: `... diagnostic="prefix (pending) other=1" (C:/build/MainWindow.cpp:7)`): the app's overlap record holds no unquoted ` (`
+    # (MainWindow.cpp :38786-38795, every value a number), so a body cut that dropped ANYTHING but one genuine Qt location (Test-DvGenuineLocation) dropped record text -- here a
+    # quoted span and its masked `=` -- and the record is unreadable whole, whatever the kept fields say (checked last, so the earlier reasons stay as they were)
+    $cut = Get-DvLogRecordDiscardedText -Line $claimed[0]
+    if ($cut.Length -gt 0 -and -not (Test-DvGenuineLocation $cut)) { return (& $none 'overlap-summary-record-unreadable') }
+    [pscustomobject]@{ ms = $avg; maxMs = $max; decodes = [long]$decodes; decoders = [int]$decoders; why = '' }
+}
+
+function Test-DvRecordNamesSessionOnce {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A1 and its sibling class): a per-session record is that session's only when its body names the WORD session exactly once
+    # (bounded by any non-name character, $script:DvNameChar, culture-free ignore-case, $script:DvCi), the rule the measured-session readers already apply to the first marker and summary
+    # (Get-DvSmokeSummaryFields). `session=3 session=4`, `session=3 SESSION=4` or `session=3 x(session=4)` start with the measured session's token and name another: no reader takes a
+    # field from such a record (the summary, conform, session-line and overlap readers refuse it whole).
+    # r2 fix 1 (adversary-83bea53f.json A2): the words are counted on the record BODY: the log prefix's bracket groups ($script:DvRecordStart) are no part of the record, so a
+    # `[session] ` prefix never makes a genuine record ambiguous
+    # r7 (adversary-117c2e92.json A1): the VALUE of an app-echoed environment field is the variable's own text, never a word of the record: the app writes it as ONE field
+    # (`env_<name>=<value>`, LogLineField.h envFieldValue: every space maps to `_`, so the value ends at the next space), and an inherited MLVAPP_PLAYBACK_SCOPE_INTERVAL_MS=session
+    # made a genuine start record name `session` twice. Only a lower-case `env_` key that starts a field is such a field; its value is dropped before the count, its key is kept, and
+    # any other spelling (ENV_, a key glued to text before it) is counted whole as before
+    # r7 pass 2 (adversary-acdca376.json A5): ONLY in a record the app echoes its environment in (playback_smoke.start, MainWindow.cpp:34895-34905; the caller says so with
+    # -EnvFieldsEchoed): no other record carries an env field, so an `env_x=session=4` in an overlap, summary, conform or pace record is counted whole and refused
+    param([AllowNull()][AllowEmptyString()][string]$Record, [switch]$EnvFieldsEchoed)
+    if ([string]::IsNullOrEmpty($Record)) { return $false }
+    $countText = [regex]::Replace($Record, $script:DvRecordStart, '')
+    if ($EnvFieldsEchoed) { $countText = [regex]::Replace($countText, '(?<![^ ])(?<k>env_[A-Za-z0-9_]+)=[^ ]*', '${k}=') }
+    [regex]::Matches($countText, '(?<!' + $script:DvNameChar + ')session(?!' + $script:DvNameChar + ')', $script:DvCi).Count -eq 1
+}
+
+Export-ModuleMember -Function Get-DvLj92PrefetchAvg, Test-DvOrdinalIn,Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,

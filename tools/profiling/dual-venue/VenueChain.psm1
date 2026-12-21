@@ -1445,7 +1445,11 @@ function Get-VenueRemoteJobIds {
     #>
     param([string]$Text)
     $ids = [System.Collections.Generic.List[string]]::new()
-    foreach ($m in [regex]::Matches([string]$Text, '(?m)^DVE_JOB_ID=([^\r\n]*?)[ \t]*\r?$')) {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r8 (adversary-922f572f.json A1): the text is split into lines on CRLF, a bare CR or LF (the run-log rule, DualVenueRunner.psm1
+    # $script:DvLogLineBreak, the one the batch's claim readers use), never matched with `(?m)^`, which starts a line after LF only: `notice<CR>DVE_JOB_ID=<id>` hid a second job
+    foreach ($line in [regex]::Split([string]$Text, '\r\n|\r|\n')) {
+        $m = [regex]::Match($line, '\ADVE_JOB_ID=(.*?)[ \t]*\z')
+        if (-not $m.Success) { continue }
         $id = $m.Groups[1].Value
         if ($id -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { $id = '' }
         if (-not $ids.Contains($id)) { $ids.Add($id) }
@@ -2234,12 +2238,24 @@ function Get-VenueLegHostLoad {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-R3-ADV-RESIDUE-1 r2 (adversary-7efea617.json A4): each of the two file reads (the receipt, result.json) is given up on after -ReadTimeoutSec
     # (Read-VenueFileBytesBounded, on Invoke-VenueBoundedRead's worker), so a deadline stop is bounded by what the caller says is left. A caller near a deadline passes what remains;
     # under 1 s the read is not started and the standing is 'unknown' (uncounted, the safe side). A read not answered in time is 'unknown' with that reason, never a hang.
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r5 (adversary-2ff6327f.json pass9-A3): -WithReceiptLj92 (with -ExpectReceiptSha256) also hands back the receipt's lj92Prefetch member, the
+    # DVE_LJ92_PREFETCH_MS value Invoke-VenueLeg.ps1 wrote into the bytes it hashed, as receiptLj92 on every answer once those bytes are verified: the member's string, or $null when it is
+    # absent, no plain string or not spelled exactly lj92Prefetch. An answer classified past the end, or a read that threw, carries $null; Limit-VenueHostLoadToDeadline's past-end
+    # answer carries no member at all. Without the switch the answer's shape is unchanged.
+    # r5 fix 1 (adversary-a88bc688.json A1): and only when the receipt was written for THIS leg: -ReceiptLj92Subject names the caller's planned identity (legId, legSpecSha256,
+    # buildManifestSha256, backend, venue), and the receipt's legId, subject.legSpecSha256, subject.buildManifestSha256, subject.backend and venue.declared must each be a non-empty string
+    # equal to it (the two digests in either letter case, the rest ordinal). A missing, empty or other member, or no -ReceiptLj92Subject, is $null: another leg's genuine receipt replayed
+    # with its own line binds no value for this one.
+    # r6 (adversary-e658ad7c.json A1, A2): legSpecSha256 is the leg's own LF-normalized digest (Get-DvLegSpecSha256, as Invoke-VenueLeg.ps1 records it), and the identity carries jobId too:
+    # the receipt's top-level jobId must equal, ordinal, the job id the invocation printed, so a same-cell receipt of an earlier invocation is $null as well.
     param([string]$ReceiptPath, [AllowNull()][AllowEmptyString()][string]$ExpectResultJsonSha256, [AllowNull()][AllowEmptyString()][string]$PlannedLegType,
-        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc)
+        [AllowNull()][AllowEmptyString()][string]$ExpectReceiptSha256, [double]$ReadTimeoutSec = 20.0, [DateTime]$CallDeadlineUtc, [switch]$WithReceiptLj92,
+        [AllowNull()][Collections.IDictionary]$ReceiptLj92Subject)
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1-R4-NARROW-1 r2 (adversary-6596e055.json A4): -CallDeadlineUtc is the caller's ABSOLUTE end (the chain's and the batch's -DeadlineUtc). The caller used to sample "what is left"
     # as a number and hand that over, so a caller paused between the sample and this call's own stopwatch read after its deadline. The end is judged HERE, at this call's start, on the wall clock: the
     # shared budget of the two reads is min(-ReadTimeoutSec, the seconds to that end), and under 1 s to it nothing is started (unknown, provisional, uncounted: the safe side). Absent: -ReadTimeoutSec alone.
     $unknown = [pscustomobject]@{ state = 'unknown'; provisional = $true; collected = $false; reason = 'no smoke result.json for the leg'; applies = $true }
+    $withLj92 = $false; $s = $null; $na = $null   # (r5 fix 2: read by the finally below on every exit)
     try {
         if (-not $ReceiptPath) { return $unknown }
         if (-not ($ReadTimeoutSec -ge 1.0)) { $unknown.reason = 'no time was left to read the leg''s receipt and smoke result'; return $unknown }
@@ -2284,6 +2300,44 @@ function Get-VenueLegHostLoad {
             $rid = Get-VenueHlMember $rc 'receiptId'
             if (-not ($rid -is [string] -and [string]::Equals($rid, [IO.Path]::GetFileNameWithoutExtension($ReceiptPath), [StringComparison]::Ordinal))) { $unknown.reason = 'the receipt''s receiptId is not its file name'; return $unknown }
         }
+        # r5 (pass9-A3): the reading from the verified receipt bytes, set on $unknown (every unknown answer from here on) and on the classified answers below
+        $rcLj92 = $null
+        $withLj92 = $WithReceiptLj92 -and $PSBoundParameters.ContainsKey('ExpectReceiptSha256')
+        if ($withLj92) {
+            $ljP = $rc.PSObject.Properties['lj92Prefetch']
+            if ($null -ne $ljP -and [string]::Equals($ljP.Name, 'lj92Prefetch', [StringComparison]::Ordinal) -and $ljP.Value -is [string]) { $rcLj92 = [string]$ljP.Value }
+            # r5 fix 1 (A1): the receipt's own identity must be the caller's planned one, member by member
+            if ($null -ne $rcLj92) {
+                $rcSub = Get-VenueHlMember $rc 'subject'
+                # r6 (adversary-e658ad7c.json A2): and the job id the invocation printed (the receipt's jobId, ordinal), so a genuine receipt of an earlier invocation of the same cell binds nothing
+                $rcHave = [ordered]@{ legId = (Get-VenueHlMember $rc 'legId'); legSpecSha256 = (Get-VenueHlMember $rcSub 'legSpecSha256'); buildManifestSha256 = (Get-VenueHlMember $rcSub 'buildManifestSha256')
+                    backend = (Get-VenueHlMember $rcSub 'backend'); venue = (Get-VenueHlMember (Get-VenueHlMember $rc 'venue') 'declared'); jobId = (Get-VenueHlMember $rc 'jobId') }
+                foreach ($idKey in @($rcHave.Keys)) {
+                    # r5 fix 2 (adversary-e658ad7c.json advisory A6): a plain assignment, never $( ), which unrolled a one-element array @('hs-cell') into the string it holds
+                    $idWant = $null
+                    if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains($idKey)) { $idWant = $ReceiptLj92Subject[$idKey] }
+                    $idGot = $rcHave[$idKey]
+                    $idCmp = $(if ($idKey -ceq 'legSpecSha256' -or $idKey -ceq 'buildManifestSha256') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal })
+                    if (-not ($idWant -is [string] -and $idWant.Length -gt 0 -and $idGot -is [string] -and [string]::Equals($idGot, $idWant, $idCmp))) { $rcLj92 = $null; break }
+                }
+            }
+            # r7 (adversary-117c2e92.json A4): and the receipt's OWN outcome is a measured PASS or FAIL (one plain string, ordinal), the only outcomes Invoke-VenueLeg writes a number
+            # for: an INVALID, UNRESOLVED, absent, null, array or other-case outcome binds no reading, whatever outcome the leg printed
+            if ($null -ne $rcLj92) {
+                # (the member name ordinal too, as lj92Prefetch's above: an `Outcome` member is not the writer's)
+                $rcOutP = $rc.PSObject.Properties['outcome']
+                # a plain assignment, never $( ), which unrolls a one-element array ["PASS"] into the string it holds (r5 fix 2's rule)
+                $rcOutcome = $null
+                if ($null -ne $rcOutP -and [string]::Equals($rcOutP.Name, 'outcome', [StringComparison]::Ordinal)) { $rcOutcome = $rcOutP.Value }
+                if (-not ($rcOutcome -is [string] -and ([string]::Equals($rcOutcome, 'PASS', [StringComparison]::Ordinal) -or [string]::Equals($rcOutcome, 'FAIL', [StringComparison]::Ordinal)))) { $rcLj92 = $null }
+                # r7 (adversary-acdca376.json A3): and it is the outcome the caller saw the leg print (the subject's `outcome`, one plain string, ordinal): a FAIL receipt behind a printed
+                # PASS (or the reverse) is two outcomes for one reading, so neither binds it; a caller naming no outcome binds nothing
+                $outWant = $null
+                if ($null -ne $ReceiptLj92Subject -and $ReceiptLj92Subject.Contains('outcome')) { $outWant = $ReceiptLj92Subject['outcome'] }
+                if (-not ($outWant -is [string] -and $rcOutcome -is [string] -and [string]::Equals($rcOutcome, $outWant, [StringComparison]::Ordinal))) { $rcLj92 = $null }
+            }
+            $unknown | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92
+        }
         if ($PSBoundParameters.ContainsKey('ExpectResultJsonSha256')) {
             $boundNow = Get-VenueHlMember (Get-VenueHlMember $rc 'evidence') 'resultJsonSha256'
             $boundText = $(if ($null -eq $boundNow) { '' } elseif ($boundNow -is [string]) { $boundNow } else { $null })
@@ -2292,8 +2346,10 @@ function Get-VenueLegHostLoad {
         }
         $plannedExport = ($PlannedLegType -is [string]) -and [string]::Equals($PlannedLegType, 'export', [StringComparison]::Ordinal)
         if ($plannedExport -and (Test-VenueReceiptIsExportLeg $rc)) {
-            if (& $pastEnd) { $unknown.reason = $lateReason; return $unknown }
-            return [pscustomobject]@{ state = 'not-applicable'; provisional = $false; collected = $false; reason = 'export leg: no GUI smoke'; applies = $false } }
+            if (& $pastEnd) { $unknown.reason = $lateReason; if ($withLj92) { $unknown.receiptLj92 = $null }; return $unknown }
+            $na = [pscustomobject]@{ state = 'not-applicable'; provisional = $false; collected = $false; reason = 'export leg: no GUI smoke'; applies = $false }
+            if ($withLj92) { $na | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92 }
+            return $na }
         $want = Get-VenueHlMember (Get-VenueHlMember $rc 'evidence') 'resultJsonSha256'
         if (-not ($want -is [string] -and [regex]::IsMatch($want, '\A[0-9a-fA-F]{64}\z'))) { $unknown.reason = 'the receipt binds no evidence.resultJsonSha256'; return $unknown }
         $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $ReceiptPath)))
@@ -2313,12 +2369,21 @@ function Get-VenueLegHostLoad {
         $hl = $null
         if (Test-VenueHlObject $doc) { $hl = Get-VenueHlMember $doc 'hostLoad' }
         $s = ConvertFrom-VenueSmokeHostLoad -HostLoad $hl
-        if (& $pastEnd) { $unknown.reason = $lateReason; return $unknown }
+        if (& $pastEnd) { $unknown.reason = $lateReason; if ($withLj92) { $unknown.receiptLj92 = $null }; return $unknown }
         $s | Add-Member -NotePropertyName applies -NotePropertyValue $true
+        if ($withLj92) { $s | Add-Member -NotePropertyName receiptLj92 -NotePropertyValue $rcLj92 }
         $s
     } catch {
         $unknown.reason = "the smoke result.json could not be read ($($_.Exception.Message -replace '\s+', ' '))"
+        if ($unknown.PSObject.Properties['receiptLj92']) { $unknown.receiptLj92 = $null }
         $unknown
+    } finally {
+        # r5 fix 2 (adversary-e658ad7c.json A4, its input: no result.json, then a stall past -ReadTimeoutSec): EVERY answer that carries the reading is judged once more against the
+        # shared read budget and the absolute end as it leaves, whichever return it took (a missing, mismatched or duplicate-bearing result.json returns $unknown with no late check of
+        # its own): past either, the answer object is the same one the caller receives, and its receiptLj92 is cleared ($null)
+        if ($withLj92 -and (& $pastEnd)) {
+            foreach ($lateAnswer in @($unknown, $s, $na)) { if ($null -ne $lateAnswer -and $lateAnswer.PSObject.Properties['receiptLj92']) { $lateAnswer.receiptLj92 = $null } }
+        }
     }
 }
 
@@ -2347,6 +2412,20 @@ function Limit-VenueHostLoadToDeadline {
     param([AllowNull()][object]$Standing, [Parameter(Mandatory)][DateTime]$DeadlineUtc)
     if ((Get-VenueUtcLeftSec -DeadlineUtc $DeadlineUtc) -le 0) { return [pscustomobject]@{ state = 'unknown'; provisional = $true; collected = $false; reason = 'the standing was seen after the absolute end (-DeadlineUtc) and is never acted on'; applies = $true } }
     $Standing
+}
+
+function Get-VenueReceiptLj92BeforeDeadline {
+    # BENCH-HOSTSLOW-LJ92-COVARIATE-1 r8 (adversary-922f572f.json A3): the receipt-bound lj92 value of a host-load standing (Get-VenueLegHostLoad -WithReceiptLj92's receiptLj92), handed out
+    # only while the caller's absolute end has not passed, read through Get-VenueUtcLeftSec (the one UTC clock Limit-VenueHostLoadToDeadline reads, so they never disagree). The lease batch
+    # calls it at EACH point it acts on the reading (the bound read, right before the tag consumes it, and in the reference-pool insertion), never once up front: a caller suspended
+    # after Limit-VenueHostLoadToDeadline passed and resumed past the end gets $null at the next use, so no reading is recorded or pooled after the end. $null too when the standing
+    # carries no receiptLj92 member or one that is no plain string.
+    param([AllowNull()][object]$Standing, [Parameter(Mandatory)][DateTime]$DeadlineUtc)
+    if ((Get-VenueUtcLeftSec -DeadlineUtc $DeadlineUtc) -le 0) { return $null }
+    if ($null -eq $Standing) { return $null }
+    $p = $Standing.PSObject.Properties['receiptLj92']
+    if ($null -ne $p -and $p.Value -is [string]) { return [string]$p.Value }
+    $null
 }
 
 function Get-VenueReferenceHostLoadRefusal {
@@ -3004,9 +3083,167 @@ function Get-VenueDriverScriptMissing {
     return ''
 }
 
+# BENCH-HOSTSLOW-LJ92-COVARIATE-1 (design-CPU-S1-WINDOWED-IDEA-SWEEP-1-20261129T0920Z, NO_GO): a host-speed covariate per CPU leg. The windowed s1 cpu drop on leg 87b7612e was the host,
+# not the code: every CPU stage slowed 1.4-1.7x, including the single-threaded LJ92 decode on the raw prefetch workers (raw_prefetch_worker_lj92_ms_avg 45.68 ms against 27.43 ms on the
+# fullscreen twin a4e7e2f1, same build manifest b454b25b; normal-state legs read 27-32 ms, slow-state legs 45-68 ms). The reading is WALL-CLOCK decode time, so preemption counts in
+# it, the app's own render threads included (r2, adversary-66e6f9e7.json A3: an earlier "no code path can slow that decode" is withdrawn). What holds is narrower: within one CELL the
+# code and the spec are the same, so a reading that moves between two legs of a cell is not a code change between them; it is the host (or that build's own run-to-run spread, which is
+# no code regression either). That is why a leg is compared ONLY with earlier legs of its own cell: a build that slows the decode, directly or by preempting it, moves every leg of its
+# cell, and none is tagged. The leg child reads the record from the run log its receipt binds (DualVenueRunner.psm1 Get-DvLj92PrefetchAvg) and prints DVE_LJ92_PREFETCH_MS; the caller
+# passes the values here, so this function reads no file.
+# RULE: a leg is HOSTSLOW_PROVISIONAL when its lj92 avg is more than -Factor (1.3) times the LOWER median of the lj92 avg of its CELL's reference legs, compared exactly in decimal. The cell is
+# the caller's PLANNED identity of the leg (Invoke-VenueLeaseBatch.ps1: venue, the judged spec's full legId, the backend the leg runs, sourceCommit and buildManifestSha256), so an A/B arm on
+# another build is never this leg's reference and a real LJ92 change in the code moves every leg of its build together (it is never tagged). The reference legs are the caller's: the batch
+# passes this run's earlier COUNTED legs of the same cell that were not tagged themselves. 1.3 sits above the normal spread (31.91 / 27.43 = 1.16) and below the slow state (45.68 / 27.43 = 1.67).
+# The tag is a provisional MARKER only: it never changes a leg's class, counted flag or outcome (a FAIL stays a FAIL, no leg is dropped).
+# UNKNOWN is typed, never NORMAL: no cell, no single positive lj92 avg, or a cell with no reference leg. NOT_APPLICABLE: a leg whose backend is not cpu (decided before anything else is read).
+$script:VenueHostSlowLj92Factor = [decimal]1.3
+# r2 (adversary-66e6f9e7.json A2): the logged avg is not only the measured Play's decodes. A decode a worker started BEFORE the session reset is charged after it, at its full duration
+# (video_mlv.c: the stats block after the decode returns), so up to one decode per prefetch worker (raw_prefetch_decoders) straddles the reset. Each reading is therefore an INTERVAL
+# that holds the measured Play's own mean whatever those decodes took (Get-VenueLj92StraddleBounds), and the tag is decided on the intervals: HOSTSLOW_PROVISIONAL only when the
+# leg's LOW bound is above factor x the reference's HIGH bound, NORMAL only when its HIGH bound is at or below factor x the reference's LOW bound, else UNKNOWN (straddle-ambiguous).
+# LIMIT, now ENFORCED (adversary-83bea53f.json A1, adversary-2a050564.json A1): the bound covers the decodes in flight at the session RESET only. Decodes a worker completes after the
+# app samples the Play's end (MainWindow.cpp :38308) and before it snapshots the stats (:38760), from frames still unclaimed in a pending request, and decodes after the reset but
+# before the Play's start sample (:34626-:34880), are charged too and are NOT bounded by D; the four logged numbers cannot bound them (the end-tail input 36.765 max=100.000
+# decodes=102 decoders=1 gave [36.138, 37.130] for a Play whose own mean was 35.500). So no interval from these four numbers is a measurement of the Play: every bound says so
+# (windowWhy, $script:VenueLj92WindowUnbounded), and Get-VenueHostSpeedTag issues NO verdict on a reading whose window is unbounded (-Lj92Unbounded: UNKNOWN
+# lj92-play-window-unbounded), whatever the intervals would say. The batch passes it on every reading. A verdict needs the app to log the in-window decode count and sum (a
+# building card); the readings, the reference median and the ratio are still carried on the row as data.
+$script:VenueLj92WindowUnbounded = "the overlap record logs no in-window decode count, so decodes charged after the Play's end sample or before its start sample are not bounded by its four numbers"
+
+function Get-VenueLj92StraddleBounds {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r2 (adversary-66e6f9e7.json A2): bounds on the mean LJ92 decode time of the measured Play's OWN prefetch-worker decodes, from one overlap_summary record:
+    -AvgMs (raw_prefetch_worker_lj92_ms_avg), -MaxMs (_ms_max), -Decodes (raw_prefetch_worker_decodes, n) and -Decoders (raw_prefetch_decoders, D). The app prints avg and max to 3
+    decimals, so each is within 0.0005 of its value. At most k <= D of the n counted decodes straddle the session reset (one in flight per worker), each charged at most max. The n - k
+    decodes of the Play itself then sum to at least (avg - 0.0005) x n - D x (max + 0.0005) and at most (avg + 0.0005) x n, so their mean lies in
+      low  = max(0, ((avg - 0.0005) x n - D x (max + 0.0005)) / (n - D))   (the worst case is k = D: the bound falls as k grows)
+      high = (avg + 0.0005) x n / (n - D)
+    low is rounded DOWN and high UP to 9 decimals, so rounding never narrows the interval. Returns { lowMs; highMs; why }: why is '' on a bound, else the reason and both are $null:
+    a value that is no [decimal] of the right sign, n <= D (no decode is known to be the Play's), a max below the avg (no such record exists), or a decimal overflow.
+    r3 (adversary-2a050564.json A1): and windowWhy, ALWAYS non-empty ($script:VenueLj92WindowUnbounded): these four numbers bound the reset straddle only, never the decodes charged
+    at the Play window's edges, so the interval is no measurement of the Play's own mean; the caller passes windowWhy to Get-VenueHostSpeedTag -Lj92Unbounded.
+    #>
+    param([AllowNull()][object]$AvgMs, [AllowNull()][object]$MaxMs, [AllowNull()][object]$Decodes, [AllowNull()][object]$Decoders)
+    $no = { param([string]$Why) [pscustomobject]@{ lowMs = $null; highMs = $null; why = $Why; windowWhy = $script:VenueLj92WindowUnbounded } }
+    foreach ($v in @($AvgMs, $MaxMs, $Decodes, $Decoders)) { if ($null -eq $v -or -not ($v -is [decimal] -or $v -is [long] -or $v -is [int])) { return (& $no 'lj92-bound-input-unreadable') } }
+    $avg = [decimal]$AvgMs; $max = [decimal]$MaxMs; $n = [decimal]$Decodes; $d = [decimal]$Decoders
+    $half = [decimal]0.0005; $scale = [decimal]1000000000
+    # the domain the leg's line can carry (avg and max: 9 integer and 9 fractional digits; decodes: 9 digits; decoders: 4), where every product below fits [decimal]'s 28 digits exactly
+    # r4 (adversary-7474d496.json A4 sibling): and avg and max are what the app PRINTS, QString::arg(x, 0, 'f', 3) (MainWindow.cpp :38774-38775): a value finer than 0.001 is a record
+    # no run can produce, no bound (the leg's reader and the batch's line grammar refuse it the same way)
+    $plain = { param([decimal]$x) $x -ge 0 -and $x -lt $scale -and ($x * 1000) -eq [decimal]::Truncate($x * 1000) }
+    if ($avg -le 0 -or -not (& $plain $avg) -or -not (& $plain $max) -or $n -le 0 -or $n -ge $scale -or $d -le 0 -or $d -gt 9999 -or $n -ne [decimal]::Truncate($n) -or $d -ne [decimal]::Truncate($d)) {
+        return (& $no 'lj92-bound-input-unreadable')
+    }
+    # r3 pass 7 (adversary-ba570653.json A2 sibling): the app runs at most 4 prefetch decoders (src/mlv/mlv_object.h:31 MLV_RAW_UINT16_PREFETCH_MAX_DECODERS): more is no record
+    if ($d -gt 4) { return (& $no 'lj92-decoders-above-the-app-cap-of-4') }
+    if ($n -le $d) { return (& $no "too-few-decodes-to-bound-the-reset-straddle: decodes=$n decoders=$d") }
+    # r3 pass 6 (adversary-d1fb1bf8.json A1 sibling): avg and max are printed by the same 3-place formatter, so a printed max below the printed avg cannot exist (no tolerance)
+    if ($max -lt $avg) { return (& $no 'lj92-max-below-avg') }
+    # r2 fix 1 (adversary-83bea53f.json A5): one decode can never take longer than all n together, so a max above the largest sum the avg allows ((avg + 0.0005) x n) is a record that
+    # cannot exist: no reading (it never classifies a leg or seeds the reference pool)
+    if ($max - $half -gt ($avg + $half) * $n) { return (& $no 'lj92-max-above-the-sum-of-all-decodes') }
+    try {
+        # numerators are exact (their digits fit); only the division rounds, so each result is then checked EXACTLY against its numerator and moved one 1e-9 step outward if the
+        # rounding put it on the wrong side: low x (n - D) <= lowNum and high x (n - D) >= highNum hold exactly
+        $lowNum = [Math]::Max([decimal]0, $avg - $half) * $n - $d * ($max + $half)
+        $highNum = ($avg + $half) * $n
+        $den = $n - $d
+        $low = $(if ($lowNum -le 0) { [decimal]0 } else { [decimal]::Floor(($lowNum / $den) * $scale) / $scale })
+        if ($lowNum -gt 0) { if ($low * $den -gt $lowNum) { $low -= 1 / $scale } elseif (($low + 1 / $scale) * $den -le $lowNum) { $low += 1 / $scale } }
+        $high = [decimal]::Ceiling(($highNum / $den) * $scale) / $scale
+        if ($high * $den -lt $highNum) { $high += 1 / $scale } elseif (($high - 1 / $scale) * $den -ge $highNum) { $high -= 1 / $scale }
+    } catch { return (& $no 'arithmetic-overflow') }
+    [pscustomobject]@{ lowMs = $low; highMs = $high; why = ''; windowWhy = $script:VenueLj92WindowUnbounded }
+}
+
+function Get-VenueHostSpeedTag {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1: the host-speed tag of one leg. -Cell is its identity string, -Backend the backend it runs, -Lj92Ms its raw_prefetch_worker_lj92_ms_avg ([decimal] > 0, or
+    $null when unread; -Lj92Why says why), -Reference the caller's reference legs ({ cell; lj92Ms }). Returns { hostSpeed = NORMAL | HOSTSLOW_PROVISIONAL | UNKNOWN | NOT_APPLICABLE; reason;
+    lj92Ms; refMedianMs; refN; ratio; factor }. Only references of the SAME cell (ordinal) with a positive [decimal] lj92Ms count; the reference is their LOWER median. HOSTSLOW_PROVISIONAL iff
+    lj92Ms > factor x refMedianMs (decimal: equality is NORMAL). -Factor must be a positive decimal; anything else throws (a factor that cannot judge is no rule).
+    #>
+    # r2 (adversary-66e6f9e7.json A2): -Lj92LowMs / -Lj92HighMs are the reading's straddle interval (Get-VenueLj92StraddleBounds), and a reference may carry lowMs / highMs the same way.
+    # Omitted (both), a reading is exact (low = high = lj92Ms) and the rule is the r1 rule unchanged. The tag is decided on the intervals: HOSTSLOW_PROVISIONAL iff low > factor x the lower
+    # median of the references' highs; NORMAL iff high <= factor x the lower median of their lows; else UNKNOWN (reset-straddle-ambiguous). The lower median is monotone in each value, so
+    # the clean reference median lies between those two medians, and each verdict holds whatever the straddling decodes took. One bound without the other, or bounds that are not
+    # 0 <= low <= lj92Ms <= high, is no reading (UNKNOWN); such a reference is skipped.
+    # r3 (adversary-2a050564.json A1): -Lj92Unbounded, when not empty, says why the reading's interval does not hold the Play's own mean (Get-VenueLj92StraddleBounds windowWhy): the
+    # tag is then UNKNOWN (lj92-play-window-unbounded: <why>) whatever the intervals say; the reading, the reference median and the ratio are still filled in as data.
+    # r3 (adversary-2a050564.json advisory A8): a reference's cell, lj92Ms, lowMs and highMs are read the same way from a dictionary (a hashtable) as from an object, so a hashtable's
+    # bounds are never invisible (read as an exact reading) and a malformed one is skipped.
+    param([AllowNull()][AllowEmptyString()][string]$Cell, [AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][object]$Lj92Ms, [AllowNull()][AllowEmptyString()][string]$Lj92Why = '',
+        [AllowNull()][AllowEmptyCollection()][object[]]$Reference = @(), [object]$Factor = $script:VenueHostSlowLj92Factor, [AllowNull()][object]$Lj92LowMs = $null, [AllowNull()][object]$Lj92HighMs = $null,
+        [AllowNull()][AllowEmptyString()][string]$Lj92Unbounded = '')
+    if (-not ($Factor -is [decimal]) -or $Factor -le 0) { throw "Get-VenueHostSpeedTag: -Factor must be a positive [decimal] (got '$Factor')" }
+    $t = [ordered]@{ hostSpeed = 'UNKNOWN'; reason = ''; lj92Ms = $null; lj92LowMs = $null; lj92HighMs = $null; refMedianMs = $null; refN = 0; ratio = $null; factor = $Factor }
+    if (-not [string]::Equals([string]$Backend, 'cpu', [StringComparison]::Ordinal)) { $t.hostSpeed = 'NOT_APPLICABLE'; $t.reason = "backend=$(if ([string]::IsNullOrEmpty($Backend)) { 'unknown' } else { $Backend })"; return [pscustomobject]$t }
+    if ([string]::IsNullOrEmpty($Cell)) { $t.reason = 'no-cell'; return [pscustomobject]$t }
+    if (-not ($Lj92Ms -is [decimal]) -or $Lj92Ms -le 0) { $t.reason = 'lj92-unreadable' + $(if ($Lj92Why) { ": $Lj92Why" }); return [pscustomobject]$t }
+    # (a reading's interval: exact when neither bound is given, else both, each a [decimal], 0 <= low <= value <= high; $null when it is no interval)
+    $interval = {
+        param($Value, $Low, $High)
+        if ($null -eq $Low -and $null -eq $High) { return , @([decimal]$Value, [decimal]$Value) }
+        if (-not ($Low -is [decimal]) -or -not ($High -is [decimal]) -or $Low -lt 0 -or $Low -gt $Value -or $High -lt $Value) { return $null }
+        , @([decimal]$Low, [decimal]$High)
+    }
+    $own = & $interval $Lj92Ms $Lj92LowMs $Lj92HighMs
+    if ($null -eq $own) { $t.reason = 'lj92-bounds-unreadable'; return [pscustomobject]$t }
+    $t.lj92Ms = $Lj92Ms; $t.lj92LowMs = $own[0]; $t.lj92HighMs = $own[1]
+    $ref = [Collections.Generic.List[decimal]]::new(); $refLow = [Collections.Generic.List[decimal]]::new(); $refHigh = [Collections.Generic.List[decimal]]::new()
+    # (a member of a reference: a dictionary key when it is a dictionary, else a property; absent is $null)
+    # r3 pass 6 (adversary-d1fb1bf8.json advisory A5): returned comma-wrapped, so a collection value (@('x'), @(25), @()) reaches the type checks as the collection it is (no
+    # [string] / [decimal], so the reference is skipped), never unrolled into a scalar or into nothing
+    $member = { param($o, [string]$k) if ($o -is [Collections.IDictionary]) { if ($o.Contains($k)) { , $o[$k] } } elseif ($null -ne $o -and $o.PSObject.Properties[$k]) { , $o.PSObject.Properties[$k].Value } }
+    foreach ($r in @($Reference)) {
+        if ($null -eq $r) { continue }
+        $rCell = & $member $r 'cell'; $rMs = & $member $r 'lj92Ms'
+        if ($rCell -is [string] -and [string]::Equals($rCell, $Cell, [StringComparison]::Ordinal) -and $rMs -is [decimal] -and $rMs -gt 0) {
+            $ri = & $interval $rMs (& $member $r 'lowMs') (& $member $r 'highMs')
+            if ($null -ne $ri) { $ref.Add([decimal]$rMs); $refLow.Add($ri[0]); $refHigh.Add($ri[1]) }
+        }
+    }
+    $t.refN = $ref.Count
+    # r3 pass 6 (adversary-d1fb1bf8.json advisory A7): an unbounded window is said FIRST, on a cell's first reading too (its reference median and ratio are filled in when it has one)
+    if (-not [string]::IsNullOrEmpty($Lj92Unbounded) -and $ref.Count -eq 0) { $t.reason = "lj92-play-window-unbounded: $Lj92Unbounded"; return [pscustomobject]$t }
+    if ($ref.Count -eq 0) { $t.reason = 'no-reference-leg-in-cell'; return [pscustomobject]$t }
+    $mid = [int][Math]::Floor(($ref.Count - 1) / 2)
+    $ref.Sort(); $refLow.Sort(); $refHigh.Sort()
+    $t.refMedianMs = $ref[$mid]
+    # r1 fix 2 (adversary-8d8a7762.json advisory A5): a ratio or threshold past [decimal]'s range is no judgement (UNKNOWN), never a throw out of the tagger
+    try { $ratio = $Lj92Ms / $t.refMedianMs; $limitHigh = $Factor * $refHigh[$mid]; $limitLow = $Factor * $refLow[$mid] } catch { $t.reason = 'arithmetic-overflow'; return [pscustomobject]$t }
+    $t.ratio = [Math]::Round($ratio, 4)
+    # r3 (adversary-2a050564.json A1): no verdict on a reading whose interval is no measurement of the Play (its window edges are unbounded)
+    if (-not [string]::IsNullOrEmpty($Lj92Unbounded)) { $t.hostSpeed = 'UNKNOWN'; $t.reason = "lj92-play-window-unbounded: $Lj92Unbounded"; return [pscustomobject]$t }
+    $t.hostSpeed = $(if ($own[0] -gt $limitHigh) { 'HOSTSLOW_PROVISIONAL' } elseif ($own[1] -le $limitLow) { 'NORMAL' } else { 'UNKNOWN' })
+    $t.reason = $(if ($t.hostSpeed -ceq 'UNKNOWN') { "reset-straddle-ambiguous: lj92 $($own[0])..$($own[1])ms vs $($Factor)x reference $($refLow[$mid])..$($refHigh[$mid])ms of $($ref.Count) legs" }
+        else { "lj92-avg-$($Lj92Ms)ms-vs-$($Factor)x-lower-median-$($t.refMedianMs)ms-of-$($ref.Count)-reference-legs" + $(if ($own[0] -ne $own[1] -or $refLow[$mid] -ne $refHigh[$mid]) { "-bounds-$($own[0])..$($own[1])-vs-$($refLow[$mid])..$($refHigh[$mid])" }) })
+    [pscustomobject]$t
+}
+
+function Get-VenueStdoutClaimLines {
+    <#
+    .SYNOPSIS
+    BENCH-HOSTSLOW-LJ92-COVARIATE-1 r4 (adversary-7474d496.json A3, its input: a second line `DVE_LJ92_PREFETCH_MS<U+212A>=45.680 ...` or `DVE_OUTCOME<U+212A>=INVALID`): the lines of a leg
+    child's stdout that CLAIM -Key: the key at the line's start after optional blanks, in any case, not followed by an ASCII name character. The name character is matched
+    CASE-SENSITIVELY ((?-i:[A-Za-z0-9_]), DualVenueRunner.psm1 $script:DvNameChar): under ignore-case .NET folds U+212A (Kelvin sign) and U+0130 into [A-Za-z], so the batch's
+    `-match '(?![A-Za-z0-9_])'` took the Kelvin line for a longer key and hid the second claim. Culture-invariant (no tr-TR dotless-i fold). A bare key with no `=` is a claim too.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Lines, [Parameter(Mandatory)][ValidatePattern('\A[A-Z0-9_]+\z')][string]$Key)
+    $re = [regex]::new('\A\s*' + [regex]::Escape($Key) + '(?!(?-i:[A-Za-z0-9_]))', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $claims = [Collections.Generic.List[string]]::new()
+    foreach ($l in @($Lines)) { if ($null -ne $l -and $re.IsMatch([string]$l)) { $claims.Add([string]$l) } }
+    # (each line is emitted on its own, never comma-wrapped: the batch collects them with @(...), which would see a wrapped array as ONE claim)
+    $claims.ToArray()
+}
+
 Export-ModuleMember -Function New-VenueCapsProbeId, Get-VenueDriverScriptMissing, Get-VenueMainRoot, Get-VenueClaimPath, Get-VenueClaim, Get-VenueClaimStaleReason, Request-VenueClaim, Release-VenueClaim,
     Get-VenueTicketDir, New-VenueTicket, Get-VenueTickets, Get-VenueTicketStaleReason, Get-VenueTicketProbeStaleSec, Update-VenueTicket, Remove-VenueTicket, Get-VenueClaimStatus, Format-VenueClaimStatus, Format-VenueTicketQueue,
     ConvertFrom-VenueGateLog, Get-VenueQuietRateTable, Format-VenueQuietRateTable, Select-VenueQuietWindow,
     Get-VenueSupplementarySpecSkip, Get-VenueSupplementaryIdle, Get-VenueStagedBuildManifest, Get-VenueStagedArtifactNames, Get-VenueRemoteJobIds, Get-VenueRemoteJobState, Invoke-VenueBoundedProcess, Complete-VenueProcess,
-    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
+    Get-VenueJobResult, Request-VenueJobCancel, Read-VenueLeaseBatchReceipt, Get-VenueInterleavedLegPlan, Get-VenueLegPreLoadSample, Get-VenueLegPreLoadMean, Get-VenueHostSpeedTag, Get-VenueLj92StraddleBounds, Get-VenueStdoutClaimLines, Test-VenueLegTerminalSampleCountable, ConvertFrom-VenueSmokeHostLoad, ConvertFrom-VenueSmokeResultText, Find-VenueJsonDuplicateMember, Get-VenuePlannedLegType, Get-VenueLegHostLoad, Limit-VenueHostLoadToDeadline, Get-VenueReceiptLj92BeforeDeadline, Test-VenueReceiptIsExportLeg,Get-VenueReferenceHostLoadRefusal, Get-VenueReferenceArmVerdict, Get-VenueLeaseLedgerPath, Read-VenueLeaseLedger, Add-VenueLeaseLedger, Get-VenueLeaseBudgetWait, Get-VenueRunStartCap, Get-VenueLegPlaySeconds, Get-VenuePlanPlaySeconds, ConvertTo-VenueStartCapTime,Get-VenueLeaseCaps, Resolve-VenueLeaseCaps,
     Get-VenueClaimAgeSec, Update-VenueClaim, Start-VenueKeeper, Stop-VenueKeeper, Start-VenueClaimKeeper, Get-VenueClaimKeeperLoss, New-VenueJobLivenessWrite, Write-VenueJobLiveness, Test-VenueJobLivenessReadback, Start-VenueJobLiveness, Stop-VenueJobLiveness
