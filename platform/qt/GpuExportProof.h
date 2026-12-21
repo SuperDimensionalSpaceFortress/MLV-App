@@ -156,6 +156,9 @@ bool roundTripFilenameBytes( const QByteArray &rawName, QString *decodedOut = nu
 QString revocationMarkerPath( const QString &proofPath );
 bool isRevoked( const QString &proofPath );
 bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error = nullptr );
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A7): a test seam. While set, writeRevocationMarker writes
+ * nothing and reports failure (the proof store and the settings backend both out of reach). Only tests set it. */
+std::atomic<bool> &revocationWriteFailsForTest();
 bool clearRevocationMarker( const QString &proofPath, QString *error = nullptr );
 
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else

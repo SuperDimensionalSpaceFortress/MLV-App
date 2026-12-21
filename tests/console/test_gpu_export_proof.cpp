@@ -2492,6 +2492,166 @@ TEST(GpuExportProof, R11BAMapThatCannotBeReadIsAChangeAtEveryLook)
 #endif
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3 = ca447318 A1): a look with a positive deadline W = 150 ms
+ * takes this process's hold at once and is then descheduled between the two waits for D ms (swept 0 to 300 ms in 25 ms
+ * steps, through the seam), with the cross-process lock free. A lock taken after the deadline has passed does not
+ * authorize: every D past W is refused in every trial; every D well inside it (D <= W - 50) is held (fastest of three
+ * trials, so one host stall does not decide a point). Control: a 0 ms caller (a probe with no deadline to keep) still
+ * takes a free lock after the same pause. */
+static std::atomic<int> g_r12BetweenWaitsDelayMs{ 0 };
+static void r12DelayBetweenWaits() { QThread::msleep(static_cast<unsigned long>(g_r12BetweenWaitsDelayMs.load())); }
+
+TEST(GpuExportProof, R12AALockTakenAfterThePositiveDeadlineIsRefused)
+{
+    const int waitMs = 150;
+    int points = 0;
+    bool earlyHeld = true;
+    bool lateRefused = true;
+    fpmMapStateLockBetweenWaitsForTest() = &r12DelayBetweenWaits;
+    for( int delayMs = 0; delayMs <= 300; delayMs += 25 )
+    {
+        g_r12BetweenWaitsDelayMs = delayMs;
+        bool anyHeld = false;
+        bool everyTrialRefused = true;
+        for( int trial = 0; trial < 3; ++trial )
+        {
+            bool held = false;
+            {
+                const FpmMapStateLock look(waitMs);
+                held = look.held();
+            }
+            if( held ) { anyHeld = true; everyTrialRefused = false; }
+        }
+        if( delayMs <= waitMs - 50 && !anyHeld ) earlyHeld = false;
+        if( delayMs > waitMs && !everyTrialRefused ) lateRefused = false;
+        ++points;
+    }
+    g_r12BetweenWaitsDelayMs = 50;
+    bool probeHeld = false;
+    {
+        const FpmMapStateLock probe(0);
+        probeHeld = probe.held();
+    }
+    fpmMapStateLockBetweenWaitsForTest() = nullptr;
+    g_r12BetweenWaitsDelayMs = 0;
+    ASSERT_EQ(13, points);
+    ASSERT_TRUE(earlyHeld);
+    ASSERT_TRUE(lateRefused);
+    ASSERT_TRUE(probeHeld);
+}
+
+/* r12 (adversary 0616f786 A7): the proof store is out of reach when clip A's failing receipt arrives (the passing proof is
+ * not visible: moved away), and the revocation's marker and settings writes both fail (the seam). The maps then change
+ * and the run ends as a cancellation. When the store comes back with the old passing proof, nothing on disk revokes it,
+ * so the run itself must keep the gate locked. */
+TEST(GpuExportProof, R12AAReceiptRevocationThatPersistedNothingKeepsTheGateLocked)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    std::atomic<unsigned long long> generation{ 7 };
+    m.setMapStateGeneration([&]() { return generation.load(); });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+    const QString proofPath = m.gpuProofPath();
+    const QString away = proofPath + QStringLiteral(".r12-away");
+    bool injected = false;
+    QMetaObject::Connection firstReceipt = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( injected || id != QLatin1String(BatchManager::kProofGpuId) || ev.value(QStringLiteral("event")).toString() != QStringLiteral("gpu") )
+                return;
+            injected = true;
+            ++generation;   /* the maps change after clip A's failing receipt */
+            QJsonObject b = ev;
+            b.insert(QStringLiteral("clip"), QStringLiteral("B"));
+            emit m.pool().jobEvent(QString::fromLatin1(BatchManager::kProofGpuId), b);
+        });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    const bool movedAway = QFile::rename(proofPath, away);   /* the store is out of reach: the proof is not visible */
+    gpu_export_proof::revocationWriteFailsForTest() = true;   /* neither the marker nor the settings can be written */
+    const bool finished = waitUntil([&]() { return !m.gpuVerificationRunning(); });
+    gpu_export_proof::revocationWriteFailsForTest() = false;
+    QObject::disconnect(firstReceipt);
+    const bool movedBack = QFile::rename(away, proofPath);   /* the store is back, with the old passing proof */
+    const bool revokedOnDisk = gpu_export_proof::isRevoked(proofPath);
+    const bool allowed = m.gpuExportAllowed();
+    ASSERT_TRUE(movedAway);
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(movedBack);
+    ASSERT_FALSE(revokedOnDisk);   /* control: nothing on disk revokes the old proof */
+    ASSERT_FALSE(allowed);
+    ASSERT_FALSE(m.cachedGpuGateSnapshot().allowed);
+}
+
+/* r12 (adversary 0616f786 A7 siblings BatchManager.cpp:1691, 1977, 1713, 1727): the setup fails (its scratch folder's name
+ * is a file) while the proof store is out of reach (the passing proof moved away) and the revocation's writes fail (the
+ * seam). Case 1: the maps change before the setup's completion (the persisted-revocation route); case 2: they do not (the
+ * completion's own removal and revocation, invalidateGpuProofOnFailure). Either way, when the store comes back with the old
+ * passing proof, the gate stays locked. */
+TEST(GpuExportProof, R12BSetupRevocationThatPersistedNothingKeepsTheGateLocked)
+{
+    for( int changeCase = 0; changeCase < 2; ++changeCase )
+    {
+        ScopedSettings settings;
+        ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+        QTemporaryDir store;
+        QTemporaryDir scratchParent;
+        QTemporaryDir outDir;
+        ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+        BatchManager m(store.path());
+        m.setGpuIdentityForTest(identity());
+        m.setGpuProofScratchParentForTest(scratchParent.path());
+        QString error;
+        ASSERT_TRUE(m.loadQueue(&error));
+        ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+        m.setDispatchHold([]() { return false; });
+        std::atomic<int> calls{ 0 };
+        std::atomic<bool> changeAtCompletion{ false };
+        /* look 0: the start; look 1: the setup worker's revocation; look 2 on: the completion and later */
+        m.setMapStateGeneration([&]() -> unsigned long long { return ( calls++ >= 2 && changeAtCompletion.load() ) ? 8 : 7; });
+        ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+        ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        ASSERT_TRUE(m.gpuExportAllowed());
+        {
+            QFile squat(QDir(scratchParent.path()).filePath(QStringLiteral(".mlvapp-gpu-proof")));
+            ASSERT_TRUE(squat.open(QIODevice::WriteOnly));
+            squat.write("x", 1);
+        }
+        const QString proofPath = m.gpuProofPath();
+        const QString away = proofPath + QStringLiteral(".r12-away");
+        const bool movedAway = QFile::rename(proofPath, away);
+        gpu_export_proof::revocationWriteFailsForTest() = true;
+        calls = 0;
+        changeAtCompletion = changeCase == 0;
+        const bool started = m.verifyGpuExport(QStringLiteral("j1"), &error);
+        const bool finished = waitUntil([&]() { return !m.gpuVerificationRunning(); });
+        gpu_export_proof::revocationWriteFailsForTest() = false;
+        const bool movedBack = QFile::rename(away, proofPath);
+        const bool revokedOnDisk = gpu_export_proof::isRevoked(proofPath);
+        const bool allowed = m.gpuExportAllowed();
+        ASSERT_TRUE(movedAway) << "case " << changeCase;
+        ASSERT_TRUE(started) << "case " << changeCase;
+        ASSERT_TRUE(finished) << "case " << changeCase;
+        ASSERT_TRUE(movedBack) << "case " << changeCase;
+        ASSERT_FALSE(revokedOnDisk) << "case " << changeCase;
+        ASSERT_FALSE(allowed) << "case " << changeCase;
+    }
+}
+
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
 {
     ScopedSettings settings;

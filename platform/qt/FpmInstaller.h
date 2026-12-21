@@ -63,6 +63,14 @@ inline bool fpmMapStateLockTaken( bool taken, QLockFile::LockError error )
     return taken;
 }
 
+// r12 (adversary 0616f786 A3): a test seam run between the two waits (this process's hold, then the other processes'),
+// where a caller can be descheduled past its deadline. Only tests set it.
+inline std::atomic<void ( * )()> &fpmMapStateLockBetweenWaitsForTest()
+{
+    static std::atomic<void ( * )()> hook{ nullptr };
+    return hook;
+}
+
 class FpmMapStateLock
 {
 public:
@@ -84,6 +92,7 @@ public:
         const int fileWaitMs = static_cast<int>( qMax<qint64>( 0, waitMs - waited.elapsed() ) );
         if( s.depth++ == 0 )
         {
+            if( void ( *between )() = fpmMapStateLockBetweenWaitsForTest().load() ) between();
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );

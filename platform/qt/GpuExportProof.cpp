@@ -1513,11 +1513,22 @@ bool isRevoked( const QString &proofPath )
     return settings && settings->contains( revocationSettingsKey( proofPath ) );
 }
 
+std::atomic<bool> &revocationWriteFailsForTest()
+{
+    static std::atomic<bool> fails{ false };
+    return fails;
+}
+
 bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error )
 {
     if( proofPath.isEmpty() )
     {
         if( error ) *error = QStringLiteral("invalid revocation marker path");
+        return false;
+    }
+    if( revocationWriteFailsForTest().load( std::memory_order_acquire ) )   // r12 (adversary 0616f786 A7): a test seam
+    {
+        if( error ) *error = QStringLiteral("could not persist proof revocation (test: store and settings out of reach)");
         return false;
     }
     /* Secondary persistent revocation in QSettings (keyed by canonical proof path) guarantees lockout
