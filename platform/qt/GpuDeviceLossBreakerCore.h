@@ -155,9 +155,10 @@ inline std::string profileKey(const std::string & glRenderer, const std::string 
 }
 
 /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): the key a startup-probe loss is stored and counted on. Every build
- * before r19 stored such a loss on blankProfileKey(), and stored an ordinary loss whose capture read no GL identity and no clip
- * there too, so a row on that key proves no startup-probe loss. This key is one no build before r19 wrote, and no profileKey can
- * form: sanitize turns every '/' into '|'. The stored form is unchanged ("utcMs|key", parse takes the key whole), so an older
+ * before r19 stored such a loss on blankProfileKey(), and the builds before r17 (sol r14 B1, which charged it to nothing) also
+ * stored an ordinary loss whose capture read no GL identity and no clip there, so a row on that key proves no startup-probe loss
+ * (adversary 70a02243:A3: the claim is about those older builds, not r17 and r18). This key is one no build before r19 wrote,
+ * and no profileKey can form: sanitize turns every '/' into '|'. The stored form is unchanged ("utcMs|key", parse takes the key whole), so an older
  * build reads the row and keeps it; it never counts it as its own startup key. */
 constexpr const char * kStartupLossKey = "startup/unknown;unknown;unknown";
 

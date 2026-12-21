@@ -3817,6 +3817,15 @@ TEST(PlaybackBackendApply, AProbeLossWithAClipOpenBooksTheStartupKeyNotTheClip)
 // the session and the store show after the queued handler ran.
 namespace
 {
+// r19 (adversary ea70fe00:A4, 70a02243:A2): the row count, then each stored row as <length>:<row>, so no other split of the same
+// text (one row holding two joined, or a row boundary moved) reads the same.
+std::string lengthPrefixedRows(const QStringList &rows)
+{
+    std::string out = std::to_string(rows.size());
+    for (const QString &row : rows) out += " " + std::to_string(row.toStdString().size()) + ":" + row.toStdString();
+    return out;
+}
+
 std::string aProbeLossOverOneStoredRow(const QString &storedRow)
 {
     namespace core = GpuDeviceLossBreakerCore;
@@ -3843,8 +3852,7 @@ std::string aProbeLossOverOneStoredRow(const QString &storedRow)
     playback_backend::profilingPresetChanged(false);
     return "names=" + createdNames() + " lost=" + std::to_string(lost ? 1 : 0) + " suppressed=" + std::to_string(suppressed)
         + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0)
-        + " rows=" + std::to_string(storedRecentLosses().size()) + ":" // r19 (adversary ea70fe00:A4): the count, so one row
-        + storedRecentLosses().join(QStringLiteral("|")).toStdString() // holding the joined text never passes as two
+        + " rows=" + lengthPrefixedRows(storedRecentLosses())
         + " notice=" + (breaker.notices.isEmpty() ? std::string("<none>") : breaker.notices.last().toStdString());
 }
 } // namespace
@@ -3872,8 +3880,11 @@ TEST(PlaybackBackendApply, ALegacyUnknownKeyRowIsNoPriorStartupLossAfterAnUpgrad
         const std::string row = std::to_string(1760000000000LL - before) + "|" + storedKey;
         const std::string tag = std::string("stored=") + storedKey + " before=" + std::to_string(before) + " ";
         const bool repeat = !legacy && inWindow;
+        QStringList wantRows;
+        if (inWindow) wantRows << QString::fromStdString(row);
+        wantRows << QString::fromStdString(probeRow);
         const std::string want = "names=[cuda] lost=1 suppressed=1 safe start=" + std::string(repeat ? "1" : "0")
-            + " rows=" + (inWindow ? "2:" + row + "|" : std::string("1:")) + probeRow + " notice=" + (repeat ? flagSet : session);
+            + " rows=" + lengthPrefixedRows(wantRows) + " notice=" + (repeat ? flagSet : session);
         ASSERT_EQ(tag + want, tag + aProbeLossOverOneStoredRow(QString::fromStdString(row)));
         ++points;
     }

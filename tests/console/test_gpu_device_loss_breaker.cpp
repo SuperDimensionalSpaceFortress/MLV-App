@@ -113,16 +113,18 @@ TEST(GpuDeviceLossBreaker, NoProfileKeyIsTheStartupLossKeyAndItsRowParsesWhole)
     ASSERT_EQ(std::string("unknown;unknown;unknown"), core::blankProfileKey());
     std::vector<std::string> parts = {"", "startup", "startup/unknown", "startup/unknown;unknown;unknown", "/", "\\", "a/b",
                                       "unknown", "unknown;unknown", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "610.74"};
-    for (int b = 1; b < 256; ++b) parts.push_back(std::string(1, static_cast<char>(b)));
+    // r19 (adversary 70a02243:A4): the NUL byte too, and both clip encodings
+    for (int b = 0; b < 256; ++b) parts.push_back(std::string(1, static_cast<char>(b)));
     int points = 0;
     for (const std::string & renderer : parts)
     for (const std::string & driver : {std::string(), std::string("610.74"), std::string("startup/"), renderer})
     for (const int w : {0, 1920})
+    for (const bool compressed : {false, true})
     {
-        const std::string key = core::profileKey(renderer, driver, w, w ? 1080 : 0, 14, false);
+        const std::string key = core::profileKey(renderer, driver, w, w ? 1080 : 0, 14, compressed);
         ASSERT_TRUE(key.find('/') == std::string::npos);
         ASSERT_TRUE(key != startup);
-        const std::string handled = core::handledLossKey(false, renderer, driver, w, w ? 1080 : 0, 14, false);
+        const std::string handled = core::handledLossKey(false, renderer, driver, w, w ? 1080 : 0, 14, compressed);
         ASSERT_TRUE(handled != startup);
         ASSERT_EQ(key == core::blankProfileKey() ? std::string() : key, handled);
         ++points;
@@ -1579,22 +1581,25 @@ TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileK
     const int end = breaker.indexOf(QStringLiteral("\n}\n"), start);
     ASSERT_TRUE(end > start);
     const QString body = breaker.mid(start, end - start);
-    const int clock = body.indexOf(QStringLiteral("currentUtcMs()"));
-    // r17 (adversary 07ec20c4:A5): the bare name, so a spaced call (`profileKey (`) or a key held in a variable formed by one
-    // is seen too.
-    // r19 (sol r18 B1): the handler forms its key through core::handledLossKey, which formats the profile key; either name counts,
-    // in any case (adversary ea70fe00:A3: core::blankProfileKey() formats one too, and its capital P hid it from the search).
-    const int bare = body.indexOf(QStringLiteral("profilekey"), 0, Qt::CaseInsensitive);
-    const int handled = body.indexOf(QStringLiteral("losskey"), 0, Qt::CaseInsensitive);
-    const int key = bare < 0 ? handled : handled < 0 ? bare : std::min(bare, handled);
+    // r19 (adversary 70a02243:A1): the live statement, so a comment that names currentUtcMs() is not taken for the reading.
+    const int clock = body.indexOf(QStringLiteral("const long long beforeStore = currentUtcMs();"));
+    // r17 (adversary 07ec20c4:A5): a spaced call (`profileKey (`) is seen too, and so is a key held in a variable formed by one.
+    // r19 (sol r18 B1, adversary ea70fe00:A3, 70a02243:A1): any key-forming call, core::profileKey, core::blankProfileKey or
+    // core::handledLossKey, by its call (a name and an opening bracket), so renaming a variable to one ending in LossKey forms
+    // no key.
+    const QRegularExpressionMatch call =
+        QRegularExpression(QStringLiteral("\\w*(?:[Pp]rofile[Kk]ey|[Ll]oss[Kk]ey)\\s*\\(")).match(body);
+    const int key = call.hasMatch() ? call.capturedStart() : -1;
     ASSERT_TRUE(clock > 0);
     ASSERT_TRUE(key > 0);
     ASSERT_EQ(std::string("first clock reading before the first profile key"),
               std::string(clock < key ? "first clock reading before the first profile key"
                                       : "a profile key before the first clock reading"));
-    // The captured identity and clip are read before that clock reading.
-    ASSERT_TRUE(body.indexOf(QStringLiteral("g_lossCapture.gl")) < clock);
-    ASSERT_TRUE(body.indexOf(QStringLiteral("unpackClip(g_lossCapture.clip)")) < clock);
+    // The captured identity and clip are read before that clock reading (and are there: a missing spelling is no pass).
+    const int gl = body.indexOf(QStringLiteral("g_lossCapture.gl"));
+    const int clip = body.indexOf(QStringLiteral("unpackClip(g_lossCapture.clip)"));
+    ASSERT_TRUE(gl > 0 && gl < clock);
+    ASSERT_TRUE(clip > 0 && clip < clock);
 }
 
 namespace
