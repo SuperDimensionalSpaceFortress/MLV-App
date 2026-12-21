@@ -966,19 +966,17 @@ public static class MlvAgyParser {
         return System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineQpc;
     }
 
-    private static string DecodeSpanBounded(ReadOnlySpan<byte> span, bool isEscaped, long deadlineQpc, out bool timedOut) {
+    private static string DecodeUtf8SliceBounded(byte[] utf8, int start, int length, bool isEscaped, long deadlineQpc, out bool timedOut) {
         timedOut = false;
-        var dec = new System.Text.UTF8Encoding(false).GetDecoder();
-        var sb = new System.Text.StringBuilder(span.Length);
+        var dec = new System.Text.UTF8Encoding(false, true).GetDecoder();
+        var sb = new System.Text.StringBuilder(length);
         char[] cBuf = new char[4096];
-        byte[] bBuf = new byte[4096];
         int offset = 0;
-        while (offset < span.Length) {
+        while (offset < length) {
             if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
-            int chunk = Math.Min(4096, span.Length - offset);
-            span.Slice(offset, chunk).CopyTo(bBuf);
-            bool flush = (offset + chunk >= span.Length);
-            int chars = dec.GetChars(bBuf, 0, chunk, cBuf, 0, flush);
+            int chunk = Math.Min(4096, length - offset);
+            bool flush = (offset + chunk >= length);
+            int chars = dec.GetChars(utf8, start + offset, chunk, cBuf, 0, flush);
             sb.Append(cBuf, 0, chars);
             offset += chunk;
         }
@@ -1012,24 +1010,122 @@ public static class MlvAgyParser {
         return unescaped.ToString();
     }
 
-    private static byte[] EncodeBounded(string s, int start, int count, long deadlineQpc, out bool timedOut) {
+    private static bool IsHexByte(byte b) {
+        return (b >= (byte)'0' && b <= (byte)'9') || (b >= (byte)'a' && b <= (byte)'f') || (b >= (byte)'A' && b <= (byte)'F');
+    }
+
+    private static int SkipJsonWs(byte[] utf8, int pos, int len, long deadlineQpc, out bool timedOut) {
         timedOut = false;
-        var enc = new System.Text.UTF8Encoding(false);
-        using (var ms = new MemoryStream(count)) {
-            var encoder = enc.GetEncoder();
-            char[] inBuf = new char[4096];
-            byte[] outBuf = new byte[enc.GetMaxByteCount(4096)];
-            int offset = 0;
-            while (offset < count) {
-                if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
-                int chunk = Math.Min(4096, count - offset);
-                s.CopyTo(start + offset, inBuf, 0, chunk);
-                bool flush = (offset + chunk >= count);
-                int bytesWritten = encoder.GetBytes(inBuf, 0, chunk, outBuf, 0, flush);
-                ms.Write(outBuf, 0, bytesWritten);
-                offset += chunk;
+        while (pos < len) {
+            if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return pos; }
+            byte b = utf8[pos];
+            if (b == (byte)' ' || b == (byte)'\t' || b == (byte)'\r' || b == (byte)'\n') pos++;
+            else break;
+        }
+        return pos;
+    }
+
+    private static bool ScanJsonString(byte[] utf8, ref int pos, int len, long deadlineQpc, out int strStart, out int strLen, out bool hasEscapes, out bool timedOut) {
+        strStart = 0; strLen = 0; hasEscapes = false; timedOut = false;
+        if (pos >= len || utf8[pos] != (byte)'"') return false;
+        pos++;
+        strStart = pos;
+        while (pos < len) {
+            if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+            byte b = utf8[pos];
+            if (b == (byte)'"') {
+                strLen = pos - strStart;
+                pos++;
+                return true;
             }
-            return ms.ToArray();
+            if (b < 0x20) return false;
+            if (b == (byte)'\\') {
+                hasEscapes = true;
+                pos++;
+                if (pos >= len) return false;
+                byte esc = utf8[pos++];
+                if (esc == (byte)'u') {
+                    if (pos + 4 > len) return false;
+                    for (int k = 0; k < 4; k++) {
+                        if (!IsHexByte(utf8[pos++])) return false;
+                    }
+                } else if (esc != (byte)'"' && esc != (byte)'\\' && esc != (byte)'/' && esc != (byte)'b' && esc != (byte)'f' && esc != (byte)'n' && esc != (byte)'r' && esc != (byte)'t') {
+                    return false;
+                }
+            } else {
+                pos++;
+            }
+        }
+        return false;
+    }
+
+    private static bool ScanJsonNumber(byte[] utf8, ref int pos, int len, long deadlineQpc, out int numStart, out int numLen, out bool timedOut) {
+        numStart = pos; numLen = 0; timedOut = false;
+        if (pos < len && utf8[pos] == (byte)'-') pos++;
+        if (pos >= len) return false;
+        if (utf8[pos] == (byte)'0') {
+            pos++;
+        } else if (utf8[pos] >= (byte)'1' && utf8[pos] <= (byte)'9') {
+            pos++;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        } else {
+            return false;
+        }
+        if (pos < len && utf8[pos] == (byte)'.') {
+            pos++;
+            if (pos >= len || utf8[pos] < (byte)'0' || utf8[pos] > (byte)'9') return false;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        }
+        if (pos < len && (utf8[pos] == (byte)'e' || utf8[pos] == (byte)'E')) {
+            pos++;
+            if (pos < len && (utf8[pos] == (byte)'+' || utf8[pos] == (byte)'-')) pos++;
+            if (pos >= len || utf8[pos] < (byte)'0' || utf8[pos] > (byte)'9') return false;
+            while (pos < len && utf8[pos] >= (byte)'0' && utf8[pos] <= (byte)'9') {
+                if ((pos & 4095) == 0 && DeadlineExpired(deadlineQpc)) { timedOut = true; return false; }
+                pos++;
+            }
+        }
+        numLen = pos - numStart;
+        return numLen > 0;
+    }
+
+    private sealed class JsonFrame {
+        public bool IsObject;
+        public HashSet<string> Keys;
+        public int State; // 0: start, 1: expect key/end, 2: expect colon, 3: expect value, 4: expect comma/end
+        public string ActiveKey;
+    }
+
+    private static byte[] EncodeBounded(string s, int start, int count, long deadlineQpc, out bool timedOut, out bool badEncoding) {
+        timedOut = false;
+        badEncoding = false;
+        var enc = new System.Text.UTF8Encoding(false, true);
+        try {
+            using (var ms = new MemoryStream(count)) {
+                var encoder = enc.GetEncoder();
+                char[] inBuf = new char[4096];
+                byte[] outBuf = new byte[enc.GetMaxByteCount(4096)];
+                int offset = 0;
+                while (offset < count) {
+                    if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
+                    int chunk = Math.Min(4096, count - offset);
+                    s.CopyTo(start + offset, inBuf, 0, chunk);
+                    bool flush = (offset + chunk >= count);
+                    int bytesWritten = encoder.GetBytes(inBuf, 0, chunk, outBuf, 0, flush);
+                    ms.Write(outBuf, 0, bytesWritten);
+                    offset += chunk;
+                }
+                return ms.ToArray();
+            }
+        } catch (System.Text.EncoderFallbackException) {
+            badEncoding = true;
+            return null;
         }
     }
 
@@ -1065,124 +1161,214 @@ public static class MlvAgyParser {
             }
             lineStart = (nl >= 0) ? (nl + 1) : len;
             if (tEnd <= tStart) continue;
-            bool encTimedOut;
-            byte[] utf8 = EncodeBounded(stdout, tStart, tEnd - tStart, deadlineQpc, out encTimedOut);
+            bool encTimedOut, badEncoding;
+            byte[] utf8 = EncodeBounded(stdout, tStart, tEnd - tStart, deadlineQpc, out encTimedOut, out badEncoding);
             if (encTimedOut) { res.TimedOut = true; return res; }
-            try {
-                var objStack = new Stack<HashSet<string>>();
-                int depth = 0;
-                string p1 = null, p2 = null, p3 = null;
-                bool lineDup = false;
-                string lineEvent = null;
-                bool rootIsObject = false;
-                string lineInitModel = null;
-                string lineStatus = null, lineReason = null, lineResponse = null;
-                bool lineReasonInvalid = false;
-                long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
-                bool lineParsedOk = false;
-                int pos = 0;
-                int window = Math.Min(65536, utf8.Length);
-                var state = new JsonReaderState(opts);
-                while (true) {
-                    if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
-                    bool isFinal = (pos + window >= utf8.Length);
-                    var reader = new Utf8JsonReader(new ReadOnlySpan<byte>(utf8, pos, window), isFinal, state);
-                    while (reader.Read()) {
-                        if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
-                        if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal) &&
-                            reader.TokenType != JsonTokenType.PropertyName && reader.TokenType != JsonTokenType.String && reader.TokenType != JsonTokenType.Null &&
-                            reader.TokenType != JsonTokenType.EndObject && reader.TokenType != JsonTokenType.EndArray) {
-                            lineReasonInvalid = true;
+            if (badEncoding) { res.MalformedJson = true; continue; }
+            var stack = new List<JsonFrame>();
+            bool lineDup = false;
+            string lineEvent = null;
+            bool rootIsObject = false;
+            string lineInitModel = null;
+            string lineStatus = null, lineReason = null, lineResponse = null;
+            bool lineReasonInvalid = false;
+            long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
+            bool lineMalformed = false;
+            int pos = 0;
+            int uLen = utf8.Length;
+            bool wsTimedOut;
+            pos = SkipJsonWs(utf8, pos, uLen, deadlineQpc, out wsTimedOut);
+            if (wsTimedOut) { res.TimedOut = true; return res; }
+            bool rootDone = false;
+            while (!lineMalformed) {
+                if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                pos = SkipJsonWs(utf8, pos, uLen, deadlineQpc, out wsTimedOut);
+                if (wsTimedOut) { res.TimedOut = true; return res; }
+                if (stack.Count == 0) {
+                    if (rootDone) {
+                        if (pos < uLen) lineMalformed = true;
+                        break;
+                    }
+                    if (pos >= uLen) { lineMalformed = true; break; }
+                    byte ch = utf8[pos];
+                    if (ch == (byte)'{') {
+                        rootIsObject = true;
+                        pos++;
+                        stack.Add(new JsonFrame { IsObject = true, Keys = new HashSet<string>(StringComparer.Ordinal), State = 0 });
+                    } else if (ch == (byte)'[') {
+                        pos++;
+                        stack.Add(new JsonFrame { IsObject = false, State = 0 });
+                    } else {
+                        int dStart, dLen; bool dEsc, dTo;
+                        if (ch == (byte)'"') {
+                            if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out dStart, out dLen, out dEsc, out dTo)) {
+                                if (dTo) { res.TimedOut = true; return res; }
+                                lineMalformed = true;
+                            }
+                        } else if (ch == (byte)'-' || (ch >= (byte)'0' && ch <= (byte)'9')) {
+                            if (!ScanJsonNumber(utf8, ref pos, uLen, deadlineQpc, out dStart, out dLen, out dTo)) {
+                                if (dTo) { res.TimedOut = true; return res; }
+                                lineMalformed = true;
+                            }
+                        } else if (pos + 4 <= uLen && utf8[pos] == (byte)'t' && utf8[pos + 1] == (byte)'r' && utf8[pos + 2] == (byte)'u' && utf8[pos + 3] == (byte)'e') {
+                            pos += 4;
+                        } else if (pos + 5 <= uLen && utf8[pos] == (byte)'f' && utf8[pos + 1] == (byte)'a' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'s' && utf8[pos + 4] == (byte)'e') {
+                            pos += 5;
+                        } else if (pos + 4 <= uLen && utf8[pos] == (byte)'n' && utf8[pos + 1] == (byte)'u' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'l') {
+                            pos += 4;
+                        } else {
+                            lineMalformed = true;
                         }
-                        switch (reader.TokenType) {
-                            case JsonTokenType.StartObject:
-                                if (depth == 0) rootIsObject = true;
-                                depth++;
-                                objStack.Push(new HashSet<string>(StringComparer.Ordinal));
-                                break;
-                            case JsonTokenType.EndObject:
-                                if (objStack.Count > 0) objStack.Pop();
-                                depth--;
-                                break;
-                            case JsonTokenType.StartArray:
-                                depth++;
-                                objStack.Push(null);
-                                break;
-                            case JsonTokenType.EndArray:
-                                if (objStack.Count > 0) objStack.Pop();
-                                depth--;
-                                break;
-                            case JsonTokenType.PropertyName: {
-                                string name;
-                                if (reader.ValueSpan.Length <= 4096) {
-                                    name = reader.GetString();
-                                } else {
-                                    bool strTimedOut;
-                                    name = DecodeSpanBounded(reader.ValueSpan, reader.ValueIsEscaped, deadlineQpc, out strTimedOut);
-                                    if (strTimedOut) { res.TimedOut = true; return res; }
-                                }
-                                var curSet = objStack.Count > 0 ? objStack.Peek() : null;
-                                if (curSet != null && !curSet.Add(name)) lineDup = true;
-                                if (depth == 1) { p1 = name; p2 = null; p3 = null; }
-                                else if (depth == 2) { p2 = name; p3 = null; }
-                                else if (depth == 3) { p3 = name; }
-                                break;
-                            }
-                            case JsonTokenType.String: {
-                                bool needStr = (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) ||
-                                               (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) ||
-                                               (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) &&
-                                                (string.Equals(p2, "status", StringComparison.Ordinal) ||
-                                                 string.Equals(p2, "finished_reason", StringComparison.Ordinal) ||
-                                                 string.Equals(p2, "response", StringComparison.Ordinal)));
-                                if (needStr) {
-                                    string val;
-                                    if (reader.ValueSpan.Length <= 4096) {
-                                        val = reader.GetString();
-                                    } else {
-                                        bool strTimedOut;
-                                        val = DecodeSpanBounded(reader.ValueSpan, reader.ValueIsEscaped, deadlineQpc, out strTimedOut);
-                                        if (strTimedOut) { res.TimedOut = true; return res; }
-                                    }
-                                    if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) {
-                                        lineEvent = val;
-                                    } else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) {
-                                        lineInitModel = val;
-                                    } else if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal)) {
-                                        if (string.Equals(p2, "status", StringComparison.Ordinal)) lineStatus = val ?? "";
-                                        else if (string.Equals(p2, "finished_reason", StringComparison.Ordinal)) lineReason = val ?? "";
-                                        else if (string.Equals(p2, "response", StringComparison.Ordinal)) lineResponse = val ?? "";
-                                    }
-                                }
-                                break;
-                            }
-                            case JsonTokenType.Number:
-                                if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "num_turns", StringComparison.Ordinal)) {
-                                    int nt;
-                                    if (reader.TryGetInt32(out nt) && nt >= 0) lineNumTurns = nt;
-                                } else if (depth == 3 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "usage", StringComparison.Ordinal)) {
-                                    long tv;
-                                    if (string.Equals(p3, "cache_read_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineCacheRead = tv;
-                                    else if (string.Equals(p3, "output_tokens", StringComparison.Ordinal) && reader.TryGetInt64(out tv) && tv >= 0) lineOutputTokens = tv;
-                                }
-                                break;
-                            default:
-                                if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal)) {
-                                    if (reader.TokenType != JsonTokenType.Null) lineReasonInvalid = true;
-                                }
-                                break;
+                        rootDone = true;
+                    }
+                    continue;
+                }
+                var top = stack[stack.Count - 1];
+                if (top.IsObject) {
+                    if (top.State == 0 || top.State == 1) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (top.State == 0 && utf8[pos] == (byte)'}') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        int kStart, kLen; bool kEsc, kTo;
+                        if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out kStart, out kLen, out kEsc, out kTo)) {
+                            if (kTo) { res.TimedOut = true; return res; }
+                            lineMalformed = true; break;
+                        }
+                        bool keyTo;
+                        string key = DecodeUtf8SliceBounded(utf8, kStart, kLen, kEsc, deadlineQpc, out keyTo);
+                        if (keyTo) { res.TimedOut = true; return res; }
+                        if (!top.Keys.Add(key)) lineDup = true;
+                        top.ActiveKey = key;
+                        top.State = 2;
+                        continue;
+                    }
+                    if (top.State == 2) {
+                        if (pos >= uLen || utf8[pos] != (byte)':') { lineMalformed = true; break; }
+                        pos++;
+                        top.State = 3;
+                        continue;
+                    }
+                    if (top.State == 4) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)',') { pos++; top.State = 1; continue; }
+                        if (utf8[pos] == (byte)'}') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        lineMalformed = true; break;
+                    }
+                } else {
+                    if (top.State == 0) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)']') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        top.State = 3;
+                    } else if (top.State == 4) {
+                        if (pos >= uLen) { lineMalformed = true; break; }
+                        if (utf8[pos] == (byte)',') { pos++; top.State = 3; continue; }
+                        if (utf8[pos] == (byte)']') {
+                            pos++;
+                            stack.RemoveAt(stack.Count - 1);
+                            if (stack.Count == 0) rootDone = true;
+                            else stack[stack.Count - 1].State = 4;
+                            continue;
+                        }
+                        lineMalformed = true; break;
+                    }
+                }
+                if (pos >= uLen) { lineMalformed = true; break; }
+                byte vch = utf8[pos];
+                int depth = stack.Count;
+                string p1 = (depth >= 1 && stack[0].IsObject) ? stack[0].ActiveKey : null;
+                string p2 = (depth >= 2 && stack[1].IsObject) ? stack[1].ActiveKey : null;
+                string p3 = (depth >= 3 && stack[2].IsObject) ? stack[2].ActiveKey : null;
+                bool checkReason = (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "finished_reason", StringComparison.Ordinal));
+                if (vch == (byte)'{') {
+                    if (checkReason) lineReasonInvalid = true;
+                    if (stack.Count >= 4096) { lineMalformed = true; break; }
+                    pos++;
+                    stack.Add(new JsonFrame { IsObject = true, Keys = new HashSet<string>(StringComparer.Ordinal), State = 0 });
+                } else if (vch == (byte)'[') {
+                    if (checkReason) lineReasonInvalid = true;
+                    if (stack.Count >= 4096) { lineMalformed = true; break; }
+                    pos++;
+                    stack.Add(new JsonFrame { IsObject = false, State = 0 });
+                } else if (vch == (byte)'"') {
+                    int sStart, sLen; bool sEsc, sTo;
+                    if (!ScanJsonString(utf8, ref pos, uLen, deadlineQpc, out sStart, out sLen, out sEsc, out sTo)) {
+                        if (sTo) { res.TimedOut = true; return res; }
+                        lineMalformed = true; break;
+                    }
+                    bool needStr = (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) ||
+                                   (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) ||
+                                   (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) &&
+                                    (string.Equals(p2, "status", StringComparison.Ordinal) ||
+                                     string.Equals(p2, "finished_reason", StringComparison.Ordinal) ||
+                                     string.Equals(p2, "response", StringComparison.Ordinal)));
+                    if (needStr) {
+                        bool strTo;
+                        string val = DecodeUtf8SliceBounded(utf8, sStart, sLen, sEsc, deadlineQpc, out strTo);
+                        if (strTo) { res.TimedOut = true; return res; }
+                        if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) lineEvent = val;
+                        else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) lineInitModel = val;
+                        else if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal)) {
+                            if (string.Equals(p2, "status", StringComparison.Ordinal)) lineStatus = val ?? "";
+                            else if (string.Equals(p2, "finished_reason", StringComparison.Ordinal)) lineReason = val ?? "";
+                            else if (string.Equals(p2, "response", StringComparison.Ordinal)) lineResponse = val ?? "";
                         }
                     }
-                    state = reader.CurrentState;
-                    int consumed = (int)reader.BytesConsumed;
-                    pos += consumed;
-                    if (isFinal) break;
-                    int remainingInWindow = window - consumed;
-                    window = Math.Min(utf8.Length - pos, remainingInWindow + 65536);
+                    top.State = 4;
+                } else if (vch == (byte)'-' || (vch >= (byte)'0' && vch <= (byte)'9')) {
+                    if (checkReason) lineReasonInvalid = true;
+                    int nStart, nLen; bool nTo;
+                    if (!ScanJsonNumber(utf8, ref pos, uLen, deadlineQpc, out nStart, out nLen, out nTo)) {
+                        if (nTo) { res.TimedOut = true; return res; }
+                        lineMalformed = true; break;
+                    }
+                    if (depth == 2 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "num_turns", StringComparison.Ordinal)) {
+                        if (nLen <= 12) {
+                            int nt;
+                            if (int.TryParse(System.Text.Encoding.ASCII.GetString(utf8, nStart, nLen), out nt) && nt >= 0) lineNumTurns = nt;
+                        }
+                    } else if (depth == 3 && string.Equals(p1, "result", StringComparison.Ordinal) && string.Equals(p2, "usage", StringComparison.Ordinal)) {
+                        if (nLen <= 22) {
+                            long tv;
+                            string numStr = System.Text.Encoding.ASCII.GetString(utf8, nStart, nLen);
+                            if (string.Equals(p3, "cache_read_tokens", StringComparison.Ordinal) && long.TryParse(numStr, out tv) && tv >= 0) lineCacheRead = tv;
+                            else if (string.Equals(p3, "output_tokens", StringComparison.Ordinal) && long.TryParse(numStr, out tv) && tv >= 0) lineOutputTokens = tv;
+                        }
+                    }
+                    top.State = 4;
+                } else if (pos + 4 <= uLen && utf8[pos] == (byte)'t' && utf8[pos + 1] == (byte)'r' && utf8[pos + 2] == (byte)'u' && utf8[pos + 3] == (byte)'e') {
+                    if (checkReason) lineReasonInvalid = true;
+                    pos += 4; top.State = 4;
+                } else if (pos + 5 <= uLen && utf8[pos] == (byte)'f' && utf8[pos + 1] == (byte)'a' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'s' && utf8[pos + 4] == (byte)'e') {
+                    if (checkReason) lineReasonInvalid = true;
+                    pos += 5; top.State = 4;
+                } else if (pos + 4 <= uLen && utf8[pos] == (byte)'n' && utf8[pos + 1] == (byte)'u' && utf8[pos + 2] == (byte)'l' && utf8[pos + 3] == (byte)'l') {
+                    pos += 4; top.State = 4;
+                } else {
+                    lineMalformed = true; break;
                 }
-                lineParsedOk = true;
-                if (lineParsedOk && lineDup) res.DuplicateKey = true;
-                if (lineParsedOk && rootIsObject && lineEvent != null) {
+            }
+            if (lineMalformed) {
+                res.MalformedJson = true;
+            } else {
+                if (lineDup) res.DuplicateKey = true;
+                if (rootIsObject && lineEvent != null) {
                     if (string.Equals(lineEvent, "init", StringComparison.Ordinal)) {
                         if (res.ResultSeen || res.InitSeen) res.OrderValid = false;
                         res.InitSeen = true;
@@ -1199,8 +1385,6 @@ public static class MlvAgyParser {
                         if (lineOutputTokens.HasValue) res.OutputTokens = lineOutputTokens.Value;
                     }
                 }
-            } catch (JsonException) {
-                res.MalformedJson = true;
             }
         }
         return res;
