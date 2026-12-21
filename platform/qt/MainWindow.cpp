@@ -2423,53 +2423,10 @@ static QString phase3ClipFingerprintForPath( const QString & path )
     return QString::fromLatin1( digest.left( 16 ) );
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
-static void convert_rgb16_to_rgb8_avx2_chunk(const uint16_t * src, uint8_t * dst, int count)
-{
-    int i = 0;
-    for (; i + 32 <= count; i += 32)
-    {
-        const __m256i v0 = _mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i)), 8);
-        const __m256i v1 = _mm256_srli_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 16)), 8);
-        const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(v0, v1), 0xD8);
-        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), packed);
-    }
-    for (; i < count; ++i)
-    {
-        dst[i] = static_cast<uint8_t>(src[i] >> 8);
-    }
-}
-#endif
-
-static void convert_rgb16_to_rgb8(const uint16_t * source, uint8_t * destination, int pixelCount)
-{
-    if( !source || !destination || pixelCount <= 0 ) return;
-    const int totalSamples = pixelCount * 3;
-#if defined(__GNUC__) || defined(__clang__)
-    if ( __builtin_cpu_supports("avx2") && totalSamples >= 32 )
-    {
-        const int avxThreads = std::max( 1, mlvappPlaybackPrepWorkerThreadCount() );
-        const int chunk = ( ( totalSamples + avxThreads - 1 ) / avxThreads + 31 ) & ~31;
-        #pragma omp parallel num_threads(avxThreads) if(totalSamples >= 65536)
-        {
-            const int tid = omp_get_thread_num();
-            const int start = tid * chunk;
-            const int end = std::min( totalSamples, start + chunk );
-            if ( start < end )
-            {
-                convert_rgb16_to_rgb8_avx2_chunk( source + start, destination + start, end - start );
-            }
-        }
-        return;
-    }
-#endif
-    #pragma omp parallel for
-    for( int i = 0; i < totalSamples; ++i )
-    {
-        destination[i] = static_cast<uint8_t>( source[i] >> 8 );
-    }
-}
+// convert_rgb16_to_rgb8 / convert_rgb16_to_rgb8_avx2_chunk: CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1 moved them to the private header
+// below so a console test runs the production converter. The move also changed them: the chunk size now comes from the actual
+// OpenMP team, and the AVX2 path is guarded for GNU/Clang on x86 only. File scope, internal linkage.
+#include "PlaybackRgb16ToRgb8.h"
 
 static QImage build_fast_playback_scaled_image(const uint8_t * source,
                                                int sourceWidth,
