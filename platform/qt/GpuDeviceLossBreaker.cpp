@@ -226,13 +226,15 @@ void handleSessionLoss()
     // during the GL read kept a fault time later than the clock, and the next launch dropped that stored loss as from the future.
     const long long beforeStore = currentUtcMs();
     core::Loss loss;
-    loss.key = core::profileKey(id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
-                                clip.bitsPerPixel, clip.compressed);
+    // r19 (sol r18 B1): a startup-probe loss books core::kStartupLossKey, a key no build before r19 wrote, so a stored row on the
+    // blank profile key (an older build's ordinary blank-capture loss) never counts as an earlier startup-probe loss.
+    loss.key = core::handledLossKey(startupKey, id.renderer.toStdString(), id.driver.toStdString(), clip.width, clip.height,
+                                    clip.bitsPerPixel, clip.compressed);
     // r11 (adversary pass 15 A2 on beac2610), r17 (sol r14 B1): an ordinary loss whose capture read no GL identity and no clip
-    // (a clip open raced the read, or the clip and GL surface were blank and steady) is on the startup key, and would count as a
-    // repeat of a startup-probe loss it is not. It is charged to nothing, whether or not the capture raced. r17 (adversary
-    // f01eafe4:A2): compared after the first clock reading, so no key is formatted between the capture and that reading.
-    if (!startupKey && loss.key == core::profileKey("", "", 0, 0, 0, false))
+    // (a clip open raced the read, or the clip and GL surface were blank and steady) books no key (handledLossKey returns ""): it
+    // is no repeat of anything. It is charged to nothing, whether or not the capture raced. r17 (adversary f01eafe4:A2): the key
+    // is formed after the first clock reading, so no key is formatted between the capture and that reading.
+    if (loss.key.empty())
     {
         chargeToNothing();
         return;

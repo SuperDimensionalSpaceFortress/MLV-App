@@ -2955,7 +2955,7 @@ TEST(PlaybackBackendApply, AStartupLossCountsAtItsOwnFaultTimeAndProfileAcrossTh
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long kFaultIn2001 = -1;   // a lag meaning "the fault says 1000000000000 ms"
     int points = 0, set = 0, unset = 0;
     for (const long long lag : {-5000LL, 1LL, 100000LL, 599000LL, core::kWindowMs + 1, kFaultIn2001})
@@ -3068,7 +3068,7 @@ TEST(PlaybackBackendApply, AStoredLossFromAfterTheClockStepsBackSetsNoSafeStart)
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long fault = kPinnedClockMs - 1;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 900000, []() { pinTheHandlerClock(); });
     ASSERT_FALSE(storedSafeStart());
@@ -3085,7 +3085,7 @@ TEST(PlaybackBackendApply, ADeferredStartupLossStillCountsAStoredLossFromBeforeI
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long fault = kPinnedClockMs - 300000;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, fault, fault + 60000,   // after the fault, before its handling
                                         []() { pinTheHandlerClock(); });
@@ -3104,7 +3104,7 @@ TEST(PlaybackBackendApply, ALossAnotherInstanceStoresWhileTheHandlerRunsStillCou
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     for (const long long afterStore : {T + 50, T + 49})
     {
@@ -3161,7 +3161,7 @@ TEST(PlaybackBackendApply, TheSecondClockReadingIsTakenAtTheEndOfTheStoreRead)
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     int points = 0, set = 0, endRan = 0;
     for (const long long before : {T + 40, T + 49, T + 50, T + 60})
@@ -3224,7 +3224,7 @@ TEST(PlaybackBackendApply, AClockStepBackWhileTheHandlerRunsStillDropsALaterStor
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long base = QDateTime::currentMSecsSinceEpoch() - 10000;
     long long clock = base + 5000;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, base + 1000, base + 4000, [&clock, base]() {
@@ -3246,7 +3246,7 @@ TEST(PlaybackBackendApply, TheHandlerBoundsStoredLossesByItsOwnClockExactly)
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long clock = QDateTime::currentMSecsSinceEpoch();
     const auto fixClock = [clock]() { GpuDeviceLossBreaker::setClockForTesting([clock]() { return clock; }); };
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, clock - 300000, clock + 1, fixClock);
@@ -3265,7 +3265,7 @@ TEST(PlaybackBackendApply, ASlowStoreReadAcrossTheWindowKeepsTheFaultTime)
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     long long clock = T + 599999;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, T, T - 1000, [&clock, T]() {
@@ -3289,7 +3289,7 @@ TEST(PlaybackBackendApply, TheFaultTimeIsCheckedAgainstTheReadingBeforeTheStoreA
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     int points = 0, set = 0, unset = 0;
     for (long long before = T + core::kWindowMs - 1000; before <= T + core::kWindowMs + 1000; before += 50)
@@ -3327,7 +3327,7 @@ TEST(PlaybackBackendApply, AClockAtTheBottomOfTheRangeIsHandledWithoutOverflow)
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     deliverAStartupLossOverAStoredEntry(breaker, unknownKey, T, T - 1000,
                                         []() { pinTheHandlerClock(std::numeric_limits<long long>::min()); });
@@ -3344,7 +3344,7 @@ TEST(PlaybackBackendApply, ALossTimeLaterThanTheClockAfterAStepBackNeverKeepsALa
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     for (const long long fault : {T + 4500, T + 6000})
     {
@@ -3371,7 +3371,7 @@ TEST(PlaybackBackendApply, AStoredLossCountsExactlyWhenItIsNotLaterThanTheClockA
     namespace core = GpuDeviceLossBreakerCore;
     Scope scope;
     BreakerScope breaker;
-    const std::string unknownKey = core::profileKey("", "", 0, 0, 0, false);
+    const std::string unknownKey = core::kStartupLossKey;   // r19 (sol r18 B1): the key a startup-probe loss books
     const long long T = kPinnedClockMs;
     int points = 0, set = 0, unset = 0;
     for (long long after = T + 1000; after <= T + 6000; after += 250)
@@ -3608,7 +3608,7 @@ TEST(PlaybackBackendApply, ALateHandledLossCountsAtItsClockWhateverTheHistoryLen
 {
     namespace core = GpuDeviceLossBreakerCore;
     const long long T = kPinnedClockMs;
-    const std::string k = "unknown;unknown;unknown";
+    const std::string k = core::kStartupLossKey;   // r19 (sol r18 B1): a startup-probe loss's key; a blank-key row is no repeat
     const long long lossMs = core::lossTimeFor(T, T + 609000);
     ASSERT_EQ(T + 609000, lossMs);
     for (const int others : {0, 7})
@@ -3716,9 +3716,10 @@ struct ProbeLossScope
     }
 };
 
+// r19 (sol r18 B1): the key a startup-probe loss books, one no build before r19 wrote.
 std::string startupLossKey()
 {
-    return GpuDeviceLossBreakerCore::profileKey("", "", 0, 0, 0, false);
+    return GpuDeviceLossBreakerCore::kStartupLossKey;
 }
 
 std::string clipLossKey(int width, int height, int bitsPerPixel, bool compressed)
@@ -3809,6 +3810,73 @@ TEST(PlaybackBackendApply, AProbeLossWithAClipOpenBooksTheStartupKeyNotTheClip)
     ASSERT_EQ(2, (int)keys.size());
     ASSERT_EQ(startupLossKey(), keys.back());
     ASSERT_EQ(1, countOf(keys, clipLossKey(1920, 1080, 14, true)));
+}
+
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): one stored row, then the probe's own create loses the device
+// (recon:probe_create 719) at the handler's clock 1760000000000, with clip 1920x1080x14u open on RTX 3060 / 610.74. Returns what
+// the session and the store show after the queued handler ran.
+namespace
+{
+std::string aProbeLossOverOneStoredRow(const QString &storedRow)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    Scope scope;
+    BreakerScope breaker;
+    ProbeLossScope probeLoss;
+    g_createNotesCode = 719;   // cudaErrorLaunchFailure, noted by the probe's own create
+    playback_backend::writeSetting(playback_backend::Backend::Cpu);
+    breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
+    pinTheHandlerClock();   // 1760000000000
+    {
+        const std::unique_ptr<QSettings> s = automation_settings::openAppSettings();
+        for (const char *k : core::kSafeStartKeys) s->remove(QString::fromLatin1(k));
+        s->setValue(QString::fromLatin1(core::kKeyRecentLosses), QStringList{storedRow});
+        s->sync();
+    }
+    playback_backend::applyAtStartup(false, false);   // CPU: nothing probed at the start
+    breaker.glSurface = true;
+    GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
+    playback_backend::profilingPresetChanged(true);   // the probe runs now and its create loses the device
+    const bool lost = GpuDeviceLossBreaker::sessionLost();
+    const int suppressed = llrpGpuCudaSuppressed();
+    QCoreApplication::processEvents();
+    playback_backend::profilingPresetChanged(false);
+    return "names=" + createdNames() + " lost=" + std::to_string(lost ? 1 : 0) + " suppressed=" + std::to_string(suppressed)
+        + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0)
+        + " rows=" + storedRecentLosses().join(QStringLiteral("|")).toStdString()
+        + " notice=" + (breaker.notices.isEmpty() ? std::string("<none>") : breaker.notices.last().toStdString());
+}
+} // namespace
+
+// r19 (sol r18 B1), literally first: a build before r19 handled an ordinary loss whose capture read no GL identity and no clip
+// (recon:run 719 with the application present, GL and clip blank) and stored 1759999940000|unknown;unknown;unknown, the key it
+// also stored a startup-probe loss on. After the upgrade the probe loss suppresses CUDA for the session, but that legacy row is
+// no proof of an earlier startup-probe loss: no safe start, the session notice, the legacy row kept as it was, and the probe
+// loss stored on "startup/unknown;unknown;unknown", a key no build before r19 wrote (nor any profile key: a sanitized part
+// holds no '/'). 90c79ac1 counted the legacy row as a second startup loss and set safe start. Swept across the window: the
+// stored row 1 ms, 60 s (sol's input), kWindowMs - 1, kWindowMs and kWindowMs + 1 before the clock; a row past the window is
+// pruned. The control: a startup row as r19 stores it still counts within the window, and not past it.
+TEST(PlaybackBackendApply, ALegacyUnknownKeyRowIsNoPriorStartupLossAfterAnUpgrade)
+{
+    namespace core = GpuDeviceLossBreakerCore;
+    const std::string session = core::noticeText(core::kNoticeSession, core::cudaNameForCode(719));
+    const std::string flagSet = core::noticeText(core::kNoticeFlagSet, core::cudaNameForCode(719));
+    const std::string probeRow = "1760000000000|startup/unknown;unknown;unknown";
+    int points = 0;
+    for (const char *storedKey : {"unknown;unknown;unknown", "startup/unknown;unknown;unknown"})
+    for (const long long before : {60000LL, 1LL, core::kWindowMs - 1, core::kWindowMs, core::kWindowMs + 1})
+    {
+        const bool legacy = std::string(storedKey) == "unknown;unknown;unknown";
+        const bool inWindow = before <= core::kWindowMs;
+        const std::string row = std::to_string(1760000000000LL - before) + "|" + storedKey;
+        const std::string tag = std::string("stored=") + storedKey + " before=" + std::to_string(before) + " ";
+        const bool repeat = !legacy && inWindow;
+        const std::string want = "names=[cuda] lost=1 suppressed=1 safe start=" + std::string(repeat ? "1" : "0")
+            + " rows=" + (inWindow ? row + "|" : std::string()) + probeRow + " notice=" + (repeat ? flagSet : session);
+        ASSERT_EQ(tag + want, tag + aProbeLossOverOneStoredRow(QString::fromStdString(row)));
+        ++points;
+    }
+    ASSERT_EQ(10, points);
 }
 
 TEST(PlaybackBackendApply, AClipOpenedBetweenAFaultAndItsHandlingNeverTakesTheLoss)
@@ -4514,7 +4582,7 @@ TEST(PlaybackBackendApply, AnOlderLossInARingThatHadAlreadyDroppedBooksTheClipKe
     playback_backend::writeSetting(playback_backend::Backend::Cpu);
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
     pinTheHandlerClock();                                        // 1760000000000
-    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    seedEarlierLosses({startupLossKey()});                       // startup/unknown;unknown;unknown at 1759999940000
     playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
     breaker.glSurface = true;
     GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
@@ -4680,7 +4748,7 @@ TEST(PlaybackBackendApply, APendingWordOnlyDllsProbeLossBooksTheStartupKey)
     playback_backend::writeSetting(playback_backend::Backend::Cpu);
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
     pinTheHandlerClock();                                        // 1760000000000
-    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    seedEarlierLosses({startupLossKey()});                       // startup/unknown;unknown;unknown at 1759999940000
     playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
     breaker.glSurface = true;
     GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
@@ -4760,7 +4828,7 @@ TEST(PlaybackBackendApply, ABaseDllsStreamCreateLossBooksTheStartupKey)
     playback_backend::writeSetting(playback_backend::Backend::Cpu);
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
     pinTheHandlerClock();                                        // 1760000000000
-    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    seedEarlierLosses({startupLossKey()});                       // startup/unknown;unknown;unknown at 1759999940000
     playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
     breaker.glSurface = true;
     GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
@@ -4905,7 +4973,7 @@ void runAForeignLossAfterTheMarkThroughTheBreaker(int mode)
     playback_backend::writeSetting(playback_backend::Backend::Cpu);
     breaker.newProcess({}, Card{kStoredRenderer, "610.74"});
     pinTheHandlerClock();                                        // 1760000000000
-    seedEarlierLosses({startupLossKey()});                       // unknown;unknown;unknown at 1759999940000
+    seedEarlierLosses({startupLossKey()});                       // startup/unknown;unknown;unknown at 1759999940000
     playback_backend::applyAtStartup(false, false);             // CPU: nothing probed at the start
     breaker.glSurface = true;
     GpuDeviceLossBreaker::noteClipOpened(1920, 1080, 14, false);
@@ -4922,6 +4990,10 @@ void runAForeignLossAfterTheMarkThroughTheBreaker(int mode)
     const std::vector<std::string> keys = storedLossKeys();
     ASSERT_EQ(tag + "keys=1", tag + "keys=" + std::to_string(keys.size()));   // the seeded loss only
     ASSERT_EQ(1, countOf(keys, startupLossKey()));
+    // r19 (sol r18 H1): the exact seeded row, its time and its key. A handler that rewrote the seeded row's time and kept its key
+    // and the row count passed the two checks above, on every mode (the countless mark of mode 3 included).
+    ASSERT_EQ(tag + "rows=1759999940000|" + startupLossKey(),
+              tag + "rows=" + storedRecentLosses().join(QStringLiteral("|")).toStdString());
     ASSERT_EQ(tag + "safe start=0", tag + "safe start=" + std::to_string(storedSafeStart() ? 1 : 0));
 }
 } // namespace

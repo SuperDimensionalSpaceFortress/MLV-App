@@ -52,17 +52,25 @@ void install();
 
 /*! The fault listener. Any thread, possibly under a backend lock: atomics and
  *  one queued invoke, plus, for a loss that is not booked against the startup
- *  key, one read of the GL identity under the telemetry mutex
- *  (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: the loss carries the GL identity
- *  and clip known when it was captured). recordFault took and released that same
- *  mutex on this thread just before calling the listener, so the read adds no
- *  new lock order. A loss that arrives before the QCoreApplication exists (the
- *  startup probe, PLAYBACK-BACKEND-SETTING-UI-1) is kept pending until
+ *  key, one read of the GL identity (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1: the
+ *  loss carries the GL identity and clip known when it was captured). Since r8
+ *  (adversary b6832e0f:A3) that read is a lock-free snapshot GpuFieldTelemetry
+ *  publishes once: it takes no telemetry mutex and waits on no lock. A loss that
+ *  arrives before the QCoreApplication exists (the startup probe,
+ *  PLAYBACK-BACKEND-SETTING-UI-1) is kept pending until
  *  deliverPendingSessionLoss(). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4/r5: a
  *  code noted from the CUDA probe's own create on (stage LLRP_GPU_STAGE_PROBE_CREATE) is
  *  booked against the startup key too, on whatever thread it arrives: a probe
  *  processes no clip. Any other code, an older one a probe drained included,
- *  keeps the GL identity and clip captured here. */
+ *  keeps the GL identity and clip captured here. r19 (sol r18 B1): the startup
+ *  key is GpuDeviceLossBreakerCore::kStartupLossKey, which no build before r19
+ *  stored, so an older build's blank-key row is never counted as a startup loss.
+ *  Two kinds of loss are charged to nothing (r11, r17): a record whose owner
+ *  llrawproc could not prove (stage LLRP_GPU_STAGE_PROBE_UNATTRIBUTED), and an
+ *  ordinary loss whose capture read no GL identity and no clip. Each one
+ *  suppresses CUDA for the session and shows the session notice, but books no
+ *  key: RecentLosses is not touched, so it neither sets safe start nor counts
+ *  toward a later repeat. */
 void onFault(const GpuFieldTelemetry::CudaFault & fault);
 
 /*! PLAYBACK-BACKEND-SETTING-UI-1 r4 (adversary A1 on d68fe402): main() calls this

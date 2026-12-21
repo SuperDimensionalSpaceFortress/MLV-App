@@ -102,6 +102,87 @@ TEST(GpuDeviceLossBreaker, ProfileKeySanitizesEveryPart)
     ASSERT_TRUE(core::profileKey("a\"b\\c", "d", 1, 1, 12, false).find('\\') == std::string::npos);
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): the startup-probe key is one no profile key can form, and its row
+// keeps the stored form ("utcMs|key", the key whole) an older build parses. Property over generated parts: every byte 0..255 as
+// a one-byte renderer and driver, "startup" spellings, slashes, and every clip shape the key takes; the oracle is the rule itself
+// (a sanitized part holds no '/', and the startup key holds one).
+TEST(GpuDeviceLossBreaker, NoProfileKeyIsTheStartupLossKeyAndItsRowParsesWhole)
+{
+    const std::string startup = core::kStartupLossKey;
+    ASSERT_EQ(std::string("startup/unknown;unknown;unknown"), startup);
+    ASSERT_EQ(std::string("unknown;unknown;unknown"), core::blankProfileKey());
+    std::vector<std::string> parts = {"", "startup", "startup/unknown", "startup/unknown;unknown;unknown", "/", "\\", "a/b",
+                                      "unknown", "unknown;unknown", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "610.74"};
+    for (int b = 1; b < 256; ++b) parts.push_back(std::string(1, static_cast<char>(b)));
+    int points = 0;
+    for (const std::string & renderer : parts)
+    for (const std::string & driver : {std::string(), std::string("610.74"), std::string("startup/"), renderer})
+    for (const int w : {0, 1920})
+    {
+        const std::string key = core::profileKey(renderer, driver, w, w ? 1080 : 0, 14, false);
+        ASSERT_TRUE(key.find('/') == std::string::npos);
+        ASSERT_TRUE(key != startup);
+        const std::string handled = core::handledLossKey(false, renderer, driver, w, w ? 1080 : 0, 14, false);
+        ASSERT_TRUE(handled != startup);
+        ASSERT_EQ(key == core::blankProfileKey() ? std::string() : key, handled);
+        ++points;
+    }
+    ASSERT_TRUE(points > 1000);
+    ASSERT_EQ(startup, core::handledLossKey(true, "NVIDIA GeForce RTX 3060", "610.74", 1920, 1080, 14, false));
+    core::Loss parsed;
+    ASSERT_TRUE(core::parse(core::serialize({1760000000000LL, startup}), &parsed));
+    ASSERT_EQ(1760000000000LL, parsed.utcMs);
+    ASSERT_EQ(startup, parsed.key);
+}
+
+// r19 (sol r18 B1) in the core: a row on the blank profile key is never a repeat, whatever the loss's key; it stays stored. A
+// startup-key row is a startup loss's repeat within the window. Differential over generated histories (each of 0..4 rows a blank,
+// a startup or a clip row, at 0, 1 ms, kWindowMs and kWindowMs + 1 before the loss) against a naive count oracle that skips blank
+// rows and the window's far side.
+TEST(GpuDeviceLossBreaker, ABlankKeyRowIsNeverARepeatAcrossGeneratedHistories)
+{
+    const std::string blank = core::blankProfileKey();
+    const std::string startup = core::kStartupLossKey;
+    const std::string clip = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14u";
+    const std::string keys[] = {blank, startup, clip};
+    const long long ages[] = {0, 1, core::kWindowMs, core::kWindowMs + 1};
+    int points = 0;
+    for (int n = 0; n <= 4; ++n)
+    {
+        int combos = 1;
+        for (int i = 0; i < n; ++i) combos *= 12;
+        for (int c = 0; c < combos; ++c)
+        for (const std::string & lossKey : keys)
+        {
+            std::vector<core::Loss> recent;
+            int code = c;
+            for (int i = 0; i < n; ++i, code /= 12) recent.push_back({kT0 - ages[(code % 12) / 3], keys[code % 3]});
+            std::size_t oracle = 1;
+            for (const core::Loss & e : recent)
+                if (e.key == lossKey && lossKey != blank && kT0 - e.utcMs <= core::kWindowMs) ++oracle;
+            const std::size_t storedBlank = std::count_if(recent.begin(), recent.end(), [&](const core::Loss & e) {
+                return e.key == blank && kT0 - e.utcMs <= core::kWindowMs;
+            });
+            const core::RecordResult r = core::recordLoss(recent, {kT0, lossKey}, kT0);
+            const std::string tag = "n=" + std::to_string(n) + " c=" + std::to_string(c) + " key=" + lossKey + " ";
+            ASSERT_EQ(tag + "count=" + std::to_string(oracle), tag + "count=" + std::to_string(r.sameProfileInWindow));
+            ASSERT_EQ(tag + "set=" + std::to_string(oracle >= 2 ? 1 : 0), tag + "set=" + std::to_string(r.setSafeStart ? 1 : 0));
+            const std::size_t keptBlank = std::count_if(recent.begin(), recent.end() - 1, [&](const core::Loss & e) { return e.key == blank; });
+            ASSERT_EQ(tag + "blank rows kept=" + std::to_string(storedBlank), tag + "blank rows kept=" + std::to_string(keptBlank));
+            ++points;
+        }
+    }
+    ASSERT_EQ(3 * (1 + 12 + 144 + 1728 + 20736), points);
+    // sol's input in the core: the legacy ordinary row 60 s before a startup loss counts nothing.
+    std::vector<core::Loss> legacy = {{kT0 - 60000, blank}};
+    const core::RecordResult b1 = core::recordHandledLoss(legacy, {kT0, startup}, kT0);
+    ASSERT_EQ(1, b1.sameProfileInWindow);
+    ASSERT_FALSE(b1.setSafeStart);
+    ASSERT_EQ(2, (int)legacy.size());
+    ASSERT_EQ(kT0 - 60000, legacy.front().utcMs);
+    ASSERT_EQ(blank, legacy.front().key);
+}
+
 TEST(GpuDeviceLossBreaker, OneLossSetsNoFlag)
 {
     std::vector<core::Loss> recent;
@@ -1501,7 +1582,10 @@ TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileK
     const int clock = body.indexOf(QStringLiteral("currentUtcMs()"));
     // r17 (adversary 07ec20c4:A5): the bare name, so a spaced call (`profileKey (`) or a key held in a variable formed by one
     // is seen too.
-    const int key = body.indexOf(QStringLiteral("profileKey"));
+    // r19 (sol r18 B1): the handler forms its key through core::handledLossKey, which formats the profile key; either name counts.
+    const int bare = body.indexOf(QStringLiteral("profileKey"));
+    const int handled = body.indexOf(QStringLiteral("LossKey"));
+    const int key = bare < 0 ? handled : handled < 0 ? bare : std::min(bare, handled);
     ASSERT_TRUE(clock > 0);
     ASSERT_TRUE(key > 0);
     ASSERT_EQ(std::string("first clock reading before the first profile key"),
