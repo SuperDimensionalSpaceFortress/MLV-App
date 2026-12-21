@@ -900,35 +900,66 @@ if (-not ('MlvLedgerIo' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
 public static class MlvLedgerIo {
-    public static void AppendBounded(string path, byte[] bytes, int timeoutMs, out bool rowWritten) {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CancelSynchronousIo(IntPtr hThread);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DuplicateHandle(IntPtr hSrcProc, IntPtr hSrc, IntPtr hDstProc, out IntPtr lpDst, uint access, bool inherit, uint opts);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    public static void AppendBounded(string path, byte[] bytes, int timeoutMs, out bool rowWritten, out bool ioCompleted) {
         rowWritten = false;
+        ioCompleted = true;
         if (timeoutMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
         bool written = false;
+        object handleLock = new object();
+        IntPtr workerHandle = IntPtr.Zero;
         using (var cts = new CancellationTokenSource(timeoutMs)) {
             var token = cts.Token;
             var task = Task.Run(() => {
-                token.ThrowIfCancellationRequested();
-                var dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                token.ThrowIfCancellationRequested();
-                using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) {
+                IntPtr hDup = IntPtr.Zero;
+                if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), out hDup, 0, false, 2)) {
+                    lock (handleLock) { workerHandle = hDup; }
+                }
+                try {
                     token.ThrowIfCancellationRequested();
-                    written = true;
-                    fs.Write(bytes, 0, bytes.Length);
-                    fs.Flush(true);
+                    var dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    token.ThrowIfCancellationRequested();
+                    using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) {
+                        token.ThrowIfCancellationRequested();
+                        written = true;
+                        fs.Write(bytes, 0, bytes.Length);
+                        fs.Flush(true);
+                    }
+                } finally {
+                    lock (handleLock) {
+                        if (workerHandle != IntPtr.Zero) { CloseHandle(workerHandle); workerHandle = IntPtr.Zero; }
+                    }
                 }
             });
             try {
                 if (!task.Wait(timeoutMs)) {
                     cts.Cancel();
+                    lock (handleLock) {
+                        if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
+                    }
+                    task.Wait(200);
+                    ioCompleted = task.IsCompleted;
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
                 }
                 task.GetAwaiter().GetResult();
             } finally {
+                ioCompleted = task.IsCompleted;
                 rowWritten = Volatile.Read(ref written);
             }
         }
@@ -948,6 +979,7 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     if ($effectiveWaitMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
+    $ioCompleted = $true
     try {
         try { $held = $mutex.WaitOne($effectiveWaitMs) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
@@ -956,7 +988,7 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             if ($remIoMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
             $didWrite = $false
             try {
-                [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs, [ref]$didWrite)
+                [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs, [ref]$didWrite, [ref]$ioCompleted)
             } finally {
                 if ($didWrite -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
             }
@@ -967,7 +999,7 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
         }
     } finally {
-        if ($held) { $mutex.ReleaseMutex() }
+        if ($held -and $ioCompleted) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
     }
 }
