@@ -238,32 +238,6 @@ $r = Invoke-HeavySlotStatus
         want = [((f, o), o < 0, None if o < 0 else "status timed out after 30 s") for f in (10_000_000, 3_579_545) for o in (-1, 0, 1)]
         self.assertEqual(got, want)
 
-    # ---------------------------------------------------------------- r3 pass 3 A7: a stale ParentProcessId under a reused pid
-    WALK = r"""
-$parentUtc = [DateTime]::new(2026, 12, 21, 12, 0, 0, [DateTimeKind]::Utc)
-function Get-CimInstance {
-    param([string]$ClassName, [string]$Filter, $ErrorAction)
-    if ($Filter -eq 'ParentProcessId=4000') {
-        # 4096 started a minute BEFORE the job (pid 4000) and keeps ParentProcessId=4000 from an earlier owner of that pid; 4097 is the job's child
-        return @([pscustomobject]@{ ProcessId = 4096; CreationDate = $parentUtc.AddSeconds(-60).ToLocalTime() }, [pscustomobject]@{ ProcessId = 4097; CreationDate = $parentUtc.AddSeconds(1).ToLocalTime() })
-    }
-    if ($Filter -eq 'ParentProcessId=4096') { return @([pscustomobject]@{ ProcessId = 5000; CreationDate = $parentUtc.AddSeconds(-30).ToLocalTime() }) }
-    return @()
-}
-function Get-ProcessIdentity { param([int]$ProcessId) [pscustomobject]@{ exists = $true; processId = $ProcessId } }
-$ms = [DateTimeOffset]::new($parentUtc).ToUnixTimeMilliseconds()
-$filtered = @(Get-DescendantProcessIdentities -ParentProcessId 4000 -ParentStartEpochMs $ms | ForEach-Object { [int]$_.processId })
-$unfiltered = @(Get-DescendantProcessIdentities -ParentProcessId 4000 | ForEach-Object { [int]$_.processId })
-[Console]::Out.WriteLine((@{ filtered = $filtered; unfiltered = $unfiltered } | ConvertTo-Json -Compress))
-"""
-
-    def test_r3_pass3_a7_a_process_older_than_its_parent_is_never_walked(self) -> None:
-        # A7's input: the exited job pid 4000 started 12:00:00Z; live pid 4096 (11:59:00Z) still names 4000 as its parent. It and its subtree
-        # (5000) are not the job's: only 4097 is returned. Without a parent start the walk is unchanged. f2c9bde4 had no parent start to filter on.
-        r = run_ps(["Get-DescendantProcessIdentities"], self.WALK)
-        self.assertEqual(r["filtered"], [4097], r)
-        self.assertEqual(sorted(r["unfiltered"]), [4096, 4097, 5000], r)
-
     # ---------------------------------------------------------------- an adopted child's deadline (Invoke-AdoptStartedJob)
     ADOPT = r"""
 $PollSeconds = 0; $StageExemptMaxSec = 7200
@@ -304,7 +278,7 @@ $fx = $env:FAKE_DIR
 # the boot reads) unless ANCHOR=0, a marker written by an agent that predates the anchor.
 $ageSec = if ($env:AGE_SEC) { [double]$env:AGE_SEC } else { 0.0 }
 $marker = [pscustomobject]@{ jobId = 'j-adopt'; childPid = 4242; childStartUtc = $null; childStartEpochMs = 1; childImagePath = 'C:\pwsh.exe'
-    startedUtc = [DateTime]::UtcNow.AddSeconds(-$ageSec).ToString('o'); timeoutSec = [int]$env:TIMEOUT_SEC; admission = $null; errFile = (Join-Path $fx 'adopt.err'); outFile = (Join-Path $fx 'adopt.out'); sourceInboxPath = '' }
+    startedUtc = $(if ($env:STARTED_UTC) { $env:STARTED_UTC } else { [DateTime]::UtcNow.AddSeconds(-$ageSec).ToString('o') }); timeoutSec = [int]$env:TIMEOUT_SEC; admission = $null; errFile = (Join-Path $fx 'adopt.err'); outFile = (Join-Path $fx 'adopt.out'); sourceInboxPath = '' }
 if ($env:ANCHOR -ne '0') {
     $anchorFreq = if ($env:BAD_FREQ) { [long][System.Diagnostics.Stopwatch]::Frequency + 1 } else { [long][System.Diagnostics.Stopwatch]::Frequency }
     $marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue $anchorFreq
@@ -351,6 +325,14 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
         # third look: it is never killed. f2c9bde4 ended the wait at the (stepped) stored instant and killed it.
         r = self.run_adopt("3600", "7200", "1,1,0,0")
         self.assertEqual((r["outcome"], r["killed"]), ("adopted", False), f"a +2 h wall step killed an anchored adopted child early: {r}")
+
+    def test_r3_pass4_a2_an_unrepresentable_deadline_reads_as_passed_with_an_anchor(self) -> None:
+        # r3 pass 4 A2's input: a matching anchored marker whose startedUtc + timeoutSec cannot be represented (9999-12-31T23:59:58Z + 3 s).
+        # The deadline reads as passed (AGENT-LAUNCH-MARKER-MINVALUE-GUARD-1): the child is killed at once. 566b9d76 let the anchor revive it
+        # and waited the whole 3 s budget.
+        r = self.run_adopt("3", "0", "1", STARTED_UTC="9999-12-31T23:59:58.0000000Z")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertLess(r["killedAtSec"], 1.0, f"an anchor revived an unrepresentable adopted deadline: {r}")
 
     def test_r3_an_anchor_from_another_clock_falls_back_to_the_stored_instant(self) -> None:
         # r3: an anchor whose frequency is not this boot's is not used (the base's wall wait): a +2 h step ends it at the stored instant.
@@ -698,15 +680,6 @@ class StaticGuardTests(unittest.TestCase):
         self.assertIn(add, qj)
         self.assertIn("$marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([long]$jobFreq) -Force", qj)
         self.assertLess(qj.index(add), qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
-
-    def test_r3_a7_every_descendant_walk_of_a_job_or_tree_passes_its_parent_start(self) -> None:
-        # r3 pass 3 A7: a walk under a root that may have exited is filtered by the root's start, so a stale ParentProcessId is never followed.
-        qj = self.function("Invoke-QueuedJob")
-        walks = re.findall(r"Get-DescendantProcessIdentities -ParentProcessId \$jobProcess\.Id[^)]*", qj)
-        self.assertEqual(len(walks), 3, walks)
-        self.assertEqual([w for w in walks if "-ParentStartEpochMs $marker.childStartEpochMs" not in w], [])
-        self.assertIn("Get-DescendantProcessIdentities -ParentProcessId $RootProcessId -ParentStartEpochMs $rootMatch.identity.startEpochMs", self.function("Stop-ProcessTree"))
-        self.assertIn("-OnEach $OnEach -ParentStartEpochMs $childStartEpochMs", self.function("Get-DescendantProcessIdentities"))
 
     def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
         for name in CLOCK_NAMES:

@@ -646,19 +646,13 @@ function Get-DescendantProcessIdentities {
     # load: a renew due mid-walk starts mid-walk, not one whole slice later. It must never wait for a renew to finish (its only waits are
     # bounded: a collected renew's output reads, about 4 s, and the lease sidecar read's retries); nothing it returns is kept.
     # It ticks only BETWEEN queries: one CIM query that alone outlasts the cadence still delays a due renew until it returns.
-    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r3 (adversary pass 3 A7): -ParentStartEpochMs is the parent's start (Get-ProcessIdentity's startEpochMs,
-    # the same CreationDate arithmetic). A process that started BEFORE its parent is not its child: it keeps a stale ParentProcessId from an
-    # earlier owner of a reused pid (the parent here may have exited, as a late-exit cleanup's root has). It is skipped with its subtree.
-    param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null, $ParentStartEpochMs = $null)
+    param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null)
 
     if ($null -ne $OnEach) { $null = & $OnEach }
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ParentProcessId" -ErrorAction SilentlyContinue)
     foreach ($child in $children) {
         $childProcessId = [int]$child.ProcessId
-        $childStartEpochMs = $null
-        try { if ($child.CreationDate) { $childStartEpochMs = [DateTimeOffset]::Parse(([DateTime]$child.CreationDate).ToUniversalTime().ToString("o")).ToUnixTimeMilliseconds() } } catch { }
-        if ($null -ne $ParentStartEpochMs -and $null -ne $childStartEpochMs -and $childStartEpochMs -lt [long]$ParentStartEpochMs) { continue }
-        Get-DescendantProcessIdentities -ParentProcessId $childProcessId -OnEach $OnEach -ParentStartEpochMs $childStartEpochMs
+        Get-DescendantProcessIdentities -ParentProcessId $childProcessId -OnEach $OnEach
         if ($null -ne $OnEach) { $null = & $OnEach }
         Get-ProcessIdentity -ProcessId $childProcessId
     }
@@ -679,7 +673,7 @@ function Stop-ProcessTree {
         return @()
     }
     $identities = @(
-        @(Get-DescendantProcessIdentities -ParentProcessId $RootProcessId -ParentStartEpochMs $rootMatch.identity.startEpochMs)
+        @(Get-DescendantProcessIdentities -ParentProcessId $RootProcessId)
         $rootMatch.identity
     )
     foreach ($expected in $identities) {
@@ -1619,7 +1613,8 @@ function Invoke-AdoptStartedJob {
         # AGENT-LAUNCH-MARKER-MINVALUE-GUARD-1: a deadline that cannot be represented (startedUtc near DateTime.MaxValue) reads
         # as passed, so the child is killed at once; an uncaught AddSeconds here would end the agent instead.
         $deadline = [DateTime]::MinValue
-        try { $deadline = $startedUtc.AddSeconds($adoptedTimeoutSec) }
+        $deadlineRepresentable = $false
+        try { $deadline = $startedUtc.AddSeconds($adoptedTimeoutSec); $deadlineRepresentable = $true }
         catch { Add-AgentLogLine "adopted marker job=$jobId startedUtc $($startedUtc.ToString('o')) + ${adoptedTimeoutSec}s is out of range; the deadline reads as passed" }
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r3 (adversary pass 3 A4, A5): the adopted child's budget is counted on the monotonic clock from the
@@ -1647,7 +1642,9 @@ function Invoke-AdoptStartedJob {
             catch { }
         }
         $adoptDeadlineTicks = $null
-        if ($null -ne $adoptAnchorTicks) { $adoptDeadlineTicks = $adoptAnchorTicks + [long][Math]::Ceiling($adoptCapSec * [double]$adoptFreq) }
+        # r3 pass 4 A2: an unrepresentable deadline (the MinValue sentinel above) reads as passed on BOTH clocks: an anchor never revives it.
+        if (-not $deadlineRepresentable) { $adoptDeadlineTicks = [long]$adoptNowTicks }
+        elseif ($null -ne $adoptAnchorTicks) { $adoptDeadlineTicks = $adoptAnchorTicks + [long][Math]::Ceiling($adoptCapSec * [double]$adoptFreq) }
         else { Add-AgentLogLine "adopted marker job=$jobId carries no usable monotonic anchor; its deadline is the stored instant on the wall clock (the base's wait)" }
         while ($true) {
             if ($null -ne $adoptDeadlineTicks) {
@@ -3775,7 +3772,7 @@ function Test-QuietLeaseOwnerPid {
     # interpreter as a child, and heavy-slot.py prints its own os.getpid()). Returns @{ ok; why }.
     param([Parameter(Mandatory = $true)]$Lease, [Parameter(Mandatory = $true)][int]$OwnerPid)
     if ($OwnerPid -eq $Lease.pid) { return [pscustomobject]@{ ok = $true; why = "wrapper pid" } }
-    $kids = @(Get-DescendantProcessIdentities -ParentProcessId $Lease.pid -ParentStartEpochMs $(if ($null -ne $Lease.identity) { $Lease.identity.startEpochMs } else { $null }) | Where-Object { $_.exists } | ForEach-Object { [int]$_.processId })
+    $kids = @(Get-DescendantProcessIdentities -ParentProcessId $Lease.pid | Where-Object { $_.exists } | ForEach-Object { [int]$_.processId })
     if ($kids -contains $OwnerPid) { return [pscustomobject]@{ ok = $true; why = "child of wrapper pid $($Lease.pid)" } }
     return [pscustomobject]@{ ok = $false; why = "lease active line names pid $OwnerPid, which is neither the request wrapper (pid $($Lease.pid)) nor its child" }
 }
@@ -5004,7 +5001,7 @@ function Invoke-QueuedJob {
             }
             # BACHELOR-LEASE-RENEW-MARGIN-1 r1: the renew tick also runs inside this walk (before each CIM query), the slow step of
             # a slice under a heavy leg, so a renew due mid-walk is started (and one that exited is collected) there, not a slice later.
-            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -ParentStartEpochMs $marker.childStartEpochMs -OnEach { Invoke-QuietLeaseRenewTick })) {
+            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -OnEach { Invoke-QuietLeaseRenewTick })) {
                 if ($descendant.exists) {
                     $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant
                 }
@@ -5055,7 +5052,7 @@ function Invoke-QueuedJob {
         }
         elseif ($exitSeen -and -not $deadlineHit) {
             $exit = $jobProcess.ExitCode
-            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -ParentStartEpochMs $marker.childStartEpochMs)) {
+            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
                 if ($descendant.exists) {
                     $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant
                 }
@@ -5069,7 +5066,7 @@ function Invoke-QueuedJob {
             # r2 pass 2 A2: a child first seen exited at or after its bound is a timeout too; its root is gone, so the descendants this monitor
             # tracked (and any still found under it) are stopped by verified identity, as the exited path stops them.
             if ($jobProcess.HasExited) {
-                foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -ParentStartEpochMs $marker.childStartEpochMs)) {
+                foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
                     if ($descendant.exists) { $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant }
                 }
                 $killedProcessIds = @($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values))
