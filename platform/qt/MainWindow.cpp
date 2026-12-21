@@ -14408,6 +14408,8 @@ void MainWindow::on_actionFcpxmlSelectionAssistant_triggered()
 //Open MLV procedure
 int MainWindow::openMlv( QString fileName )
 {
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A2): its free retires the loaded clip's request
+    const FpmClipOpenHold fpmOpenHold( this );
     //Select open mode
     int mlvOpenMode;
     if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
@@ -25050,6 +25052,9 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
 int MainWindow::showFileInEditor(int row)
 {
     if( SESSION_CLIP_COUNT <= 0 ) return 1;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A2/A3): batch dispatch waits from the open's retirement of
+    // the old request to the new clip's focus pixel map check below
+    const FpmClipOpenHold fpmOpenHold( this );
 
     //Stop Playback
     ui->actionPlay->setChecked( false );
@@ -25132,7 +25137,9 @@ bool MainWindow::addClipToExportQueue(int row, QString fileName)
         // r4 (Dot B3): not queued (corrupt file, or a busy prep task refused the open); the caller reports it.
         if( showFileInEditor( row ) ) return false;
         qApp->processEvents();
-        setReceipt( GET_RECEIPT( row ) );
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A1): a FileOpen in that pump can load another clip;
+        // the sliders then describe it, so they are saved into this row's receipt only while this row is still loaded
+        if( loadedClipIsRow( row ) ) setReceipt( GET_RECEIPT( row ) );
     }
 
     ReceiptSettings *receipt = new ReceiptSettings();
@@ -32833,6 +32840,8 @@ void MainWindow::renameActiveClip( void )
 {
     //Catch all invalid cases to not crash the app or damage clips
     if( !m_pModel || SESSION_EMPTY || m_pModel->activeRow() < 0 ) return;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A2): from the unload's retirement to the resumed check
+    const FpmClipOpenHold fpmOpenHold( this );
 
     //Save slider receipt
     setReceipt( ACTIVE_RECEIPT );
@@ -33853,6 +33862,8 @@ void MainWindow::exportHandler( void )
     {
         //Hide Status Dialog
         m_pStatusDialog->close();
+        // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A2): from the reopen's retirement to the resumed check
+        auto fpmOpenHold = std::make_unique<FpmClipOpenHold>( this );
         //Open last file which was opened before export
         const int reopenResult = openMlv( GET_RECEIPT( m_lastClipBeforeExport )->fileName() );
         // A refused reopen applies nothing (ReceiptSafety would validate this receipt against the job's
@@ -33877,6 +33888,7 @@ void MainWindow::exportHandler( void )
         m_exportInProgress = false;
         // r3 (adversary d0f0204d A1 sibling): the reopen above is the same openMlv route as rename's
         if( !reopenResult ) resumeFpmDecisionIfUndecided();
+        fpmOpenHold.reset();   // r6: not held through the "Export is ready" message below
 
         if( !m_exportAbortPressed )
         {
@@ -46512,9 +46524,15 @@ void MainWindow::focusPixelCheckAndInstallation()
     m_fpmRequestClipPath = fpmClipKey( m_loadedClipFileName );
 
     connect(m_pFpmManager, &FocusPixelMapManager::mapAvailabilityChecked, this, [this, targetMlv, requestSerial, clipGeneration](bool available, bool success) {
-        if( !success || !available || !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
+        // r6 (adversary ce7a9123 A4): a result for a clip that is being replaced decides nothing; the clip stays undecided
+        if( !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
         {
-            if( requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // none available or the check failed
+            if( requestSerial == m_fpmRequestSerial ) abandonFpmRequest();
+            return;
+        }
+        if( !success || !available )
+        {
+            settleFpmRequest();   // none available or the check failed
             return;
         }
 
@@ -46552,6 +46570,7 @@ void MainWindow::focusPixelCheckAndInstallation()
         // may have freed targetMlv); opening a dialog or disconnecting here would orphan the new clip's availability check
         if( !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
         {
+            if( requestSerial == m_fpmRequestSerial ) abandonFpmRequest();   // r6 (adversary ce7a9123 A4 sibling)
             return;
         }
 
@@ -46567,7 +46586,7 @@ void MainWindow::focusPixelCheckAndInstallation()
             // r3 (adversary b376621e A3): a failure settles only once its message is closed, so the batch dispatch hold
             // (the request is pending while the message is open) covers it
             // r5 (adversary 941c03a0 A1): an install settles only after its reopen ran or was recorded as deferred, so the
-            // released batch hold sees the deferred reopen (fpmDecisionOpenFor) and a job for the clip stays held until
+            // released batch hold sees the deferred reopen (fpmDispatchHeld) and a job for the clip stays held until
             // the map is applied; a request the reopen itself retired is released without settling the new one
             if( ok )
             {
@@ -46584,15 +46603,18 @@ void MainWindow::focusPixelCheckAndInstallation()
             }
             else
             {
-                if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
+                if( !fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )
                 {
-                    // adversary 0d187240 A1/A2: only the clip's own request reports, and retiring it rejects the message
-                    QMessageBox failed( QMessageBox::Critical, APPNAME, all
-                        ? tr( "Download and installation of focus pixel maps failed." )
-                        : tr( "Download and installation of focus pixel map failed." ), QMessageBox::Ok, this );
-                    m_pFpmPrompt = &failed;
-                    failed.exec();
+                    // r6 (adversary ce7a9123 A4 sibling): nobody was told, so the replaced clip stays undecided
+                    if( requestSerial == m_fpmRequestSerial ) abandonFpmRequest();
+                    return;
                 }
+                // adversary 0d187240 A1/A2: only the clip's own request reports, and retiring it rejects the message
+                QMessageBox failed( QMessageBox::Critical, APPNAME, all
+                    ? tr( "Download and installation of focus pixel maps failed." )
+                    : tr( "Download and installation of focus pixel map failed." ), QMessageBox::Ok, this );
+                m_pFpmPrompt = &failed;
+                failed.exec();
                 if( requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // failed and reported
             }
         });
@@ -46645,10 +46667,7 @@ bool MainWindow::fpmClipHeld( void )
 void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial )
 {
     // adversary cfa1c673 A3: until it runs, the installed map is not applied to the loaded clip, so an export waits
-    // r5 (adversary 941c03a0 A1): the clip whose installed map waits for this reopen; its batch jobs stay held. r5
-    // (adversary 9c383c74 A7): a postponed or refused reopen of the same request keeps the clip its first schedule
-    // recorded, whatever is loaded by then
-    if( m_fpmReopenSerial != requestSerial || m_fpmReopenClipKey.isEmpty() ) m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );
+    // r5 (adversary 941c03a0 A1): until it runs, batch dispatch stays held (r6: every job, fpmDispatchHeld)
     m_fpmReopenScheduled = true;
     m_fpmReopenSerial = requestSerial;
     QTimer::singleShot( kClipReopenAbortRetryDelayMs, this, [this, row, generation, requestSerial]()
@@ -46704,15 +46723,41 @@ void MainWindow::settleFpmRequest( void )
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2, b376621e A1/A2): the loaded clip's decision is pending
-//(check or download in flight, its question, failure message or progress dialog open, its map not applied yet), so a
-//batch job with that clip, however its path is spelled, is not dispatched yet. Only a pending request holds: it always
-//ends (answer, timeout, retirement), so a held job never waits for a decision nobody is asked for.
-bool MainWindow::fpmDecisionOpenFor( const QString &clipPath ) const
+//(check or download in flight, its question, failure message or progress dialog open, its map not applied yet), so no
+//batch job is dispatched and no GPU verification renders yet. Only a pending request holds: it always ends (answer,
+//timeout, retirement), so a held job never waits for a decision nobody is asked for. r6 (adversary ce7a9123 A1/A3/A5,
+//9c383c74 A2/A3): every job is held, so no batch path is matched to the request's clip (a symlink, hard link, code page
+//or a later deferral cannot make the match miss) and nothing is resolved on disk while the queue schedules; an editor
+//clip open holds too, from its retirement of the old request to the new request its check starts.
+bool MainWindow::fpmDispatchHeld( void ) const
 {
-    const QString key = fpmClipKey( clipPath );
-    if( !m_fpmRequestClipPath.isEmpty() && key == m_fpmRequestClipPath && fpmRequestPending() ) return true;
+    if( m_fpmClipOpenHold > 0 ) return true;
+    if( !m_fpmRequestClipPath.isEmpty() && fpmRequestPending() ) return true;
     // r5 (adversary 941c03a0 A1): the request's installed map is not applied until its deferred reopen runs
-    return m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial && !m_fpmReopenClipKey.isEmpty() && key == m_fpmReopenClipKey;
+    return m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial;
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary 9c383c74 A2/A3): an editor clip open retires the loaded clip's request
+//when it frees the clip, and the new clip's check starts only after the open returns; the hold spans that gap (and the
+//open's event pumps), and its end looks at the held jobs again
+MainWindow::FpmClipOpenHold::FpmClipOpenHold( MainWindow *window ) : m_window( window )
+{
+    ++m_window->m_fpmClipOpenHold;
+}
+
+MainWindow::FpmClipOpenHold::~FpmClipOpenHold()
+{
+    if( --m_window->m_fpmClipOpenHold == 0 ) m_window->fpmDecisionReleased();
+}
+
+//PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A4): the request's clip was replaced before its decision was
+//made (a full open's event pump delivered the result after the open cleared m_fileLoaded, before it retired the request),
+//so the clip stays undecided and an export opens it again; the request no longer holds
+void MainWindow::abandonFpmRequest( void )
+{
+    if( !m_fpmRequestClipPath.isEmpty() ) m_fpmUndecidedClips.insert( m_fpmRequestClipPath );
+    m_fpmRequestClipPath.clear();
+    fpmDecisionReleased();
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a pending decision ended (settled or retired), so a batch
@@ -46866,9 +46911,9 @@ void MainWindow::showBatchQueue( void )
             if( fpmRequestBlocksExport() ) return;
             m_pBatchManager->startQueue();
         } );
-        // r3 (adversary d0f0204d A2): every dispatch (Start, a finished job, add, resume, retry, a GPU gate refresh) holds a
-        // job whose clip still owes its focus pixel map decision; settling the decision dispatches it
-        m_pBatchManager->setDispatchHold( [this]( const QString &clipPath ) { return fpmDecisionOpenFor( clipPath ); } );
+        // r3 (adversary d0f0204d A2): every dispatch (Start, a finished job, add, resume, retry, a GPU gate refresh) waits
+        // while a focus pixel map decision is open (r6: and Verify GPU export); settling the decision dispatches the queue
+        m_pBatchManager->setDispatchHold( [this]() { return fpmDispatchHeld(); } );
     }
     m_pBatchPanel->show();
     m_pBatchPanel->raise();

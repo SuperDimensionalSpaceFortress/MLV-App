@@ -85,12 +85,14 @@ public:
 
     bool queueRunning() const { return m_queueRunning; }
 
-    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a queued job with a clip the hold names (its focus
-     * pixel map decision is still open in the window) is not dispatched; the owner calls resumeHeldDispatch() once a
-     * decision settles. No hold set: every queued job is eligible, as before. */
-    void setDispatchHold( std::function<bool( const QString &clipPath )> hold ) { m_dispatchHold = std::move( hold ); }
+    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): while the hold answers true (a focus pixel map
+     * decision is open in the window) no queued job is dispatched and no GPU verification renders; the owner calls
+     * resumeHeldDispatch() once it ends. r6 (adversary ce7a9123 A1/A3/A5, 9c383c74 A2/A3): the hold names no clip, so no
+     * path, spelling or file identity has to match the window's clip, and no file is resolved while the queue schedules.
+     * No hold set: every queued job is eligible, as before. */
+    void setDispatchHold( std::function<bool()> hold ) { m_dispatchHold = std::move( hold ); }
     void resumeHeldDispatch() { schedule(); }
-    bool dispatchHeld( const BatchJob &job ) const;
+    bool dispatchHeld() const;
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
     /* Pure classifiers for local vs network filesystems (public for deterministic unit tests). */
@@ -222,6 +224,7 @@ private:
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record, bool confirmedFailure = false );
+    bool verifyProofHeld();
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
     ProofProbeConfig currentProbeConfig() const;
@@ -276,7 +279,7 @@ private:
     QString m_testGpuUuid;
     QString m_scratchParentForTest;
     std::function<void()> m_setupDoneHookForTest;
-    std::function<bool( const QString &clipPath )> m_dispatchHold;
+    std::function<bool()> m_dispatchHold;
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;

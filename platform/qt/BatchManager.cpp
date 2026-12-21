@@ -1094,18 +1094,18 @@ void BatchManager::clearFinished()
     for( const QString &id : ids ) removeJob( id );
 }
 
-/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): any of the job's clips owes its focus pixel map decision. */
-bool BatchManager::dispatchHeld( const BatchJob &job ) const
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a focus pixel map decision is open in the window.
+ * r6 (adversary ce7a9123 A1/A3/A5): it holds every job, so no clip has to be matched to the window's. */
+bool BatchManager::dispatchHeld() const
 {
-    if( !m_dispatchHold ) return false;
-    for( const BatchJobClip &clip : job.clips )
-        if( m_dispatchHold( clip.path ) ) return true;
-    return false;
+    return m_dispatchHold && m_dispatchHold();
 }
 
 void BatchManager::schedule()
 {
     if( !m_queueRunning || m_proofRun.active ) return;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3/r6: an FPM decision is open; resumeHeldDispatch() schedules again
+    if( dispatchHeld() ) return;
     while( m_pool.hasFreeSlot() )
     {
         /* IN-APP-BATCH-GPU-EXPORT-GATE-1: at most one GPU export job runs at a time, and ZERO
@@ -1127,7 +1127,6 @@ void BatchManager::schedule()
         for( const QueuedJob &q : m_store.jobs() )
         {
             if( q.state != QueuedJobState::Queued ) continue;
-            if( dispatchHeld( q.job ) ) continue; /* r3 (adversary d0f0204d A2): its clip's FPM decision is open */
             const bool wantsGpu = q.gpuExport && !isRenderedFormat( q.job.exportFormat );
             if( wantsGpu )
             {
@@ -1796,6 +1795,13 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Pause the queue and wait for running jobs to stop before verifying." );
         return false;
     }
+    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): the proof renders the job's clips, so it
+     * waits for an open focus pixel map decision as the queue does; its two launches check again (verifyProofHeld). */
+    if( dispatchHeld() )
+    {
+        if( error ) *error = tr( "A focus pixel map decision is open in the window. Verify once it is answered." );
+        return false;
+    }
     const QueuedJob *q = m_store.find( jobId );
     if( !q || isRenderedFormat( q->job.exportFormat ) )
     {
@@ -2171,6 +2177,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         m_proofRun.proof.createdUtc = res->createdUtc;
         m_proofRun.proof.jobName = res->jobName;
 
+        if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): a decision opened during the setup */
         QString startError;
         if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
         {
@@ -2196,6 +2203,18 @@ void BatchManager::cancelGpuVerification()
     m_pool.stop( QLatin1String( kProofCpuId ) );
     m_pool.stop( QLatin1String( kProofGpuId ) );
     emit gpuProofChanged();
+}
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): a focus pixel map decision opened in the
+ * window while the verification was set up or ran its CPU reference. Its next render could run before the decision, or
+ * with another map state than the run it is compared with, so the verification ends as a cancellation: nothing is
+ * recorded and no earlier proof is revoked. */
+bool BatchManager::verifyProofHeld()
+{
+    if( !dispatchHeld() ) return false;
+    emit gpuProofStatus( tr( "GPU verification cancelled: a focus pixel map decision is open in the window" ) );
+    finishProof( false );
+    return true;
 }
 
 void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool stopped )
@@ -2375,6 +2394,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
                 finalizeProofCleanupDone();
                 return;
             }
+            if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): the GPU run renders with the CPU run's map state */
             QString error;
             if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
                                m_proofRun.proof.identity.reconDllPath,

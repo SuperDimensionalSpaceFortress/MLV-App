@@ -1230,7 +1230,8 @@ private:
     // r2 (adversary cfa1c673 A3): a deferred reopen applying an installed map is scheduled for this request serial.
     bool m_fpmReopenScheduled = false;
     quint64 m_fpmReopenSerial = 0;
-    QString m_fpmReopenClipKey;   // r5 (adversary 941c03a0 A1): the clip a deferred reopen applies its installed map to
+    // r6 (adversary 9c383c74 A2/A3): editor clip opens under way (FpmClipOpenHold); batch dispatch waits for them
+    int m_fpmClipOpenHold = 0;
     // r2 (adversary cfa1c673 A4): the clip path the current request decides for, and the clips whose request was retired
     // before its decision (an export opens them again so the check runs first).
     QString m_fpmRequestClipPath;
@@ -2833,9 +2834,19 @@ private:
     bool fpmRequestPending( void ) const;
     bool fpmRequestBlocksExport( void );
     void settleFpmRequest( void );
-    // r3 (adversary d0f0204d A1, A2): a clip still owes its focus pixel map decision (held from the batch dispatch), a
+    // r3 (adversary d0f0204d A1, A2): a focus pixel map decision is open (batch dispatch waits; r6: every job), a
     // decision was released (the held batch jobs are dispatched again), and a reopen that started no check resumes one
-    bool fpmDecisionOpenFor( const QString &clipPath ) const;
+    bool fpmDispatchHeld( void ) const;
+    void abandonFpmRequest( void );
+    // r6 (adversary 9c383c74 A2/A3): held for the whole of an editor clip open; its end releases the batch hold
+    struct FpmClipOpenHold
+    {
+        explicit FpmClipOpenHold( MainWindow *window );
+        ~FpmClipOpenHold();
+        FpmClipOpenHold( const FpmClipOpenHold & ) = delete;
+        FpmClipOpenHold &operator=( const FpmClipOpenHold & ) = delete;
+        MainWindow *m_window;
+    };
     bool fpmExportQueueUndecided( void ) const;
     void fpmDecisionReleased( void );
     void resumeFpmDecisionIfUndecided( void );

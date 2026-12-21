@@ -1384,6 +1384,89 @@ TEST(GpuExportProof, VerifyGpuExportUsesRunOwnedJobDocsPreservesScratchParentAnd
     }
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): Verify GPU export renders the job's clips
+ * as the queue does, so an open focus pixel map decision (the dispatch hold) holds it too: at its entry (refused, nothing
+ * set up), at its CPU launch (a decision opened during the setup) and at its GPU launch (one opened during the CPU run).
+ * A held launch ends the verification as a cancellation: no proof is recorded. Released, the same job verifies. */
+TEST(GpuExportProof, AnOpenFpmDecisionHoldsGpuVerificationAtEntryAndAtEachLaunch)
+{
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    bool holding = true;
+    m.setDispatchHold([&](auto &&...) { return holding; });
+
+    /* 1) Entry: refused while held, nothing is set up. */
+    error.clear();
+    const bool startedWhileHeld = m.verifyGpuExport(QStringLiteral("j1"), &error);
+    if( startedWhileHeld )
+    {
+        m.cancelGpuVerification();
+        waitUntil([&]() { return !m.gpuVerificationRunning(); });
+    }
+    ASSERT_FALSE(startedWhileHeld);
+    ASSERT_TRUE(error.contains(QStringLiteral("focus pixel map")));
+    ASSERT_FALSE(m.gpuVerificationRunning());
+
+    bool cpuStarted = false;
+    bool gpuStarted = false;
+    bool heldStatus = false;
+    QMetaObject::Connection status = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) {
+        if( s.endsWith(QStringLiteral(": CPU run")) ) cpuStarted = true;
+        if( s.endsWith(QStringLiteral(": GPU run")) ) gpuStarted = true;   /* not "re-checking ... before GPU run..." */
+        if( s.contains(QStringLiteral("focus pixel map")) ) heldStatus = true;
+    });
+
+    /* 2) A decision opens during the setup (off the GUI thread): the CPU run never starts. */
+    holding = false;
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    holding = true;
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_FALSE(cpuStarted);
+    ASSERT_TRUE(heldStatus);
+    ASSERT_FALSE(m.gpuExportAllowed());
+    ASSERT_FALSE(QFileInfo::exists(m.gpuProofPath()));
+
+    /* 3) A decision opens during the CPU run: the GPU run never starts. */
+    holding = false;
+    cpuStarted = gpuStarted = heldStatus = false;
+    QMetaObject::Connection cpuDone = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( id == QLatin1String(BatchManager::kProofCpuId)
+             && ev.value(QStringLiteral("event")).toString() == QStringLiteral("done") )
+                holding = true;
+        });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(cpuDone);
+    ASSERT_TRUE(cpuStarted);
+    ASSERT_FALSE(gpuStarted);
+    ASSERT_TRUE(heldStatus);
+    ASSERT_FALSE(m.gpuExportAllowed());
+    ASSERT_FALSE(QFileInfo::exists(m.gpuProofPath()));
+
+    /* 4) Released: the same job verifies. */
+    holding = false;
+    cpuStarted = gpuStarted = heldStatus = false;
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(status);
+    ASSERT_TRUE(cpuStarted);
+    ASSERT_TRUE(gpuStarted);
+    ASSERT_FALSE(heldStatus);
+    ASSERT_TRUE(m.gpuExportAllowed());
+}
+
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
 {
     ScopedSettings settings;
