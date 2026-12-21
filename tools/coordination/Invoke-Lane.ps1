@@ -4037,6 +4037,7 @@ $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
 $stdoutTruncated = [bool]$drain.stdoutTruncated
+$stderrTruncated = [bool]$drain.stderrTruncated
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
     $timedOut = $true
     $exitCode = -1
@@ -4225,7 +4226,7 @@ if ($cfg.engine -eq 'claude') {
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
-    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $agyMalformedJson -and $exitCode -eq 0 -and
+    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $agyMalformedJson -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
                         -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
@@ -4239,7 +4240,7 @@ if ($cfg.engine -eq 'claude') {
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure -and -not $timedOut) {
-            if ($stdoutTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
+            if ($stdoutTruncated -or $stderrTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
             elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
             elseif ($null -eq $providerRefusal) {
                 if (-not $agyOrderValid) { $failure = 'agy-event-order' }
