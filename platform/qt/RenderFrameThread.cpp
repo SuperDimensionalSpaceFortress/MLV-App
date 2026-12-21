@@ -190,47 +190,7 @@ qint64 stagePixelCount( int width, int height )
     return static_cast<qint64>( width ) * static_cast<qint64>( height );
 }
 
-bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
-                                         int activePlaybackTarget,
-                                         int cutInFrame,
-                                         int cutOutFrame,
-                                         int lookaheadDepth,
-                                         bool loopEnabled )
-{
-    if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
-
-    const int frame = static_cast<int>( frameNumber );
-    const int depth = std::max( 0, lookaheadDepth );
-    if( frame == activePlaybackTarget ) return true;
-
-    if( cutOutFrame < cutInFrame )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    const int cutIn = std::max( 0, cutInFrame );
-    const int cutOut = std::max( cutIn, cutOutFrame );
-    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
-     || frame < cutIn || frame > cutOut )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    if( !loopEnabled )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= std::min( cutOut, activePlaybackTarget + depth );
-    }
-
-    const int loopSpan = cutOut - cutIn + 1;
-    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
-
-    int distance = frame - activePlaybackTarget;
-    if( distance < 0 ) distance += loopSpan;
-    return distance >= 0 && distance <= depth;
-}
+// playbackFrameWithinLookaheadWindow lives in PlaybackSlotRelease.h (EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2).
 
 bool isGpuPlaybackReconTimingTelemetryKey( const QString &key )
 {
@@ -1724,11 +1684,13 @@ bool RenderFrameThread::hasReadyPlaybackLookaheadFrame( uint32_t frameNumber,
     {
         const FrameSlot &slot = m_frameSlots[i];
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
-        if( slot.frameNumber == frameNumber
-         && slot.presentationContext.playbackLookaheadRequest
-         && slot.presentationContext.presentationGeneration == activeGeneration )
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: published is slot.ready alone; Phase 3 off leaves the state Idle
+        if( playbackLookaheadSlotPublishedFor( slot.ready,
+                                               slot.presentationContext.playbackLookaheadRequest,
+                                               slot.presentationContext.presentationGeneration,
+                                               activeGeneration,
+                                               slot.frameNumber,
+                                               frameNumber ) )
         {
             return true;
         }
@@ -1795,9 +1757,9 @@ int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow(
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         FrameSlot &slot = m_frameSlots[i];
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: a published slot is slot.ready alone (Phase 3 off leaves it Idle);
+        // acquireReadySlotLocked clears ready, so a presenting slot never passes this test
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
         if( !slot.presentationContext.playbackLookaheadRequest
          || slot.presentationContext.presentationGeneration != activeGeneration )
         {
