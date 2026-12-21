@@ -2727,7 +2727,8 @@ def _glued_fence_eval(tmp_path, answer):
 
 
 def test_codex_key_closing_fence_glued_to_the_last_json_line_is_read_only_when_it_ends_the_answer(tmp_path):
-    raw = GLUED_FENCE_FIXTURE.read_bytes().replace(b"\r\n", b"\n")
+    # exact raw bytes: .gitattributes pins this file to eol=lf, so a CRLF copy is a different file and must fail the pin (adversary A5, r1)
+    raw = GLUED_FENCE_FIXTURE.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_FIXTURE_SHA256, "fixture is not the #1127 luna r5 last.txt"
     fx = raw.decode("utf-8")
     assert fx.endswith("[]}```"), "the fixture must end with the glued fence and nothing after it"
@@ -2767,6 +2768,30 @@ def test_codex_key_closing_fence_glued_to_the_last_json_line_is_read_only_when_i
     assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nNotes:\n\n```text\nx\n```\n")[1] in nov
 
 
+def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_writing(tmp_path):
+    """KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 (adversary A1, introduced major). The Get-Content -Raw this reader replaced opened the key file
+    FileShare.ReadWrite, so an answer file that some handle still holds open for writing was still readable. [IO.File]::ReadAllBytes shares read
+    only: with a writer's handle open it throws a sharing violation, harvest records the lane failed and never selects the answer. The read must
+    keep ReadWrite sharing. Also pinned: one leading UTF-8 BOM dropped, a missing path reads as ''."""
+    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
+    held = tmp_path / "held.last.txt"
+    held.write_bytes(b"\xef\xbb\xbf" + answer.encode("utf-8"))
+    free = tmp_path / "free.last.txt"
+    free.write_bytes(answer.encode("utf-8"))
+    cmd = (
+        f". '{REFUSAL_HELPER}'; "
+        f"$w = [IO.File]::Open('{held}', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); "
+        "try { $held = Read-LaneAnswerFileText -Path $held_path } finally { $w.Dispose() }; "
+        "[ordered]@{ held = $held; free = (Read-LaneAnswerFileText -Path $free_path); missing = (Read-LaneAnswerFileText -Path $missing_path) } | ConvertTo-Json -Compress"
+    ).replace("$held_path", f"'{held}'").replace("$free_path", f"'{free}'").replace("$missing_path", f"'{tmp_path / 'absent.txt'}'")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r["held"] == answer, "a file held open for writing (FileShare.ReadWrite) must still read, BOM dropped"
+    assert r["free"] == answer
+    assert r["missing"] == ""
+
+
 # KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
 # fence grammar). ONE grammar G (G0-G7, see Get-LaneGluedFenceScan) lives in ONE table, byte-identical to the hub-tools copy
 # test_publish_review_leg_p1.glued-fence-grammar.json that publish_review_leg.py glued_fence_scan is tested against (same sha256 pin there).
@@ -2776,8 +2801,8 @@ GLUED_FENCE_GRAMMAR_SHA256 = "8d93fba3428009140c60b9eef4794df510be9fd6d1124b5b65
 
 
 def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_path):
-    # an autocrlf checkout may turn the table's LF line ends into CRLF; the table holds no raw CR (every CR in a case text is a json escape), so this is exact
-    raw = GLUED_FENCE_GRAMMAR.read_bytes().replace(b"\r\n", b"\n")
+    # exact raw bytes: .gitattributes pins this file to eol=lf (an autocrlf checkout no longer rewrites it), so a CRLF copy must fail the pin (adversary A5, r1)
+    raw = GLUED_FENCE_GRAMMAR.read_bytes()
     assert hashlib.sha256(raw).hexdigest() == GLUED_FENCE_GRAMMAR_SHA256, "the grammar table is not the pinned shared table"
     cases = json.loads(raw.decode("ascii"))["cases"]
     assert len(cases) >= 40

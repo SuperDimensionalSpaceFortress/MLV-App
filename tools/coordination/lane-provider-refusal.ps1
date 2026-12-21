@@ -228,7 +228,13 @@ function Get-CodexLaneAnswer {
 function Read-LaneAnswerFileText {
     param([Parameter(Mandatory)][string]$Path)
     if (-not [IO.File]::Exists($Path)) { return '' }
-    $bytes = [IO.File]::ReadAllBytes($Path)
+    # Open with FileShare.ReadWrite|Delete, as the Get-Content -Raw this replaced did: [IO.File]::ReadAllBytes shares READ only, so a key file
+    # another handle still holds open for writing would throw a sharing violation and harvest would record the lane failed (adversary A1, r1).
+    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try {
+        $ms = [IO.MemoryStream]::new()
+        try { $fs.CopyTo($ms); $bytes = $ms.ToArray() } finally { $ms.Dispose() }
+    } finally { $fs.Dispose() }
     $skip = 0
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $skip = 3 }
     return [Text.UTF8Encoding]::new($false, $false).GetString($bytes, $skip, $bytes.Length - $skip)
