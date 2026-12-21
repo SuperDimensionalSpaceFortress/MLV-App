@@ -2292,6 +2292,9 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         m_proofRun.proof.createdUtc = res->createdUtc;
         m_proofRun.proof.jobName = res->jobName;
 
+        /* an install by another process lands before the look (which cancels this launch) or after the launch (a later
+         * checkpoint cancels it), never between them; verifyProofHeld's own lock nests in this one */
+        const FpmMapStateLock launchHeld;   /* r13 (adversary 0616f786 A4): from the look through the launch */
         if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): a decision opened during the setup */
         QString startError;
         if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
@@ -2571,6 +2574,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
                 finalizeProofCleanupDone();
                 return;
             }
+            const FpmMapStateLock launchHeld;   /* r13 (adversary 0616f786 A4): from the look through the launch */
             if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): the GPU run renders with the CPU run's map state */
             QString error;
             if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
