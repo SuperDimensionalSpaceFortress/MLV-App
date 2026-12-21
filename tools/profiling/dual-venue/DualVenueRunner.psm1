@@ -906,7 +906,10 @@ function Test-DvLocalReceiptRoot {
         # cannot be read, or a chain of more than 16 LINKS, is a refusal (returns $null). r8 A3: ONE link is resolved per hop (ResolveLinkTarget($false)), so $hop counts links, not outer rewrites:
         # 16 links settle, a 17th is refused. With $judge, each hop is also judged by $isLocal (UNC / agentShare / network drive).
         $walk = {
-            param($start, $judge)
+            param($start, $judge, $state)
+            # ADV-A2 r1 pass 2 (sol A2): the 16-link budget is ONE budget for a whole judgement. $state (a hashtable, mutated in place) carries the count of links followed so far across every walk of a $settle,
+            # so links on either side of a drive substitution add up; a caller that passes none gets a fresh budget for this walk alone.
+            if ($null -eq $state) { $state = @{ n = 0 } }
             $cur = $start
             for ($hop = 0; ; $hop++) {
                 $parts = @($cur.Substring(3).Split([char[]]@('\'), [StringSplitOptions]::RemoveEmptyEntries))
@@ -931,7 +934,8 @@ function Test-DvLocalReceiptRoot {
                     break
                 }
                 if (-not $moved) { return $cur }
-                if ($hop -ge 16) { return $null }   # this was the 17th link on the way
+                $state.n = $state.n + 1
+                if ($state.n -gt 16) { return $null }   # this was the 17th link on the way (across every walk of the same judgement)
                 if ($judge -and -not (& $isLocal $cur)) { return $null }
             }
         }
@@ -973,7 +977,10 @@ function Test-DvLocalReceiptRoot {
         # and a link target can be spelled through a SUBST letter. $settle alternates the link walk and the letter resolution until the path stops moving (at most 9 rounds; a path that is still moving is a refusal).
         $deviceKey = {
             param($p)
+            if ($p.Length -eq 2) { $p = $p + '\' }   # ADV-A2 r1 pass 2 (sol A1): `D:` is what a normalised volume root trims to; it is the drive root `D:\` (a whole-volume share), not a malformed path
             $ph = & $physicalOf $p
+            if ($null -eq $ph) { return $null }
+            if ($ph.Length -lt 3) { return $null }
             if ($null -eq $ph) { return $null }
             $t = & $dosTarget $ph.Substring(0, 1)
             if ([string]::IsNullOrEmpty($t)) { return $null }
@@ -982,8 +989,9 @@ function Test-DvLocalReceiptRoot {
         $settle = {
             param($start, $judge)
             $cur = $start
+            $linkState = @{ n = 0 }
             for ($round = 0; $round -le 8; $round++) {
-                $w = & $walk $cur $judge
+                $w = & $walk $cur $judge $linkState
                 if ($null -eq $w) { return $null }
                 $ph = & $physicalOf $w
                 if ($null -eq $ph) { return $null }

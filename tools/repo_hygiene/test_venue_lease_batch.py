@@ -11493,6 +11493,66 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             got = self.run_ps(script)
             self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
 
+    def test_adv_a2_r1_pass2_a_volume_root_share_keeps_other_volumes_usable_and_the_link_budget_spans_substitutions(self) -> None:
+        # sol pass 2 on head 9be732ed: (A1) a share that is a whole volume (`D:\`, or a link to it) normalises to `D:`; the device key threw on it and the catch refused EVERY receipt root, on any volume.
+        # (A2) the 16-link budget restarted per walk, so links on both sides of a drive substitution added up past 16 (head -> Q:\ then 16 junctions behind Q: = 17 links).
+        free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        vol = "\\Device\\HarddiskVolume3"
+        base = self.clean_base()
+        real = str(base)[0].upper()
+
+        def judge(mapping: dict, path: str, shares: list, psdrive: bool = False) -> bool:
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            # `Join-Path 'Q:\' x` (the link walk) needs the drive registered with the session: register Q on a temp root and let the helper's own Get-PSDrive judgement see it as a plain `Q:\` drive (the r8 stub shape)
+            drive = (
+                f"New-PSDrive -Name {q} -PSProvider FileSystem -Root '{psq(base)}' -Scope Global | Out-Null\n"
+                f"function global:Get-PSDrive {{ [CmdletBinding()] param([string]$Name)\n"
+                f"  if ($Name -eq '{q}') {{ return [pscustomobject]@{{ Name = '{q}'; Provider = [pscustomobject]@{{ Name = 'FileSystem' }}; Root = '{q}:\\'; DisplayRoot = '' }} }}\n"
+                "  Microsoft.PowerShell.Management\\Get-PSDrive @PSBoundParameters }\n"
+            ) if psdrive else ""
+            script = (
+                drive +
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "if ($null -ne $v) { 'CERT' } else { 'REFUSED' }\n"
+            )
+            out = self.run_ps(script).splitlines()
+            self.assertIn(out[-1], ("CERT", "REFUSED"), out)
+            return out[-1] == "CERT"
+
+        # A1: the share is the root of another volume; a receipt root on this volume is unrelated to it and stays certified, one on that volume is refused
+        other = {q: "\\Device\\HarddiskVolume9"}
+        self.assertTrue(judge(other, f"{base}\\.claude-state\\r", [f"{q}:\\"]), "a root of another volume as the share refused an unrelated volume's receipt root")
+        self.assertFalse(judge(other, f"{q}:\\x\\.claude-state\\r", [f"{q}:\\"]), "a receipt root on the share's own volume root was certified")
+
+        # A2: 16 links in total settle across the substitution, a 17th is refused
+        def chain(n_junctions: int, name: str) -> str:
+            root = base / name / ".claude-state"
+            root.mkdir(parents=True)
+            (root / "real").mkdir()
+            prev = root / "real"
+            for i in range(n_junctions, 0, -1):
+                j = root / f"j{i:02d}"
+                _winapi.CreateJunction(str(prev), str(j))
+                prev = j
+            try:
+                os.symlink(f"{q}:\\", str(root / "head"), target_is_directory=True)
+            except OSError:
+                self.skipTest("directory symlinks are not permitted for this user")
+            return str(root)
+
+        ok_root = chain(15, "ok")
+        bad_root = chain(16, "bad")
+        self.assertTrue(judge({q: f"\\??\\{ok_root}\\j01"}, f"{ok_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 15 junctions = 16 links must settle")
+        self.assertFalse(judge({q: f"\\??\\{bad_root}\\j01"}, f"{bad_root}\\head\\receipts", [str(base / "agent-share")], True), "head + 16 junctions = 17 links across a substitution must be refused")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"
