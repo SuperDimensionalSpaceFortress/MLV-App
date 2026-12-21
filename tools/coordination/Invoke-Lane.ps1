@@ -3319,15 +3319,17 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): both writes below go through Write-LaneAnswerFile, whose bytes read back
-    # by rule R0 ARE the text (a text led by U+FEFF keeps it), and $outputFileBytes holds exactly the bytes written.
-    # r3 (adversary 2ac8d5f3 A1): the stderr / timeout fallback below is written -Verbatim, the bytes Write-Utf8NoBom gave .err.txt, so an answer-less
-    # run's .last.txt stays a byte copy of its .err.txt (the hub's no-verdict test). No verdict is ever judged on this text.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final -Verbatim }
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): both writes below go through Write-LaneAnswerFile, and $outputFileBytes
+    # holds exactly the bytes written. r3 (adversary 2ac8d5f3 A1) + r4 (adversary 6927b3c9 A2): each write is the UTF-8 (no BOM) of the string the
+    # runner already holds, the bytes Write-Utf8NoBom gave .err.txt / .out.txt, as the base wrote: the stderr / timeout fallback stays a byte copy of
+    # .err.txt (the hub's no-verdict test), and the stdout answer is the stdout bytes codex sent, never the copy of .err.txt a dropped BOM made.
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
+    # r4 (adversary 6927b3c9 A2): it holds the RAW stdout ($stdout, a leading U+FEFF kept), and rule R0 reads those bytes back as exactly
+    # $codexAnswerEvidence (Get-CodexLaneAnswer drops one leading U+FEFF, R0 drops one leading EF BB BF), so the receipt and the publisher read one text.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
-        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $codexAnswerEvidence
+        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
     }
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW

@@ -219,7 +219,8 @@ function Get-CodexLaneAnswer {
     # bytes with GetString, which keeps a leading BOM as U+FEFF, while the key file read (Read-LaneAnswerFileText) drops exactly one. With it
     # kept, the receipt reader took U+FEFF before an own-line ```json opener as a blank prefix (complete) while the publisher's own-line rule
     # (0-3 spaces) read no verdict from the written-back file. Dropping exactly one leading U+FEFF here makes the same bytes give the same text
-    # whether codex sent them on stdout or in the -o file; Write-LaneAnswerFile keeps any U+FEFF that is left.
+    # whether codex sent them on stdout or in the -o file. r4 (adversary 6927b3c9 A2): Invoke-Lane writes the RAW stdout back to the key file, whose
+    # R0 read is this same text.
     if (Test-LaneAnswerHasSubstance -Answer $Stdout) {
         if ($Stdout.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { return $Stdout.Substring(1) }
         return $Stdout
@@ -278,19 +279,16 @@ function Get-LaneOutputDigest {
     return [pscustomobject]@{ sha256 = $hex; bytes = $bytes.Length }
 }
 
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): the runner's own write of a SELECTED answer text to the key file (the stdout
-# answer when the file had no substance, the stderr / timeout fallback). Both readers read that file back by rule R0, which drops ONE leading
-# EF BB BF, so a text that itself begins with U+FEFF (a stdout answer led by a BOM) written as plain UTF-8 came back WITHOUT it: the receipt
-# refused the text it judged (fence-indent) while the publisher read the file as APPROVE. The bytes are UTF-8 (no BOM) of the text, with one
-# extra EF BB BF in front exactly when the text begins with U+FEFF, so R0 of the file IS the text. Returns the bytes written (the receipt's
-# outputSha256 / outputBytes describe them).
-# -Verbatim (r3, adversary 2ac8d5f3 A1): UTF-8 (no BOM) of the text and nothing else, the bytes Write-Utf8NoBom writes. The stderr / timeout fallback
-# is narration, never a judged answer, and the hub tells an answer-less run by its .last.txt being a BYTE COPY of .err.txt (dispatch-claim.ps1
-# Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY); the extra EF BB BF broke that copy for a stderr led by U+FEFF and blocked the retry.
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): the runner's own write of a channel's text to the key file (the RAW stdout when
+# the file had no substance, the stderr / timeout fallback). The bytes are UTF-8 (no BOM) of the text and nothing else, the bytes Write-Utf8NoBom
+# gives .out.txt / .err.txt; returns them (the receipt's outputSha256 / outputBytes describe them).
+# r3 (adversary 2ac8d5f3 A1) + r4 (adversary 6927b3c9 A2): the hub tells an answer-less run by its .last.txt being a BYTE COPY of .err.txt
+# (dispatch-claim.ps1 Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY). r2 wrote an extra EF BB BF before a text led by U+FEFF (that broke
+# the copy for a BOM-led stderr), and r3 wrote the stdout answer with its U+FEFF dropped (that MADE a copy when stderr was stdout minus the BOM).
+# Both channels are now written as the runner received them; R0 of the raw stdout bytes is exactly Get-CodexLaneAnswer's stdout answer.
 function Write-LaneAnswerFile {
-    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '', [switch]$Verbatim)
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
     [byte[]]$bytes = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
-    if (-not $Verbatim -and ([string]$Text).StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
     [IO.File]::WriteAllBytes($Path, $bytes)
     return , $bytes
 }

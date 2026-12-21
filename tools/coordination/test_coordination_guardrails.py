@@ -3210,6 +3210,48 @@ def test_codex_stderr_fallback_output_file_is_a_byte_copy_of_the_err_transcript(
     assert not bad, bad[:4]
 
 
+def test_codex_stdout_answer_output_file_holds_the_stdout_bytes_so_it_is_never_taken_for_an_err_copy(tmp_path):
+    # adversary 6927b3c9 A2 (introduced major), its literal input: exit 0, not timed out, NO last.txt, stdout = EF BB BF + J + LF, stderr = J + LF.
+    # r3 wrote the R0 TEXT of stdout (its U+FEFF dropped) to .last.txt, so .last.txt (158 bytes) became a byte copy of .err.txt and the hub's
+    # err-copy test (Start-AdversaryPass STDERR_COPY, dispatch-claim.ps1 Test-ClaimLastIsErrCopy) took the completed lane for answer-less
+    # narration. The base wrote the stdout text as decoded (161 bytes, the .out.txt bytes). r4: the write-back is the stdout BYTES verbatim,
+    # which R0 reads back as exactly the answer the receipt judged (one U+FEFF dropped), so both readers still read one text.
+    # Exact oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): for generated stdout / stderr pairs, .last.txt == UTF-8 of the stdout string (the bytes
+    # Write-Utf8NoBom gives .out.txt), R0(.last.txt) == the receipt's text == _r0_oracle(those bytes), and .last.txt is a byte copy of .err.txt
+    # exactly when stdout == stderr (the base's rule), never because a BOM was dropped.
+    import random
+    sha = "6927b3c977b632debfede1249822059f8e52d38f"
+    j = ('{"verdict":"CLEAN","verified_head":"' + sha + '","round":"r3","findings":[],"invariants":12,"notes":"The review was completed."}')
+    lit = "﻿" + j + "\n"
+    files, stdouts, stderrs = {"a2-lit": None}, {"a2-lit": lit}, {"a2-lit": j + "\n"}
+    rnd = random.Random(20261224)
+    prose = "x" * 130 + "\n\n"
+    for i in range(60):
+        k = "rnd-%03d" % i
+        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b" \r\n"])
+        s = rnd.choice(["", "﻿", "﻿﻿", " ", "﻿ "]) + rnd.choice([j, prose + "```json\n" + j + "\n```\n", "plain answer " * 12]) + rnd.choice(["", "\n", "﻿"])
+        stdouts[k] = s
+        # stderr: the stdout minus a leading U+FEFF (the A2 shape), the stdout itself, empty or other narration
+        stderrs[k] = rnd.choice([s[1:] if s.startswith("﻿") else s, s, "", "codex: working\n", s.lstrip("﻿")])
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs)
+    r = got["a2-lit"]
+    assert r["err"] is None and r["after"] == lit.encode("utf-8"), (len(r["after"]), r["after"][:4])
+    assert r["after"] != stderrs["a2-lit"].encode("utf-8"), "a completed stdout answer must not read as a byte copy of .err.txt"
+    assert r["receiptText"] == r["pubText"] == j + "\n"
+    assert r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+    bad = []
+    for k, s in stdouts.items():
+        r, want = got[k], s.encode("utf-8")
+        ok = (r["err"] is None and r["after"] == want
+              and r["receiptText"] == r["pubText"] == _r0_oracle(want)
+              and r["receiptVerdict"] == r["pubVerdict"]
+              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+              and (r["after"] == stderrs[k].encode("utf-8")) == (s == stderrs[k]))
+        if not ok:
+            bad.append((k, s[:3], stderrs[k][:3], r["after"][:6]))
+    assert not bad, bad[:4]
+
+
 def _r0_oracle(b):
     return (b[3:] if b[:3] == b"\xef\xbb\xbf" else b).decode("utf-8", errors="replace")
 
@@ -3914,7 +3956,7 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
     needle = ("if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) "
-              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final -Verbatim }")
+              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
     assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
@@ -4033,9 +4075,10 @@ def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
     needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
-              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $codexAnswerEvidence")
+              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout")
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile (R0 reads back the text) and the receipt line is Get-LaneOutputDigest's
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile and the receipt line is Get-LaneOutputDigest's.
+    # r4 (adversary 6927b3c9 A2): it writes the raw stdout, whose R0 read is the selected answer (test_..._never_taken_for_an_err_copy).
     assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
 
