@@ -2002,4 +2002,25 @@ TEST(FpmDialogWiring, R11ALockIsHeldOnlyWhenTaken)
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("s.mutex.lock();"))));
 }
 
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 1e3caeb0 A7): no verification look runs before its map lock is known
+// held. Another app can hold the lock with a provisional install sequence it later rolls back, so a look without the lock
+// reports maps changed for an install that changed nothing. The comparison worker's final look and finishProof's look come
+// after held() (they short-circuit on it), as every other look site in BatchManager does (each reads held() first).
+TEST(FpmDialogWiring, R13ANoLookBeforeTheLockIsHeld)
+{
+    const QString manager = fpmReadRepoFile(QStringLiteral("platform/qt/BatchManager.cpp"));
+    const QStringList finish = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::finishProof(")));
+    ASSERT_TRUE(finish.size() > 6);
+    const int finishLook = finish.indexOf(QStringLiteral("if( record && mapsHeld->held() && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation; r13 (adversary 1e3caeb0 A7): only a held look */"));
+    ASSERT_EQ(5, finishLook);
+    ASSERT_EQ(0, static_cast<int>(manager.count(QStringLiteral("if( record && proofMapsChanged() )"))));
+    const QString worker = QStringLiteral("if( mapsHeld.held() && mapState && mapState() != startMapState )   /* r13 (adversary 1e3caeb0 A7): only a held look */");
+    ASSERT_EQ(1, static_cast<int>(manager.count(worker)));
+    const int workerLock = manager.indexOf(QStringLiteral("/* r7 fix iteration 1 (adversary a4af68d1 A2): the two renders ran under other maps"));
+    ASSERT_TRUE(workerLock > 0);
+    ASSERT_TRUE(manager.indexOf(worker) > workerLock);
+    // the one other bare worker look (the setup revocation's) runs after its own held() check returned
+    ASSERT_EQ(1, static_cast<int>(manager.count(QStringLiteral("if( mapState && mapState() != startMapState )"))));
+}
+
 #include "test_focus_pixel_map_async.moc"
