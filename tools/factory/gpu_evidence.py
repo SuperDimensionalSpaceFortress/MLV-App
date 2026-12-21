@@ -668,7 +668,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
             require(not any((folder / name).exists() for name in
                             ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
             cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
-            with _pin_directory(folder):
+            with _pin_directory(folder) as folder_fds:
                 _reject_reparse_point(folder, folder)
                 for name, command in [('mesh', [harness, '--factory-mesh', active_vectors, dll]),
                                       ('oracles', [oracle, '--gtest_filter=' + cases])]:
@@ -676,7 +676,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
                     err_path = folder / (name + '.stderr.txt')
                     _reject_reparse_point(folder, log)
                     _reject_reparse_point(folder, err_path)
-                    with log.open('xb') as out, err_path.open('xb') as err:
+                    with _open_xb_in_dir(log, folder_fds) as out, _open_xb_in_dir(err_path, folder_fds) as err:
                         # Both commands have small, fixed outputs. Hash the child bytes directly,
                         # so a replacement log cannot supply its own digest after the process exits.
                         try:
@@ -1076,13 +1076,27 @@ def _pin_readonly_files(paths):
             k32.CloseHandle(handle)
 
 
+def _open_xb_in_dir(path, dir_fds):
+    if os.name == 'nt':
+        return path.open('xb')
+    dir_fd = dir_fds.get(path.parent)
+    require(dir_fd is not None, 'pinned directory fd missing')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(path.name, flags, 0o666, dir_fd=dir_fd)
+    try:
+        return os.fdopen(fd, 'wb')
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _write_xb_pinned(path, data, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _pin_directory(path.parent, root=check_root):
+    with _pin_directory(path.parent, root=check_root) as dir_fds:
         _reject_reparse_point(check_root, path)
-        with path.open('xb') as stream:
+        with _open_xb_in_dir(path, dir_fds) as stream:
             stream.write(data)
 
 
@@ -1090,15 +1104,26 @@ def publish(path, value, root=None):
     check_root = root if root is not None else path.parent
     _reject_reparse_point(check_root, path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _pin_directory(path.parent, root=check_root):
+    with _pin_directory(path.parent, root=check_root) as dir_fds:
         _reject_reparse_point(check_root, path)
         tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
         _reject_reparse_point(check_root, tmp)
-        if tmp.exists() or tmp.is_symlink():
-            tmp.unlink()
-        with tmp.open('xb') as stream:
-            stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
-        os.replace(tmp, path)
+        if os.name != 'nt':
+            dir_fd = dir_fds.get(path.parent)
+            require(dir_fd is not None, 'pinned directory fd missing')
+            try:
+                os.unlink(tmp.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+            with _open_xb_in_dir(tmp, dir_fds) as stream:
+                stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+            os.replace(tmp.name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        else:
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+            with tmp.open('xb') as stream:
+                stream.write((json.dumps(value, indent=2) + '\n').encode('utf-8'))
+            os.replace(tmp, path)
 
 
 def scan(state, repo, before, head):
