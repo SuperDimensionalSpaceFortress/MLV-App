@@ -46,6 +46,11 @@
           "metric": "lookFlavorReported",
           "op": "eq",
           "value": "cinematic"
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [
@@ -77,6 +82,11 @@
           "metric": "lookFlavorReported",
           "op": "eq",
           "value": "cinematic"
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [

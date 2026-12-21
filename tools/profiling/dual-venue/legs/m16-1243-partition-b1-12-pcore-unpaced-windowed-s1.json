@@ -58,6 +58,11 @@
           "metric": "benchAffinityApplied",
           "op": "eq",
           "value": true
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [
@@ -109,6 +114,11 @@
           "metric": "benchAffinityApplied",
           "op": "eq",
           "value": true
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [

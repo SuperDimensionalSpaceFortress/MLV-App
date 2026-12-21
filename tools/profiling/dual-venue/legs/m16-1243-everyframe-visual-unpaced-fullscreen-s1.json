@@ -57,6 +57,11 @@
           "metric": "conformTailUnpaintedFrames",
           "op": "eq",
           "value": 0
+        },
+        {
+          "metric": "swapIntervalApplied",
+          "op": "eq",
+          "value": 0
         }
       ],
       "cpu": [
@@ -116,6 +121,11 @@
         },
         {
           "metric": "conformTailUnpaintedFrames",
+          "op": "eq",
+          "value": 0
+        },
+        {
+          "metric": "swapIntervalApplied",
           "op": "eq",
           "value": 0
         }
