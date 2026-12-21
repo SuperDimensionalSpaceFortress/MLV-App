@@ -3219,7 +3219,10 @@ if ($cfg.engine -eq 'codex') {
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the same single read also keeps the raw bytes, which the receipt's outputSha256 / outputBytes describe.
     $lastMessageBytes = $null
     $lastMessage = if (Test-Path -LiteralPath $lastPath) { Read-LaneAnswerFileText -Path $lastPath -RawBytes ([ref]$lastMessageBytes) } else { '' }
-    $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
+    # r5 (adversary 360a7ab6 A1): $lastMessage stays the R0 text; $lastMessageAnswer is what it offers as an ANSWER, '' for a UTF-16 / UTF-32 BOM-led
+    # file that is blank under its own BOM (Test-LaneAnswerFileBomTextHasSubstance), so such a file is answer-less here and in the write-back below.
+    $lastMessageAnswer = if (Test-LaneAnswerFileBomTextHasSubstance -Bytes $lastMessageBytes) { $lastMessage } else { '' }
+    $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessageAnswer -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
 $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
@@ -3329,7 +3332,7 @@ if ($cfg.engine -eq 'claude') {
     # $codexAnswerEvidence (Get-CodexLaneAnswer drops one leading U+FEFF, R0 drops one leading EF BB BF), so the receipt and the publisher read one text.
     # r4 (adversary bc75d0de A1): timed out or not. The timeout arm below used to write $final, the stdout answer with its U+FEFF dropped, so stdout and
     # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
-    if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
+    if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
     } elseif ($timedOut -and $null -ne $lastMessageBytes -and [string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal)) {
         # r5 (adversary ddca948f A1): on a timeout, a key file whose R0 text IS the stderr text (ordinally; -ceq ignores ZWSP and NUL) is codex's
@@ -3346,6 +3349,8 @@ if ($cfg.engine -eq 'claude') {
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
     # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
     if ($null -eq $outputFileBytes -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
+    # r5 (adversary 360a7ab6 A2): a write-back that failed returned the bytes on disk (above); its failure still fails the receipt, as the throw did.
+    if ($null -ne $script:LaneAnswerFileWriteError) { $failure = if ($failure) { "$failure | $($script:LaneAnswerFileWriteError)" } else { $script:LaneAnswerFileWriteError } }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
     # is the card's stated minimum: a clean exit (never timed out, exit 0) that produced real
