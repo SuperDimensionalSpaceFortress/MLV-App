@@ -2412,17 +2412,23 @@ Add-Content "$PSScriptRoot/calls" $Id
 
     def test_r109_luna_a1_posix_pin_readonly_files_clean_exit(self):
         snap = os.stat_result((0o100644, 42, 7, 1, 0, 0, 12, 100, 200, 300))
+        opened = []
         closed = []
+        def rec_open(*a, **kw):
+            fd = 77 + len(opened)
+            opened.append(fd)
+            return fd
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'harness'
             with mock.patch.object(gate.os, 'name', 'posix'), \
-                 mock.patch.object(gate.os, 'open', return_value=77), \
+                 mock.patch.object(gate.os, 'open', side_effect=rec_open), \
                  mock.patch.object(gate.os, 'fstat', return_value=snap), \
                  mock.patch.object(gate.os, 'lstat', return_value=snap), \
                  mock.patch.object(gate.os, 'close', side_effect=closed.append):
                 with gate._pin_readonly_files([p]) as fds:
-                    self.assertEqual(fds, {p: 77})
-        self.assertEqual(closed, [77])
+                    self.assertEqual(len(opened), len(p.parent.parts) + 1)
+                    self.assertEqual(fds, {p: opened[-1]})
+        self.assertEqual(closed, list(reversed(opened)))
 
     def test_r110_luna_a1_capture_mesh_refuses_missing_proc_fd_on_posix(self):
         snap = os.stat_result((0o100644, 42, 7, 1, 0, 0, 12, 100, 200, 300))
@@ -2575,10 +2581,15 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(len(seen_pass_fds[0]), 4)
             self.assertTrue(len(closed) > 0)
 
+            swap_opened = []
             swap_closed = []
+            def swap_open(*a, **kw):
+                fd = 88 + len(swap_opened)
+                swap_opened.append(fd)
+                return fd
             fake_os_swap = type('FakeOsSwap', (), {
                 'name': 'posix',
-                'open': staticmethod(lambda *a, **kw: 88),
+                'open': staticmethod(swap_open),
                 'fstat': staticmethod(lambda fd: snap_orig),
                 'lstat': staticmethod(lambda p: snap_swap),
                 'close': staticmethod(swap_closed.append),
@@ -2589,22 +2600,28 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
                     with gate._pin_directory(vdir):
                         pass
-            self.assertEqual(swap_closed, [88])
+            self.assertEqual(swap_closed, list(reversed(swap_opened)))
 
     def test_r113_luna_a1_posix_immutable_pin_directory_catches_entry_rename_restore(self):
         snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300), {'st_mtime_ns': 200, 'st_ctime_ns': 300})
         snap_ctime_bumped = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 301), {'st_mtime_ns': 200, 'st_ctime_ns': 301})
+        opened = []
         closed = []
         with tempfile.TemporaryDirectory() as tmp:
             vdir = Path(tmp) / 'vectors'
             vdir.mkdir()
             calls = {'n': 0}
+            entry_count = len(vdir.parts)
+            def imm_open(*a, **kw):
+                fd = 91 + len(opened)
+                opened.append(fd)
+                return fd
             def fstat_seq(fd):
                 calls['n'] += 1
-                return snap_orig if calls['n'] == 1 else snap_ctime_bumped
+                return snap_orig if calls['n'] <= entry_count else snap_ctime_bumped
             fake_os = type('FakeOsImmutable', (), {
                 'name': 'posix',
-                'open': staticmethod(lambda *a, **kw: 91),
+                'open': staticmethod(imm_open),
                 'fstat': staticmethod(fstat_seq),
                 'lstat': staticmethod(lambda p: snap_ctime_bumped),
                 'close': staticmethod(closed.append),
@@ -2614,13 +2631,13 @@ Add-Content "$PSScriptRoot/calls" $Id
                 with self.assertRaisesRegex(ValueError, 'pinned directory changed'):
                     with gate._pin_directory(vdir, immutable=True):
                         pass
-            self.assertEqual(closed, [91])
+            self.assertEqual(closed, list(reversed(opened)))
 
     def test_r144_luna_a1_posix_pin_directory_blocks_ancestor_swap(self):
-        """adversary 7ab2f5fd A1: child directories under root open strictly via dir_fd + O_NOFOLLOW from the pinned root FD."""
+        """adversary 7ab2f5fd + 1840b4fd A1: every component from root anchor down through ancestors, root, and child opens strictly via dir_fd + O_NOFOLLOW."""
         snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300))
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'state'
+            root = Path(tmp) / 'safe' / 'root'
             child = root / 'run'
             child.mkdir(parents=True)
             opens = []
@@ -2639,12 +2656,48 @@ Add-Content "$PSScriptRoot/calls" $Id
             })()
             with mock.patch.object(gate, 'os', fake_os):
                 with gate._pin_directory(child, root=root) as fds:
-                    self.assertEqual(len(opens), 2)
+                    self.assertEqual(len(opens), len(child.parts))
                     self.assertIsNone(opens[0][2])
-                    self.assertEqual(opens[1][0], 'run')
-                    self.assertEqual(opens[1][2], opens[0][3])
-                    self.assertEqual(fds[child], opens[1][3])
-            self.assertEqual(closed, [opens[1][3], opens[0][3]])
+                    for idx in range(1, len(opens)):
+                        self.assertEqual(opens[idx][0], child.parts[idx])
+                        self.assertEqual(opens[idx][2], opens[idx - 1][3])
+                    self.assertEqual(fds[child], opens[-1][3])
+            self.assertEqual(closed, [o[3] for o in reversed(opens)])
+
+    def test_r145_luna_a1_read_no_reparse_pins_ancestors_and_catches_swap(self):
+        """adversary 1840b4fd A1 sibling: read_no_reparse on POSIX traverses ancestors via dir_fd and rejects swapped ancestor snapshots."""
+        import io
+        import tools.factory.gpu_export_check as export_check
+        snap_dir = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300))
+        snap_dir_swap = os.stat_result((0o040755, 999, 7, 2, 0, 0, 0, 100, 200, 300))
+        snap_file = os.stat_result((0o100644, 42, 7, 1, 0, 0, 5, 100, 200, 300))
+        with tempfile.TemporaryDirectory() as tmp:
+            safe = Path(tmp) / 'safe'
+            safe.mkdir()
+            target = safe / 'data.bin'
+            target.write_bytes(b'hello')
+            opens = []
+            closed = []
+            def rec_open(path, flags, *a, **kw):
+                fd = 400 + len(opens)
+                opens.append((str(path), kw.get('dir_fd'), fd))
+                return fd
+            fake_os = type('FakeOsReadNoReparse', (), {
+                'name': 'posix',
+                'open': staticmethod(rec_open),
+                'fstat': staticmethod(lambda fd: snap_file if fd == opens[-1][2] else snap_dir),
+                'lstat': staticmethod(lambda p: snap_file if Path(str(p)) == target else (snap_dir_swap if Path(str(p)) == safe else snap_dir)),
+                'fdopen': staticmethod(lambda fd, mode='rb', closefd=False: io.BytesIO(b'hello')),
+                'close': staticmethod(closed.append),
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(export_check, 'os', fake_os):
+                with self.assertRaisesRegex(ValueError, 'reparse point race'):
+                    export_check.read_no_reparse(target, label='safe-test')
+            self.assertEqual(len(opens), len(target.parent.parts) + 1)
+            for idx in range(1, len(opens)):
+                self.assertEqual(opens[idx][1], opens[idx - 1][2])
+            self.assertEqual(set(closed), {o[2] for o in opens})
 
     def test_r144_luna_a1_posix_capture_mesh_hashes_pinned_fd_and_uses_dir_fd(self):
         """adversary 7ab2f5fd A1 sibling: _pin_readonly_files walks from common anchor via dir_fd and capture_mesh verifies the pinned FD bytes."""

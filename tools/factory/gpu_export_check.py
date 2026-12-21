@@ -66,6 +66,50 @@ def _verify_nt_handle_path(fd, abs_p, label, expected=None):
         raise ValueError(f'reparse point race under {label}: {abs_p} -> {final}')
 
 
+def open_dir_chain_posix(dir_path, os_mod=os, opened=None, fds=None, immutable=False):
+    """Open dir_path component-by-component from its root anchor using dir_fd + O_NOFOLLOW."""
+    if opened is None:
+        opened = {}
+    if fds is None:
+        fds = []
+    dir_flags = (
+        os_mod.O_RDONLY
+        | getattr(os_mod, 'O_NOFOLLOW', 0)
+        | getattr(os_mod, 'O_DIRECTORY', 0)
+        | getattr(os_mod, 'O_CLOEXEC', 0)
+    )
+    def _snap(st):
+        if immutable:
+            return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+        return (st.st_dev, st.st_ino)
+    try:
+        path_cls = type(dir_path)
+        anchor_str = dir_path.anchor or '/'
+        anchor = path_cls(anchor_str)
+        parts = dir_path.parts[1:] if dir_path.anchor else dir_path.parts
+        if anchor not in opened:
+            afd = os_mod.open(str(anchor), dir_flags)
+            opened[anchor] = afd
+            fds.append((anchor, afd, _snap(os_mod.fstat(afd))))
+        cur = anchor
+        cur_fd = opened[anchor]
+        for part in parts:
+            cur = cur / part
+            if cur not in opened:
+                cfd = os_mod.open(part, dir_flags, dir_fd=cur_fd)
+                opened[cur] = cfd
+                fds.append((cur, cfd, _snap(os_mod.fstat(cfd))))
+            cur_fd = opened[cur]
+        return cur_fd, fds
+    except Exception:
+        for _, dfd, _ in reversed(fds):
+            try:
+                os_mod.close(dfd)
+            except OSError:
+                pass
+        raise
+
+
 DEFAULT_MAX_NO_REPARSE_BYTES = 256 * 1024 * 1024
 
 
@@ -76,14 +120,19 @@ def read_no_reparse(path, label='path', max_bytes=DEFAULT_MAX_NO_REPARSE_BYTES):
     p = Path(path)
     abs_p = reject_reparse_ancestors(p, label=label)
     preopen_expected = _nt_preopen_expected_path(abs_p) if os.name == 'nt' else None
-    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
-    fd = os.open(abs_p, flags)
+    flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    dir_fds = []
+    fd = None
     try:
-        if os.name == 'nt':
+        if os.name != 'nt':
+            parent_fd, dir_fds = open_dir_chain_posix(abs_p.parent, os_mod=os)
+            fd = os.open(abs_p.name, flags, dir_fd=parent_fd)
+        else:
+            fd = os.open(abs_p, flags)
             _verify_nt_handle_path(fd, abs_p, label, expected=preopen_expected)
         st_fd = os.fstat(fd)
         st_lstat = os.lstat(abs_p)
-        if getattr(st_lstat, 'st_file_attributes', 0) & 0x400:
+        if (getattr(st_lstat, 'st_file_attributes', 0) or 0) & 0x400:
             raise ValueError(f'reparse point under {label}: {abs_p}')
         if (st_fd.st_dev, st_fd.st_ino) != (st_lstat.st_dev, st_lstat.st_ino):
             raise ValueError(f'reparse point race under {label}: {abs_p}')
@@ -91,14 +140,20 @@ def read_no_reparse(path, label='path', max_bytes=DEFAULT_MAX_NO_REPARSE_BYTES):
             raise ValueError(f'oversized {label}: {abs_p}')
         reject_reparse_ancestors(abs_p, label=label)
         with os.fdopen(fd, 'rb', closefd=False) as f:
-            if max_bytes is not None:
-                data = f.read(max_bytes + 1)
-                if len(data) > max_bytes:
-                    raise ValueError(f'oversized {label}: {abs_p}')
-                return data
-            return f.read()
+            data = f.read(max_bytes + 1) if max_bytes is not None else f.read()
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ValueError(f'oversized {label}: {abs_p}')
+        for dir_path, dfd, dsnap in dir_fds:
+            st_dfd = os.fstat(dfd)
+            st_dpath = os.lstat(str(dir_path))
+            if (st_dfd.st_dev, st_dfd.st_ino) != dsnap or (st_dpath.st_dev, st_dpath.st_ino) != dsnap:
+                raise ValueError(f'reparse point race under {label}: {dir_path}')
+        return data
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
+        for _, dfd, _ in reversed(dir_fds):
+            os.close(dfd)
 
 
 def digest(path):

@@ -18,10 +18,10 @@ import zlib
 from pathlib import Path
 
 if __package__:
-    from .gpu_export_check import CLIP_HASH, check_tags, digest, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
+    from .gpu_export_check import CLIP_HASH, check_tags, digest, open_dir_chain_posix, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from .gpu_fixture import recipe_for
 else:
-    from gpu_export_check import CLIP_HASH, check_tags, digest, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
+    from gpu_export_check import CLIP_HASH, check_tags, digest, open_dir_chain_posix, read_no_reparse, read_tags_and_digest, reject_reparse_ancestors, require, saved_curve_check, verify_export
     from gpu_fixture import recipe_for
 
 HOSTS = ('ultra-magnus', 'bachelor')
@@ -1036,42 +1036,31 @@ def _pin_directory(directory, root=None, immutable=False):
         if immutable and directory.is_dir():
             targets.extend(p for p in sorted(directory.rglob('*')) if p.is_dir())
     if os.name != 'nt':
-        dir_flags = (
-            os.O_RDONLY
-            | getattr(os, 'O_NOFOLLOW', 0)
-            | getattr(os, 'O_DIRECTORY', 0)
-            | getattr(os, 'O_CLOEXEC', 0)
-        )
         fds = []
         opened = {}
         def _dir_snap(st):
             if immutable:
                 return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
             return (st.st_dev, st.st_ino)
-        def _open_dir_entry(path_obj, parent_fd=None, part=None):
-            if path_obj in opened:
-                return opened[path_obj]
-            fd = os.open(str(path_obj), dir_flags) if parent_fd is None else os.open(part, dir_flags, dir_fd=parent_fd)
-            opened[path_obj] = fd
-            fds.append((path_obj, fd, _dir_snap(os.fstat(fd))))
-            return fd
         try:
+            abs_dir = directory if directory.is_absolute() else type(directory)(os.path.abspath(str(directory)))
             if root is not None:
-                cur = root
-                cur_fd = _open_dir_entry(cur)
-                for part in directory.relative_to(root).parts:
-                    cur = cur / part
-                    cur_fd = _open_dir_entry(cur, cur_fd, part)
+                abs_root = root if root.is_absolute() else type(root)(os.path.abspath(str(root)))
+                require(abs_dir == abs_root or abs_root in abs_dir.parents, 'path escapes state root: ' + str(directory))
+                base_fd, _ = open_dir_chain_posix(abs_root, os_mod=os, opened=opened, fds=fds, immutable=immutable)
+                open_dir_chain_posix(abs_dir, os_mod=os, opened=opened, fds=fds, immutable=immutable)
             else:
-                base_fd = _open_dir_entry(directory)
+                open_dir_chain_posix(abs_dir, os_mod=os, opened=opened, fds=fds, immutable=immutable)
                 if immutable and directory.is_dir():
                     for sub in sorted(p for p in directory.rglob('*') if p.is_dir()):
-                        cur = directory
-                        cur_fd = base_fd
-                        for part in sub.relative_to(directory).parts:
-                            cur = cur / part
-                            cur_fd = _open_dir_entry(cur, cur_fd, part)
-            yield {target: fd for target, fd, _ in fds}
+                        abs_sub = sub if sub.is_absolute() else type(sub)(os.path.abspath(str(sub)))
+                        open_dir_chain_posix(abs_sub, os_mod=os, opened=opened, fds=fds, immutable=immutable)
+            fd_map = {target: fd for target, fd, _ in fds}
+            if directory not in fd_map and abs_dir in fd_map:
+                fd_map[directory] = fd_map[abs_dir]
+            if root is not None and root not in fd_map and abs_root in fd_map:
+                fd_map[root] = fd_map[abs_root]
+            yield fd_map
             for target, fd, snap in fds:
                 require(
                     _dir_snap(os.fstat(fd)) == snap and _dir_snap(os.lstat(str(target))) == snap,
@@ -1109,52 +1098,16 @@ def _pin_directory(directory, root=None, immutable=False):
 def _pin_readonly_files(paths, root=None):
     """Hold non-share-write/delete handles for bound executables/DLLs while running."""
     if os.name != 'nt':
-        dir_flags = (
-            os.O_RDONLY
-            | getattr(os, 'O_NOFOLLOW', 0)
-            | getattr(os, 'O_DIRECTORY', 0)
-            | getattr(os, 'O_CLOEXEC', 0)
-        )
         file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
         dir_fds = []
         dir_opened = {}
         file_fds = []
-        def _open_dir_chain(parent_dir, anchor):
-            if anchor is None:
-                return None
-            if anchor not in dir_opened:
-                afd = os.open(str(anchor), dir_flags)
-                st = os.fstat(afd)
-                dir_opened[anchor] = afd
-                dir_fds.append((anchor, afd, (st.st_dev, st.st_ino)))
-            cur = anchor
-            cur_fd = dir_opened[anchor]
-            for part in parent_dir.relative_to(anchor).parts:
-                cur = cur / part
-                if cur not in dir_opened:
-                    cfd = os.open(part, dir_flags, dir_fd=cur_fd)
-                    st = os.fstat(cfd)
-                    dir_opened[cur] = cfd
-                    dir_fds.append((cur, cfd, (st.st_dev, st.st_ino)))
-                cur_fd = dir_opened[cur]
-            return cur_fd
         try:
-            anchor = root
-            if anchor is None and len(paths) > 1:
-                try:
-                    parents = [p.parent if hasattr(p, 'parent') else Path(p).parent for p in paths]
-                    common = os.path.commonpath([str(pr) for pr in parents])
-                    anchor = type(parents[0])(common) if hasattr(parents[0], 'parent') else Path(common)
-                except ValueError:
-                    anchor = None
             for p in paths:
                 path_obj = p if hasattr(p, 'parent') else Path(p)
-                use_anchor = anchor if (anchor is not None and (path_obj.parent == anchor or anchor in path_obj.parent.parents)) else None
-                parent_fd = _open_dir_chain(path_obj.parent, use_anchor)
-                if parent_fd is not None:
-                    fd = os.open(path_obj.name, file_flags, dir_fd=parent_fd)
-                else:
-                    fd = os.open(str(p), file_flags)
+                abs_parent = path_obj.parent if path_obj.parent.is_absolute() else type(path_obj.parent)(os.path.abspath(str(path_obj.parent)))
+                parent_fd, _ = open_dir_chain_posix(abs_parent, os_mod=os, opened=dir_opened, fds=dir_fds)
+                fd = os.open(path_obj.name, file_flags, dir_fd=parent_fd)
                 st = os.fstat(fd)
                 file_fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
             yield {p: fd for p, fd, _ in file_fds}
