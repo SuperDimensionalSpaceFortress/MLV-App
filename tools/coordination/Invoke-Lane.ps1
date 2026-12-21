@@ -955,6 +955,7 @@ public sealed class MlvAgyParseResult {
     public bool OrderValid = true;
     public bool DuplicateKey;
     public bool ReasonInvalid;
+    public bool MalformedJson;
     public long? NumTurns;
     public long? CacheReadTokens;
     public long? OutputTokens;
@@ -1115,6 +1116,7 @@ public static class MlvAgyParser {
                     }
                 }
             } catch (JsonException) {
+                res.MalformedJson = true;
             }
         }
         return res;
@@ -3812,7 +3814,7 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
             $timedOut = $true; $exitCode = -1
         } else {
             $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyParsed.Reason
-            $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
+            $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and -not $agyParsed.MalformedJson -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
                                   $null -ne $agyParsed.InitModel -and [string]::Equals($agyParsed.InitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
                                   [string]::Equals($agyParsed.Status, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                                   -not $agyParsed.ReasonInvalid -and
@@ -3917,6 +3919,7 @@ if ($cfg.engine -eq 'claude') {
     $agyOrderValid = if ($null -ne $agyParsed) { [bool]$agyParsed.OrderValid } else { $true }
     $agyDuplicateKey = if ($null -ne $agyParsed) { [bool]$agyParsed.DuplicateKey } else { $false }
     $agyReasonInvalid = if ($null -ne $agyParsed) { [bool]$agyParsed.ReasonInvalid } else { $false }
+    $agyMalformedJson = if ($null -ne $agyParsed) { [bool]$agyParsed.MalformedJson } else { $false }
     if ($null -ne $agyParsed) {
         if ($null -ne $agyParsed.NumTurns) { $numTurns = [int]$agyParsed.NumTurns }
         if ($null -ne $agyParsed.CacheReadTokens) { $cacheReadTokens = [int64]$agyParsed.CacheReadTokens }
@@ -3929,7 +3932,7 @@ if ($cfg.engine -eq 'claude') {
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
-    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and $exitCode -eq 0 -and
+    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $agyMalformedJson -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
                         -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
@@ -3953,6 +3956,7 @@ if ($cfg.engine -eq 'claude') {
                 elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
                 elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
                 elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
+                elseif ($agyMalformedJson) { $failure = 'agy-malformed-json' }
             }
         }
     }
