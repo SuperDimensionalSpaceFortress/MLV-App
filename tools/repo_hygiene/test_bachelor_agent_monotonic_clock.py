@@ -2,15 +2,20 @@
 
 tools/profiling/bachelor/ultra-magnus-agent.ps1 measured lease, wait and deadline intervals with local-time Get-Date. Across a DST
 fall-back (local time steps back one hour) or any wall-clock step, such an interval is wrong by the step: a wait ends early or runs an
-hour long, and a parked lease looks idle or fresh when it is not. The fix reuses the agent's own Stopwatch helper Get-AgentMonotonicSec
-(the VENUE-NIGHTLY-MONOTONIC-DEADLINE-1 / #842 pattern: elapsed time on a Stopwatch; a stored wall instant is read against the wall
-clock once, as what is left).
+hour long, and a parked lease looks idle or fresh when it is not. The fix reuses the agent's own Stopwatch helpers (the
+VENUE-NIGHTLY-MONOTONIC-DEADLINE-1 / #842 pattern: elapsed time on a Stopwatch; a stored wall instant is read against the wall clock as
+what is left, and the deadline only ever moves earlier).
+
+r2 (adversary pass 1 on b0a3bed4, A1-A4, A6, A9): every interval is compared in INTEGER Stopwatch ticks (Get-AgentMonotonicTicks) against
+[long][Math]::Ceiling(<sec> * frequency), with the frequency read before the start tick and both helpers called through the function drive
+(& ${function:...}), the Complete-HeavySlotCli pattern of #1137. A difference of two absolute doubles read 29.999999999996 s at the 30 s
+tick (A1), and a bare-name call let a caller-scope alias freeze the clock (A3). The adopted child's deadline is the minimum of the
+monotonic and the stored-instant remainders at every poll (A2); the elapsed origins are read right after the start (A4); a re-try is
+scheduled from a fresh reading after a slow failed start (A6); and the static guard censuses every non-stamp Get-Date (A9).
 
 The behavioural rows lift the agent's REAL functions from its AST into a pwsh process whose Get-Date is shadowed by a function that
-returns local time shifted by WallStepSec (a function outranks a cmdlet in command lookup, so every bare Get-Date the lifted code makes
-reads the stepped clock). Each row steps the clock by +/- one hour (or two) between the start and the check, the way a DST change or an
-NTP correction lands, and asserts the outcome real elapsed time gives. MLV_MONO_AGENT points the rows at another agent copy (the RED run
-uses fork/master's). The static guard fails if a local-time Get-Date is used in an interval or deadline expression again.
+returns local time shifted by WallStepSec (a function outranks a cmdlet in command lookup), and, for the tick rows, whose clock helpers are
+a virtual clock. MLV_MONO_AGENT points the rows at another agent copy (the RED runs use fork/master's and b0a3bed4's).
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -33,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:MLV_MONO_AGENT, [ref]$tokens, [ref]$errs)
 if ($errs.Count -ne 0) { throw "agent does not parse: $($errs.Count) errors" }
-$optional = @('Get-QuietLeasePendingSec')
+$optional = @('Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks', 'Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency')
 foreach ($n in @(__NAMES__)) {
     $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
     if ($null -ne $f) { . ([scriptblock]::Create($f.Extent.Text)) } elseif ($n -notin $optional) { throw "agent defines $n" }
@@ -44,6 +50,26 @@ function Get-Date { [DateTime]::Now.AddSeconds($script:WallStepSec) }
 function Add-AgentLogLine { param([string]$Message) }
 """
 
+# A virtual monotonic clock: the three helpers read $script:VT ticks at $script:VF ticks per second (the #1137 sweep seam).
+VCLOCK = r"""
+$script:VT = [long]0; $script:VF = [long]10000000
+function Get-AgentMonotonicTicks { return [long]$script:VT }
+function Get-AgentMonotonicFrequency { return [long]$script:VF }
+function Get-AgentMonotonicSec { return $script:VT / [double]$script:VF }
+"""
+
+CLOCK_NAMES = ["Get-AgentMonotonicSec", "Get-AgentMonotonicTicks", "Get-AgentMonotonicFrequency"]
+
+# Boundary inputs for the tick sweeps: start ticks that make a difference of two doubles round below the bound (A1's 327679999997 at
+# 10 MHz), large ones, and frequencies from 1 kHz to 1 GHz (3.579545 MHz is the ACPI PM timer's).
+SWEEP_T0 = [327679999997, 2 * 10**15, 12345678901234, 999999999999937, 2**52 + 7]
+SWEEP_F = [10_000_000, 1_000_000_000, 3_579_545, 1000]
+SWEEP_S = [1, 7, 30, 60]
+
+
+def sweep_cases() -> list[dict]:
+    return [{"t0": t0, "f": f, "s": s, "d": s * f + off} for t0 in SWEEP_T0 for f in SWEEP_F for s in SWEEP_S for off in (-1, 0, 1)]
+
 
 def run_ps(names: list[str], body: str, timeout: int = 120, env_extra: dict[str, str] | None = None) -> dict:
     script = PRELUDE.replace("__NAMES__", ", ".join(f"'{n}'" for n in names)) + body
@@ -51,7 +77,8 @@ def run_ps(names: list[str], body: str, timeout: int = 120, env_extra: dict[str,
     with tempfile.TemporaryDirectory() as d:
         ps1 = Path(d) / "case.ps1"
         ps1.write_text(script, encoding="utf-8-sig")
-        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=timeout, env=env)
+        p = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1)], capture_output=True, text=True, timeout=timeout,
+                           env=dict(env, MLV_CASE_DIR=d))
     if p.returncode != 0:
         raise AssertionError(f"pwsh exit {p.returncode}\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
     lines = [l for l in p.stdout.splitlines() if l.strip().startswith("{")]
@@ -73,6 +100,13 @@ $script:Closed = [System.Collections.Generic.List[string]]::new()
 function Close-LeaseBatch { param([string]$Reason, [string]$Why = '') $script:Closed.Add($Reason); $script:LeaseBatch = $null }
 $LeaseBatchIdleSec = [int]$env:IDLE_SEC; $LeaseBatchMinRemainingSec = 0; $script:LeaseRenewStaleSec = 120
 $script:QuietLease = $null; $script:LeaseBatch = $null
+if ($env:ALIAS_STATIC) {
+    # r2 (pass 1 A3): the CALLING scope aliases every clock helper to a static clock; an alias outranks a function in command lookup.
+    function Get-FixedTestTime { 0.0 }; function Get-FixedTestTicks { [long]0 }; function Get-FixedTestFreq { [long]1 }
+    Set-Alias -Name Get-AgentMonotonicSec -Value Get-FixedTestTime
+    Set-Alias -Name Get-AgentMonotonicTicks -Value Get-FixedTestTicks
+    Set-Alias -Name Get-AgentMonotonicFrequency -Value Get-FixedTestFreq
+}
 $lease = [pscustomobject]@{ id = 'L1'; activeAt = (Get-Date); active = [pscustomobject]@{ held = 'h'; until = 0 } }
 $null = Open-LeaseBatch -Token 't' -Lease $lease -JobId 'j'
 $script:WallStepSec = [double]$env:STEP_SEC
@@ -80,7 +114,7 @@ Start-Sleep -Milliseconds ([int]$env:SLEEP_MS)
 Update-LeaseBatchHold
 [Console]::Out.WriteLine((@{ closed = @($script:Closed) } | ConvertTo-Json -Compress))
 """
-    BATCH_NAMES = ["Get-AgentMonotonicSec", "Open-LeaseBatch", "Update-LeaseBatchHold"]
+    BATCH_NAMES = CLOCK_NAMES + ["Open-LeaseBatch", "Update-LeaseBatchHold"]
 
     def test_a_forward_step_never_releases_a_parked_lease_as_idle_early(self) -> None:
         # +1 h right after the park, 60 s idle bound, checked at once: the lease has been idle for ~0 s. A local-time idle read 3600 s and released it.
@@ -92,15 +126,21 @@ Update-LeaseBatchHold
         r = run_ps(self.BATCH_NAMES, self.BATCH, env_extra={"IDLE_SEC": "1", "STEP_SEC": "-3600", "SLEEP_MS": "1500"})
         self.assertEqual(r["closed"], ["idle"], "a -1 h wall step kept a lease idle past its bound")
 
+    def test_r2_a3_a_caller_alias_never_freezes_the_idle_clock(self) -> None:
+        # r2 (pass 1 A3's input): the caller aliases Get-AgentMonotonicSec to Get-FixedTestTime (0.0) and the tick helpers to a static clock.
+        # 1 s idle bound, checked 1.5 s later: the lease is idle past its bound. A bare-name read took the alias, read 0 s idle and kept it.
+        r = run_ps(self.BATCH_NAMES, self.BATCH, env_extra={"IDLE_SEC": "1", "STEP_SEC": "0", "SLEEP_MS": "1500", "ALIAS_STATIC": "1"})
+        self.assertEqual(r["closed"], ["idle"], "a caller-scope alias of the clock helpers froze the batch idle clock")
+
     # ---------------------------------------------------------------- a lease request's pending age (Update-QuietLeaseRequest; the abandonment bound reads the same helper)
     PENDING = r"""
-$lease = [pscustomobject]@{ proc = [pscustomobject]@{ HasExited = $false }; outEof = $true; active = $null; requested = (Get-Date); requestedMono = (Get-AgentMonotonicSec) }
+$lease = [pscustomobject]@{ proc = [pscustomobject]@{ HasExited = $false }; outEof = $true; active = $null; requested = (Get-Date); requestedMono = (Get-AgentMonotonicSec); requestedTicks = [long][System.Diagnostics.Stopwatch]::GetTimestamp() }
 $script:WallStepSec = [double]$env:STEP_SEC
 $u = Update-QuietLeaseRequest -Lease $lease
 $pend = if (Get-Command Get-QuietLeasePendingSec -ErrorAction SilentlyContinue) { Get-QuietLeasePendingSec -Lease $lease } else { $null }
 [Console]::Out.WriteLine((@{ state = $u.state; why = $u.why; pendingSec = $pend } | ConvertTo-Json -Compress))
 """
-    PENDING_NAMES = ["Get-AgentMonotonicSec", "Update-QuietLeaseRequest", "Get-QuietLeasePendingSec"]
+    PENDING_NAMES = CLOCK_NAMES + ["Update-QuietLeaseRequest", "Get-QuietLeasePendingSec", "Get-QuietLeasePendingTicks"]
 
     def test_a_wall_step_never_moves_a_pending_lease_requests_age(self) -> None:
         # The request has been pending ~0 s. A local-time age read +3600 s (abandoned at once, the slot request dropped) or -3600 s (an hour more pending).
@@ -112,6 +152,32 @@ $pend = if (Get-Command Get-QuietLeasePendingSec -ErrorAction SilentlyContinue) 
                 self.assertIsNotNone(r["pendingSec"], "the agent defines Get-QuietLeasePendingSec (the one pending-age reading)")
                 self.assertLess(abs(r["pendingSec"]), 5.0)
 
+    # ---------------------------------------------------------------- r2 (pass 1 A4): the pending age's origin is read right after Process.Start
+    START = r"""
+$HeavySlotPython = $env:FAKE_PY; $HeavySlotScript = $env:FAKE_SCRIPT; $HeavySlotCount = 2; $HeavySlotDir = $env:MLV_CASE_DIR; $HeavySlotFeed = $env:MLV_CASE_DIR
+$slotHolders = $env:MLV_CASE_DIR; $script:QuietLeaseLabel = 'mono-test'; $script:AgentProcessStartUtc = 'x'; $LeasePendingMaxSec = 1
+function Resolve-HeavySlotPython { return $HeavySlotPython }
+function Write-JsonFileAtomic { param($Path, $InputObject) [pscustomobject]@{ ok = $true } }
+# the synchronous identity lookup stalls for IDENTITY_MS (A4's input: 20 s; 2 s here)
+function Get-ProcessIdentity { param([int]$ProcessId) [Threading.Thread]::Sleep([int]$env:IDENTITY_MS); [pscustomobject]@{ exists = $true } }
+function Stop-ProcessAfterStartFailure { param($Process) try { $Process.Kill($true) } catch { }; 'stopped' }
+$l = Start-QuietLeaseRequest -JobId 'j-pend' -Minutes 1 -AdmitTimeoutSec 1
+$pend = Get-QuietLeasePendingSec -Lease $l
+try { $l.proc.Kill($true) } catch { }
+[Console]::Out.WriteLine((@{ ok = [bool]$l.ok; pendingSec = $pend } | ConvertTo-Json -Compress))
+"""
+    START_NAMES = CLOCK_NAMES + ["Start-QuietLeaseRequest", "Get-QuietLeasePendingSec", "Get-QuietLeasePendingTicks"]
+
+    def test_r2_a4_a_slow_identity_lookup_counts_toward_the_pending_age(self) -> None:
+        # The wrapper started, then the identity lookup took 2 s. Its pending age is at least those 2 s: the origin was read before the lookup.
+        # b0a3bed4 read it after the lookup (pending ~0 s), so a wrapper got the lookup's time on top of its admit bound.
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "fake_lease.py"
+            fake.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            r = run_ps(self.START_NAMES, self.START, timeout=90, env_extra={"FAKE_PY": sys.executable, "FAKE_SCRIPT": str(fake), "IDENTITY_MS": "2000"})
+        self.assertTrue(r["ok"], r)
+        self.assertGreaterEqual(r["pendingSec"], 1.9, f"the identity lookup's 2 s were not counted as pending time: {r}")
+
     # ---------------------------------------------------------------- the heavy-slot status probe's 30 s bound (Invoke-HeavySlotStatus)
     STATUS = r"""
 $HeavySlotPython = $env:FAKE_PY; $HeavySlotScript = $env:FAKE_SCRIPT; $HeavySlotCount = 2; $HeavySlotDir = $env:FAKE_DIR; $HeavySlotFeed = $env:FAKE_DIR
@@ -121,7 +187,7 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 $r = Invoke-HeavySlotStatus
 [Console]::Out.WriteLine((@{ ok = [bool]$r.ok; error = $r.error; lines = @($r.lines); elapsedSec = $sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress))
 """
-    STATUS_NAMES = ["Get-AgentMonotonicSec", "Resolve-HeavySlotPython", "Invoke-HeavySlotStatus"]
+    STATUS_NAMES = CLOCK_NAMES + ["Resolve-HeavySlotPython", "Invoke-HeavySlotStatus"]
 
     def run_status(self, sleep_sec: int, step: str) -> dict:
         with tempfile.TemporaryDirectory() as d:
@@ -149,6 +215,13 @@ $r = Invoke-HeavySlotStatus
 $PollSeconds = 0; $StageExemptMaxSec = 7200
 $script:Calls = [System.Collections.Generic.List[string]]::new()
 $script:Looks = 0; $script:Seq = @($env:SEQ -split ',' | ForEach-Object { $_ -eq '1' })
+if ($env:INIT_STEP) { $script:WallStepSec = [double]$env:INIT_STEP }
+if ($env:SUSPEND_MS) {
+    # r2 (pass 1 A2's input): the agent is suspended for SUSPEND_MS right before its FIRST monotonic reading (a real stall, so the wall moves too).
+    $script:Suspended = $false
+    function Get-AgentMonotonicSec { if (-not $script:Suspended) { $script:Suspended = $true; [Threading.Thread]::Sleep([int]$env:SUSPEND_MS) }; [System.Diagnostics.Stopwatch]::GetTimestamp() / [double][System.Diagnostics.Stopwatch]::Frequency }
+    function Get-AgentMonotonicTicks { if (-not $script:Suspended) { $script:Suspended = $true; [Threading.Thread]::Sleep([int]$env:SUSPEND_MS) }; [long][System.Diagnostics.Stopwatch]::GetTimestamp() }
+}
 $script:Sw = [Diagnostics.Stopwatch]::StartNew()
 function Set-AgentKeepAwake { param([bool]$Enable) return $true }
 function Write-AgentHeartbeat { param($Activity) }
@@ -162,7 +235,7 @@ function Test-ProcessIdentityMatch {
     $script:Looks++
     return [pscustomobject]@{ matches = $m; identity = $null; reason = 'stub' }
 }
-function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:Calls.Add('kill'); return @($RootProcessId) }
+function Stop-ProcessTree { param([int]$RootProcessId, [string]$RootStartUtc, $RootStartEpochMs, [string]$RootImagePath) $script:Calls.Add('kill'); $script:KilledAt = $script:Sw.Elapsed.TotalSeconds; return @($RootProcessId) }
 function Get-RecoveredAdmission { param($Admission) return $null }
 function Publish-JobResult { param([string]$JobId, $Result) $script:Published = $Result; return 'r.json' }
 function Move-JobArtifacts { param($JobId, $JobPath, $DestinationDirectory) }
@@ -173,19 +246,22 @@ $marker = [pscustomobject]@{ jobId = 'j-adopt'; childPid = 4242; childStartUtc =
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
-[Console]::Out.WriteLine((@{ outcome = $outcome; killed = $script:Calls.Contains('kill'); elapsedSec = $script:Sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress))
+[Console]::Out.WriteLine((@{ outcome = $outcome; killed = $script:Calls.Contains('kill'); killedAtSec = $script:KilledAt; elapsedSec = $script:Sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress))
 """
-    ADOPT_NAMES = ["Get-AgentMonotonicSec", "ConvertTo-UtcDateTime", "Invoke-AdoptStartedJob"]
+    ADOPT_NAMES = CLOCK_NAMES + ["ConvertTo-UtcDateTime", "Invoke-AdoptStartedJob"]
 
-    def run_adopt(self, timeout_sec: str, step: str, seq: str) -> dict:
+    def run_adopt(self, timeout_sec: str, step: str, seq: str, **extra: str) -> dict:
         with tempfile.TemporaryDirectory() as d:
-            return run_ps(self.ADOPT_NAMES, self.ADOPT, env_extra={"FAKE_DIR": d, "TIMEOUT_SEC": timeout_sec, "STEP_SEC": step, "SEQ": seq})
+            return run_ps(self.ADOPT_NAMES, self.ADOPT, env_extra={"FAKE_DIR": d, "TIMEOUT_SEC": timeout_sec, "STEP_SEC": step, "SEQ": seq, **extra})
 
-    def test_a_forward_step_never_kills_an_adopted_child_before_its_bound(self) -> None:
-        # Adopted with 3600 s left; +2 h after the first look. The child is alive for two more looks, then gone: it ends unkilled. A wall-clock
-        # deadline read the step as the bound passed and killed the live child at once.
+    def test_r2_a2_distinguished_a_forward_step_ends_an_adopted_wait_at_the_stored_instant(self) -> None:
+        # r2 (pass 1 A2) DISTINGUISHED (was r1's "never kills before its bound" row): an adopted child's only anchor is the marker's stored
+        # startedUtc, and the #842 Sync-NightlyDeadline rule keeps the deadline at the minimum of the monotonic and the stored-instant
+        # remainders, so it never moves LATER. A +2 h forward step therefore ends the wait at the stored instant (the child is killed), exactly
+        # as the base's wall-clock wait did; r1's head kept the child alive only because it read the wall once and never again (A2).
         r = self.run_adopt("3600", "7200", "1,1,0,0")
-        self.assertEqual((r["outcome"], r["killed"]), ("adopted", False), f"a +2 h wall step killed an adopted child inside its bound: {r}")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a +2 h wall step did not end the adopted wait at the stored instant: {r}")
+        self.assertLess(r["elapsedSec"], 6.0)
 
     def test_a_dst_fall_back_never_holds_an_adopted_child_past_its_bound(self) -> None:
         # Adopted with 2 s left; -1 h after the first look; the child never exits. It is killed at its 2 s bound. A wall-clock deadline moved an
@@ -194,13 +270,217 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
         self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a -1 h wall step held an adopted child past its bound: {r}")
         self.assertLess(r["elapsedSec"], 6.0)
 
+    def test_r2_a2_a_suspension_before_the_monotonic_start_is_not_given_back_to_the_child(self) -> None:
+        # r2 (pass 1 A2's input): adopted with 3 s left, the agent suspended for 2 s right before its first monotonic reading, the child never
+        # exits. It is killed by its 3 s bound plus one 0.25 s slice. b0a3bed4 read the wall first and the monotonic start after the
+        # suspension, so the child got the 2 s back (killed at ~5 s).
+        r = self.run_adopt("3", "0", "1", SUSPEND_MS="2000")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertLess(r["killedAtSec"], 3.9, f"a suspension before the monotonic start was given back to the adopted child: {r}")
+
+    def test_r2_a2_a_transient_backward_correction_at_the_first_sample_never_lends_an_hour(self) -> None:
+        # r2 (pass 1 A2's variant): the wall reads -3600 s at the first sample only (a transient correction gone by the first look). Adopted
+        # with 2 s left, the child never exits: it is killed by its bound (the remainder is clamped to the budget and re-read at every poll).
+        r = self.run_adopt("2", "0", "1", INIT_STEP="-3600")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a transient -1 h correction lent the adopted child an hour: {r}")
+        self.assertLess(r["elapsedSec"], 6.0)
+
+
+@unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
+class TickBoundarySweepTests(unittest.TestCase):
+    """r2 (pass 1 A1): every cadence and bound is decided in integer ticks, checked against an exact rational oracle (Fraction) at the bound
+    and one tick either side, for start ticks that make a double difference round below the bound and for 1 kHz to 1 GHz frequencies."""
+
+    IDLE_SAMPLE = VCLOCK + r"""
+function Resolve-HeavySlotMode { 'status' }
+function Invoke-HeavySlotStatus { param($HeartbeatActivity) @{ ok = $true; lines = @() } }
+function Read-HeavySlotFeedMetrics { $null }
+function Get-HeavySlotVerdict { param($Status, $Feed, $Label) [pscustomobject]@{ state = 'clear' } }
+$script:Samples = 0
+function Add-GateProbeRecord { param($JobId, $Verdict, $WaitedSec, $Phase, $WaitState) $script:Samples++ }
+$cases = Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
+$out = [System.Collections.Generic.List[bool]]::new()
+foreach ($c in $cases) {
+    $GateIdleSampleSec = [int]$c.s; $script:VF = [long]$c.f
+    $script:GateLastIdleSampleTicks = $null; $script:GateLastIdleSampleMono = [double]::NegativeInfinity
+    $script:VT = [long]$c.t0; $script:Samples = 0
+    Invoke-GateIdleSample
+    $script:VT = [long]$c.t0 + [long]$c.d
+    Invoke-GateIdleSample
+    $out.Add($script:Samples -eq 2)
+}
+[Console]::Out.WriteLine((@{ decisions = @($out) } | ConvertTo-Json -Compress))
+"""
+
+    BATCH_IDLE = VCLOCK + r"""
+function Get-LeaseBatchAdmission { param($Batch, [bool]$Reused) 'adm' }
+function Get-QuietLeaseRemainingSec { param($Lease) 9999 }
+function Get-QuietLeaseRenewOkGapSec { param($Lease) 0 }
+function Invoke-QuietLeaseRenewTick { }
+function Update-QuietLeaseRequest { param($Lease) [pscustomobject]@{ state = 'active'; why = 'stub' } }
+$script:Closed = $false
+function Close-LeaseBatch { param([string]$Reason, [string]$Why = '') $script:Closed = ($Reason -eq 'idle'); $script:LeaseBatch = $null }
+$LeaseBatchMinRemainingSec = 0; $script:LeaseRenewStaleSec = 120
+$cases = Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
+$out = [System.Collections.Generic.List[bool]]::new()
+foreach ($c in $cases) {
+    $LeaseBatchIdleSec = [int]$c.s; $script:VF = [long]$c.f; $script:VT = [long]$c.t0; $script:Closed = $false
+    $script:QuietLease = $null; $script:LeaseBatch = $null
+    $lease = [pscustomobject]@{ id = 'L1'; activeAt = (Get-Date); active = [pscustomobject]@{ held = 'h'; until = 0 } }
+    $null = Open-LeaseBatch -Token 't' -Lease $lease -JobId 'j'
+    $script:VT = [long]$c.t0 + [long]$c.d
+    Update-LeaseBatchHold
+    $out.Add($script:Closed)
+}
+[Console]::Out.WriteLine((@{ decisions = @($out) } | ConvertTo-Json -Compress))
+"""
+
+    def run_sweep(self, names: list[str], body: str) -> tuple[list[dict], list[bool]]:
+        cases = sweep_cases()
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            r = run_ps(names, body, timeout=300, env_extra={"CASES_FILE": str(cf)})
+        self.assertEqual(len(r["decisions"]), len(cases))
+        return cases, r["decisions"]
+
+    def test_r2_a1_idle_sample_cadence_is_exact_at_the_tick_boundary(self) -> None:
+        # Sample again iff the elapsed time has reached GateIdleSampleSec: Fraction(d, f) >= s. A double difference read 29.999999999996 s at
+        # the 30 s tick (start 327679999997 at 10 MHz) and skipped the sample.
+        cases, got = self.run_sweep(CLOCK_NAMES + ["Invoke-GateIdleSample"], self.IDLE_SAMPLE)
+        wrong = [(c, g) for c, g in zip(cases, got) if g != (Fraction(c["d"], c["f"]) >= c["s"])]
+        self.assertEqual(wrong[:6], [], f"{len(wrong)} of {len(cases)} idle-sample boundary points wrong")
+
+    def test_r2_a1_batch_idle_release_is_exact_at_the_tick_boundary(self) -> None:
+        # Release iff the lease has been idle MORE than LeaseBatchIdleSec: Fraction(d, f) > s (one tick past the bound, never at or before it).
+        cases, got = self.run_sweep(CLOCK_NAMES + ["Open-LeaseBatch", "Update-LeaseBatchHold"], self.BATCH_IDLE)
+        wrong = [(c, g) for c, g in zip(cases, got) if g != (Fraction(c["d"], c["f"]) > c["s"])]
+        self.assertEqual(wrong[:6], [], f"{len(wrong)} of {len(cases)} batch-idle boundary points wrong")
+
+
+@unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
+class RetryCooldownSweepTests(unittest.TestCase):
+    """r2 (pass 1 A6): a failed lease request waits LeaseRetrySec from the END of the failed start, whatever the start took."""
+
+    LEASE_WAIT = VCLOCK + r"""
+$cancel = $env:MLV_CASE_DIR
+$script:GateVersion = 'g'; $script:GateHour = $null; $script:GateLoopSleepMs = 1000; $GateProbeSec = 30; $script:QuietLeaseWaitLogSec = 60
+$script:LeasePendingGraceSec = 10; $LeaseMaxMinutes = 30; $script:QuietLeaseWaiting = $null
+function Use-LeaseBatchForJob { param($JobId, $Metadata) $null }
+function Get-LeaseBatchToken { param($JobId) $null }
+function Get-QuietLeaseMinutes { param($TimeoutSec) 1 }
+function Get-JobNotAfterVerdict { param($Metadata, $Sidecar) [pscustomobject]@{ state = 'none'; notAfterUtc = $null; source = 'meta' } }
+function Read-JobNotAfterSidecar { param($JobId) $null }
+function Get-QueueAgeSeconds { param($Job, $Metadata) 0 }
+function Get-QuietLeaseAdmitTimeout { param($Verdict) [pscustomobject]@{ ok = $true; sec = 60; source = 'pending-max' } }
+function Invoke-ExemptJobsDuringWait { param($WaitingJobId, $WaitedSec) $null }
+function Get-LeaseWaitHeatField { '' }
+function Update-LeaseSlotSnapshots { }
+function Write-AgentHeartbeat { param($Activity) }
+function Get-LeaseSlotSnapshotWaitMs { param($MaxMs) 1000 }
+function Stop-QuietLease { param($Lease, $Why) $null }
+function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:VT += [long]([double]$Milliseconds * [double]$script:VF / 1000.0) }
+function Start-QuietLeaseRequest {
+    param($JobId, $Minutes, $AdmitTimeoutSec, $AdmitTimeoutSource)
+    $script:Starts.Add($script:VT); $script:VT += $script:StartTicks; $script:Ends.Add($script:VT)
+    if ($script:Starts.Count -ge 2) { $null = New-Item -ItemType File -Path (Join-Path $cancel "$JobId.cancel") -Force }
+    [pscustomobject]@{ ok = $false; proc = $null; why = 'heavy-slot executable unavailable' }
+}
+$cases = Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in $cases) {
+    $LeaseRetrySec = [int]$c.retry; $script:VF = [long]$c.f; $script:VT = [long]100 * $script:VF
+    $script:StartTicks = [long]$c.startTicks
+    $script:Starts = [System.Collections.Generic.List[long]]::new(); $script:Ends = [System.Collections.Generic.List[long]]::new()
+    $cf = Join-Path $cancel 'j-retry.cancel'; if (Test-Path -LiteralPath $cf) { [System.IO.File]::Delete($cf) }
+    $null = Wait-QuietLeaseAdmission -JobId 'j-retry' -Job ([pscustomobject]@{ FullName = 'x' }) -Metadata ([pscustomobject]@{ timeoutSec = 60; maxQueueAgeSec = 0 })
+    $out.Add(@($script:Starts[1] - $script:Ends[0]))
+}
+[Console]::Out.WriteLine((@{ cooldownTicks = @($out | ForEach-Object { $_[0] }) } | ConvertTo-Json -Compress))
+"""
+    NAMES = CLOCK_NAMES + ["Wait-QuietLeaseAdmission"]
+
+    def test_r2_a6_a_slow_failed_start_never_cuts_the_retry_cooldown(self) -> None:
+        # A6's input (LeaseRetrySec 120, first loop at 100 s, the failed start returns at 103 s) and a sweep of the start's duration (0 to 30 s)
+        # and the retry bound (1, 30, 120 s) at two frequencies: the next request is never sooner than LeaseRetrySec after the failed start ENDED.
+        # b0a3bed4 scheduled it from the loop-top sample, 120 s after 100 s: a cooldown of 117 s.
+        cases = [{"retry": retry, "f": f, "startTicks": int(Fraction(start_ms, 1000) * f), "startMs": start_ms}
+                 for retry in (1, 30, 120) for f in (10_000_000, 3_579_545) for start_ms in (0, 500, 3000, 10000, 30000)]
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            r = run_ps(self.NAMES, self.LEASE_WAIT, timeout=300, env_extra={"CASES_FILE": str(cf)})
+        got = r["cooldownTicks"]
+        self.assertEqual(len(got), len(cases))
+        wrong = [(c, g) for c, g in zip(cases, got) if Fraction(g, c["f"]) < c["retry"]]
+        self.assertEqual(wrong[:6], [], f"{len(wrong)} of {len(cases)} retry cooldowns shorter than LeaseRetrySec (case, cooldown ticks)")
+
+
+# Every Get-Date of the agent that is NOT a pure log stamp ((Get-Date).ToString(..) / (Get-Date).ToUniversalTime().ToString(..)), by the
+# function it is in and its statement text (comments stripped). Each is a stored-instant read, a renew-gap wall reading (BACHELOR-LEASE-
+# RENEW-MARGIN-1 pairs these with the monotonic clock, larger wins), or a label; none feeds an in-process interval. A new one fails the
+# census until it is added here with its reason, so a local-time interval read cannot come back unseen (r2, pass 1 A9).
+GET_DATE_ALLOWLIST = {
+    ("Get-QueueAgeSeconds", "$ageSec = ((Get-Date).ToUniversalTime() - $submitUtc).TotalSeconds"),  # stored instant, UTC
+    ("Invoke-AdoptStartedJob", "$adoptLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))"),  # stored instant, UTC
+    ("Invoke-AdoptStartedJob", "$adoptWallLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))"),  # stored instant, UTC
+    ("Write-LeaseSlotSnapshotLine", "$now = Get-Date"),  # unused label variable
+    ("Add-GateProbeRecord", "$now = (Get-Date).ToUniversalTime()"),  # record stamp and hour key
+    ("Start-HeavySlotCli", "$startedWall = Get-Date"),  # renew gap (wall half)
+    ("Start-HeavySlotCli", "return [pscustomobject]@{ ok = $true; proc = $p; out = $p.StandardOutput.ReadToEndAsync(); err = $p.StandardError.ReadToEndAsync(); started = $startedWall; startedMono = $startedMono; startedWallKnown = $startedWallKnown; startedAfter = (Get-Date); exitStamp = (New-RenewExitStamp -Process $p); why = $null }"),  # renew gap
+    ("Start-QuietLeaseRequest", "identity = (Get-ProcessIdentity -ProcessId $p.Id); recordFile = $recordFile; requested = (Get-Date); requestedTicks = $requestedTicks"),  # pending-age fallback only (UTC)
+    ("Update-QuietLeaseRequest", "$Lease.activeAt = Get-Date"),  # renew gap / receipt stamp
+    ("Register-QuietLeaseRenewOk", "$nowWall = Get-Date"),  # renew gap
+    ("Get-QuietLeaseRenewOkGapSec", "$nowWall = Get-Date"),  # renew gap
+    ("Update-QuietLeaseRenew", "$now = Get-Date"),  # renew gap
+    ("Confirm-QuietLeaseHeldForLaunch", "$preLaunchStart = Get-Date"),  # renew gap
+    ("Confirm-QuietLeaseHeldForLaunch", "$l.lastRenewStart = Get-Date"),  # renew gap
+    ("Write-LeaseBatchReceipt", "$now = (Get-Date).ToUniversalTime()"),  # receipt stamp; heldSec fallback (UTC)
+}
+STAMP = re.compile(r"\(Get-Date\)(?:\.ToUniversalTime\(\))?\.ToString\(")
+
+# The seconds helper is read (through the function drive) only where its value pairs with a wall reading (renew gaps) or is reported.
+SECONDS_READERS = {"Start-HeavySlotCli", "Update-QuietLeaseRequest", "Register-QuietLeaseRenewOk", "Get-QuietLeaseRenewOkGapSec",
+                   "Update-QuietLeaseRenew", "Confirm-QuietLeaseHeldForLaunch", "Write-LeaseBatchReceipt"}
+
+
+def strip_comments(text: str) -> str:
+    return "\n".join(l.split(" # ")[0] if not l.lstrip().startswith("#") else "" for l in text.splitlines())
+
+
+def get_date_census(code: str) -> list[tuple[str, str]]:
+    fn = "<script>"
+    out = []
+    for line in code.splitlines():
+        m = re.match(r"^function (\S+) \{", line)
+        if m:
+            fn = m.group(1)
+        if "Get-Date" in line and "Get-Date" in STAMP.sub("", line):
+            out.append((fn, line.strip()))
+    return out
+
+
+def clock_calls(code: str) -> list[tuple[str, str, str]]:
+    """Every call of a clock helper: (function, helper, how) with how = drive | bare."""
+    fn = "<script>"
+    out = []
+    for line in code.splitlines():
+        m = re.match(r"^function (\S+) \{", line)
+        if m:
+            fn = m.group(1)
+        for c in re.finditer(r"Get-AgentMonotonic(?:Sec|Ticks|Frequency)\b", line):
+            before = line[: c.start()]
+            if re.search(r"^function\s+$", before):
+                continue
+            out.append((fn, c.group(0), "drive" if before.endswith("${function:") else "bare"))
+    return out
+
 
 class StaticGuardTests(unittest.TestCase):
     """No local-time Get-Date in an interval or deadline expression of the agent. Log stamps and stored instants keep the wall clock."""
 
     def code(self) -> str:
-        text = AGENT.read_text(encoding="utf-8")
-        return "\n".join(l.split(" # ")[0] if not l.lstrip().startswith("#") else "" for l in text.splitlines())
+        return strip_comments(AGENT.read_text(encoding="utf-8"))
 
     def function(self, name: str) -> str:
         code = self.code()
@@ -216,33 +496,85 @@ class StaticGuardTests(unittest.TestCase):
             "a local-time deadline": r"\(Get-Date\)\.Add(?:Seconds|Milliseconds|Minutes|Hours)\(",
             "a [DateTime]::MinValue interval start": r"\$lastLog\s*=\s*\[DateTime\]::MinValue",
             "a local-time idle anchor": r"lastActivity\s*=\s*Get-Date",
+            "a local-time tick read": r"\(Get-Date\)\.Ticks",
         }
         for what, pat in bad.items():
             with self.subTest(what=what):
                 hits = [m.group(0) for m in re.finditer(pat, code)]
                 self.assertEqual(hits, [], f"{what} in {AGENT.name}: {hits}")
 
-    def test_the_waits_and_deadlines_read_the_monotonic_helper(self) -> None:
+    def test_r2_a9_every_non_stamp_get_date_is_censused(self) -> None:
+        # r2 (pass 1 A9): a census, not a pattern list: a Get-Date that is not a pure log stamp must be on the allowlist above.
+        extra = [s for s in get_date_census(self.code()) if s not in GET_DATE_ALLOWLIST]
+        self.assertEqual(extra, [], f"Get-Date reads not in the census (an interval must read the monotonic ticks): {extra}")
+
+    def test_r2_a9_the_census_catches_the_adversarys_substitution(self) -> None:
+        # A9's input: Invoke-GateIdleSample's clock assignment replaced by $now = (Get-Date).Ticks / 10000000.0. The r1 patterns saw nothing.
+        code = self.code()
+        body = self.function("Invoke-GateIdleSample")
+        line = next(l for l in body.splitlines() if l.strip().startswith("$now = "))
+        mutated = code.replace(line, "    $now = (Get-Date).Ticks / 10000000.0", 1)
+        self.assertNotEqual(mutated, code)
+        extra = [s for s in get_date_census(mutated) if s not in GET_DATE_ALLOWLIST]
+        self.assertEqual(extra, [("Invoke-GateIdleSample", "$now = (Get-Date).Ticks / 10000000.0")])
+
+    def test_r2_a3_every_clock_helper_call_goes_through_the_function_drive(self) -> None:
+        # r2 (pass 1 A3): an alias outranks a function in command lookup, so a bare-name clock read can be hijacked by the caller's session.
+        calls = clock_calls(self.code())
+        self.assertGreater(len(calls), 30)
+        bare = [c for c in calls if c[2] == "bare"]
+        self.assertEqual(bare, [], f"bare-name clock helper calls: {bare}")
+
+    def test_r2_a1_seconds_are_read_only_by_renew_gap_and_report_sites(self) -> None:
+        # r2 (pass 1 A1): every in-process interval compares integer ticks; the seconds helper stays only where its value pairs with a wall
+        # reading (the renew-gap helpers, larger gap wins) or is reported (heldSec).
+        readers = {fn for fn, helper, _ in clock_calls(self.code()) if helper == "Get-AgentMonotonicSec"}
+        self.assertEqual(readers - SECONDS_READERS, set(), "an interval reads the seconds helper instead of the ticks")
+        self.assertNotIn("[double]::NegativeInfinity", self.code())
+
+    def test_the_waits_and_deadlines_read_the_monotonic_ticks(self) -> None:
         for fn in ("Wait-HeavySlotAdmission", "Wait-QuietLeaseAdmission"):
             with self.subTest(fn=fn):
                 body = self.function(fn)
-                self.assertIn("$t0 = Get-AgentMonotonicSec", body)
-                self.assertIn("$now = Get-AgentMonotonicSec", body)
+                # the frequency first, then the start tick (A1: a stall in the frequency read is not charged to the wait)
+                self.assertLess(body.index("$freq = [long](& ${function:Get-AgentMonotonicFrequency})"), body.index("$t0 = & ${function:Get-AgentMonotonicTicks}"))
+                self.assertIn("$now = & ${function:Get-AgentMonotonicTicks}", body)
                 self.assertNotIn("Get-Date) -", body)
-        self.assertIn("(Get-QuietLeasePendingSec -Lease $lease) -gt ($lease.admitTimeoutSec + $script:LeasePendingGraceSec)", self.function("Wait-QuietLeaseAdmission"))
-        self.assertIn("requestedMono = (Get-AgentMonotonicSec)", self.function("Start-QuietLeaseRequest"))
-        qj = self.function("Invoke-QueuedJob")
-        self.assertIn("$deadlineMono = (Get-AgentMonotonicSec) + $effectiveTimeoutSec", qj)
-        self.assertIn("(Get-AgentMonotonicSec) -lt $deadlineMono", qj)
-        self.assertIn("$idle = (Get-AgentMonotonicSec) - [double]$b.lastActivity", self.function("Update-LeaseBatchHold"))
-        self.assertIn("$statusStartMono = Get-AgentMonotonicSec", self.function("Invoke-HeavySlotStatus"))
-        self.assertIn("(Get-AgentMonotonicSec) - $adoptStartMono", self.function("Invoke-AdoptStartedJob"))
+                # r2 (A6): no re-try or cadence is scheduled from the loop-top sample
+                self.assertEqual(re.findall(r"\$next\w+At\s*=\s*\(?\s*\$now\b", body), [])
+        wq = self.function("Wait-QuietLeaseAdmission")
+        self.assertIn("(& ${function:Get-QuietLeasePendingTicks} -Lease $lease -Freq $freq) -gt [long][Math]::Ceiling(([double]$lease.admitTimeoutSec + [double]$script:LeasePendingGraceSec) * [double]$freq)", wq)
+        self.assertIn("$idleTicks -gt [long][Math]::Ceiling([double]$LeaseBatchIdleSec * [double]$idleFreq)", self.function("Update-LeaseBatchHold"))
 
-    def test_the_monotonic_helper_reads_the_stopwatch(self) -> None:
-        body = self.function("Get-AgentMonotonicSec")
-        self.assertIn("[System.Diagnostics.Stopwatch]::GetTimestamp()", body)
-        self.assertNotIn("Get-Date", body)
-        self.assertNotIn("UtcNow", body)
+    def test_r2_a4_elapsed_origins_are_read_right_after_the_start(self) -> None:
+        sq = self.function("Start-QuietLeaseRequest")
+        i_start = sq.index("$p = [System.Diagnostics.Process]::Start($si)")
+        i_tick = sq.index("$requestedTicks = & ${function:Get-AgentMonotonicTicks}")
+        self.assertLess(i_start, i_tick)
+        self.assertLess(i_tick, sq.index("Get-ProcessIdentity -ProcessId $p.Id"))
+        self.assertLess(i_tick, sq.index("Write-JsonFileAtomic"))
+        hs = self.function("Invoke-HeavySlotStatus")
+        self.assertIn("$p = [System.Diagnostics.Process]::Start($si)\n        $statusStartTicks = & ${function:Get-AgentMonotonicTicks}", hs.replace("\r\n", "\n"))
+        qj = self.function("Invoke-QueuedJob")
+        i_launch = qj.index("$launch = Start-WindowlessRedirectedProcess")
+        i_job = qj.index("$jobStartTicks = & ${function:Get-AgentMonotonicTicks}")
+        self.assertLess(i_launch, i_job)
+        self.assertLess(i_job, qj.index("Set-LaunchedMarkerFields -Marker $marker -Identity (Get-ProcessIdentity -ProcessId $jobProcess.Id)"))
+        self.assertLess(i_job, qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
+        self.assertLess(qj.index("$jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), i_launch)
+        self.assertIn("(& ${function:Get-AgentMonotonicTicks}) -lt $deadlineTicks", qj)
+        ad = self.function("Invoke-AdoptStartedJob")
+        # A2: the monotonic start is read before the wall sample
+        self.assertLess(ad.index("$adoptStartTicks = & ${function:Get-AgentMonotonicTicks}"), ad.index("$adoptLeftSec = "))
+        self.assertIn("if ($adoptWallEndTicks -lt $adoptEndTicks) { $adoptEndTicks = $adoptWallEndTicks }", ad)
+
+    def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
+        for name in CLOCK_NAMES:
+            with self.subTest(name=name):
+                body = self.function(name)
+                self.assertIn("[System.Diagnostics.Stopwatch]::", body)
+                self.assertNotIn("Get-Date", body)
+                self.assertNotIn("UtcNow", body)
 
 
 if __name__ == "__main__":

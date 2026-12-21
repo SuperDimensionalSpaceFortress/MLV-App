@@ -100,7 +100,7 @@ $script:LeaseSnapshotProbeSec = 30
 foreach ($name in @('Get-LeaseBatchToken', 'Test-LeaseBatchCloseJobId', 'Test-LeaseBatchClosePending', 'Get-QuietLeaseRemainingSec', 'Get-QuietLeaseRenewOkGapSec', 'ConvertTo-RenewGapCeilingSec',
         'Get-LeaseBatchAdmission', 'Open-LeaseBatch', 'Use-LeaseBatchForJob', 'Get-LeaseBatchJobStop', 'Complete-LeaseBatchJob', 'Write-LeaseBatchReceipt', 'Close-LeaseBatch',
         'Close-LeaseBatchAfterRelease', 'Sync-LeaseBatchForJob',
-        'Get-QuietLeasePendingSec')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest)
+        'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest; r2: in ticks)
     $fn = Find-Function $name
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }

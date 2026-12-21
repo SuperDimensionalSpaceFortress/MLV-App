@@ -666,8 +666,8 @@ class BachelorAgentHeavySlotGatePins(unittest.TestCase):
     def test_heartbeat_keeps_the_um_run_gate_wait_shape(self) -> None:
         # tools/profiling/um-run.ps1 parses "gate-wait job=<id> state=<\S*> waited=<n>s" (unanchored at the end), so the
         # busy-slot holder note is a trailing field: the prefix stays byte-identical.
-        # BACHELOR-LEASE-MONOTONIC-CLOCK-1: waited= is read on the monotonic clock; the line's shape is unchanged.
-        self.assertIn('"gate-wait job=$JobId state=$state waited=$([int]((Get-AgentMonotonicSec) - $t0))s$holderNote"', self.code)
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1: waited= is read on the monotonic clock (r2: integer ticks over the frequency); the line's shape is unchanged.
+        self.assertIn('"gate-wait job=$JobId state=$state waited=$([int](((& ${function:Get-AgentMonotonicTicks}) - $t0) / [double]$freq))s$holderNote"', self.code)
         # The two status probes heartbeat the same shape (they heartbeat while the status call runs).
         self.assertIn('-HeartbeatActivity "gate-wait job=$JobId state=acquired waited=$([int]$waited)s$holderNote"', self.code)
         self.assertIn('-HeartbeatActivity "gate-wait job=$JobId state=$state waited=$([int]$waited)s$holderNote"', self.code)

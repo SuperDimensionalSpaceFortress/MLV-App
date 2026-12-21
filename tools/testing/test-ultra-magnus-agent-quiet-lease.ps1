@@ -128,7 +128,7 @@ $liftBatchR3 = @('Test-LeaseBatchClosePending', 'Get-LeaseBatchJobStop')
 # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (pass 2 A1): optional, so heavy-slot-cli-wait-monotonic runs RED on 2e5b40c6. r2 (pass 3 A6): its own list,
 # not the batch r2 inventory (which a full run asserts before this case), so a full run against a base agent reaches the case; the case asserts it.
 $liftWaitMonotonic = @('Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency',   # r4 (luna r3): the frequency seam, optional the same way
-    'Get-QuietLeasePendingSec')   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age on the monotonic clock; optional, so the wall-step cases run RED on dc9c3f00
+    'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks')   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age on the monotonic clock (r2: in ticks); optional, so the wall-step cases run RED on dc9c3f00
 $batchLifted = [System.Collections.Generic.List[string]]::new()
 foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3 + $liftWaitMonotonic) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -1901,7 +1901,7 @@ function Exit-HeavySlot {
     $b = $script:LeaseBatch
     if ($null -ne $b -and [object]::ReferenceEquals($b.lease, $l)) {
         if ($keep -and -not $l.proc.HasExited) {
-            $b.lastActivity = Get-AgentMonotonicSec
+            $b.lastActivity = & ${function:Get-AgentMonotonicTicks}
             Add-AgentLogLine "quiet-lease: batch-parked token=$($b.token) lease=$($l.id) jobs=$($b.jobs.Count) remaining=$(Get-QuietLeaseRemainingSec -Lease $l)s idleBound=${LeaseBatchIdleSec}s"
         }
         else { Close-LeaseBatch -Reason $(if ($keep) { "lease-ended" } else { "job-not-completed" }) -Why "the batch job left without a normal end, or the wrapper exited" }
@@ -5731,8 +5731,27 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                     & $script:PsMonoReal
                 }
             }
+            # r2 (pass 1 A1, A4): the probe's post-start read is now Get-AgentMonotonicTicks, right after Process.Start; the same seam fails it.
+            $script:PsTicksReal = ${function:Get-AgentMonotonicTicks}
+            if ($null -ne $script:PsTicksReal) {
+                function Get-AgentMonotonicTicks {
+                    $f = @(Get-PSCallStack | Where-Object { $_.Command -eq $script:PsSeamFn }) | Select-Object -First 1
+                    if ($null -ne $f) {
+                        $v = $null
+                        try { $v = $f.GetFrameVariables()['p'] } catch { }
+                        if ($null -ne $v -and $v.Value -is [System.Diagnostics.Process]) {
+                            try { if (-not $script:PsSeamPids.Contains($v.Value.Id)) { $script:PsSeamPids.Add($v.Value.Id); try { $script:PsSeamStart[[int]$v.Value.Id] = Get-ProcessStartUtcTicks $v.Value } catch { } } } catch { }
+                            throw 'unit: the monotonic read after Process.Start failed (seam)'
+                        }
+                    }
+                    & $script:PsTicksReal
+                }
+            }
             try { $rT = Invoke-PsSeam 'Invoke-HeavySlotStatus' { Invoke-HeavySlotStatus -HeartbeatActivity 'unit' } }
-            finally { if ($null -ne $script:PsMonoReal) { Set-Item -LiteralPath Function:\Get-AgentMonotonicSec -Value $script:PsMonoReal } }
+            finally {
+                if ($null -ne $script:PsMonoReal) { Set-Item -LiteralPath Function:\Get-AgentMonotonicSec -Value $script:PsMonoReal }
+                if ($null -ne $script:PsTicksReal) { Set-Item -LiteralPath Function:\Get-AgentMonotonicTicks -Value $script:PsTicksReal }
+            }
             Test-PsStopped 'status' $rT
             if ($null -eq $rT.out -or $rT.out.ok -ne $false -or [string]$rT.out.error -notmatch 'postStartStop=stopped') { $psFails.Add("(status) ok=False naming postStartStop=stopped: ok=$($rT.out.ok) error=[$($rT.out.error)]") }
             # partial (adversary r2-7778595e A1): Kill(true) ends the root but throws AggregateException for a descendant it could not end;
@@ -6128,7 +6147,7 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
         # r4 (pass 6 A3, a forced companion of the fix): the call start is now read into $startedWall/$startedMono BEFORE Process.Start, and the
         # pin checks that order too (renew-call-start-before-process-start drives the real function).
         $hsStartAt = $hsBody.IndexOf('[System.Diagnostics.Process]::Start(')
-        Assert-True ($hsStartAt -gt 0 -and $hsBody.IndexOf('$startedWall = Get-Date') -ge 0 -and $hsBody.IndexOf('$startedWall = Get-Date') -lt $hsStartAt -and $hsBody.IndexOf('$startedMono = Get-AgentMonotonicSec') -ge 0 -and $hsBody.IndexOf('$startedMono = Get-AgentMonotonicSec') -lt $hsStartAt -and $hsBody.Contains('started = $startedWall; startedMono = $startedMono') -and $hsBody.Contains('exitStamp = (New-RenewExitStamp -Process $p)')) "renew-collect-after-slow-slice: the real Start-HeavySlotCli records started and startedMono (read before Process.Start) and an exit stamp"
+        Assert-True ($hsStartAt -gt 0 -and $hsBody.IndexOf('$startedWall = Get-Date') -ge 0 -and $hsBody.IndexOf('$startedWall = Get-Date') -lt $hsStartAt -and $hsBody.IndexOf('$startedMono = & ${function:Get-AgentMonotonicSec}') -ge 0 -and $hsBody.IndexOf('$startedMono = & ${function:Get-AgentMonotonicSec}') -lt $hsStartAt -and $hsBody.Contains('started = $startedWall; startedMono = $startedMono') -and $hsBody.Contains('exitStamp = (New-RenewExitStamp -Process $p)')) "renew-collect-after-slow-slice: the real Start-HeavySlotCli records started and startedMono (read before Process.Start) and an exit stamp"
         $results.renewCollectAfterSlowSlice = [ordered]@{ noStep = $rc; wallStepAfterExit = $rs }
     }
     if (Test-Case 'renew-stale-still-demotes') {
