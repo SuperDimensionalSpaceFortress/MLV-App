@@ -785,7 +785,7 @@ $script:DvCultureFreeIgnoreCase = [System.Text.RegularExpressions.RegexOptions]'
 
 # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2: a TEST SEAM only. $null (always, outside a test) reads a drive letter's target with QueryDosDeviceW; a test assigns a scriptblock `{ param($letter) <target string or $null> }`
 # in this module's scope so a SUBST-style or network-mapped letter can be injected without ever running `subst` or `net use` on the host. $null is an unreadable mapping (refused); the string
-# 'NO_SUCH_DOS_DEVICE' is a letter with no DOS device at all (QueryDosDeviceW ERROR_FILE_NOT_FOUND), judged on its spelling (ADV-A2 r2).
+# 'NO_SUCH_DOS_DEVICE' is a letter with no DOS device at all (QueryDosDeviceW ERROR_FILE_NOT_FOUND), judged on its spelling (ADV-A2 r2) when the path is SPELLED on it; a link or SUBST hop onto it is refused (r7).
 $script:DvDosDeviceQuery = $null
 
 # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 r6 (adversary pass 4 A2): a TEST SEAM only. $null (always, outside a test) leaves every attribute and long-name lookup of Test-DvLocalReceiptRoot to the OS; a test
@@ -978,6 +978,9 @@ function Test-DvLocalReceiptRoot {
                     # r6 (adversary pass 5 A5 / pass 6 A2): Join-Path stays. On a letter with no DOS device and no PowerShell drive it throws DriveNotFound, so a link onto such a letter is REFUSED
                     # (fail closed) here; certifying it would hand every caller a certificate whose own Join-Path (the evidence sibling, the leg, the strip preflight) throws raw instead of typed.
                     $cur = [IO.Path]::GetFullPath($(if ($tail.Count -gt 0) { Join-Path $t ($tail -join '\') } else { $t }))
+                    # r7 (adversary pass 7 A1): a TERMINAL link (no tail) skips Join-Path, so the throw above never refused it and `receipt-link -> Q:\...` was certified as `Q:\...`. Whatever the tail,
+                    # a rewrite that lands on a letter with NO DOS device is refused here: Windows itself cannot follow such a link, so it names no location (only the ORIGINAL spelling's letter is judged on its spelling, ADV-A1).
+                    if ([string]::Equals([string](& $dosTarget $cur.Substring(0, 1)), 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return $null }
                     $moved = $true
                     break
                 }
@@ -1000,7 +1003,8 @@ function Test-DvLocalReceiptRoot {
         # The target comes from QueryDosDeviceW (declared here, like GetVolumeInformationW above, so this function stays self-contained); a test injects it through $script:DvDosDeviceQuery.
         # ADV-A2 r2 (hosted CI, ADV-A1 rows of #1117): a letter with NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND) is answered 'NO_SUCH_DOS_DEVICE', distinct from an unreadable mapping ($null).
         # Such a letter names no location in the namespace every later write resolves through (a write to it fails: DriveNotFound / path not found), so nothing stands behind it that could be a share: it is judged on its
-        # spelling and the plan goes on, as ADV-A1 requires. Every other failure stays a refusal.
+        # spelling and the plan goes on, as ADV-A1 requires. Every other failure stays a refusal. r7 (adversary pass 7 A1): that holds for the letter the path is SPELLED on only; a link ($walk) or a
+        # SUBST hop ($physicalOf, $sub > 0) that lands on such a letter is refused, since Windows cannot follow it and every caller's own Join-Path would throw DriveNotFound raw on the certificate.
         $dosTarget = {
             param($letter)
             if ($null -ne $script:DvDosDeviceQuery) { return (& $script:DvDosDeviceQuery $letter) }
@@ -1018,7 +1022,9 @@ function Test-DvLocalReceiptRoot {
             for ($sub = 0; $sub -le 8; $sub++) {
                 $t = & $dosTarget $cur.Substring(0, 1)
                 if ([string]::IsNullOrEmpty($t)) { return $null }
-                if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return $cur }   # r2: no device behind the letter; the spelling is the location
+                # r2: no device behind the letter; the spelling is the location. r7 (adversary pass 7 A1 sibling): only for the letter the path was SPELLED on; a SUBST hop onto a letter with no DOS device
+                # (`Q: -> \??\R:\a`, R unmapped) reaches no location, so it is refused like a link onto one ($walk), never certified as `R:\a\...`.
+                if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { if ($sub -gt 0) { return $null }; return $cur }
                 # r2 (adversary pass 3 A4, A6): \Device\HarddiskN\PartitionM is an object-manager ALIAS of a HarddiskVolume device, so two letters of one volume would key differently: it is refused (fail closed;
                 # Windows names every mounted disk letter by its HarddiskVolume device). A local floppy or optical drive (\Device\FloppyN, \Device\CdRomN) is a plain local device, as it was before this card.
                 if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Floppy\d+|CdRom\d+)$') { return $cur }
