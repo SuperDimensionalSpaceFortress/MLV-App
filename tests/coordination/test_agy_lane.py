@@ -619,7 +619,7 @@ def test_agy_lane_ledger_mutex_contention_respects_deadline_without_late_append(
         "try { "
         "try { $held = $m.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $held = $true }; "
         f"[IO.File]::WriteAllText('{str(ready_file).replace(chr(39), chr(39)*2)}', 'held'); "
-        "Start-Sleep -Milliseconds 3500 "
+        "Start-Sleep -Milliseconds 8000 "
         "} finally { if ($held) { $m.ReleaseMutex() }; $m.Dispose() }"
     )
     holder = subprocess.Popen(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", holder_ps])

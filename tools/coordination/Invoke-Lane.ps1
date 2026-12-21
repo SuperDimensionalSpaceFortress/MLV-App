@@ -915,12 +915,33 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
         if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
             throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
         }
-        $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4096, ($DeadlineQpc -gt 0))
         try {
-            if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
-                throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+            if ($DeadlineQpc -gt 0) {
+                $remWriteMs = [int][math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                if ($remWriteMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                $cts = [System.Threading.CancellationTokenSource]::new($remWriteMs)
+                try {
+                    $writeTask = $stream.WriteAsync($bytes, 0, $bytes.Length, $cts.Token)
+                    if (-not $writeTask.Wait($remWriteMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                    $writeTask.GetAwaiter().GetResult()
+                    $remFlushMs = [int][math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                    if ($remFlushMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                    $cts.CancelAfter($remFlushMs)
+                    $flushTask = $stream.FlushAsync($cts.Token)
+                    if (-not $flushTask.Wait($remFlushMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                    $flushTask.GetAwaiter().GetResult()
+                } catch [OperationCanceledException] {
+                    throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+                } finally {
+                    $cts.Dispose()
+                }
+                if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+                    throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+                }
+            } else {
+                $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
             }
-            $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
         } finally { $stream.Dispose() }
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
