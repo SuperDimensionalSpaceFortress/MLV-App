@@ -1399,7 +1399,14 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     // r7 (adversary c918ce8b A3): the map state recorded at the start is compared too, and before the comparison
     // (verifyProofHeld( false )) only the map state is (R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePreviousProof).
     ASSERT_TRUE(proofHeld.size() == 8);
-    ASSERT_EQ(std::string("const bool mapsChanged = m_mapStateGeneration && m_mapStateGeneration() != m_proofMapStateGeneration;"), proofHeld[2].toStdString());
+    ASSERT_EQ(std::string("const bool mapsChanged = proofMapsChanged();"), proofHeld[2].toStdString());
+    // r7 fix iteration 1 (adversary a4af68d1 A2, A4): no outcome under changed maps is recorded or revoked
+    const QStringList finish = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::finishProof(")));
+    ASSERT_TRUE(finish.size() > 3);
+    ASSERT_EQ(std::string("if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */"), finish[2].toStdString());
+    ASSERT_TRUE(manager.contains(QStringLiteral("&& !proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A4): a run under changed maps revokes nothing */")));
+    ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapState && mapState() != startMapState )"))
+                < manager.indexOf(QStringLiteral("ignoring any later cancelFlag so a confirmed mismatch can never be discarded.")));
     ASSERT_EQ(std::string("if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;"), proofHeld[3].toStdString());
     ASSERT_EQ(std::string("finishProof( false );"), proofHeld[6].toStdString());
     ASSERT_EQ(std::string("return true;"), proofHeld[7].toStdString());
@@ -1533,6 +1540,18 @@ TEST(FpmAsync, R7ClipKeyIsTheFileTheNarrowOpenerOpens)
     }
     for (const ushort c : { ushort(0x0152), ushort(0x0439), ushort(0x20AC), ushort(0x4E2D) })
         addName(QString(QChar(c)));
+    // r7 fix iteration 1 (adversary a4af68d1 A1): the oracle encodes as openMlv does (pinned below), not as the key does
+    auto openerBytes = [](const QString &path) {
+#ifdef Q_OS_UNIX
+        return path.toUtf8();
+#else
+        return path.toLatin1();
+#endif
+    };
+    const QString openSource = fpmFunctionBody(fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")), QStringLiteral("int MainWindow::openMlv( QString fileName )"));
+    ASSERT_EQ(1, static_cast<int>(openSource.count(QStringLiteral("initMlvObjectWithClip( fileName.toUtf8().data(), mlvOpenMode, &mlvErr, mlvErrMsg );"))));
+    ASSERT_EQ(1, static_cast<int>(openSource.count(QStringLiteral("initMlvObjectWithClip( fileName.toLatin1().data(), mlvOpenMode, &mlvErr, mlvErrMsg );"))));
+    ASSERT_TRUE(openSource.indexOf(QStringLiteral("#ifdef Q_OS_UNIX")) < openSource.indexOf(QStringLiteral("fileName.toUtf8()")));
 
     for (const QString &name : names) {
         const QString path = base + QStringLiteral("/") + name;
@@ -1541,11 +1560,11 @@ TEST(FpmAsync, R7ClipKeyIsTheFileTheNarrowOpenerOpens)
             wide.write("w", 1);
             wide.close();
         }
-        if (FILE *narrow = std::fopen(path.toLatin1().constData(), "ab")) std::fclose(narrow);
+        if (FILE *narrow = std::fopen(openerBytes(path).constData(), "ab")) std::fclose(narrow);
     }
 
-    auto narrowIdentity = [](const QString &path) -> QString {
-        FILE *opened = std::fopen(path.toLatin1().constData(), "rb");
+    auto narrowIdentity = [&openerBytes](const QString &path) -> QString {
+        FILE *opened = std::fopen(openerBytes(path).constData(), "rb");
         if (!opened) return QString();
 #ifdef Q_OS_WIN
         const HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(opened)));
@@ -1580,14 +1599,14 @@ TEST(FpmAsync, R7ClipKeyIsTheFileTheNarrowOpenerOpens)
         }
 #ifdef Q_OS_WIN
         if (QString::fromLocal8Bit(name.toLatin1()) != name) ++divergent;
-#else
-        if (QFile::encodeName(name) != name.toLatin1()) ++divergent;
 #endif
         ++checked;
     }
     ASSERT_EQ(static_cast<int>(names.size()), checked);
     ASSERT_TRUE(opened > 0);
+#ifdef Q_OS_WIN
     ASSERT_TRUE(divergent > 0);   // the sweep holds names whose narrow bytes name another file (or none)
+#endif
     ASSERT_EQ(0, wrong);
 }
 
@@ -1654,7 +1673,7 @@ TEST(FpmDialogWiring, R7AClipFreeHoldsDispatchUntilTheNewClipsCheckOrTopLevelIdl
 
     // A3: the window gives the batch manager the map state; every map writer changes it.
     const QString batch = fpmFunctionBody(source, QStringLiteral("void MainWindow::showBatchQueue("));
-    ASSERT_TRUE(batch.contains(QStringLiteral("m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateGeneration(); } );")));
+    ASSERT_TRUE(batch.contains(QStringLiteral("m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateFingerprint(); } );")));
     const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
     ASSERT_EQ(2, static_cast<int>(installer.count(QStringLiteral("fpmMapStateChanged();"))));
     const QString fpmManager = fpmReadRepoFile(QStringLiteral("platform/qt/FocusPixelMapManager.cpp"));

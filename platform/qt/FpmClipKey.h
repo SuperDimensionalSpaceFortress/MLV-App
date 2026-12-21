@@ -29,12 +29,23 @@
 #include <sys/stat.h>
 #endif
 
+// r7 fix iteration 1 (adversary a4af68d1 A1): the bytes the clip opener passes to the C runtime, as openMlv encodes them
+// (MainWindow.cpp: toUtf8 under Q_OS_UNIX, toLatin1 elsewhere)
+inline QByteArray fpmClipOpenerBytes( const QString &path )
+{
+#ifdef Q_OS_UNIX
+    return path.toUtf8();
+#else
+    return path.toLatin1();
+#endif
+}
+
 // r7: the name the narrow opener resolves for a path (Windows: its Latin-1 bytes decoded with the ANSI code page, as
-// fopen does; elsewhere the bytes themselves are resolved, see fpmClipFileId)
+// fopen does; elsewhere the opener's bytes themselves are resolved, see fpmClipFileId)
 inline QString fpmClipOpenedName( const QString &path )
 {
 #ifdef Q_OS_WIN
-    return QString::fromLocal8Bit( path.toLatin1() );
+    return QString::fromLocal8Bit( fpmClipOpenerBytes( path ) );
 #else
     return path;
 #endif
@@ -58,7 +69,7 @@ inline QString fpmClipFileId( const QString &path )
 #else
     // r7: the opener's bytes, a relative path resolved against the working directory by the kernel as fopen resolves it
     struct stat st;
-    if( ::stat( path.toLatin1().constData(), &st ) != 0 ) return QString();
+    if( ::stat( fpmClipOpenerBytes( path ).constData(), &st ) != 0 ) return QString();
     return QStringLiteral( "file-id:%1:%2" ).arg( static_cast<qulonglong>( st.st_dev ) ).arg( static_cast<qulonglong>( st.st_ino ) );
 #endif
 }

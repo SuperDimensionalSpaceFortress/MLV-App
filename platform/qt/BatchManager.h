@@ -229,6 +229,7 @@ private:
     void compareProof();
     void finishProof( bool record, bool confirmedFailure = false );
     bool verifyProofHeld( bool decisionHolds = true );
+    bool proofMapsChanged() const;
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
     ProofProbeConfig currentProbeConfig() const;

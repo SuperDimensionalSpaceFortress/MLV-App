@@ -46973,7 +46973,7 @@ void MainWindow::showBatchQueue( void )
         // while a focus pixel map decision is open (r6: and Verify GPU export); settling the decision dispatches the queue
         m_pBatchManager->setDispatchHold( [this]() { return fpmDispatchHeld(); } );
         // r7 (adversary c918ce8b A3): a GPU verification is cancelled when the installed maps change inside it
-        m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateGeneration(); } );
+        m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateFingerprint(); } );   // r7 fix iteration 1 (a4af68d1 A3): also another process's install
     }
     m_pBatchPanel->show();
     m_pBatchPanel->raise();

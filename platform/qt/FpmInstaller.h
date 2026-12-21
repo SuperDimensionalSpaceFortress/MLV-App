@@ -13,6 +13,10 @@
 #include <QDir>
 #include <QCoreApplication>
 #include <QDebug>
+#include <QByteArray>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QFileInfo>
 #include <atomic>
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r7 (adversary c918ce8b A3): the installed focus pixel map state changes with every
@@ -24,6 +28,29 @@ inline std::atomic<unsigned long long> &fpmMapStateGenerationCounter()
 }
 inline unsigned long long fpmMapStateGeneration() { return fpmMapStateGenerationCounter().load( std::memory_order_acquire ); }
 inline void fpmMapStateChanged() { fpmMapStateGenerationCounter().fetch_add( 1, std::memory_order_acq_rel ); }
+
+// r7 fix iteration 1 (adversary a4af68d1 A3): another process (a second window) installs into the same folder the batch
+// workers load maps from (the application folder) and changes no counter here, so the state is also the installed maps
+// themselves: the name, size and modification time of every .fpm file there, with this process's generation. Safe on
+// any thread (the comparison worker reads it).
+inline unsigned long long fpmMapStateFingerprint()
+{
+    QCryptographicHash hash( QCryptographicHash::Sha1 );
+    const unsigned long long generation = fpmMapStateGeneration();
+    hash.addData( QByteArray::number( generation ) );
+    const QFileInfoList maps = QDir( QCoreApplication::applicationDirPath() )
+        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ), QDir::Files | QDir::Hidden, QDir::Name );
+    for( const QFileInfo &map : maps )
+    {
+        hash.addData( map.fileName().toUtf8() );
+        hash.addData( QByteArray::number( map.size() ) );
+        hash.addData( QByteArray::number( map.lastModified().toMSecsSinceEpoch() ) );
+    }
+    const QByteArray digest = hash.result();
+    unsigned long long value = 0;
+    for( int i = 0; i < 8 && i < digest.size(); ++i ) value = ( value << 8 ) | static_cast<unsigned char>( digest[i] );
+    return value;
+}
 
 class FpmInstaller
 {

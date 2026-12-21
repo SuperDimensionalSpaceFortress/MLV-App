@@ -19,6 +19,7 @@
 #include "../../platform/qt/AutomationSettings.h"
 #include "../../platform/qt/BatchManager.h"
 #include "../../platform/qt/BatchWorkerPool.h"
+#include "../../platform/qt/FpmInstaller.h"   /* r7: fpmMapStateFingerprint */
 #include "../../platform/qt/GpuExportProof.h"
 #include "../../src/batch/BatchProgressJson.h"
 #include "../../src/batch/BatchRunner.h"
@@ -1497,7 +1498,7 @@ TEST(GpuExportProof, R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePre
     ASSERT_TRUE(m.gpuExportAllowed());
     QFile proofFile(m.gpuProofPath());
     ASSERT_TRUE(proofFile.open(QIODevice::ReadOnly));
-    const QByteArray passingProof = proofFile.readAll();
+    QByteArray passingProof = proofFile.readAll();
     proofFile.close();
     ASSERT_FALSE(passingProof.isEmpty());
 
@@ -1545,11 +1546,85 @@ TEST(GpuExportProof, R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePre
     cpuStarted = gpuStarted = changedStatus = false;
     ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
     ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
-    QObject::disconnect(status);
     ASSERT_TRUE(cpuStarted);
     ASSERT_TRUE(gpuStarted);
     ASSERT_FALSE(changedStatus);
     ASSERT_TRUE(m.gpuExportAllowed());
+
+    /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): the outcome itself is not recorded under changed maps. */
+    {
+        QFile now(m.gpuProofPath());
+        ASSERT_TRUE(now.open(QIODevice::ReadOnly));
+        const QByteArray reproved = now.readAll();
+        now.close();
+        ASSERT_FALSE(reproved.isEmpty());
+        passingProof = reproved;   /* the proof to keep from here on */
+    }
+
+    /* 5) A2: the maps change once the comparison has started (after the last launch checkpoint): its result, a pass
+     * here, is not saved over the previous proof. */
+    changedStatus = false;
+    QMetaObject::Connection comparing = QObject::connect(&m, &BatchManager::gpuProofStatus, [&](const QString &s) {
+        if( s.contains(QStringLiteral("comparing every file byte for byte")) ) ++generation;
+    });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(comparing);
+    ASSERT_TRUE(changedStatus);
+    ASSERT_TRUE(proofKept());
+
+    /* 6) A4: the GPU child's receipt contradicts the run (no GPU frames) after the maps changed: the previous proof is
+     * not revoked and the run is cancelled. */
+    {
+        ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+        changedStatus = false;
+        QMetaObject::Connection gpuFile = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+            [&](const QString &id, const QJsonObject &ev) {
+                if( id == QLatin1String(BatchManager::kProofGpuId) && ev.value(QStringLiteral("event")).toString() == QStringLiteral("file") )
+                    ++generation;
+            });
+        ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+        ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        QObject::disconnect(gpuFile);
+        ASSERT_TRUE(changedStatus);
+        ASSERT_TRUE(proofKept());
+
+        /* 7) Control: the same contradiction under unchanged maps does revoke the proof. */
+        ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+        ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        ASSERT_FALSE(m.gpuExportAllowed());
+    }
+    QObject::disconnect(status);
+}
+
+/* r7 fix iteration 1 (adversary a4af68d1 A3): the map state the window gives the batch manager is also the installed maps
+ * on disk, so an install by another process (which changes no counter here) changes it: a .fpm file written, rewritten
+ * with another size, and removed again (back to the first state). The application folder is the one the batch workers
+ * load maps from. */
+TEST(GpuExportProof, R7MapStateFingerprintSeesAnInstallByAnotherProcess)
+{
+    const QString fixture = QDir(QCoreApplication::applicationDirPath())
+        .filePath(QStringLiteral("r7-map-state-fixture-%1.fpm").arg(QCoreApplication::applicationPid()));
+    QFile::remove(fixture);
+    const unsigned long long before = fpmMapStateFingerprint();
+    ASSERT_EQ(before, fpmMapStateFingerprint());
+    {
+        QFile written(fixture);
+        ASSERT_TRUE(written.open(QIODevice::WriteOnly));
+        written.write("map", 3);
+    }
+    const unsigned long long installed = fpmMapStateFingerprint();
+    {
+        QFile rewritten(fixture);
+        ASSERT_TRUE(rewritten.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        rewritten.write("other map", 9);
+    }
+    const unsigned long long replaced = fpmMapStateFingerprint();
+    ASSERT_TRUE(QFile::remove(fixture));
+    const unsigned long long removed = fpmMapStateFingerprint();
+    ASSERT_TRUE(installed != before);
+    ASSERT_TRUE(replaced != installed);
+    ASSERT_EQ(before, removed);
 }
 
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
