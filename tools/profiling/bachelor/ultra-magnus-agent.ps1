@@ -1633,13 +1633,16 @@ function Invoke-AdoptStartedJob {
         $adoptNowTicks = & ${function:Get-AgentMonotonicTicks}
         $adoptAnchorTicks = $null
         $adoptAnchorFreq = $Marker.PSObject.Properties['monoFrequency']
+        # r4b (adversary pass 5 A4): an anchor is a whole number as the launching agent wrote it (a [long], which the marker's JSON reads back as
+        # one) and a positive tick: a string, a boolean, an empty value or a zero tick is no anchor, so the wait is the base's (b66b13b4 cast ''
+        # and $false to tick zero, read the deadline as long passed and killed a healthy child at once). The frequency is held to the same rule.
+        $adoptFreqValue = if ($null -ne $adoptAnchorFreq) { $adoptAnchorFreq.Value } else { $null }
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
-            if ($null -eq $anchorProp -or $null -eq $anchorProp.Value -or $null -eq $adoptAnchorFreq -or $null -eq $adoptAnchorFreq.Value) { continue }
-            try {
-                if ([long]$adoptAnchorFreq.Value -eq $adoptFreq -and [long]$anchorProp.Value -ge 0 -and [long]$anchorProp.Value -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorProp.Value; break }
-            }
-            catch { }
+            if ($null -eq $anchorProp) { continue }
+            $anchorValue = $anchorProp.Value
+            if (-not ($anchorValue -is [long] -or $anchorValue -is [int]) -or -not ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int])) { continue }
+            if ([long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue; break }
         }
         $adoptDeadlineTicks = $null
         # r3 pass 4 A2: an unrepresentable deadline (the MinValue sentinel above) reads as passed on BOTH clocks: an anchor never revives it.
@@ -2391,19 +2394,25 @@ function Invoke-HeavySlotStatus {
         # r2 (pass 1 A1, A3, A4): compared in integer ticks against 30 * frequency (the frequency read before the start tick), both helpers called
         # through the function drive, and the start tick read immediately BEFORE Process.Start (r2 pass 2 A3), so all of the child's running time
         # counts from before it exists: the bound may be early by Process.Start's own work, never late.
-        $statusBoundTicks = [long]30 * [long](& ${function:Get-AgentMonotonicFrequency})
+        $statusFreq = [long](& ${function:Get-AgentMonotonicFrequency})
+        $statusBoundTicks = [long]30 * $statusFreq
         $statusStartTicks = & ${function:Get-AgentMonotonicTicks}
         $p = [System.Diagnostics.Process]::Start($si)
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
         # Wait in 5 s slices, heartbeating between them, so a stalled probe never opens a heartbeat gap
         # (the VM client reads a heartbeat older than 30 s as a possibly-dead agent).
-        while (-not $p.WaitForExit(5000)) {
-            Write-AgentHeartbeat -Activity $HeartbeatActivity
-            if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {
+        # r4b (adversary pass 5 A3): what is left of the bound is read BEFORE every wait and each wait is capped at it, so a probe whose start
+        # (Process.Start and the stream attachment) already spent the bound is killed at once, never after another whole 5 s slice.
+        while ($true) {
+            $statusLeftTicks = $statusBoundTicks - ((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks)
+            if ($statusLeftTicks -le 0) {
                 try { $p.Kill($true) } catch { }
                 return @{ ok = $false; lines = @(); error = "status timed out after 30 s" }
             }
+            $statusWaitMs = [int][Math]::Max(1, [Math]::Min(5000.0, [Math]::Ceiling($statusLeftTicks * 1000.0 / [double]$statusFreq)))
+            if ($p.WaitForExit($statusWaitMs)) { break }
+            Write-AgentHeartbeat -Activity $HeartbeatActivity
         }
         # r3 (adversary pass 3 A1): the clock is read again right AFTER the exit is seen. An answer first seen at or after the 30 s bound is a
         # timeout (ok=$false: unknown occupancy), never an answer, as the job monitor treats a late exit; the root has exited, so nothing is killed.
@@ -4994,6 +5003,7 @@ function Invoke-QueuedJob {
         # succeed. Each slice's WaitForExit wakes at the exit or at the bound, so a child that ends inside its bound is seen inside it.
         $deadlineHit = $false
         $exitSeen = $false
+        $exitTimed = $false
         while (-not ($exitSeen = $jobProcess.HasExited) -and -not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks))) {
             if (-not $launchedPersisted) {
                 $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker
@@ -5030,10 +5040,18 @@ function Invoke-QueuedJob {
             Write-AgentHeartbeat -Activity "job=$jobId"
             $remainingMs = [Math]::Max(1, [int][Math]::Min($waitSliceMs, ($deadlineTicks - (& ${function:Get-AgentMonotonicTicks})) * 1000.0 / [double]$jobFreq))
             $remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
-            [void]$jobProcess.WaitForExit($remainingMs)
+            # r4b (adversary pass 5 A2): the slice wait's own answer is kept. An exit the wait saw is timed by a clock read made straight after
+            # it, with nothing between (b66b13b4 dropped the answer and looked again at the loop top, so a HasExited look and the loop's work ran
+            # before the timing read, and an exit inside the budget could read as a timeout). The read still decides: a late exit stays late.
+            if ($jobProcess.WaitForExit($remainingMs)) {
+                $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks)
+                $exitSeen = $true
+                $exitTimed = $true
+                break
+            }
         }
-        # -and short-circuits: a loop that ended on the exit has not read the clock since it looked, so the clock is read now, after the look.
-        if ($exitSeen) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }
+        # -and short-circuits: a loop that ended on the loop-top look has not read the clock since it looked, so the clock is read now, after it.
+        if ($exitSeen -and -not $exitTimed) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }
 
         if ($cancelled) {
             $exit = 130
@@ -5065,7 +5083,10 @@ function Invoke-QueuedJob {
             $killedProcessIds = @(Stop-ProcessTree -RootProcessId $jobProcess.Id -RootStartUtc $marker.childStartUtc -RootStartEpochMs $marker.childStartEpochMs -RootImagePath $marker.childImagePath)
             # r2 pass 2 A2: a child first seen exited at or after its bound is a timeout too; its root is gone, so the descendants this monitor
             # tracked (and any still found under it) are stopped by verified identity, as the exited path stops them.
-            if ($jobProcess.HasExited) {
+            # r4b (adversary pass 5 A1): only after an exit the MONITOR saw (the case the base sent down its exited path). A root still live at
+            # the verdict that exits during Stop-ProcessTree's identity query gets the base's timeout cleanup alone: re-reading HasExited here
+            # walked the exited pid by bare ParentProcessId and could stop a stale process an earlier occupant of that pid left behind.
+            if ($exitSeen) {
                 foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
                     if ($descendant.exists) { $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant }
                 }

@@ -284,6 +284,11 @@ if ($env:ANCHOR -ne '0') {
     $marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue $anchorFreq
     $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue ([long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long]($ageSec * [System.Diagnostics.Stopwatch]::Frequency))
 }
+if ($env:BAD_TICKS) {
+    # r4b (pass 5 A4's input): a malformed anchor value that a [long] cast reads as tick zero ('' and $false), a zero tick, or a digit string
+    $badTick = switch ($env:BAD_TICKS) { 'empty' { '' } 'false' { $false } 'digits0' { '0' } 'zero' { [long]0 } 'text' { [string][System.Diagnostics.Stopwatch]::GetTimestamp() } }
+    $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue $badTick -Force
+}
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -370,6 +375,54 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
         r = self.run_adopt("2", "0", "1", INIT_STEP="-3600")
         self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), f"a transient -1 h correction lent the adopted child an hour: {r}")
         self.assertLess(r["elapsedSec"], 6.0)
+
+    def test_r4b_pass5_a4_a_malformed_anchor_falls_back_to_the_stored_instant(self) -> None:
+        # r4b pass 5 A4's input, scaled: a matching marker, 3 s budget, monoFrequency this boot's, startMonoTicks '' or $false (or a zero tick,
+        # or the digit string '0'); the child never exits. No usable anchor: the wait is the base's, toward the stored instant (killed at ~3 s).
+        # b66b13b4 cast each to tick zero, read the deadline as long passed and killed the child at once. A digit string of a real tick is
+        # also no anchor (the launching agent writes a [long]); it reaches the same stored instant, so it is the control row.
+        for bad in ("empty", "false", "zero", "digits0", "text"):
+            with self.subTest(bad=bad):
+                r = self.run_adopt("3", "0", "1", BAD_TICKS=bad)
+                self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+                self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a malformed anchor ({bad}) killed the adopted child before its stored deadline: {r}")
+                self.assertLess(r["killedAtSec"], 4.2, r)
+
+    # ---------------------------------------------------------------- r4b pass 5 A3: a status budget spent before the first wait
+    STATUS_SPENT = r"""
+$HeavySlotPython = $env:FAKE_PY; $HeavySlotScript = $env:FAKE_SCRIPT; $HeavySlotCount = 2; $HeavySlotDir = $env:FAKE_DIR; $HeavySlotFeed = $env:FAKE_DIR
+function Write-AgentHeartbeat { param([string]$Activity = '') }
+# a virtual clock: the start tick reads 0; every later reading is SPENT_TICKS (what Process.Start and the stream attachment took) plus real time
+$script:TickReads = 0; $script:Real = [Diagnostics.Stopwatch]::StartNew()
+function Get-AgentMonotonicFrequency { return [long]10000000 }
+function Get-AgentMonotonicTicks { $script:TickReads++; if ($script:TickReads -eq 1) { return [long]0 }; return [long]$env:SPENT_TICKS + [long]($script:Real.Elapsed.TotalSeconds * 10000000) }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-HeavySlotStatus
+[Console]::Out.WriteLine((@{ ok = [bool]$r.ok; error = $r.error; lines = @($r.lines); elapsedSec = $sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress))
+"""
+
+    def test_r4b_pass5_a3_a_spent_status_budget_never_starts_another_wait(self) -> None:
+        # r4b pass 5 A3's input as a sweep: the start returns control SPENT s into the 30 s bound (0 to 40 s), the child answers at once or
+        # stalls for 20 s. A stalled probe is killed within what was left plus one scheduling margin; an answer inside the bound stands.
+        # b66b13b4 always began a whole 5 s slice first, so a probe with 2 s left (or none) ran on for 5 s past its bound.
+        with tempfile.TemporaryDirectory() as d:
+            fast = Path(d) / "fast_heavy_slot.py"
+            fast.write_text("print('slot 1: free')\n", encoding="utf-8")
+            slow = Path(d) / "slow_heavy_slot.py"
+            slow.write_text("import time\ntime.sleep(20)\nprint('slot 1: free')\n", encoding="utf-8")
+            for spent, child in ((0.0, "fast"), (25.0, "fast"), (25.0, "slow"), (28.0, "slow"), (29.0, "slow"), (29.9, "slow"),
+                                 (30.0, "slow"), (30.1, "slow"), (40.0, "slow")):
+                with self.subTest(spent=spent, child=child):
+                    r = run_ps(["Resolve-HeavySlotPython", "Invoke-HeavySlotStatus"], self.STATUS_SPENT, timeout=90,
+                               env_extra={"FAKE_PY": sys.executable, "FAKE_SCRIPT": str(fast if child == "fast" else slow), "FAKE_DIR": d,
+                                          "SPENT_TICKS": str(int(spent * 10_000_000))})
+                    if child == "fast":
+                        self.assertTrue(r["ok"], r)
+                        self.assertEqual(r["lines"], ["slot 1: free"])
+                    else:
+                        self.assertFalse(r["ok"], r)
+                        self.assertEqual(r["error"], "status timed out after 30 s")
+                        self.assertLess(r["elapsedSec"], max(0.0, 30.0 - spent) + 1.5, f"a status wait began after its budget was spent: {r}")
 
 
 @unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
@@ -736,12 +789,15 @@ class StaticGuardTests(unittest.TestCase):
         # read AFTER the look (f2c9bde4 read the clock first, so an exit landing between that read and the HasExited look counted as in time),
         # and a loop that ended on the exit reads the clock once more before the verdict.
         self.assertIn("while (-not ($exitSeen = $jobProcess.HasExited) -and -not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks))) {", qj)
-        self.assertIn("if ($exitSeen) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }", qj)
-        self.assertLess(qj.index("if ($exitSeen) { $deadlineHit = "), qj.index("if ($cancelled) {"))
+        self.assertIn("if ($exitSeen -and -not $exitTimed) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }", qj)
+        self.assertLess(qj.index("if ($exitSeen -and -not $exitTimed) { $deadlineHit = "), qj.index("if ($cancelled) {"))
         self.assertIn("elseif ($exitSeen -and -not $deadlineHit) {", qj)
         self.assertNotIn("elseif ($jobProcess.HasExited -and -not $deadlineHit) {", qj)
         # r3 pass 3 A1: the status probe reads the clock again after the exit is seen, before it takes the answer
-        self.assertLess(hs.index("while (-not $p.WaitForExit(5000)) {"), hs.rindex("if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {"))
+        # r4b pass 5 A3: the budget left is read before each wait and caps it
+        self.assertLess(hs.index("$statusFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), hs.index("$statusStartTicks = & ${function:Get-AgentMonotonicTicks}"))
+        self.assertLess(hs.index("if ($statusLeftTicks -le 0) {"), hs.index("if ($p.WaitForExit($statusWaitMs)) { break }"))
+        self.assertLess(hs.index("if ($p.WaitForExit($statusWaitMs)) { break }"), hs.rindex("if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {"))
         self.assertLess(hs.rindex("if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {"), hs.index("$lines = @($outTask.Result"))
         ad = self.function("Invoke-AdoptStartedJob")
         # r3 pass 3 A4, A5: no wall sample feeds the adopted bound; it is the marker's own tick anchor plus the budget
@@ -762,6 +818,23 @@ class StaticGuardTests(unittest.TestCase):
         self.assertIn(add, qj)
         self.assertIn("$marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([long]$jobFreq) -Force", qj)
         self.assertLess(qj.index(add), qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
+
+    def test_r4b_pass5_a1_a2_the_job_monitor_keeps_a_seen_exit_and_walks_only_after_one(self) -> None:
+        # r4b pass 5 A2: the slice wait's own answer is kept, and an exit it saw is timed by a clock read made straight after it, with nothing
+        # between (b66b13b4 dropped it and looked again at the loop top, so a HasExited look and the loop's work ran before the timing read,
+        # and an exit at 0.999 s of a 1 s budget read as a timeout). The loop-top look keeps its own read after it.
+        qj = self.function("Invoke-QueuedJob").replace("\r\n", "\n")
+        self.assertNotIn("[void]$jobProcess.WaitForExit($remainingMs)", qj)
+        self.assertRegex(qj, r"if \(\$jobProcess\.WaitForExit\(\$remainingMs\)\) \{\n\s*\$deadlineHit = \(\(& \$\{function:Get-AgentMonotonicTicks\}\) -ge \$deadlineTicks\)\n"
+                             r"\s*\$exitSeen = \$true\n\s*\$exitTimed = \$true\n\s*break\n")
+        self.assertIn("if ($exitSeen -and -not $exitTimed) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }", qj)
+        # r4b pass 5 A1: in the timeout branch the walk by bare pid runs only after an exit the monitor itself saw (the base's exited path).
+        # A root still live at the verdict that exits during Stop-ProcessTree's identity query gets the base's timeout cleanup only: b66b13b4
+        # re-read HasExited there and walked the exited pid, so a stale process whose ParentProcessId named that pid was stopped.
+        t = qj[qj.index("$timedOut = $true"):]
+        t = t[:t.index("timed out after ${effectiveTimeoutSec}s")]
+        self.assertIn("if ($exitSeen) {", t)
+        self.assertNotIn("HasExited", t)
 
     def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
         for name in CLOCK_NAMES:
