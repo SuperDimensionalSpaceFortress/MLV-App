@@ -1073,3 +1073,46 @@ def test_agy_lane_rejects_trailing_malformed_json_after_valid_pair(tmp_path: Pat
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["failure"] == "agy-malformed-json"
+
+
+
+def test_agy_lane_rejects_invalid_utf8_bytes_in_stdout(tmp_path: Path):
+    script = tmp_path / "fake_agy.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "sys.stdout.buffer.write(b'{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}\\n')\n"
+        "sys.stdout.buffer.write(b'{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"\\xff\"}}\\n')\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    cmd = tmp_path / "fake_agy.cmd"
+    cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir(parents=True, exist_ok=True)
+    invoke_copy = _prepare_invoke_lane(tmp_path, cmd)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "hydrogen",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] != "complete"
+    assert rcpt["complete"] is False
+    assert rcpt["failure"] == "agy-malformed-json"

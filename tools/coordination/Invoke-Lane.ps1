@@ -887,11 +887,12 @@ function Complete-BoundedOutputDrain {
         }
     }
     $enc = [System.Text.UTF8Encoding]::new($false)
-    $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
+    $outBytes = $OutBuf.ToArray()
+    $outText = try { $enc.GetString($outBytes) } catch { '' }
     $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
     $outTrunc = [bool]($OutBuf.PSObject.Properties['Truncated'] -and $OutBuf.Truncated)
     $errTrunc = [bool]($ErrBuf.PSObject.Properties['Truncated'] -and $ErrBuf.Truncated)
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc }
+    return [ordered]@{ stdout = $outText; stdoutBytes = $outBytes; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -1025,6 +1026,33 @@ public static class MlvAgyParser {
         return pos;
     }
 
+    private static bool ValidateUtf8Char(byte[] utf8, ref int pos, int len) {
+        byte b0 = utf8[pos];
+        if (b0 < 0x80) { pos++; return true; }
+        if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (pos + 1 >= len) return false;
+            if ((utf8[pos + 1] & 0xC0) != 0x80) return false;
+            pos += 2; return true;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (pos + 2 >= len) return false;
+            byte b1 = utf8[pos + 1], b2 = utf8[pos + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            if (b0 == 0xE0 && b1 < 0xA0) return false;
+            if (b0 == 0xED && b1 > 0x9F) return false;
+            pos += 3; return true;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (pos + 3 >= len) return false;
+            byte b1 = utf8[pos + 1], b2 = utf8[pos + 2], b3 = utf8[pos + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            if (b0 == 0xF0 && b1 < 0x90) return false;
+            if (b0 == 0xF4 && b1 > 0x8F) return false;
+            pos += 4; return true;
+        }
+        return false;
+    }
+
     private static bool ScanJsonString(byte[] utf8, ref int pos, int len, long deadlineQpc, out int strStart, out int strLen, out bool hasEscapes, out bool timedOut) {
         strStart = 0; strLen = 0; hasEscapes = false; timedOut = false;
         if (pos >= len || utf8[pos] != (byte)'"') return false;
@@ -1052,6 +1080,8 @@ public static class MlvAgyParser {
                 } else if (esc != (byte)'"' && esc != (byte)'\\' && esc != (byte)'/' && esc != (byte)'b' && esc != (byte)'f' && esc != (byte)'n' && esc != (byte)'r' && esc != (byte)'t') {
                     return false;
                 }
+            } else if (b >= 0x80) {
+                if (!ValidateUtf8Char(utf8, ref pos, len)) return false;
             } else {
                 pos++;
             }
@@ -1129,12 +1159,11 @@ public static class MlvAgyParser {
         }
     }
 
-    public static MlvAgyParseResult ParseStdoutBounded(string stdout, long deadlineQpc) {
+    public static MlvAgyParseResult ParseStdoutBytesBounded(byte[] utf8, long deadlineQpc) {
         var res = new MlvAgyParseResult();
-        if (string.IsNullOrWhiteSpace(stdout)) return res;
+        if (utf8 == null || utf8.Length == 0) return res;
         if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
-        var opts = new JsonReaderOptions { MaxDepth = 4096 };
-        int len = stdout.Length;
+        int len = utf8.Length;
         int lineStart = 0;
         while (lineStart < len) {
             if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
@@ -1142,29 +1171,25 @@ public static class MlvAgyParser {
             int nl = -1;
             while (scan < len) {
                 if (DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
-                int chunk = Math.Min(65536, len - scan);
-                nl = stdout.IndexOf('\n', scan, chunk);
+                int chunk = Math.Min(4096, len - scan);
+                nl = Array.IndexOf(utf8, (byte)'\n', scan, chunk);
                 if (nl >= 0) break;
                 scan += chunk;
             }
             int lineEnd = (nl >= 0) ? nl : len;
-            if (lineEnd > lineStart && stdout[lineEnd - 1] == '\r') lineEnd--;
+            if (lineEnd > lineStart && utf8[lineEnd - 1] == (byte)'\r') lineEnd--;
             int tStart = lineStart;
-            while (tStart < lineEnd && (stdout[tStart] == ' ' || stdout[tStart] == '\t' || stdout[tStart] == '\r' || stdout[tStart] == '\n')) {
+            while (tStart < lineEnd && (utf8[tStart] == (byte)' ' || utf8[tStart] == (byte)'\t' || utf8[tStart] == (byte)'\r' || utf8[tStart] == (byte)'\n')) {
                 if ((tStart & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
                 tStart++;
             }
             int tEnd = lineEnd;
-            while (tEnd > tStart && (stdout[tEnd - 1] == ' ' || stdout[tEnd - 1] == '\t' || stdout[tEnd - 1] == '\r' || stdout[tEnd - 1] == '\n')) {
+            while (tEnd > tStart && (utf8[tEnd - 1] == (byte)' ' || utf8[tEnd - 1] == (byte)'\t' || utf8[tEnd - 1] == (byte)'\r' || utf8[tEnd - 1] == (byte)'\n')) {
                 if ((tEnd & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
                 tEnd--;
             }
             lineStart = (nl >= 0) ? (nl + 1) : len;
             if (tEnd <= tStart) continue;
-            bool encTimedOut, badEncoding;
-            byte[] utf8 = EncodeBounded(stdout, tStart, tEnd - tStart, deadlineQpc, out encTimedOut, out badEncoding);
-            if (encTimedOut) { res.TimedOut = true; return res; }
-            if (badEncoding) { res.MalformedJson = true; continue; }
             var stack = new List<JsonFrame>();
             bool lineDup = false;
             string lineEvent = null;
@@ -1174,8 +1199,8 @@ public static class MlvAgyParser {
             bool lineReasonInvalid = false;
             long? lineNumTurns = null, lineCacheRead = null, lineOutputTokens = null;
             bool lineMalformed = false;
-            int pos = 0;
-            int uLen = utf8.Length;
+            int pos = tStart;
+            int uLen = tEnd;
             bool wsTimedOut;
             pos = SkipJsonWs(utf8, pos, uLen, deadlineQpc, out wsTimedOut);
             if (wsTimedOut) { res.TimedOut = true; return res; }
@@ -4077,7 +4102,7 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
     if ($remParseMs -le 0) {
         $timedOut = $true; $exitCode = -1
     } else {
-        $agyParsed = [MlvAgyParser]::ParseStdoutBounded($stdout, $deadlineQpc)
+        $agyParsed = [MlvAgyParser]::ParseStdoutBytesBounded($drain.stdoutBytes, $deadlineQpc)
         if ($agyParsed.TimedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0) {
             $timedOut = $true; $exitCode = -1
         } else {
@@ -4222,9 +4247,9 @@ if ($cfg.engine -eq 'claude') {
                 elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
                 elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
                 elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
+                elseif ($agyMalformedJson) { $failure = 'agy-malformed-json' }
                 elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
                 elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
-                elseif ($agyMalformedJson) { $failure = 'agy-malformed-json' }
             }
         }
     }
