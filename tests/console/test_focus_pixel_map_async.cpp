@@ -946,10 +946,11 @@ TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
     const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString body = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
     // r3 (adversary b376621e A1): the bookkeeping holds fpmClipKey keys, so every spelling of a path finds its clip
-    const int startAt = body.indexOf(QStringLiteral("m_fpmRequestClipPath = fpmClipKey( m_loadedClipFileName );"));
+    // (r8, adversary a4af68d1 A5: the loaded clip's key taken at its open, R8TheLoadedClipKeyIsTakenAtOpenFromTheOpenFile)
+    const int startAt = body.indexOf(QStringLiteral("m_fpmRequestClipPath = m_loadedClipKey;"));
     ASSERT_TRUE(startAt > body.indexOf(QStringLiteral("m_pFpmManager->isDownloaded( targetMlv )")));
     ASSERT_TRUE(startAt < body.indexOf(QStringLiteral("m_pFpmManager->checkMapAvailabilityAsync( targetMlv );")));
-    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );"))));
+    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("m_fpmUndecidedClips.remove( m_loadedClipKey );"))));
     // r3 (adversary b376621e A3): the download failure settles in its own branch, after its message
     ASSERT_EQ(5, static_cast<int>(body.count(QStringLiteral("settleFpmRequest();"))));
     const QStringList settle = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::settleFpmRequest(")));
@@ -1044,7 +1045,7 @@ TEST(FpmDialogWiring, ARenamedOrReopenedUndecidedClipGetsItsCheckAgain)
     const QStringList resume = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided(")));
     const QStringList resumeExpected = {
         QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided( void )"), QStringLiteral("{"),
-        QStringLiteral("if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( fpmClipKey( m_loadedClipFileName ) ) ) focusPixelCheckAndInstallation();") };
+        QStringLiteral("if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( m_loadedClipKey ) ) focusPixelCheckAndInstallation();   // r8 (a4af68d1 A5)") };
     ASSERT_EQ(resumeExpected.join(QLatin1Char('\n')).toStdString(), resume.join(QLatin1Char('\n')).toStdString());
 
     const QString rename = fpmFunctionBody(source, QStringLiteral("void MainWindow::renameActiveClip("));
@@ -1682,6 +1683,77 @@ TEST(FpmDialogWiring, R7AClipFreeHoldsDispatchUntilTheNewClipsCheckOrTopLevelIdl
     const int stopped = finished.indexOf(QStringLiteral("m_timeoutTimer.stop();"));
     ASSERT_TRUE(stopped > 0);
     ASSERT_EQ(std::string("if( m_step == Step::DownloadingFile ) fpmMapStateChanged();   // r7: a map file was written or abandoned"), finished[stopped + 1].toStdString());
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r8 (adversary a4af68d1 A5): the loaded clip's key was recomputed from its path at
+// check time, so a path that names another file after the open (a symlink retargeted, a file replaced) keyed that other
+// file while the check used the open clip's metadata. The key is taken at open time from the file the opener holds
+// open: a path that names another file later does not change it. With no file held open (a DNG folder) it is the
+// path's key.
+TEST(FpmAsync, R8OpenClipKeyFollowsTheOpenFileNotThePath)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString pathA = dir.filePath(QStringLiteral("a.mlv"));
+    const QString pathB = dir.filePath(QStringLiteral("b.mlv"));
+    for (const QString &p : { pathA, pathB }) {
+        QFile f(p);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write(p.toUtf8());
+    }
+    const QString keyA = fpmClipKey(pathA);
+    const QString keyB = fpmClipKey(pathB);
+    ASSERT_TRUE(keyA.startsWith(QStringLiteral("file-id:")));
+    ASSERT_TRUE(keyB.startsWith(QStringLiteral("file-id:")));
+    ASSERT_TRUE(keyA != keyB);
+
+    FILE *openA = std::fopen(QFile::encodeName(pathA).constData(), "rb");
+    ASSERT_TRUE(openA != nullptr);
+    const QString atOpen = fpmOpenedClipKey(openA, pathA);
+    const QString pathNowNamesB = fpmOpenedClipKey(openA, pathB);   // the path names another file after the open
+    std::fclose(openA);
+    ASSERT_EQ(keyA.toStdString(), atOpen.toStdString());
+    ASSERT_EQ(keyA.toStdString(), pathNowNamesB.toStdString());
+
+#ifndef Q_OS_WIN
+    // The cited shape: a symlink opened, then retargeted to another clip before the check.
+    const QString link = dir.filePath(QStringLiteral("open.mlv"));
+    ASSERT_EQ(0, ::symlink(QFile::encodeName(pathA).constData(), QFile::encodeName(link).constData()));
+    FILE *openLink = std::fopen(QFile::encodeName(link).constData(), "rb");
+    ASSERT_TRUE(openLink != nullptr);
+    ASSERT_TRUE(QFile::remove(link));
+    ASSERT_EQ(0, ::symlink(QFile::encodeName(pathB).constData(), QFile::encodeName(link).constData()));
+    const QString retargeted = fpmOpenedClipKey(openLink, link);
+    std::fclose(openLink);
+    ASSERT_EQ(keyB.toStdString(), fpmClipKey(link).toStdString());
+    ASSERT_EQ(keyA.toStdString(), retargeted.toStdString());
+#endif
+
+    // No file held open (a DNG folder clip): the path's key.
+    ASSERT_EQ(keyB.toStdString(), fpmOpenedClipKey(nullptr, pathB).toStdString());
+    ASSERT_TRUE(fpmOpenedClipKey(nullptr, QString()).isEmpty());
+}
+
+// r8 (adversary a4af68d1 A5): both clip opens record the key of the file they hold open, right after the clip's name,
+// and the check, its retirement and the resume read that key; no site keys the loaded clip from its path again.
+TEST(FpmDialogWiring, R8TheLoadedClipKeyIsTakenAtOpenFromTheOpenFile)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString opened = QStringLiteral("m_loadedClipFileName = fileName;\n    markClipOpenSucceeded();\n"
+        "    m_loadedClipKey = fpmOpenedClipKey( m_pMlvObject->file ? m_pMlvObject->file[0] : nullptr, fileName );");
+    ASSERT_EQ(2, static_cast<int>(source.count(opened)));
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("m_loadedClipFileName = fileName;"))));
+    ASSERT_EQ(0, static_cast<int>(source.count(QStringLiteral("fpmClipKey( m_loadedClipFileName )"))));
+
+    const QString check = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
+    ASSERT_EQ(0, static_cast<int>(check.count(QStringLiteral("fpmClipKey("))));
+    ASSERT_EQ(2, static_cast<int>(check.count(QStringLiteral("m_fpmUndecidedClips.remove( m_loadedClipKey );"))));
+    ASSERT_EQ(1, static_cast<int>(check.count(QStringLiteral("m_fpmRequestClipPath = m_loadedClipKey;"))));
+    const QString resume = fpmFunctionBody(source, QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided("));
+    ASSERT_TRUE(resume.contains(QStringLiteral("m_fpmUndecidedClips.contains( m_loadedClipKey )")));
+
+    const QString header = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("QString m_loadedClipKey;")));
 }
 
 #include "test_focus_pixel_map_async.moc"

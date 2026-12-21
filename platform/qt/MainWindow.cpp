@@ -14284,6 +14284,7 @@ int MainWindow::openMlvForPreview(QString fileName)
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
+    m_loadedClipKey = fpmOpenedClipKey( m_pMlvObject->file ? m_pMlvObject->file[0] : nullptr, fileName );   // r8 (adversary a4af68d1 A5)
     // PLAYBACK-INFO-DF-DROPPED-COUNT-1: the Fast Open load replaces the clip without openMlv, so it restarts the run too.
     // r6 (adversary b99b193b A1): armed while Play stays on, so a clip that keeps playing keeps counting its own drops
     restartDropFrameRunCount( ui->actionPlay->isChecked() );
@@ -14754,6 +14755,7 @@ int MainWindow::openMlv( QString fileName )
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
     markClipOpenSucceeded();
+    m_loadedClipKey = fpmOpenedClipKey( m_pMlvObject->file ? m_pMlvObject->file[0] : nullptr, fileName );   // r8 (adversary a4af68d1 A5)
     return MLV_ERR_NONE;
 }
 
@@ -46519,7 +46521,7 @@ void MainWindow::focusPixelCheckAndInstallation()
 
     if( !m_pMlvObject || llrpDetectFocusDotFixMode( m_pMlvObject ) == 0 )
     {
-        if( m_pMlvObject ) m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );   // adversary cfa1c673 A4: no map needed
+        if( m_pMlvObject ) m_fpmUndecidedClips.remove( m_loadedClipKey );   // adversary cfa1c673 A4: no map needed (r8 A5: the key taken at the open)
         endFpmClipFreeGap();   // r7 (adversary c918ce8b A1): the new clip owes no decision
         return;
     }
@@ -46533,13 +46535,14 @@ void MainWindow::focusPixelCheckAndInstallation()
     const unsigned long long clipGeneration = m_clipOpenGeneration;
     if( m_pFpmManager->isDownloaded( targetMlv ) )
     {
-        m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );   // adversary cfa1c673 A4: its map is installed
+        m_fpmUndecidedClips.remove( m_loadedClipKey );   // adversary cfa1c673 A4: its map is installed
         endFpmClipFreeGap();   // r7: its map is installed
         return;
     }
     // adversary cfa1c673 A4: this request decides for the loaded clip until it settles or is retired (r3, adversary
-    // b376621e A1: kept as the clip's key, so every spelling of its path finds it)
-    m_fpmRequestClipPath = fpmClipKey( m_loadedClipFileName );
+    // b376621e A1: kept as the clip's key, so every spelling of its path finds it; r8, adversary a4af68d1 A5: the key
+    // of the file the open holds, taken at the open, never the path resolved again here)
+    m_fpmRequestClipPath = m_loadedClipKey;
 
     connect(m_pFpmManager, &FocusPixelMapManager::mapAvailabilityChecked, this, [this, targetMlv, requestSerial, clipGeneration](bool available, bool success) {
         // r6 (adversary ce7a9123 A4): a result for a clip that is being replaced decides nothing; the clip stays undecided
@@ -46829,7 +46832,7 @@ void MainWindow::fpmDecisionReleased( void )
 //again here, so Export and Export Current Frame wait for it as they do for any open decision
 void MainWindow::resumeFpmDecisionIfUndecided( void )
 {
-    if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( fpmClipKey( m_loadedClipFileName ) ) ) focusPixelCheckAndInstallation();
+    if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( m_loadedClipKey ) ) focusPixelCheckAndInstallation();   // r8 (a4af68d1 A5)
 }
 
 //PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary b376621e A4): a clip the export preparation queued whose decision was

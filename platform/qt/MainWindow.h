@@ -1103,6 +1103,9 @@ private:
     // r5 (Dot 29eac4d5 A1): the file the last successful open loaded; receiptOwnedByLoadedClip compares it with
     // the active row. A refused direct receipt write is logged once per clip-open generation.
     QString m_loadedClipFileName;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r8 (adversary a4af68d1 A5): that clip's focus pixel map key, taken at the open
+    // from the file the opener holds open (fpmOpenedClipKey), so a path that names another file later keys nothing else
+    QString m_loadedClipKey;
     // LOOK-FULLSCREEN-PARITY-1 r12: the receipt of the row that open loaded for (two rows can hold one path). Compared, never read.
     const ReceiptSettings *m_loadedClipReceipt = nullptr;
     // r12b: the key the look outcome is read under: the recorded row's receipt, or the running export job's clone. Compared, never read.

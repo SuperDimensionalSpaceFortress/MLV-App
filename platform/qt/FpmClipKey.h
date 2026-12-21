@@ -25,9 +25,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>        // r8: _get_osfhandle
 #else
 #include <sys/stat.h>
 #endif
+#include <cstdio>      // r8: the open clip's FILE
 
 // r7 fix iteration 1 (adversary a4af68d1 A1): the bytes the clip opener passes to the C runtime, as openMlv encodes them
 // (MainWindow.cpp: toUtf8 under Q_OS_UNIX, toLatin1 elsewhere)
@@ -51,6 +53,22 @@ inline QString fpmClipOpenedName( const QString &path )
 #endif
 }
 
+// r8: one spelling of a file identity, whether it is read through a path or through the handle the opener holds
+#ifdef Q_OS_WIN
+inline QString fpmClipFileIdOfHandle( HANDLE file )
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    if( !GetFileInformationByHandle( file, &info ) ) return QString();
+    return QStringLiteral( "file-id:%1:%2%3" ).arg( info.dwVolumeSerialNumber, 8, 16, QLatin1Char( '0' ) )
+        .arg( info.nFileIndexHigh, 8, 16, QLatin1Char( '0' ) ).arg( info.nFileIndexLow, 8, 16, QLatin1Char( '0' ) );
+}
+#else
+inline QString fpmClipFileIdOfStat( const struct stat &st )
+{
+    return QStringLiteral( "file-id:%1:%2" ).arg( static_cast<qulonglong>( st.st_dev ) ).arg( static_cast<qulonglong>( st.st_ino ) );
+}
+#endif
+
 // The identity of the existing file the clip opener opens for a path ("file-id:<volume or device>:<file index or
 // inode>"), or empty
 inline QString fpmClipFileId( const QString &path )
@@ -60,17 +78,30 @@ inline QString fpmClipFileId( const QString &path )
     HANDLE file = CreateFileW( native.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr );
     if( file == INVALID_HANDLE_VALUE ) return QString();
-    BY_HANDLE_FILE_INFORMATION info;
-    const BOOL ok = GetFileInformationByHandle( file, &info );
+    const QString id = fpmClipFileIdOfHandle( file );
     CloseHandle( file );
-    if( !ok ) return QString();
-    return QStringLiteral( "file-id:%1:%2%3" ).arg( info.dwVolumeSerialNumber, 8, 16, QLatin1Char( '0' ) )
-        .arg( info.nFileIndexHigh, 8, 16, QLatin1Char( '0' ) ).arg( info.nFileIndexLow, 8, 16, QLatin1Char( '0' ) );
+    return id;
 #else
     // r7: the opener's bytes, a relative path resolved against the working directory by the kernel as fopen resolves it
     struct stat st;
     if( ::stat( fpmClipOpenerBytes( path ).constData(), &st ) != 0 ) return QString();
-    return QStringLiteral( "file-id:%1:%2" ).arg( static_cast<qulonglong>( st.st_dev ) ).arg( static_cast<qulonglong>( st.st_ino ) );
+    return fpmClipFileIdOfStat( st );
+#endif
+}
+
+// r8 (adversary a4af68d1 A5): the identity of the file a clip opener holds open, read from its handle, so a path that
+// names another file after the open (a symlink retargeted, a file replaced) cannot change it; empty without a file
+inline QString fpmClipFileIdOfOpenFile( FILE *opened )
+{
+    if( !opened ) return QString();
+#ifdef Q_OS_WIN
+    const intptr_t handle = _get_osfhandle( _fileno( opened ) );
+    if( handle == -1 ) return QString();
+    return fpmClipFileIdOfHandle( reinterpret_cast<HANDLE>( handle ) );
+#else
+    struct stat st;
+    if( ::fstat( fileno( opened ), &st ) != 0 ) return QString();
+    return fpmClipFileIdOfStat( st );
 #endif
 }
 
@@ -85,6 +116,14 @@ inline QString fpmClipKey( const QString &path )
     key = key.toCaseFolded();
 #endif
     return key;
+}
+
+// r8 (adversary a4af68d1 A5): the loaded clip's key, taken when the clip opens: the identity of the file the opener
+// holds open (an MLV's first chunk, an MCRAW file), else the path's key (a DNG folder holds no file open)
+inline QString fpmOpenedClipKey( FILE *opened, const QString &path )
+{
+    const QString id = fpmClipFileIdOfOpenFile( opened );
+    return id.isEmpty() ? fpmClipKey( path ) : id;
 }
 
 #endif // FPMCLIPKEY_H
