@@ -2431,24 +2431,30 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     bool allRefused = true;
     for( int holdMs = 0; holdMs <= 350; holdMs += 50 )
     {
-        std::atomic<bool> holding{ false };
-        fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
-        std::thread worker([&]() {
-            const FpmMapStateLock hold;   /* not held across processes (the other holder), but this process's hold is taken */
-            holding = true;
-            QThread::msleep(static_cast<unsigned long>(holdMs));
-        });
-        while( !holding.load() ) QThread::msleep(1);
-        QElapsedTimer waited;
-        waited.start();
-        bool held = true;
+        /* each point is the fastest of three trials: a one-off host stall (seen once, 200 ms and more, with two Codex
+         * passes and a suite batch on the host) lands in one trial, while a fresh second wait (the defect) is in all */
+        qint64 took = std::numeric_limits<qint64>::max();
+        for( int trial = 0; trial < 3; ++trial )
         {
-            const FpmMapStateLock look(waitMs);
-            held = look.held();
+            std::atomic<bool> holding{ false };
+            fpmMapStateLockTimeoutMs() = 0;   /* the worker's own hold does not wait for the other holder */
+            std::thread worker([&]() {
+                const FpmMapStateLock hold;   /* not held across processes (the other holder), but this process's hold is taken */
+                holding = true;
+                QThread::msleep(static_cast<unsigned long>(holdMs));
+            });
+            while( !holding.load() ) QThread::msleep(1);
+            QElapsedTimer waited;
+            waited.start();
+            bool held = true;
+            {
+                const FpmMapStateLock look(waitMs);
+                held = look.held();
+            }
+            took = qMin(took, waited.elapsed());
+            worker.join();
+            if( held ) allRefused = false;
         }
-        const qint64 took = waited.elapsed();
-        worker.join();
-        if( held ) allRefused = false;
         worst = qMax(worst, took);
         ++points;
     }
