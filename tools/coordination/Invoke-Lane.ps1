@@ -953,7 +953,6 @@ public static class MlvLedgerIo {
                     lock (handleLock) {
                         if (workerHandle != IntPtr.Zero) { CancelSynchronousIo(workerHandle); }
                     }
-                    task.Wait(200);
                     ioCompleted = task.IsCompleted;
                     throw new TimeoutException("dispatch-ledger-budget-exhausted");
                 }
