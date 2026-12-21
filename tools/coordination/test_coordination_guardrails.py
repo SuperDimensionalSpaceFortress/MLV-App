@@ -1,3 +1,4 @@
+import base64
 import glob
 import hashlib
 import os
@@ -2783,12 +2784,16 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
     held.write_bytes(b"\xef\xbb\xbf" + answer.encode("utf-8"))
     free = tmp_path / "free.last.txt"
     free.write_bytes(answer.encode("utf-8"))
+    # r2 (adversary 8a6cf4ad A3): each path goes straight into its own f-string literal; no marker is substituted into a built command, so a
+    # path that itself contains a marker-like text (C:\Temp\$held_path) is never rewritten.
     cmd = (
         f". '{_psq(REFUSAL_HELPER)}'; "
         f"$w = [IO.File]::Open('{_psq(held)}', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); "
-        "try { $held = Read-LaneAnswerFileText -Path $held_path } finally { $w.Dispose() }; "
-        "[ordered]@{ held = $held; free = (Read-LaneAnswerFileText -Path $free_path); missing = (Read-LaneAnswerFileText -Path $missing_path) } | ConvertTo-Json -Compress"
-    ).replace("$held_path", f"'{_psq(held)}'").replace("$free_path", f"'{_psq(free)}'").replace("$missing_path", f"'{_psq(tmp_path / 'absent.txt')}'")
+        f"try {{ $held = Read-LaneAnswerFileText -Path '{_psq(held)}' }} finally {{ $w.Dispose() }}; "
+        f"$free = Read-LaneAnswerFileText -Path '{_psq(free)}'; "
+        f"$missing = Read-LaneAnswerFileText -Path '{_psq(tmp_path / 'absent.txt')}'; "
+        "[ordered]@{ held = $held; free = $free; missing = $missing } | ConvertTo-Json -Compress"
+    )
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     r = json.loads(out.stdout.strip().splitlines()[-1])
@@ -2797,42 +2802,129 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
     assert r["missing"] == ""
 
 
-def test_sync_lane_answer_file_to_text_makes_the_output_file_hold_the_bytes_the_receipt_hashes(tmp_path):
-    """KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1, introduced major). The receipt's outputSha256 / outputBytes describe the
-    SELECTED answer text, which Read-LaneAnswerFileText decodes (one BOM dropped, invalid UTF-8 replaced). The output file must hold exactly
-    those bytes: BOM file -> rewritten; invalid bytes whose replacement has the SAME LENGTH (a truncated 4-byte sequence, 3 bytes -> one U+FFFD) -> rewritten (a length
-    compare would miss it); a file that already matches is left alone; a missing file stays missing."""
-    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
-    bom = tmp_path / "bom.last.txt"
-    bom.write_bytes(b"\xef\xbb\xbf" + answer.encode("utf-8"))
-    bad = tmp_path / "bad.last.txt"
-    bad.write_bytes(b"\xf0\x9f\x98")  # a truncated 4-byte sequence: 3 bytes in, one U+FFFD (3 bytes) out
-    same = tmp_path / "same.last.txt"
-    same.write_bytes(answer.encode("utf-8"))
-    cmd = (
-        f". '{_psq(REFUSAL_HELPER)}'; "
-        f"$a = Read-LaneAnswerFileText -Path '{_psq(bom)}'; $ra = Sync-LaneAnswerFileToText -Path '{_psq(bom)}' -Text $a; "
-        f"$b = Read-LaneAnswerFileText -Path '{_psq(bad)}'; $rb = Sync-LaneAnswerFileToText -Path '{_psq(bad)}' -Text $b; "
-        f"$s = Read-LaneAnswerFileText -Path '{_psq(same)}'; $rs = Sync-LaneAnswerFileToText -Path '{_psq(same)}' -Text $s; "
-        f"$rm = Sync-LaneAnswerFileToText -Path '{_psq(tmp_path / 'absent.txt')}' -Text 'x'; "
-        "[ordered]@{ bom = $ra; bad = $rb; same = $rs; missing = $rm } | ConvertTo-Json -Compress"
-    )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
-    assert out.returncode == 0, out.stderr
-    r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r == {"bom": True, "bad": True, "same": False, "missing": False}, r
-    assert bom.read_bytes() == answer.encode("utf-8"), "the BOM must be gone: the file now holds the bytes the receipt hashes"
-    assert bad.read_bytes() == "�".encode("utf-8"), "the same-length invalid-byte replacement must be rewritten"
-    assert same.read_bytes() == answer.encode("utf-8")
-    assert not (tmp_path / "absent.txt").exists()
-
-
-def test_invoke_lane_syncs_the_codex_output_file_to_the_selected_answer_before_the_receipt_hashes_it():
-    # adversary r1 pass 2 A1: the sync follows every other write of the output file and precedes the receipt hash.
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2, both introduced majors of the r1 pass-2 fix). r1 made the receipt's
+# outputSha256 / outputBytes match the key file by REWRITING the file to the decoded text after harvest (Sync-LaneAnswerFileToText). That write
+# (A1) failed with a sharing violation on a key file another handle still held open for writing, so a substantive answer ended the lane failed,
+# and (A2) turned EF BB BF EF BB BF + a glued APPROVE, which the receipt reader refuses (one BOM dropped, U+FEFF left: fence-indent), into a file
+# with ONE BOM that the publisher re-reads as APPROVE. r2: the harvested key file is never rewritten; the receipt describes the file's RAW bytes.
+# These rows drive the REAL code of Invoke-Lane.ps1, extracted from the file: the K4-ANSWER block, the codex branch of the answer selection
+# (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment) and the receipt's own outputSha256 / outputBytes lines.
+def _codex_harvest_files(tmp_path, files, held=(), stdout=""):
+    """Per file: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
+    (rule R0 text + its verdict) and the file's bytes before/after. `held` names files another handle holds open (FileAccess.Write,
+    FileShare.ReadWrite) for the whole harvest."""
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    needle = "$null = Sync-LaneAnswerFileToText -Path $lastPath -Text $final"
-    assert body.count(needle) == 1
-    assert body.index("Write-Utf8NoBom $lastPath $codexAnswerEvidence") < body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
+    k4 = _sentinel_block(body, "K4-ANSWER")
+    m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
+    assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
+    branch = m.group(1)
+    sha_rhs = re.search(r"^\s*outputSha256\s*=\s*(.+)$", body, re.M).group(1)
+    bytes_rhs = re.search(r"^\s*outputBytes\s*=\s*(.+)$", body, re.M).group(1)
+    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
+    d = tmp_path / "harvest-files"
+    d.mkdir()
+    for k, b in files.items():
+        (d / (k + ".last.txt")).write_bytes(b)
+    (tmp_path / "h-k4.ps1").write_text(k4, encoding="utf-8")
+    (tmp_path / "h-branch.ps1").write_text(branch + "\n", encoding="utf-8")
+    (tmp_path / "h-stdout.txt").write_bytes(stdout.encode("utf-8"))
+    held_list = ",".join("'" + _psq(k) + "'" for k in held) or "''"
+    script = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        + helpers + "\n"
+        f"$heldNames = @({held_list})\n"
+        f"$stdoutText = [IO.File]::ReadAllText('{_psq(tmp_path / 'h-stdout.txt')}', [Text.UTF8Encoding]::new($false))\n"
+        "function Get-V([AllowEmptyString()][AllowNull()][string]$A) { $o = Get-LaneFinalJsonObject -Answer $A; if ($null -eq $o -or -not $o.ContainsKey('verdict')) { return $null }; return [string]$o['verdict'] }\n"
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
+        "    $name = $f.Name.Replace('.last.txt', '')\n"
+        "    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = $f.FullName; $stdout = $stdoutText; $stderrText = ''; $Prompt = ('x' * 600); $timedOut = $false\n"
+        "    $codexAnswerEvidence = ''; $lastMessage = $null; $lastMessageBytes = $null; $outputFileBytes = $null; $final = ''\n"
+        "    $sha = $null; $n = $null; $err = $null\n"
+        "    $hold = if ($heldNames -contains $name) { [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } else { $null }\n"
+        "    try {\n"
+        f"        . '{_psq(tmp_path / 'h-k4.ps1')}'\n"
+        f"        . '{_psq(tmp_path / 'h-branch.ps1')}'\n"
+        f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
+        f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
+        "    } catch { $err = $_.Exception.Message } finally { if ($null -ne $hold) { $hold.Dispose() } }\n"
+        "    $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))\n"
+        "    $pub = Read-LaneAnswerFileText -Path $f.FullName\n"
+        "    $fileAnswer = Test-LaneAnswerHasSubstance -Answer ([string]$lastMessage)\n"
+        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; fileAnswer = $fileAnswer; receiptVerdict = (Get-V $final); pubText = $pub; pubVerdict = (Get-V $pub); before = $before; after = $after }\n"
+        "    [Console]::Out.WriteLine($name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
+        "}\n"
+    )
+    (tmp_path / "harvest.ps1").write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "harvest.ps1")], capture_output=True)
+    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
+    got = {}
+    for ln in out.stdout.decode("ascii").splitlines():
+        if "\t" in ln:
+            k, v = ln.split("\t", 1)
+            r = json.loads(v)
+            r["before"], r["after"] = base64.b64decode(r["before"]), base64.b64decode(r["after"])
+            got[k] = r
+    assert set(got) == set(files), sorted(set(files) - set(got))
+    return got
+
+
+def test_codex_harvest_never_fails_on_a_bom_key_file_another_writer_still_holds_open(tmp_path):
+    # adversary 8a6cf4ad A1 (introduced major), its literal input: a BOM-led substantive key file, another handle holding FileAccess.Write with
+    # FileShare.ReadWrite through the whole harvest, codex exit 0, empty stdout/stderr. r1 rewrote the file there and threw a sharing violation.
+    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
+    raw = b"\xef\xbb\xbf" + answer.encode("utf-8")
+    got = _codex_harvest_files(tmp_path, {"held": raw, "free": raw}, held=("held",))
+    for k in ("held", "free"):
+        r = got[k]
+        assert r["err"] is None, (k, r["err"])
+        assert r["after"] == raw, "the harvested key file is never rewritten"
+        assert r["sha"] == hashlib.sha256(raw).hexdigest().upper() and r["n"] == len(raw), "the receipt describes the file's raw bytes"
+        assert r["receiptVerdict"] == r["pubVerdict"] == "APPROVE"
+
+
+def test_codex_receipt_and_publisher_read_the_same_key_file_the_same_way(tmp_path):
+    # adversary 8a6cf4ad A2 (introduced major), its literal input: EF BB BF EF BB BF + a glued-fence APPROVE. Both readers drop ONE BOM, keep
+    # U+FEFF and refuse (fence-indent); r1's rewrite left ONE BOM that the publisher then read as APPROVE. Property row beside it
+    # (FIX-ROUND-CLASS-SWEEP-1 item 4): generated key files against an exact oracle (hashlib over the bytes on disk after harvest, rule R0 decode).
+    import random
+    sha = "8a6cf4ad03afdc842043fd13a715880df14d93c2"
+    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
+    prose = "x" * 130 + "\n\n"
+    files = {
+        "a2-double-bom-glued": b"\xef\xbb\xbf\xef\xbb\xbf" + ("```json\n" + a + "```").encode("utf-8"),
+        "a2-double-bom-prose-glued": b"\xef\xbb\xbf\xef\xbb\xbf" + (prose + "```json\n" + a + "```").encode("utf-8"),
+        "bom-own-line": b"\xef\xbb\xbf" + (prose + "```json\n" + a + "\n```\n").encode("utf-8"),
+        "bad-utf8": (prose + "```json\n" + a + "\n```\n").encode("utf-8") + b"\xf0\x9f\x98",
+        "plain-glued": (prose + "```json\n" + a + "```").encode("utf-8"),
+    }
+    rnd = random.Random(20261221)
+    for i in range(120):
+        tail = bytes(rnd.choice([rnd.randint(0, 255), 0x0D, 0x0A, 0xEF, 0xBB, 0xBF, 0x80, 0xC0, 0x60, 0x7B, 0x7D]) for _ in range(rnd.randint(0, 24)))
+        core = (prose + "```json\n" + a + rnd.choice(["```", "\n```\n", "", "}```"])).encode("utf-8") if rnd.random() < 0.6 else b""
+        lead = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"])
+        files["rnd-%03d" % i] = lead + core + tail
+    got = _codex_harvest_files(tmp_path, files)
+    a2 = got["a2-double-bom-glued"]
+    assert a2["err"] is None
+    assert a2["receiptVerdict"] is None and a2["pubVerdict"] is None, a2
+    assert a2["after"] == files["a2-double-bom-glued"]
+    assert a2["sha"] == hashlib.sha256(files["a2-double-bom-glued"]).hexdigest().upper()
+    assert got["bom-own-line"]["receiptVerdict"] == "APPROVE" and got["plain-glued"]["receiptVerdict"] == "APPROVE"
+    bad = []
+    for k, r in got.items():
+        ok = (r["err"] is None
+              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+              and r["pubText"] == _r0_oracle(r["after"])
+              and r["receiptVerdict"] == r["pubVerdict"])
+        # a key file whose own text was the selected answer is never rewritten (an answer-less file is replaced by the fallback, as before)
+        if r["fileAnswer"]:
+            ok = ok and r["after"] == r["before"]
+        if not ok:
+            bad.append(k)
+    assert not bad, [(k, got[k]) for k in bad[:4]]
 
 
 # KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
@@ -3624,9 +3716,11 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     # adversary r4 pass 2 A4: with a ZWSP-only last-message file the selected answer is empty, $final falls back to
     # stderr and outputSha256 hashes the narration while outputPath still holds the ZWSP. The file must be rewritten.
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    needle = "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }"
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
+    needle = ("if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) "
+              "{ Write-Utf8NoBom $lastPath $final; $lastPathRewritten = $true }")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
-    assert body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
+    assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
 
 def test_r5_adv_a1_contract_strings_compare_ordinally_so_an_ignorable_character_never_matches(tmp_path):
@@ -3745,7 +3839,8 @@ def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last
     needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
               "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        Write-Utf8NoBom $lastPath $codexAnswerEvidence")
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
-    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = Get-Sha256 $final")
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the receipt line is Get-LaneOutputDigest's (raw key-file bytes when unrewritten, else the text's)
+    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
 
 def test_invoke_lane_assigns_the_codex_answer_evidence_exactly_once():

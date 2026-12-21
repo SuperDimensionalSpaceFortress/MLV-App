@@ -237,28 +237,37 @@ function Read-LaneAnswerFileBytes {
     return , $bytes
 }
 
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1): the lane receipt's outputSha256 / outputBytes describe the SELECTED answer text, and
-# the receipt's outputPath file must hold exactly those bytes (K4 r2 A4, r4 A4). Read-LaneAnswerFileText drops a leading BOM and replaces invalid
-# UTF-8, so a key file that held either would keep its raw bytes while the receipt hashed the decoded text, and the publisher would report the
-# unchanged file as changed after the receipt. Rewrites the file as UTF-8 without BOM ONLY when its bytes differ from the text's; true = rewritten.
-# A missing file stays missing.
-function Sync-LaneAnswerFileToText {
-    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
-    if (-not [IO.File]::Exists($Path)) { return $false }
-    $want = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
-    $have = Read-LaneAnswerFileBytes -Path $Path
-    if ([Convert]::ToBase64String($have) -ceq [Convert]::ToBase64String($want)) { return $false }
-    [IO.File]::WriteAllBytes($Path, $want)
-    return $true
-}
-
+# -RawBytes (KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2): a [ref] that receives the exact bytes the text was decoded from ($null for a missing path), so
+# the K4-ANSWER block reads the key file ONCE and the receipt can describe those bytes without a second read or a rewrite.
 function Read-LaneAnswerFileText {
-    param([Parameter(Mandatory)][string]$Path)
-    if (-not [IO.File]::Exists($Path)) { return '' }
+    param([Parameter(Mandatory)][string]$Path, [ref]$RawBytes)
+    $wantBytes = $PSBoundParameters.ContainsKey('RawBytes')
+    if (-not [IO.File]::Exists($Path)) {
+        if ($wantBytes) { $RawBytes.Value = $null }
+        return ''
+    }
     $bytes = Read-LaneAnswerFileBytes -Path $Path
+    if ($wantBytes) { $RawBytes.Value = $bytes }
     $skip = 0
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $skip = 3 }
     return [Text.UTF8Encoding]::new($false, $false).GetString($bytes, $skip, $bytes.Length - $skip)
+}
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2; closes r1 pass-2 A1 and pass-1 advisory A4): the receipt's outputSha256 /
+# outputBytes describe the receipt's outputPath FILE. When the selected codex answer is the key file's own text and the runner did not rewrite
+# that file, they are the file's RAW bytes as harvested (-FileBytes; a BOM or invalid UTF-8 included); otherwise the runner wrote the file from
+# -Text, and they are UTF-8 (no BOM) of -Text, exactly as Get-Sha256 / UTF8.GetByteCount computed them before. The harvested key file is NEVER
+# rewritten to match the decoded text: r1's rewrite threw on a file another handle held open for writing (A1) and turned EF BB BF EF BB BF +
+# a glued APPROVE, which the receipt reader refuses, into a one-BOM file the publisher then read as APPROVE (A2).
+# Returns [pscustomobject]@{ sha256 = <64 upper-case hex>; bytes = <count> }.
+function Get-LaneOutputDigest {
+    param([AllowEmptyString()][AllowNull()][string]$Text = '', [AllowNull()][AllowEmptyCollection()][byte[]]$FileBytes = $null)
+    # plain assignments, never `$bytes = if (...)`: a pipeline would unroll the array (and drop an empty one to $null)
+    [byte[]]$bytes = [Text.Encoding]::UTF8.GetBytes([string]$Text)
+    if ($null -ne $FileBytes) { $bytes = $FileBytes }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hex = [BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '' } finally { $sha.Dispose() }
+    return [pscustomobject]@{ sha256 = $hex; bytes = $bytes.Length }
 }
 
 # KERNEL-K4-CODEX-SILENT-EXIT0-COMPLETED-1 r2 (sol r1 B1). The codex answer must have substance, not only

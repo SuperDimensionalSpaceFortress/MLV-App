@@ -2328,6 +2328,8 @@ $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 $exitCode   = -999
 $timedOut   = $false
 $final      = ''
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: set by harvest when the receipt describes the codex key file's raw bytes; a run that throws first keeps $null.
+$outputFileBytes = $null
 $failure    = $null
 # Initialized here, before the try, so the finally never resolves a parent-scope $scratchDir
 # (dynamic scoping) and removes a path this run did not create.
@@ -3214,7 +3216,9 @@ Write-Utf8NoBom $errPath $stderrText
 if ($cfg.engine -eq 'codex') {
     # KEY-PUBLISH-GLUED-FENCE-1 r5 rule R0: the key file is read as BYTES (one UTF-8 BOM dropped, UTF-8 with replacement, no newline translation),
     # the same read hub-tools publish_review_leg.py read_key_answer does; Get-Content -Raw honoured UTF-16/32 BOMs the publisher never did.
-    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Read-LaneAnswerFileText -Path $lastPath } else { '' }
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the same single read also keeps the raw bytes, which the receipt's outputSha256 / outputBytes describe.
+    $lastMessageBytes = $null
+    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Read-LaneAnswerFileText -Path $lastPath -RawBytes ([ref]$lastMessageBytes) } else { '' }
     $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
@@ -3315,16 +3319,18 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }
+    $lastPathRewritten = $false
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final; $lastPathRewritten = $true }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         Write-Utf8NoBom $lastPath $codexAnswerEvidence
+        $lastPathRewritten = $true
     }
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1): the answer was read through Read-LaneAnswerFileText (one BOM dropped, invalid
-    # UTF-8 replaced), so a file that held a BOM would keep its 3 bytes while outputSha256 / outputBytes below describe the decoded text. The
-    # receipt's output file holds exactly the bytes those fields describe; a file that already does is not touched.
-    $null = Sync-LaneAnswerFileToText -Path $lastPath -Text $final
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
+    # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
+    # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
+    if (-not $lastPathRewritten -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
     # is the card's stated minimum: a clean exit (never timed out, exit 0) that produced real
@@ -3829,8 +3835,8 @@ $receipt = [ordered]@{
     exitCode     = $exitCode
     promptSha256 = Get-Sha256 $Prompt
     promptBytes  = [System.Text.Encoding]::UTF8.GetByteCount($Prompt)
-    outputSha256 = Get-Sha256 $final
-    outputBytes  = [System.Text.Encoding]::UTF8.GetByteCount($final)
+    outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256
+    outputBytes  = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).bytes
     promptPath   = $promptPath
     outputPath   = $lastPath
     stdoutPath   = $outPath
