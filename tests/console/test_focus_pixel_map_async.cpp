@@ -430,6 +430,93 @@ TEST(FpmAsync, R13ALinkThatNamesAnotherMapIsNotRequested)
     }
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A1): a camera's whole set whose catalog holds an entry that
+ * cannot be installed from its link (80000331_1920x1080.fpm linking to 80000331_1280x720.fpm, the current clip's own map)
+ * is not a success, even when another entry of the set (80000331_1808x1007.fpm) is installed: success tells the caller
+ * the set is in place, and the skipped entry is not. The installable entry is still installed and the other map is never
+ * written. Control: the same set with both links naming their own maps installs both and succeeds. */
+TEST(FpmAsync, R14AWholeSetWithAnEntryItCannotInstallIsNotASuccess)
+{
+    for (const bool skipped : { true, false }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        mlvObject_t mlv = makeFakeMlv(0x80000331u, 1920, 1080);
+        const QString firstLink = skipped ? QStringLiteral("https://example.invalid/80000331_1280x720.fpm")
+                                          : QStringLiteral("https://example.invalid/80000331_1920x1080.fpm");
+        const QByteArray catalog = QString(
+            R"([{"name":"80000331_1920x1080.fpm","sha":"0000","download_url":"%1"},)"
+            R"({"name":"80000331_1808x1007.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1808x1007.fpm"}])")
+            .arg(firstLink).toUtf8();
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        bool dlDone = false;
+        bool dlOk = !skipped;
+        QObject::connect(&fpm, &FocusPixelMapManager::downloadFinished, &fpm, [&](bool success) {
+            dlDone = true;
+            dlOk = success;
+        });
+        fpm.downloadAllMapsAsync(&mlv);
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies[0]->finishNow(true, catalog);
+        for (int i = 1; i < nam.replies.size() && i < 8; ++i) nam.replies[i]->finishNow(true, QByteArray("104 100\n"));
+        const int requested = nam.replies.size();
+        ASSERT_TRUE(dlDone);
+        ASSERT_EQ(skipped ? 2 : 3, requested);
+        ASSERT_TRUE(QFile::exists(dir.filePath(QStringLiteral("80000331_1808x1007.fpm"))));
+        ASSERT_FALSE(QFile::exists(dir.filePath(QStringLiteral("80000331_1280x720.fpm"))));
+        if (skipped) {
+            ASSERT_FALSE(dlOk);
+            ASSERT_FALSE(QFile::exists(dir.filePath(QStringLiteral("80000331_1920x1080.fpm"))));
+        } else {
+            ASSERT_TRUE(dlOk);
+            ASSERT_TRUE(QFile::exists(dir.filePath(QStringLiteral("80000331_1920x1080.fpm"))));
+        }
+    }
+}
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A2, sibling FocusPixelMapManager.cpp installedMapOutdated): an
+ * installed map that opens but whose read fails (the seam empties it and marks the read failed) is not compared as an empty
+ * map, which would differ from every catalog blob id and count as outdated: it is not outdated, as a map that cannot be
+ * opened is not. Control: the same map read normally, with a different catalog blob id, is outdated (count 1). */
+static void r14FailMapReads(const QString &path, QByteArray *bytes, bool *ok)
+{
+    if( QFileInfo(path).fileName() != QStringLiteral("80000331_1920x1080.fpm") ) return;
+    bytes->clear();
+    *ok = false;
+}
+
+TEST(FpmAsync, R14AMapWhoseReadFailsIsNotOutdated)
+{
+    for (const bool failRead : { true, false }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        {
+            QFile f(dir.filePath(QStringLiteral("80000331_1920x1080.fpm")));
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("old-map\n");
+        }
+        const QByteArray catalog = QString(
+            R"([{"name":"80000331_1920x1080.fpm","sha":"%1","download_url":"https://example.invalid/80000331_1920x1080.fpm"}])")
+            .arg(QString::fromLatin1(gitBlobSha1(QByteArray("new-map\n")))).toUtf8();
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        int updateCount = -1;
+        bool checkOk = false;
+        QObject::connect(&fpm, &FocusPixelMapManager::updateCheckFinished, &fpm, [&](int count, bool success) {
+            updateCount = count;
+            checkOk = success;
+        });
+        fpm.checkUpdatesAsync();
+        if (failRead) fpmFileReadForTest() = &r14FailMapReads;
+        nam.replies[0]->finishNow(true, catalog);
+        fpmFileReadForTest() = nullptr;
+        ASSERT_TRUE(checkOk);
+        ASSERT_EQ(updateCount, failRead ? 0 : 1);
+    }
+}
+
 TEST(FpmAsync, TimeoutAndCancelSuppressLateCallbacks)
 {
     QTemporaryDir dir;

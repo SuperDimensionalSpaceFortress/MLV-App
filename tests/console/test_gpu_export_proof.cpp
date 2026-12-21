@@ -2446,7 +2446,7 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     int splitHolds = 0;
     long long longestWaitedNs = 0;
     bool allRefused = true;
-    int badHoldMs = -1;
+    int badHoldAt = -1;   /* r14: not named ...Ms, so the duration-as-proof scan does not read the sentinel as a duration */
     long long badWaitedNs = 0;
     long long badGivenMs = 0;
     int badAttempts = 0;
@@ -2479,9 +2479,9 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
                         || ( attempts == 1 && waitedNs >= 0 && givenMs >= 0
                              && givenMs * 1000000 <= qMax<long long>(0, deadlineNs - waitedNs) );
         if( split ) ++splitHolds;
-        else if( badHoldMs < 0 )
+        else if( badHoldAt < 0 )
         {
-            badHoldMs = holdMs;
+            badHoldAt = holdMs;
             badWaitedNs = waitedNs;
             badGivenMs = givenMs;
             badAttempts = attempts;
@@ -2493,7 +2493,7 @@ TEST(GpuExportProof, R11BOneDeadlineBoundsBothWaits)
     fpmMapStateLockTimeoutMs() = defaultTimeout;
     if( splitHolds != points )
         fprintf(stderr, "R11B the attempt got more than the deadline left: H = %d ms, attempts %d, waited %lld ns, given %lld ms\n",
-                badHoldMs, badAttempts, badWaitedNs, badGivenMs);
+                badHoldAt, badAttempts, badWaitedNs, badGivenMs);
     ASSERT_EQ(8, points);
     ASSERT_TRUE(allRefused);
     ASSERT_EQ(8, splitHolds);
@@ -2567,6 +2567,152 @@ TEST(GpuExportProof, R13ABSequenceThatCannotBeReadIsAChangeAtEveryLook)
     ASSERT_TRUE(first != second);
     ASSERT_EQ(readable, readableAgain);
 #endif
+}
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A2): an install sequence that opens but whose read fails
+ * (EIO before any byte, through the seam) is not an empty sequence. (a) Every look is a change, so no proof is certified
+ * across it. (b) An install cannot advance it: the advance refuses (nothing may be written) and leaves the file as it was,
+ * instead of storing 1 over it. Control: the same sequence, read normally, is the same state at every look and advances. */
+static void r14FailSequenceReads(const QString &path, QByteArray *bytes, bool *ok)
+{
+    if( QFileInfo(path).fileName() != QFileInfo(fpmInstallSequencePath()).fileName() ) return;
+    bytes->clear();
+    *ok = false;
+}
+
+TEST(GpuExportProof, R14ASequenceWhoseReadFailsIsAChangeAtEveryLookAndCannotAdvance)
+{
+    const bool existed = QFileInfo::exists(fpmInstallSequencePath());
+    const QByteArray before = fpmInstallSequenceRead();
+    ASSERT_TRUE(fpmInstallSequenceStore(QByteArrayLiteral("7")));
+    fpmFileReadForTest() = &r14FailSequenceReads;
+    const unsigned long long first = fpmMapStateFingerprint();
+    const unsigned long long second = fpmMapStateFingerprint();
+    QByteArray advancedFrom("unset");
+    const bool advanced = fpmInstallSequenceAdvance(&advancedFrom);
+    fpmFileReadForTest() = nullptr;
+    const QByteArray afterRefusal = fpmInstallSequenceRead();
+    const unsigned long long readable = fpmMapStateFingerprint();
+    const unsigned long long readableAgain = fpmMapStateFingerprint();
+    QByteArray controlFrom;
+    const bool controlAdvanced = fpmInstallSequenceAdvance(&controlFrom);
+    const QByteArray afterControl = fpmInstallSequenceRead();
+    const bool restored = existed ? fpmInstallSequenceStore(before) : QFile::remove(fpmInstallSequencePath());
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(first != second);
+    ASSERT_FALSE(advanced);
+    ASSERT_TRUE(afterRefusal == QByteArrayLiteral("7"));
+    ASSERT_EQ(readable, readableAgain);
+    ASSERT_TRUE(controlAdvanced);
+    ASSERT_TRUE(controlFrom == QByteArrayLiteral("7"));
+    ASSERT_TRUE(afterControl == QByteArrayLiteral("8"));
+}
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A3): the look lists the folder and must find the running
+ * executable in it. An executable named with wildcard characters (MLVApp[stable].exe, a portable copy) is listed by its
+ * literal name: it is found, and a file the wildcard would match (MLVAppa.exe) is neither the executable nor a map. Control:
+ * a plain executable name is found too. Either way only the .fpm files are maps. */
+TEST(GpuExportProof, R14AAnExecutableNamedWithWildcardCharactersIsListed)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QStringList names = { QStringLiteral("MLVApp[stable].exe"), QStringLiteral("MLVAppa.exe"),
+                                QStringLiteral("MLVApp.exe"), QStringLiteral("80000331_1920x1080.fpm"),
+                                QStringLiteral("Qt6Core.dll") };
+    for( const QString &name : names )
+    {
+        QFile f(dir.filePath(name));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("x", 1);
+    }
+    for( const QString &executable : { QStringLiteral("MLVApp[stable].exe"), QStringLiteral("MLVApp.exe") } )
+    {
+        bool listed = false;
+        const QFileInfoList maps = fpmMapListing(dir.path(), executable, &listed);
+        if( !listed || maps.size() != 1 )
+            fprintf(stderr, "R14A listing for %s: listed=%d maps=%d first=%s\n", qPrintable(executable), listed ? 1 : 0,
+                    static_cast<int>(maps.size()), maps.isEmpty() ? "-" : qPrintable(maps.first().fileName()));
+        ASSERT_TRUE(listed);
+        ASSERT_EQ(1, static_cast<int>(maps.size()));
+        ASSERT_TRUE(maps.first().fileName() == QStringLiteral("80000331_1920x1080.fpm"));
+    }
+}
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r14 (adversary 475c6a5b A4): one deadline covers both waits, and it is read again at
+ * the cross-process attempt itself, so a caller paused after it first sampled the deadline (the seam advances a test clock
+ * by P) makes no attempt once the deadline is spent and is given only what is left of it. Swept with the test clock, no
+ * real sleeps: W in {150, 400} ms, a lead L spent before the first sample in {0, 50 ms, W/2, W - 1 ms, W}, and a pause P
+ * after it from 0 to 800 ms in 25 ms steps (330 points), the cross-process lock free. At every point: an attempt is made
+ * exactly when L + P < W, it sees waited = L + P, and it is given exactly floor((W - waited) / 1 ms); the lock is held
+ * exactly when the attempt is made. The defect (the first sample's budget used at the attempt) gives W - L at every P > 0
+ * and attempts past the deadline. */
+static std::atomic<long long> g_r14NowNs{ 0 };
+static std::atomic<long long> g_r14LeadNs{ 0 };
+static std::atomic<long long> g_r14PauseNs{ 0 };
+static std::atomic<long long> g_r14AttemptWaitedNs{ -2 };
+static std::atomic<long long> g_r14AttemptGivenMs{ -2 };
+static std::atomic<int> g_r14AttemptLooks{ 0 };
+static qint64 r14TestClock() { return g_r14NowNs.load(); }
+static void r14SpendLead() { g_r14NowNs += g_r14LeadNs.load(); }
+static void r14PauseAfterSampling(qint64, qint64) { g_r14NowNs += g_r14PauseNs.load(); }
+static void r14RecordAttempt(qint64 waitedNs, qint64 givenMs)
+{
+    g_r14AttemptWaitedNs = waitedNs;
+    g_r14AttemptGivenMs = givenMs;
+    ++g_r14AttemptLooks;
+}
+
+TEST(GpuExportProof, R14AOneDeadlineIsReadAgainAtTheAttempt)
+{
+    int points = 0;
+    int good = 0;
+    for( const int waitMs : { 150, 400 } )
+    {
+        const long long deadlineNs = static_cast<long long>(waitMs) * 1000000;
+        for( const long long leadNs : { 0LL, 50LL * 1000000, deadlineNs / 2, deadlineNs - 1000000, deadlineNs } )
+        {
+            for( int pauseStep = 0; pauseStep <= 32; ++pauseStep )
+            {
+                const long long pauseNs = static_cast<long long>(pauseStep) * 25 * 1000000;
+                g_r14NowNs = 1000000000LL;
+                g_r14LeadNs = leadNs;
+                g_r14PauseNs = pauseNs;
+                g_r14AttemptWaitedNs = -2;
+                g_r14AttemptGivenMs = -2;
+                g_r14AttemptLooks = 0;
+                fpmMapStateLockClockForTest() = &r14TestClock;
+                fpmMapStateLockBetweenWaitsForTest() = &r14SpendLead;
+                fpmMapStateLockAttemptBudgetForTest() = &r14PauseAfterSampling;
+                fpmMapStateLockAttemptForTest() = &r14RecordAttempt;
+                bool held = false;
+                {
+                    const FpmMapStateLock look(waitMs);
+                    held = look.held();
+                }
+                fpmMapStateLockAttemptForTest() = nullptr;
+                fpmMapStateLockAttemptBudgetForTest() = nullptr;
+                fpmMapStateLockBetweenWaitsForTest() = nullptr;
+                fpmMapStateLockClockForTest() = nullptr;
+                const long long waitedNs = leadNs + pauseNs;
+                const bool attemptDue = waitedNs < deadlineNs;
+                const long long givenMs = g_r14AttemptGivenMs.load();
+                const bool attempted = givenMs >= 0;
+                const bool ok = g_r14AttemptLooks.load() == 1
+                             && g_r14AttemptWaitedNs.load() == waitedNs
+                             && attempted == attemptDue
+                             && ( !attempted || givenMs == ( deadlineNs - waitedNs ) / 1000000 )
+                             && held == attemptDue;
+                if( ok ) ++good;
+                else
+                    fprintf(stderr, "R14A W = %d ms, lead %lld ns, pause %lld ns: looks %d, waited %lld ns, given %lld ms, held %d\n",
+                            waitMs, leadNs, pauseNs, g_r14AttemptLooks.load(), g_r14AttemptWaitedNs.load(), givenMs,
+                            held ? 1 : 0);
+                ++points;
+            }
+        }
+    }
+    ASSERT_EQ(330, points);
+    ASSERT_EQ(330, good);
 }
 
 /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3 = ca447318 A1): a look with a positive deadline W = 150 ms

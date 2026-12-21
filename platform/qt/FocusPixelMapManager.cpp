@@ -392,7 +392,9 @@ bool FocusPixelMapManager::installedMapOutdated( const QString &path, const QByt
     QCryptographicHash hash( QCryptographicHash::Sha1 );
     const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
     hash.addData( header.data(), header.size() + 1 );
-    hash.addData( f.readAll() );
+    QByteArray bytes;
+    fpmReadAllChecked( f, &bytes );
+    hash.addData( bytes );
     return hash.result().toHex() != catalogSha;
 }
 

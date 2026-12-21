@@ -85,6 +85,20 @@ inline std::atomic<void ( * )( qint64, qint64 )> &fpmMapStateLockAttemptBudgetFo
     static std::atomic<void ( * )( qint64, qint64 )> hook{ nullptr };
     return hook;
 }
+// r14 (adversary 475c6a5b A4): a test clock (ns) the lock reads its one deadline from instead of a real timer, so a test
+// moves time inside a seam and sweeps every split without real sleeps. Only tests set it.
+inline std::atomic<qint64 ( * )()> &fpmMapStateLockClockForTest()
+{
+    static std::atomic<qint64 ( * )()> hook{ nullptr };
+    return hook;
+}
+// r14 (adversary 475c6a5b A4): a test seam told, at the cross-process attempt itself, how long this caller had waited by
+// then (ns) and the wait the attempt is given (ms; -1 when no attempt is made). Only tests set it.
+inline std::atomic<void ( * )( qint64, qint64 )> &fpmMapStateLockAttemptForTest()
+{
+    static std::atomic<void ( * )( qint64, qint64 )> hook{ nullptr };
+    return hook;
+}
 
 class FpmMapStateLock
 {
@@ -102,6 +116,9 @@ public:
         // other processes' hold gets only what this process's hold left of it
         QElapsedTimer waited;
         waited.start();
+        qint64 ( *clock )() = fpmMapStateLockClockForTest().load();
+        const qint64 clockStart = clock ? clock() : 0;
+        const auto elapsedNs = [&]() -> qint64 { return clock ? clock() - clockStart : waited.nsecsElapsed(); };
         m_owns = s.mutex.try_lock_for( std::chrono::milliseconds( waitMs ) );
         if( !m_owns ) return;
         if( s.depth++ == 0 )
@@ -113,7 +130,7 @@ public:
             // probe with no deadline to keep, so its one attempt stands. r12 fix iteration 1 (adversary 1e3caeb0 A1): in
             // nanoseconds, so a lock taken in the deadline's own millisecond, after it, is not read as on time.
             const qint64 deadlineNs = static_cast<qint64>( waitMs ) * 1000000;
-            const qint64 leftNs = deadlineNs - waited.nsecsElapsed();
+            const qint64 leftNs = deadlineNs - elapsedNs();
             const bool deadlineSpent = waitMs > 0 && leftNs <= 0;
             const qint64 fileWaitMs = qMax<qint64>( 0, leftNs / 1000000 );
             if( void ( *budget )( qint64, qint64 ) = fpmMapStateLockAttemptBudgetForTest().load() ) budget( deadlineNs - leftNs, fileWaitMs );
@@ -121,9 +138,11 @@ public:
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
+            if( void ( *attempt )( qint64, qint64 ) = fpmMapStateLockAttemptForTest().load() )
+                attempt( elapsedNs(), deadlineSpent ? -1 : fileWaitMs );
             s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );
             if( void ( *after )() = fpmMapStateLockAfterAttemptForTest().load() ) after();
-            if( s.held && waitMs > 0 && waited.nsecsElapsed() > deadlineNs )
+            if( s.held && waitMs > 0 && elapsedNs() > deadlineNs )
             {
                 s.file->unlock();
                 s.held = false;
@@ -169,6 +188,24 @@ private:
     }
 };
 
+// r14 (adversary 475c6a5b A2): a test seam run on every whole-file read of map state (the install sequence, an installed
+// map an update compares), where a read error (EIO) before any byte comes back as an empty result. It may change the bytes
+// and mark the read failed. Only tests set it.
+inline std::atomic<void ( * )( const QString &, QByteArray *, bool * )> &fpmFileReadForTest()
+{
+    static std::atomic<void ( * )( const QString &, QByteArray *, bool * )> hook{ nullptr };
+    return hook;
+}
+// r14 (adversary 475c6a5b A2): reads the whole of an open file; false when the read failed (an error, or fewer bytes than
+// the file's size), which an empty result alone cannot tell apart from an empty file
+inline bool fpmReadAllChecked( QFile &file, QByteArray *bytes )
+{
+    *bytes = file.readAll();
+    bool ok = file.error() == QFileDevice::NoError && bytes->size() == file.size();
+    if( void ( *hook )( const QString &, QByteArray *, bool * ) = fpmFileReadForTest().load() ) hook( file.fileName(), bytes, &ok );
+    return ok;
+}
+
 // r10 fix iteration 1 (adversary 3f01d227 A3, A6): the install sequence moves BEFORE the maps change, under the lock, and
 // an install whose sequence cannot be written changes no map; one that then changed nothing puts the sequence back (no
 // look runs in between: every look that acts holds the lock; a put-back that fails leaves only a spurious cancellation).
@@ -176,7 +213,9 @@ inline QByteArray fpmInstallSequenceRead()
 {
     QFile current( fpmInstallSequencePath() );
     if( !current.open( QIODevice::ReadOnly ) ) return QByteArray();
-    return current.readAll();
+    QByteArray bytes;
+    fpmReadAllChecked( current, &bytes );
+    return bytes;
 }
 inline bool fpmInstallSequenceStore( const QByteArray &value )
 {
@@ -220,6 +259,23 @@ inline std::atomic<void ( * )( QFileInfoList * )> &fpmMapListingForTest()
     static std::atomic<void ( * )( QFileInfoList * )> hook{ nullptr };
     return hook;
 }
+// r13 (adversary 1e3caeb0 A6): the look's listing of a folder: its .fpm files, and whether the running executable (which
+// sits in it) was listed too (a listing without it is one that failed). r14 (adversary 475c6a5b A3): its own function, so a
+// test lists a folder whose executable name carries wildcard characters.
+inline QFileInfoList fpmMapListing( const QString &dirPath, const QString &executable, bool *listed )
+{
+    QFileInfoList maps = QDir( dirPath )
+        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ) << executable, QDir::Files | QDir::Hidden, QDir::Name );
+    if( void ( *listing )( QFileInfoList * ) = fpmMapListingForTest().load() ) listing( &maps );
+    *listed = false;
+    for( int i = maps.size() - 1; i >= 0; --i )
+    {
+        if( maps[i].fileName().compare( executable, Qt::CaseInsensitive ) != 0 ) continue;
+        if( !executable.endsWith( QStringLiteral( ".fpm" ), Qt::CaseInsensitive ) ) maps.removeAt( i );
+        *listed = true;
+    }
+    return maps;
+}
 
 // r7 fix iteration 1 (adversary a4af68d1 A3): another process (a second window) installs into the same folder the batch
 // workers load maps from (the application folder) and changes no counter here, so the state is also the installed maps
@@ -234,7 +290,12 @@ inline unsigned long long fpmMapStateFingerprint()
         // r10 (adversary c2d337df A2): every install by any MLV App process, including one undone before this look
         QFile sequence( fpmInstallSequencePath() );
         hash.addData( QByteArrayLiteral( "sequence:" ) );
-        if( sequence.open( QIODevice::ReadOnly ) ) hash.addData( sequence.readAll() );
+        QByteArray bytes;
+        if( sequence.open( QIODevice::ReadOnly ) )
+        {
+            fpmReadAllChecked( sequence, &bytes );
+            hash.addData( bytes );
+        }
         // r13 (adversary 1e3caeb0 A6): a sequence that exists but cannot be read hides every install: a change at every look
         else if( QFileInfo::exists( fpmInstallSequencePath() ) )
             hash.addData( QByteArray( "unreadable-sequence:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
@@ -243,16 +304,8 @@ inline unsigned long long fpmMapStateFingerprint()
     // listing without it is one that failed (a folder that permits traversal, known files and the lock but denies
     // listing comes back empty): no map in it is observable, so the look is a change at every look, never a snapshot
     const QString executable = QFileInfo( QCoreApplication::applicationFilePath() ).fileName();
-    QFileInfoList maps = QDir( QCoreApplication::applicationDirPath() )
-        .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ) << executable, QDir::Files | QDir::Hidden, QDir::Name );
-    if( void ( *listing )( QFileInfoList * ) = fpmMapListingForTest().load() ) listing( &maps );
     bool listed = false;
-    for( int i = maps.size() - 1; i >= 0; --i )
-    {
-        if( maps[i].fileName().compare( executable, Qt::CaseInsensitive ) != 0 ) continue;
-        if( !executable.endsWith( QStringLiteral( ".fpm" ), Qt::CaseInsensitive ) ) maps.removeAt( i );
-        listed = true;
-    }
+    QFileInfoList maps = fpmMapListing( QCoreApplication::applicationDirPath(), executable, &listed );
     if( !listed ) hash.addData( QByteArray( "unlisted:" ) + QByteArray::number( fpmOversizedMapLooks().fetch_add( 1 ) ) );
     for( const QFileInfo &map : maps )
     {
