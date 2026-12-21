@@ -925,9 +925,24 @@ function Test-DvLocalReceiptRoot {
             param($p)
             $whole = $p.TrimEnd('\')
             if ($whole -notmatch '^[A-Za-z]:\\.') { return $whole }
-            $head = $whole; $rest = ''
-            while ($head.Length -gt 3 -and (& $attrOf $head) -lt 0) {
-                $i = $head.LastIndexOf('\'); $rest = $head.Substring($i) + $rest; $head = $head.Substring(0, $i)
+            # r10 (adversary pass 8 A1): the existing prefix is found FORWARD from the root, one component at a time, and the search stops AT the first link (judged as an entry, the way $walk
+            # judges it: an attribute or long-name lookup of a link's own path does not follow it). Probing the whole path first and shortening it made Windows traverse every link on the way
+            # (a link to a UNC share: a network wait outside every caller's budget) before $walk could refuse the hop. Beyond a link the rest is kept as spelled; the link-resolved path is long-normalised
+            # in its own right when $settle hands it back.
+            $parts = @($whole.Substring(3).Split([char]92))
+            $head = $whole.Substring(0, 2); $rest = ''
+            for ($pi = 0; $pi -lt $parts.Count; $pi++) {
+                $next = $head + '\' + $parts[$pi]
+                $na = & $attrOf $next
+                if ($na -lt 0) { $rest = '\' + ($parts[$pi..($parts.Count - 1)] -join '\'); break }
+                $head = $next
+                if (($na -band [long][IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $li = $(if (($na -band [long][IO.FileAttributes]::Directory) -ne 0) { [IO.DirectoryInfo]::new($head) } else { [IO.FileInfo]::new($head) })
+                    if ($null -ne $li.ResolveLinkTarget($false)) {
+                        if ($pi + 1 -lt $parts.Count) { $rest = '\' + ($parts[($pi + 1)..($parts.Count - 1)] -join '\') }
+                        break
+                    }
+                }
             }
             if ($head.Length -le 3) { return $whole }
             $l = $null

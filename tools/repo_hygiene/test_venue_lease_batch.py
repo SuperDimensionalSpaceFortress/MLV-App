@@ -11843,6 +11843,45 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         bad = [(t["name"], t["long"], t["exists"], t["expect"], g) for t, g in zip(trials, got["trials"]) if g != t["expect"]]
         self.assertEqual(bad, [], f"{len(bad)} of {len(trials)} trials disagree with the oracle")
 
+    def test_adv_a2_r10_a1_no_lookup_is_made_through_a_link_before_the_walk_judges_it(self) -> None:
+        # adversary pass 8 A1 (head fea7994f, introduced major): the long-name normaliser found the existing prefix by probing the WHOLE path first and shortening it, so the attribute lookup of
+        # `<tree>\.claude-state\archive\trend.jsonl` made Windows traverse the link `archive` (to a UNC share: a network wait outside every caller's budget) before the link walk refused the hop.
+        # Every attribute and long-name lookup is recorded through the $script:DvLookupFault seam (it faults nothing); none may name a path BELOW a link, the link itself is judged as an entry.
+        import _winapi
+        base = Path(self.long_name(self.clean_base()))
+        target = base / "elsewhere" / ".claude-state" / "t"
+        target.mkdir(parents=True)
+        tree = base / "tree" / ".claude-state"
+        tree.mkdir(parents=True)
+        rows = {"junction-to-a-local-directory": (tree / "archive", lambda link: _winapi.CreateJunction(str(target), str(link)))}
+        rows["symlink-to-a-unc-share"] = (tree / "unc-archive", lambda link: os.symlink("\\\\archive.invalid\\receipts", str(link), target_is_directory=True))
+        for label, (link, make) in rows.items():
+            with self.subTest(label):
+                try:
+                    make(link)
+                except OSError as e:
+                    self.skipTest(f"cannot create the {label} on this host: {e}")
+                cand = f"{link}\\trend.jsonl"
+                script = (
+                    f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                    "$global:DvR10Probes = [System.Collections.Generic.List[string]]::new()\n"
+                    "& (Get-Module DualVenueRunner) { $script:DvLookupFault = { param($kind, $p) $global:DvR10Probes.Add([string]$p); return $false } }\n"
+                    f"$v = Test-DvLocalReceiptRoot -Path '{psq(cand)}' -AgentShares @('{psq(base / 'agent-share')}')\n"
+                    "& (Get-Module DualVenueRunner) { $script:DvLookupFault = $null }\n"
+                    "[Console]::Out.Write($(if ($null -ne $v) { 'CERT ' + $v } else { 'REFUSED' }) + [char]10)\n"
+                    "foreach ($p in $global:DvR10Probes) { [Console]::Out.Write('PROBE ' + $p + [char]10) }\n"
+                )
+                out = self.run_ps(script).splitlines()
+                probes = [line[len("PROBE "):] for line in out if line.startswith("PROBE ")]
+                verdict = [line for line in out if line == "REFUSED" or line.startswith("CERT ")]
+                self.assertTrue(probes, "the seam recorded no lookup: the test would prove nothing")
+                below = [p for p in probes if p.lower().startswith(str(link).lower() + "\\")]
+                self.assertEqual(below, [], f"a lookup went through the link {link} before the walk judged it")
+                if label.startswith("junction"):
+                    self.assertEqual(verdict, [f"CERT {target}\\trend.jsonl"], out)
+                else:
+                    self.assertEqual(verdict, ["REFUSED"], out)
+
     def test_adv_a2_r6_pass5_a1_the_certificate_is_the_long_form_of_the_settled_path(self) -> None:
         # adversary pass 5 A1 (head 6dd0b153): a SUBST target (or link target) that spells an existing directory in a form GetFullPath keeps -- a short alias without '~', or an 8.3-length name in
         # another case, both of which GetLongPathNameW canonicalises -- was returned as spelled, not as the long form the certificate carries (r3 A8). The case row needs no privilege; the
