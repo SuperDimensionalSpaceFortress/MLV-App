@@ -3006,7 +3006,8 @@ def _pub_own_line_int(s):
     # publish_review_leg.py _json_int_own_line: an integer of more than 4300 digits (GLUED_BODY_MAX_DIGIT_RUN) is the typed refusal
     if len(s.lstrip("-")) > 4300:
         raise _PubOwnLineDigitLimit(s[:8])
-    return int(s)
+    import decimal
+    return decimal.Decimal(s)   # adversary 6d777f1a A5: no interpreter digit limit decides the parse (the publisher's _json_int_any_limit)
 
 
 def _publisher_own_line_verdict(text):
@@ -3321,6 +3322,39 @@ def test_codex_timeout_output_file_keeps_the_channel_bytes_so_a_true_err_copy_st
     assert not bad, bad[:4]
 
 
+def test_codex_timeout_never_rewrites_a_substantive_key_file(tmp_path):
+    # adversary 6d777f1a A2 (introduced major), its literal inputs: timed out, empty stdout and stderr, .last.txt = EF BB BF EF BB BF 'saved' LF
+    # (and the UTF-16LE control FF FE 's a v e d' LF). The timeout arm rewrote the key file with its R0 text, which dropped one BOM, so the receipt
+    # judged U+FEFF + 'saved' while the publisher's R0 read of the rewritten file dropped the next BOM: two readers, two texts (the 8a6cf4ad A2
+    # class this card closed for a clean exit), and the UTF-16 file was replaced by U+FFFD and NUL bytes. A substantive harvested key file is
+    # never rewritten, timed out or not; the receipt describes its raw bytes. Exact oracle over generated timed-out runs: bytes unchanged, hashlib
+    # of those bytes, the receipt's text == the publisher's text == R0 of the bytes, and the same verdict.
+    import random
+    sha = "6d777f1a6fa7a7c513a3ff825963c3d98ed83751"
+    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","pr":999,"findings":[]}'
+    prose = "x" * 130 + "\n\n"
+    files = {"a2-double-bom": b"\xef\xbb\xbf\xef\xbb\xbfsaved\n", "a2-utf16": b"\xff\xfe" + "saved\n".encode("utf-16-le")}
+    stdouts, stderrs = {}, {}
+    rnd = random.Random(20261226)
+    for i in range(50):
+        k = "rnd-%03d" % i
+        lead = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"])
+        core = rnd.choice(["saved\n", prose + "```json\n" + a + "```", prose + "```json\n" + a + "\n```\n"]).encode("utf-8")
+        files[k] = lead + core + rnd.choice([b"", b"\xf0\x9f\x98", b"\r\n"])
+        stdouts[k] = rnd.choice(["", "partial stdout\n", "﻿" + prose])
+        stderrs[k] = rnd.choice(["", "codex: working\n"])
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=set(files))
+    bad = []
+    for k, b in files.items():
+        r = got[k]
+        ok = (r["err"] is None and r["fileAnswer"] and r["after"] == b
+              and r["sha"] == hashlib.sha256(b).hexdigest().upper() and r["n"] == len(b)
+              and r["receiptText"] == r["pubText"] == _r0_oracle(b) and r["receiptVerdict"] == r["pubVerdict"])
+        if not ok:
+            bad.append((k, b[:6], r["after"][:6], r["receiptText"][:3], r["pubText"][:3]))
+    assert not bad, bad[:4]
+
+
 def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_like_the_publisher():
     # adversary 6927b3c9 A5 = bc75d0de A6: the oracle skipped an own-line verdict block whose integer exceeds the 4300-digit limit (json.loads
     # ValueError) and returned an EARLIER APPROVE, where publish_review_leg.py final_verdict_block refuses the read (None, hub ruling r9 (a)).
@@ -3330,6 +3364,15 @@ def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_
     # controls: a long integer in a block with no "verdict" is skipped as before; 4300 digits still parse
     assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"n":' + "7" * 4301 + "}\n```\n") == "APPROVE"
     assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 4300 + "}\n```\n") == "CHANGES_REQUESTED"
+    # adversary 6d777f1a A5: under a lowered interpreter limit (-X int_max_str_digits=640) a 641..4300 digit integer still parses, as in the publisher's
+    # _json_int_any_limit, so no interpreter setting decides the oracle's read
+    import sys
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        assert _publisher_own_line_verdict("x\n```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 641 + "}\n```\n") == "CHANGES_REQUESTED"
+    finally:
+        sys.set_int_max_str_digits(old)
 
 
 def _r0_oracle(b):
@@ -4035,9 +4078,10 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     # stderr and outputSha256 hashes the narration while outputPath still holds the ZWSP. The file must be rewritten.
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
-    needle = ("if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) "
-              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }")
+    # r4 (adversary 6d777f1a A2): the fallback is for an answer-less run only, timed out or not (test_codex_timeout_never_rewrites_a_substantive_key_file)
+    needle = ("} elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
+    assert "        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final\n    }" in body[body.index(needle):]
     assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
 

@@ -3331,7 +3331,12 @@ if ($cfg.engine -eq 'claude') {
     # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
     if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
-    } elseif ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
+    } elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {
+        # r4 (adversary 6d777f1a A2): only an answer-less run gets the stderr fallback, timed out or not. The old `$timedOut -or` arm also rewrote a
+        # SUBSTANTIVE key file on a timeout with its R0 text: EF BB BF EF BB BF + text lost one BOM, so the receipt judged U+FEFF + text while the
+        # publisher's R0 read of the rewritten file dropped the next one (the 8a6cf4ad A2 class). Such a file is kept, and the receipt describes its raw bytes.
+        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final
+    }
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
     # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
