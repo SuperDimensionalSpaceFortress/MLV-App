@@ -1614,27 +1614,27 @@ function Invoke-AdoptStartedJob {
         catch { Add-AgentLogLine "adopted marker job=$jobId startedUtc $($startedUtc.ToString('o')) + ${adoptedTimeoutSec}s is out of range; the deadline reads as passed" }
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1 (the VENUE-NIGHTLY-MONOTONIC-DEADLINE-1 / #842 Sync-NightlyDeadline pattern): the marker's startedUtc is a
-        # stored wall instant, the only anchor of the child's budget this agent has. The wait runs on the monotonic clock (integer ticks), with the
-        # deadline held as a tick value that may only move EARLIER:
-        #   r2 (pass 1 A2) the monotonic start is read BEFORE the wall sample, so a suspension between the two counts toward elapsed time (the safe
-        #   direction), and at EVERY poll the stored instant's remainder is read again and the deadline kept at the MINIMUM of the two, so a
-        #   transient backward correction at one sample can never lend the child an hour (the base re-read the wall at every poll too).
-        #   The remainder is clamped to [-1, adoptedTimeoutSec]: a backward wall step can never lend more than the child's whole budget.
-        #   A forward wall step therefore ends the wait at the stored instant, as the base did: an adopted child has no other anchor, and the
-        #   deadline never moves later (DISTINGUISHED in the r2 PR body; the -1 h row and the suspension row pin the other direction).
-        #   r2 (A1, A3) ticks against [long][Math]::Ceiling(<sec> * frequency), the frequency read first, both helpers through the function drive.
+        # stored wall instant, the only anchor of the child's budget this agent has. The wait ends at the FIRST of two bounds, each compared on its
+        # own clock (a wall reading is never converted to ticks, so no pause between two reads can move either bound):
+        #   (1) the stored instant itself: at every poll a FRESH wall read is compared with $deadline, exactly as the base did, so on stable
+        #       clocks the child is killed at its stored deadline, never earlier (r2 pass 2 A1: converting a wall remainder with a tick read taken
+        #       before a pause latched a deadline the pause too early), and a suspension anywhere is never handed back to the child (r2 pass 1 A2);
+        #   (2) a monotonic bound: what was left at ONE wall sample, clamped to [-1, adoptedTimeoutSec], counted in integer ticks from a start
+        #       read AFTER that sample (so on stable clocks it is never before the stored instant). It ends the wait when a backward wall step or a
+        #       DST fall-back holds (1) back: the child never gets more than its whole budget, nor an hour (a transient -3600 s correction at the
+        #       sample is clamped away), late by at most a suspension between that one sample and the start read.
+        #   A forward wall step therefore ends the wait at the stored instant through (1), as the base did: the deadline never moves later
+        #   (DISTINGUISHED in the PR body; the -1 h, suspension, transient and pause rows pin the rest).
+        #   r2 (pass 1 A1, A3) ticks against [long][Math]::Ceiling(<sec> * frequency), the frequency read first, both helpers through the function drive.
         # A deadline that already passed (MinValue included) leaves nothing.
         $adoptFreq = [long](& ${function:Get-AgentMonotonicFrequency})
         $adoptCapSec = [double][Math]::Max(0, $adoptedTimeoutSec)
-        $adoptStartTicks = & ${function:Get-AgentMonotonicTicks}
         $adoptLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))
-        $adoptEndTicks = $adoptStartTicks + [long][Math]::Ceiling($adoptLeftSec * [double]$adoptFreq)
+        $adoptStartTicks = & ${function:Get-AgentMonotonicTicks}
+        $adoptBoundTicks = [long][Math]::Ceiling($adoptLeftSec * [double]$adoptFreq)
         while ($true) {
-            $adoptNowTicks = & ${function:Get-AgentMonotonicTicks}
-            $adoptWallLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))
-            $adoptWallEndTicks = $adoptNowTicks + [long][Math]::Ceiling($adoptWallLeftSec * [double]$adoptFreq)
-            if ($adoptWallEndTicks -lt $adoptEndTicks) { $adoptEndTicks = $adoptWallEndTicks }
-            if ($adoptNowTicks -ge $adoptEndTicks) { break }
+            if (((& ${function:Get-AgentMonotonicTicks}) - $adoptStartTicks) -ge $adoptBoundTicks) { break }
+            if ((Get-Date).ToUniversalTime() -ge $deadline) { break }
             $currentMatch = Test-ProcessIdentityMatch -ProcessId ([int]$Marker.childPid) -ExpectedStartUtc ([string]$Marker.childStartUtc) -ExpectedStartEpochMs $Marker.childStartEpochMs -ExpectedImagePath $Marker.childImagePath
             if (-not $currentMatch.matches) {
                 break
@@ -2368,10 +2368,11 @@ function Invoke-HeavySlotStatus {
         $si.Environment["HEAVY_SLOT_FEED"] = $HeavySlotFeed
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the 30 s bound is elapsed time on the monotonic clock, never local-time Get-Date (a DST fall-back let it run an hour).
         # r2 (pass 1 A1, A3, A4): compared in integer ticks against 30 * frequency (the frequency read before the start tick), both helpers called
-        # through the function drive, and the start tick read RIGHT AFTER Process.Start, so the child's own running time counts from its start.
+        # through the function drive, and the start tick read immediately BEFORE Process.Start (r2 pass 2 A3), so all of the child's running time
+        # counts from before it exists: the bound may be early by Process.Start's own work, never late.
         $statusBoundTicks = [long]30 * [long](& ${function:Get-AgentMonotonicFrequency})
-        $p = [System.Diagnostics.Process]::Start($si)
         $statusStartTicks = & ${function:Get-AgentMonotonicTicks}
+        $p = [System.Diagnostics.Process]::Start($si)
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
         # Wait in 5 s slices, heartbeating between them, so a stalled probe never opens a heartbeat gap
@@ -3689,10 +3690,10 @@ function Start-QuietLeaseRequest {
         $si.Environment["HEAVY_SLOT_FEED"] = $HeavySlotFeed
         # The request takes its own slot, never passes through as nested.
         [void]$si.Environment.Remove("HEAVY_SLOT_HELD")
-        $p = [System.Diagnostics.Process]::Start($si)
-        # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r2 (pass 1 A4): the pending age's origin is read RIGHT AFTER Process.Start, before the record write and the
-        # synchronous identity lookup below, so a slow lookup counts toward the wrapper's pending time instead of being handed to it on top of its bound.
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r2 (pass 1 A4, pass 2 A3): the pending age's origin is read immediately BEFORE Process.Start, so the
+        # wrapper's whole life (and the record write and synchronous identity lookup below) counts toward its pending time, never on top of its bound.
         $requestedTicks = & ${function:Get-AgentMonotonicTicks}
+        $p = [System.Diagnostics.Process]::Start($si)
     }
     catch {
         $msg = "lease request failed to start: $($_.Exception.Message)"
@@ -3796,7 +3797,7 @@ function Update-QuietLeaseRequest {
         if (-not $Lease.ownerCheck.ok) { return [pscustomobject]@{ state = "owner-mismatch"; rc = $null; why = $Lease.ownerCheck.why } }
         return [pscustomobject]@{ state = "active"; rc = $null; why = "slot $($Lease.active.slot) held=$($Lease.active.held) until=$([long]$Lease.active.until)" }
     }
-    return [pscustomobject]@{ state = "pending"; rc = $null; why = "pending $([int](Get-QuietLeasePendingSec -Lease $Lease))s" }
+    return [pscustomobject]@{ state = "pending"; rc = $null; why = "pending $([int](& ${function:Get-QuietLeasePendingSec} -Lease $Lease))s" }
 }
 
 function Get-QuietLeasePendingTicks {
@@ -4623,7 +4624,7 @@ function Wait-QuietLeaseAdmission {
                     $abandon = "owner-mismatch"
                 }
                 elseif ((& ${function:Get-QuietLeasePendingTicks} -Lease $lease -Freq $freq) -gt [long][Math]::Ceiling(([double]$lease.admitTimeoutSec + [double]$script:LeasePendingGraceSec) * [double]$freq)) {
-                    $p = [int](Get-QuietLeasePendingSec -Lease $lease)
+                    $p = [int](& ${function:Get-QuietLeasePendingSec} -Lease $lease)   # r2 pass 2 A8: the report reads the same function as the decision
                     $refusals.Add([pscustomobject]@{ reason = "abandoned"; rc = $null; utc = (Get-Date).ToUniversalTime().ToString("o"); why = "pending ${p}s > bound $($lease.admitTimeoutSec)s" })
                     Add-AgentLogLine "quiet-lease: abandoned job=$JobId pending=${p}s bound=$($lease.admitTimeoutSec)s; released, NOT run; asking again in ${LeaseRetrySec}s"
                     $abandon = "abandoned"
@@ -4924,19 +4925,19 @@ function Invoke-QueuedJob {
 
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the job's timeout is ELAPSED time on the monotonic clock, never local-time Get-Date: a DST fall-back let a
         # job run an hour past it, and a forward wall step killed a healthy job early. r2 (pass 1 A1, A3, A4): integer ticks against
-        # [long][Math]::Ceiling(effectiveTimeoutSec * frequency), the frequency read BEFORE the launch, both helpers through the function drive, and the
-        # start tick read AS THE LAUNCH RETURNS (the first statement of its finally), before the identity lookup and the launched-marker retries, so
-        # the time those take counts toward the child's budget instead of being added on top of it.
+        # [long][Math]::Ceiling(effectiveTimeoutSec * frequency), the frequency read first, both helpers through the function drive.
+        # r2 pass 2 A3: the start tick is read immediately BEFORE the launch call, so every moment the child can have run (the launch helper
+        # creates it before it sets up its stream copies) counts toward its budget; the identity lookup and the launched-marker retries after the
+        # launch count too (pass 1 A4). The bound can only be early by the launch helper's work before the child exists, never late.
         $jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})
         $jobBoundTicks = [long][Math]::Ceiling([double]$effectiveTimeoutSec * [double]$jobFreq)
-        $jobStartTicks = $null
+        $jobStartTicks = & ${function:Get-AgentMonotonicTicks}
         try {
             $launch = Start-WindowlessRedirectedProcess -FilePath $psExe `
                 -ArgumentList @("-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $Job.FullName) `
                 -OutFile $outFile -ErrFile $errFile -WorkingDirectory $Root
         }
         finally {
-            $jobStartTicks = & ${function:Get-AgentMonotonicTicks}
             # AGENT-LEASE-PENDING-HEAT-TRACE-1 r3 (Dot B2): the lease's coverage of the job timeout, re-read from its until= as the child is created.
             # r5 (adversary r5b-cb19d346 A3): read as the launch call RETURNS (or throws), so the launch helper's own out/err file opens (slow on a
             # share root) are counted: what it records is at most what was left when the child was created. It never throws; nothing gates on it.
@@ -4956,7 +4957,13 @@ function Invoke-QueuedJob {
 
         $deadlineTicks = $jobStartTicks + $jobBoundTicks
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
-        while (!$jobProcess.HasExited -and (& ${function:Get-AgentMonotonicTicks}) -lt $deadlineTicks) {
+        # r2 pass 2 A2: the clock is read BEFORE the exit is looked at, so an exit first SEEN at or after the bound (say during the launched-marker
+        # retries above) is a timeout, never a success: late completion cannot succeed. Each slice's WaitForExit wakes at the exit or at the bound,
+        # so a child that ends inside its bound is seen inside it.
+        $deadlineHit = $false
+        while ($true) {
+            if ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) { $deadlineHit = $true; break }
+            if ($jobProcess.HasExited) { break }
             if (-not $launchedPersisted) {
                 $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker
                 if ($launchedPersisted) { Add-AgentLogLine "launched marker job=$jobId pid=$($jobProcess.Id) verified on retry" }
@@ -5010,7 +5017,7 @@ function Invoke-QueuedJob {
                 Add-Content -Encoding ASCII $errFile
             Add-AgentLogLine "quiet-lease: batch-job-stopped job=$jobId reason=$($leaseStop.reason) why=[$($leaseStop.why)] killed=$($killedProcessIds -join ',')"
         }
-        elseif ($jobProcess.HasExited) {
+        elseif ($jobProcess.HasExited -and -not $deadlineHit) {
             $exit = $jobProcess.ExitCode
             foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
                 if ($descendant.exists) {
@@ -5023,6 +5030,14 @@ function Invoke-QueuedJob {
             $timedOut = $true
             $exit = 124
             $killedProcessIds = @(Stop-ProcessTree -RootProcessId $jobProcess.Id -RootStartUtc $marker.childStartUtc -RootStartEpochMs $marker.childStartEpochMs -RootImagePath $marker.childImagePath)
+            # r2 pass 2 A2: a child first seen exited at or after its bound is a timeout too; its root is gone, so the descendants this monitor
+            # tracked (and any still found under it) are stopped by verified identity, as the exited path stops them.
+            if ($jobProcess.HasExited) {
+                foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
+                    if ($descendant.exists) { $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant }
+                }
+                $killedProcessIds = @($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values))
+            }
             "timed out after ${effectiveTimeoutSec}s; killed process tree pids=$($killedProcessIds -join ',')" |
                 Add-Content -Encoding ASCII $errFile
             if ($null -ne $script:Admission.stageCeiling -and $script:Admission.stageCeiling.clamped) {

@@ -216,6 +216,11 @@ $PollSeconds = 0; $StageExemptMaxSec = 7200
 $script:Calls = [System.Collections.Generic.List[string]]::new()
 $script:Looks = 0; $script:Seq = @($env:SEQ -split ',' | ForEach-Object { $_ -eq '1' })
 if ($env:INIT_STEP) { $script:WallStepSec = [double]$env:INIT_STEP }
+if ($env:PAUSE_AT_DATE_CALL) {
+    # r2 pass 2 A1's input: the agent is paused for PAUSE_MS inside its Nth wall read (a real stall: the read returns the time AFTER the pause).
+    $script:DateCalls = 0
+    function Get-Date { $script:DateCalls++; if ($script:DateCalls -eq [int]$env:PAUSE_AT_DATE_CALL) { [Threading.Thread]::Sleep([int]$env:PAUSE_MS) }; [DateTime]::Now.AddSeconds($script:WallStepSec) }
+}
 if ($env:SUSPEND_MS) {
     # r2 (pass 1 A2's input): the agent is suspended for SUSPEND_MS right before its FIRST monotonic reading (a real stall, so the wall moves too).
     $script:Suspended = $false
@@ -277,6 +282,16 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
         r = self.run_adopt("3", "0", "1", SUSPEND_MS="2000")
         self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
         self.assertLess(r["killedAtSec"], 3.9, f"a suspension before the monotonic start was given back to the adopted child: {r}")
+
+    def test_r2_pass2_a1_a_pause_inside_a_poll_never_kills_an_adopted_child_early(self) -> None:
+        # r2 pass 2 A1's input, scaled: adopted with 3 s left on stable clocks, the agent paused 1.5 s inside the first poll's wall read (the
+        # third Get-Date of the adopt: keep-awake stamp, the one wall sample, the poll), the child never exits. It is killed at its stored
+        # deadline (3 s), never before. 36286393 converted that late wall remainder with the poll's EARLIER tick read and latched a deadline
+        # 1.5 s early.
+        r = self.run_adopt("3", "0", "1", PAUSE_AT_DATE_CALL="3", PAUSE_MS="1500")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a pause inside a poll killed the adopted child before its stored deadline: {r}")
+        self.assertLess(r["killedAtSec"], 4.2, r)
 
     def test_r2_a2_a_transient_backward_correction_at_the_first_sample_never_lends_an_hour(self) -> None:
         # r2 (pass 1 A2's variant): the wall reads -3600 s at the first sample only (a transient correction gone by the first look). Adopted
@@ -423,7 +438,7 @@ foreach ($c in $cases) {
 GET_DATE_ALLOWLIST = {
     ("Get-QueueAgeSeconds", "$ageSec = ((Get-Date).ToUniversalTime() - $submitUtc).TotalSeconds"),  # stored instant, UTC
     ("Invoke-AdoptStartedJob", "$adoptLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))"),  # stored instant, UTC
-    ("Invoke-AdoptStartedJob", "$adoptWallLeftSec = [Math]::Max(-1.0, [Math]::Min($adoptCapSec, ($deadline - (Get-Date).ToUniversalTime()).TotalSeconds))"),  # stored instant, UTC
+    ("Invoke-AdoptStartedJob", "if ((Get-Date).ToUniversalTime() -ge $deadline) { break }"),  # stored instant, UTC, compared directly
     ("Write-LeaseSlotSnapshotLine", "$now = Get-Date"),  # unused label variable
     ("Add-GateProbeRecord", "$now = (Get-Date).ToUniversalTime()"),  # record stamp and hour key
     ("Start-HeavySlotCli", "$startedWall = Get-Date"),  # renew gap (wall half)
@@ -437,7 +452,9 @@ GET_DATE_ALLOWLIST = {
     ("Confirm-QuietLeaseHeldForLaunch", "$l.lastRenewStart = Get-Date"),  # renew gap
     ("Write-LeaseBatchReceipt", "$now = (Get-Date).ToUniversalTime()"),  # receipt stamp; heldSec fallback (UTC)
 }
-STAMP = re.compile(r"\(Get-Date\)(?:\.ToUniversalTime\(\))?\.ToString\(")
+STAMP = re.compile(r"\(Get-Date\)(?:\.ToUniversalTime\(\))?\.ToString\(", re.IGNORECASE)
+# r2 pass 2 A6: a local wall read in any spelling (PowerShell names are case-insensitive) and the .NET local-time properties.
+WALL_READ = re.compile(r"get-date|\[(?:System\.)?DateTime(?:Offset)?\]::Now\b", re.IGNORECASE)
 
 # The seconds helper is read (through the function drive) only where its value pairs with a wall reading (renew gaps) or is reported.
 SECONDS_READERS = {"Start-HeavySlotCli", "Update-QuietLeaseRequest", "Register-QuietLeaseRenewOk", "Get-QuietLeaseRenewOkGapSec",
@@ -455,7 +472,8 @@ def get_date_census(code: str) -> list[tuple[str, str]]:
         m = re.match(r"^function (\S+) \{", line)
         if m:
             fn = m.group(1)
-        if "Get-Date" in line and "Get-Date" in STAMP.sub("", line):
+        # a stamp counts as a read when its own line parses text back into an instant (a stamp turned back into a clock reading)
+        if WALL_READ.search(line) and (WALL_READ.search(STAMP.sub("", line)) or re.search(r"parse", line, re.IGNORECASE)):
             out.append((fn, line.strip()))
     return out
 
@@ -517,6 +535,13 @@ class StaticGuardTests(unittest.TestCase):
         self.assertNotEqual(mutated, code)
         extra = [s for s in get_date_census(mutated) if s not in GET_DATE_ALLOWLIST]
         self.assertEqual(extra, [("Invoke-GateIdleSample", "$now = (Get-Date).Ticks / 10000000.0")])
+        # r2 pass 2 A6's inputs: a lower-case cmdlet name, the .NET local clock, and a stamp parsed back into an instant, each appended after
+        # the idle-sample clock assignment.
+        for bad in ("$now = (get-date).Ticks", "$now = [DateTime]::Now.Ticks", "$now = ([datetime]::Parse((Get-Date).ToString('s'))).Ticks"):
+            with self.subTest(bad=bad):
+                mutated = code.replace(line, line + "\n    " + bad, 1)
+                extra = [s for s in get_date_census(mutated) if s not in GET_DATE_ALLOWLIST]
+                self.assertEqual(extra, [("Invoke-GateIdleSample", bad)])
 
     def test_r2_a3_every_clock_helper_call_goes_through_the_function_drive(self) -> None:
         # r2 (pass 1 A3): an alias outranks a function in command lookup, so a bare-name clock read can be hijacked by the caller's session.
@@ -546,27 +571,25 @@ class StaticGuardTests(unittest.TestCase):
         self.assertIn("(& ${function:Get-QuietLeasePendingTicks} -Lease $lease -Freq $freq) -gt [long][Math]::Ceiling(([double]$lease.admitTimeoutSec + [double]$script:LeasePendingGraceSec) * [double]$freq)", wq)
         self.assertIn("$idleTicks -gt [long][Math]::Ceiling([double]$LeaseBatchIdleSec * [double]$idleFreq)", self.function("Update-LeaseBatchHold"))
 
-    def test_r2_a4_elapsed_origins_are_read_right_after_the_start(self) -> None:
-        sq = self.function("Start-QuietLeaseRequest")
-        i_start = sq.index("$p = [System.Diagnostics.Process]::Start($si)")
-        i_tick = sq.index("$requestedTicks = & ${function:Get-AgentMonotonicTicks}")
-        self.assertLess(i_start, i_tick)
-        self.assertLess(i_tick, sq.index("Get-ProcessIdentity -ProcessId $p.Id"))
-        self.assertLess(i_tick, sq.index("Write-JsonFileAtomic"))
-        hs = self.function("Invoke-HeavySlotStatus")
-        self.assertIn("$p = [System.Diagnostics.Process]::Start($si)\n        $statusStartTicks = & ${function:Get-AgentMonotonicTicks}", hs.replace("\r\n", "\n"))
-        qj = self.function("Invoke-QueuedJob")
-        i_launch = qj.index("$launch = Start-WindowlessRedirectedProcess")
-        i_job = qj.index("$jobStartTicks = & ${function:Get-AgentMonotonicTicks}")
-        self.assertLess(i_launch, i_job)
-        self.assertLess(i_job, qj.index("Set-LaunchedMarkerFields -Marker $marker -Identity (Get-ProcessIdentity -ProcessId $jobProcess.Id)"))
-        self.assertLess(i_job, qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
-        self.assertLess(qj.index("$jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), i_launch)
-        self.assertIn("(& ${function:Get-AgentMonotonicTicks}) -lt $deadlineTicks", qj)
+    def test_r2_a4_elapsed_origins_are_read_right_before_the_start(self) -> None:
+        # r2 pass 1 A4 and pass 2 A3: each elapsed origin is read immediately BEFORE the child is started, so all of its running time counts.
+        sq = self.function("Start-QuietLeaseRequest").replace("\r\n", "\n")
+        self.assertRegex(sq, r"\$requestedTicks = & \$\{function:Get-AgentMonotonicTicks\}\n\s*\$p = \[System\.Diagnostics\.Process\]::Start\(\$si\)")
+        hs = self.function("Invoke-HeavySlotStatus").replace("\r\n", "\n")
+        self.assertIn("$statusStartTicks = & ${function:Get-AgentMonotonicTicks}\n        $p = [System.Diagnostics.Process]::Start($si)", hs)
+        qj = self.function("Invoke-QueuedJob").replace("\r\n", "\n")
+        self.assertRegex(qj, r"\$jobStartTicks = & \$\{function:Get-AgentMonotonicTicks\}\n\s*try \{\n\s*\$launch = Start-WindowlessRedirectedProcess")
+        self.assertLess(qj.index("$jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})"), qj.index("$jobStartTicks = "))
+        # r2 pass 2 A2: the clock is read before the exit is looked at, and an exit first seen at or after the bound is not a success
+        self.assertRegex(qj, r"while \(\$true\) \{\n\s*if \(\(& \$\{function:Get-AgentMonotonicTicks\}\) -ge \$deadlineTicks\) \{ \$deadlineHit = \$true; break \}\n\s*if \(\$jobProcess\.HasExited\) \{ break \}")
+        self.assertIn("elseif ($jobProcess.HasExited -and -not $deadlineHit) {", qj)
         ad = self.function("Invoke-AdoptStartedJob")
-        # A2: the monotonic start is read before the wall sample
-        self.assertLess(ad.index("$adoptStartTicks = & ${function:Get-AgentMonotonicTicks}"), ad.index("$adoptLeftSec = "))
-        self.assertIn("if ($adoptWallEndTicks -lt $adoptEndTicks) { $adoptEndTicks = $adoptWallEndTicks }", ad)
+        # pass 2 A1: the wall sample first, then the monotonic start (the tick bound is never before the stored instant on stable clocks), and
+        # every poll compares a fresh wall read with the stored instant directly (no wall-to-tick conversion)
+        self.assertLess(ad.index("$adoptLeftSec = "), ad.index("$adoptStartTicks = & ${function:Get-AgentMonotonicTicks}"))
+        self.assertIn("if (((& ${function:Get-AgentMonotonicTicks}) - $adoptStartTicks) -ge $adoptBoundTicks) { break }", ad)
+        self.assertIn("if ((Get-Date).ToUniversalTime() -ge $deadline) { break }", ad)
+        self.assertNotIn("adoptWallEndTicks", ad)
 
     def test_the_monotonic_helpers_read_the_stopwatch(self) -> None:
         for name in CLOCK_NAMES:
