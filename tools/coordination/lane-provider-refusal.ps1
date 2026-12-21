@@ -284,10 +284,13 @@ function Get-LaneOutputDigest {
 # refused the text it judged (fence-indent) while the publisher read the file as APPROVE. The bytes are UTF-8 (no BOM) of the text, with one
 # extra EF BB BF in front exactly when the text begins with U+FEFF, so R0 of the file IS the text. Returns the bytes written (the receipt's
 # outputSha256 / outputBytes describe them).
+# -Verbatim (r3, adversary 2ac8d5f3 A1): UTF-8 (no BOM) of the text and nothing else, the bytes Write-Utf8NoBom writes. The stderr / timeout fallback
+# is narration, never a judged answer, and the hub tells an answer-less run by its .last.txt being a BYTE COPY of .err.txt (dispatch-claim.ps1
+# Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY); the extra EF BB BF broke that copy for a stderr led by U+FEFF and blocked the retry.
 function Write-LaneAnswerFile {
-    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '', [switch]$Verbatim)
     [byte[]]$bytes = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
-    if (([string]$Text).StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
+    if (-not $Verbatim -and ([string]$Text).StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
     [IO.File]::WriteAllBytes($Path, $bytes)
     return , $bytes
 }

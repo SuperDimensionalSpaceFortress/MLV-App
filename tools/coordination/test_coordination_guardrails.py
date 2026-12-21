@@ -2815,12 +2815,12 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
 # with ONE BOM that the publisher re-reads as APPROVE. r2: the harvested key file is never rewritten; the receipt describes the file's RAW bytes.
 # These rows drive the REAL code of Invoke-Lane.ps1, extracted from the file: the K4-ANSWER block, the codex branch of the answer selection
 # (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment) and the receipt's own outputSha256 / outputBytes lines.
-def _codex_harvest_files(tmp_path, files, held=(), stdouts=None):
+def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, timed_out=()):
     """Per case: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
     (rule R0 text + its verdict) and the file's bytes before/after (b"" when absent; `existsAfter`). A case's file bytes may be None: no
     last-message file. `stdouts` maps a case to the child's stdout STRING (passed as base64 and decoded with GetString, so a leading U+FEFF is
     kept). `held` names files another handle holds open (FileAccess.Write, FileShare.ReadWrite) for the whole harvest."""
-    stdouts = stdouts or {}
+    stdouts, stderrs = stdouts or {}, stderrs or {}   # r3: `stderrs` maps a case to the child's stderr STRING, passed the same way
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     k4 = _sentinel_block(body, "K4-ANSWER")
     m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
@@ -2835,7 +2835,8 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None):
     for k, b in files.items():
         if b is not None:
             (d / (k + ".last.txt")).write_bytes(b)
-        manifest.append({"name": k, "path": str(d / (k + ".last.txt")), "stdout": base64.b64encode(stdouts.get(k, "").encode("utf-8")).decode("ascii")})
+        manifest.append({"name": k, "path": str(d / (k + ".last.txt")), "stdout": base64.b64encode(stdouts.get(k, "").encode("utf-8")).decode("ascii"),
+                         "stderr": base64.b64encode(stderrs.get(k, "").encode("utf-8")).decode("ascii"), "timedOut": k in timed_out})
     (tmp_path / "h-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
     (tmp_path / "h-k4.ps1").write_text(k4, encoding="utf-8")
     (tmp_path / "h-branch.ps1").write_text(branch + "\n", encoding="utf-8")
@@ -2852,7 +2853,8 @@ def _codex_harvest_files(tmp_path, files, held=(), stdouts=None):
         "    $name = [string]$c.name\n"
         "    $before = Get-B64 ([string]$c.path)\n"
         "    $stdoutText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stdout))\n"
-        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = $stdoutText; $stderrText = ''; $Prompt = ('x' * 600); $timedOut = $false\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = $stdoutText; $Prompt = ('x' * 600); $timedOut = [bool]$c.timedOut\n"
+        "    $stderrText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stderr))\n"
         "    $codexAnswerEvidence = ''; $lastMessage = $null; $lastMessageBytes = $null; $outputFileBytes = $null; $final = ''\n"
         "    $sha = $null; $n = $null; $err = $null\n"
         "    $hold = if ($heldNames -contains $name) { [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } else { $null }\n"
@@ -3176,6 +3178,36 @@ def test_harvest_and_r0_harnesses_return_a_row_for_a_non_ascii_case_name(tmp_pat
     got = _codex_harvest_files(tmp_path, {"Café": raw})
     assert got["Café"]["err"] is None and got["Café"]["after"] == raw, got
     assert _k4_read_files(tmp_path, {"Café": raw})["Café"] == ["ok", None]
+
+
+def test_codex_stderr_fallback_output_file_is_a_byte_copy_of_the_err_transcript(tmp_path):
+    # adversary 2ac8d5f3 A1 (introduced major), its literal input: exit 0, not timed out, NO last.txt, empty stdout, stderr = U+FEFF +
+    # 'diagnostic' + LF. The runner writes .err.txt with Write-Utf8NoBom; r2 wrote the stderr fallback to .last.txt through the R0-invertible
+    # write, which adds one EF BB BF, so .last.txt was no longer a byte copy of .err.txt: the hub's err-copy test (dispatch-claim.ps1
+    # Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY) then read the answer-less run as having output and refused the retry
+    # (CARD_CLAIMED). The stderr / timeout fallback is narration, never a judged answer, so it is written verbatim: the bytes Write-Utf8NoBom
+    # writes. Generated stderr texts (BOM-led, doubly BOM-led, plain), timed out or not, answer-less key file or none, against that oracle.
+    import random
+    lit = "﻿diagnostic\n"
+    files, stderrs, timed = {"a1-lit": None}, {"a1-lit": lit}, set()
+    rnd = random.Random(20261223)
+    for i in range(40):
+        k = "rnd-%03d" % i
+        files[k] = rnd.choice([None, b"", b"\xe2\x80\x8b", b" \r\n"])
+        stderrs[k] = rnd.choice(["", "﻿", "﻿﻿", " "]) + rnd.choice(["diagnostic", "x" * 200, "codex: error\r\n"]) + rnd.choice(["", "\n"])
+        if rnd.random() < 0.4:
+            timed.add(k)
+    got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out=timed)
+    r = got["a1-lit"]
+    assert r["err"] is None and r["after"] == lit.encode("utf-8"), r["after"][:6]
+    assert r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+    bad = []
+    for k, s in stderrs.items():
+        r = got[k]
+        if not (r["err"] is None and r["receiptText"] == s and r["after"] == s.encode("utf-8")
+                and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])):
+            bad.append((k, k in timed, s[:3], r["after"][:6]))
+    assert not bad, bad[:4]
 
 
 def _r0_oracle(b):
@@ -3882,7 +3914,7 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
     needle = ("if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) "
-              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }")
+              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final -Verbatim }")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
     assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 

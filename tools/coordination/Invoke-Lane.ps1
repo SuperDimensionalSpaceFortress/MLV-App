@@ -3321,7 +3321,9 @@ if ($cfg.engine -eq 'claude') {
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): both writes below go through Write-LaneAnswerFile, whose bytes read back
     # by rule R0 ARE the text (a text led by U+FEFF keeps it), and $outputFileBytes holds exactly the bytes written.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
+    # r3 (adversary 2ac8d5f3 A1): the stderr / timeout fallback below is written -Verbatim, the bytes Write-Utf8NoBom gave .err.txt, so an answer-less
+    # run's .last.txt stays a byte copy of its .err.txt (the hub's no-verdict test). No verdict is ever judged on this text.
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final -Verbatim }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
