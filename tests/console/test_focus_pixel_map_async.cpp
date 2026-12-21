@@ -1902,7 +1902,8 @@ TEST(FpmDialogWiring, R11ALockIsHeldOnlyWhenTaken)
     // r11 fix iteration 1 (adversary c551d834 A2, A3): a standard timed mutex (no Qt 5.14 QRecursiveMutex), and the
     // other processes' hold waits only for what is left of the one deadline
     ASSERT_TRUE(installer.contains(QStringLiteral("m_owns = s.mutex.try_lock_for( std::chrono::milliseconds( waitMs ) );")));
-    ASSERT_TRUE(installer.contains(QStringLiteral("s.held = s.file->tryLock( fileWaitMs );")));
+    // r12 (adversary 0616f786 A3): ... and a positive deadline already spent makes no attempt
+    ASSERT_TRUE(installer.contains(QStringLiteral("s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );")));
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("QRecursiveMutex"))));
     ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("s.mutex.lock();"))));
 }

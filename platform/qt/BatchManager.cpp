@@ -1318,7 +1318,12 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
                 m_proofRun.revocationLeftProofOnDisk = true;
             QString revokeErr;
             if( !gpu_export_proof::writeRevocationMarker( proofPath, m_proofRun.proof.comparisonError, &revokeErr ) )
+            {
+                // r12 (adversary 0616f786 A7): a revocation that persisted nothing latches too: a proof the store hid
+                // (out of reach, so not visible above) can come back and must not unlock the gate
+                m_proofRun.revocationLeftProofOnDisk = true;
                 qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
+            }
         }
         if( BatchJobStore::applyEvent( run, event ) )
             emit gpuProofStatus( tr( "Verifying GPU export: %1 run, %2/%3 frames" )
@@ -1695,7 +1700,10 @@ void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
     }
     QString revokeErr;
     if( !gpu_export_proof::writeRevocationMarker( proofPath, reason, &revokeErr ) )
+    {
+        staleProofRemains = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted; a hidden proof can come back
         qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
+    }
     m_lastVerifySaveFailed = staleProofRemains;
     m_lastVerifyError = tr( "GPU export NOT verified: %1" ).arg( reason );
     m_gpuLaunchRefreshGen = 0;
@@ -1979,7 +1987,10 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
                 res->leftProofOnDisk = true;   // r11 fix iteration 1 (adversary c551d834 A4)
             QString revokeErr;
             if( !gpu_export_proof::writeRevocationMarker( proofPath, errMsg, &revokeErr ) )
+            {
+                res->leftProofOnDisk = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted
                 qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
+            }
         };
         auto failSetup = [&]( const QString &errMsg ) {
             res->error = errMsg;
@@ -2450,7 +2461,10 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
                     res->leftProofOnDisk = QFileInfo::exists( proofPath );   // r11 fix iteration 1 (c551d834 A4): not removed here
                     QString revokeErr;
                     if( !gpu_export_proof::writeRevocationMarker( proofPath, errMsg, &revokeErr ) )
+                    {
+                        res->leftProofOnDisk = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted
                         qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
+                    }
                 }
                 else
                 {

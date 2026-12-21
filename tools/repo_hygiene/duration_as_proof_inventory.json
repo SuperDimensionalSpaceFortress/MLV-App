@@ -4640,7 +4640,27 @@
       "clock": "other",
       "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11: a negative FpmMapStateLock wait argument selects the default lock wait (fpmMapStateLockTimeoutMs); a config selection of how long to wait for the map state lock, never a proof that a stage ran.",
       "lines": [
-        74
+        82
+      ]
+    },
+    {
+      "path": "platform/qt/FpmInstaller.h",
+      "anchor": "const bool deadlineSpent = waitMs > 0 && fileWaitMs == 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3): a positive map state lock deadline already spent by this process's wait makes no cross-process lock attempt (the lock is then not held, which fails closed); a lock-wait bound, never a proof that a stage ran.",
+      "lines": [
+        100
+      ]
+    },
+    {
+      "path": "platform/qt/FpmInstaller.h",
+      "anchor": "if ( s . held && waitMs > 0 && waited . elapsed ( ) > waitMs )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3): a map state lock taken after its positive deadline passed is let go and is not held (fail closed); a lock-wait bound, never a proof that a stage ran.",
+      "lines": [
+        106
       ]
     }
   ]

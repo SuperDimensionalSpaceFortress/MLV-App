@@ -89,15 +89,25 @@ public:
         waited.start();
         m_owns = s.mutex.try_lock_for( std::chrono::milliseconds( waitMs ) );
         if( !m_owns ) return;
-        const int fileWaitMs = static_cast<int>( qMax<qint64>( 0, waitMs - waited.elapsed() ) );
         if( s.depth++ == 0 )
         {
             if( void ( *between )() = fpmMapStateLockBetweenWaitsForTest().load() ) between();
+            // r12 (adversary 0616f786 A3 = ca447318 A1): the remainder is read right before the attempt, and a positive
+            // deadline is checked on both sides of it: one already spent makes no attempt, and a lock taken after it
+            // passed (a caller descheduled before or inside the attempt) is let go again, not held. A 0 ms caller is a
+            // probe with no deadline to keep, so its one attempt stands.
+            const qint64 fileWaitMs = qMax<qint64>( 0, waitMs - waited.elapsed() );
+            const bool deadlineSpent = waitMs > 0 && fileWaitMs == 0;
             // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
             // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
-            s.held = s.file->tryLock( fileWaitMs );
+            s.held = !deadlineSpent && s.file->tryLock( static_cast<int>( fileWaitMs ) );
+            if( s.held && waitMs > 0 && waited.elapsed() > waitMs )
+            {
+                s.file->unlock();
+                s.held = false;
+            }
             if( !s.held )
             {
                 // r11 (adversary d79713ec A2): a lock file this user cannot create (a folder it cannot write) is not held
