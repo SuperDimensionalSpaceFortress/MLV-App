@@ -3843,7 +3843,8 @@ std::string aProbeLossOverOneStoredRow(const QString &storedRow)
     playback_backend::profilingPresetChanged(false);
     return "names=" + createdNames() + " lost=" + std::to_string(lost ? 1 : 0) + " suppressed=" + std::to_string(suppressed)
         + " safe start=" + std::to_string(storedSafeStart() ? 1 : 0)
-        + " rows=" + storedRecentLosses().join(QStringLiteral("|")).toStdString()
+        + " rows=" + std::to_string(storedRecentLosses().size()) + ":" // r19 (adversary ea70fe00:A4): the count, so one row
+        + storedRecentLosses().join(QStringLiteral("|")).toStdString() // holding the joined text never passes as two
         + " notice=" + (breaker.notices.isEmpty() ? std::string("<none>") : breaker.notices.last().toStdString());
 }
 } // namespace
@@ -3872,7 +3873,7 @@ TEST(PlaybackBackendApply, ALegacyUnknownKeyRowIsNoPriorStartupLossAfterAnUpgrad
         const std::string tag = std::string("stored=") + storedKey + " before=" + std::to_string(before) + " ";
         const bool repeat = !legacy && inWindow;
         const std::string want = "names=[cuda] lost=1 suppressed=1 safe start=" + std::string(repeat ? "1" : "0")
-            + " rows=" + (inWindow ? row + "|" : std::string()) + probeRow + " notice=" + (repeat ? flagSet : session);
+            + " rows=" + (inWindow ? "2:" + row + "|" : std::string("1:")) + probeRow + " notice=" + (repeat ? flagSet : session);
         ASSERT_EQ(tag + want, tag + aProbeLossOverOneStoredRow(QString::fromStdString(row)));
         ++points;
     }

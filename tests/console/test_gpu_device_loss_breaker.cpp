@@ -1582,9 +1582,10 @@ TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileK
     const int clock = body.indexOf(QStringLiteral("currentUtcMs()"));
     // r17 (adversary 07ec20c4:A5): the bare name, so a spaced call (`profileKey (`) or a key held in a variable formed by one
     // is seen too.
-    // r19 (sol r18 B1): the handler forms its key through core::handledLossKey, which formats the profile key; either name counts.
-    const int bare = body.indexOf(QStringLiteral("profileKey"));
-    const int handled = body.indexOf(QStringLiteral("LossKey"));
+    // r19 (sol r18 B1): the handler forms its key through core::handledLossKey, which formats the profile key; either name counts,
+    // in any case (adversary ea70fe00:A3: core::blankProfileKey() formats one too, and its capital P hid it from the search).
+    const int bare = body.indexOf(QStringLiteral("profilekey"), 0, Qt::CaseInsensitive);
+    const int handled = body.indexOf(QStringLiteral("losskey"), 0, Qt::CaseInsensitive);
     const int key = bare < 0 ? handled : handled < 0 ? bare : std::min(bare, handled);
     ASSERT_TRUE(clock > 0);
     ASSERT_TRUE(key > 0);
