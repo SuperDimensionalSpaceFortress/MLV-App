@@ -127,7 +127,8 @@ $liftBatchR2 = @('Register-QuietLeaseRenewOk', 'Get-QuietLeaseRenewOkGapSec', 'C
 $liftBatchR3 = @('Test-LeaseBatchClosePending', 'Get-LeaseBatchJobStop')
 # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r1 (pass 2 A1): optional, so heavy-slot-cli-wait-monotonic runs RED on 2e5b40c6. r2 (pass 3 A6): its own list,
 # not the batch r2 inventory (which a full run asserts before this case), so a full run against a base agent reaches the case; the case asserts it.
-$liftWaitMonotonic = @('Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency')   # r4 (luna r3): the frequency seam, optional the same way
+$liftWaitMonotonic = @('Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency',   # r4 (luna r3): the frequency seam, optional the same way
+    'Get-QuietLeasePendingSec')   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age on the monotonic clock; optional, so the wall-step cases run RED on dc9c3f00
 $batchLifted = [System.Collections.Generic.List[string]]::new()
 foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3 + $liftWaitMonotonic) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
@@ -1900,7 +1901,7 @@ function Exit-HeavySlot {
     $b = $script:LeaseBatch
     if ($null -ne $b -and [object]::ReferenceEquals($b.lease, $l)) {
         if ($keep -and -not $l.proc.HasExited) {
-            $b.lastActivity = Get-Date
+            $b.lastActivity = Get-AgentMonotonicSec
             Add-AgentLogLine "quiet-lease: batch-parked token=$($b.token) lease=$($l.id) jobs=$($b.jobs.Count) remaining=$(Get-QuietLeaseRemainingSec -Lease $l)s idleBound=${LeaseBatchIdleSec}s"
         }
         else { Close-LeaseBatch -Reason $(if ($keep) { "lease-ended" } else { "job-not-completed" }) -Why "the batch job left without a normal end, or the wrapper exited" }
@@ -5712,7 +5713,26 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
             . ([scriptblock]::Create((Get-FunctionBody 'Invoke-HeavySlotStatus')))
             Reset-Case @{ request = 'active' }
             Sync-FakeStatus
-            $rT = Invoke-PsSeam 'Invoke-HeavySlotStatus' { Invoke-HeavySlotStatus -HeartbeatActivity 'unit' }
+            # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the probe's post-start deadline read is now its monotonic clock (Get-AgentMonotonicSec), not Get-Date, so the
+            # seam also makes THAT read fail, under the same rule (only inside the named helper, only once its $p is the started child); a base agent's
+            # Get-Date deadline still fires the Get-Date seam. Restored right after.
+            $script:PsMonoReal = ${function:Get-AgentMonotonicSec}
+            if ($null -ne $script:PsMonoReal) {
+                function Get-AgentMonotonicSec {
+                    $f = @(Get-PSCallStack | Where-Object { $_.Command -eq $script:PsSeamFn }) | Select-Object -First 1
+                    if ($null -ne $f) {
+                        $v = $null
+                        try { $v = $f.GetFrameVariables()['p'] } catch { }
+                        if ($null -ne $v -and $v.Value -is [System.Diagnostics.Process]) {
+                            try { if (-not $script:PsSeamPids.Contains($v.Value.Id)) { $script:PsSeamPids.Add($v.Value.Id); try { $script:PsSeamStart[[int]$v.Value.Id] = Get-ProcessStartUtcTicks $v.Value } catch { } } } catch { }
+                            throw 'unit: the monotonic read after Process.Start failed (seam)'
+                        }
+                    }
+                    & $script:PsMonoReal
+                }
+            }
+            try { $rT = Invoke-PsSeam 'Invoke-HeavySlotStatus' { Invoke-HeavySlotStatus -HeartbeatActivity 'unit' } }
+            finally { if ($null -ne $script:PsMonoReal) { Set-Item -LiteralPath Function:\Get-AgentMonotonicSec -Value $script:PsMonoReal } }
             Test-PsStopped 'status' $rT
             if ($null -eq $rT.out -or $rT.out.ok -ne $false -or [string]$rT.out.error -notmatch 'postStartStop=stopped') { $psFails.Add("(status) ok=False naming postStartStop=stopped: ok=$($rT.out.ok) error=[$($rT.out.error)]") }
             # partial (adversary r2-7778595e A1): Kill(true) ends the root but throws AggregateException for a descendant it could not end;
