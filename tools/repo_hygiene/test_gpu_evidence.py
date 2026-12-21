@@ -2987,6 +2987,8 @@ $emptyFrames = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 f
 if ($emptyFrames.failures[0] -notmatch 'Empty') { throw "empty frames not rejected" }
 $countMismatch = Test-TraceLines @('playback_smoke.summary_frame_trace session=7 frames="4,5"') '7' 1 | ConvertFrom-Json
 if ($countMismatch.failures[0] -notmatch 'exceeds presentedFrames') { throw "count mismatch not rejected" }
+$otherSession = Test-TraceLines @('playback_smoke.summary_frame_trace session=8 frames="4,5,6"') '7' | ConvertFrom-Json
+if ($null -ne $otherSession.validation.trace) { throw "foreign session trace must be null: $($otherSession | ConvertTo-Json -Compress)" }
 Write-Output 'R82_PWSH_OK'
 """
         env = os.environ.copy()
