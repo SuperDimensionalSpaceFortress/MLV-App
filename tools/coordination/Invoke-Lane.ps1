@@ -925,19 +925,11 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
                     $writeTask = $stream.WriteAsync($bytes, 0, $bytes.Length, $cts.Token)
                     if (-not $writeTask.Wait($remWriteMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
                     $writeTask.GetAwaiter().GetResult()
-                    $remFlushMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-                    if ($remFlushMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                    $cts.CancelAfter($remFlushMs)
-                    $flushTask = $stream.FlushAsync($cts.Token)
-                    if (-not $flushTask.Wait($remFlushMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                    $flushTask.GetAwaiter().GetResult()
+                    $stream.Flush($true)
                 } catch [OperationCanceledException] {
                     throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
                 } finally {
                     $cts.Dispose()
-                }
-                if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) {
-                    throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
                 }
             } else {
                 $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
@@ -2569,6 +2561,9 @@ try {
     })
     $dispatchLedgerState = $pendingLedgerState
     $dispatchLedgerReservationId = $pendingLedgerReservationId
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+    }
 } catch [System.TimeoutException] {
     if ($cfg.engine -eq 'agy') { throw }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
@@ -3508,7 +3503,7 @@ if ($cfg.engine -eq 'agy' -and -not [string]::IsNullOrWhiteSpace($stdout)) {
         } catch { } finally { if ($null -ne $rDoc) { $rDoc.Dispose() } }
     }
     $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyPreReason
-    $agyPreCleanResult = (-not $agyPreDuplicateKey -and $agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen -and
+    $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyPreDuplicateKey -and $agyPreOrderValid -and $agyPreInitSeen -and $agyPreResultSeen -and
                           $null -ne $agyPreInitModel -and [string]::Equals($agyPreInitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
                           [string]::Equals($agyPreStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                           -not $agyPreReasonInvalid -and
