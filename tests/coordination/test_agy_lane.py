@@ -357,14 +357,16 @@ def test_agy_lane_kills_lingering_descendant_after_parent_exit(tmp_path: Path):
     assert rcpt["state"] == "complete"
     assert rcpt["outputDrainTimedOut"] is False
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-    k32 = ctypes.windll.kernel32
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     handle = k32.OpenProcess(0x1000, False, child_pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if handle:
         exit_code = ctypes.c_ulong()
         ok = k32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
         k32.CloseHandle(handle)
-        if ok:
-            assert exit_code.value != 259  # STILL_ACTIVE
+        assert ok, "GetExitCodeProcess failed"
+        assert exit_code.value != 259  # STILL_ACTIVE
+    else:
+        assert ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER (process exited)
 
 
 def test_agy_lane_long_prompt_short_nonblank_response_completes(tmp_path: Path):
