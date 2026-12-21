@@ -2520,10 +2520,26 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'archive': HEX,
             }
             next_fd = {'n': 100}
+            fd_paths = {}
+            fd_pos = {}
             closed = []
             def fake_open(path, flags, *a, **kw):
                 next_fd['n'] += 1
-                return next_fd['n']
+                fd = next_fd['n']
+                dfd = kw.get('dir_fd')
+                fd_paths[fd] = (fd_paths[dfd] / path) if dfd is not None else Path(path)
+                fd_pos[fd] = 0
+                return fd
+            def fake_lseek(fd, pos, how):
+                fd_pos[fd] = pos
+                return pos
+            def fake_read(fd, n):
+                p = fd_paths[fd]
+                data = p.read_bytes() if p.is_file() else b''
+                off = fd_pos[fd]
+                chunk = data[off:off + n]
+                fd_pos[fd] = off + len(chunk)
+                return chunk
             fake_path = type('FakePath', (), {
                 'exists': staticmethod(lambda p: True if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
                 '__getattr__': lambda self, item: getattr(os.path, item),
@@ -2531,6 +2547,8 @@ Add-Content "$PSScriptRoot/calls" $Id
             fake_os = type('FakeOs', (), {
                 'name': 'posix',
                 'open': staticmethod(fake_open),
+                'lseek': staticmethod(fake_lseek),
+                'read': staticmethod(fake_read),
                 'fdopen': staticmethod(lambda fd, mode='wb': open(root / f'.mock_fd_{fd}', mode)),
                 'unlink': staticmethod(lambda *a, **kw: None),
                 'replace': staticmethod(lambda *a, **kw: None),
@@ -2597,6 +2615,107 @@ Add-Content "$PSScriptRoot/calls" $Id
                     with gate._pin_directory(vdir, immutable=True):
                         pass
             self.assertEqual(closed, [91])
+
+    def test_r144_luna_a1_posix_pin_directory_blocks_ancestor_swap(self):
+        """adversary 7ab2f5fd A1: child directories under root open strictly via dir_fd + O_NOFOLLOW from the pinned root FD."""
+        snap_orig = os.stat_result((0o040755, 100, 7, 2, 0, 0, 0, 100, 200, 300))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'state'
+            child = root / 'run'
+            child.mkdir(parents=True)
+            opens = []
+            closed = []
+            def rec_open(path, flags, *a, **kw):
+                fd = 200 + len(opens)
+                opens.append((str(path), flags, kw.get('dir_fd'), fd))
+                return fd
+            fake_os = type('FakeOsChain', (), {
+                'name': 'posix',
+                'open': staticmethod(rec_open),
+                'fstat': staticmethod(lambda fd: snap_orig),
+                'lstat': staticmethod(lambda p: snap_orig),
+                'close': staticmethod(closed.append),
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(gate, 'os', fake_os):
+                with gate._pin_directory(child, root=root) as fds:
+                    self.assertEqual(len(opens), 2)
+                    self.assertIsNone(opens[0][2])
+                    self.assertEqual(opens[1][0], 'run')
+                    self.assertEqual(opens[1][2], opens[0][3])
+                    self.assertEqual(fds[child], opens[1][3])
+            self.assertEqual(closed, [opens[1][3], opens[0][3]])
+
+    def test_r144_luna_a1_posix_capture_mesh_hashes_pinned_fd_and_uses_dir_fd(self):
+        """adversary 7ab2f5fd A1 sibling: _pin_readonly_files walks from common anchor via dir_fd and capture_mesh verifies the pinned FD bytes."""
+        snap = os.stat_result((0o100644, 42, 7, 1, 0, 0, 12, 100, 200, 300))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dll = root / 'igpu_recon_cuda.dll'
+            harness = root / 'MLVApp.exe'
+            oracle = root / 'pipeline_tests.exe'
+            stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + SHA.encode() + b'|dirty=0'
+            for path in (dll, harness, oracle):
+                path.write_bytes(stamp)
+            vdir = root / 'vectors'
+            vdir.mkdir()
+            (vdir / 'v1.bin').write_bytes(b'vector-bytes')
+            plan = dict(source=SHA, host='ultra-magnus', attempt=1, cases=['mesh'])
+            (root / 'plan.json').write_text(json.dumps(plan), encoding='utf-8')
+            (root / 'request.json').write_text(json.dumps(plan), encoding='utf-8')
+            binding = {
+                'source': SHA, 'host': 'ultra-magnus', 'exe': gate.digest(harness),
+                'dll': gate.digest(dll), 'debayer': HEX, 'harness': gate.digest(harness),
+                'oracle': gate.digest(oracle), 'vectors': gate.vectors_digest(vdir), 'archive': HEX,
+            }
+            (root / 'binding.json').write_text(json.dumps(binding), encoding='utf-8')
+            identity = {
+                'source': SHA, 'host': 'ultra-magnus', 'exe': binding['harness'],
+                'dll': binding['dll'], 'debayer': HEX, 'archive': HEX,
+            }
+            next_fd = {'n': 300}
+            fd_paths = {}
+            fd_pos = {}
+            opens = []
+            def rec_open(path, flags, *a, **kw):
+                next_fd['n'] += 1
+                fd = next_fd['n']
+                dfd = kw.get('dir_fd')
+                resolved = (fd_paths[dfd] / path) if dfd is not None else Path(path)
+                fd_paths[fd] = resolved
+                fd_pos[fd] = 0
+                opens.append((str(path), dfd, resolved))
+                return fd
+            def fake_lseek(fd, pos, how):
+                fd_pos[fd] = pos
+                return pos
+            def tampered_read(fd, n):
+                p = fd_paths[fd]
+                data = b'TAMPERED-SWAPPED-BINARY' if p == harness else (p.read_bytes() if p.is_file() else b'')
+                off = fd_pos[fd]
+                chunk = data[off:off + n]
+                fd_pos[fd] = off + len(chunk)
+                return chunk
+            fake_path = type('FakePath', (), {
+                'exists': staticmethod(lambda p: True if str(p).startswith('/proc/self/fd/') else os.path.exists(p)),
+                '__getattr__': lambda self, item: getattr(os.path, item),
+            })()
+            fake_os = type('FakeOsSibling', (), {
+                'name': 'posix', 'open': staticmethod(rec_open), 'lseek': staticmethod(fake_lseek),
+                'read': staticmethod(tampered_read), 'fstat': staticmethod(lambda fd: snap),
+                'lstat': staticmethod(lambda p: snap), 'close': staticmethod(lambda fd: None),
+                'path': fake_path, '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(gate, 'os', fake_os), \
+                 mock.patch.object(gate, 'build_identity', return_value=identity), \
+                 mock.patch.object(gate.platform, 'node', return_value='ultra-magnus'), \
+                 mock.patch.object(gate.subprocess, 'run') as mock_run:
+                with self.assertRaisesRegex(ValueError, 'mesh executable mismatch'):
+                    gate.capture_mesh(root, dll, harness, oracle, vdir)
+                mock_run.assert_not_called()
+            harness_opens = [o for o in opens if o[0] == 'MLVApp.exe']
+            self.assertEqual(len(harness_opens), 1)
+            self.assertIsNotNone(harness_opens[0][1])
 
     def test_r114_luna_a1_measured_false_build_manifest_sha_reconciles(self):
         with tempfile.TemporaryDirectory() as tmp:

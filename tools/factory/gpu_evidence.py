@@ -660,11 +660,34 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
         vector_files = [p for p in sorted(active_vectors.rglob('*')) if not p.is_dir()] if active_vectors.is_dir() else [active_vectors]
         with _pin_readonly_files(list(files.values()) + vector_files) as pinned_fds, \
              _pin_directory(active_vectors, immutable=True) as vec_dir_fds:
-            require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
-            require((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
             stamp = b'MLVAPP_BUILDSTAMP_v1|sha=' + plan['source'].encode() + b'|dirty=0'
-            require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
-            require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
+            if os.name != 'nt':
+                for req_p in (harness, oracle, dll):
+                    rfd = pinned_fds.get(req_p)
+                    require(rfd is not None, 'pinned executable fd missing')
+                    require(os.path.exists(f'/proc/self/fd/{rfd}'), 'pinned executable fd unavailable')
+                if active_vectors.is_dir():
+                    require(vec_dir_fds.get(active_vectors) is not None, 'pinned vectors fd missing')
+                    require(os.path.exists(f'/proc/self/fd/{vec_dir_fds[active_vectors]}'), 'pinned input fd unavailable')
+                    vh = hashlib.sha256()
+                    for vf in vector_files:
+                        rel = vf.relative_to(active_vectors).as_posix().encode('utf-8')
+                        vh.update(rel + b'\0' + _read_pinned_fd(pinned_fds[vf]) + b'\0')
+                    require(vh.hexdigest() == vec_sha, 'mesh vectors mismatch')
+                else:
+                    require(os.path.exists(f'/proc/self/fd/{pinned_fds[active_vectors]}'), 'pinned input fd unavailable')
+                harness_bytes = _read_pinned_fd(pinned_fds[harness], max_bytes=256 * 1024 * 1024)
+                oracle_bytes = _read_pinned_fd(pinned_fds[oracle], max_bytes=256 * 1024 * 1024)
+                require(hashlib.sha256(harness_bytes).hexdigest() == record['harness']
+                        and hashlib.sha256(oracle_bytes).hexdigest() == record['oracle']
+                        and _digest_pinned_fd(pinned_fds[dll]) == record['dll'], 'mesh executable mismatch')
+                require(stamp in harness_bytes, 'missing clean stamp in harness')
+                require(stamp in oracle_bytes, 'missing clean stamp in oracle')
+            else:
+                require(all(digest(p) == record[k] for k, p in files.items()), 'mesh executable mismatch')
+                require((not active_vectors.is_dir()) or vectors_digest(active_vectors) == vec_sha, 'mesh vectors mismatch')
+                require(stamp in read_no_reparse(harness, label='harness'), 'missing clean stamp in harness')
+                require(stamp in read_no_reparse(oracle, label='oracle'), 'missing clean stamp in oracle')
             require(not any((folder / name).exists() for name in
                             ('mesh.log', 'oracles.log', 'mesh-run.json', 'result.json')), 'occupied mesh request')
             cases = ':'.join('DualIsoPipeline.' + case for case in ORACLES)
@@ -974,6 +997,30 @@ def plan_for(sha, paths, host, attempt=1):
     return dict(source=sha, host=host, attempt=attempt, cases=affected(paths))
 
 
+def _read_pinned_fd(fd, max_bytes=None):
+    """Read all bytes from an open POSIX file descriptor and rewind to offset 0."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks = []
+    total = 0
+    try:
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if max_bytes is not None and total > max_bytes:
+                raise ValueError('pinned file exceeds size limit')
+            chunks.append(chunk)
+    finally:
+        os.lseek(fd, 0, os.SEEK_SET)
+    return b''.join(chunks)
+
+
+def _digest_pinned_fd(fd):
+    """Return lowercase SHA-256 hex digest of an open POSIX file descriptor."""
+    return hashlib.sha256(_read_pinned_fd(fd)).hexdigest()
+
+
 @contextlib.contextmanager
 def _pin_directory(directory, root=None, immutable=False):
     """Hold non-share-delete handles for directory (and ancestors under root) on Windows."""
@@ -989,15 +1036,41 @@ def _pin_directory(directory, root=None, immutable=False):
         if immutable and directory.is_dir():
             targets.extend(p for p in sorted(directory.rglob('*')) if p.is_dir())
     if os.name != 'nt':
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_DIRECTORY', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
         fds = []
+        opened = {}
         def _dir_snap(st):
             if immutable:
                 return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
             return (st.st_dev, st.st_ino)
+        def _open_dir_entry(path_obj, parent_fd=None, part=None):
+            if path_obj in opened:
+                return opened[path_obj]
+            fd = os.open(str(path_obj), dir_flags) if parent_fd is None else os.open(part, dir_flags, dir_fd=parent_fd)
+            opened[path_obj] = fd
+            fds.append((path_obj, fd, _dir_snap(os.fstat(fd))))
+            return fd
         try:
-            for target in targets:
-                fd = os.open(str(target), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-                fds.append((target, fd, _dir_snap(os.fstat(fd))))
+            if root is not None:
+                cur = root
+                cur_fd = _open_dir_entry(cur)
+                for part in directory.relative_to(root).parts:
+                    cur = cur / part
+                    cur_fd = _open_dir_entry(cur, cur_fd, part)
+            else:
+                base_fd = _open_dir_entry(directory)
+                if immutable and directory.is_dir():
+                    for sub in sorted(p for p in directory.rglob('*') if p.is_dir()):
+                        cur = directory
+                        cur_fd = base_fd
+                        for part in sub.relative_to(directory).parts:
+                            cur = cur / part
+                            cur_fd = _open_dir_entry(cur, cur_fd, part)
             yield {target: fd for target, fd, _ in fds}
             for target, fd, snap in fds:
                 require(
@@ -1033,17 +1106,67 @@ def _pin_directory(directory, root=None, immutable=False):
 
 
 @contextlib.contextmanager
-def _pin_readonly_files(paths):
+def _pin_readonly_files(paths, root=None):
     """Hold non-share-write/delete handles for bound executables/DLLs while running."""
     if os.name != 'nt':
-        fds = []
+        dir_flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_DIRECTORY', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+        )
+        file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        dir_fds = []
+        dir_opened = {}
+        file_fds = []
+        def _open_dir_chain(parent_dir, anchor):
+            if anchor is None:
+                return None
+            if anchor not in dir_opened:
+                afd = os.open(str(anchor), dir_flags)
+                st = os.fstat(afd)
+                dir_opened[anchor] = afd
+                dir_fds.append((anchor, afd, (st.st_dev, st.st_ino)))
+            cur = anchor
+            cur_fd = dir_opened[anchor]
+            for part in parent_dir.relative_to(anchor).parts:
+                cur = cur / part
+                if cur not in dir_opened:
+                    cfd = os.open(part, dir_flags, dir_fd=cur_fd)
+                    st = os.fstat(cfd)
+                    dir_opened[cur] = cfd
+                    dir_fds.append((cur, cfd, (st.st_dev, st.st_ino)))
+                cur_fd = dir_opened[cur]
+            return cur_fd
         try:
+            anchor = root
+            if anchor is None and len(paths) > 1:
+                try:
+                    parents = [p.parent if hasattr(p, 'parent') else Path(p).parent for p in paths]
+                    common = os.path.commonpath([str(pr) for pr in parents])
+                    anchor = type(parents[0])(common) if hasattr(parents[0], 'parent') else Path(common)
+                except ValueError:
+                    anchor = None
             for p in paths:
-                fd = os.open(str(p), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                path_obj = p if hasattr(p, 'parent') else Path(p)
+                use_anchor = anchor if (anchor is not None and (path_obj.parent == anchor or anchor in path_obj.parent.parents)) else None
+                parent_fd = _open_dir_chain(path_obj.parent, use_anchor)
+                if parent_fd is not None:
+                    fd = os.open(path_obj.name, file_flags, dir_fd=parent_fd)
+                else:
+                    fd = os.open(str(p), file_flags)
                 st = os.fstat(fd)
-                fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
-            yield {p: fd for p, fd, _ in fds}
-            for p, fd, snap in fds:
+                file_fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
+            yield {p: fd for p, fd, _ in file_fds}
+            for dir_path, dfd, dsnap in dir_fds:
+                st_dfd = os.fstat(dfd)
+                st_dpath = os.lstat(str(dir_path))
+                require(
+                    (st_dfd.st_dev, st_dfd.st_ino) == dsnap
+                    and (st_dpath.st_dev, st_dpath.st_ino) == dsnap,
+                    'pinned directory changed',
+                )
+            for p, fd, snap in file_fds:
                 st_fd = os.fstat(fd)
                 st_path = os.lstat(str(p))
                 require(
@@ -1052,8 +1175,10 @@ def _pin_readonly_files(paths):
                     'mesh executable mismatch',
                 )
         finally:
-            for _, fd, _ in reversed(fds):
+            for _, fd, _ in reversed(file_fds):
                 os.close(fd)
+            for _, dfd, _ in reversed(dir_fds):
+                os.close(dfd)
         return
     from ctypes import wintypes
     k32 = ctypes.WinDLL('kernel32', use_last_error=True)
