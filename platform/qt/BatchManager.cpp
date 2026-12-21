@@ -1880,6 +1880,18 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Select a CinemaDNG job with at least one clip to verify with." );
         return false;
     }
+    // the start's look holds the map state lock as every later look does, so it never reads an install's provisional
+    // sequence; with the lock not held (an install in flight) nothing starts
+    unsigned long long lookedMapState = 0;
+    {
+        const FpmMapStateLock look;   // r11 (adversary d79713ec A4)
+        if( !look.held() )
+        {
+            if( error ) *error = tr( "Focus pixel maps are being installed. Verify once the install is done." );
+            return false;
+        }
+        lookedMapState = m_mapStateGeneration ? m_mapStateGeneration() : 0;
+    }
 
     /* Mark active immediately so cancellation and queue exclusion cover the entire async setup stage.
      * Identity probing (nvidia-smi + binary hashing), scratch creation, and job-doc writes all run
@@ -1889,7 +1901,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     m_proofRun.active = true;
     m_proofRun.settingUp = true;
     /* r7 (adversary c918ce8b A3): both renders and the comparison must see this map state (verifyProofHeld) */
-    m_proofMapStateGeneration = m_mapStateGeneration ? m_mapStateGeneration() : 0;
+    m_proofMapStateGeneration = lookedMapState;
 
     const BatchJob sourceJob = q->job;
     const qint64 framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
@@ -2303,7 +2315,10 @@ void BatchManager::cancelGpuVerification()
  * nothing the renders used). */
 bool BatchManager::verifyProofHeld( bool decisionHolds )
 {
-    const bool mapsChanged = proofMapsChanged();
+    // the look holds the map state lock: an install's provisional sequence (moved before its maps change, put back
+    // when none did) is never seen, and a lock not held is changed maps
+    const FpmMapStateLock look;   // r11 (adversary d79713ec A4)
+    const bool mapsChanged = !look.held() || proofMapsChanged();
     if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;
     emit gpuProofStatus( mapsChanged ? tr( "GPU verification cancelled: the focus pixel maps changed while it ran" )
                                      : tr( "GPU verification cancelled: a focus pixel map decision is open in the window" ) );
