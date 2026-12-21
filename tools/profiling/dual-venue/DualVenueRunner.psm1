@@ -1817,6 +1817,148 @@ function Get-DvDisplayEvidence {
     }
 }
 
+function Get-DvForegroundEvidence {
+    <#
+    .SYNOPSIS
+    The receipt's `foreground` block (VENUE-LEG-FOREGROUND-VERIFIED-GATE-1): was the app window the OS foreground in a fullscreen playback leg? Read from the app's own
+    records only: the LAST `gui_smoke.foreground_request requested=1 verified=<0|1>` (MainWindow.cpp logs it before and after the window placement; the last one is the
+    measured window) and the MEASURED session's `playback_smoke.foreground` (foreground_at_begin / foreground_at_gate / foreground_lost_count). e0ae29e4 (r2) logged
+    verified=0 twice and foreground_at_begin=0 foreground_at_gate=0, and its PRESENTMON_UNAVAILABLE became a counted product FAIL.
+
+    `applies` only when the display block says fullscreen was requested AND observed (Get-DvDisplayEvidence). Then, FAIL CLOSED:
+      UNKNOWN       no foreground_request record (the build that logs a fullscreen placement logs this line in the same function, before AND after the placement), or one
+                    is unreadable, or the last one does not come after the last gui_smoke.window_placement record (r2, r1 adversary A5: it would describe the window
+                    before it went full screen)
+      NOT_VERIFIED  the last record, or any record after the placement (r3, r2 adversary A2), says verified=0; or any playback_smoke.foreground record is not the
+                    app's exact grammar (r2/r3, A3/A4/A5/A6); or ANY record of the measured
+                    session repeats a key, or does not say telemetry_enabled=1, foreground_at_begin=1, foreground_at_gate=1 and foreground_lost_count=0 (r2, A1/A3: the
+                    app writes this record only with telemetry on, so another telemetry value is unreadable, and a bad record is not hidden by a later good one)
+      VERIFIED      otherwise (an absent session record does not block by itself)
+    Every value is compared ORDINALLY (r2, A2: PowerShell's -ceq is a culture comparison that ignores a zero-width space).
+    and `blocks` is true for UNKNOWN and NOT_VERIFIED. Not applicable (windowed, unknown or mismatched mode, an export leg with no display block): NOT_APPLICABLE and
+    blocks false, with the fields still read from the log (recorded, not gated). Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
+    #>
+    param([AllowNull()]$Display, [AllowNull()][AllowEmptyString()][string]$LogText)
+    $ordinal = [StringComparison]::Ordinal
+    $requests = [System.Collections.Generic.List[object]]::new()   # every foreground_request record in order: @{ at = line index; verified = $true | $false | $null (unreadable) }
+    $lastPlacementAt = -1
+    # Records are matched on the quote-masked record body only (Get-DvLogRecordBodies), anchored at the record start, culture-invariant ($script:DvCi). A record is FOUND
+    # by its name case-insensitively and READ case-sensitively (?-i:) against the app's exact text, so an upper-case or Kelvin-sign spelling, an extra token or a
+    # quoted value is a record that is unreadable, never a verdict.
+    $requestRecord = $script:DvRecordStart + 'gui_smoke\.foreground_request(?!' + $script:DvNameChar + ')'
+    $requestWhole = $script:DvRecordStart + '(?-i:gui_smoke\.foreground_request requested=1 verified=(?<v>[01]))\z'
+    $placementRecord = $script:DvRecordStart + 'gui_smoke\.window_placement(?!' + $script:DvNameChar + ')'
+    $sessionRecord = $script:DvRecordStart + 'playback_smoke\.foreground(?!' + $script:DvNameChar + ')'
+    # r2 (r1 adversary A3/A4), r3 (r2 adversary A5/A6): the app's own grammar (MainWindow.cpp:40165): the marker, ` session=<n>` (canonical: no leading zero), then
+    # ` <key>=<value>` tokens each after ONE ASCII space, a key lower-case ASCII and a value a decimal count or `<W>x<H>` -- every field the app writes. Read
+    # case-sensitively, after the marker only, so a bracketed record-start prefix never supplies one; a tab, a double space, an upper-case key, a quoted or empty
+    # value or a LOCATION_UNREADABLE tail makes the record unreadable. (A new field of another shape must be added here: until it is, a fullscreen leg fails closed.)
+    $sessionWhole = $script:DvRecordStart + '(?-i:playback_smoke\.foreground session=(?<s>0|[1-9][0-9]{0,17})(?<rest>(?: [a-z0-9_]+=[0-9]{1,18}(?:x[0-9]{1,18})?)*))\z'
+    $session = $null
+    if (-not [string]::IsNullOrEmpty($LogText)) { $session = (Get-DvSmokeSummaryFields -LogText $LogText).session }
+    $sessionRecords = [System.Collections.Generic.List[object]]::new()   # the measured session's records in order: a key table each, $null for one that repeats a key
+    $unreadableSessionRecords = 0
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    # r3 (r2 adversary A4): the location cutter (Get-DvLogRecordBody) removes a trailing ` (...)` group from the body, so a field written there was never read and never
+    # refused. For these two records the text it removed must hold no `=`: a Qt location (`(file:line, function)`) has none, and anything else is unreadable.
+    $unmasked = Get-DvLogRecordBodies -LogText $LogText -Unmasked
+    [string[]]$rawLines = @()   # (assigned, never through $(...): a one-line log would unroll to a scalar string)
+    if (-not [string]::IsNullOrEmpty($LogText)) { $rawLines = $LogText -split $script:DvLogLineBreak }
+    $cutHoldsField = {
+        param([int]$At)
+        if ($rawLines.Count -ne $unmasked.Count) { return $true }
+        $raw = $rawLines[$At]; $kept = $unmasked[$At]
+        $cut = $(if ($raw.StartsWith($kept, [StringComparison]::Ordinal)) { $raw.Substring($kept.Length) } else { $raw })
+        $cut.IndexOf([char]'=') -ge 0
+    }
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        $body = $bodies[$i]
+        if ([regex]::IsMatch($body, $placementRecord, $script:DvCi)) { $lastPlacementAt = $i; continue }
+        if ([regex]::IsMatch($body, $requestRecord, $script:DvCi)) {
+            $m = [regex]::Match($body, $requestWhole, $script:DvCi)
+            $v = $null
+            if ($m.Success -and -not (& $cutHoldsField $i)) { $v = [string]::Equals($m.Groups['v'].Value, '1', $ordinal) }
+            $requests.Add([pscustomobject]@{ at = $i; verified = $v })
+            continue
+        }
+        if (-not [regex]::IsMatch($body, $sessionRecord, $script:DvCi)) { continue }
+        $m = [regex]::Match($body, $sessionWhole, $script:DvCi)
+        if (-not $m.Success -or (& $cutHoldsField $i)) { $unreadableSessionRecords++; continue }
+        if ($null -eq $session -or -not [string]::Equals($m.Groups['s'].Value, [string]$session, $ordinal)) { continue }
+        $keys = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        $repeats = $false
+        foreach ($t in [regex]::Matches($m.Groups['rest'].Value, ' (?<k>[a-z0-9_]+)=(?<v>[0-9x]+)')) {
+            $k = $t.Groups['k'].Value
+            # a second `session` key (A3) or any repeated key: the record does not say ONE value for it
+            if ($keys.ContainsKey($k) -or [string]::Equals($k, 'session', $ordinal)) { $repeats = $true } else { $keys[$k] = $t.Groups['v'].Value }
+        }
+        # (added directly: a Dictionary returned through $(...) would be unrolled into its pairs)
+        if ($repeats) { $sessionRecords.Add($null) } else { $sessionRecords.Add($keys) }
+    }
+    $lastRecord = $null
+    if ($sessionRecords.Count -gt 0) { $lastRecord = $sessionRecords[$sessionRecords.Count - 1] }
+    $asCount = {
+        param([string]$Key)
+        if ($null -eq $lastRecord -or -not $lastRecord.ContainsKey($Key)) { return $null }
+        $v = $lastRecord[$Key]
+        if ($v -cmatch '^[0-9]{1,9}\z') { [int]$v } else { $null }
+    }
+    $requestCount = $requests.Count
+    $unreadableRequests = @($requests | Where-Object { $null -eq $_.verified }).Count
+    $requestVerified = $null
+    if ($requestCount -gt 0) { $requestVerified = $requests[$requestCount - 1].verified }
+    # r3 (r2 adversary A2): EVERY request after the placement must say verified=1 -- a later success does not undo a failed request for the window that was measured
+    $afterPlacement = @($requests | Where-Object { $_.at -gt $lastPlacementAt })
+    $failedAfter = @($afterPlacement | Where-Object { $_.verified -eq $false })
+    $verdict = 'VERIFIED'
+    $reason = $null
+    $where = "for measured session $session"
+    if ($requestCount -eq 0) { $verdict = 'UNKNOWN'; $reason = 'the run log has no gui_smoke.foreground_request record, so whether the app window was the OS foreground is unknown' }
+    elseif ($unreadableRequests -gt 0) { $verdict = 'UNKNOWN'; $reason = "gui_smoke.foreground_request is unreadable ($unreadableRequests of $requestCount records are not 'requested=1 verified=<0|1>')" }
+    elseif ($lastPlacementAt -lt 0 -or $afterPlacement.Count -eq 0) {
+        $verdict = 'UNKNOWN'
+        $reason = 'no gui_smoke.foreground_request record follows the gui_smoke.window_placement record, so none describes the measured fullscreen window'
+    }
+    elseif ($requestVerified -ne $true) { $verdict = 'NOT_VERIFIED'; $reason = "gui_smoke.foreground_request verified=0 (last of $requestCount)" }
+    elseif ($failedAfter.Count -gt 0) {
+        $verdict = 'NOT_VERIFIED'
+        $reason = "gui_smoke.foreground_request verified=0 (record $($requests.IndexOf($failedAfter[0]) + 1) of $requestCount, after the window placement; a later verified=1 does not undo it)"
+    }
+    elseif ($unreadableSessionRecords -gt 0) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground is unreadable ($unreadableSessionRecords record(s) are not the app's 'session=<n> <key>=<value> ...' text)" }
+    else {
+        for ($n = 0; $n -lt $sessionRecords.Count -and $verdict -ceq 'VERIFIED'; $n++) {
+            $rec = $sessionRecords[$n]
+            $tag = $(if ($sessionRecords.Count -gt 1) { " (record $($n + 1) of $($sessionRecords.Count))" } else { '' })
+            if ($null -eq $rec) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground repeats a key $where$tag"; break }
+            foreach ($want in @(@('telemetry_enabled', '1'), @('foreground_at_begin', '1'), @('foreground_at_gate', '1'), @('foreground_lost_count', '0'))) {
+                if (-not $rec.ContainsKey($want[0])) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0]) is absent $where$tag"; break }
+                if (-not [string]::Equals($rec[$want[0]], $want[1], $ordinal)) { $verdict = 'NOT_VERIFIED'; $reason = "playback_smoke.foreground $($want[0])=$($rec[$want[0]]) $where$tag"; break }
+            }
+        }
+    }
+    # r3 (r2 adversary A1): the display parser can lose a genuine placement to a location path that spells one (observedMode UNKNOWN), which made a background fullscreen
+    # run NOT_APPLICABLE. A fullscreen request whose observed mode is UNKNOWN while the record bodies hold a placement record is held to the gate (fail closed).
+    $requestedMode = [string](Get-DvProp $Display 'requestedMode'); $observedMode = [string](Get-DvProp $Display 'observedMode')
+    $applies = ($null -ne $Display -and $requestedMode -ceq 'fullscreen' -and ($observedMode -ceq 'fullscreen' -or ($observedMode -ceq 'UNKNOWN' -and $lastPlacementAt -ge 0)))
+    if (-not $applies) {
+        $why = $(if ($null -eq $Display) { 'the leg has no display block (an export leg)' } else { "requested $([string](Get-DvProp $Display 'requestedMode')), observed $([string](Get-DvProp $Display 'observedMode'))" })
+        $reason = "not a fullscreen leg that ran fullscreen ($why): recorded, not gated" + $(if ($null -ne $reason) { "; the log says $reason" } else { '' })
+        $verdict = 'NOT_APPLICABLE'
+    }
+    [ordered]@{
+        applies = $applies
+        requestLineCount = $requestCount
+        requestVerified = $requestVerified
+        sessionRecordPresent = ($sessionRecords.Count -gt 0 -or $unreadableSessionRecords -gt 0)
+        foregroundAtBegin = (& $asCount 'foreground_at_begin')
+        foregroundAtGate = (& $asCount 'foreground_at_gate')
+        foregroundLostCount = (& $asCount 'foreground_lost_count')
+        verdict = $verdict
+        reason = $reason
+        blocks = ($verdict -cin @('UNKNOWN', 'NOT_VERIFIED'))
+    }
+}
+
 function Get-DvUnpacedEvidence {
     <#
     .SYNOPSIS
@@ -3644,19 +3786,22 @@ function Get-DvKeys($Object) {
 
 function Test-DvJsonEquivalent {
     # Structural equality of two parsed-JSON values: numbers compare as doubles (a JSON round trip may turn 900.0 into 900), strings
-    # case-sensitively, objects by key set and member, arrays by order. $null equals only $null.
+    # ORDINALLY, objects by key set (ordinal names) and member, arrays by order. $null equals only $null.
+    # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 r2 (r1 adversary A6): ordinal, not -ceq / Sort-Object -CaseSensitive. Those are culture comparisons that ignore a soft
+    # hyphen or a zero-width character, so a stored `VERI<U+00AD>FIED` equalled a derived `VERIFIED` for every caller of this function.
     param($A, $B)
     if ($null -eq $A -or $null -eq $B) { return ($null -eq $A -and $null -eq $B) }
     if (Test-DvNumber $A) { return ((Test-DvNumber $B) -and ([double]$A -eq [double]$B)) }
     if ($A -is [bool]) { return (($B -is [bool]) -and $A -eq $B) }
-    if ($A -is [string]) { return (($B -is [string]) -and $A -ceq $B) }
+    if ($A -is [string]) { return (($B -is [string]) -and [string]::Equals($A, $B, [StringComparison]::Ordinal)) }
     $aMap = ($A -is [System.Collections.IDictionary]) -or ($A -is [System.Management.Automation.PSCustomObject])
     $bMap = ($B -is [System.Collections.IDictionary]) -or ($B -is [System.Management.Automation.PSCustomObject])
     if ($aMap -or $bMap) {
         if (-not ($aMap -and $bMap)) { return $false }
-        $ak = @(Get-DvKeys $A | Sort-Object -CaseSensitive); $bk = @(Get-DvKeys $B | Sort-Object -CaseSensitive)
+        [string[]]$ak = @(Get-DvKeys $A); [string[]]$bk = @(Get-DvKeys $B)
         if ($ak.Count -ne $bk.Count) { return $false }
-        for ($i = 0; $i -lt $ak.Count; $i++) { if ($ak[$i] -cne $bk[$i]) { return $false } }
+        [Array]::Sort($ak, [StringComparer]::Ordinal); [Array]::Sort($bk, [StringComparer]::Ordinal)
+        for ($i = 0; $i -lt $ak.Count; $i++) { if (-not [string]::Equals($ak[$i], $bk[$i], [StringComparison]::Ordinal)) { return $false } }
         foreach ($k in $ak) { if (-not (Test-DvJsonEquivalent (Get-DvProp $A $k) (Get-DvProp $B $k))) { return $false } }
         return $true
     }
@@ -7383,6 +7528,36 @@ function Test-DvReceiptValid {
                 }
             }
             if ($displayVerdict.blocks) { $invalid.Add("DISPLAY_MODE_NOT_HONOURED: $($displayVerdict.reason); a leg that did not run in the display mode it names is not a valid measurement") }
+            # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 (e0ae29e4): the foreground verdict re-derived from the HASHED run log and the re-derived display verdict. A PASS/FAIL whose
+            # fullscreen window the log does not prove was the OS foreground is refused whether or not the receipt carries a foreground block (an older receipt has none).
+            $foregroundVerdict = Get-DvForegroundEvidence -Display $displayVerdict -LogText $ev.logText
+            $storedForeground = Get-DvProp $Receipt 'foreground'
+            if ($null -ne $storedForeground) {
+                # r2 (r1 adversary A6/A7): the stored block is compared WHOLE -- every member, by ordinal name and ordinal value (Test-DvJsonEquivalent) -- so no member
+                # the log does not derive survives, and a soft hyphen or zero-width character inside a value is a different value
+                if (-not (($storedForeground -is [System.Collections.IDictionary]) -or ($storedForeground -is [System.Management.Automation.PSCustomObject]))) {
+                    $invalid.Add('FOREGROUND_NOT_FROM_EVIDENCE: foreground is not an object; the hashed run log derives a foreground block')
+                } else {
+                    $storedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@(Get-DvKeys $storedForeground), [System.StringComparer]::Ordinal)
+                    $derivedNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($foregroundVerdict.Keys), [System.StringComparer]::Ordinal)
+                    $allNames = [System.Collections.Generic.List[string]]::new([string[]]@($foregroundVerdict.Keys))
+                    foreach ($k in $storedNames) { if (-not $derivedNames.Contains($k)) { $allNames.Add($k) } }
+                    foreach ($k in $allNames) {
+                        if (-not ($storedNames.Contains($k) -and $derivedNames.Contains($k)) -or -not (Test-DvJsonEquivalent (Get-DvProp $storedForeground $k) $foregroundVerdict[$k])) {
+                            $invalid.Add("FOREGROUND_NOT_FROM_EVIDENCE: foreground.$k is not what the hashed run log derives")
+                        }
+                    }
+                }
+            }
+            # r2 (r1 adversary A6): ConvertFrom-Json keeps only the LAST of two same-name members, so a duplicate foreground block or member shows only in the text.
+            # r3 (r2 adversary A3): asked whatever the parsed block is -- a last `foreground: null` hid a first block from a check that ran on a non-null block only.
+            $foregroundText = Get-DvReceiptTextForegroundFacts -ReceiptText $ReceiptText
+            if ($foregroundText.duplicate -or ($foregroundText.unreadable -and $null -ne $storedForeground)) {
+                $invalid.Add('FOREGROUND_DUPLICATE_MEMBER: the receipt text names foreground, or a member inside it, more than once (or cannot be read to rule that out); the parsed receipt kept only the last')
+            }
+            if ($outcome -in @('PASS', 'FAIL') -and $foregroundVerdict.blocks) {
+                $invalid.Add("FOREGROUND_NOT_VERIFIED: $($foregroundVerdict.reason); a fullscreen leg whose window was not the OS foreground is not a valid measurement")
+            }
             # CUDA-HEADROOM-1: an unpaced leg the app did not run unpaced is the pace wall, not throughput (Get-DvUnpacedEvidence).
             $unpacedVerdict = Get-DvUnpacedEvidence -Spec $spec -LogText $ev.logText
             if ($unpacedVerdict.blocks) { $invalid.Add("UNPACED_NOT_HONOURED: $($unpacedVerdict.reason); a paced run is no throughput measurement") }
@@ -9056,6 +9231,9 @@ function New-DvReceipt {
         # DUAL-VENUE-DISPLAY-MATRIX-1: the display mode the leg requested, the one the app ran in and the window it presented in (Get-DvDisplayEvidence), next to the scale block.
         # Present on EVERY receipt that names a leg spec (observedMode 'UNKNOWN' until a run log says). A leg that requested a mode the app did not run in is never a PASS/FAIL.
         display = $null
+        # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1: was the app window the OS foreground (Get-DvForegroundEvidence), next to the display block. Filled once a run log is read;
+        # null on an export leg and on a refusal before the run. A fullscreen leg whose log does not prove the foreground is never a PASS/FAIL.
+        foreground = $null
         # LOOK-FULLSCREEN-PARITY-1: the "current look" label the app showed (Get-DvLookLabelEvidence), next to the display block. Informational, never a gate.
         lookLabel = $null
         # VENUE-NATIVE-LEG-LOOKLEG-LABEL-1 r1: did Look Assist actually run in this leg, and with which flavor? FAIL CLOSED: false / null until Invoke-VenueLeg shows the
@@ -9269,6 +9447,31 @@ function Get-DvReceiptTextDisplayPathFacts {
         # SAME check decides `unreadable` here. The member walk above skips such a name (it is neither `venue` nor `displayPath`), so carries / duplicate stay as they were.
         $facts.unreadable = -not (Test-DvJsonTextReadable -Element $root)
     } catch { $facts = $unreadableFacts }
+    finally { $doc.Dispose() }
+    $facts
+}
+
+function Get-DvReceiptTextForegroundFacts {
+    # VENUE-LEG-FOREGROUND-VERIFIED-GATE-1 r2 (r1 adversary A6): does the receipt TEXT name `foreground` more than once at the root, or a member more than once inside
+    # a foreground object (any letter case)? ConvertFrom-Json keeps only the last, so the parsed receipt cannot show it -- not even that there was a block when the
+    # last one is null (r3, r2 adversary A3). Returns @{ duplicate; unreadable }: empty text (a caller that passed none) is neither; text that was supplied but that
+    # the strict System.Text.Json reader cannot inspect is `unreadable` (a duplicate cannot be ruled out, as for DISPLAY_PATH_TEXT_UNREADABLE).
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    $facts = [pscustomobject]@{ duplicate = $false; unreadable = $false }
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $facts }
+    $doc = $null
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { $facts.unreadable = $true; return $facts }
+    try {
+        $root = $doc.RootElement
+        if ($root.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { $facts.unreadable = $true; return $facts }
+        $blocks = @(Get-DvJsonMembersNamed -Element $root -Name 'foreground' -SkipUnreadable)
+        if ($blocks.Count -gt 1) { $facts.duplicate = $true; return $facts }
+        foreach ($b in $blocks) {
+            if ($b.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($p in $b.Value.EnumerateObject()) { if (-not $seen.Add([string]$p.Name)) { $facts.duplicate = $true; return $facts } }
+        }
+    } catch { $facts.unreadable = $true }
     finally { $doc.Dispose() }
     $facts
 }
@@ -9709,7 +9912,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvForegroundEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
