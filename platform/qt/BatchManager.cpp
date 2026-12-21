@@ -2710,7 +2710,7 @@ void BatchManager::compareProof()
         const FpmMapStateLock mapsHeld;
         /* r7 fix iteration 1 (adversary a4af68d1 A2): the two renders ran under other maps than the start's, so a
          * mismatch proves nothing about the GPU path; it is neither saved nor allowed to revoke the previous proof. */
-        if( mapState && mapState() != startMapState )
+        if( mapsHeld.held() && mapState && mapState() != startMapState )   /* r13 (adversary 1e3caeb0 A7): only a held look */
         {
             state->mapsChanged = true;
             state->definitiveFailurePersisted = false;
@@ -2796,7 +2796,7 @@ void BatchManager::finishProof( bool record, bool confirmedFailure )
     /* r10 (adversary 17fcbe38 A3 sibling): the look at the maps and the save or revocation below are one step for an install */
     std::unique_ptr<FpmMapStateLock> mapsHeld;
     if( record ) mapsHeld.reset( new FpmMapStateLock );
-    if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */
+    if( record && mapsHeld->held() && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation; r13 (adversary 1e3caeb0 A7): only a held look */
     {
         emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
         record = false;

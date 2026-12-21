@@ -1562,7 +1562,7 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     ASSERT_TRUE(finish.size() > 6);
     ASSERT_EQ(std::string("std::unique_ptr<FpmMapStateLock> mapsHeld;"), finish[3].toStdString());
     ASSERT_EQ(std::string("if( record ) mapsHeld.reset( new FpmMapStateLock );"), finish[4].toStdString());
-    ASSERT_EQ(std::string("if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */"), finish[5].toStdString());
+    ASSERT_EQ(std::string("if( record && mapsHeld->held() && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation; r13 (adversary 1e3caeb0 A7): only a held look */"), finish[5].toStdString());
     // r9: a receipt failure under changed maps revokes nothing and ends the run at once, as a cancellation
     const QString jobEvent = fpmFunctionBody(manager, QStringLiteral("void BatchManager::onJobEvent("));
     const int mapsAtReceipt = jobEvent.indexOf(QStringLiteral("if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */"));
@@ -1572,7 +1572,9 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("if( !mapsHeld->held() )")) < mapsAtReceipt);
     ASSERT_TRUE(mapsAtReceipt < jobEvent.indexOf(QStringLiteral("cancelGpuVerification();"), mapsAtReceipt));
     ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")) < jobEvent.indexOf(QStringLiteral("m_proofRun.confirmedReceiptFailure = true;")));
-    ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapState && mapState() != startMapState )"))
+    // r13 (adversary 1e3caeb0 A7): the comparison worker's look, now only a held one
+    ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapsHeld.held() && mapState && mapState() != startMapState )")) > 0);
+    ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapsHeld.held() && mapState && mapState() != startMapState )"))
                 < manager.indexOf(QStringLiteral("ignoring any later cancelFlag so a confirmed mismatch can never be discarded.")));
     // r11 (adversary d79713ec A4): one line later, after the look under the lock
     ASSERT_EQ(std::string("if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;"), proofHeld[4].toStdString());
