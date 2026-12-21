@@ -896,14 +896,53 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
+if (-not ('MlvLedgerIo' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class MlvLedgerIo {
+    public static void AppendBounded(string path, byte[] bytes, int timeoutMs, out bool rowWritten) {
+        rowWritten = false;
+        if (timeoutMs <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
+        bool written = false;
+        using (var cts = new CancellationTokenSource(timeoutMs)) {
+            var token = cts.Token;
+            var task = Task.Run(() => {
+                token.ThrowIfCancellationRequested();
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                token.ThrowIfCancellationRequested();
+                using (var fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read)) {
+                    token.ThrowIfCancellationRequested();
+                    written = true;
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+            });
+            try {
+                if (!task.Wait(timeoutMs)) {
+                    cts.Cancel();
+                    throw new TimeoutException("dispatch-ledger-budget-exhausted");
+                }
+                task.GetAwaiter().GetResult();
+            } finally {
+                rowWritten = Volatile.Read(ref written);
+            }
+        }
+    }
+}
+'@
+}
+
 function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [hashtable]$WriteState = $null) {
     # MLV-DISPATCH-LEDGER-WRITER-V3-SERIALIZED - the product-ratio guard requires this exact token in BOTH ledger writer files of every
     # registered checkout. Change it only together with a change to how rows are serialized.
     # SERIALIZED with every other ledger writer by one machine-wide mutex. FileMode.Append records EOF
     # as each stream's private offset, so two unserialized writers can overwrite each other's row.
     # Invoke-Workstream.ps1's Write-DispatchReservation takes the SAME mutex name; keep them equal.
-    $dir = Split-Path -Parent $Path
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
     $effectiveWaitMs = if ($DeadlineQpc -gt 0) { [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))) } else { $WaitTimeoutMs }
     if ($effectiveWaitMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
@@ -912,35 +951,21 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     try {
         try { $held = $mutex.WaitOne($effectiveWaitMs) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
-        if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
-            throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
-        }
-        $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read, 4096, ($DeadlineQpc -gt 0))
-        try {
-            if ($DeadlineQpc -gt 0) {
-                $remWriteMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-                if ($remWriteMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                $cts = [System.Threading.CancellationTokenSource]::new($remWriteMs)
-                try {
-                    $writeTask = $stream.WriteAsync($bytes, 0, $bytes.Length, $cts.Token)
-                    if (-not $writeTask.Wait($remWriteMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                    $writeTask.GetAwaiter().GetResult()
-                    if ($null -ne $WriteState) { $WriteState['rowWritten'] = $true }
-                    $remFlushMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-                    if ($remFlushMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                    $cts.CancelAfter($remFlushMs)
-                    $flushTask = $stream.FlushAsync($cts.Token)
-                    if (-not $flushTask.Wait($remFlushMs)) { $cts.Cancel(); throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-                    $flushTask.GetAwaiter().GetResult()
-                } catch [OperationCanceledException] {
-                    throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
-                } finally {
-                    $cts.Dispose()
-                }
-            } else {
-                $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true)
+        if ($DeadlineQpc -gt 0) {
+            $remIoMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
+            if ($remIoMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+            $didWrite = $false
+            try {
+                [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs, [ref]$didWrite)
+            } finally {
+                if ($didWrite -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
             }
-        } finally { $stream.Dispose() }
+        } else {
+            $dir = Split-Path -Parent $Path
+            if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        }
     } finally {
         if ($held) { $mutex.ReleaseMutex() }
         $mutex.Dispose()
