@@ -2710,8 +2710,12 @@ GLUED_FENCE_FIXTURE_SHA256 = "40ae49626daf027814e6fd80ceded9767860fbc5479869319c
 
 
 def _psq(path):
-    """A path for a PowerShell SINGLE-QUOTED literal: an embedded apostrophe is doubled (adversary r1 pass 2 A4)."""
-    return str(path).replace("'", "''")
+    """A path for a PowerShell SINGLE-QUOTED literal: an embedded apostrophe is doubled (adversary r1 pass 2 A4). PowerShell also ends a
+    single-quoted literal on U+2018, U+2019, U+201A and U+201B, so each of those is doubled the same way (adversary r2 dad77639 A2)."""
+    s = str(path)
+    for q in ("'", "‘", "’", "‚", "‛"):
+        s = s.replace(q, q + q)
+    return s
 
 
 def _glued_fence_eval(tmp_path, answer):
@@ -2809,10 +2813,12 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
 # with ONE BOM that the publisher re-reads as APPROVE. r2: the harvested key file is never rewritten; the receipt describes the file's RAW bytes.
 # These rows drive the REAL code of Invoke-Lane.ps1, extracted from the file: the K4-ANSWER block, the codex branch of the answer selection
 # (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment) and the receipt's own outputSha256 / outputBytes lines.
-def _codex_harvest_files(tmp_path, files, held=(), stdout=""):
-    """Per file: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
-    (rule R0 text + its verdict) and the file's bytes before/after. `held` names files another handle holds open (FileAccess.Write,
-    FileShare.ReadWrite) for the whole harvest."""
+def _codex_harvest_files(tmp_path, files, held=(), stdouts=None):
+    """Per case: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
+    (rule R0 text + its verdict) and the file's bytes before/after (b"" when absent; `existsAfter`). A case's file bytes may be None: no
+    last-message file. `stdouts` maps a case to the child's stdout STRING (passed as base64 and decoded with GetString, so a leading U+FEFF is
+    kept). `held` names files another handle holds open (FileAccess.Write, FileShare.ReadWrite) for the whole harvest."""
+    stdouts = stdouts or {}
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     k4 = _sentinel_block(body, "K4-ANSWER")
     m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
@@ -2823,11 +2829,14 @@ def _codex_harvest_files(tmp_path, files, held=(), stdout=""):
     helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
     d = tmp_path / "harvest-files"
     d.mkdir()
+    manifest = []
     for k, b in files.items():
-        (d / (k + ".last.txt")).write_bytes(b)
+        if b is not None:
+            (d / (k + ".last.txt")).write_bytes(b)
+        manifest.append({"name": k, "path": str(d / (k + ".last.txt")), "stdout": base64.b64encode(stdouts.get(k, "").encode("utf-8")).decode("ascii")})
+    (tmp_path / "h-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
     (tmp_path / "h-k4.ps1").write_text(k4, encoding="utf-8")
     (tmp_path / "h-branch.ps1").write_text(branch + "\n", encoding="utf-8")
-    (tmp_path / "h-stdout.txt").write_bytes(stdout.encode("utf-8"))
     held_list = ",".join("'" + _psq(k) + "'" for k in held) or "''"
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
@@ -2835,12 +2844,13 @@ def _codex_harvest_files(tmp_path, files, held=(), stdout=""):
         f". '{_psq(REFUSAL_HELPER)}'\n"
         + helpers + "\n"
         f"$heldNames = @({held_list})\n"
-        f"$stdoutText = [IO.File]::ReadAllText('{_psq(tmp_path / 'h-stdout.txt')}', [Text.UTF8Encoding]::new($false))\n"
         "function Get-V([AllowEmptyString()][AllowNull()][string]$A) { $o = Get-LaneFinalJsonObject -Answer $A; if ($null -eq $o -or -not $o.ContainsKey('verdict')) { return $null }; return [string]$o['verdict'] }\n"
-        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
-        "    $name = $f.Name.Replace('.last.txt', '')\n"
-        "    $before = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))\n"
-        "    $cfg = @{ engine = 'codex' }; $lastPath = $f.FullName; $stdout = $stdoutText; $stderrText = ''; $Prompt = ('x' * 600); $timedOut = $false\n"
+        "function Get-B64([string]$P) { if ([IO.File]::Exists($P)) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($P)) }; return '' }\n"
+        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'h-manifest.json')}') | ConvertFrom-Json)) {{\n"
+        "    $name = [string]$c.name\n"
+        "    $before = Get-B64 ([string]$c.path)\n"
+        "    $stdoutText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stdout))\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = $stdoutText; $stderrText = ''; $Prompt = ('x' * 600); $timedOut = $false\n"
         "    $codexAnswerEvidence = ''; $lastMessage = $null; $lastMessageBytes = $null; $outputFileBytes = $null; $final = ''\n"
         "    $sha = $null; $n = $null; $err = $null\n"
         "    $hold = if ($heldNames -contains $name) { [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } else { $null }\n"
@@ -2850,10 +2860,10 @@ def _codex_harvest_files(tmp_path, files, held=(), stdout=""):
         f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
         f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
         "    } catch { $err = $_.Exception.Message } finally { if ($null -ne $hold) { $hold.Dispose() } }\n"
-        "    $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))\n"
-        "    $pub = Read-LaneAnswerFileText -Path $f.FullName\n"
+        "    $after = Get-B64 $lastPath\n"
+        "    $pub = Read-LaneAnswerFileText -Path $lastPath\n"
         "    $fileAnswer = Test-LaneAnswerHasSubstance -Answer ([string]$lastMessage)\n"
-        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; fileAnswer = $fileAnswer; receiptVerdict = (Get-V $final); pubText = $pub; pubVerdict = (Get-V $pub); before = $before; after = $after }\n"
+        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; fileAnswer = $fileAnswer; existsAfter = [IO.File]::Exists($lastPath); receiptText = $final; receiptVerdict = (Get-V $final); pubText = $pub; pubVerdict = (Get-V $pub); before = $before; after = $after }\n"
         "    [Console]::Out.WriteLine($name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
         "}\n"
     )
@@ -2922,6 +2932,45 @@ def test_codex_receipt_and_publisher_read_the_same_key_file_the_same_way(tmp_pat
         # a key file whose own text was the selected answer is never rewritten (an answer-less file is replaced by the fallback, as before)
         if r["fileAnswer"]:
             ok = ok and r["after"] == r["before"]
+        if not ok:
+            bad.append(k)
+    assert not bad, [(k, got[k]) for k in bad[:4]]
+
+
+def test_codex_stdout_answer_written_back_reads_back_as_the_same_text_in_both_readers(tmp_path):
+    # adversary dad77639 A1 (introduced major), its literal input: exit 0, empty stderr, NO last.txt, stdout = EF BB BF + the glued APPROVE.
+    # The receipt judges the stdout text (leading U+FEFF: refused); the runner wrote it as plain UTF-8, so the file began EF BB BF, which rule R0
+    # drops, and the publisher read APPROVE. The write-back must be R0-invertible: R0(file) == the receipt's text, so both readers agree.
+    # Generated stdout answers (BOM-led, doubly BOM-led, own-line and glued blocks, beside a missing, empty or answer-less key file) are checked
+    # against the exact oracle: hashlib over the bytes on disk and the rule R0 decode (FIX-ROUND-CLASS-SWEEP-1 item 4).
+    import random
+    sha = "dad776391cf0a4e8c55947dfb25c6153bb15b393"
+    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
+    prose = "x" * 130 + "\n\n"
+    files, stdouts = {}, {}
+    files["a1-missing-bom-stdout"] = None
+    stdouts["a1-missing-bom-stdout"] = "﻿" + "```json\n" + a + "```"
+    files["missing-plain-stdout"] = None
+    stdouts["missing-plain-stdout"] = prose + "```json\n" + a + "```"
+    rnd = random.Random(1221)
+    for i in range(80):
+        k = "rnd-%03d" % i
+        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b" \r\n"])
+        lead = rnd.choice(["", "﻿", "﻿﻿", " ﻿"])
+        body = rnd.choice(["", prose]) + "```json\n" + a + rnd.choice(["```", "\n```\n", "\n```", "}```"])
+        stdouts[k] = lead + body + rnd.choice(["", "\n", " \t\r\n", "﻿"])
+    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts)
+    a1 = got["a1-missing-bom-stdout"]
+    assert a1["err"] is None and a1["existsAfter"], a1
+    assert a1["receiptVerdict"] is None and a1["pubVerdict"] is None, a1
+    assert a1["pubText"] == a1["receiptText"] == stdouts["a1-missing-bom-stdout"]
+    assert got["missing-plain-stdout"]["receiptVerdict"] == got["missing-plain-stdout"]["pubVerdict"] == "APPROVE"
+    bad = []
+    for k, r in got.items():
+        ok = (r["err"] is None and r["existsAfter"]
+              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
+              and r["pubText"] == _r0_oracle(r["after"]) == r["receiptText"]
+              and r["receiptVerdict"] == r["pubVerdict"])
         if not ok:
             bad.append(k)
     assert not bad, [(k, got[k]) for k in bad[:4]]
@@ -3718,7 +3767,7 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
     needle = ("if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) "
-              "{ Write-Utf8NoBom $lastPath $final; $lastPathRewritten = $true }")
+              "{ $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }")
     assert needle in body, "the stderr fallback must be written to the receipt output file"
     assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
@@ -3837,9 +3886,9 @@ def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
     needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
-              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        Write-Utf8NoBom $lastPath $codexAnswerEvidence")
+              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $codexAnswerEvidence")
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the receipt line is Get-LaneOutputDigest's (raw key-file bytes when unrewritten, else the text's)
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile (R0 reads back the text) and the receipt line is Get-LaneOutputDigest's
     assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes).sha256")
 
 

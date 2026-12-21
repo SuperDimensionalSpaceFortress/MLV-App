@@ -3319,18 +3319,18 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    $lastPathRewritten = $false
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final; $lastPathRewritten = $true }
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): both writes below go through Write-LaneAnswerFile, whose bytes read back
+    # by rule R0 ARE the text (a text led by U+FEFF keeps it), and $outputFileBytes holds exactly the bytes written.
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
-        Write-Utf8NoBom $lastPath $codexAnswerEvidence
-        $lastPathRewritten = $true
+        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $codexAnswerEvidence
     }
     # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
     # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
     # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
-    if (-not $lastPathRewritten -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
+    if ($null -eq $outputFileBytes -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
     # is the card's stated minimum: a clean exit (never timed out, exit 0) that produced real

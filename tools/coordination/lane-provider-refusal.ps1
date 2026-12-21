@@ -270,6 +270,20 @@ function Get-LaneOutputDigest {
     return [pscustomobject]@{ sha256 = $hex; bytes = $bytes.Length }
 }
 
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): the runner's own write of a SELECTED answer text to the key file (the stdout
+# answer when the file had no substance, the stderr / timeout fallback). Both readers read that file back by rule R0, which drops ONE leading
+# EF BB BF, so a text that itself begins with U+FEFF (a stdout answer led by a BOM) written as plain UTF-8 came back WITHOUT it: the receipt
+# refused the text it judged (fence-indent) while the publisher read the file as APPROVE. The bytes are UTF-8 (no BOM) of the text, with one
+# extra EF BB BF in front exactly when the text begins with U+FEFF, so R0 of the file IS the text. Returns the bytes written (the receipt's
+# outputSha256 / outputBytes describe them).
+function Write-LaneAnswerFile {
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
+    [byte[]]$bytes = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
+    if (([string]$Text).StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $bytes = [byte[]](0xEF, 0xBB, 0xBF) + $bytes }
+    [IO.File]::WriteAllBytes($Path, $bytes)
+    return , $bytes
+}
+
 # KERNEL-K4-CODEX-SILENT-EXIT0-COMPLETED-1 r2 (sol r1 B1). The codex answer must have substance, not only
 # bytes. SAMPLE (2026-11-06, every fleet-runs receipt with engine=codex, state=complete, exitCode=0 whose
 # answer file still exists: 2379 receipts; 90 more were archived with their answers and are excluded):
