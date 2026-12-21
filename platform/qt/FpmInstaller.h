@@ -55,7 +55,9 @@ inline std::atomic<int> &fpmMapStateLockTimeoutMs()
 class FpmMapStateLock
 {
 public:
-    FpmMapStateLock()
+    // r10 fix iteration 2 (adversary 8dd66fc2 A3): a caller with its own deadline on the event loop (a download's
+    // completion) waits 0 ms: a lock another process keeps fails it at once instead of holding the loop
+    explicit FpmMapStateLock( int timeoutMs = -1 )
     {
         State &s = state();
         s.mutex.lock();   // this process's threads (the GUI thread installs, the proof workers look and write)
@@ -66,7 +68,7 @@ public:
             // lock file cannot be created in (no write permission) takes no install by this user either, so it is held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
             s.file->setStaleLockTime( 0 );
-            s.held = s.file->tryLock( fpmMapStateLockTimeoutMs().load() );
+            s.held = s.file->tryLock( timeoutMs < 0 ? fpmMapStateLockTimeoutMs().load() : timeoutMs );
             if( !s.held )
             {
                 s.held = s.file->error() == QLockFile::PermissionError;
@@ -230,6 +232,7 @@ public:
           if( !newFileName.endsWith( ".fpm" ) )
           {
               fileNameList->removeAt(i);
+              i--;   // r10 fix iteration 2 (adversary 8dd66fc2 A4): the next entry moved to i; it is not skipped
               continue;
           }
           // r10 (advisory c2d337df A7): the installed map itself is already installed; it is not removed
@@ -243,7 +246,11 @@ public:
           //Copy new one to app
           bool ret = QFile::copy( fileName, newFileName );
           if( ret ) changed = true;
-          if( !ret ) fileNameList->removeAt(i);
+          if( !ret )
+          {
+              fileNameList->removeAt(i);
+              i--;   // r10 fix iteration 2 (adversary 8dd66fc2 A4)
+          }
       }
       fpmInstallSequenceSettle( changed, sequenceBefore );
       return;

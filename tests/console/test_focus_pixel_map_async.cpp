@@ -1412,7 +1412,10 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     const QString jobEvent = fpmFunctionBody(manager, QStringLiteral("void BatchManager::onJobEvent("));
     const int mapsAtReceipt = jobEvent.indexOf(QStringLiteral("if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */"));
     ASSERT_TRUE(mapsAtReceipt > 0);
-    ASSERT_TRUE(mapsAtReceipt < jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")));
+    // r10 fix iteration 1 (adversary 3f01d227 A2): a lock not held cancels before the map look, so the look's own
+    // cancellation is the next one after it
+    ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("if( !mapsHeld->held() )")) < mapsAtReceipt);
+    ASSERT_TRUE(mapsAtReceipt < jobEvent.indexOf(QStringLiteral("cancelGpuVerification();"), mapsAtReceipt));
     ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")) < jobEvent.indexOf(QStringLiteral("m_proofRun.confirmedReceiptFailure = true;")));
     ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapState && mapState() != startMapState )"))
                 < manager.indexOf(QStringLiteral("ignoring any later cancelFlag so a confirmed mismatch can never be discarded.")));
@@ -1796,7 +1799,9 @@ TEST(FpmDialogWiring, R10BDownloadsCompletionsAndTheLookFollowTheLock)
 {
     const QString download = fpmReadRepoFile(QStringLiteral("platform/qt/DownloadManager.cpp"));
     const QStringList save = fpmCodeLines(fpmFunctionBody(download, QStringLiteral("bool DownloadManager::saveToDisk(")));
-    const int lock = save.indexOf(QStringLiteral("const FpmMapStateLock hold;"));
+    // r10 fix iteration 2 (adversary 8dd66fc2 A3): the download's completion runs on the event loop and has its own
+    // deadline, so it does not wait for another holder (0 ms)
+    const int lock = save.indexOf(QStringLiteral("const FpmMapStateLock hold(0);   // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop"));
     const int advance = save.indexOf(QStringLiteral("if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {"));
     const int write = save.indexOf(QStringLiteral("const bool written = writeAtomically(filename, bytes);"));
     const int settle = save.indexOf(QStringLiteral("if (isMap) fpmInstallSequenceSettle(written, sequenceBefore);"));

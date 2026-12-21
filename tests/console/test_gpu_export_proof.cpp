@@ -2120,6 +2120,39 @@ TEST(GpuExportProof, R10BAListInstallLeavesAFileThatIsNotAMap)
     ASSERT_EQ(start, after);
 }
 
+/* r10 fix iteration 2 (adversary 8dd66fc2 A4, a base defect in this card's list install): a map after a file that is not
+ * a map is installed too, and the returned list names exactly the installed maps. */
+TEST(GpuExportProof, R10CAListInstallInstallsTheMapAfterAFileThatIsNotAMap)
+{
+    QTemporaryDir incoming;
+    ASSERT_TRUE(incoming.isValid());
+    const QString pid = QString::number(QCoreApplication::applicationPid());
+    const QStringList names = { QStringLiteral("r10c-first-%1.fpm").arg(pid), QStringLiteral("r10c-notes-%1.txt").arg(pid),
+                                QStringLiteral("r10c-second-%1.fpm").arg(pid) };
+    QStringList list;
+    for( const QString &n : names )
+    {
+        QFile f(QDir(incoming.path()).filePath(n));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("100 100\n", 8);
+        list << f.fileName();
+        QFile::remove(QDir(QCoreApplication::applicationDirPath()).filePath(n));
+    }
+    FpmInstaller::installFpm(&list);
+    const QDir app(QCoreApplication::applicationDirPath());
+    const bool first = QFileInfo::exists(app.filePath(names[0]));
+    const bool notes = QFileInfo::exists(app.filePath(names[1]));
+    const bool second = QFileInfo::exists(app.filePath(names[2]));
+    QFile::remove(app.filePath(names[0]));
+    QFile::remove(app.filePath(names[2]));
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(notes);
+    ASSERT_TRUE(second);
+    ASSERT_EQ(2, static_cast<int>(list.size()));
+    ASSERT_TRUE(list.at(0).endsWith(names[0]));
+    ASSERT_TRUE(list.at(1).endsWith(names[2]));
+}
+
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)
 {
     ScopedSettings settings;

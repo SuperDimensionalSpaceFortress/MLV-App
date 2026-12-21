@@ -120,7 +120,7 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
     // and write straddle it and another process sees it even when it is undone before its next look
     const bool isMap = filename.endsWith(QStringLiteral(".fpm"), Qt::CaseInsensitive);
     const QByteArray bytes = data->readAll();
-    const FpmMapStateLock hold;
+    const FpmMapStateLock hold(0);   // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop
     QByteArray sequenceBefore;
     if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {
         fprintf(stderr, "Could not take the focus pixel map lock to save %s\n", qPrintable(filename));
