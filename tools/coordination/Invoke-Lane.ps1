@@ -966,24 +966,20 @@ public static class MlvAgyParser {
         return System.Diagnostics.Stopwatch.GetTimestamp() >= deadlineQpc;
     }
 
-    private static byte[] EncodeBounded(string s, long deadlineQpc, out bool timedOut) {
+    private static byte[] EncodeBounded(string s, int start, int count, long deadlineQpc, out bool timedOut) {
         timedOut = false;
         var enc = new System.Text.UTF8Encoding(false);
-        int len = s.Length;
-        if (len <= 65536) {
-            if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
-            return enc.GetBytes(s);
-        }
-        using (var ms = new MemoryStream(len)) {
+        using (var ms = new MemoryStream(count)) {
             var encoder = enc.GetEncoder();
-            char[] inBuf = s.ToCharArray();
-            byte[] outBuf = new byte[enc.GetMaxByteCount(65536)];
+            char[] inBuf = new char[4096];
+            byte[] outBuf = new byte[enc.GetMaxByteCount(4096)];
             int offset = 0;
-            while (offset < len) {
+            while (offset < count) {
                 if (DeadlineExpired(deadlineQpc)) { timedOut = true; return null; }
-                int chunk = Math.Min(65536, len - offset);
-                bool flush = (offset + chunk >= len);
-                int bytesWritten = encoder.GetBytes(inBuf, offset, chunk, outBuf, 0, flush);
+                int chunk = Math.Min(4096, count - offset);
+                s.CopyTo(start + offset, inBuf, 0, chunk);
+                bool flush = (offset + chunk >= count);
+                int bytesWritten = encoder.GetBytes(inBuf, 0, chunk, outBuf, 0, flush);
                 ms.Write(outBuf, 0, bytesWritten);
                 offset += chunk;
             }
@@ -1012,14 +1008,19 @@ public static class MlvAgyParser {
             int lineEnd = (nl >= 0) ? nl : len;
             if (lineEnd > lineStart && stdout[lineEnd - 1] == '\r') lineEnd--;
             int tStart = lineStart;
-            while (tStart < lineEnd && (stdout[tStart] == ' ' || stdout[tStart] == '\t' || stdout[tStart] == '\r' || stdout[tStart] == '\n')) tStart++;
+            while (tStart < lineEnd && (stdout[tStart] == ' ' || stdout[tStart] == '\t' || stdout[tStart] == '\r' || stdout[tStart] == '\n')) {
+                if ((tStart & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                tStart++;
+            }
             int tEnd = lineEnd;
-            while (tEnd > tStart && (stdout[tEnd - 1] == ' ' || stdout[tEnd - 1] == '\t' || stdout[tEnd - 1] == '\r' || stdout[tEnd - 1] == '\n')) tEnd--;
+            while (tEnd > tStart && (stdout[tEnd - 1] == ' ' || stdout[tEnd - 1] == '\t' || stdout[tEnd - 1] == '\r' || stdout[tEnd - 1] == '\n')) {
+                if ((tEnd & 4095) == 0 && DeadlineExpired(deadlineQpc)) { res.TimedOut = true; return res; }
+                tEnd--;
+            }
             lineStart = (nl >= 0) ? (nl + 1) : len;
             if (tEnd <= tStart) continue;
-            var trimmed = stdout.Substring(tStart, tEnd - tStart);
             bool encTimedOut;
-            byte[] utf8 = EncodeBounded(trimmed, deadlineQpc, out encTimedOut);
+            byte[] utf8 = EncodeBounded(stdout, tStart, tEnd - tStart, deadlineQpc, out encTimedOut);
             if (encTimedOut) { res.TimedOut = true; return res; }
             try {
                 var reader = new Utf8JsonReader(utf8, opts);
