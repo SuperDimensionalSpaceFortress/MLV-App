@@ -233,6 +233,7 @@ private:
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
     void reflectPersistedRevocation( const QString &reason );   /* r10 (adversary c2d337df A1) */
+    void invalidateProofOnPersistedFailure( const QString &reason );   /* r10 fix iteration 1 (adversary 3f01d227 A4) */
     ProofProbeConfig currentProbeConfig() const;
     static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
     static QString chooseGpuProofScratchParent( const QString &scratchParentForTest,

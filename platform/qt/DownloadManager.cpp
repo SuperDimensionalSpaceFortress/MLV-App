@@ -42,6 +42,7 @@
 #include "DownloadManager.h"
 #include "AtomicFileReplace.h"
 #include "FpmNameValidator.h"
+#include "FpmInstaller.h"   // r10 fix iteration 1: FpmMapStateLock, the install sequence
 
 DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent)
     : QObject(parent)
@@ -114,7 +115,20 @@ QString DownloadManager::saveFileName(const QUrl &url)
 
 bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
 {
-    if (!writeAtomically(filename, data->readAll())) {
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r10 fix iteration 1 (adversary 3f01d227 A1): a downloaded map is an install like
+    // a manual one: it is written under the map state lock, after the install sequence moved, so no verification's look
+    // and write straddle it and another process sees it even when it is undone before its next look
+    const bool isMap = filename.endsWith(QStringLiteral(".fpm"), Qt::CaseInsensitive);
+    const QByteArray bytes = data->readAll();
+    const FpmMapStateLock hold;
+    QByteArray sequenceBefore;
+    if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {
+        fprintf(stderr, "Could not take the focus pixel map lock to save %s\n", qPrintable(filename));
+        return false;
+    }
+    const bool written = writeAtomically(filename, bytes);
+    if (isMap) fpmInstallSequenceSettle(written, sequenceBefore);
+    if (!written) {
         fprintf(stderr, "Could not atomically save %s\n", qPrintable(filename));
         return false;
     }

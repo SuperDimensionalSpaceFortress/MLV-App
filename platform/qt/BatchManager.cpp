@@ -1283,6 +1283,12 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
          && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
         {
             mapsHeld.reset( new FpmMapStateLock );
+            if( !mapsHeld->held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): an install may be under way; nothing is revoked */
+            {
+                emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps could not be locked" ) );
+                cancelGpuVerification();
+                return;
+            }
             if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */
             {
                 /* The renders ran under other maps than the start's, so the receipt's failure proves nothing about the
@@ -1703,6 +1709,21 @@ void BatchManager::reflectPersistedRevocation( const QString &reason )
     m_gateSnapshot.reason = m_lastVerifyError;
 }
 
+/* r10 fix iteration 1 (adversary 3f01d227 A4): a worker persisted this failure's revocation under the map state lock with
+ * the start's maps. Its completion removes and revokes again (a proof the worker could not remove) only under the lock with
+ * the maps still the start's; otherwise the worker's revocation stands and only the cached gate shows it. */
+void BatchManager::invalidateProofOnPersistedFailure( const QString &reason )
+{
+    const FpmMapStateLock mapsHeld;
+    if( !mapsHeld.held() || proofMapsChanged() )
+    {
+        reflectPersistedRevocation( reason );
+        emit gpuProofStatus( m_lastVerifyError );
+        return;
+    }
+    invalidateGpuProofOnFailure( reason );
+}
+
 void BatchManager::refreshGpuGateAsync( bool forLaunch )
 {
     if( m_proofRun.active ) return;
@@ -1917,6 +1938,11 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         auto persistSetupRevocation = [&]( const QString &errMsg ) {
             /* r10 (adversary c2d337df A3): no install lands between the look and the removal and revocation */
             const FpmMapStateLock mapsHeld;
+            if( !mapsHeld.held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): as changed maps */
+            {
+                res->mapsChanged = true;
+                return;
+            }
             /* r9 fix iteration 1 (adversary 17fcbe38 A4): a setup that fails after the maps changed is a cancellation:
              * the previous proof is neither removed nor revoked */
             if( mapState && mapState() != startMapState )
@@ -2193,7 +2219,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         {
             /* Confirmed setup failure strictly beats a late cancellation arriving while setup exited. */
             m_proofRun.cleanupRefused = res->cleanupRefused;
-            invalidateGpuProofOnFailure( res->error );
+            invalidateProofOnPersistedFailure( res->error );   /* r10 fix iteration 1 (adversary 3f01d227 A4) */
             finalizeProofCleanupDone();
             return;
         }
@@ -2238,7 +2264,7 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
             /* r10 (adversary c2d337df A4): the maps may have changed since verifyProofHeld looked; a start failure under
              * changed maps is a cancellation, like every other failure of such a run */
             const FpmMapStateLock mapsHeld;
-            if( proofMapsChanged() )
+            if( !mapsHeld.held() || proofMapsChanged() )   /* r10 fix iteration 1 (3f01d227 A2): a lock not held, as changed maps */
             {
                 emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
                 finishProof( false );
@@ -2373,8 +2399,9 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
                 {
                 /* r10 (adversary c2d337df A3 sibling): the look and the revocation are one step for an install */
                 const FpmMapStateLock mapsHeld;
-                /* r9 fix iteration 1 (adversary 17fcbe38 A4): a failure found after the maps changed is a cancellation */
-                if( !wasCancelled && mapState && mapState() != startMapState )
+                /* r9 fix iteration 1 (adversary 17fcbe38 A4): a failure found after the maps changed is a cancellation
+                 * (r10 fix iteration 1, adversary 3f01d227 A2: so is one found while the lock is not held) */
+                if( !wasCancelled && ( !mapsHeld.held() || ( mapState && mapState() != startMapState ) ) )
                 {
                     res->mapsChanged = true;
                     wasCancelled = true;
@@ -2466,7 +2493,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             {
                 /* Confirmed pre-GPU failure strictly beats any late cancel arriving during cleanup! */
                 m_proofRun.proof.comparisonError = res->error;
-                invalidateGpuProofOnFailure( res->error );
+                invalidateProofOnPersistedFailure( res->error );   /* r10 fix iteration 1 (adversary 3f01d227 A4 sibling) */
                 finalizeProofCleanupDone();
                 return;
             }
@@ -2481,7 +2508,7 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             {
                 /* r10 (adversary c2d337df A4 sibling): no revocation without a fresh look at the maps */
                 const FpmMapStateLock mapsHeld;
-                if( proofMapsChanged() )
+                if( !mapsHeld.held() || proofMapsChanged() )   /* r10 fix iteration 1 (3f01d227 A2) */
                 {
                     emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
                     finishProof( false );
@@ -2636,6 +2663,11 @@ void BatchManager::compareProof()
             state->mapsChanged = true;
             state->definitiveFailurePersisted = false;
         }
+        if( !mapsHeld.held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): as changed maps */
+        {
+            state->mapsChanged = true;
+            state->definitiveFailurePersisted = false;
+        }
         /* Persist any confirmed verification failure IMMEDIATELY BEFORE scratch cleanup begins,
          * ignoring any later cancelFlag so a confirmed mismatch can never be discarded. */
         if( state->definitiveFailurePersisted )
@@ -2715,6 +2747,11 @@ void BatchManager::finishProof( bool record, bool confirmedFailure )
     if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */
     {
         emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
+        record = false;
+    }
+    if( record && !mapsHeld->held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): an install may be under way */
+    {
+        emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps could not be locked" ) );
         record = false;
     }
     /* r10 (adversary c2d337df A1): a receipt of this run already revoked the proof on disk (under the start's maps); a

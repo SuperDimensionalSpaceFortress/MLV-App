@@ -1815,14 +1815,15 @@ TEST(GpuExportProof, R10ARevocationBeforeAMapChangeShowsInTheCachedGate)
     ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
     QObject::disconnect(firstReceipt);
     QObject::disconnect(status);
+    /* the cache is read first: gpuExportAllowed() reloads the proof from disk and rewrites the cached snapshot */
+    const BatchManager::GpuGateSnapshot snap = m.cachedGpuGateSnapshot();
     ASSERT_TRUE(injected);
     ASSERT_TRUE(revokedAtA);
     ASSERT_TRUE(changedStatus);
-    ASSERT_FALSE(m.gpuExportAllowed());
-    const BatchManager::GpuGateSnapshot snap = m.cachedGpuGateSnapshot();
     ASSERT_TRUE(snap.ready);
     ASSERT_FALSE(snap.allowed);
     ASSERT_TRUE(snap.pinnedGpuUuid.isEmpty());
+    ASSERT_FALSE(m.gpuExportAllowed());
 }
 
 /* r10 (adversary c2d337df A4): the maps change after the CPU launch's look (verifyProofHeld) and the CPU child cannot
@@ -1995,6 +1996,128 @@ TEST(GpuExportProof, R10AnInstallWaitsForAHeldMapStateLook)
     ASSERT_TRUE(QFileInfo::exists(installed));
     ASSERT_TRUE(held != fpmMapStateFingerprint());
     ASSERT_TRUE(QFile::remove(installed));
+}
+
+/* r10 fix iteration 1 (adversary 3f01d227 A2): another holder keeps the map state lock (a QLockFile on the same path is a
+ * second holder, as another process is). Whatever the wait (swept from 0 to 200 ms), the lock is not held when the wait
+ * ends, and an install then changes nothing and fails; once the holder lets go the lock is held and the install lands. */
+#ifdef MLVAPP_FPM_MAP_STATE_LOCK_FAILS_CLOSED
+TEST(GpuExportProof, R10BNoInstallOrLookProceedsWithoutTheLock)
+{
+    QTemporaryDir incoming;
+    ASSERT_TRUE(incoming.isValid());
+    const QString name = QStringLiteral("r10b-lock-fixture-%1.fpm").arg(QCoreApplication::applicationPid());
+    const QString installed = QDir(QCoreApplication::applicationDirPath()).filePath(name);
+    QFile::remove(installed);
+    const QString source = QDir(incoming.path()).filePath(name);
+    {
+        QFile f(source);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("104 100\n", 8);
+    }
+    const int defaultTimeout = fpmMapStateLockTimeoutMs().load();
+    QLockFile other(fpmMapStateLockPath());
+    other.setStaleLockTime(0);
+    ASSERT_TRUE(other.tryLock(1000));
+    const unsigned long long start = fpmMapStateFingerprint();
+    int points = 0;
+    bool allRefused = true;
+    for( int timeoutMs = 0; timeoutMs <= 200; timeoutMs += 25 )
+    {
+        fpmMapStateLockTimeoutMs() = timeoutMs;
+        bool held = true;
+        {
+            const FpmMapStateLock look;
+            held = look.held();
+        }
+        const bool installedNow = FpmInstaller::installFpm(source);
+        if( held || installedNow || QFileInfo::exists(installed) || fpmMapStateFingerprint() != start ) allRefused = false;
+        ++points;
+    }
+    other.unlock();
+    fpmMapStateLockTimeoutMs() = defaultTimeout;
+    ASSERT_EQ(9, points);
+    ASSERT_TRUE(allRefused);
+    {
+        const FpmMapStateLock look;
+        ASSERT_TRUE(look.held());
+    }
+    ASSERT_TRUE(FpmInstaller::installFpm(source));
+    ASSERT_TRUE(QFileInfo::exists(installed));
+    ASSERT_TRUE(QFile::remove(installed));
+}
+#else
+TEST(GpuExportProof, R10BNoInstallOrLookProceedsWithoutTheLock)
+{
+    ASSERT_TRUE(false);   /* this FpmInstaller.h's map state lock does not fail closed (no held(), no bounded wait) */
+}
+#endif
+
+/* r10 fix iteration 1 (adversary 3f01d227 A3): the install sequence cannot be written (its name is a directory): the
+ * install fails before any map changes, so no map can change without the sequence moving. */
+TEST(GpuExportProof, R10BAnInstallThatCannotMoveTheSequenceChangesNoMap)
+{
+    QTemporaryDir incoming;
+    ASSERT_TRUE(incoming.isValid());
+    const QString name = QStringLiteral("r10b-seq-fixture-%1.fpm").arg(QCoreApplication::applicationPid());
+    const QString installed = QDir(QCoreApplication::applicationDirPath()).filePath(name);
+    QFile::remove(installed);
+    const QString source = QDir(incoming.path()).filePath(name);
+    {
+        QFile f(source);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("104 100\n", 8);
+    }
+    const QString sequence = fpmInstallSequencePath();
+    QFile seqFile(sequence);
+    QByteArray seqBefore;
+    const bool hadSequence = seqFile.open(QIODevice::ReadOnly);
+    if( hadSequence ) seqBefore = seqFile.readAll();
+    seqFile.close();
+    QFile::remove(sequence);
+    ASSERT_TRUE(QDir().mkpath(sequence));   /* the sequence's name is a directory */
+    const bool ok = FpmInstaller::installFpm(source);
+    const bool landed = QFileInfo::exists(installed);
+    ASSERT_TRUE(QDir(sequence).removeRecursively());
+    if( hadSequence )
+    {
+        QFile back(sequence);
+        ASSERT_TRUE(back.open(QIODevice::WriteOnly));
+        back.write(seqBefore);
+    }
+    QFile::remove(installed);
+    ASSERT_FALSE(ok);
+    ASSERT_FALSE(landed);
+}
+
+/* r10 fix iteration 1 (adversary 3f01d227 A7): a dropped list holds a file that is not a map and whose name the
+ * application folder also holds: the application's file is kept, and the install changes no map state. */
+TEST(GpuExportProof, R10BAListInstallLeavesAFileThatIsNotAMap)
+{
+    QTemporaryDir incoming;
+    ASSERT_TRUE(incoming.isValid());
+    const QString name = QStringLiteral("r10b-notes-%1.txt").arg(QCoreApplication::applicationPid());
+    const QString appFile = QDir(QCoreApplication::applicationDirPath()).filePath(name);
+    {
+        QFile f(appFile);
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("keep", 4);
+    }
+    {
+        QFile f(QDir(incoming.path()).filePath(name));
+        ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+        f.write("dropped", 7);
+    }
+    const unsigned long long start = fpmMapStateFingerprint();
+    QStringList list;
+    list << QDir(incoming.path()).filePath(name);
+    FpmInstaller::installFpm(&list);
+    const bool kept = QFileInfo::exists(appFile);
+    const unsigned long long after = fpmMapStateFingerprint();
+    QFile::remove(appFile);
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(list.isEmpty());
+    ASSERT_EQ(start, after);
 }
 
 TEST(GpuExportProof, VerifyGpuExportEndToEndCancelLatchesAndSaveFailureKeepsErrorOverOlderProof)

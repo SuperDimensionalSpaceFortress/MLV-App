@@ -42,6 +42,16 @@ inline void fpmMapStateChanged() { fpmMapStateGenerationCounter().fetch_add( 1, 
 inline QString fpmMapStateLockPath() { return QCoreApplication::applicationDirPath() + QStringLiteral( "/.mlvapp-fpm-install.lock" ); }
 inline QString fpmInstallSequencePath() { return QCoreApplication::applicationDirPath() + QStringLiteral( "/.mlvapp-fpm-install.seq" ); }
 
+// r10 fix iteration 1 (adversary 3f01d227 A2): how long a look or an install waits for another process's hold. It bounds
+// only the wait: a lock not taken by then is not held (held() false), and nothing that needs it proceeds (an install
+// fails, a verification step ends as a cancellation). A test seam.
+#define MLVAPP_FPM_MAP_STATE_LOCK_FAILS_CLOSED 1   /* the contract above; tests/console/test_gpu_export_proof.cpp checks it */
+inline std::atomic<int> &fpmMapStateLockTimeoutMs()
+{
+    static std::atomic<int> timeoutMs{ 5000 };
+    return timeoutMs;
+}
+
 class FpmMapStateLock
 {
 public:
@@ -51,12 +61,20 @@ public:
         s.mutex.lock();   // this process's threads (the GUI thread installs, the proof workers look and write)
         if( s.depth++ == 0 )
         {
-            // other processes; a folder the lock cannot be created in takes no install either (installs write there)
+            // other processes. r10 fix iteration 1 (3f01d227 A2): no age makes a live holder's lock stale (only a holder
+            // that is gone, which QLockFile sees by its process id); a lock another holder keeps is not held. A folder the
+            // lock file cannot be created in (no write permission) takes no install by this user either, so it is held.
             s.file.reset( new QLockFile( fpmMapStateLockPath() ) );
-            s.file->setStaleLockTime( 30000 );
-            if( !s.file->tryLock( 5000 ) ) s.file.reset();
+            s.file->setStaleLockTime( 0 );
+            s.held = s.file->tryLock( fpmMapStateLockTimeoutMs().load() );
+            if( !s.held )
+            {
+                s.held = s.file->error() == QLockFile::PermissionError;
+                s.file.reset();
+            }
         }
     }
+    bool held() const { return state().held; }
     ~FpmMapStateLock()
     {
         State &s = state();
@@ -75,6 +93,7 @@ private:
     {
         std::recursive_mutex mutex;
         int depth = 0;
+        bool held = false;
         std::unique_ptr<QLockFile> file;
     };
     static State &state()
@@ -84,21 +103,45 @@ private:
     }
 };
 
-// r10: called under FpmMapStateLock after an install changed the maps on disk (a file removed or written)
-inline void fpmInstallSequenceAdvance()
+// r10 fix iteration 1 (adversary 3f01d227 A3, A6): the install sequence moves BEFORE the maps change, under the lock, and
+// an install whose sequence cannot be written changes no map; one that then changed nothing puts the sequence back (no
+// look runs in between: every look that acts holds the lock; a put-back that fails leaves only a spurious cancellation).
+inline QByteArray fpmInstallSequenceRead()
+{
+    QFile current( fpmInstallSequencePath() );
+    if( !current.open( QIODevice::ReadOnly ) ) return QByteArray();
+    return current.readAll();
+}
+inline bool fpmInstallSequenceStore( const QByteArray &value )
 {
     const QString path = fpmInstallSequencePath();
-    QFile current( path );
-    unsigned long long sequence = 0;
-    if( current.open( QIODevice::ReadOnly ) ) sequence = current.readAll().trimmed().toULongLong();
-    current.close();
+    if( value.isEmpty() ) return !QFileInfo::exists( path ) || QFile::remove( path );
     QSaveFile next( path );
-    if( next.open( QIODevice::WriteOnly ) )
-    {
-        next.write( QByteArray::number( sequence + 1 ) );
-        if( !next.commit() ) qWarning().noquote() << "FpmInstaller: could not advance the install sequence" << path;
-    }
+    if( !next.open( QIODevice::WriteOnly ) ) return false;
+    if( next.write( value ) != value.size() ) return false;
+    return next.commit();
 }
+// called under a held FpmMapStateLock before a write that may change the maps; false: nothing may be written
+inline bool fpmInstallSequenceAdvance( QByteArray *before )
+{
+    *before = fpmInstallSequenceRead();
+    if( !fpmInstallSequenceStore( QByteArray::number( before->trimmed().toULongLong() + 1 ) ) )
+    {
+        qWarning().noquote() << "FpmInstaller: could not advance the install sequence" << fpmInstallSequencePath();
+        return false;
+    }
+    return true;
+}
+inline void fpmInstallSequenceSettle( bool changed, const QByteArray &before )
+{
+    if( changed ) fpmMapStateChanged();
+    else if( !fpmInstallSequenceStore( before ) )
+        qWarning().noquote() << "FpmInstaller: could not put the install sequence back" << fpmInstallSequencePath();
+}
+
+// r10 fix iteration 1 (adversary 3f01d227 A8): the look runs on the GUI thread too (the start of a verification, a receipt,
+// a launch), so it reads at most this many bytes of each map; the map's size and modification time are hashed whole.
+constexpr qint64 kFpmFingerprintByteCap = 4 * 1024 * 1024;
 
 // r7 fix iteration 1 (adversary a4af68d1 A3): another process (a second window) installs into the same folder the batch
 // workers load maps from (the application folder) and changes no counter here, so the state is also the installed maps
@@ -125,7 +168,7 @@ inline unsigned long long fpmMapStateFingerprint()
         // r9 fix iteration 1 (adversary 17fcbe38 A2): and its bytes, so another map of the same size written with the
         // old modification time is seen too (a map that cannot be read hashes as unreadable, which is a change too)
         QFile bytes( map.absoluteFilePath() );
-        if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( &bytes );
+        if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( bytes.read( kFpmFingerprintByteCap ) );
         else hash.addData( QByteArrayLiteral( "unreadable" ) );
     }
     const QByteArray digest = hash.result();
@@ -140,12 +183,17 @@ public:
   static bool installFpm( QString fileName )
   {
       // r10 (adversary c2d337df A3, 17fcbe38 A6): under the map state lock, and counted only when the maps on disk changed
+      // r10 fix iteration 1 (adversary 3f01d227 A2, A3): an install that cannot hold the lock, or record its change in
+      // the sequence first, changes nothing and fails
       const FpmMapStateLock hold;
+      if( !hold.held() ) return false;
       //Where to install it?
       QString newFileName = QCoreApplication::applicationDirPath().append( "/" ).append( QFileInfo(fileName).fileName() );
       // r10 (advisory c2d337df A7): the installed map itself, opened as a manual install, is already installed
       const QString sourceCanonical = QFileInfo( fileName ).canonicalFilePath();
       if( !sourceCanonical.isEmpty() && sourceCanonical == QFileInfo( newFileName ).canonicalFilePath() ) return true;
+      QByteArray sequenceBefore;
+      if( !fpmInstallSequenceAdvance( &sequenceBefore ) ) return false;
       bool changed = false;
       //Remove existing script
       if( QFileInfo( newFileName ).exists() )
@@ -154,16 +202,19 @@ public:
       }
       //Copy new one to app
       bool ret = QFile::copy( fileName, newFileName );
-      if( ret || changed )
-      {
-          fpmMapStateChanged();
-          fpmInstallSequenceAdvance();
-      }
+      fpmInstallSequenceSettle( ret || changed, sequenceBefore );
       return ret;
   }
   static void installFpm( QStringList *fileNameList )
   {
       const FpmMapStateLock hold;   // r10: as the single install
+      // r10 fix iteration 1 (adversary 3f01d227 A2, A3): nothing is installed without the lock and a recorded sequence
+      QByteArray sequenceBefore;
+      if( !hold.held() || !fpmInstallSequenceAdvance( &sequenceBefore ) )
+      {
+          fileNameList->clear();
+          return;
+      }
       bool changed = false;
       for( int i = 0; i < fileNameList->count(); i++ )
       {
@@ -173,6 +224,14 @@ public:
 #endif
           //Where to install it?
           QString newFileName = QCoreApplication::applicationDirPath().append( "/" ).append( QFileInfo(fileName).fileName() );
+          //Only install fpm files
+          // r10 fix iteration 1 (adversary 3f01d227 A7): checked before anything is removed, so a dropped file that is not
+          // a map never removes the application folder's file of that name
+          if( !newFileName.endsWith( ".fpm" ) )
+          {
+              fileNameList->removeAt(i);
+              continue;
+          }
           // r10 (advisory c2d337df A7): the installed map itself is already installed; it is not removed
           const QString sourceCanonical = QFileInfo( fileName ).canonicalFilePath();
           if( !sourceCanonical.isEmpty() && sourceCanonical == QFileInfo( newFileName ).canonicalFilePath() ) continue;
@@ -181,22 +240,12 @@ public:
           {
               if( QFile( newFileName ).remove() ) changed = true;
           }
-          //Only install fpm files
-          if( !newFileName.endsWith( ".fpm" ) )
-          {
-              fileNameList->removeAt(i);
-              continue;
-          }
           //Copy new one to app
           bool ret = QFile::copy( fileName, newFileName );
           if( ret ) changed = true;
           if( !ret ) fileNameList->removeAt(i);
       }
-      if( changed )
-      {
-          fpmMapStateChanged();
-          fpmInstallSequenceAdvance();
-      }
+      fpmInstallSequenceSettle( changed, sequenceBefore );
       return;
   }
 };

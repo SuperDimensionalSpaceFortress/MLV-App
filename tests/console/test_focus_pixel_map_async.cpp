@@ -1684,7 +1684,9 @@ TEST(FpmDialogWiring, R7AClipFreeHoldsDispatchUntilTheNewClipsCheckOrTopLevelIdl
     const QString batch = fpmFunctionBody(source, QStringLiteral("void MainWindow::showBatchQueue("));
     ASSERT_TRUE(batch.contains(QStringLiteral("m_pBatchManager->setMapStateGeneration( []() { return fpmMapStateFingerprint(); } );")));
     const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
-    ASSERT_EQ(2, static_cast<int>(installer.count(QStringLiteral("fpmMapStateChanged();"))));
+    // r10 fix iteration 1 (adversary 3f01d227 A3): both installs count through fpmInstallSequenceSettle
+    ASSERT_EQ(1, static_cast<int>(installer.count(QStringLiteral("fpmMapStateChanged();"))));
+    ASSERT_EQ(3, static_cast<int>(installer.count(QStringLiteral("fpmInstallSequenceSettle( "))));
     const QString fpmManager = fpmReadRepoFile(QStringLiteral("platform/qt/FocusPixelMapManager.cpp"));
     // r10 (adversary 17fcbe38 A6): only a download that wrote a map counts; a failed or abandoned one changes the state
     // only through the bytes it left on disk, which the fingerprint reads
@@ -1785,6 +1787,37 @@ TEST(FpmDialogWiring, R10AnExportJobLooksAtTheFileItsOpenHolds)
     const QString skipped = handler.mid(look, applied - look);
     ASSERT_TRUE(skipped.contains(QStringLiteral("emit exportReady();\n            return;")));
     ASSERT_EQ(1, static_cast<int>(handler.count(QStringLiteral("m_fpmUndecidedClips.contains( m_loadedClipKey )"))));
+}
+
+// r10 fix iteration 1 (adversary 3f01d227 A1, A4, A8): a downloaded map is written as a manual install is, under the map
+// state lock after the install sequence moved; a worker's persisted failure is removed and revoked again on the GUI thread
+// only under the lock with the start's maps; the map look reads a bounded number of bytes of each map.
+TEST(FpmDialogWiring, R10BDownloadsCompletionsAndTheLookFollowTheLock)
+{
+    const QString download = fpmReadRepoFile(QStringLiteral("platform/qt/DownloadManager.cpp"));
+    const QStringList save = fpmCodeLines(fpmFunctionBody(download, QStringLiteral("bool DownloadManager::saveToDisk(")));
+    const int lock = save.indexOf(QStringLiteral("const FpmMapStateLock hold;"));
+    const int advance = save.indexOf(QStringLiteral("if (isMap && (!hold.held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {"));
+    const int write = save.indexOf(QStringLiteral("const bool written = writeAtomically(filename, bytes);"));
+    const int settle = save.indexOf(QStringLiteral("if (isMap) fpmInstallSequenceSettle(written, sequenceBefore);"));
+    ASSERT_TRUE(lock > 0);
+    ASSERT_TRUE(advance > lock);
+    ASSERT_TRUE(write > advance);
+    ASSERT_TRUE(settle == write + 1);
+    ASSERT_EQ(1, static_cast<int>(download.count(QStringLiteral("writeAtomically("))));
+
+    const QString manager = fpmReadRepoFile(QStringLiteral("platform/qt/BatchManager.cpp"));
+    ASSERT_EQ(2, static_cast<int>(manager.count(QStringLiteral("invalidateProofOnPersistedFailure( res->error );"))));
+    const QStringList persisted = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::invalidateProofOnPersistedFailure(")));
+    ASSERT_TRUE(persisted.size() > 5);
+    ASSERT_EQ(std::string("const FpmMapStateLock mapsHeld;"), persisted[2].toStdString());
+    ASSERT_EQ(std::string("if( !mapsHeld.held() || proofMapsChanged() )"), persisted[3].toStdString());
+    ASSERT_TRUE(persisted.indexOf(QStringLiteral("reflectPersistedRevocation( reason );")) < persisted.indexOf(QStringLiteral("invalidateGpuProofOnFailure( reason );")));
+
+    const QString installer = fpmReadRepoFile(QStringLiteral("platform/qt/FpmInstaller.h"));
+    ASSERT_TRUE(installer.contains(QStringLiteral("if( bytes.open( QIODevice::ReadOnly ) ) hash.addData( bytes.read( kFpmFingerprintByteCap ) );")));
+    ASSERT_TRUE(installer.contains(QStringLiteral("constexpr qint64 kFpmFingerprintByteCap = 4 * 1024 * 1024;")));
+    ASSERT_EQ(0, static_cast<int>(installer.count(QStringLiteral("hash.addData( &bytes );"))));
 }
 
 #include "test_focus_pixel_map_async.moc"
