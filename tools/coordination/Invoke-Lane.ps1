@@ -871,16 +871,17 @@ function Complete-BoundedOutputDrain {
         [Parameter(Mandatory = $true)]$OutBuf, [Parameter(Mandatory = $true)]$ErrBuf,
         [Parameter(Mandatory = $true)]$OutStream, [Parameter(Mandatory = $true)]$ErrStream,
         [Parameter(Mandatory = $true)][int]$GraceMs,
-        [long]$DeadlineQpc = 0
+        [long]$DeadlineQpc = 0,
+        [bool]$UseDeadline = $false
     )
     $both = [System.Threading.Tasks.Task[]]@($OutTask, $ErrTask)
-    $firstWait = if ($DeadlineQpc -gt 0) { [int][math]::Min([double]$GraceMs, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { $GraceMs }
+    $firstWait = if ($UseDeadline) { [int][math]::Min([double]$GraceMs, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { $GraceMs }
     try { [void][System.Threading.Tasks.Task]::WaitAll($both, $firstWait) } catch { }
     $outOpen = -not $OutTask.IsCompleted
     $errOpen = -not $ErrTask.IsCompleted
     if ($outOpen -or $errOpen) {
         foreach ($s in @($OutStream, $ErrStream)) { try { $s.Dispose() } catch { } }
-        $cancelWait = if ($DeadlineQpc -gt 0) { [int][math]::Min(2000.0, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { 2000 }
+        $cancelWait = if ($UseDeadline) { [int][math]::Min(2000.0, [math]::Max(0.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))) } else { 2000 }
         if ($cancelWait -gt 0) {
             try { [void][System.Threading.Tasks.Task]::WaitAll($both, $cancelWait) } catch { }
         }
@@ -1043,6 +1044,11 @@ public static class MlvAgyParser {
                 task.GetAwaiter().GetResult();
             } catch (OperationCanceledException) {
                 res.TimedOut = true;
+            } catch (AggregateException aex) {
+                foreach (var inner in aex.Flatten().InnerExceptions) {
+                    if (inner is OperationCanceledException) { res.TimedOut = true; break; }
+                }
+                if (!res.TimedOut && token.IsCancellationRequested) res.TimedOut = true;
             }
         }
         return res;
@@ -1051,6 +1057,7 @@ public static class MlvAgyParser {
 
 public sealed class MlvLedgerAppendResult {
     public bool RowWritten;
+    public bool WriteUncertain;
     public bool IoCompleted;
     public Exception Error;
 }
@@ -1161,8 +1168,10 @@ public static class MlvLedgerIo {
             } catch (Exception ex) {
                 res.Error = ex;
             } finally {
-                if (writeTask != null && (!writeTask.IsCompleted || writeTask.Status == TaskStatus.RanToCompletion)) {
+                if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion) {
                     res.RowWritten = true;
+                } else if (writeTask != null && !writeTask.IsCompleted) {
+                    res.WriteUncertain = true;
                 }
                 res.IoCompleted = openTask.IsCompleted &&
                                   (writeTask == null || writeTask.IsCompleted) &&
@@ -1176,14 +1185,14 @@ public static class MlvLedgerIo {
 '@
 }
 
-function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [hashtable]$WriteState = $null) {
+function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000, [long]$DeadlineQpc = 0, [hashtable]$WriteState = $null, [bool]$UseDeadline = $false) {
     # MLV-DISPATCH-LEDGER-WRITER-V3-SERIALIZED - the product-ratio guard requires this exact token in BOTH ledger writer files of every
     # registered checkout. Change it only together with a change to how rows are serialized.
     # SERIALIZED with every other ledger writer by one machine-wide mutex. FileMode.Append records EOF
     # as each stream's private offset, so two unserialized writers can overwrite each other's row.
     # Invoke-Workstream.ps1's Write-DispatchReservation takes the SAME mutex name; keep them equal.
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
-    $effectiveWaitMs = if ($DeadlineQpc -gt 0) { [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))) } else { $WaitTimeoutMs }
+    $effectiveWaitMs = if ($UseDeadline) { [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))) } else { $WaitTimeoutMs }
     if ($effectiveWaitMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
@@ -1191,12 +1200,13 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     try {
         try { $held = $mutex.WaitOne($effectiveWaitMs) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
-        if ($DeadlineQpc -gt 0) {
+        if ($UseDeadline) {
             $remIoMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
             if ($remIoMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
             $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs)
             $ioCompleted = $appendRes.IoCompleted
             if ($appendRes.RowWritten -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
+            elseif ($appendRes.WriteUncertain -and $null -ne $WriteState) { $WriteState['writeUncertain'] = $true }
             if ($null -ne $appendRes.Error) { throw $appendRes.Error }
         } else {
             $dir = Split-Path -Parent $Path
@@ -2819,11 +2829,11 @@ $dispatchLedgerState = $null
 $dispatchLedgerReservationId = $null
 $pendingLedgerState = if ($DispatchReservationId) { 'linked' } else { 'reserved' }
 $pendingLedgerReservationId = if ($DispatchReservationId) { $DispatchReservationId } else { [guid]::NewGuid().ToString() }
-$ledgerWriteState = @{ rowWritten = $false }
+$ledgerWriteState = @{ rowWritten = $false; writeUncertain = $false }
 try {
     $ledgerWaitMs = 30000
     $ledgerDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
-    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -DeadlineQpc $ledgerDeadlineQpc -WriteState $ledgerWriteState -Row ([ordered]@{
+    Add-DispatchLedgerRow -Path $DispatchLedgerPath -WaitTimeoutMs $ledgerWaitMs -DeadlineQpc $ledgerDeadlineQpc -UseDeadline:($cfg.engine -eq 'agy') -WriteState $ledgerWriteState -Row ([ordered]@{
         schemaVersion = 2
         venue         = 'invoke-lane'
         reservationId = $pendingLedgerReservationId
@@ -2844,12 +2854,18 @@ try {
     if ($ledgerWriteState['rowWritten']) {
         $dispatchLedgerState = $pendingLedgerState
         $dispatchLedgerReservationId = $pendingLedgerReservationId
+    } elseif ($ledgerWriteState['writeUncertain']) {
+        $dispatchLedgerState = 'uncertain'
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
     }
     if ($cfg.engine -eq 'agy') { throw }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 } catch {
     if ($ledgerWriteState['rowWritten']) {
         $dispatchLedgerState = $pendingLedgerState
+        $dispatchLedgerReservationId = $pendingLedgerReservationId
+    } elseif ($ledgerWriteState['writeUncertain']) {
+        $dispatchLedgerState = 'uncertain'
         $dispatchLedgerReservationId = $pendingLedgerReservationId
     }
     if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
@@ -3652,7 +3668,7 @@ if ($ImageHolds.Count -gt 0) {
 # Never report the lane finished before its child exited (the wait above), and never drop the child's exit code ($exitCode is already read).
 $drainDeadlineQpc = if ($cfg.engine -eq 'agy') { $deadlineQpc } else { 0L }
 $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf $outBuf -ErrBuf $errBuf `
-    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc
+    -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc -UseDeadline:($cfg.engine -eq 'agy')
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
@@ -4349,6 +4365,9 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
             "$($authority.backgroundGateTamperDetail) | $interpreterTamperDetail"
         } else { $interpreterTamperDetail }
     }
+}
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $failure = $null
 }
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
 $receipt = [ordered]@{
