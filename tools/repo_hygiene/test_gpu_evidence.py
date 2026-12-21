@@ -2466,6 +2466,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             fake_os = type('FakeOs', (), {
                 'name': 'posix',
                 'open': staticmethod(lambda *a, **kw: 77),
+                'fdopen': staticmethod(lambda fd, mode='wb': open(root / f'.mock_fd_{fd}', mode)),
                 'fstat': staticmethod(lambda *a, **kw: snap),
                 'lstat': staticmethod(lambda *a, **kw: snap),
                 'close': staticmethod(lambda *a, **kw: None),
@@ -2519,7 +2520,7 @@ Add-Content "$PSScriptRoot/calls" $Id
             }
             next_fd = {'n': 100}
             closed = []
-            def fake_open(path, flags):
+            def fake_open(path, flags, *a, **kw):
                 next_fd['n'] += 1
                 return next_fd['n']
             fake_path = type('FakePath', (), {
@@ -2529,6 +2530,9 @@ Add-Content "$PSScriptRoot/calls" $Id
             fake_os = type('FakeOs', (), {
                 'name': 'posix',
                 'open': staticmethod(fake_open),
+                'fdopen': staticmethod(lambda fd, mode='wb': open(root / f'.mock_fd_{fd}', mode)),
+                'unlink': staticmethod(lambda *a, **kw: None),
+                'replace': staticmethod(lambda *a, **kw: None),
                 'fstat': staticmethod(lambda fd: snap_orig),
                 'lstat': staticmethod(lambda p: snap_orig),
                 'close': staticmethod(closed.append),
