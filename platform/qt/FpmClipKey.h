@@ -3,16 +3,17 @@
 
 // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary b376621e A1): one key per clip file for the focus pixel map decision
 // bookkeeping (the request's clip, the undecided clips, the batch dispatch hold, the export gates), however a valid path
-// spells it: native or forward separators, "." and ".." segments, and letter case where the file system ignores case.
-// r5 (adversary 941c03a0 A2/A3): a file that exists is keyed by what the file system resolves its path to, so a Windows
-// short (8.3) alias, a link and any letter case the volume ignores reach the same key, and two files a case-sensitive
-// volume keeps apart keep two keys. Windows asks the open file for its final path (long names, on-disk case) and folds
-// case, as Windows names are case-insensitive; elsewhere realpath gives the resolved path (macOS returns the on-disk
-// case on a case-insensitive volume) and no case is folded. A path that does not resolve (the file was deleted or
-// moved) falls back to its cleaned absolute spelling, folded on Windows only; callers that key a file about to be
-// renamed take its key before the rename.
+// spells it.
+// r5 (adversary 941c03a0 A2/A3, 9c383c74 A4/A5): a file that exists is keyed by its file identity, the volume and file
+// index on Windows and the device and inode elsewhere, so every name the file system resolves to one file (a Windows
+// short 8.3 alias, letter case the volume ignores, a symlink, a hard link, a symlinked folder followed by "..") shares
+// one key, and two files a case-sensitive volume keeps apart keep two. The path is resolved as the clip opener resolves
+// it: Windows collapses "." and ".." in the name before it opens the file, POSIX resolves each segment on disk, so a
+// POSIX path is not cleaned first. A path that does not resolve (the file is gone) falls back to its cleaned absolute
+// spelling, case folded on Windows only; the "file-id:" prefix keeps the two kinds apart. A rename keeps the identity.
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QString>
 #ifdef Q_OS_WIN
@@ -20,43 +21,43 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <sys/stat.h>
 #endif
 
-#ifdef Q_OS_WIN
-// The final path of an existing file ("\\?\" and "\\?\UNC\" prefixes dropped, forward separators), or empty
-inline QString fpmClipFinalPathWin( const QString &absolutePath )
+// The identity of the existing file a path names ("file-id:<volume or device>:<file index or inode>"), or empty
+inline QString fpmClipFileId( const QString &path )
 {
-    const std::wstring native = QDir::toNativeSeparators( absolutePath ).toStdWString();
+#ifdef Q_OS_WIN
+    const std::wstring native = QDir::toNativeSeparators( QFileInfo( path ).absoluteFilePath() ).toStdWString();
     HANDLE file = CreateFileW( native.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr );
     if( file == INVALID_HANDLE_VALUE ) return QString();
-    std::wstring buffer( MAX_PATH + 1, L'\0' );
-    DWORD length = GetFinalPathNameByHandleW( file, &buffer[0], static_cast<DWORD>( buffer.size() ), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
-    if( length >= buffer.size() )
-    {
-        buffer.assign( length + 1, L'\0' );
-        length = GetFinalPathNameByHandleW( file, &buffer[0], static_cast<DWORD>( buffer.size() ), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS );
-    }
+    BY_HANDLE_FILE_INFORMATION info;
+    const BOOL ok = GetFileInformationByHandle( file, &info );
     CloseHandle( file );
-    if( length == 0 || length >= buffer.size() ) return QString();
-    QString path = QString::fromWCharArray( buffer.data(), static_cast<int>( length ) );
-    if( path.startsWith( QStringLiteral( "\\\\?\\UNC\\" ) ) ) path = QStringLiteral( "\\\\" ) + path.mid( 8 );
-    else if( path.startsWith( QStringLiteral( "\\\\?\\" ) ) ) path = path.mid( 4 );
-    return QDir::fromNativeSeparators( path );
-}
+    if( !ok ) return QString();
+    return QStringLiteral( "file-id:%1:%2%3" ).arg( info.dwVolumeSerialNumber, 8, 16, QLatin1Char( '0' ) )
+        .arg( info.nFileIndexHigh, 8, 16, QLatin1Char( '0' ) ).arg( info.nFileIndexLow, 8, 16, QLatin1Char( '0' ) );
+#else
+    const QString absolute = QDir::isAbsolutePath( path ) ? path : QDir::currentPath() + QLatin1Char( '/' ) + path;
+    struct stat st;
+    if( ::stat( QFile::encodeName( absolute ).constData(), &st ) != 0 ) return QString();
+    return QStringLiteral( "file-id:%1:%2" ).arg( static_cast<qulonglong>( st.st_dev ) ).arg( static_cast<qulonglong>( st.st_ino ) );
 #endif
+}
 
 inline QString fpmClipKey( const QString &path )
 {
     if( path.isEmpty() ) return QString();
-    const QString absolute = QDir::cleanPath( QFileInfo( QDir::fromNativeSeparators( path ) ).absoluteFilePath() );
+    const QString spelled = QDir::fromNativeSeparators( path );
+    const QString id = fpmClipFileId( spelled );
+    if( !id.isEmpty() ) return id;
+    QString key = QDir::cleanPath( QFileInfo( spelled ).absoluteFilePath() );
 #ifdef Q_OS_WIN
-    const QString resolved = fpmClipFinalPathWin( absolute );
-    return ( resolved.isEmpty() ? absolute : resolved ).toCaseFolded();
-#else
-    const QString resolved = QFileInfo( absolute ).canonicalFilePath();
-    return resolved.isEmpty() ? absolute : resolved;
+    key = key.toCaseFolded();
 #endif
+    return key;
 }
 
 #endif // FPMCLIPKEY_H

@@ -46645,10 +46645,12 @@ bool MainWindow::fpmClipHeld( void )
 void MainWindow::scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial )
 {
     // adversary cfa1c673 A3: until it runs, the installed map is not applied to the loaded clip, so an export waits
+    // r5 (adversary 941c03a0 A1): the clip whose installed map waits for this reopen; its batch jobs stay held. r5
+    // (adversary 9c383c74 A7): a postponed or refused reopen of the same request keeps the clip its first schedule
+    // recorded, whatever is loaded by then
+    if( m_fpmReopenSerial != requestSerial || m_fpmReopenClipKey.isEmpty() ) m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );
     m_fpmReopenScheduled = true;
     m_fpmReopenSerial = requestSerial;
-    // r5 (adversary 941c03a0 A1): the clip whose installed map waits for this reopen; its batch jobs stay held
-    m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );
     QTimer::singleShot( kClipReopenAbortRetryDelayMs, this, [this, row, generation, requestSerial]()
     {
         if( m_fpmReopenSerial == requestSerial ) m_fpmReopenScheduled = false;

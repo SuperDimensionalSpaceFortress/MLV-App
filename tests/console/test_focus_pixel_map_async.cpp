@@ -25,6 +25,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>   // r5: GetShortPathNameW for ClipKeyResolvesTheFileOnDisk
+#else
+#include <unistd.h>    // r5: link and symlink for ClipKeyIsTheFileIdentity
 #endif
 
 namespace {
@@ -906,10 +908,13 @@ TEST(FpmDialogWiring, ReopenSeesTheOpenCodeAndUpdateSuccessIsTheManagersVerdict)
 
     const QStringList reopen = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::scheduleFpmReopen(")));
     ASSERT_TRUE(reopen.size() > 6);
-    ASSERT_EQ(std::string("m_fpmReopenScheduled = true;"), reopen[2].toStdString());
-    ASSERT_EQ(std::string("m_fpmReopenSerial = requestSerial;"), reopen[3].toStdString());
-    ASSERT_EQ(std::string("m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );"), reopen[4].toStdString());   // r5 (adversary 941c03a0 A1)
+    // r5 (adversary 941c03a0 A1, 9c383c74 A7): the held clip's key is recorded by the request's first schedule only, so a
+    // postponed or refused reopen keeps holding that clip whatever is loaded by then
+    ASSERT_EQ(std::string("if( m_fpmReopenSerial != requestSerial || m_fpmReopenClipKey.isEmpty() ) m_fpmReopenClipKey = fpmClipKey( m_loadedClipFileName );"), reopen[2].toStdString());
+    ASSERT_EQ(std::string("m_fpmReopenScheduled = true;"), reopen[3].toStdString());
+    ASSERT_EQ(std::string("m_fpmReopenSerial = requestSerial;"), reopen[4].toStdString());
     ASSERT_EQ(std::string("if( m_fpmReopenSerial == requestSerial ) m_fpmReopenScheduled = false;"), reopen[7].toStdString());
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_fpmReopenClipKey = "))));
 
     const QString update = fpmFunctionBody(source, QStringLiteral("void MainWindow::checkFocusPixelUpdate()"));
     // r3 (adversary d0f0204d A4): the manager's verdict, and a shortfall against the confirmed offer (growth passes)
@@ -1240,6 +1245,53 @@ TEST(FpmAsync, ClipKeyResolvesTheFileOnDisk)
         ASSERT_FALSE(touch(QStringLiteral("CASEFIXTURE.bin")).isEmpty());
         ASSERT_TRUE(fpmClipKey(lower) != fpmClipKey(upper));   // two files on a case-sensitive volume
     }
+#endif
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r5 (adversary 9c383c74 A4/A5): a resolved path is still a name, so a hard link had
+// another key than its target, Windows folded the case of two files a case-sensitive folder keeps apart, and a POSIX
+// path through a symlinked folder and ".." was cleaned before it was resolved (the opener resolves it on disk). The key
+// is now the file identity: a hard link shares it, a rename keeps it, and on POSIX "local/hop/../A" (hop a symlink into
+// archive/deep) is archive/A, not local/A. Synthetic .bin fixtures inside a QTemporaryDir.
+TEST(FpmAsync, ClipKeyIsTheFileIdentity)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    auto touch = [&dir](const QString &name) {
+        QFile file(dir.filePath(name));
+        if (!file.open(QIODevice::WriteOnly)) return QString();
+        file.write("x", 1);
+        file.close();
+        return dir.filePath(name);
+    };
+    const QString target = touch(QStringLiteral("identity-fixture.bin"));
+    ASSERT_FALSE(target.isEmpty());
+    const QString hard = dir.filePath(QStringLiteral("identity-hardlink.bin"));
+#if defined(Q_OS_WIN)
+    ASSERT_TRUE(CreateHardLinkW(QDir::toNativeSeparators(hard).toStdWString().c_str(),
+                                QDir::toNativeSeparators(target).toStdWString().c_str(), nullptr) != 0);
+#else
+    ASSERT_EQ(0, ::link(QFile::encodeName(target).constData(), QFile::encodeName(hard).constData()));
+#endif
+    const QString key = fpmClipKey(target);
+    ASSERT_TRUE(key.startsWith(QStringLiteral("file-id:")));
+    ASSERT_EQ(key.toStdString(), fpmClipKey(hard).toStdString());
+    const QString renamed = dir.filePath(QStringLiteral("identity-renamed.bin"));
+    ASSERT_TRUE(QFile::rename(target, renamed));
+    ASSERT_EQ(key.toStdString(), fpmClipKey(renamed).toStdString());
+    ASSERT_TRUE(fpmClipKey(target) != key);   // the old name is gone: its lexical fallback is another key
+#if !defined(Q_OS_WIN)
+    ASSERT_TRUE(QDir(dir.path()).mkpath(QStringLiteral("archive/deep")));
+    ASSERT_TRUE(QDir(dir.path()).mkpath(QStringLiteral("local")));
+    const QString archived = touch(QStringLiteral("archive/A.bin"));
+    const QString local = touch(QStringLiteral("local/A.bin"));
+    ASSERT_FALSE(archived.isEmpty());
+    ASSERT_FALSE(local.isEmpty());
+    ASSERT_EQ(0, ::symlink(QFile::encodeName(dir.filePath(QStringLiteral("archive/deep"))).constData(),
+                           QFile::encodeName(dir.filePath(QStringLiteral("local/hop"))).constData()));
+    const QString viaHop = dir.path() + QStringLiteral("/local/hop/../A.bin");
+    ASSERT_EQ(fpmClipKey(archived).toStdString(), fpmClipKey(viaHop).toStdString());
+    ASSERT_TRUE(fpmClipKey(local) != fpmClipKey(viaHop));
 #endif
 }
 
