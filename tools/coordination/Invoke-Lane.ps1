@@ -1601,8 +1601,10 @@ function Stop-AgyJobTree {
     } catch {
         return 'uncertain:tree-unreadable'
     }
-    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
-    if ($OnlyIfActive -and $isEmpty) { return 'empty' }
+    if ($OnlyIfActive -and $isEmpty) {
+        if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { return 'uncertain:wait-timeout' }
+        return 'empty'
+    }
     try { [MlvLaneJob]::TerminateOrThrow($Job) } catch { return 'uncertain:kill-failed' }
     $remWait = [int][math]::Min(15000.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
     if ($remWait -le 0) { return 'uncertain:wait-timeout' }
