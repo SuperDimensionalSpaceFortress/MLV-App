@@ -2025,4 +2025,30 @@ TEST(FpmDialogWiring, R13ANoLookBeforeTheLockIsHeld)
     ASSERT_EQ(1, static_cast<int>(manager.count(QStringLiteral("if( mapState && mapState() != startMapState )"))));
 }
 
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 0616f786 A4): both proof renders launch against the state the last
+// look saw. One map state lock is held from that look (verifyProofHeld, whose own lock nests in it) through the launch
+// (m_pool.start), so an install by another process lands either before the look (which cancels the launch) or after the
+// launch (which a later checkpoint cancels); none lands between the two. Both launches, the CPU's and the GPU's.
+TEST(FpmDialogWiring, R13BEachProofLaunchIsUnderTheLookLock)
+{
+    const QString manager = fpmReadRepoFile(QStringLiteral("platform/qt/BatchManager.cpp"));
+    const QString hold = QStringLiteral("const FpmMapStateLock launchHeld;   /* r13 (adversary 0616f786 A4): from the look through the launch */");
+    ASSERT_EQ(2, static_cast<int>(manager.count(hold)));
+    const QStringList launches = { QStringLiteral("if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile"),
+                                   QStringLiteral("if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile") };
+    int from = 0;
+    for (const QString &launch : launches) {
+        const int held = manager.indexOf(hold, from);
+        const int look = manager.indexOf(QStringLiteral("if( verifyProofHeld() ) return;"), held);
+        const int start = manager.indexOf(launch, look);
+        ASSERT_TRUE(held > 0);
+        ASSERT_TRUE(look > held);
+        ASSERT_TRUE(start > look);
+        // the look is the next statement after the hold, and nothing between the look and the launch leaves its scope
+        ASSERT_TRUE(manager.mid(held + hold.size(), look - held - hold.size()).trimmed().isEmpty());
+        ASSERT_FALSE(manager.mid(look, start - look).contains(QLatin1Char('}')));
+        from = start;
+    }
+}
+
 #include "test_focus_pixel_map_async.moc"
