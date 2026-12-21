@@ -3349,7 +3349,7 @@ $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf
     -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
-if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
     $timedOut = $true
     $exitCode = -1
 }
