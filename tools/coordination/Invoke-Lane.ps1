@@ -835,6 +835,18 @@ function Get-CodexCliVersion {
     }
 }
 
+# r16 (sol r15 INV-1): the monotonic clock the version-probe budget reads, behind a name so a harness can drive it with a fake clock.
+function Get-LaneTimestamp { return [System.Diagnostics.Stopwatch]::GetTimestamp() }
+# r16 (sol r15 INV-1): the whole milliseconds ONE version probe may take: its own cap, and never more than what is left of the lane's shim
+# deadline ($script:CodexShimDeadline, set when the lane starts). 0 means no budget: the probe is not started. Pure apart from the clock read.
+function Get-VersionProbeBudgetMs {
+    param([Parameter(Mandatory = $true)][int]$CapMs)
+    if ($null -eq $script:CodexShimDeadline) { return $CapMs }
+    $left = [math]::Floor(($script:CodexShimDeadline - (Get-LaneTimestamp)) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+    if ($left -le 0) { return 0 }
+    return [int][math]::Min([double]$CapMs, $left)
+}
+
 function Resolve-CodexExe {
     param(
         [Parameter(Mandatory = $true)][string]$ConfiguredExe,
@@ -915,7 +927,7 @@ function Resolve-CodexExe {
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
                 $r.pinState = 'PIN_EXE_MISSING'; $r.detail = "pinned exe absent: $candidate"
             } else {
-                $actual = Get-CodexCliVersion -CodexExe $candidate -TimeoutMs $VersionTimeoutMs
+                $actual = Get-CodexCliVersion -CodexExe $candidate -TimeoutMs (Get-VersionProbeBudgetMs -CapMs $VersionTimeoutMs)
                 # Versions compare case-exactly; one that differs only in case is an invalid pin
                 # (the promoter writes the exe's own spelling), not a different version.
                 $sameVersion = [string]::Equals($actual, $pinVersion, [System.StringComparison]::Ordinal)
@@ -931,7 +943,7 @@ function Resolve-CodexExe {
             }
         }
     }
-    if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe -TimeoutMs $VersionTimeoutMs }
+    if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe -TimeoutMs (Get-VersionProbeBudgetMs -CapMs $VersionTimeoutMs) }
     return $r
 }
 
@@ -2703,6 +2715,13 @@ $CodexModelsClientVersion = $null
 # applies to it; a fallback leaves both variables exactly as declared above.
 $CodexExeStamp = $null
 $CODEX_EXE_GLOBAL = $null
+# r16 (sol r15 INV-1, -TimeoutSec 2 with a private mismatch answered at 1.4 s and a global banner 1.4 s later): the pinned and the global version
+# probes ran BEFORE the lane's stopwatch existed, each on its own fresh -TimeoutSec, and the lane clock then started from zero, so the receipt
+# covered about half of the elapsed time and the lane ran past its budget. The lane's origin, stopwatch and shim deadline start HERE, before the
+# first probe, and every probe below takes what is left of that one deadline (Get-VersionProbeBudgetMs).
+$startedUtc = (Get-Date).ToUniversalTime()
+$sw         = [System.Diagnostics.Stopwatch]::StartNew()
+$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
         -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot `
@@ -2779,9 +2798,8 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 # try/finally, with $ErrorActionPreference='Stop' - so any throw yielded ZERO
 # receipt and a failed run was indistinguishable from one that never ran. That
 # is the exact defect this runner's own card list called SWEEP-RECEIPT-1.
-$startedUtc = (Get-Date).ToUniversalTime()
-$sw         = [System.Diagnostics.Stopwatch]::StartNew()
-$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
+# r16 (sol r15 INV-1): the lane's origin, stopwatch and shim deadline are now taken BEFORE the codex exe is resolved (above), so the
+# initial version probes and the launch share one budget; they are no longer started here.
 $exitCode   = -999
 $timedOut   = $false
 $final      = ''

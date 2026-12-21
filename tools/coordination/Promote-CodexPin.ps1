@@ -175,8 +175,39 @@ function Get-RemainingMs([double]$LimitMs, [double]$ElapsedMs) {
     return [int][math]::Min(2147483647.0, $left)
 }
 
+# r17 (sol r15 INV-2): a pump that reads one child stream in 4096-character chunks and STOPS at a character cap, setting Exceeded. ReadToEndAsync
+# buffers a stream to its end, so a listing that never ended (or was megabytes long) was held whole before any cap was looked at. The pump never
+# holds more than the cap plus one chunk. Invoke-Bounded -StreamCapChars uses it, and ends the child as soon as either stream crosses the cap.
+function Initialize-CappedStreamType {
+    if ('MlvCappedStream' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+public sealed class MlvCappedStream {
+  public volatile bool Exceeded;
+  public readonly Task<string> Pump;
+  public MlvCappedStream(TextReader reader, int capChars) {
+    Pump = System.Threading.Tasks.Task.Run(() => {
+      StringBuilder sb = new StringBuilder();
+      char[] buffer = new char[4096];
+      try {
+        int n;
+        while ((n = reader.Read(buffer, 0, buffer.Length)) > 0) {
+          sb.Append(buffer, 0, n);
+          if (sb.Length > capChars) { Exceeded = true; break; }
+        }
+      } catch (IOException) { } catch (ObjectDisposedException) { }
+      return sb.ToString();
+    });
+  }
+}
+'@
+}
+
 function Invoke-Bounded {
-    param([string]$Step, [string]$Exe, [string[]]$ArgList, [string]$Cwd, [int]$TimeoutSec, [string]$StdIn = '')
+    param([string]$Step, [string]$Exe, [string[]]$ArgList, [string]$Cwd, [int]$TimeoutSec, [string]$StdIn = '', [int]$StreamCapChars = 0)
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $Exe
     foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
@@ -195,8 +226,16 @@ function Invoke-Bounded {
     $deadlineMs = [math]::Max(1, $TimeoutSec) * 1000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $p = [System.Diagnostics.Process]::Start($psi)
-    $o = $p.StandardOutput.ReadToEndAsync()
-    $e = $p.StandardError.ReadToEndAsync()
+    $capOut = $null; $capErr = $null; $capExceeded = $false
+    if ($StreamCapChars -gt 0) {
+        Initialize-CappedStreamType
+        $capOut = [MlvCappedStream]::new($p.StandardOutput, $StreamCapChars)
+        $capErr = [MlvCappedStream]::new($p.StandardError, $StreamCapChars)
+        $o = $capOut.Pump; $e = $capErr.Pump
+    } else {
+        $o = $p.StandardOutput.ReadToEndAsync()
+        $e = $p.StandardError.ReadToEndAsync()
+    }
     # r4 (r2b pass 3 A11 sibling :136): the stdin write shares the same deadline. A synchronous Write held
     # the caller until a child that never read its stdin exited (and then threw "the pipe is being closed").
     # A write the child ended early (broken pipe) is not a timeout: its exit code is judged as usual.
@@ -212,21 +251,35 @@ function Invoke-Bounded {
     # A write still pending is left to fail when the kill below breaks the pipe; closing over it could block.
     if (-not $timedOut) { try { $p.StandardInput.Close() } catch { } }
     $leftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
-    if (-not $timedOut) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
+    if (-not $timedOut -and $StreamCapChars -le 0) { $timedOut = -not ($leftMs -gt 0 -and $p.WaitForExit($leftMs)) }
+    elseif (-not $timedOut) {
+        # r17 (sol r15 INV-2): a capped run waits in slices of at most 25 ms (never past the deadline), so a stream that crosses the cap ends the
+        # run at once instead of when the child exits, closes the stream or the timeout fires.
+        $exitedInTime = $false
+        while (-not $capExceeded) {
+            if ($capOut.Exceeded -or $capErr.Exceeded) { $capExceeded = $true; break }
+            $sliceMs = [math]::Min(25, (Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds))
+            if ($sliceMs -le 0) { break }
+            if ($p.WaitForExit([int]$sliceMs)) { $exitedInTime = $true; break }
+        }
+        $timedOut = -not $exitedInTime -and -not $capExceeded
+    }
     # r5 (r4 pass A5): full precision and refused AT the deadline; ElapsedMilliseconds truncated 1000.4 ms to 1000,
     # which a greater-than check then accepted.
-    if (-not $timedOut -and $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
+    if (-not $timedOut -and -not $capExceeded -and $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
     # r5 (r4 pass A1, :175): a child that exited in time has not yet ANSWERED in time. Its output drain gets only
     # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
     # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
-    if (-not $timedOut) {
+    if (-not $timedOut -and -not $capExceeded) {
         $answerLeftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
         $answered = $false
         try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
         if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
     }
+    # r17: a stream may cross the cap in the very moment the child exits; the pumps are read once more after the answer step.
+    if ($StreamCapChars -gt 0 -and ($capOut.Exceeded -or $capErr.Exceeded)) { $capExceeded = $true }
     $killError = $null
-    if ($timedOut -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
+    if (($timedOut -or $capExceeded) -and -not $p.HasExited) { try { $p.Kill($true) } catch { $killError = $_.Exception.Message } }
     # Bounded cleanup: the post-kill exit wait has its own deadline, the stream drains get what is
     # left of the same budget, and neither is ever an unbounded wait.
     $budgetMs = $CLEANUP_BUDGET_SEC * 1000
@@ -247,7 +300,7 @@ function Invoke-Bounded {
     }
     $failure = if (-not $exited) { 'exit-wait-expired' } elseif (-not $drained) { 'stream-drain-expired' } else { $null }
     $run = [pscustomobject]@{
-        exit = if ($timedOut -or -not $exited) { $null } else { $p.ExitCode }; timedOut = $timedOut
+        exit = if ($timedOut -or $capExceeded -or -not $exited) { $null } else { $p.ExitCode }; timedOut = $timedOut; capExceeded = $capExceeded
         out = if ($o.IsCompletedSuccessfully) { $o.Result } else { '' }
         err = if ($e.IsCompletedSuccessfully) { $e.Result } else { '' }
         seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); argv = @($ArgList)
@@ -406,17 +459,21 @@ if (-not $EvidenceDir) {
 # anything is written. $PinFile stays that full path, so the staged pin and the move name one file.
 # r4 pass A10: a path PowerShell cannot resolve (a drive that does not exist) is a typed exit 2, not a raw throw.
 # r15 (r15 pass A2): -PinRoot too; its first resolution (for the pre-creation checks below) threw, exit 1, on a missing drive.
+# r17 (sol r15 INV-5): each argument is resolved exactly ONCE, here, and every later use reads the saved result. The lookups after this loop
+# (-PinFile, -EvidenceDir and -PinRoot again) threw outside the guard when a mapped or removable drive was gone by then: exit 1 and a raw
+# provider error instead of the typed exit 2 naming the argument.
+$resolvedPathArg = @{}
 foreach ($pathArg in @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot), @('-EvidenceDir', $EvidenceDir))) {
-    try { [void][System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
+    try { $resolvedPathArg[$pathArg[0]] = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
     catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
 }
-$PinFile = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinFile))
+$PinFile = $resolvedPathArg['-PinFile']
 # r11 (r10 verdict, sol): the pin is a FILE. A -PinFile that names an existing directory (a junction to the evidence dir, or any
 # other directory) made the final Move-Item put the staged pin INSIDE it and report success while -PinFile was still a directory.
 if (Test-Path -LiteralPath $PinFile -PathType Container) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is an existing directory (a junction or link to one included); it must name the pin FILE"; exit 2
 }
-$evidenceFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceDir)).TrimEnd('\', '/')
+$evidenceFull = $resolvedPathArg['-EvidenceDir'].TrimEnd('\', '/')
 # r9 (r9 re-pass A1): an EXACT-case prefix only. Two paths that differ by case may be distinct directories (a
 # case-sensitive NTFS directory), so a different spelling is left to the file-system marker below, which applies
 # the file system's own case rules.
@@ -428,7 +485,7 @@ if ($PinFile.Equals($evidenceFull, [System.StringComparison]::Ordinal) -or
 # was absent at entry, passed the directory check, and then the directories created below turned it into a directory: the staged
 # pin was moved INTO it and the run exited 0. Refused here, before anything is created; the publication below is a file move that
 # can never treat the destination as a container, which backs this up for a spelling this text compare cannot see.
-$pinRootFull = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PinRoot)).TrimEnd('\', '/')
+$pinRootFull = $resolvedPathArg['-PinRoot'].TrimEnd('\', '/')
 # r13 (r12 pass A1): an EXACT-case compare, like the inside-the-evidence check above. OrdinalIgnoreCase equated the distinct siblings
 # Pin and pin of a case-sensitive directory and refused a -PinFile that is no ancestor of anything. A differently cased spelling of a
 # real ancestor is caught by the file system itself: Test-PinBecameDirectory right after each directory this script creates.
@@ -513,20 +570,6 @@ foreach ($foldTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRo
 if (Test-PinFoldedAncestorOnDisk $PinFile $evidenceFull) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, under this file system's case rules, inside -EvidenceDir '$evidenceFull' (the evidence would overwrite it); nothing created"; exit 2
 }
-New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
-if (Test-PinBecameDirectory) {
-    Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
-}
-$EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir).Path
-# r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
-# 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
-# be visible from the pin's directory or from any of its ancestors. The marker is removed at once.
-$guardName = '.pin-guard-' + [guid]::NewGuid().ToString('N')
-$guardPath = Join-Path $EvidenceDir $guardName
-try { [System.IO.File]::WriteAllText($guardPath, '') }
-catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' is not writable: $($_.Exception.Message)"; exit 2 }
-$pinInEvidence = $false
-$probeDir = $null
 # r9 (r8 pass A2): the marker is visible from the pin's ANCESTORS, so a pin that sits BELOW the evidence dir
 # through a junction or symlink (alias -> <evidence>\sub: the alias's own ancestors never include the evidence
 # dir) passed. The pin's directory is therefore also resolved PHYSICALLY (every link on the way followed) and its
@@ -591,6 +634,39 @@ function Get-FinalDirectoryPath([string]$Dir) {
     foreach ($leaf in $rest) { $final = [System.IO.Path]::Combine($final, $leaf) }
     return $final
 }
+# r17 (sol r15 INV-5): the install prefix was compared with -PinFile by NAME only, so -PinRoot spelled through a drive alias (SUBST or a mapped
+# drive) and -PinFile spelled physically named the same prospective <PinRoot>\<version> directory and passed; the evidence dir and the version
+# directory were then created before the refusal. The operating system's own answer for where each directory really is (the final path, which
+# resolves SUBST drives, junctions and symlinks together; Get-FinalDirectoryPath) is asked for -PinFile and for every directory this script is
+# about to create, BEFORE anything is created, and the same case-aware ancestor rule is applied to those final paths. A path that cannot be
+# resolved to its final path is refused too.
+try {
+    $pinFinal = [System.IO.Path]::Combine((Get-FinalDirectoryPath ([System.IO.Path]::GetDirectoryName($PinFile))), [System.IO.Path]::GetFileName($PinFile))
+    foreach ($finalTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull), @('the install prefix', $prefixFull))) {
+        $targetFinal = (Get-FinalDirectoryPath $finalTarget[1]).TrimEnd('\', '/')
+        if (Test-PinFoldedAncestorOnDisk $targetFinal $pinFinal) {
+            Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, by the operating system's own path for it ('$pinFinal'), $($finalTarget[0]) '$($finalTarget[1])' (final path '$targetFinal') itself or an ancestor of it, spelled through a drive alias, junction or link (creating it would turn the pin file into a directory); nothing created"; exit 2
+        }
+    }
+} catch {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' or a directory this run creates cannot be resolved to its final path: $($_.Exception.Message); nothing created"; exit 2
+}
+New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
+if (Test-PinBecameDirectory) {
+    Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
+}
+# r17 (sol r15 INV-5, sibling): this lookup is a provider call too, so it is inside the same typed refusal and not a raw throw.
+try { $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir -ErrorAction Stop).Path }
+catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' cannot be resolved after it was created: $($_.Exception.Message); no pin written"; exit 2 }
+# r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
+# 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
+# be visible from the pin's directory or from any of its ancestors. The marker is removed at once.
+$guardName = '.pin-guard-' + [guid]::NewGuid().ToString('N')
+$guardPath = Join-Path $EvidenceDir $guardName
+try { [System.IO.File]::WriteAllText($guardPath, '') }
+catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' is not writable: $($_.Exception.Message)"; exit 2 }
+$pinInEvidence = $false
+$probeDir = $null
 $pinDirectories = [System.Collections.Generic.List[string]]::new()
 $pinDirectories.Add([System.IO.Path]::GetDirectoryName($PinFile))
 try {
@@ -880,18 +956,18 @@ if ($Model) {
 }
 Add-Step 'model' ("OK: " + (($probeModels | ForEach-Object { '{0} ({1})' -f $_, ($probeTiersByModel[$_] -join '+') }) -join ', '))
 
-$lr = Invoke-Bounded -Step 'mcp-list' -Exe $exe -Cwd $WorkDir -TimeoutSec 60 -ArgList @('mcp', 'list', '--json', '-c', 'features.plugins=false')
+# r14 fix iteration 2 (r14 pass 11 A6): the launcher refuses a listing whose stdout or stderr exceeds its 1048576-character cap
+# (Invoke-Lane.ps1 $CODEX_MCP_LIST_STREAM_CAP_CHARS), so the promoter applies the same cap: an inventory the launcher cannot read
+# proves nothing for a review lane. A test keeps the two numbers equal.
+# r17 (sol r15 INV-2): the cap is applied WHILE the streams are read (Invoke-Bounded -StreamCapChars), as the launcher does; the old after-the-fact
+# length compare held an endless listing whole until the child exited or the 60 s timeout fired.
+$MCP_LIST_STREAM_CAP_CHARS = 1048576
+$lr = Invoke-Bounded -Step 'mcp-list' -Exe $exe -Cwd $WorkDir -TimeoutSec 60 -StreamCapChars $MCP_LIST_STREAM_CAP_CHARS -ArgList @('mcp', 'list', '--json', '-c', 'features.plugins=false')
 Test-AuthFailure $lr 'mcp-list'
 $mcpArgs = @('-c', 'features.plugins=false', '-c', 'features.apps=false')
 try {
+    if ($lr.capExceeded) { throw "a stream exceeds the $MCP_LIST_STREAM_CAP_CHARS character cap the launcher applies (the CLI was ended when it crossed it)" }
     if ($lr.timedOut -or $lr.exit -ne 0) { throw "exit $($lr.exit)" }
-    # r14 fix iteration 2 (r14 pass 11 A6): the launcher refuses a listing whose stdout or stderr exceeds its 1048576-character cap
-    # (Invoke-Lane.ps1 $CODEX_MCP_LIST_STREAM_CAP_CHARS), so the promoter applies the same cap: an inventory the launcher cannot read
-    # proves nothing for a review lane. A test keeps the two numbers equal.
-    $MCP_LIST_STREAM_CAP_CHARS = 1048576
-    if (([string]$lr.out).Length -gt $MCP_LIST_STREAM_CAP_CHARS -or ([string]$lr.err).Length -gt $MCP_LIST_STREAM_CAP_CHARS) {
-        throw "a stream exceeds the $MCP_LIST_STREAM_CAP_CHARS character cap the launcher applies"
-    }
     $listed = ConvertFrom-Json -InputObject $lr.out -NoEnumerate
     # r14 (r13 pass A7): ConvertFrom-Json keeps the LAST of two members with one name, so [{"name":"build_tools","name":"node_repl"}]
     # left build_tools enabled in every exec probe. Re-read strictly (System.Text.Json, duplicates refused): an ambiguous inventory is exit 17.
@@ -1030,42 +1106,65 @@ try {
 # location ran before the probes; a link on its path retargeted after them (alias -> the evidence dir) sent the staged pin, the
 # publication and the evidence writes to ONE file, and the last evidence write replaced the pin. Read back after the move and again
 # after the final evidence write; a mismatch is exit 16.
-function Test-PinPublished {
-    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch { return $false }
-    return [System.Linq.Enumerable]::SequenceEqual([byte[]]$published, [byte[]]$pinBytes)
+# r17 (sol r15 INV-3): the readback answers one of three things, never a bare boolean: MATCH, MISMATCH (the file holds other bytes, or the path leads
+# elsewhere) or UNREADABLE (the read itself failed, with the error). A sharing violation after a successful publication was reported as a retargeted
+# link while the new pin stayed published; the refusal now names the read failure and the publication state.
+function Get-PinReadback {
+    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch { return [pscustomobject]@{ State = 'UNREADABLE'; Error = $_.Exception.Message } }
+    if ([System.Linq.Enumerable]::SequenceEqual([byte[]]$published, [byte[]]$pinBytes)) { return [pscustomobject]@{ State = 'MATCH'; Error = $null } }
+    return [pscustomobject]@{ State = 'MISMATCH'; Error = $null }
 }
 $pinRedirected = "-PinFile '$PinFile' does not hold the published pin (its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted during the run)"
-if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the publication" }
+function Assert-PinPublished([string]$Stage) {
+    $readback = Get-PinReadback
+    if ($readback.State -eq 'MATCH') { return }
+    if ($readback.State -eq 'UNREADABLE') {
+        Stop-Promotion 16 "reading -PinFile '$PinFile' back $Stage failed: $($readback.Error); publication state: the File.Move of the new pin SUCCEEDED, so the pin IS published at '$PinFile' but its bytes were NOT verified"
+    }
+    Stop-Promotion 16 "$pinRedirected $Stage"
+}
+Assert-PinPublished 'after the publication'
 # r14 (r13 pass A1): a readback proves the bytes, not WHERE they are. A link on the pin's path retargeted into the evidence dir after the
 # marker check (alias -> evidence, leaf codex-pin.json) published the pin INSIDE it, both readbacks matched and the run exited 0. The
 # physical containment check (the same marker, seen from the pin's directory, its link-resolved path and the operating system's final
 # path, and every ancestor of each) is asked again after the publication and after the final evidence write. Inside, or unprovable: exit 16.
-function Test-PinInsideEvidenceNow {
+# r17 (sol r15 INV-3 sibling, fable r15 hardening 4): the answer is INSIDE, OUTSIDE or UNPROVABLE (the guard could not be written, or a path could not be
+# resolved; with the error). A doubt was reported as 'now inside -EvidenceDir' while the pin was published and correct. Both INSIDE and UNPROVABLE
+# still refuse (exit 16), each with its own wording and the publication state.
+function Get-PinInsideEvidenceNow {
     $nowGuard = Join-Path $EvidenceDir ('.pin-guard-' + [guid]::NewGuid().ToString('N'))
-    try { [System.IO.File]::WriteAllText($nowGuard, '') } catch { return $true }
+    try { [System.IO.File]::WriteAllText($nowGuard, '') } catch { return [pscustomobject]@{ State = 'UNPROVABLE'; Error = $_.Exception.Message } }
     try {
         $nowLeaf = [System.IO.Path]::GetFileName($nowGuard)
         $pinDir = [System.IO.Path]::GetDirectoryName($PinFile)
         foreach ($nowStart in @($pinDir, (Get-PhysicalPath $pinDir), (Get-FinalDirectoryPath $pinDir))) {
             $nowProbe = $nowStart
             while ($nowProbe) {
-                if (Test-Path -LiteralPath (Join-Path $nowProbe $nowLeaf)) { return $true }
+                if (Test-Path -LiteralPath (Join-Path $nowProbe $nowLeaf)) { return [pscustomobject]@{ State = 'INSIDE'; Error = $null } }
                 $nowParent = [System.IO.Path]::GetDirectoryName($nowProbe)
                 if ($nowParent -eq $nowProbe) { break }
                 $nowProbe = $nowParent
             }
         }
-        return $false
-    } catch { return $true }
+        return [pscustomobject]@{ State = 'OUTSIDE'; Error = $null }
+    } catch { return [pscustomobject]@{ State = 'UNPROVABLE'; Error = $_.Exception.Message } }
     finally { Remove-Item -LiteralPath $nowGuard -Force -ErrorAction SilentlyContinue }
 }
-if (Test-PinInsideEvidenceNow) { Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' after the publication" }
+function Assert-PinOutsideEvidence([string]$Stage) {
+    $inside = Get-PinInsideEvidenceNow
+    if ($inside.State -eq 'OUTSIDE') { return }
+    if ($inside.State -eq 'UNPROVABLE') {
+        Stop-Promotion 16 "whether the published pin's directory is inside -EvidenceDir '$EvidenceDir' could not be proved ${Stage}: $($inside.Error); publication state: the File.Move of the new pin SUCCEEDED, so the pin IS published at '$PinFile'"
+    }
+    Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' $Stage"
+}
+Assert-PinOutsideEvidence 'after the publication'
 $evidence.result = $promotedText; $evidence.exitCode = 0
 if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
     exit 16
 }
-if (-not (Test-PinPublished)) { Stop-Promotion 16 "$pinRedirected after the final evidence write" }
-if (Test-PinInsideEvidenceNow) { Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' after the final evidence write" }
+Assert-PinPublished 'after the final evidence write'
+Assert-PinOutsideEvidence 'after the final evidence write'
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

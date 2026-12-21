@@ -46,7 +46,16 @@ def run_lane(cmd, env, timeout=None, **kwargs):
 # the pid was reused before the finally block ran. A fixture process writes its (or its child's) pid file AFTER it was created, so the
 # process the file names was created at or before the file's last write; a process created after that is a reuse and is left alone.
 # A process that cannot be read (gone, or no access) is never killed blind.
-_PID_REUSE_SLACK_NS = 100_000_000
+# r16 (sol r15 verdict, INV-6): the old 100 ms of slack accepted a replacement process created 50 ms after the file was written, so a rapid
+# pid reuse inside it was ended. The slack exists only for the clock: a process creation time is read from the precise system clock while a
+# file's last-write time comes from the COARSE one, which lags it by up to one tick (15.625 ms). Two ticks cover that lag and nothing more.
+_PID_REUSE_SLACK_NS = 31_250_000
+
+
+def _pid_file_names_process(created_ns, written_ns):
+    """True when a process created at `created_ns` can be the one whose pid file was last written at `written_ns` (both Unix ns): it
+    existed at or before the write, within the clock's two-tick lag. Pure, so the boundary is tested directly."""
+    return created_ns <= written_ns + _PID_REUSE_SLACK_NS
 
 
 def _end_pinned_process(pid, accept, tree=False):
@@ -83,8 +92,8 @@ def _end_pinned_process(pid, accept, tree=False):
             return False
         if tree:
             # taskkill resolves the number while this handle is still open, so the number still names the process accepted above.
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
-            return True
+            # r16 (sol r15 hardening): the result is the taskkill's own exit status, never an assumed success.
+            return subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False).returncode == 0
         return bool(k.TerminateProcess(handle, 1))
     finally:
         k.CloseHandle(handle)
@@ -98,6 +107,11 @@ def _created_ns_from_utc_text(text):
     import calendar
     m = _UTC_O_TEXT.fullmatch(text) if isinstance(text, str) else None
     if m is None:
+        return None
+    try:
+        # r16 (sol r15 hardening): datetime refuses what calendar.timegm silently rolls over (month 13 raised, 2026-02-30 became March 2).
+        datetime(*(int(m.group(i)) for i in range(1, 7)))
+    except ValueError:
         return None
     seconds = calendar.timegm(tuple(int(m.group(i)) for i in range(1, 7)))
     return seconds * 1_000_000_000 + int((m.group(7) or "").ljust(7, "0")) * 100
@@ -113,7 +127,7 @@ def _kill_fixture_pid(pid_file, tree=False):
     except ValueError:
         return False
     written = pid_file.stat().st_mtime_ns
-    return _end_pinned_process(pid, lambda created: created <= written + _PID_REUSE_SLACK_NS, tree=tree)
+    return _end_pinned_process(pid, lambda created: _pid_file_names_process(created, written), tree=tree)
 
 
 # PR #105 round 4: Invoke-Lane.ps1 classifies containment.ownerAbsentReason into a
@@ -2835,7 +2849,14 @@ def test_r13_iter2_a1_a_stalled_shim_read_spends_the_lane_budget_and_is_a_lane_t
     # adversary A1 on afdc228b: a read got a fresh 5000 ms past a shorter lane budget, and its expiry read as an unreadable shim (127). It is the lane's own timeout (124).
     root=fixture_tree["root"]; png=root/"s.png"; _write_png(png,b"P")
     cache=_terra_env(fixture_tree)
-    cmd,env,receipt=prepare(fixture_tree,"normal",lane="terra")
+    # r17 (sol r15 INV-1): the initial version probe now shares the lane's deadline, and it is the FIRST reader of the shim, so a stalled shim is
+    # met there and spends the whole 3 s before the launch exists (test_r17_b1_a_stalled_initial_version_probe_spends_the_lane_budget below). This
+    # test is about the LAUNCH's own read, so the initial global probe is skipped in the fixture's copy of the launcher.
+    probe_old="if ($null -eq $pinnedExe) { $r.version = Get-CodexCliVersion -CodexExe $ConfiguredExe -TimeoutMs (Get-VersionProbeBudgetMs -CapMs $VersionTimeoutMs) }"
+    def skip_initial_probe(text):
+        assert text.count(probe_old)==1, "the initial global version probe moved; update this fixture mutation"
+        return text.replace(probe_old,"if ($null -eq $pinnedExe) { $r.version = $null }")
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="terra",mutation=skip_initial_probe)
     cmd[cmd.index("-TimeoutSec")+1]="3"
     env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
     with _OplockedFile(fixture_tree["shim"]) as lock:
@@ -2844,6 +2865,27 @@ def test_r13_iter2_a1_a_stalled_shim_read_spends_the_lane_budget_and_is_a_lane_t
     q=json.loads(receipt.read_text(encoding="utf-8"))
     assert r.returncode==124,(r.returncode,q)
     assert "codex-shim-unreadable" not in (q["failure"] or ""),q
+
+
+def test_r17_b1_a_stalled_initial_version_probe_spends_the_lane_budget(fixture_tree):
+    # Sol r15 INV-1, end to end: the shim is held so the initial version probe stalls. The probe, the tier resolution and the launch now share the
+    # lane's 3 s: the lane ends typed within about that budget (the resolver reports that no lane budget is left to start it), and the receipt's
+    # own start-to-end span covers the probe (the old receipt began after it and showed about half of the elapsed time).
+    root=fixture_tree["root"]; png=root/"s.png"; _write_png(png,b"P")
+    cache=_terra_env(fixture_tree)
+    cmd,env,receipt=prepare(fixture_tree,"normal",lane="terra")
+    cmd[cmd.index("-TimeoutSec")+1]="3"
+    env=dict(env); env["MLV_CODEX_MODELS_CACHE"]=str(cache)
+    started=time.monotonic()
+    with _OplockedFile(fixture_tree["shim"]) as lock:
+        r=run_lane(cmd+["-ImagePaths",str(png)],env,timeout=max(LANE_RUN_TIMEOUT_SEC,90))
+        assert lock.broken(), "the launcher never asked for the shim's data, so this test exercised nothing"
+    wall=time.monotonic()-started
+    q=json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode in (124,127),(r.returncode,q)
+    assert "no lane budget left" in (q["failure"] or "") or r.returncode==124,q
+    span=(datetime.fromisoformat(q["endedUtc"])-datetime.fromisoformat(q["startedUtc"])).total_seconds()
+    assert 2.5<=span<=wall,(span,wall,q)
 
 
 def test_r13_iter2_a1_sibling_the_mcp_probe_starts_no_process_after_its_deadline_and_stays_a_timeout(fixture_tree):
@@ -5246,7 +5288,11 @@ if($a[0] -eq 'sandbox'){
   }
   exit 98
 }
-if($a[0] -eq 'mcp'){ if($env:MLV_FAKE_CODEX_MCP_JSON){[Console]::Out.Write($env:MLV_FAKE_CODEX_MCP_JSON)}else{[Console]::Out.Write('[]')}; exit 0}
+if($a[0] -eq 'mcp'){
+  # r17 (sol r15 INV-2): a listing that never ends. 1048577 characters (one past the launcher's cap) on the named stream, then the CLI stays alive.
+  if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'stdout'){ [Console]::Out.Write(('x' * 1048577)); [Console]::Out.Flush(); Start-Sleep -Seconds 120; exit 0 }
+  if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'stderr'){ [Console]::Error.Write(('x' * 1048577)); [Console]::Error.Flush(); Start-Sleep -Seconds 120; exit 0 }
+  if($env:MLV_FAKE_CODEX_MCP_JSON){[Console]::Out.Write($env:MLV_FAKE_CODEX_MCP_JSON)}else{[Console]::Out.Write('[]')}; exit 0}
 if($a[0] -eq 'exec'){
   $nonce=[regex]::Match([Console]::In.ReadToEnd(),'PINPROBE[0-9a-f]+').Value
   Set-Content -LiteralPath $a[[array]::IndexOf($a,'-o')+1] -Value $nonce
@@ -5265,11 +5311,8 @@ exit 99
 '''
 
 
-def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
-             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated",
-             evidence_arg=None):
-    pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
-    bin_dir.mkdir(parents=True)
+def _install_fake_codex(tmp_path, bin_dir):
+    """The fake codex shim (FAKE_CODEX_PS1 behind a codex.cmd) in `bin_dir`, the directory a pinned install keeps it in."""
     fake = tmp_path / "fake-codex.ps1"; fake.write_text(FAKE_CODEX_PS1, encoding="ascii")
     # exit 77 = "stay alive": the shim then sleeps so the promoter's probe timeout fires
     (bin_dir / "codex.cmd").write_text(
@@ -5277,6 +5320,14 @@ def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120
         f'"{PWSH}" -NoProfile -NonInteractive -File "{fake}" %*\r\n'
         f'if errorlevel 77 if not errorlevel 78 "{PWSH}" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 120"\r\n'
         "exit /b %errorlevel%\r\n", encoding="ascii")
+
+
+def _promote(tmp_path, write_mode, extra_env=None, probe_timeout=60, timeout=120, model="fake-model", extra_args=(),
+             cwd=None, work_files=None, pin_file=None, promoter=None, read_evidence=True, version=PIN_VERSION, sandbox="elevated",
+             evidence_arg=None):
+    pin_root = tmp_path / "pin-root"; bin_dir = pin_root / PIN_VERSION / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    _install_fake_codex(tmp_path, bin_dir)
     work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
     pin_file = pin_file or tmp_path / "codex-pin.json"
     for name, text in (work_files or {}).items():
@@ -8307,8 +8358,12 @@ def test_r14_iter2_a6_the_promoter_applies_the_launchers_mcp_stream_cap():
     text = PROMOTER_SOURCE.read_text(encoding="utf-8")
     promoter = re.search(r"^\s*\$MCP_LIST_STREAM_CAP_CHARS = (\d+)\s*$", text, re.M)
     assert lane and promoter and lane.group(1) == promoter.group(1), (lane and lane.group(1), promoter and promoter.group(1))
-    block = text[text.index("$lr = Invoke-Bounded -Step 'mcp-list'"):text.index("Stop-Promotion 17")]
-    assert "([string]$lr.out).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block and "([string]$lr.err).Length -gt $MCP_LIST_STREAM_CAP_CHARS" in block
+    # r17 (sol r15 INV-2): the cap is applied WHILE the streams are read (Invoke-Bounded -StreamCapChars, which stops reading and ends the child
+    # when a stream crosses it), so the old after-the-fact `.Length -gt` text is replaced by the capped call and a check of its result. The
+    # behaviour rows are test_r17_b2_*; this keeps the cap inside the mcp-list step and the two numbers equal.
+    block = text[text.index("$MCP_LIST_STREAM_CAP_CHARS = "):text.index("Stop-Promotion 17")]
+    assert "Invoke-Bounded -Step 'mcp-list'" in block and "-StreamCapChars $MCP_LIST_STREAM_CAP_CHARS" in block
+    assert "$lr.capExceeded" in block
 
 
 # r15: the r15 adversary pass on 62608b11 (adversary-62608b11.json A1, A2).
@@ -8342,21 +8397,34 @@ def test_r15_a1_a_pin_file_naming_the_install_prefix_under_a_drive_root_pin_root
 
 
 def test_r15_a1_control_a_pin_file_beside_the_install_prefix_under_a_drive_root_is_not_refused_by_the_preflight(tmp_path):
-    # The control for A1: -PinFile X:\codex-pin.json is neither the install prefix nor its ancestor, so the pre-creation checks pass it
-    # (the run then goes on to the version probe, which this test does not need to succeed).
+    # The control for A1: -PinFile X:\codex-pin.json is neither the install prefix nor its ancestor, so the pre-creation checks pass it.
+    # r17 (sol r15 INV-4): the control is OFFLINE and POSITIVE. The install prefix already holds the fake codex (the version check passes, so the
+    # install step is SKIPPED and no package manager is ever started: a decoy npm.cmd first on PATH leaves a marker if one is), and the run must
+    # go all the way to PROMOTED, exit 0, with the pin written. An unrelated early failure (exit 10 for a missing npm, 16, 1) no longer passes.
     letter = _free_drive_letter()
     if letter is None:
         pytest.skip("no free drive letter for SUBST on this host")
     drive = tmp_path / "drive"; drive.mkdir(); work = tmp_path / "work"; work.mkdir()
+    bin_dir = drive / PIN_VERSION / "node_modules" / ".bin"; bin_dir.mkdir(parents=True)
+    _install_fake_codex(tmp_path, bin_dir)
+    decoy = tmp_path / "decoy-bin"; decoy.mkdir(); marker = tmp_path / "npm-ran.txt"
+    (decoy / "npm.cmd").write_text(f'@echo off\r\necho ran> "{marker}"\r\nexit /b 0\r\n', encoding="ascii")
+    env = dict(os.environ); env["PATH"] = str(decoy) + os.pathsep + env.get("PATH", "")
+    env.update(MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE="deny", MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
     made = subprocess.run(["subst", f"{letter}:", str(drive)], capture_output=True, text=True)
     if made.returncode != 0:
         pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
     try:
-        r = subprocess.run(_r15_promote_args(work, f"{letter}:\\", f"{letter}:\\codex-pin.json", f"{letter}:\\r15-evidence"),
-                           capture_output=True, text=True, timeout=180)
+        r = subprocess.run(_r15_promote_args(work, f"{letter}:\\", f"{letter}:\\codex-pin.json", f"{letter}:\\r15-evidence") + ["-Model", "fake-model"],
+                           env=env, capture_output=True, text=True, timeout=180)
     finally:
         subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    assert r.returncode == 0 and "PROMOTED codex" in r.stdout, (r.returncode, r.stdout, r.stderr)
     assert "the install prefix" not in r.stdout and "under this file system's case rules" not in r.stdout, (r.stdout, r.stderr)
+    assert not marker.exists(), "the control must never reach a package manager"
+    steps = {s["name"]: s for s in json.loads((drive / "r15-evidence" / "promotion.json").read_text(encoding="utf-8"))["steps"]}
+    assert steps["install"]["outcome"].startswith("SKIPPED"), steps["install"]
+    assert (drive / "codex-pin.json").is_file(), "the control publishes its pin"
 
 
 def test_r15_a2_a_pin_root_on_a_drive_that_does_not_exist_is_a_typed_refusal(tmp_path):
@@ -8420,3 +8488,344 @@ def test_r15_a1_the_install_prefix_join_matches_an_ntpath_oracle_on_generated_ro
     rows = json.loads(out.read_text(encoding="utf-8"))
     wrong = [(c, got) for c, got in zip(cases, rows) if got != ntpath.join(ntpath.normpath(c["root"]), c["leaf"])]
     assert not wrong, wrong[:10]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# r17: the sol r15 verdict on 6a5bfcc9 (review-pr998-sol-r15-20261221T2118Z), blockers B1-B7 and the hardening item.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+
+# B1 (INV-1): the initial version probes and the launch share ONE lane deadline.
+_R17_BUDGET_HARNESS = r"""
+param([string]$Launcher, [string]$Cases, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
+foreach ($wanted in @('Test-OrdinalMember', 'Resolve-CodexExe', 'Get-VersionProbeBudgetMs')) {
+    $wantedName = $wanted
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $wantedName }, $true)
+    if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+foreach ($wanted in @('CODEX_PIN_EXE_RELATIVE', 'CODEX_PIN_VERSION_PATTERN', 'CODEX_PIN_WINDOWS_SANDBOXES')) {
+    $wantedName = $wanted
+    $as = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $n.Left.VariablePath.UserPath -ceq $wantedName }, $true)
+    if ($null -eq $as) { throw "missing $wanted" }
+    . ([scriptblock]::Create($as.Extent.Text))
+}
+# The fake clock: whole ticks, advanced only by the stubbed probe. Get-LaneTimestamp is the launcher's own seam for the clock.
+$freq = [double][System.Diagnostics.Stopwatch]::Frequency
+$script:fakeTicks = [int64]0
+function Get-LaneTimestamp { return $script:fakeTicks }
+function Step-FakeClock([double]$Ms) { $script:fakeTicks += [int64]($Ms * $freq / 1000.0) }
+# The stubbed probe: answers (after `duration` ms) only if it does so strictly before ITS deadline, else it runs to the deadline and answers nothing.
+function Get-CodexCliVersion {
+    param([Parameter(Mandatory = $true)][string]$CodexExe, [int]$TimeoutMs = 15000)
+    if ($TimeoutMs -le 0) { return $null }
+    $private = [string]::Equals($CodexExe, $script:privateExe, [System.StringComparison]::Ordinal)
+    $duration = if ($private) { $script:privateMs } else { $script:globalMs }
+    if ($duration -lt $TimeoutMs) { Step-FakeClock $duration; return $(if ($private) { '0.0.1' } else { '9.9.9' }) }
+    Step-FakeClock $TimeoutMs
+    return $null
+}
+$pinRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('r17-budget-' + [guid]::NewGuid().ToString('N'))
+$exeDir = Join-Path $pinRoot '0.168.0\node_modules\.bin'
+New-Item -ItemType Directory -Force -Path $exeDir | Out-Null
+Set-Content -LiteralPath (Join-Path $exeDir 'codex.cmd') -Value '@echo off' -Encoding ascii
+$pinFile = Join-Path $pinRoot 'codex-pin.json'
+Set-Content -LiteralPath $pinFile -Value '{"version":"0.168.0","windowsSandbox":"elevated","probedModels":["m"]}' -Encoding ascii
+$script:privateExe = [System.IO.Path]::Combine($pinRoot, '0.168.0', $CODEX_PIN_EXE_RELATIVE)
+$globalExe = 'C:\r17-global\codex.cmd'
+try {
+    $rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+        $script:fakeTicks = [int64]0
+        $script:privateMs = [double]$case.privateMs; $script:globalMs = [double]$case.globalMs
+        # What the launcher does at the lane's start: the shim deadline is the lane's whole budget, counted from the fake origin 0.
+        $script:CodexShimDeadline = [int64]([double]$case.timeoutSec * 1000.0 * $freq / 1000.0)
+        $cap = [int][math]::Max(1.0, [math]::Min(15000.0, [double]$case.timeoutSec * 1000.0))
+        $r = Resolve-CodexExe -ConfiguredExe $globalExe -RealExe $globalExe -ReadLane $true -PinFile $pinFile -PinRoot $pinRoot -VersionTimeoutMs $cap
+        [pscustomobject]@{ timeoutSec = $case.timeoutSec; privateMs = $case.privateMs; globalMs = $case.globalMs
+            spentMs = [math]::Round($script:fakeTicks * 1000.0 / $freq); pinState = $r.pinState; version = $r.version }
+    })
+} finally { Remove-Item -LiteralPath $pinRoot -Recurse -Force -ErrorAction SilentlyContinue }
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress -Depth 4))
+"""
+
+
+def _r17_budget_sweep_cases():
+    cases = []
+    for timeout_sec in (1, 2, 3, 5):
+        budget = timeout_sec * 1000
+        values = sorted(set(range(0, 3001, 250)) | {budget - 1, budget, budget + 1})
+        cases += [{"timeoutSec": timeout_sec, "privateMs": p, "globalMs": g} for p in values for g in values]
+    return cases
+
+
+def _r17_budget_oracle(case):
+    """The exact oracle: two probes in sequence, each allowed min(its own cap, what is left of the ONE lane budget), each answering only
+    strictly before its allowance. Returns (total ms spent, global probe answered)."""
+    budget = case["timeoutSec"] * 1000
+    cap = min(15000, max(1, budget))
+    first = min(cap, budget)
+    spent1 = case["privateMs"] if case["privateMs"] < first else first
+    second = min(cap, budget - spent1)
+    if second <= 0:
+        return spent1, False
+    answered = case["globalMs"] < second
+    return spent1 + (case["globalMs"] if answered else second), answered
+
+
+def _r17_run_budget_sweep(tmp_path, launcher):
+    """Run the two initial version probes of `launcher` (the launcher's own Resolve-CodexExe, its probe stubbed against a fake clock) over the
+    whole sweep. Returns (cases, rows)."""
+    cases = _r17_budget_sweep_cases()
+    harness = tmp_path / "budget.ps1"; harness.write_text(_R17_BUDGET_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "budget-cases.json"; cases_file.write_text(json.dumps(cases), encoding="utf-8")
+    out = tmp_path / "budget-rows.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(launcher),
+                           "-Cases", str(cases_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    return cases, json.loads(out.read_text(encoding="utf-8"))
+
+
+def _r17_budget_violations(cases, rows):
+    assert len(rows) == len(cases)
+    bad = []
+    for case, row in zip(cases, rows):
+        total, answered = _r17_budget_oracle(case)
+        lane_budget = case["timeoutSec"] * 1000
+        if row["spentMs"] > lane_budget or row["spentMs"] != total or (row["version"] is not None) != answered:
+            bad.append((case, row["spentMs"], total, row["version"]))
+    return bad
+
+
+def test_r17_b1_the_initial_version_probes_share_the_lane_deadline_across_a_fake_clock_sweep(tmp_path):
+    # TIMING_SWEEP: inputs = -TimeoutSec {1,2,3,5} x private-probe duration x global-probe duration, each 0..3000 ms in 250 ms steps plus the
+    # budget -1, 0, +1 ms; fake clock, no real sleeps. Sol r15 INV-1's input is (2, 1400, 1400): each probe got its own fresh 2 s, 2.8 s in all.
+    # Property: the time the two probes spend never exceeds the lane's -TimeoutSec, and equals the exact oracle above, point for point.
+    cases, rows = _r17_run_budget_sweep(tmp_path, CANDIDATE)
+    assert len(cases) >= 600
+    bad = _r17_budget_violations(cases, rows)
+    assert not bad, (len(bad), bad[:5])
+    assert any(c["timeoutSec"] == 2 and c["privateMs"] == 1500 and c["globalMs"] == 1500 for c in cases), "the finding's input is a sweep point"
+
+
+def test_r17_b1_the_lane_origin_and_deadline_start_before_the_codex_exe_is_resolved():
+    # The sweep above drives Resolve-CodexExe with the deadline set by hand; this pins the launcher's own ordering: the lane's origin, its stopwatch
+    # and its shim deadline are taken BEFORE the first probe, and both probes take their budget from that one deadline.
+    text = CANDIDATE.read_text(encoding="utf-8")
+    origin = ["$startedUtc = (Get-Date).ToUniversalTime()", "$sw         = [System.Diagnostics.Stopwatch]::StartNew()",
+              "$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)"]
+    resolve = text.index("$CodexExeStamp = Resolve-CodexExe")
+    for line in origin:
+        assert text.count(line) == 1, line
+        assert text.index(line) < resolve, line
+    body = text[text.index("function Resolve-CodexExe"):text.index("function Test-PinModelUnprobed")]
+    code = [l for l in body.splitlines() if not l.lstrip().startswith("#")]
+    probes = [l for l in code if "Get-CodexCliVersion" in l]
+    assert len(probes) == 2 and all("Get-VersionProbeBudgetMs -CapMs $VersionTimeoutMs" in l for l in probes), probes
+
+
+# B2 (INV-2): the promoter's MCP stream cap is applied while the stream is read.
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_r17_b2_the_promoter_refuses_an_endless_mcp_listing_as_soon_as_a_stream_crosses_the_cap(tmp_path, stream):
+    # Sol r15 INV-2's input: 1048577 characters on one stream, the CLI left running. The launcher refuses on the first read past its cap; the
+    # promoter used to collect until exit, EOF or its 60 s timeout and only then compare the length.
+    code, log, ev, step, pin, elapsed = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_FLOOD": stream}, timeout=180, read_evidence=False)
+    assert code == 17, log
+    assert "character cap" in log and "1048576" in log, log
+    assert not pin.exists(), "no pin is written for an inventory the launcher cannot read"
+    assert elapsed < 45, f"refused after {elapsed:.0f} s: the cap must bind when crossed, not when the 60 s mcp-list timeout fires"
+
+
+# B3 (INV-3): a failed readback after a successful publication says so.
+_R17_HOLD_PIN = "$script:heldPin = [System.IO.File]::Open($PinFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)"
+
+
+def _r17_promoter_copy_replacing(tmp_path, old, new):
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    text = PROMOTER.read_text(encoding="utf-8")
+    assert text.count(old) == 1, ("the promoter changed shape; update this seam", old)
+    (copy_dir / PROMOTER.name).write_text(text.replace(old, new), encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    return copy_dir / PROMOTER.name
+
+
+@pytest.mark.parametrize("site", ["after-the-move", "after-the-final-evidence-write"])
+def test_r17_b3_a_pin_that_cannot_be_read_back_is_reported_as_published_not_retargeted(tmp_path, site):
+    # Sol r15 INV-3's input: File.Move succeeded, then the readback throws a sharing violation. The pin IS published at -PinFile; the refusal
+    # used to say "a link on it was retargeted". It now names the read failure and the publication state. A second reader holds the pin open
+    # with FileShare.None (right after the move, or after the evidence says PROMOTED, for the second readback).
+    if site == "after-the-move":
+        promoter = _r17_promoter_copy_replacing(tmp_path, _PIN_MOVE, _PIN_MOVE + "; " + _R17_HOLD_PIN)
+    else:
+        anchor = "$evidence.result = $promotedText; $evidence.exitCode = 0"
+        promoter = _r17_promoter_copy_replacing(tmp_path, anchor, anchor + "; " + _R17_HOLD_PIN)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert "retargeted" not in log, log
+    assert "IS published" in log and "NOT verified" in log, log
+    assert "being used by another process" in log, log
+
+
+def test_r17_b3_a_guard_that_cannot_be_written_is_reported_as_unprovable_not_as_inside_the_evidence_dir(tmp_path):
+    # Sibling of INV-3 (fable r15 hardening 4): Test-PinInsideEvidenceNow answered "inside" when its guard file could not be written, and the
+    # refusal then said the pin's directory was inside -EvidenceDir. The guard is pointed at a directory that does not exist.
+    old = "$nowGuard = Join-Path $EvidenceDir ('.pin-guard-' + [guid]::NewGuid().ToString('N'))"
+    promoter = _r17_promoter_copy_replacing(tmp_path, old, "$nowGuard = Join-Path $EvidenceDir 'no-such-subdirectory\\guard'")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert "now inside -EvidenceDir" not in log and "retargeted" not in log, log
+    assert "IS published" in log and "could not be proved" in log, log
+
+
+# B6 (INV-5): each path argument is resolved once.
+_R17_LOOKUP_ONCE = """
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Management.Automation;
+public static class MlvLookupOnce {
+  static readonly HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+  public static string Of(PathIntrinsics paths, string argument) {
+    if (!seen.Add(argument)) throw new InvalidOperationException("LOOKUP-TWICE " + argument);
+    return paths.GetUnresolvedProviderPathFromPSPath(argument);
+  }
+}
+'@
+"""
+
+
+def test_r17_b6_each_path_argument_is_resolved_exactly_once(tmp_path):
+    # Sol r15 INV-5's input: a mapped or removable drive that resolves in the guarded loop and is gone at the second lookup. That drive cannot be
+    # produced on demand, so the seam counts: every lookup goes through a class that throws on the SECOND lookup of one argument. The old code looked
+    # -PinFile, -EvidenceDir and -PinRoot up again after the loop (exit 1, a raw error, outside the guard); one lookup each leaves nothing to fail.
+    text = PROMOTER.read_text(encoding="utf-8")
+    lookup = "$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath("
+    assert text.count(lookup) >= 1
+    anchor = "$CLEANUP_BUDGET_SEC = 10\n"
+    assert text.count(anchor) == 1
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    changed = text.replace(lookup, "[MlvLookupOnce]::Of($ExecutionContext.SessionState.Path, ").replace(anchor, anchor + _R17_LOOKUP_ONCE)
+    (copy_dir / PROMOTER.name).write_text(changed, encoding="utf-8")
+    shutil.copyfile(ROOT / "tools" / "coordination" / "resolve-codex-tier.py", copy_dir / "resolve-codex-tier.py")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name, read_evidence=False)
+    assert "LOOKUP-TWICE" not in log, log
+    assert code == 0 and "PROMOTED codex" in log, log
+
+
+@pytest.mark.parametrize("argument", ["-PinFile", "-EvidenceDir"])
+def test_r17_b6_a_pin_file_or_evidence_dir_on_a_drive_that_does_not_exist_is_a_typed_refusal(tmp_path, argument):
+    # The siblings of test_r15_a2 (which covers -PinRoot): the same guarded loop has to refuse each of the other two arguments, exit 2, naming it.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter on this host")
+    work = tmp_path / "work"; work.mkdir()
+    pin_file = f"{letter}:\\r17-pin.json" if argument == "-PinFile" else str(tmp_path / "r17-pin.json")
+    evidence = f"{letter}:\\r17-evidence" if argument == "-EvidenceDir" else str(tmp_path / "evidence")
+    r = subprocess.run(_r15_promote_args(work, str(tmp_path / "install"), pin_file, evidence), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert f"{argument} '{letter}:\\" in r.stdout and "cannot be resolved" in r.stdout, (r.stdout, r.stderr)
+    assert not (tmp_path / "install").exists() and not (tmp_path / "evidence").exists() and not (tmp_path / "r17-pin.json").exists()
+
+
+# B5 (INV-5): the install prefix is compared with -PinFile by where each really is.
+@pytest.mark.parametrize("alias_side", ["pin-root-is-the-alias", "pin-file-is-the-alias"])
+def test_r17_b5_an_install_prefix_reached_through_a_drive_alias_is_refused_before_anything_is_created(tmp_path, alias_side):
+    # Sol r15 INV-5's input: -PinRoot spelled through a drive alias (SUBST) and -PinFile spelled physically as the same <root>\<version>
+    # directory (and the mirror image). The name comparison missed it; the evidence dir and the version directory were created before the refusal.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter for SUBST on this host")
+    install = tmp_path / "install"; install.mkdir(); work = tmp_path / "work"; work.mkdir(); ev = tmp_path / "evidence"
+    made = subprocess.run(["subst", f"{letter}:", str(install)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"subst is unavailable here: {made.stdout} {made.stderr}")
+    if alias_side == "pin-root-is-the-alias":
+        pin_root, pin_file = f"{letter}:\\", str(install / PIN_VERSION)
+    else:
+        pin_root, pin_file = str(install), f"{letter}:\\{PIN_VERSION}"
+    try:
+        r = subprocess.run(_r15_promote_args(work, pin_root, pin_file, str(ev)), capture_output=True, text=True, timeout=120)
+    finally:
+        subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+    assert r.returncode == 2 and "nothing created" in r.stdout, (r.returncode, r.stdout, r.stderr)
+    assert not ev.exists(), "an argument refusal creates no evidence dir"
+    assert list(install.iterdir()) == [], "an argument refusal creates no install prefix"
+
+
+# B7 (INV-6) and the hardening item: the fixture-cleanup helpers.
+def test_r17_b7_a_process_created_after_the_pid_file_was_written_is_never_the_fixtures_process():
+    # Sol r15 INV-6's input: pid file mtime 1000000000 ns, the number reused by a process created at 1050000000 ns (50 ms later). The old 100 ms of
+    # slack took it for the fixture's own. Swept from 1 s before the write to 200 ms after it, at 1 ms steps and at +-1 ns around each edge.
+    written = 1_000_000_000
+    assert _pid_file_names_process(1_050_000_000, written) is False
+    one_tick = 15_625_000   # the coarse clock's tick: how far a file's last-write time can lag the moment of the write
+    for offset in list(range(-1_000_000_000, 200_000_001, 1_000_000)) + [one_tick - 1, one_tick, one_tick + 1, 2 * one_tick - 1, 2 * one_tick, 2 * one_tick + 1]:
+        got = _pid_file_names_process(written + offset, written)
+        if offset <= one_tick:
+            assert got is True, offset      # existed at the write, or within the clock's lag: it is the fixture's process
+        if offset > 2 * one_tick:
+            assert got is False, offset     # created later than any clock lag explains: a reuse
+    assert _PID_REUSE_SLACK_NS <= 2 * one_tick, "the slack covers the clock's lag and nothing more"
+
+
+def _r17_sleeper():
+    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _r17_created_ns(pid):
+    seen = []
+    _end_pinned_process(pid, lambda created: seen.append(created) or False)
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_r17_b7_a_live_process_created_after_its_pid_file_is_left_alone_and_one_created_before_it_is_ended(tmp_path):
+    child = _r17_sleeper()
+    try:
+        created = _r17_created_ns(child.pid)
+        pid_file = tmp_path / "child.pid"; pid_file.write_text(str(child.pid), encoding="ascii")
+        # the file was written 50 ms BEFORE this process existed: the number now names a replacement
+        os.utime(pid_file, ns=(created - 50_000_000, created - 50_000_000))
+        assert _kill_fixture_pid(pid_file) is False
+        assert child.poll() is None, "a replacement process must survive the cleanup"
+        # the file was written 50 ms AFTER the process was created: it is the fixture's own
+        os.utime(pid_file, ns=(created + 50_000_000, created + 50_000_000))
+        assert _kill_fixture_pid(pid_file) is True
+        child.wait(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_r17_hardening_a_failed_taskkill_is_reported_as_not_ended(tmp_path, monkeypatch):
+    # Sol r15 hardening, its input: a nonzero taskkill result. The helper reported True whatever taskkill said.
+    child = _r17_sleeper()
+    real_run = subprocess.run
+    try:
+        monkeypatch.setattr(subprocess, "run", lambda args, **kw: subprocess.CompletedProcess(args, 1, b"", b"ERROR: Access is denied"))
+        assert _end_pinned_process(child.pid, lambda created: True, tree=True) is False
+        assert child.poll() is None
+        monkeypatch.setattr(subprocess, "run", real_run)
+        assert _end_pinned_process(child.pid, lambda created: True, tree=True) is True
+        child.wait(timeout=30)
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_r17_hardening_an_impossible_calendar_date_reads_as_no_time_not_as_a_rolled_over_one():
+    # Sol r15 hardening, its input: 2026-13-21T02:10:31.3058305Z raised ValueError; calendar.timegm also rolled 2026-02-30 over into March.
+    # Differential: every (year, month 0..13, day 0..32) against datetime, the exact calendar oracle, for the years that matter (leap and not).
+    import calendar
+    assert _created_ns_from_utc_text("2026-13-21T02:10:31.3058305Z") is None
+    assert _created_ns_from_utc_text("2026-02-30T19:59:00Z") is None
+    for year in (1999, 2026, 2028, 2100):
+        for month in range(0, 14):
+            for day in range(0, 33):
+                text = f"{year:04d}-{month:02d}-{day:02d}T23:59:59.9999999Z"
+                try:
+                    expected = calendar.timegm((year, month, day, 23, 59, 59)) * 1_000_000_000 + 999_999_900
+                    datetime(year, month, day)
+                except ValueError:
+                    expected = None
+                assert _created_ns_from_utc_text(text) == expected, text
