@@ -548,6 +548,64 @@ def get_date_census(code: str) -> list[tuple[str, str]]:
     return out
 
 
+# r4 (r3 pass 3 A10, pass 4 A3): a wall value can reach an interval without a Get-Date on the line that uses it (a stamp parsed back on the
+# next line, the UTC clock, a computed command name). Two guards close that: (1) in each function, a variable the function reads from the
+# monotonic ticks is never assigned a wall-tainted value, where taint is a wall term or a variable assigned one earlier in the same function
+# (to a fixpoint); (2) no call operator runs a computed command name anywhere in the agent.
+WALL_TERM = re.compile(r"get-date|\bDateTime(?:Offset)?\b|UtcNow|::Now\b|\bParse(?:Exact)?\(|ToUnixTime|UnixEpoch|\.(?:Start|Exit)Time\b"
+                       r"|LastWriteTime|&\s*\(\s*['\"(]|&\s*\"", re.IGNORECASE)
+COMPUTED_COMMAND = re.compile(r"&\s*\(\s*['\"(]|&\s*\"", re.IGNORECASE)
+ASSIGN = re.compile(r"^\s*(?:\[\w+\])?\$(?:script:)?(\w+)\s*=(?!=)\s*(.*)$", re.IGNORECASE)
+TICK_READ = re.compile(r"^(?:\[long\])?\(?\s*&\s*\$\{function:Get-AgentMonotonicTicks\}", re.IGNORECASE)
+
+
+def tick_taint_hits(code: str) -> list[tuple[str, str]]:
+    funcs: dict[str, list[tuple[str, str, str]]] = {}
+    fn = "<script>"
+    for line in code.splitlines():
+        m = re.match(r"^function (\S+) \{", line)
+        if m:
+            fn = m.group(1)
+        for stmt in line.split(";"):
+            a = ASSIGN.match(stmt)
+            if a:
+                funcs.setdefault(fn, []).append((a.group(1).lower(), a.group(2), stmt.strip()))
+    out = []
+    for fn, assigns in funcs.items():
+        ticks = {v for v, rhs, _ in assigns if TICK_READ.match(rhs)}
+        if not ticks:
+            continue
+        tainted: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for v, rhs, _ in assigns:
+                if v not in tainted and (WALL_TERM.search(rhs) or any(re.search(rf"\$(?:script:)?{re.escape(t)}\b", rhs, re.IGNORECASE) for t in tainted)):
+                    tainted.add(v)
+                    changed = True
+        for v, rhs, stmt in assigns:
+            if v in ticks and not TICK_READ.match(rhs) and (WALL_TERM.search(rhs) or any(re.search(rf"\$(?:script:)?{re.escape(t)}\b", rhs, re.IGNORECASE) for t in tainted)):
+                out.append((fn, stmt))
+    return out
+
+
+def guard_hits(code: str) -> list[tuple[str, str]]:
+    """Every statement the static census refuses: a non-stamp wall read that is not on the allowlist, a wall-tainted value written into a
+    variable its function reads from the monotonic ticks, or a computed command name."""
+    hits = [s for s in get_date_census(code) if s not in GET_DATE_ALLOWLIST]
+    hits += [s for s in tick_taint_hits(code) if s not in hits]
+    fn = "<script>"
+    for line in code.splitlines():
+        m = re.match(r"^function (\S+) \{", line)
+        if m:
+            fn = m.group(1)
+        if COMPUTED_COMMAND.search(line):
+            for stmt in line.split(";"):
+                if COMPUTED_COMMAND.search(stmt) and (fn, stmt.strip()) not in hits:
+                    hits.append((fn, stmt.strip()))
+    return hits
+
+
 def clock_calls(code: str) -> list[tuple[str, str, str]]:
     """Every call of a clock helper: (function, helper, how) with how = drive | bare."""
     fn = "<script>"
@@ -612,6 +670,30 @@ class StaticGuardTests(unittest.TestCase):
                 mutated = code.replace(line, line + "\n    " + bad, 1)
                 extra = [s for s in get_date_census(mutated) if s not in GET_DATE_ALLOWLIST]
                 self.assertEqual(extra, [("Invoke-GateIdleSample", bad)])
+
+    def test_r4_the_census_sees_a_wall_value_carried_to_another_line(self) -> None:
+        # r3 pass 3 A10's input: a stamp written on one line and parsed back into ticks on the NEXT line (the line census saw only the stamp),
+        # and r3 pass 4 A3's input: the wall clock reached through a computed command name. Each is appended after the idle-sample clock
+        # assignment; the census must refuse the line that turns a wall value into an interval reading.
+        code = self.code()
+        body = self.function("Invoke-GateIdleSample")
+        line = next(l for l in body.splitlines() if l.strip().startswith("$now = "))
+        clean = guard_hits(code)
+        self.assertEqual(clean, [], f"the live agent already fails the census: {clean}")
+        for bad, want in (
+            ('$stamp = (Get-Date).ToString("o")\n    $now = [DateTimeOffset]::Parse($stamp).Ticks', "$now = [DateTimeOffset]::Parse($stamp).Ticks"),
+            ("$stamp = (Get-Date).ToString('o')\n    $now = [datetime]::ParseExact($stamp, 'o', $null).Ticks", "$now = [datetime]::ParseExact($stamp, 'o', $null).Ticks"),
+            ("$now = (& ('Get-' + 'Date')).Ticks", "$now = (& ('Get-' + 'Date')).Ticks"),
+            ("$now = (& \"Get-$('Date')\").Ticks", "$now = (& \"Get-$('Date')\").Ticks"),
+            ("$now = [DateTime]::UtcNow.Ticks", "$now = [DateTime]::UtcNow.Ticks"),
+            ("$now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()", "$now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"),
+            # carried through two plain variables: no wall term on the line that writes the tick variable
+            ("$w0 = [DateTime]::UtcNow\n    $w1 = $w0.Ticks\n    $now = $w1 + 0", "$now = $w1 + 0"),
+        ):
+            with self.subTest(bad=bad):
+                mutated = code.replace(line, line + "\n    " + bad, 1)
+                self.assertNotEqual(mutated, code)
+                self.assertIn(("Invoke-GateIdleSample", want), guard_hits(mutated))
 
     def test_r2_a3_every_clock_helper_call_goes_through_the_function_drive(self) -> None:
         # r2 (pass 1 A3): an alias outranks a function in command lookup, so a bare-name clock read can be hijacked by the caller's session.
