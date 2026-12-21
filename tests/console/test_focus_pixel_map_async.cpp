@@ -2,6 +2,7 @@
 #include "../common/repo_paths.h"
 #include "../../platform/qt/FocusPixelMapManager.h"
 #include "../../platform/qt/ClipOpenAbortPolicy.h"
+#include "../../platform/qt/FpmClipKey.h"
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -387,11 +388,13 @@ TEST(FpmDialogWiring, ClipManagerIsCancelledOnlyByRetireWhichClosesTheDialogFirs
     const QStringList retire = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::retireFpmRequest()")));
     const QStringList expected = {
         QStringLiteral("void MainWindow::retireFpmRequest()"), QStringLiteral("{"),
-        QStringLiteral("if( fpmRequestPending() && !m_fpmRequestClipPath.isEmpty() ) m_fpmUndecidedClips.insert( m_fpmRequestClipPath );"),
+        QStringLiteral("const bool wasPending = fpmRequestPending() && !m_fpmRequestClipPath.isEmpty();"),
+        QStringLiteral("if( wasPending ) m_fpmUndecidedClips.insert( m_fpmRequestClipPath );"),
         QStringLiteral("m_fpmRequestClipPath.clear();"), QStringLiteral("++m_fpmRequestSerial;"),
         QStringLiteral("closeFpmStatusDialog();"), QStringLiteral("if( m_pFpmPrompt ) m_pFpmPrompt->reject();"),
         QStringLiteral("if( !m_pFpmManager ) return;"),
-        QStringLiteral("m_pFpmManager->cancel();"), QStringLiteral("m_pFpmManager->disconnect( this );") };
+        QStringLiteral("m_pFpmManager->cancel();"), QStringLiteral("m_pFpmManager->disconnect( this );"),
+        QStringLiteral("if( wasPending ) fpmDecisionReleased();") };
     ASSERT_EQ(expected.join(QLatin1Char('\n')).toStdString(), retire.join(QLatin1Char('\n')).toStdString());
 
     // Adversary 0d187240 A1: every clip free (rename, delete, export reopen, any open) retires the request first.
@@ -517,8 +520,13 @@ TEST(FpmDialogWiring, ClipFpmDialogIsTrackedAndClosedOnlyThroughTheHelper)
     // stale request reports no failure.
     ASSERT_TRUE(body.contains(QStringLiteral("m_pFpmPrompt = &msg;   // adversary 0d187240 A2")));
     ASSERT_TRUE(body.indexOf(QStringLiteral("m_pFpmPrompt = &msg;")) < body.indexOf(QStringLiteral("msg.exec();")));
-    ASSERT_TRUE(body.contains(QStringLiteral("else if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )")));
+    // r3 (adversary b376621e A3): the failure branch reports only for the current request and settles after the message
+    const int failedBranch = body.indexOf(QStringLiteral("if( ok && requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // installed"));
+    ASSERT_TRUE(failedBranch > 0);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if( fpmRequestCurrent( requestSerial, clipGeneration, targetMlv ) )"), failedBranch) > failedBranch);
     ASSERT_TRUE(body.indexOf(QStringLiteral("m_pFpmPrompt = &failed;")) < body.indexOf(QStringLiteral("failed.exec();")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if( requestSerial == m_fpmRequestSerial ) settleFpmRequest();   // failed and reported"))
+                > body.indexOf(QStringLiteral("failed.exec();")));
     ASSERT_FALSE(body.contains(QStringLiteral("QMessageBox::critical(")));
 
     // A clip switch inside msg.exec() outdates the prompt: re-checked after exec, before any dialog is created.
@@ -830,7 +838,8 @@ TEST(FpmDialogWiring, ExportWaitsForAnOpenFpmDecision)
     ASSERT_EQ(std::string("|| ( m_fpmReopenScheduled && m_fpmReopenSerial == m_fpmRequestSerial );"), pending[3].toStdString());
     const QStringList blocks = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmRequestBlocksExport(")));
     ASSERT_TRUE(blocks.size() > 4);
-    ASSERT_EQ(std::string("if( !fpmRequestPending() ) return false;"), blocks[2].toStdString());
+    // r3 (adversary b376621e A4): a queued clip whose decision was retired during the preparation blocks too
+    ASSERT_EQ(std::string("if( !fpmRequestPending() && !fpmExportQueueUndecided() ) return false;"), blocks[2].toStdString());
     ASSERT_EQ(std::string("return true;"), blocks.last().toStdString());
 
     const QString exportBody = fpmFunctionBody(source, QStringLiteral("void MainWindow::on_actionExport_triggered()"));
@@ -840,7 +849,7 @@ TEST(FpmDialogWiring, ExportWaitsForAnOpenFpmDecision)
     ASSERT_TRUE(startGate < exportBody.indexOf(QStringLiteral("addClipToExportQueue(")));
     ASSERT_TRUE(startGate < exportBody.indexOf(QStringLiteral("setReceipt( ACTIVE_RECEIPT );")));
     const int selectedLoop = exportBody.indexOf(QStringLiteral("//for all selected"));
-    const int loopGate = exportBody.indexOf(QStringLiteral("if( fpmRequestPending() ) break;"));
+    const int loopGate = exportBody.indexOf(QStringLiteral("if( fpmRequestPending() || fpmExportQueueUndecided() ) break;"));
     const int selectedAdd = exportBody.indexOf(QStringLiteral("!addClipToExportQueue( row, fileName )"));
     ASSERT_TRUE(selectedLoop > 0);
     ASSERT_TRUE(loopGate > selectedLoop);
@@ -906,11 +915,13 @@ TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
 {
     const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString body = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
-    const int startAt = body.indexOf(QStringLiteral("m_fpmRequestClipPath = m_loadedClipFileName;"));
+    // r3 (adversary b376621e A1): the bookkeeping holds fpmClipKey keys, so every spelling of a path finds its clip
+    const int startAt = body.indexOf(QStringLiteral("m_fpmRequestClipPath = fpmClipKey( m_loadedClipFileName );"));
     ASSERT_TRUE(startAt > body.indexOf(QStringLiteral("m_pFpmManager->isDownloaded( targetMlv )")));
     ASSERT_TRUE(startAt < body.indexOf(QStringLiteral("m_pFpmManager->checkMapAvailabilityAsync( targetMlv );")));
-    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("m_fpmUndecidedClips.remove( m_loadedClipFileName );"))));
-    ASSERT_EQ(4, static_cast<int>(body.count(QStringLiteral("settleFpmRequest();"))));
+    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("m_fpmUndecidedClips.remove( fpmClipKey( m_loadedClipFileName ) );"))));
+    // r3 (adversary b376621e A3): the download failure settles in its own branch, after its message
+    ASSERT_EQ(5, static_cast<int>(body.count(QStringLiteral("settleFpmRequest();"))));
     const QStringList settle = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::settleFpmRequest(")));
     const QStringList settleExpected = {
         QStringLiteral("void MainWindow::settleFpmRequest( void )"), QStringLiteral("{"),
@@ -920,7 +931,7 @@ TEST(FpmDialogWiring, UndecidedClipsAreReopenedBeforeTheyAreExported)
     ASSERT_EQ(settleExpected.join(QLatin1Char('\n')).toStdString(), settle.join(QLatin1Char('\n')).toStdString());
 
     const QString add = fpmFunctionBody(source, QStringLiteral("bool MainWindow::addClipToExportQueue("));
-    ASSERT_TRUE(add.contains(QStringLiteral("const bool rowFpmUndecided = m_fpmUndecidedClips.contains( GET_CLIP( row )->getPath() );")));
+    ASSERT_TRUE(add.contains(QStringLiteral("const bool rowFpmUndecided = m_fpmUndecidedClips.contains( fpmClipKey( GET_CLIP( row )->getPath() ) );")));
     const int reopenGate = add.indexOf(QStringLiteral("if( rowWasNeverLoaded || rowFpmUndecided )"));
     ASSERT_TRUE(reopenGate > 0);
     ASSERT_TRUE(reopenGate < add.indexOf(QStringLiteral("if( showFileInEditor( row ) ) return false;")));
@@ -1002,7 +1013,7 @@ TEST(FpmDialogWiring, ARenamedOrReopenedUndecidedClipGetsItsCheckAgain)
     const QStringList resume = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided(")));
     const QStringList resumeExpected = {
         QStringLiteral("void MainWindow::resumeFpmDecisionIfUndecided( void )"), QStringLiteral("{"),
-        QStringLiteral("if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( m_loadedClipFileName ) ) focusPixelCheckAndInstallation();") };
+        QStringLiteral("if( m_fileLoaded && m_pMlvObject && m_fpmUndecidedClips.contains( fpmClipKey( m_loadedClipFileName ) ) ) focusPixelCheckAndInstallation();") };
     ASSERT_EQ(resumeExpected.join(QLatin1Char('\n')).toStdString(), resume.join(QLatin1Char('\n')).toStdString());
 
     const QString rename = fpmFunctionBody(source, QStringLiteral("void MainWindow::renameActiveClip("));
@@ -1012,7 +1023,7 @@ TEST(FpmDialogWiring, ARenamedOrReopenedUndecidedClipGetsItsCheckAgain)
     ASSERT_TRUE(oldPath > 0);
     ASSERT_TRUE(oldPath < unload);
     const int renamed = rename.indexOf(QStringLiteral("m_pModel->clip( row )->setPathName( newFileName, newFilePath );"));
-    const int rekey = rename.indexOf(QStringLiteral("if( m_fpmUndecidedClips.remove( oldClipPath ) ) m_fpmUndecidedClips.insert( newFilePath );"));
+    const int rekey = rename.indexOf(QStringLiteral("if( m_fpmUndecidedClips.remove( fpmClipKey( oldClipPath ) ) ) m_fpmUndecidedClips.insert( fpmClipKey( newFilePath ) );"));
     ASSERT_TRUE(rekey > renamed);
     ASSERT_TRUE(renamed > unload);
     const QStringList renameLines = fpmCodeLines(rename);
@@ -1039,19 +1050,24 @@ TEST(FpmDialogWiring, BatchDispatchHoldsAClipThatOwesItsDecision)
 {
     const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QStringList open = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("bool MainWindow::fpmDecisionOpenFor(")));
+    // r3 (adversary b376621e A1/A2): only a pending request holds (it always ends, so a held job never waits for a
+    // decision nobody is asked for), compared by clip key
     const QStringList openExpected = {
         QStringLiteral("bool MainWindow::fpmDecisionOpenFor( const QString &clipPath ) const"), QStringLiteral("{"),
-        QStringLiteral("if( m_fpmUndecidedClips.contains( clipPath ) ) return true;"),
-        QStringLiteral("return !m_fpmRequestClipPath.isEmpty() && clipPath == m_fpmRequestClipPath && fpmRequestPending();") };
+        QStringLiteral("return !m_fpmRequestClipPath.isEmpty() && fpmClipKey( clipPath ) == m_fpmRequestClipPath && fpmRequestPending();") };
     ASSERT_EQ(openExpected.join(QLatin1Char('\n')).toStdString(), open.join(QLatin1Char('\n')).toStdString());
     const QStringList released = fpmCodeLines(fpmFunctionBody(source, QStringLiteral("void MainWindow::fpmDecisionReleased(")));
     ASSERT_EQ(3, static_cast<int>(released.size()));
-    ASSERT_EQ(std::string("if( m_pBatchManager ) m_pBatchManager->resumeHeldDispatch();"), released[2].toStdString());
+    ASSERT_EQ(std::string("if( m_pBatchManager && !m_fpmWindowClosing ) m_pBatchManager->resumeHeldDispatch();"), released[2].toStdString());
 
-    // Every point that removes a clip from the undecided set or settles a request releases the hold.
-    const QString check = fpmFunctionBody(source, QStringLiteral("void MainWindow::focusPixelCheckAndInstallation()"));
-    ASSERT_EQ(2, static_cast<int>(check.count(QStringLiteral("fpmDecisionReleased();"))));
+    // A pending request ends by settling or by retirement; both release the hold, and nothing else does.
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("fpmDecisionReleased();"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_fpmUndecidedClips.remove( m_fpmRequestClipPath );"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("if( wasPending ) fpmDecisionReleased();"))));
+    const QString destructor = fpmFunctionBody(source, QStringLiteral("MainWindow::~MainWindow()"));
+    const int closing = destructor.indexOf(QStringLiteral("m_fpmWindowClosing = true;"));
+    ASSERT_TRUE(closing > 0);
+    ASSERT_TRUE(closing < destructor.indexOf(QStringLiteral("retireFpmRequest();")));
 
     const QString batch = fpmFunctionBody(source, QStringLiteral("void MainWindow::showBatchQueue("));
     ASSERT_TRUE(batch.contains(QStringLiteral("m_pBatchManager->setDispatchHold( [this]( const QString &clipPath ) { return fpmDecisionOpenFor( clipPath ); } );")));
@@ -1063,6 +1079,100 @@ TEST(FpmDialogWiring, BatchDispatchHoldsAClipThatOwesItsDecision)
     ASSERT_TRUE(queuedOnly > 0);
     ASSERT_TRUE(held > queuedOnly);
     ASSERT_TRUE(held < schedule.indexOf(QStringLiteral("id = q.job.id;")));
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r4 (adversary b376621e A1): the decision bookkeeping (the request's clip, the
+// undecided clips, the batch hold, the export gates) compared raw path strings, so two spellings of one clip read as two
+// clips. Property sweep of fpmClipKey against the oracle "same file iff the file system folds case or the case is the
+// same": a synthetic fixture name (six case-varied letters, 64 masks) in 4 shapes (forward separators, native
+// separators, "." and doubled separators, a ".." segment), so 256 spellings of one file, compared pairwise (65536
+// pairs), and against every spelling of three other files whose names differ only in the extension (196608 pairs).
+// No disk access: the fixture names exist nowhere.
+TEST(FpmAsync, ClipKeyMatchesEverySpellingOfOneFileAndNoOther)
+{
+#if defined(Q_OS_WIN)
+    const QString root = QStringLiteral("C:");
+#else
+    const QString root;
+#endif
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    const bool foldsCase = true;
+#else
+    const bool foldsCase = false;
+#endif
+    auto spell = [&root](int mask, int shape, const QString &extension) {
+        QString letters = QStringLiteral("fxabcd");
+        for (int i = 0; i < letters.size(); ++i)
+            if (mask & (1 << i)) letters[i] = letters[i].toUpper();
+        const QString d1 = letters.mid(0, 2);
+        const QString d2 = letters.mid(2, 2);
+        const QString leaf = letters.mid(4, 2) + extension;
+        switch (shape) {
+        case 0: return root + QStringLiteral("/") + d1 + QStringLiteral("/") + d2 + QStringLiteral("/") + leaf;
+        case 1: return QDir::toNativeSeparators(root + QStringLiteral("/") + d1 + QStringLiteral("/") + d2 + QStringLiteral("/") + leaf);
+        case 2: return root + QStringLiteral("/") + d1 + QStringLiteral("/./") + d2 + QStringLiteral("//") + leaf;
+        default: return root + QStringLiteral("/") + d1 + QStringLiteral("/zz/../") + d2 + QStringLiteral("/") + leaf;
+        }
+    };
+    const int masks = 64;
+    const int shapes = 4;
+    QVector<QString> keys;
+    QVector<int> maskOf;
+    for (int mask = 0; mask < masks; ++mask)
+        for (int shape = 0; shape < shapes; ++shape) {
+            keys.append(fpmClipKey(spell(mask, shape, QStringLiteral(".bin"))));
+            maskOf.append(mask);
+        }
+    ASSERT_EQ(masks * shapes, static_cast<int>(keys.size()));
+
+    int pairs = 0;
+    int wrong = 0;
+    for (int i = 0; i < keys.size(); ++i) {
+        ASSERT_FALSE(keys[i].isEmpty());
+        for (int j = 0; j < keys.size(); ++j) {
+            const bool sameFile = foldsCase || maskOf[i] == maskOf[j];
+            if ((keys[i] == keys[j]) != sameFile) ++wrong;
+            ++pairs;
+        }
+    }
+    ASSERT_EQ(65536, pairs);
+    ASSERT_EQ(0, wrong);
+
+    int otherPairs = 0;
+    int collisions = 0;
+    const QStringList otherExtensions = { QStringLiteral(".bim"), QStringLiteral(".bin2"), QStringLiteral(".bi") };
+    for (const QString &extension : otherExtensions)
+        for (int mask = 0; mask < masks; ++mask)
+            for (int shape = 0; shape < shapes; ++shape) {
+                const QString other = fpmClipKey(spell(mask, shape, extension));
+                for (const QString &key : keys) {
+                    if (key == other) ++collisions;
+                    ++otherPairs;
+                }
+            }
+    ASSERT_EQ(196608, otherPairs);
+    ASSERT_EQ(0, collisions);
+    ASSERT_TRUE(fpmClipKey(QString()).isEmpty());
+}
+
+// PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r4 (adversary b376621e A5): the generic reopen retry (also the one that follows an
+// FPM reopen a busy prep task refused) moved the selection to the reopened row; it saves the user's selection before the
+// reopen and restores it after a successful one, as runFpmReopen does.
+TEST(FpmDialogWiring, TheGenericReopenRetryKeepsTheUsersSelection)
+{
+    const QString source = fpmReadRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = fpmFunctionBody(source, QStringLiteral("void MainWindow::scheduleClipReopenRetry("));
+    ASSERT_FALSE(body.isEmpty());
+    ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("showFileInEditor("))));
+    const QStringList lines = fpmCodeLines(body);
+    const int open = lines.indexOf(QStringLiteral("const int retryResult = showFileInEditor( row );"));
+    ASSERT_TRUE(open >= 2);
+    ASSERT_TRUE(open + 2 < lines.size());
+    ASSERT_EQ(std::string("const QItemSelection selectionBeforeRetry = m_pSelectionModel->selection();"), lines[open - 2].toStdString());
+    ASSERT_EQ(std::string("m_inClipReopenRetry = true;"), lines[open - 1].toStdString());
+    ASSERT_EQ(std::string("m_inClipReopenRetry = false;"), lines[open + 1].toStdString());
+    ASSERT_EQ(std::string("if( retryResult == 0 && !selectionBeforeRetry.isEmpty() ) m_pSelectionModel->select( selectionBeforeRetry, QItemSelectionModel::ClearAndSelect );"),
+              lines[open + 2].toStdString());
 }
 
 #include "test_focus_pixel_map_async.moc"

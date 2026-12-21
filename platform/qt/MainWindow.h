@@ -1234,6 +1234,7 @@ private:
     // before its decision (an export opens them again so the check runs first).
     QString m_fpmRequestClipPath;
     QSet<QString> m_fpmUndecidedClips;
+    bool m_fpmWindowClosing = false;   // r3: set in the destructor, so its retire dispatches no held batch job
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
@@ -2834,6 +2835,7 @@ private:
     // r3 (adversary d0f0204d A1, A2): a clip still owes its focus pixel map decision (held from the batch dispatch), a
     // decision was released (the held batch jobs are dispatched again), and a reopen that started no check resumes one
     bool fpmDecisionOpenFor( const QString &clipPath ) const;
+    bool fpmExportQueueUndecided( void ) const;
     void fpmDecisionReleased( void );
     void resumeFpmDecisionIfUndecided( void );
     bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
