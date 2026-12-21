@@ -968,8 +968,32 @@ function Test-DvLocalReceiptRoot {
             }
             return $null   # more than 8 substitutions: a cycle or a chain nobody wrote on purpose
         }
+        # ADV-A2 r1 pass 1 (sol A1, A2): (A2) two letters can name ONE volume (C: and Q: both \Device\HarddiskVolume3), so the letter of a physical path is still a spelling. $deviceKey turns `X:\tail` into the VOLUME's own
+        # name plus the tail (`\Device\HarddiskVolume3\tail`) after the letter is settled; shares and candidates are compared in that form too. (A1) links and substitutions COMPOSE: a SUBST target can be a junction,
+        # and a link target can be spelled through a SUBST letter. $settle alternates the link walk and the letter resolution until the path stops moving (at most 9 rounds; a path that is still moving is a refusal).
+        $deviceKey = {
+            param($p)
+            $ph = & $physicalOf $p
+            if ($null -eq $ph) { return $null }
+            $t = & $dosTarget $ph.Substring(0, 1)
+            if ([string]::IsNullOrEmpty($t)) { return $null }
+            return (([string]$t) + '\' + $ph.Substring(3).TrimEnd('\')).TrimEnd('\')
+        }
+        $settle = {
+            param($start, $judge)
+            $cur = $start
+            for ($round = 0; $round -le 8; $round++) {
+                $w = & $walk $cur $judge
+                if ($null -eq $w) { return $null }
+                $ph = & $physicalOf $w
+                if ($null -eq $ph) { return $null }
+                if ([string]::Equals($ph, $cur, [StringComparison]::OrdinalIgnoreCase)) { return $ph }
+                $cur = $ph
+            }
+            return $null
+        }
         # the share keys: each share as spelled (canonical form) AND, for a drive-letter share, after its own links are followed (a share reached through a link is the same share)
-        # AND after its own drive letter is followed to its physical location (a share spelled through a SUBST letter is the same share as the path it stands for)
+        # AND after its links and its drive letters are settled together, AND in each of those forms as a volume-device path (a share spelled through a SUBST letter, or through another letter of the same volume, is the same share)
         $shareKeys = @()
         foreach ($s in @($AgentShares)) {
             $k = & $shareForm $s
@@ -978,8 +1002,13 @@ function Test-DvLocalReceiptRoot {
                 $kr = & $walk $k $false
                 if ($null -eq $kr) { return $null }
                 $shareKeys += (& $norm $kr)
-                $kp = & $physicalOf $k
-                if ($null -ne $kp) { $shareKeys += (& $norm $kp) }   # an unreadable share letter adds no key (the candidate side below is the one that fails closed)
+                $ks = & $settle $k $false
+                $forms = @($k, $kr)
+                if ($null -ne $ks) { $shareKeys += (& $norm $ks); $forms += $ks }   # an unreadable share letter adds no settled key (the candidate side below is the one that fails closed)
+                foreach ($f in $forms) {
+                    $dk = & $deviceKey (& $norm $f)
+                    if ($null -ne $dk) { $shareKeys += $dk }
+                }
             }
         }
         $isLocal = {
@@ -1002,20 +1031,18 @@ function Test-DvLocalReceiptRoot {
                 if ($k.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $k.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
             }
             if ([IO.DriveInfo]::new($p.Substring(0, 1)).DriveType -eq [IO.DriveType]::Network) { return $false }
-            # ADV-A2: the FINAL physical location of the letter. A refusal ($null) is a network / non-disk / unreadable / cyclic mapping; a SUBST letter yields the path it stands for, which is held to the same
-            # share rule (and its own drive letter, a plain volume by construction, is not a network drive).
-            $phys = & $physicalOf $p
-            if ($null -eq $phys) { return $false }
-            if (-not [string]::Equals($phys, $p, [StringComparison]::OrdinalIgnoreCase)) {
-                $pk = & $norm $phys
-                foreach ($s in $shareKeys) {
-                    if ($pk.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $pk.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
-                }
+            # ADV-A2: the FINAL physical location of the letter, as a volume-device path. A refusal ($null) is a network / non-disk / unreadable / cyclic mapping; a SUBST letter, or another letter of the same
+            # volume, yields the same device path as the share it reaches, which is held to the same share rule (its own drive letter, a plain volume by construction, is not a network drive).
+            $pk = & $deviceKey $p
+            if ($null -eq $pk) { return $false }
+            foreach ($s in $shareKeys) {
+                if ($pk.Equals($s, [StringComparison]::OrdinalIgnoreCase) -or $pk.StartsWith($s + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
             }
             return $true
         }
         if (-not (& $isLocal $plain)) { return $null }
-        $final = & $walk $plain $true
+        # links and drive substitutions settle TOGETHER ($settle): the certificate is the final physical, link-resolved path
+        $final = & $settle $plain $true
         if ($null -eq $final) { return $null }
         # G5: the path that was judged is the path that is returned (the link-resolved one; $plain itself when no component is a link).
         # r6 G7 / Dot 6546717175 / ADV-A3: the FINAL path is judged by the WHOLE rule again -- the `.claude-state` marker too, not only locality -- so a `.claude-state` component that is a

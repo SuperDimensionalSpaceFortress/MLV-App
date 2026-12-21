@@ -11455,6 +11455,44 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             got = self.run_ps(script)
             self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} -> certified={got}")
 
+    def test_adv_a2_r1_pass1_letters_of_one_volume_and_links_composed_with_substitutions_are_judged_on_the_final_location(self) -> None:
+        # sol pass 1 on head 991b0521: (A2) two letters naming ONE volume agree only as a volume-device path, not as letters; (A1) a SUBST target that is a junction into a share, and a share that is a link whose
+        # target is spelled through a SUBST letter, compose. Real junctions on a temp tree (never `subst` / `net use`); the letter mapping is injected through the QueryDosDevice seam.
+        free = [c for c in "QRSTUVWXY" if not Path(f"{c}:\\").exists()]
+        if not free or not hasattr(__import__("_winapi"), "CreateJunction"):
+            self.skipTest("no unused drive letter, or no junction support")
+        import _winapi
+        q = free[0]
+        base = self.clean_base()
+        share = base / "agent-share"
+        share.mkdir()
+        agent = base / "agent"
+        agent.mkdir()
+        _winapi.CreateJunction(str(share), str(base / "alias"))        # alias -> the share
+        vol = "\\Device\\HarddiskVolume3"
+        real = str(share)[0].upper()
+        tail = str(base)[2:]
+        cases = {
+            # name: (mapping, path, shares, certified?)
+            "a2-second-letter-of-the-same-volume": ({q: vol}, f"{q}:{tail}\\agent-share\\.claude-state\\r", [str(share)], False),
+            "a2-control-second-letter-outside-the-share": ({q: vol}, f"{q}:{tail}\\agent\\.claude-state\\r", [str(share)], True),
+            "a1-subst-onto-a-junction-into-the-share": ({q: f"\\??\\{base}\\alias"}, f"{q}:\\x\\.claude-state\\r", [str(share)], False),
+            "a1-control-subst-onto-a-plain-dir": ({q: f"\\??\\{agent}"}, f"{q}:\\x\\.claude-state\\r", [str(share)], True),
+            # a share that is a LINK whose target is spelled through a SUBST letter ($settle on the share keys) needs a junction to an unmapped letter, which Windows refuses to create: not exercised here
+        }
+        for name, (mapping, path, shares, expect) in cases.items():
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
+            sh = ", ".join(f"'{psq(s)}'" for s in shares)
+            script = (
+                f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
+                f"$map = @{{ {table} }}\n"
+                "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({sh})\n"
+                "[bool]$v\n"
+            )
+            got = self.run_ps(script)
+            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
+
     def test_r8_b3_a_component_longer_than_the_volume_maximum_is_refused_before_any_side_effect(self) -> None:
         # sol B3 literal: a 256-character component is certified though GetVolumeInformationW reports 255 for the volume (such a directory cannot be created)
         drive = os.environ.get("SystemDrive", "C:") + "\\"
