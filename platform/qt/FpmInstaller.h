@@ -204,6 +204,13 @@ inline std::atomic<unsigned long long> &fpmOversizedMapLooks()
     static std::atomic<unsigned long long> looks{ 0 };
     return looks;
 }
+// r13 (adversary 1e3caeb0 A6): a test seam run on the look's listing of the application folder, where a folder that denies
+// listing comes back empty. Only tests set it.
+inline std::atomic<void ( * )( QFileInfoList * )> &fpmMapListingForTest()
+{
+    static std::atomic<void ( * )( QFileInfoList * )> hook{ nullptr };
+    return hook;
+}
 
 // r7 fix iteration 1 (adversary a4af68d1 A3): another process (a second window) installs into the same folder the batch
 // workers load maps from (the application folder) and changes no counter here, so the state is also the installed maps
@@ -220,8 +227,9 @@ inline unsigned long long fpmMapStateFingerprint()
         hash.addData( QByteArrayLiteral( "sequence:" ) );
         if( sequence.open( QIODevice::ReadOnly ) ) hash.addData( sequence.readAll() );
     }
-    const QFileInfoList maps = QDir( QCoreApplication::applicationDirPath() )
+    QFileInfoList maps = QDir( QCoreApplication::applicationDirPath() )
         .entryInfoList( QStringList() << QStringLiteral( "*.fpm" ), QDir::Files | QDir::Hidden, QDir::Name );
+    if( void ( *listing )( QFileInfoList * ) = fpmMapListingForTest().load() ) listing( &maps );
     for( const QFileInfo &map : maps )
     {
         hash.addData( map.fileName().toUtf8() );

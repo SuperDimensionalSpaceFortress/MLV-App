@@ -2516,6 +2516,48 @@ TEST(GpuExportProof, R11BAMapThatCannotBeReadIsAChangeAtEveryLook)
 #endif
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r13 (adversary 1e3caeb0 A6): a look that cannot observe the maps certifies nothing.
+ * (a) A folder that permits traversal, opening known files and the lock but denies listing comes back as an empty
+ *     listing (the seam empties it, as such a folder does): every look is then a change, so a map edited while it was
+ *     invisible can never yield a proof. Control: the same folder, listed, is the same state at every look.
+ * (b) An install sequence that exists but cannot be read (another program holds it open without read sharing, on
+ *     Windows) hides every install: every look is a change too. Control: readable again, the same state at every look. */
+static void r13EmptyTheListing(QFileInfoList *maps) { maps->clear(); }
+
+TEST(GpuExportProof, R13AAFolderThatCannotBeListedIsAChangeAtEveryLook)
+{
+    const unsigned long long listed = fpmMapStateFingerprint();
+    const unsigned long long listedAgain = fpmMapStateFingerprint();
+    fpmMapListingForTest() = &r13EmptyTheListing;
+    const unsigned long long first = fpmMapStateFingerprint();
+    const unsigned long long second = fpmMapStateFingerprint();
+    fpmMapListingForTest() = nullptr;
+    ASSERT_EQ(listed, listedAgain);
+    ASSERT_TRUE(first != second);
+}
+
+TEST(GpuExportProof, R13ABSequenceThatCannotBeReadIsAChangeAtEveryLook)
+{
+#ifdef Q_OS_WIN
+    const QByteArray before = fpmInstallSequenceRead();
+    const bool existed = QFileInfo::exists(fpmInstallSequencePath());
+    if( !existed ) ASSERT_TRUE(fpmInstallSequenceStore(QByteArrayLiteral("7")));
+    const std::wstring pathW = QDir::toNativeSeparators(fpmInstallSequencePath()).toStdWString();
+    HANDLE exclusive = CreateFileW(pathW.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const bool opened = exclusive != INVALID_HANDLE_VALUE;
+    const unsigned long long first = fpmMapStateFingerprint();
+    const unsigned long long second = fpmMapStateFingerprint();
+    if( opened ) CloseHandle(exclusive);
+    const unsigned long long readable = fpmMapStateFingerprint();
+    const unsigned long long readableAgain = fpmMapStateFingerprint();
+    const bool restored = existed ? fpmInstallSequenceStore(before) : QFile::remove(fpmInstallSequencePath());
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(first != second);
+    ASSERT_EQ(readable, readableAgain);
+#endif
+}
+
 /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r12 (adversary 0616f786 A3 = ca447318 A1): a look with a positive deadline W = 150 ms
  * takes this process's hold at once and is then descheduled between the two waits for D ms (swept 0 to 300 ms in 25 ms
  * steps, through the seam), with the cross-process lock free. A lock taken after the deadline has passed does not
