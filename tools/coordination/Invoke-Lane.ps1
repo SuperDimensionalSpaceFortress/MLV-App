@@ -4443,9 +4443,10 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
     }
 }
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
-    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $failure = $null
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $failure = $null; $ResolvedModel = 'unknown'
+    if ($null -ne $workEvidence -and $workEvidence.Contains('workCompleted')) { $workEvidence.workCompleted = $false }
 }
-$workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
+$workCompleted = (-not $timedOut -and $null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
     # SAME KEY AT EVERY STAGE. A reader checks `state` once - reserved, complete or
