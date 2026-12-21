@@ -784,7 +784,8 @@ function Resolve-DvAdmissionSources {
 $script:DvCultureFreeIgnoreCase = [System.Text.RegularExpressions.RegexOptions]'IgnoreCase,CultureInvariant'
 
 # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2: a TEST SEAM only. $null (always, outside a test) reads a drive letter's target with QueryDosDeviceW; a test assigns a scriptblock `{ param($letter) <target string or $null> }`
-# in this module's scope so a SUBST-style or network-mapped letter can be injected without ever running `subst` or `net use` on the host.
+# in this module's scope so a SUBST-style or network-mapped letter can be injected without ever running `subst` or `net use` on the host. $null is an unreadable mapping (refused); the string
+# 'NO_SUCH_DOS_DEVICE' is a letter with no DOS device at all (QueryDosDeviceW ERROR_FILE_NOT_FOUND), judged on its spelling (ADV-A2 r2).
 $script:DvDosDeviceQuery = $null
 
 function Test-DvUnderClaudeState {
@@ -944,16 +945,20 @@ function Test-DvLocalReceiptRoot {
         # substitutions as are chained, at most 8) and returns $null -- a REFUSAL, fail closed -- for a network target (\Device\LanmanRedirector, \Device\Mup, \??\UNC\...), a target that is not a local disk volume, an
         # unreadable mapping, or a cycle. Only a real local volume (\Device\HarddiskVolumeN, \Device\HarddiskN\PartitionM) ends the walk. The result is judged against the shares and the drive type by $isLocal.
         # The target comes from QueryDosDeviceW (declared here, like GetVolumeInformationW above, so this function stays self-contained); a test injects it through $script:DvDosDeviceQuery.
+        # ADV-A2 r2 (hosted CI, ADV-A1 rows of #1117): a letter with NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND) is answered 'NO_SUCH_DOS_DEVICE', distinct from an unreadable mapping ($null).
+        # Such a letter names no location in the namespace every later write resolves through (a write to it fails: DriveNotFound / path not found), so nothing stands behind it that could be a share: it is judged on its
+        # spelling and the plan goes on, as ADV-A1 requires. Every other failure stays a refusal.
         $dosTarget = {
             param($letter)
             if ($null -ne $script:DvDosDeviceQuery) { return (& $script:DvDosDeviceQuery $letter) }
             try {
-                if (-not ('DvA2Dos.Native' -as [type])) {
-                    Add-Type -Namespace DvA2Dos -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max);'
+                if (-not ('DvA2DosR2.Native' -as [type])) {
+                    Add-Type -Namespace DvA2DosR2 -Name Native -ErrorAction Stop -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] public static extern uint QueryDosDeviceW(string name, System.Text.StringBuilder target, uint max); public static string Target(string name, out int err) { var sb = new System.Text.StringBuilder(4096); uint n = QueryDosDeviceW(name, sb, 4096); err = n == 0 ? System.Runtime.InteropServices.Marshal.GetLastWin32Error() : 0; return n == 0 ? null : sb.ToString(); }'
                 }
-                $sb = [System.Text.StringBuilder]::new(4096)
-                if ([DvA2Dos.Native]::QueryDosDeviceW(([string]$letter).ToUpperInvariant() + ':', $sb, 4096) -eq 0) { return $null }
-                return $sb.ToString()
+                $err = 0
+                $t = [DvA2DosR2.Native]::Target(([string]$letter).ToUpperInvariant() + ':', [ref]$err)
+                if ($null -eq $t -and $err -eq 2) { return 'NO_SUCH_DOS_DEVICE' }
+                return $t
             } catch { return $null }
         }
         $physicalOf = {
@@ -962,6 +967,7 @@ function Test-DvLocalReceiptRoot {
             for ($sub = 0; $sub -le 8; $sub++) {
                 $t = & $dosTarget $cur.Substring(0, 1)
                 if ([string]::IsNullOrEmpty($t)) { return $null }
+                if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return $cur }   # r2: no device behind the letter; the spelling is the location
                 if ($t -cmatch '^\\Device\\(?:HarddiskVolume\d+|Harddisk\d+\\Partition\d+)$') { return $cur }
                 if ($t -cmatch '^\\\?\?\\([A-Za-z]):(\\.*)?$') {
                     $rest = $(if ($null -ne $Matches[2]) { $Matches[2].TrimEnd('\') } else { '' })
@@ -981,10 +987,21 @@ function Test-DvLocalReceiptRoot {
             $ph = & $physicalOf $p
             if ($null -eq $ph) { return $null }
             if ($ph.Length -lt 3) { return $null }
-            if ($null -eq $ph) { return $null }
             $t = & $dosTarget $ph.Substring(0, 1)
             if ([string]::IsNullOrEmpty($t)) { return $null }
-            return (([string]$t) + '\' + $ph.Substring(3).TrimEnd('\')).TrimEnd('\')
+            $tail = $ph.Substring(3).TrimEnd('\')
+            if ([string]::Equals($t, 'NO_SUCH_DOS_DEVICE', [StringComparison]::Ordinal)) { return (& $norm $ph) }   # r2: no volume to name; the key is the spelling (already held to the spelled shares)
+            # ADV-A2 r2 (hosted CI: the runner's temp root is C:\Users\RUNNER~1\...): GetFullPath expands an 8.3 component only through a letter that EXISTS, so `Q:\Users\RUNNER~1\x` (Q another letter of the volume)
+            # and the share `C:\Users\runneradmin\x` gave two device keys for ONE directory. The tail is long-normalised through every letter whose target is this same volume device (each is a plain local
+            # letter of it); the first expansion that changes the tail is the key. A tail no letter can expand (nothing on it exists yet) is kept as spelled.
+            if ($tail.Contains('~')) {
+                foreach ($c in [char[]]'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+                    if (-not [string]::Equals([string](& $dosTarget ([string]$c)), [string]$t, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $long = [IO.Path]::GetFullPath(([string]$c) + ':\' + $tail).Substring(3).TrimEnd('\')
+                    if (-not [string]::Equals($long, $tail, [StringComparison]::OrdinalIgnoreCase)) { $tail = $long; break }
+                }
+            }
+            return (([string]$t) + '\' + $tail).TrimEnd('\')
         }
         $settle = {
             param($start, $judge)

@@ -11415,6 +11415,21 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         got = json.loads(self.run_ps(stub + "$o | ConvertTo-Json -Compress\n"))
         self.assertEqual(got, {"exact": True, "lower": True, "windows": False, "windows-bare": False, "one-deep": False, "backslash-less": False})
 
+    @staticmethod
+    def volume_device(letter: str) -> str:
+        """ADV-A2 r2: the REAL DOS-device target of a drive letter on this host (C: is not \\Device\\HarddiskVolume3 on every runner), so an injected table agrees with the file system it sits on."""
+        buf = ctypes.create_unicode_buffer(4096)
+        if ctypes.windll.kernel32.QueryDosDeviceW(f"{letter}:", buf, 4096) == 0:
+            raise unittest.SkipTest(f"QueryDosDeviceW({letter}:) failed on this host")
+        return buf.value
+
+    @staticmethod
+    def short_form(p: Path) -> str:
+        """ADV-A2 r2: the 8.3 spelling of an existing path (the hosted runner's temp root is C:\\Users\\RUNNER~1\\...); the long spelling itself when the volume makes no short names."""
+        buf = ctypes.create_unicode_buffer(4096)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, 4096)
+        return buf.value if 0 < n < 4096 else str(p)
+
     def test_adv_a2_a_drive_letter_is_judged_on_its_final_physical_location_not_on_its_spelling(self) -> None:
         # LEASE-BATCH-RECEIPT-ROOT-1-ADV-A2 (#729 r11 adversary A2): containment was judged on the GetFullPath SPELLING (`Q:\x\.claude-state\r`), so a SUBST letter that resolves into an agentShare or board
         # path, a letter mapped to a network location, and a letter whose mapping cannot be read were all certified (DriveInfo reports a SUBST letter as Fixed and an unmapped one as NoRootDirectory).
@@ -11440,21 +11455,30 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             "mup-mapping": ({q: "\\Device\\Mup\\bachelor\\mlv-agent"}, f"{q}:\\x\\.claude-state\\r", False),
             "mapping-cannot-be-read": ({}, f"{q}:\\x\\.claude-state\\r", False),
             "subst-cycle": ({q: f"\\??\\{r}:\\a", r: f"\\??\\{q}:\\b"}, f"{q}:\\x\\.claude-state\\r", False),
+            # r2 (hosted CI, ADV-A1 rows #1117): a letter with NO DOS device at all (QueryDosDeviceW fails with ERROR_FILE_NOT_FOUND) names no location, so it is judged on its spelling and planned;
+            # an unreadable mapping (above) still refuses. NO_SUCH_DOS_DEVICE is the seam's spelling of that answer.
+            "letter-with-no-dos-device-is-its-own-spelling": ({q: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", True),
+            "letter-with-no-dos-device-spelled-under-the-share-is-refused": ({q: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", None),
+            "subst-onto-a-letter-with-no-dos-device-is-its-target-spelling": ({q: f"\\??\\{r}:\\a", r: "NO_SUCH_DOS_DEVICE"}, f"{q}:\\x\\.claude-state\\r", True),
         }
+        real = str(share)[0].upper()
+        dev = self.volume_device(real)
         for name, (mapping, path, expect) in maps.items():
-            # the real letter the temp dirs live on is a plain local volume unless a case says otherwise; every other letter answers only what the case maps (an unmapped letter reads as unreadable)
-            real = str(share)[0].upper()
-            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: "\\Device\\HarddiskVolume3", **mapping}.items())
+            # the real letter the temp dirs live on is its own volume (derived on this host) unless a case says otherwise; every other letter answers only what the case maps (an unmapped letter reads as unreadable)
+            shares = [str(share)]
+            if expect is None:   # the share itself is spelled on the letter that has no DOS device: the spelled match refuses it
+                shares, expect = [f"{q}:\\x"], False
+            table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: dev, **mapping}.items())
             script = (
                 f"Import-Module '{psq(DV / 'DualVenueRunner.psm1')}' -Force -DisableNameChecking\n"
                 f"$map = @{{ {table} }}\n"
                 "& (Get-Module DualVenueRunner) { param($m) $script:DvDosDeviceQuery = { param($letter) $m[[string]$letter] }.GetNewClosure() } $map\n"
-                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @('{psq(share)}')\n"
+                f"$v = Test-DvLocalReceiptRoot -Path '{psq(path)}' -AgentShares @({', '.join(f"'{psq(s)}'" for s in shares)})\n"
                 "[bool]$v\n"
             )
             got = (self.run_ps(script).splitlines() or [""])[-1]
             self.assertIn(got, ("True", "False"), f"{name}: the child did not answer a boolean: {got!r}")
-            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} -> certified={got}")
+            self.assertEqual(got == "True", expect, f"{name}: mapping {mapping} path {path} shares {shares} -> certified={got}")
 
     def test_adv_a2_r1_pass1_letters_of_one_volume_and_links_composed_with_substitutions_are_judged_on_the_final_location(self) -> None:
         # sol pass 1 on head 991b0521: (A2) two letters naming ONE volume agree only as a volume-device path, not as letters; (A1) a SUBST target that is a junction into a share, and a share that is a link whose
@@ -11470,13 +11494,21 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
         agent = base / "agent"
         agent.mkdir()
         _winapi.CreateJunction(str(share), str(base / "alias"))        # alias -> the share
-        vol = "\\Device\\HarddiskVolume3"
         real = str(share)[0].upper()
+        vol = self.volume_device(real)   # r2 (hosted CI): the volume the temp tree is really on, derived on this host, never a constant
         tail = str(base)[2:]
+        # r2 (hosted CI, runner temp root C:\Users\RUNNER~1\...): the same directory spelled 8.3, upper-cased and with a trailing separator is the same share; the second letter is held to it whatever the spelling
+        short_tail = self.short_form(base)[2:]
+        short_share = self.short_form(share)
         cases = {
             # name: (mapping, path, shares, certified?)
             "a2-second-letter-of-the-same-volume": ({q: vol}, f"{q}:{tail}\\agent-share\\.claude-state\\r", [str(share)], False),
             "a2-control-second-letter-outside-the-share": ({q: vol}, f"{q}:{tail}\\agent\\.claude-state\\r", [str(share)], True),
+            "a2-r2-second-letter-spelled-8dot3-long-share": ({q: vol}, f"{q}:{short_tail}\\agent-share\\.claude-state\\r", [str(share)], False),
+            "a2-r2-second-letter-spelled-8dot3-share-8dot3": ({q: vol}, f"{q}:{short_tail}\\agent-share\\.claude-state\\r", [short_share], False),
+            "a2-r2-second-letter-spelled-long-share-8dot3": ({q: vol}, f"{q}:{tail}\\agent-share\\.claude-state\\r", [short_share], False),
+            "a2-r2-second-letter-upper-case-share-trailing-separator": ({q: vol}, f"{q}:{tail.upper()}\\AGENT-SHARE\\.claude-state\\r", [str(share) + "\\"], False),
+            "a2-r2-control-second-letter-spelled-8dot3-outside-the-share": ({q: vol}, f"{q}:{short_tail}\\agent\\.claude-state\\r", [str(share)], True),
             "a1-subst-onto-a-junction-into-the-share": ({q: f"\\??\\{base}\\alias"}, f"{q}:\\x\\.claude-state\\r", [str(share)], False),
             "a1-control-subst-onto-a-plain-dir": ({q: f"\\??\\{agent}"}, f"{q}:\\x\\.claude-state\\r", [str(share)], True),
             # a share that is a LINK whose target is spelled through a SUBST letter ($settle on the share keys) needs a junction to an unmapped letter, which Windows refuses to create: not exercised here
@@ -11503,9 +11535,9 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             self.skipTest("no unused drive letter, or no junction support")
         import _winapi
         q = free[0]
-        vol = "\\Device\\HarddiskVolume3"
         base = self.clean_base()
         real = str(base)[0].upper()
+        vol = self.volume_device(real)   # r2: the real volume of the temp tree on this host
 
         def judge(mapping: dict, path: str, shares: list, psdrive: bool = False) -> bool:
             table = "".join(f"'{k}' = '{psq(v)}'; " for k, v in {real: vol, **mapping}.items())
@@ -11530,7 +11562,7 @@ class VenueLeaseBatchReceiptRootTests(unittest.TestCase):
             return out[-1] == "CERT"
 
         # A1: the share is the root of another volume; a receipt root on this volume is unrelated to it and stays certified, one on that volume is refused
-        other = {q: "\\Device\\HarddiskVolume9"}
+        other = {q: vol + "9"}   # r2: a volume device that is NOT the temp tree's on any host (HarddiskVolume3 -> HarddiskVolume39)
         whole = base / "whole-volume"   # the adversary's shape: a share that is a LINK to the root of another volume (the walk returns `Q:\`, which normalises to `Q:`)
         try:
             os.symlink(f"{q}:\\", str(whole), target_is_directory=True)
