@@ -48,7 +48,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra', 'hydrogen', 'neon', 'carbon')]
+    [ValidateSet('opus', 'sonnet', 'fable', 'sol', 'luna', 'astra', 'terra', 'helium', 'neon', 'carbon')]
     [string]$Lane,
 
     [string]$Prompt,
@@ -251,7 +251,7 @@ $LANES = @{
     # strips (-ImagePaths) and answers a JSON verdict. Read-only like every codex row (codex-lane-never-edits),
     # high effort, tier resolved at launch to the highest listed gpt-<ver>-terra slug.
     terra  = @{ engine = 'codex';  tier = 'terra';   effort = 'high'; role = 'visual-judge' }
-    hydrogen = @{ engine = 'agy';    model = 'gemini-4-hydrogen-high'; effort = 'high'; role = 'adversarial-diversity-hydrogen' }
+    helium   = @{ engine = 'agy';    model = 'gemini-helium-high';     effort = 'high'; role = 'adversarial-diversity-helium' }
     neon     = @{ engine = 'agy';    model = 'gemini-4-neon-high';     effort = 'high'; role = 'adversarial-diversity-neon' }
     carbon   = @{ engine = 'agy';    model = 'gemini-4-carbon-high';   effort = 'high'; role = 'adversarial-diversity-carbon' }
 }

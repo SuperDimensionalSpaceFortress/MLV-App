@@ -59,7 +59,7 @@ def _prepare_invoke_lane(tmp_path: Path, fake_agy: Path) -> Path:
     return script
 
 
-def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen", prompt: str = "Reply OK") -> dict:
+def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "helium", prompt: str = "Reply OK") -> dict:
     run_dir = tmp_path / "run"
     board_dir = tmp_path / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
@@ -88,13 +88,13 @@ def _run_lane(tmp_path: Path, fake_agy: Path, lane: str = "hydrogen", prompt: st
 
 
 def test_agy_lane_success_verifies_model_and_response(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "HYDROGEN_OK")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "HELIUM_OK")
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["complete"] is True
     assert rcpt["exitCode"] == 0
-    assert rcpt["requestedModel"] == "gemini-4-hydrogen-high"
-    assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"
+    assert rcpt["requestedModel"] == "gemini-helium-high"
+    assert rcpt["resolvedModel"] == "gemini-helium-high"
 
 
 def test_agy_lane_rejects_model_mismatch(tmp_path: Path):
@@ -118,8 +118,8 @@ def test_agy_lane_rejects_blank_response_even_with_success(tmp_path: Path):
 
 
 def test_agy_lane_rejects_timeout_reason_even_with_success(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason="timeout")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "partial", finished_reason="timeout")
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -128,8 +128,8 @@ def test_agy_lane_rejects_timeout_reason_even_with_success(tmp_path: Path):
 
 
 def test_agy_lane_rejects_non_string_response(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", {"text": "payload"})
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", {"text": "payload"})
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -138,8 +138,8 @@ def test_agy_lane_rejects_non_string_response(tmp_path: Path):
 
 
 def test_agy_lane_rejects_result_before_init(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK", result_before_init=True)
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK", result_before_init=True)
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -152,17 +152,17 @@ def test_agy_lane_handles_overflow_telemetry(tmp_path: Path):
     script.write_text(
         "import json, sys\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\",\"num_turns\":1e100,\"usage\":{\"output_tokens\":1e100,\"cache_read_tokens\":1e100}}}')\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["complete"] is True
     assert rcpt["exitCode"] == 0
-    assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"
+    assert rcpt["resolvedModel"] == "gemini-helium-high"
 
 
 def test_agy_lane_rejects_duplicate_null_result(tmp_path: Path):
@@ -170,14 +170,14 @@ def test_agy_lane_rejects_duplicate_null_result(tmp_path: Path):
     script.write_text(
         "import json, sys\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print(json.dumps({'event': 'result', 'result': None}))\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK'}}))\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -191,13 +191,13 @@ def test_agy_lane_rejects_malformed_pre_init_result(tmp_path: Path):
         "import json, sys\n"
         "sys.stdin.read()\n"
         "print(json.dumps({'event': 'result'}))\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK'}}))\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -206,17 +206,17 @@ def test_agy_lane_rejects_malformed_pre_init_result(tmp_path: Path):
 
 
 def test_agy_lane_accepts_iso_timestamp_response(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "2026-12-20T12:34:56Z")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "2026-12-20T12:34:56Z")
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["complete"] is True
     assert rcpt["exitCode"] == 0
-    assert rcpt["resolvedModel"] == "gemini-4-hydrogen-high"
+    assert rcpt["resolvedModel"] == "gemini-helium-high"
 
 
 def test_agy_lane_rejects_malformed_finished_reason(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason=["timeout"])
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "partial", finished_reason=["timeout"])
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -225,8 +225,8 @@ def test_agy_lane_rejects_malformed_finished_reason(tmp_path: Path):
 
 
 def test_agy_lane_rejects_error_reason(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason="error")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "partial", finished_reason="error")
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -235,8 +235,8 @@ def test_agy_lane_rejects_error_reason(tmp_path: Path):
 
 
 def test_agy_lane_rejects_nul_model_and_duplicate_json_key(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen\u0000-high", "SUCCESS", "OK")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen")
+    fake = _make_fake_agy(tmp_path, "gemini-helium\u0000-high", "SUCCESS", "OK")
+    rcpt = _run_lane(tmp_path, fake, lane="helium")
     assert rcpt["state"] != "complete"
     assert rcpt["resolvedModel"] == "unknown"
     assert "agy-model-mismatch" in (rcpt.get("failure") or "")
@@ -247,13 +247,13 @@ def test_agy_lane_rejects_nul_model_and_duplicate_json_key(tmp_path: Path):
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-flash\",\"model\":\"gemini-4-hydrogen-high\"}}')\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-flash\",\"model\":\"gemini-helium-high\"}}')\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}')\n",
         encoding="utf-8",
     )
     cmd = sub / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt2 = _run_lane(sub, cmd, lane="hydrogen")
+    rcpt2 = _run_lane(sub, cmd, lane="helium")
     assert rcpt2["state"] != "complete"
     assert rcpt2["resolvedModel"] == "unknown"
     assert rcpt2.get("failure") == "agy-duplicate-json-key"
@@ -264,35 +264,35 @@ def test_agy_lane_preserves_valid_usage_when_preceding_counter_malformed(tmp_pat
     script.write_text(
         "import json, sys\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK', 'num_turns': '1', 'usage': {'cache_read_tokens': None, 'output_tokens': 420}}}))\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["exitCode"] == 0
     assert rcpt["spend"]["outputTokens"] == 420
 
 
 def test_agy_lane_rejects_uppercase_timeout_and_zero_width_response(tmp_path: Path):
-    fake1 = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason="TIMEOUT")
-    rcpt1 = _run_lane(tmp_path, fake1, lane="hydrogen")
+    fake1 = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "partial", finished_reason="TIMEOUT")
+    rcpt1 = _run_lane(tmp_path, fake1, lane="helium")
     assert rcpt1["state"] != "complete"
     assert rcpt1.get("failure") == "agy-timeout"
 
     sub_pad = tmp_path / "pad"
     sub_pad.mkdir()
-    fake_pad = _make_fake_agy(sub_pad, "gemini-4-hydrogen-high", "SUCCESS", "partial", finished_reason=" timeout ")
-    rcpt_pad = _run_lane(sub_pad, fake_pad, lane="hydrogen")
+    fake_pad = _make_fake_agy(sub_pad, "gemini-helium-high", "SUCCESS", "partial", finished_reason=" timeout ")
+    rcpt_pad = _run_lane(sub_pad, fake_pad, lane="helium")
     assert rcpt_pad["state"] != "complete"
     assert rcpt_pad.get("failure") == "agy-timeout"
 
     sub = tmp_path / "zw"
     sub.mkdir()
-    fake2 = _make_fake_agy(sub, "gemini-4-hydrogen-high", "SUCCESS", "\u200b")
-    rcpt2 = _run_lane(sub, fake2, lane="hydrogen")
+    fake2 = _make_fake_agy(sub, "gemini-helium-high", "SUCCESS", "\u200b")
+    rcpt2 = _run_lane(sub, fake2, lane="helium")
     assert rcpt2["state"] != "complete"
     assert rcpt2.get("failure") == "agy-empty-response"
 
@@ -302,13 +302,13 @@ def test_agy_lane_rejects_negative_telemetry_and_conflicting_event_or_status(tmp
     script.write_text(
         "import json, sys\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK', 'num_turns': -1, 'usage': {'cache_read_tokens': -5, 'output_tokens': -420}}}))\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["spend"]["numTurns"] is None
     assert rcpt["spend"]["cacheReadTokens"] is None
@@ -316,8 +316,8 @@ def test_agy_lane_rejects_negative_telemetry_and_conflicting_event_or_status(tmp
 
     sub2 = tmp_path / "err_status"
     sub2.mkdir()
-    fake2 = _make_fake_agy(sub2, "gemini-4-hydrogen-high", "ERROR", "partial")
-    rcpt2 = _run_lane(sub2, fake2, lane="hydrogen")
+    fake2 = _make_fake_agy(sub2, "gemini-helium-high", "ERROR", "partial")
+    rcpt2 = _run_lane(sub2, fake2, lane="helium")
     assert rcpt2["state"] != "complete"
     assert rcpt2.get("failure") == "agy-status-ERROR"
 
@@ -327,13 +327,13 @@ def test_agy_lane_rejects_negative_telemetry_and_conflicting_event_or_status(tmp
     s3.write_text(
         "import json, sys\n"
         "sys.stdin.read()\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}))\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}))\n"
         "print(json.dumps({'event': 'RESULT', 'result': {'status': 'SUCCESS', 'response': 'OK'}}))\n",
         encoding="utf-8",
     )
     c3 = sub3 / "fake_agy.cmd"
     c3.write_text(f'@echo off\r\n"{sys.executable}" "{s3}" %*\r\n', encoding="utf-8")
-    rcpt3 = _run_lane(sub3, c3, lane="hydrogen")
+    rcpt3 = _run_lane(sub3, c3, lane="helium")
     assert rcpt3["state"] != "complete"
     assert rcpt3.get("failure") == "agy-status-"
 
@@ -347,13 +347,13 @@ def test_agy_lane_kills_lingering_descendant_after_parent_exit(tmp_path: Path):
         "sys.stdin.read()\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
-        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-4-hydrogen-high'}}), flush=True)\n"
+        "print(json.dumps({'event': 'init', 'init': {'model': 'gemini-helium-high'}}), flush=True)\n"
         "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'OK'}}), flush=True)\n",
         encoding="utf-8",
     )
     cmd = tmp_path / "fake_agy.cmd"
     cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
-    rcpt = _run_lane(tmp_path, cmd, lane="hydrogen")
+    rcpt = _run_lane(tmp_path, cmd, lane="helium")
     assert rcpt["state"] == "complete"
     assert rcpt["outputDrainTimedOut"] is False
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
@@ -368,8 +368,8 @@ def test_agy_lane_kills_lingering_descendant_after_parent_exit(tmp_path: Path):
 
 
 def test_agy_lane_long_prompt_short_nonblank_response_completes(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
-    rcpt = _run_lane(tmp_path, fake, lane="hydrogen", prompt="P" * 450)
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
+    rcpt = _run_lane(tmp_path, fake, lane="helium", prompt="P" * 450)
     assert rcpt["state"] == "complete"
     assert rcpt["complete"] is True
 
@@ -394,7 +394,7 @@ def test_agy_lane_timeout_without_init_does_not_report_model_mismatch(tmp_path: 
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -407,14 +407,14 @@ def test_agy_lane_timeout_without_init_does_not_report_model_mismatch(tmp_path: 
         timeout=30,
     )
     assert proc.returncode == 124
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True
     assert "agy-model-mismatch" not in str(rcpt.get("failure") or "")
 
 
 def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
     import hashlib
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
     run_dir = tmp_path / "run"
     board_dir = tmp_path / "board"
     receipt_dir = board_dir / ".claude-state" / "coordination" / "dual-lane" / "receipts"
@@ -428,7 +428,7 @@ def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -443,7 +443,7 @@ def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode != 0
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert "agy-edits-unsupported" in str(rcpt.get("failure", ""))
     assert rcpt["dispatchLedger"]["state"] is None
@@ -454,7 +454,7 @@ def test_agy_lane_rejects_allow_edits_without_ledger_row(tmp_path: Path):
 def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Path):
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
-    stale_marker = run_dir / "hydrogen-001.agy-host-failure.txt"
+    stale_marker = run_dir / "helium-001.agy-host-failure.txt"
     stale_marker.write_text("agy-timeout-before-start: prior budget exhausted", encoding="utf-8")
     script = tmp_path / "fake_agy.py"
     script.write_text(
@@ -475,7 +475,7 @@ def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Pat
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -489,14 +489,14 @@ def test_agy_lane_clears_stale_marker_and_preserves_child_exit_127(tmp_path: Pat
     )
     assert proc.returncode == 127
     assert not stale_marker.exists()
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is False
     assert rcpt["exitCode"] == 127
     assert rcpt["processEnded"] is True
 
 
 def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
     run_dir = tmp_path / "run"
     board_dir = tmp_path / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
@@ -507,7 +507,7 @@ def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -520,7 +520,7 @@ def test_agy_lane_prelaunch_timeout_records_process_ended_false(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 124
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True
     assert rcpt["processEnded"] is False
 
@@ -546,7 +546,7 @@ def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -559,7 +559,7 @@ def test_agy_lane_rate_limit_empty_stdout_records_refused_without_model_mismatch
         timeout=30,
     )
     assert proc.returncode == 125
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
@@ -587,7 +587,7 @@ def test_agy_lane_nul_event_result_does_not_suppress_refusal(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -600,14 +600,14 @@ def test_agy_lane_nul_event_result_does_not_suppress_refusal(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 125
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
 
 
 def test_agy_lane_ledger_mutex_contention_respects_deadline_without_late_append(tmp_path: Path):
-    fake = _make_fake_agy(tmp_path, "gemini-4-hydrogen-high", "SUCCESS", "OK")
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
     run_dir = tmp_path / "run"
     board_dir = tmp_path / "board"
     board_dir.mkdir(parents=True, exist_ok=True)
@@ -634,7 +634,7 @@ def test_agy_lane_ledger_mutex_contention_respects_deadline_without_late_append(
             [
                 "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                 "-File", str(invoke_copy),
-                "-Lane", "hydrogen",
+                "-Lane", "helium",
                 "-Prompt", "Reply OK",
                 "-WorkDir", str(REPO_ROOT),
                 "-RunDir", str(run_dir),
@@ -649,7 +649,7 @@ def test_agy_lane_ledger_mutex_contention_respects_deadline_without_late_append(
     finally:
         holder.wait(timeout=15)
     assert proc.returncode == 124
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True
     assert rcpt["processEnded"] is False
     assert rcpt["dispatchLedger"]["state"] is None
@@ -679,7 +679,7 @@ def test_agy_lane_result_before_init_does_not_suppress_refusal(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -692,7 +692,7 @@ def test_agy_lane_result_before_init_does_not_suppress_refusal(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 125
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
@@ -703,7 +703,7 @@ def test_agy_lane_duplicate_key_result_reports_failure_not_refusal(tmp_path: Pat
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ERROR: rate limit exceeded\",\"response\":\"ERROR: rate limit exceeded\"}}', flush=True)\n"
         "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
         "sys.exit(0)\n",
@@ -721,7 +721,7 @@ def test_agy_lane_duplicate_key_result_reports_failure_not_refusal(tmp_path: Pat
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -734,7 +734,7 @@ def test_agy_lane_duplicate_key_result_reports_failure_not_refusal(tmp_path: Pat
         timeout=30,
     )
     assert proc.returncode == 3
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "failed"
     assert rcpt["failure"] == "agy-duplicate-json-key"
     assert rcpt["providerRefusal"] is None
@@ -745,7 +745,7 @@ def test_agy_lane_nested_duplicate_key_rejected(tmp_path: Path):
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\",\"extension\":{\"x\":1,\"x\":2}}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\",\"extension\":{\"x\":1,\"x\":2}}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}', flush=True)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -762,7 +762,7 @@ def test_agy_lane_nested_duplicate_key_rejected(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -775,7 +775,7 @@ def test_agy_lane_nested_duplicate_key_rejected(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 3
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "failed"
     assert rcpt["failure"] == "agy-duplicate-json-key"
 
@@ -787,7 +787,7 @@ def test_agy_lane_deep_nested_duplicate_key_rejected(tmp_path: Path):
         "import sys\n"
         "sys.stdin.read()\n"
         f"print({deep_line!r}, flush=True)\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}', flush=True)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -804,7 +804,7 @@ def test_agy_lane_deep_nested_duplicate_key_rejected(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -817,7 +817,7 @@ def test_agy_lane_deep_nested_duplicate_key_rejected(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 3
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "failed"
     assert rcpt["failure"] == "agy-duplicate-json-key"
 
@@ -828,7 +828,7 @@ def test_agy_lane_top_level_array_duplicate_key_rejected(tmp_path: Path):
         "import sys\n"
         "sys.stdin.read()\n"
         "print('[{\"event\":\"assistant\",\"x\":1,\"x\":2}]', flush=True)\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}', flush=True)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -845,7 +845,7 @@ def test_agy_lane_top_level_array_duplicate_key_rejected(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -858,7 +858,7 @@ def test_agy_lane_top_level_array_duplicate_key_rejected(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 3
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "failed"
     assert rcpt["failure"] == "agy-duplicate-json-key"
 
@@ -868,7 +868,7 @@ def test_agy_lane_error_status_result_does_not_suppress_refusal(tmp_path: Path):
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"partial\"}}', flush=True)\n"
         "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
         "sys.exit(1)\n",
@@ -886,7 +886,7 @@ def test_agy_lane_error_status_result_does_not_suppress_refusal(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -899,7 +899,7 @@ def test_agy_lane_error_status_result_does_not_suppress_refusal(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode == 125
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
@@ -910,7 +910,7 @@ def test_agy_lane_nonzero_exit_success_envelope_does_not_suppress_refusal(tmp_pa
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"partial\"}}', flush=True)\n"
         "print('ERROR: HTTP 429', file=sys.stderr, flush=True)\n"
         "sys.exit(1)\n",
@@ -928,7 +928,7 @@ def test_agy_lane_nonzero_exit_success_envelope_does_not_suppress_refusal(tmp_pa
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -941,7 +941,7 @@ def test_agy_lane_nonzero_exit_success_envelope_does_not_suppress_refusal(tmp_pa
         timeout=30,
     )
     assert proc.returncode == 125
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] == "refused"
     assert rcpt["failure"] is None
     assert rcpt["providerRefusal"]["kind"] == "provider-rate-limit"
@@ -953,7 +953,7 @@ def test_agy_lane_rejects_malformed_json_lines_with_valid_prefix(tmp_path: Path)
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"},\"x\":}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"},\"x\":}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"},\"x\":}', flush=True)\n"
         "sys.exit(0)\n",
         encoding="utf-8",
@@ -970,7 +970,7 @@ def test_agy_lane_rejects_malformed_json_lines_with_valid_prefix(tmp_path: Path)
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -983,7 +983,7 @@ def test_agy_lane_rejects_malformed_json_lines_with_valid_prefix(tmp_path: Path)
         timeout=30,
     )
     assert proc.returncode != 0
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["resolvedModel"] == "unknown"
@@ -995,7 +995,7 @@ def test_agy_lane_rejects_oversized_stdout_over_16mib(tmp_path: Path):
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "big = 'A' * (17 * 1024 * 1024)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"' + big + '\"}}', flush=True)\n"
         "sys.exit(0)\n",
@@ -1013,7 +1013,7 @@ def test_agy_lane_rejects_oversized_stdout_over_16mib(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -1026,7 +1026,7 @@ def test_agy_lane_rejects_oversized_stdout_over_16mib(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode != 0
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["failure"] == "agy-output-truncated"
@@ -1038,7 +1038,7 @@ def test_agy_lane_rejects_trailing_malformed_json_after_valid_pair(tmp_path: Pat
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}', flush=True)\n"
+        "print('{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK\"}}', flush=True)\n"
         "print('{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"late\"},\"bad\":}', flush=True)\n"
         "sys.exit(0)\n",
@@ -1056,7 +1056,7 @@ def test_agy_lane_rejects_trailing_malformed_json_after_valid_pair(tmp_path: Pat
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -1069,7 +1069,7 @@ def test_agy_lane_rejects_trailing_malformed_json_after_valid_pair(tmp_path: Pat
         timeout=30,
     )
     assert proc.returncode != 0
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["failure"] == "agy-malformed-json"
@@ -1081,7 +1081,7 @@ def test_agy_lane_rejects_invalid_utf8_bytes_in_stdout(tmp_path: Path):
     script.write_text(
         "import sys\n"
         "sys.stdin.read()\n"
-        "sys.stdout.buffer.write(b'{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-hydrogen-high\"}}\\n')\n"
+        "sys.stdout.buffer.write(b'{\"event\":\"init\",\"init\":{\"model\":\"gemini-helium-high\"}}\\n')\n"
         "sys.stdout.buffer.write(b'{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"\\xff\"}}\\n')\n"
         "sys.stdout.buffer.flush()\n"
         "sys.exit(0)\n",
@@ -1099,7 +1099,7 @@ def test_agy_lane_rejects_invalid_utf8_bytes_in_stdout(tmp_path: Path):
         [
             "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(invoke_copy),
-            "-Lane", "hydrogen",
+            "-Lane", "helium",
             "-Prompt", "Reply OK",
             "-WorkDir", str(REPO_ROOT),
             "-RunDir", str(run_dir),
@@ -1112,7 +1112,7 @@ def test_agy_lane_rejects_invalid_utf8_bytes_in_stdout(tmp_path: Path):
         timeout=30,
     )
     assert proc.returncode != 0
-    rcpt = json.loads((run_dir / "hydrogen-001.receipt.json").read_text(encoding="utf-8"))
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["state"] != "complete"
     assert rcpt["complete"] is False
     assert rcpt["failure"] == "agy-malformed-json"
