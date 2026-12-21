@@ -225,9 +225,8 @@ function Get-CodexLaneAnswer {
 # -Raw decoded a UTF-16 / UTF-32 BOM file by its BOM, which hub-tools publish_review_leg.py never did). hub-tools publish_review_leg.py
 # read_key_answer reads the same way, so a bare CR or a BOM can no longer make one reader accept what the other refuses. A missing path or
 # a directory reads as ''.
-function Read-LaneAnswerFileText {
+function Read-LaneAnswerFileBytes {
     param([Parameter(Mandatory)][string]$Path)
-    if (-not [IO.File]::Exists($Path)) { return '' }
     # Open with FileShare.ReadWrite|Delete, as the Get-Content -Raw this replaced did: [IO.File]::ReadAllBytes shares READ only, so a key file
     # another handle still holds open for writing would throw a sharing violation and harvest would record the lane failed (adversary A1, r1).
     $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
@@ -235,6 +234,28 @@ function Read-LaneAnswerFileText {
         $ms = [IO.MemoryStream]::new()
         try { $fs.CopyTo($ms); $bytes = $ms.ToArray() } finally { $ms.Dispose() }
     } finally { $fs.Dispose() }
+    return , $bytes
+}
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1): the lane receipt's outputSha256 / outputBytes describe the SELECTED answer text, and
+# the receipt's outputPath file must hold exactly those bytes (K4 r2 A4, r4 A4). Read-LaneAnswerFileText drops a leading BOM and replaces invalid
+# UTF-8, so a key file that held either would keep its raw bytes while the receipt hashed the decoded text, and the publisher would report the
+# unchanged file as changed after the receipt. Rewrites the file as UTF-8 without BOM ONLY when its bytes differ from the text's; true = rewritten.
+# A missing file stays missing.
+function Sync-LaneAnswerFileToText {
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
+    if (-not [IO.File]::Exists($Path)) { return $false }
+    $want = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
+    $have = Read-LaneAnswerFileBytes -Path $Path
+    if ([Convert]::ToBase64String($have) -ceq [Convert]::ToBase64String($want)) { return $false }
+    [IO.File]::WriteAllBytes($Path, $want)
+    return $true
+}
+
+function Read-LaneAnswerFileText {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return '' }
+    $bytes = Read-LaneAnswerFileBytes -Path $Path
     $skip = 0
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $skip = 3 }
     return [Text.UTF8Encoding]::new($false, $false).GetString($bytes, $skip, $bytes.Length - $skip)

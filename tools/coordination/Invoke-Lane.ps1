@@ -3321,6 +3321,10 @@ if ($cfg.engine -eq 'claude') {
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         Write-Utf8NoBom $lastPath $codexAnswerEvidence
     }
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1): the answer was read through Read-LaneAnswerFileText (one BOM dropped, invalid
+    # UTF-8 replaced), so a file that held a BOM would keep its 3 bytes while outputSha256 / outputBytes below describe the decoded text. The
+    # receipt's output file holds exactly the bytes those fields describe; a file that already does is not touched.
+    $null = Sync-LaneAnswerFileToText -Path $lastPath -Text $final
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
     # is the card's stated minimum: a clean exit (never timed out, exit 0) that produced real

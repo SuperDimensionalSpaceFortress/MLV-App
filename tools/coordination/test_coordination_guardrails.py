@@ -2708,13 +2708,18 @@ GLUED_FENCE_FIXTURE = ROOT / "tools" / "coordination" / "testdata" / "glued-fenc
 GLUED_FENCE_FIXTURE_SHA256 = "40ae49626daf027814e6fd80ceded9767860fbc5479869319cd6158ba6e72e15"
 
 
+def _psq(path):
+    """A path for a PowerShell SINGLE-QUOTED literal: an embedded apostrophe is doubled (adversary r1 pass 2 A4)."""
+    return str(path).replace("'", "''")
+
+
 def _glued_fence_eval(tmp_path, answer):
     """(workCompleted, reason, final verdict or None) for a codex key answer, written as exact UTF-8 bytes (no newline translation)."""
     asrc = tmp_path / "gf-answer.txt"
     asrc.write_bytes(answer.encode("utf-8"))
     cmd = (
-        f". '{REFUSAL_HELPER}'; "
-        f"$a = [IO.File]::ReadAllText('{asrc}'); "
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"$a = [IO.File]::ReadAllText('{_psq(asrc)}'); "
         "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
         "$o = Get-LaneFinalJsonObject -Answer $a; "
         "$v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }; "
@@ -2779,17 +2784,55 @@ def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_w
     free = tmp_path / "free.last.txt"
     free.write_bytes(answer.encode("utf-8"))
     cmd = (
-        f". '{REFUSAL_HELPER}'; "
-        f"$w = [IO.File]::Open('{held}', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); "
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"$w = [IO.File]::Open('{_psq(held)}', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); "
         "try { $held = Read-LaneAnswerFileText -Path $held_path } finally { $w.Dispose() }; "
         "[ordered]@{ held = $held; free = (Read-LaneAnswerFileText -Path $free_path); missing = (Read-LaneAnswerFileText -Path $missing_path) } | ConvertTo-Json -Compress"
-    ).replace("$held_path", f"'{held}'").replace("$free_path", f"'{free}'").replace("$missing_path", f"'{tmp_path / 'absent.txt'}'")
+    ).replace("$held_path", f"'{_psq(held)}'").replace("$free_path", f"'{_psq(free)}'").replace("$missing_path", f"'{_psq(tmp_path / 'absent.txt')}'")
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     r = json.loads(out.stdout.strip().splitlines()[-1])
     assert r["held"] == answer, "a file held open for writing (FileShare.ReadWrite) must still read, BOM dropped"
     assert r["free"] == answer
     assert r["missing"] == ""
+
+
+def test_sync_lane_answer_file_to_text_makes_the_output_file_hold_the_bytes_the_receipt_hashes(tmp_path):
+    """KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 pass 2 (adversary A1, introduced major). The receipt's outputSha256 / outputBytes describe the
+    SELECTED answer text, which Read-LaneAnswerFileText decodes (one BOM dropped, invalid UTF-8 replaced). The output file must hold exactly
+    those bytes: BOM file -> rewritten; invalid bytes whose replacement has the SAME LENGTH (a truncated 4-byte sequence, 3 bytes -> one U+FFFD) -> rewritten (a length
+    compare would miss it); a file that already matches is left alone; a missing file stays missing."""
+    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
+    bom = tmp_path / "bom.last.txt"
+    bom.write_bytes(b"\xef\xbb\xbf" + answer.encode("utf-8"))
+    bad = tmp_path / "bad.last.txt"
+    bad.write_bytes(b"\xf0\x9f\x98")  # a truncated 4-byte sequence: 3 bytes in, one U+FFFD (3 bytes) out
+    same = tmp_path / "same.last.txt"
+    same.write_bytes(answer.encode("utf-8"))
+    cmd = (
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"$a = Read-LaneAnswerFileText -Path '{_psq(bom)}'; $ra = Sync-LaneAnswerFileToText -Path '{_psq(bom)}' -Text $a; "
+        f"$b = Read-LaneAnswerFileText -Path '{_psq(bad)}'; $rb = Sync-LaneAnswerFileToText -Path '{_psq(bad)}' -Text $b; "
+        f"$s = Read-LaneAnswerFileText -Path '{_psq(same)}'; $rs = Sync-LaneAnswerFileToText -Path '{_psq(same)}' -Text $s; "
+        f"$rm = Sync-LaneAnswerFileToText -Path '{_psq(tmp_path / 'absent.txt')}' -Text 'x'; "
+        "[ordered]@{ bom = $ra; bad = $rb; same = $rs; missing = $rm } | ConvertTo-Json -Compress"
+    )
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    r = json.loads(out.stdout.strip().splitlines()[-1])
+    assert r == {"bom": True, "bad": True, "same": False, "missing": False}, r
+    assert bom.read_bytes() == answer.encode("utf-8"), "the BOM must be gone: the file now holds the bytes the receipt hashes"
+    assert bad.read_bytes() == "�".encode("utf-8"), "the same-length invalid-byte replacement must be rewritten"
+    assert same.read_bytes() == answer.encode("utf-8")
+    assert not (tmp_path / "absent.txt").exists()
+
+
+def test_invoke_lane_syncs_the_codex_output_file_to_the_selected_answer_before_the_receipt_hashes_it():
+    # adversary r1 pass 2 A1: the sync follows every other write of the output file and precedes the receipt hash.
+    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+    needle = "$null = Sync-LaneAnswerFileToText -Path $lastPath -Text $final"
+    assert body.count(needle) == 1
+    assert body.index("Write-Utf8NoBom $lastPath $codexAnswerEvidence") < body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
 
 
 # KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
@@ -2811,8 +2854,8 @@ def test_codex_receipt_reader_glued_fence_grammar_matches_the_shared_table(tmp_p
     for i, c in enumerate(cases):
         (d / ("%03d.txt" % i)).write_bytes(c["text"].encode("utf-8"))
     cmd = (
-        f". '{REFUSAL_HELPER}'; "
-        f"foreach ($f in (Get-ChildItem -LiteralPath '{d}' -Filter '*.txt' | Sort-Object Name)) {{ "
+        f". '{_psq(REFUSAL_HELPER)}'; "
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.txt' | Sort-Object Name)) {{ "
         "$a = [IO.File]::ReadAllText($f.FullName, [Text.UTF8Encoding]::new($false)); "
         "$s = Get-LaneGluedFenceScan -Answer $a; $sv = $null; "
         "if ($s.state -eq 'accept') { $o = ConvertFrom-LaneJsonObject -Text $s.body; if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $sv = $o['verdict'] } }; "
@@ -2857,11 +2900,11 @@ def _k4_read_files(tmp_path, files):
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        f". '{REFUSAL_HELPER}'\n"
-        f"foreach ($f in (Get-ChildItem -LiteralPath '{d}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
         "    $cfg = @{ engine = 'codex' }; $lastPath = $f.FullName; $stdout = ''; $stderrText = ''; $Prompt = ('x' * 600)\n"
         "    $codexAnswerEvidence = ''; $lastMessage = $null\n"
-        f"    . '{tmp_path / 'r0-block.ps1'}'\n"
+        f"    . '{_psq(tmp_path / 'r0-block.ps1')}'\n"
         "    $o = Get-LaneFinalJsonObject -Answer $codexAnswerEvidence\n"
         "    $v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }\n"
         "    [Console]::Out.WriteLine($f.Name.Replace('.last.txt', '') + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject @([string]$lastMessage, $v)))\n"
