@@ -1574,7 +1574,8 @@ TEST(GpuExportProof, R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePre
     ASSERT_TRUE(proofKept());
 
     /* 6) A4: the GPU child's receipt contradicts the run (no GPU frames) after the maps changed: the previous proof is
-     * not revoked and the run is cancelled. */
+     * not revoked and the run is cancelled. r9: cancelled at that receipt, by the manager itself: the stub child sleeps
+     * 120 s after it (test_main.cpp), so a run left to wait for the child would end long after the 15 s wait. */
     {
         ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
         changedStatus = false;
@@ -1589,9 +1590,24 @@ TEST(GpuExportProof, R7AMapStateChangeInsideAVerificationCancelsItAndKeepsThePre
         ASSERT_TRUE(changedStatus);
         ASSERT_TRUE(proofKept());
 
-        /* 7) Control: the same contradiction under unchanged maps does revoke the proof. */
+        /* 7) Control: the same contradiction under unchanged maps does revoke the proof. r9: the manager keeps that run
+         * (a confirmed failure is recorded when the child ends), so the test stops the sleeping child at the receipt, as
+         * ZeroGpuFramesTelemetryRevokesOlderProofEvenIfCancelledBeforeStageExit does. */
+        changedStatus = false;
+        bool revokedAtReceipt = false;
+        QMetaObject::Connection gpuReceipt = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+            [&](const QString &id, const QJsonObject &ev) {
+                if( id == QLatin1String(BatchManager::kProofGpuId) && ev.value(QStringLiteral("event")).toString() == QStringLiteral("gpu") )
+                {
+                    revokedAtReceipt = gpu_export_proof::isRevoked(m.gpuProofPath());
+                    m.cancelGpuVerification();
+                }
+            });
         ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
         ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+        QObject::disconnect(gpuReceipt);
+        ASSERT_TRUE(revokedAtReceipt);
+        ASSERT_FALSE(changedStatus);
         ASSERT_FALSE(m.gpuExportAllowed());
     }
     QObject::disconnect(status);

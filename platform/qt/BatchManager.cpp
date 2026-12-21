@@ -1275,9 +1275,17 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
         if( id == QLatin1String( kProofCpuId ) ) m_proofRun.proof.addCpuEvent( event );
         else m_proofRun.proof.addGpuEvent( event );
         if( !hadReceiptError && !m_proofRun.proof.comparisonError.isEmpty()
-         && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) )
-         && !proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A4): a run under changed maps revokes nothing */
+         && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
         {
+            if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */
+            {
+                /* The renders ran under other maps than the start's, so the receipt's failure proves nothing about the
+                 * GPU path and the run can only end as a cancellation; ending it now frees the GPU instead of waiting
+                 * for a child whose outcome would be discarded (finishProof). */
+                emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
+                cancelGpuVerification();
+                return;
+            }
             /* A non-cancelled worker receipt recorded a definitive failure (e.g. skipped frames or
              * contradictory telemetry): persist revocation immediately so a late cancel or exit
              * cannot leave an older passing proof intact. */

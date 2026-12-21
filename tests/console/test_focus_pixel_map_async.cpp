@@ -1405,7 +1405,12 @@ TEST(FpmDialogWiring, R6DispatchHoldNamesNoClipAndSpansEveryEditorClipOpen)
     const QStringList finish = fpmCodeLines(fpmFunctionBody(manager, QStringLiteral("void BatchManager::finishProof(")));
     ASSERT_TRUE(finish.size() > 3);
     ASSERT_EQ(std::string("if( record && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation */"), finish[2].toStdString());
-    ASSERT_TRUE(manager.contains(QStringLiteral("&& !proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A4): a run under changed maps revokes nothing */")));
+    // r9: a receipt failure under changed maps revokes nothing and ends the run at once, as a cancellation
+    const QString jobEvent = fpmFunctionBody(manager, QStringLiteral("void BatchManager::onJobEvent("));
+    const int mapsAtReceipt = jobEvent.indexOf(QStringLiteral("if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */"));
+    ASSERT_TRUE(mapsAtReceipt > 0);
+    ASSERT_TRUE(mapsAtReceipt < jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")));
+    ASSERT_TRUE(jobEvent.indexOf(QStringLiteral("cancelGpuVerification();")) < jobEvent.indexOf(QStringLiteral("m_proofRun.confirmedReceiptFailure = true;")));
     ASSERT_TRUE(manager.indexOf(QStringLiteral("if( mapState && mapState() != startMapState )"))
                 < manager.indexOf(QStringLiteral("ignoring any later cancelFlag so a confirmed mismatch can never be discarded.")));
     ASSERT_EQ(std::string("if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;"), proofHeld[3].toStdString());
