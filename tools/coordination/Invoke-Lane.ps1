@@ -889,7 +889,9 @@ function Complete-BoundedOutputDrain {
     $enc = [System.Text.UTF8Encoding]::new($false)
     $outText = try { $enc.GetString($OutBuf.ToArray()) } catch { '' }
     $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
-    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen }
+    $outTrunc = [bool]($OutBuf.PSObject.Properties['Truncated'] -and $OutBuf.Truncated)
+    $errTrunc = [bool]($ErrBuf.PSObject.Properties['Truncated'] -and $ErrBuf.Truncated)
+    return [ordered]@{ stdout = $outText; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -907,6 +909,40 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+
+public sealed class MlvBoundedMemoryStream : MemoryStream {
+    private readonly int _maxBytes;
+    public bool Truncated { get; private set; }
+    public MlvBoundedMemoryStream(int maxBytes) : base() { _maxBytes = maxBytes; }
+    public override void Write(byte[] buffer, int offset, int count) {
+        if (count <= 0) return;
+        int remain = _maxBytes - (int)Math.Min((long)_maxBytes, this.Length);
+        if (remain <= 0) { Truncated = true; return; }
+        int take = Math.Min(count, remain);
+        if (take < count) Truncated = true;
+        base.Write(buffer, offset, take);
+    }
+    public override void WriteByte(byte value) {
+        if (this.Length >= _maxBytes) { Truncated = true; return; }
+        base.WriteByte(value);
+    }
+    public override System.Threading.Tasks.Task WriteAsync(byte[] buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) {
+        Write(buffer, offset, count);
+        return System.Threading.Tasks.Task.CompletedTask;
+    }
+    public override System.Threading.Tasks.ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default) {
+        if (buffer.Length > 0) {
+            int remain = _maxBytes - (int)Math.Min((long)_maxBytes, this.Length);
+            if (remain <= 0) { Truncated = true; }
+            else {
+                int take = Math.Min(buffer.Length, remain);
+                if (take < buffer.Length) Truncated = true;
+                base.Write(buffer.Slice(0, take).Span);
+            }
+        }
+        return default;
+    }
+}
 
 public sealed class MlvAgyParseResult {
     public bool TimedOut;
@@ -3435,7 +3471,9 @@ $p.RedirectStandardInput=$true; $p.RedirectStandardOutput=$true; $p.RedirectStan
 $p.StandardOutputEncoding=[Text.UTF8Encoding]::new($false); $p.StandardErrorEncoding=[Text.UTF8Encoding]::new($false)
 $child=[Diagnostics.Process]::Start($p);
 $ob=[IO.MemoryStream]::new(); $eb=[IO.MemoryStream]::new(); $os=$child.StandardOutput.BaseStream; $es=$child.StandardError.BaseStream
-$ot=$os.CopyToAsync($ob); $et=$es.CopyToAsync($eb)
+$capMax=16777216
+$ot=[Threading.Tasks.Task]::Run([Action]{ $b=[byte[]]::new(65536); try{ while(($n=$os.Read($b,0,$b.Length)) -gt 0){ if($ob.Length -lt $capMax){ $ob.Write($b,0,[Math]::Min($n,$capMax-[int]$ob.Length)) } } }catch{} })
+$et=[Threading.Tasks.Task]::Run([Action]{ $b=[byte[]]::new(65536); try{ while(($n=$es.Read($b,0,$b.Length)) -gt 0){ if($eb.Length -lt $capMax){ $eb.Write($b,0,[Math]::Min($n,$capMax-[int]$eb.Length)) } } }catch{} })
 $control=[ordered]@{schema='mlv-lane-child/v1';pid=$child.Id;createdUtc=$child.StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json -Compress
 $tmp=[string]$launch.controlPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
 [IO.File]::WriteAllText($tmp,$control,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,[string]$launch.controlPath)
@@ -3523,8 +3561,8 @@ if ($null -ne $codexImageHost) {
 # $OUTPUT_DRAIN_GRACE_MS for EOF (Complete-BoundedOutputDrain) instead of an unbounded `.Result`.
 $outStream = $proc.StandardOutput.BaseStream
 $errStream = $proc.StandardError.BaseStream
-$outBuf = [System.IO.MemoryStream]::new()
-$errBuf = [System.IO.MemoryStream]::new()
+$outBuf = [MlvBoundedMemoryStream]::new(16777216)
+$errBuf = [MlvBoundedMemoryStream]::new(16777216)
 $outTask = $outStream.CopyToAsync($outBuf)
 $errTask = $errStream.CopyToAsync($errBuf)
 
@@ -3703,6 +3741,7 @@ $drain = Complete-BoundedOutputDrain -OutTask $outTask -ErrTask $errTask -OutBuf
     -OutStream $outStream -ErrStream $errStream -GraceMs $OUTPUT_DRAIN_GRACE_MS -DeadlineQpc $drainDeadlineQpc -UseDeadline:($cfg.engine -eq 'agy')
 $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
+$stdoutTruncated = [bool]$drain.stdoutTruncated
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
     $timedOut = $true
     $exitCode = -1
@@ -3763,7 +3802,7 @@ if ($cfg.engine -eq 'codex') {
 }
 $agyParsed = $null
 $agyRefusalAnswer = ''
-if ($cfg.engine -eq 'agy' -and -not $timedOut) {
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
     $remParseMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $deadlineQpc)))
     if ($remParseMs -le 0) {
         $timedOut = $true; $exitCode = -1
@@ -3890,7 +3929,7 @@ if ($cfg.engine -eq 'claude') {
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = ((Get-LaneBlankTrimmed -Text $agyResponse).Length -eq 0)
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
-    $agyCleanSuccess = (-not $timedOut -and $exitCode -eq 0 -and
+    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
                         -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
@@ -3904,7 +3943,8 @@ if ($cfg.engine -eq 'claude') {
         $ResolvedModel = 'unknown'
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure -and -not $timedOut) {
-            if ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
+            if ($stdoutTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
+            elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
             elseif ($null -eq $providerRefusal) {
                 if (-not $agyOrderValid) { $failure = 'agy-event-order' }
                 elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
