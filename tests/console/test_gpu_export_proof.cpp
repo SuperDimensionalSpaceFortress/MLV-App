@@ -1826,6 +1826,60 @@ TEST(GpuExportProof, R10ARevocationBeforeAMapChangeShowsInTheCachedGate)
     ASSERT_FALSE(m.gpuExportAllowed());
 }
 
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r11 (adversary d79713ec A7): clip A's failing receipt cannot remove the passing proof
+ * (it is held open without delete sharing), the maps then change and the run ends as a cancellation. The revocation's
+ * other writes are then lost too (marker and settings cleared), the file is let go, and a GPU job asks the gate: the old
+ * passing proof on disk must not unlock it, because the proof the receipt revoked is still there. */
+TEST(GpuExportProof, R11AReceiptRevocationThatLeftTheProofOnDiskKeepsTheGateLocked)
+{
+#ifdef Q_OS_WIN
+    ScopedSettings settings;
+    ScopedEnvVar sleeper("MLVAPP_TEST_BATCH_SLEEPER", QByteArrayLiteral("proof_ok"));
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+    BatchManager m(store.path());
+    m.setGpuIdentityForTest(identity());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 2, &error, false));
+    m.setDispatchHold([]() { return false; });
+    std::atomic<unsigned long long> generation{ 7 };
+    m.setMapStateGeneration([&]() { return generation.load(); });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.gpuExportAllowed());
+
+    ScopedEnvVar zeroGpu("MLVAPP_TEST_PROOF_ZERO_GPU", QByteArrayLiteral("1"));
+    std::unique_ptr<QFile> held(new QFile(m.gpuProofPath()));
+    ASSERT_TRUE(held->open(QIODevice::ReadOnly));   /* Qt opens without FILE_SHARE_DELETE: the proof cannot be removed */
+    bool injected = false;
+    QMetaObject::Connection firstReceipt = QObject::connect(&m.pool(), &BatchWorkerPool::jobEvent,
+        [&](const QString &id, const QJsonObject &ev) {
+            if( injected || id != QLatin1String(BatchManager::kProofGpuId) || ev.value(QStringLiteral("event")).toString() != QStringLiteral("gpu") )
+                return;
+            injected = true;
+            ++generation;   /* the maps change after clip A's failing receipt */
+            QJsonObject b = ev;
+            b.insert(QStringLiteral("clip"), QStringLiteral("B"));
+            emit m.pool().jobEvent(QString::fromLatin1(BatchManager::kProofGpuId), b);
+        });
+    ASSERT_TRUE(m.verifyGpuExport(QStringLiteral("j1"), &error));
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    QObject::disconnect(firstReceipt);
+    const bool proofStayed = QFileInfo::exists(m.gpuProofPath());
+    held.reset();
+    gpu_export_proof::clearRevocationMarker(m.gpuProofPath());   /* the revocation's marker and settings writes are lost */
+    const bool allowed = m.gpuExportAllowed();
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(proofStayed);
+    ASSERT_FALSE(allowed);
+    ASSERT_FALSE(m.cachedGpuGateSnapshot().allowed);
+#endif
+}
+
 /* r10 (adversary c2d337df A4): the maps change after the CPU launch's look (verifyProofHeld) and the CPU child cannot
  * start (its job document is gone): the start failure is a cancellation, the previous proof is neither removed nor
  * revoked. Control: the same start failure under unchanged maps revokes it. */
