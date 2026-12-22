@@ -1540,7 +1540,8 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
         text.replace(at, line.size(), blank);
         code.replace(at, line.size(), blank);
     }
-    static const QRegularExpression splice(QStringLiteral("\\\\\\s*\\n"));
+    // (adversary e96d5151:A1) or its trigraph, live under the -std=c99 llrawproc.c is built with: refused wherever it stands.
+    static const QRegularExpression splice(QStringLiteral("\\\\\\s*\\n|[?]{2}/"));
     if (splice.match(text).hasMatch()) problems << QStringLiteral("a line splice in the loader");
     static const QRegularExpression lookupName(QStringLiteral(
         "\\b(?:LLRAWPROC_GPU_LOOKUP|LLRAWPROC_GPU_RESOLVE_TYPED|llrawproc_gpu_export_lookup|llrawproc_gpu_export_resolve)\\b(\\s*\\()?"));
@@ -1748,6 +1749,10 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         {"spliced macro name", with(lastCallback, lastCallback + QStringLiteral("        (void)LLRAWPROC_GPU_\\\nLOOKUP(\"igpu_recon_describe\");\n")), spliced},
         {"splice with trailing blanks", with(lastCallback, lastCallback + QStringLiteral("        (void)GetProc\\ \t\nAddress(g->dll, \"igpu_recon_describe\");\n")), spliced},
         {"splice in the resolver", with(resolverLookup, resolverLookup + QStringLiteral("    if(!proc) proc = GetProc\\\nAddress(dll, name);\n")), spliced},
+        // (adversary e96d5151:A1) the trigraph of a backslash splices too, in a C99 build; "?\?" keeps it out of this file
+        {"trigraph-spliced GetProcAddress", with(lastCallback, lastCallback + QStringLiteral("        (void)GetProc?\?/\nAddress(g->dll, \"igpu_recon_describe\");\n")), spliced},
+        {"trigraph-spliced macro name", with(lastCallback, lastCallback + QStringLiteral("        (void)LLRAWPROC_GPU_?\?/\nLOOKUP(\"igpu_recon_describe\");\n")), spliced},
+        {"trigraph splice in the resolver", with(resolverLookup, resolverLookup + QStringLiteral("    if(!proc) proc = GetProc?\?/\nAddress(dll, name);\n")), spliced},
         // shape 3 and its siblings: after the refused-lookup gate, before the macro's #undef
         {"late lookup", with(typedUndef, QStringLiteral("    LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n") + typedUndef), afterGate},
         {"late spaced lookup", with(typedUndef, QStringLiteral("    LLRAWPROC_GPU_RESOLVE_TYPED (describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n") + typedUndef), afterGate},
