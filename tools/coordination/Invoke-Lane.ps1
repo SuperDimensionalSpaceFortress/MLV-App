@@ -1008,8 +1008,25 @@ public static class MlvAgyParser {
                 case 'u':
                     if (i + 4 < raw.Length) {
                         int code = Convert.ToInt32(raw.Substring(i + 1, 4), 16);
-                        unescaped.Append((char)code);
                         i += 4;
+                        if (code >= 0xD800 && code <= 0xDBFF) {
+                            if (i + 6 >= raw.Length || raw[i + 1] != '\\' || raw[i + 2] != 'u') {
+                                throw new FormatException("unpaired high UTF-16 surrogate in JSON escape");
+                            }
+                            int low = Convert.ToInt32(raw.Substring(i + 3, 4), 16);
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw new FormatException("invalid low UTF-16 surrogate in JSON escape");
+                            }
+                            unescaped.Append((char)code);
+                            unescaped.Append((char)low);
+                            i += 6;
+                        } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                            throw new FormatException("unpaired low UTF-16 surrogate in JSON escape");
+                        } else {
+                            unescaped.Append((char)code);
+                        }
+                    } else {
+                        throw new FormatException("truncated unicode JSON escape");
                     }
                     break;
                 default: unescaped.Append(esc); break;
@@ -1273,7 +1290,9 @@ public static class MlvAgyParser {
                             lineMalformed = true; break;
                         }
                         bool keyTo;
-                        string key = DecodeUtf8SliceBounded(utf8, kStart, kLen, kEsc, deadlineQpc, out keyTo);
+                        string key;
+                        try { key = DecodeUtf8SliceBounded(utf8, kStart, kLen, kEsc, deadlineQpc, out keyTo); }
+                        catch (FormatException) { lineMalformed = true; break; }
                         if (keyTo) { res.TimedOut = true; return res; }
                         if (!top.Keys.Add(key)) lineDup = true;
                         top.ActiveKey = key;
@@ -1353,7 +1372,9 @@ public static class MlvAgyParser {
                                      string.Equals(p2, "response", StringComparison.Ordinal)));
                     if (needStr) {
                         bool strTo;
-                        string val = DecodeUtf8SliceBounded(utf8, sStart, sLen, sEsc, deadlineQpc, out strTo);
+                        string val;
+                        try { val = DecodeUtf8SliceBounded(utf8, sStart, sLen, sEsc, deadlineQpc, out strTo); }
+                        catch (FormatException) { lineMalformed = true; break; }
                         if (strTo) { res.TimedOut = true; return res; }
                         if (depth == 1 && string.Equals(p1, "event", StringComparison.Ordinal)) lineEvent = val;
                         else if (depth == 2 && string.Equals(p1, "init", StringComparison.Ordinal) && string.Equals(p2, "model", StringComparison.Ordinal)) lineInitModel = val;
@@ -4384,7 +4405,10 @@ catch {
     # r3: the lane's own deadline is read ONCE, here, before any cleanup spends time, and applies to
     # every exception type the child-wait phase can raise (a host that exits at the deadline raises a
     # RuntimeException, not a TimeoutException).
-    $noChildDeadlineExpired = ($cfg.engine -eq 'claude' -and $awaitingChild -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec)
+    $noChildDeadlineExpired = (
+        ($cfg.engine -eq 'claude' -and $awaitingChild -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec) -or
+        ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0)
+    )
     if ($_.Exception -is [TimeoutException]) {
         $timedOut = $true
         $exitCode = -1
@@ -4399,6 +4423,11 @@ catch {
             # A budget that ran out is a timeout whatever carried the host exit; keep the pre-card failure text.
             $timedOut = $true
             $exitCode = -1
+            if ($cfg.engine -eq 'agy') {
+                $providerRefusal = $null
+                $ResolvedModel = 'unknown'
+                $agyDeadlineExpired = $true
+            }
         }
     }
     # Before assignment the inert host is outside the job. Terminate only the exact

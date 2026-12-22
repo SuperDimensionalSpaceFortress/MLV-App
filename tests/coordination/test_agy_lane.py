@@ -1204,7 +1204,10 @@ def test_r30_sol_and_fable_invariants():
     assert "captureFault = $captureFault" in src
     assert "elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }" in src
     assert "$agyDeadlineExpired = $timedOut" in src
-    assert src.index("Write-Utf8NoBom $lastPath $final") < src.index("$agyDeadlineExpired = $timedOut")
+    agy_write_idx = src.index("if ($agyCleanSuccess) {")
+    agy_stamp_idx = src.index("$agyDeadlineExpired = $timedOut")
+    agy_section = src[agy_write_idx:agy_stamp_idx + len("$agyDeadlineExpired = $timedOut")]
+    assert agy_section.index("Write-Utf8NoBom $lastPath $final") < agy_section.index("$agyDeadlineExpired = $timedOut")
     assert "if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired)" in src
     assert "if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0)" in src
 
@@ -1227,3 +1230,47 @@ def test_r31_luna_r84_a1_nul_only_response_has_no_substance(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "SUBSTANCE_OK" in proc.stdout
+
+
+def test_r33_sol_r32_unpaired_surrogates_and_deadline_catch(tmp_path):
+    """sol r32 #1/#2 + fable r32 B1/B2: reject unpaired UTF-16 surrogates in AGY JSON escapes
+    (while accepting valid pairs), classify post-deadline AGY write exceptions as timeout/124
+    with ResolvedModel=unknown, and exercise verdict-demanding AGY refusal."""
+    src = Path(INVOKE_LANE).read_text(encoding="utf-8")
+    # 1. Verify no-child/write catch covers AGY deadline expiry cleanly.
+    assert "($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0)" in src
+    assert "unpaired high UTF-16 surrogate in JSON escape" in src
+    assert "unpaired low UTF-16 surrogate in JSON escape" in src
+    # 2. Run MlvAgyParser directly against unpaired high, unpaired low, and valid surrogate pair.
+    cls_idx = src.index("public sealed class MlvAgyParseResult")
+    cs_start = src.rindex("@'\n", 0, cls_idx) + 3
+    cs_end = src.index("\n'@\n", cls_idx)
+    cs_code = src[cs_start:cs_end]
+    probe_ps = tmp_path / "surrogate_probe.ps1"
+    probe_ps.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$src = @'\n" + cs_code + "\n'@\n"
+        "Add-Type -TypeDefinition $src\n"
+        "$dl = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](30 * [System.Diagnostics.Stopwatch]::Frequency)\n"
+        "function Test-Json([string]$j) { $b = [System.Text.UTF8Encoding]::new($false).GetBytes($j); return [MlvAgyParser]::ParseStdoutBytesBounded($b, $dl) }\n"
+        "$hi = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uD800\"\"}}\"\n"
+        "$lo = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uDC00\"\"}}\"\n"
+        "$ok = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uD83D\\uDE00\"\"}}\"\n"
+        "\"HI_MAL=$($hi.MalformedJson) LO_MAL=$($lo.MalformedJson) OK_MAL=$($ok.MalformedJson) OK_LEN=$($ok.Response.Length)\"\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe_ps)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "HI_MAL=True LO_MAL=True OK_MAL=False OK_LEN=2" in proc.stdout, proc.stdout + proc.stderr
+    # 3. Verify verdict-demanding AGY result without verdict fails closed via Get-LaneWorkEvidence.
+    refusal_ps1 = Path(INVOKE_LANE).parent / "lane-provider-refusal.ps1"
+    v_probe = (
+        f". '{refusal_ps1}'; "
+        "$ev1 = Get-LaneWorkEvidence -Engine 'agy' -Answer 'OK' -ExitCode 0 -PromptChars 40 -RequireVerdict; "
+        "$ev2 = Get-LaneWorkEvidence -Engine 'agy' -Answer '{\"verdict\":false}' -ExitCode 0 -PromptChars 40 -RequireVerdict; "
+        "$ev3 = Get-LaneWorkEvidence -Engine 'agy' -Answer '{\"verdict\":\"APPROVE\"}' -ExitCode 0 -PromptChars 40 -RequireVerdict; "
+        "\"OK=$($ev1.workCompleted) FALSE=$($ev2.workCompleted) GOOD=$($ev3.workCompleted)\""
+    )
+    proc2 = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", v_probe], capture_output=True, text=True, timeout=30)
+    assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+    assert "OK=False FALSE=False GOOD=True" in proc2.stdout, proc2.stdout + proc2.stderr
