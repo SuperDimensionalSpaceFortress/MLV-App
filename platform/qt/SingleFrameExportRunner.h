@@ -147,6 +147,13 @@ private:
                 return false;
             }
             if (!thread) {
+                QThread *created = QThread::create([this]() { runLoop(); });
+                created->start();
+                if (!created->isRunning()) {
+                    delete created;
+                    return false;
+                }
+                thread = created;
                 if (QCoreApplication *app = QCoreApplication::instance()) {
                     if (!postRoutineRegistered) {
                         qAddPostRoutine(&SharedWorker::onPostRoutine);
@@ -158,8 +165,6 @@ private:
                         });
                     }
                 }
-                thread = QThread::create([this]() { runLoop(); });
-                thread->start();
             }
             queue.push_back(std::move(task));
             cv.notify_one();
@@ -197,11 +202,16 @@ private:
                 std::lock_guard<std::mutex> lock(mutex);
                 if (permanent) {
                     destroyed = true;
+                    if (postRoutineRegistered) {
+                        unregisterPostRoutine = true;
+                        postRoutineRegistered = false;
+                    }
+                } else if (fromPostRoutine) {
+                    postRoutineRegistered = false;
                 }
-                if (postRoutineRegistered && !fromPostRoutine) {
-                    unregisterPostRoutine = true;
-                }
-                postRoutineRegistered = false;
+                // On aboutToQuit (permanent=false, fromPostRoutine=false), keep
+                // onPostRoutine registered so ~QCoreApplication() clears stopping=false
+                // before any subsequent QCoreApplication runs in the same process.
                 stopping = true;
                 connToDisconnect = quitConn;
                 quitConn = QMetaObject::Connection();

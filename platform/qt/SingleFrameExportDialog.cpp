@@ -165,7 +165,7 @@ void SingleFrameExportDialog::exportViaQt()
     const int frameNr = m_frameNr;
     const int codecIdx = ui->comboBoxCodec->currentIndex();
     setExportBusy( true );
-    m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx]() -> SingleFrameExportResult {
+    const bool started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         //Get frame from library
         const size_t rawImageBytes = (size_t)3
@@ -208,6 +208,11 @@ void SingleFrameExportDialog::exportViaQt()
         res.ok = true;
         return res;
     } );
+    if( !started )
+    {
+        setExportBusy( false );
+        QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );
+    }
 }
 
 //DNG export channel
@@ -297,7 +302,7 @@ void SingleFrameExportDialog::exportDng()
     const QString warnRawMsg = tr( "Could not clear stale RAW levels record before export." );
     const std::array<int32_t, 4> picARCopy = { picAR[0], picAR[1], picAR[2], picAR[3] };
     setExportBusy( true );
-    m_runner.start( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
+    const bool started = m_runner.start( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
                      errAllocTitle, errAllocMsg, warnBusyTitle, warnRawTitle, warnRawMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         int32_t localPicAR[4] = { picARCopy[0], picARCopy[1], picARCopy[2], picARCopy[3] };
@@ -367,4 +372,9 @@ void SingleFrameExportDialog::exportDng()
         freeDngObject( cinemaDng );
         return res;
     } );
+    if( !started )
+    {
+        setExportBusy( false );
+        QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );
+    }
 }
