@@ -812,38 +812,44 @@ function Release-VenueClaim {
 
 # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r10 (adversary-5aa8b691.json A1): the base's [IO.File]::ReadAllLines, returning also the encoding its reader decoded the file in. It is
 # the same StreamReader ReadAllLines builds (the path, Encoding.UTF8, byte-order mark detection: read-only sharing, lines broken at CRLF, CR or LF), read to its end and
-# disposed inside .NET, so the handle never outlives the native call. Compiled once per process on first use (C# 5 syntax), as DualVenueRunner.psm1's PNG CRC type is.
-$script:GateLogReaderTypeName = 'VenueGateLogReaderR10'
-$script:GateLogReaderSource = @'
-public static class VenueGateLogReaderR10 {
-    public static string[] ReadAllLines(string path, out System.Text.Encoding encoding) {
-        System.Collections.Generic.List<string> lines = new System.Collections.Generic.List<string>();
-        using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true)) {
-            string line;
-            while ((line = sr.ReadLine()) != null) { lines.Add(line); }
-            encoding = sr.CurrentEncoding;
-        }
-        return lines.ToArray();
-    }
-}
-'@
-function Get-VenueGateLogReaderType {
-    # The one [type] VenueGateLogReaderR10, compiled on first use; throws when it cannot be had. r11 (adversary-014fc339.json A1, A2): the compile is robust to the process
-    # it runs in.
-    #   A2: it binds no ambient Add-Type default. A caller's $PSDefaultParameterValues in this module's scope (Add-Type:PassThru made this helper return the type objects
-    #   too, Add-Type:OutputAssembly wrote a DLL and loaded nothing) is shadowed by an empty one in this function's own scope, and Add-Type's output is discarded.
-    #   A1: two runspaces of one process can both miss the type and both compile it; the second Add-Type then reports TYPE_ALREADY_EXISTS although the type is loaded.
-    #   Whatever an Add-Type reports, the type is looked up again, and only a type that is still missing is a failure.
+# disposed inside .NET, so the handle never outlives the native call. In C# it is:
+#   static string[] ReadAllLines(string path, out Encoding encoding) {
+#       List<string> lines = new List<string>();
+#       using (StreamReader sr = new StreamReader(path, Encoding.UTF8, true)) { string text; while ((text = sr.ReadLine()) != null) { lines.Add(text); } encoding = sr.CurrentEncoding; }
+#       return lines.ToArray(); }
+# r13 (adversary-e098bafc.json A1): that method is built as a LINQ expression tree, statement for statement, and compiled to IL by the runtime (tens of milliseconds).
+# r10/r11 compiled it from C# source with Add-Type: a cold Roslyn compile (0.5-3 s) on the chain's -PreferQuietWindows startup path, before its deadline guard, that the
+# base never had, so a chain started a few seconds before -DeadlineUtc marked the leg NOT_RUN DEADLINE where the base ran it. No type is registered either, so there is no
+# process-wide name for two runspaces to race on and no Add-Type default to bind (r11's adversary-014fc339.json A1/A2). Each module instance builds its delegate once.
+$script:GateLogReader = $null
+function Get-VenueGateLogReader {
+    # The reader delegate (string path, out Encoding encoding) -> string[]: built on first use, then reused; throws when it cannot be built.
+    if ($null -ne $script:GateLogReader) { return $script:GateLogReader }
     $ErrorActionPreference = 'Stop'
-    $t = $script:GateLogReaderTypeName -as [type]
-    if ($null -ne $t) { return $t }
-    $PSDefaultParameterValues = @{}
-    $failure = $null
-    try { $null = Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop } catch { $failure = $_ }
-    $t = $script:GateLogReaderTypeName -as [type]
-    if ($null -ne $t) { return $t }
-    if ($null -ne $failure) { throw $failure }
-    throw "the gate log reader type $($script:GateLogReaderTypeName) did not load"
+    $X = [System.Linq.Expressions.Expression]
+    $List = [System.Collections.Generic.List[string]]
+    # Expression.New is reached by reflection: PowerShell reads $X::New(...) as a constructor of Expression itself
+    $newOf = $X.GetMethod('New', [type[]]@([Reflection.ConstructorInfo], [System.Linq.Expressions.Expression[]]))
+    $path = $X::Parameter([string], 'path')
+    $encoding = $X::Parameter([Text.Encoding].MakeByRefType(), 'encoding')
+    $lines = $X::Variable($List, 'lines')
+    $sr = $X::Variable([IO.StreamReader], 'sr')
+    $text = $X::Variable([string], 'text')
+    $end = $X::Label('end')
+    $body = $X::Block([System.Linq.Expressions.ParameterExpression[]]@($lines, $sr, $text), [System.Linq.Expressions.Expression[]]@(
+        $X::Assign($lines, $newOf.Invoke($null, @($List.GetConstructor([type[]]@()), [System.Linq.Expressions.Expression[]]@()))),
+        $X::Assign($sr, $newOf.Invoke($null, @([IO.StreamReader].GetConstructor([type[]]@([string], [Text.Encoding], [bool])),
+            [System.Linq.Expressions.Expression[]]@($path, $X::Property($null, [Text.Encoding].GetProperty('UTF8')), $X::Constant($true))))),
+        $X::TryFinally(
+            $X::Block([System.Linq.Expressions.Expression[]]@(
+                $X::Loop($X::IfThenElse($X::NotEqual($X::Assign($text, $X::Call($sr, [IO.StreamReader].GetMethod('ReadLine', [type[]]@()))), $X::Constant($null, [string])),
+                    $X::Call($lines, $List.GetMethod('Add'), [System.Linq.Expressions.Expression[]]@($text)), $X::Break($end)), $end),
+                $X::Assign($encoding, $X::Property($sr, 'CurrentEncoding')))),
+            $X::Call($sr, [IO.TextReader].GetMethod('Dispose', [type[]]@()))),
+        $X::Call($lines, $List.GetMethod('ToArray'))))
+    $signature = $X::GetDelegateType([type[]]@([string], [Text.Encoding].MakeByRefType(), [string[]]))
+    $script:GateLogReader = $X::Lambda($signature, $body, [System.Linq.Expressions.ParameterExpression[]]@($path, $encoding)).Compile()
+    $script:GateLogReader
 }
 
 function ConvertFrom-VenueGateLog {
@@ -862,7 +868,7 @@ function ConvertFrom-VenueGateLog {
     (under SilentlyContinue the base skipped such a log and read the next one; under Stop it threw). adversary-dfb05dfa.json A1/A2/A4: every path given is read (no folding
     of spellings), the lines are held as the base held them, and no writer can rewrite the file under the read (read-only sharing, as the base). r10 (adversary-d4bb2510.json
     A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened once, inside one native call that is the base's ReadAllLines and also returns the
-    encoding its reader decoded in (VenueGateLogReaderR10). That call closes its handle inside .NET, as ReadAllLines did, so no PowerShell statement here runs while the
+    encoding its reader decoded in (Get-VenueGateLogReader). That call closes its handle inside .NET, as ReadAllLines did, so no PowerShell statement here runs while the
     log is write-denied, and a failed read has released the file before its error is routed. The mark and the lines come from the same reader, and no byte-array bound is
     added. This help names no consumer script by file name: a help line that does not
     start with '#' is code to the evidence-consumer scan (test_playback_evidence_completeness.py ConsumerExitCodeScanTests).
@@ -876,13 +882,13 @@ function ConvertFrom-VenueGateLog {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
         $lines = $null; $enc = $null
         if ($null -eq $t) {
-            # r11 (adversary-014fc339.json A1): the reader type is had once per call, at the first log there is, apart from the read: a type that cannot be had is no read
-            # failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). A reader that cannot be built reads no log, so the
-            # call ends with a terminating error whatever the error preference.
-            try { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }
+            # r11 (adversary-014fc339.json A1): the reader is had once per call, at the first log there is, apart from the read: a reader that cannot be built is no read
+            # failure of this log (on 014fc339 it was routed as one, so SilentlyContinue skipped every log silently). It reads no log at all, so the call ends with a
+            # terminating error whatever the error preference. r13 (adversary-e098bafc.json A1): it is a delegate, with no Add-Type compile on this path.
+            try { $t = Get-VenueGateLogReader } catch { $PSCmdlet.ThrowTerminatingError($_) }
         }
         # r10 (adversary-d4bb2510.json A1, adversary-cf22267c.json A1-A3, adversary-5aa8b691.json A1): the file is opened ONCE, inside one native call that IS the base's
-        # ReadAllLines (Get-VenueGateLogReaderType). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
+        # ReadAllLines (Get-VenueGateLogReader). It opens with read-only sharing and closes the handle inside .NET, on success and on failure, so no PowerShell
         # statement of this reader runs while the log is write-denied (a writer such as Wait-VenueQuiet.ps1's appender is refused only during that native read, as on
         # the base). A failed read has released its handle before its error is routed. The encoding is the one that same reader decoded the lines in, so it belongs to
         # the file the records came from. The read has no byte-array bound (5aa8b691 A1: ReadAllBytes refused a log at Array.MaxLength that the base read).
@@ -890,7 +896,7 @@ function ConvertFrom-VenueGateLog {
         # read is routed exactly as the base's: under SilentlyContinue the log is skipped and the next one read; inside a caller's try/catch it reaches that catch; under
         # Stop it throws. (r9's catch + WriteError turned it non-terminating, so a caller's catch never saw it.) A failed read leaves $lines $null (a read file gives an
         # array, empty for an empty file), so a log counts only once read to its end.
-        $lines = $t::ReadAllLines($p, [ref]$enc)
+        $lines = $t.Invoke($p, [ref]$enc)
         if ($null -eq $lines) { continue }
         if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }
         foreach ($line in $lines) {

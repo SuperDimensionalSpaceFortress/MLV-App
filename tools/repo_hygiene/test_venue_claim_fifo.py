@@ -2607,43 +2607,48 @@ $foreign = @($fl | ForEach-Object { ,@([string]$_.encoding, [string]$_.path) })
         # as the base's ReadAllLines), and the mark and the lines are decoded from those bytes in memory. The read and decode statements are exactly these, in this order.
         # adversary-5aa8b691.json A1: that one native call is the base's ReadAllLines itself (no byte-array bound such as ReadAllBytes' Array.MaxLength), built in C#
         # so it can also hand back the encoding its reader decoded in.
-        # r11 (adversary-014fc339.json A1): the reader type is had once per call, before the try and outside the read's catch; a type that cannot be had ends the call.
+        # r11 (adversary-014fc339.json A1): the reader is had once per call, before the read and apart from it; a reader that cannot be built ends the call. r13
+        # (adversary-e098bafc.json A1): it is a delegate built from an expression tree, not a type compiled with Add-Type.
         # r11 fix 1 (adversary-88a8d7e5.json A1): the read is a bare statement with no catch of the reader's own, as the base's ReadAllLines, so a failed read is routed as
         # the base's was (a caller's try/catch sees it); a failed read leaves $lines $null and the log is skipped.
-        self.assertIn("$lines = $null; $enc = $null\nif ($null -eq $t) {\ntry { $t = Get-VenueGateLogReaderType } catch { $PSCmdlet.ThrowTerminatingError($_) }\n}\n"
-                      "$lines = $t::ReadAllLines($p, [ref]$enc)\nif ($null -eq $lines) { continue }\n", code)
+        self.assertIn("$lines = $null; $enc = $null\nif ($null -eq $t) {\ntry { $t = Get-VenueGateLogReader } catch { $PSCmdlet.ThrowTerminatingError($_) }\n}\n"
+                      "$lines = $t.Invoke($p, [ref]$enc)\nif ($null -eq $lines) { continue }\n", code)
         self.assertNotIn("WriteError", code)
-        self.assertEqual(code.count("try {"), 1, "r11: the reader's only try is the type lookup's")
-        at = mod.index("$script:GateLogReaderSource = @'")
-        src = re.sub(r"\s+", " ", mod[at:mod.index("\n'@\n", at)])
-        for piece in ("public static string[] ReadAllLines(string path, out System.Text.Encoding encoding)",
-                      "using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true))",
-                      "while ((line = sr.ReadLine()) != null) { lines.Add(line); } encoding = sr.CurrentEncoding; }", "return lines.ToArray();"):
-            self.assertIn(piece, src)
-        # r11 (adversary-014fc339.json A5): the C# source is pinned whole, so a second native open (a File.OpenRead, a FileStream) added anywhere in it is caught
-        self.assertEqual(src, "$script:GateLogReaderSource = @' public static class VenueGateLogReaderR10 { "
-                              "public static string[] ReadAllLines(string path, out System.Text.Encoding encoding) { "
-                              "System.Collections.Generic.List<string> lines = new System.Collections.Generic.List<string>(); "
-                              "using (System.IO.StreamReader sr = new System.IO.StreamReader(path, System.Text.Encoding.UTF8, true)) { "
-                              "string line; while ((line = sr.ReadLine()) != null) { lines.Add(line); } encoding = sr.CurrentEncoding; } "
-                              "return lines.ToArray(); } }")
-        # r11 (adversary-014fc339.json A1, A2): the type helper, code lines exactly (comments aside): no ambient Add-Type default, the type looked up again after any
-        # Add-Type, and only a type still missing is a failure
-        helper = mod[mod.index("function Get-VenueGateLogReaderType {"):]
+        self.assertEqual(code.count("try {"), 1, "r11: the reader's only try is the reader lookup's")
+        # r11 (adversary-014fc339.json A5), r13 (adversary-e098bafc.json A1): the helper that builds the reader is pinned whole (code lines exactly, comments aside), so a
+        # second native open (a File.OpenRead, a FileStream) or a compile (Add-Type) added anywhere in it is caught
+        helper = mod[mod.index("function Get-VenueGateLogReader {"):]
         helper = [l.strip() for l in helper[:helper.index("\n}\n") + 2].splitlines() if l.strip() and not l.lstrip().startswith("#")]
         self.assertEqual(helper, [
-            "function Get-VenueGateLogReaderType {",
+            "function Get-VenueGateLogReader {",
+            "if ($null -ne $script:GateLogReader) { return $script:GateLogReader }",
             "$ErrorActionPreference = 'Stop'",
-            "$t = $script:GateLogReaderTypeName -as [type]",
-            "if ($null -ne $t) { return $t }",
-            "$PSDefaultParameterValues = @{}",
-            "$failure = $null",
-            "try { $null = Add-Type -TypeDefinition $script:GateLogReaderSource -Language CSharp -ErrorAction Stop } catch { $failure = $_ }",
-            "$t = $script:GateLogReaderTypeName -as [type]",
-            "if ($null -ne $t) { return $t }",
-            "if ($null -ne $failure) { throw $failure }",
-            "throw \"the gate log reader type $($script:GateLogReaderTypeName) did not load\"",
+            "$X = [System.Linq.Expressions.Expression]",
+            "$List = [System.Collections.Generic.List[string]]",
+            "$newOf = $X.GetMethod('New', [type[]]@([Reflection.ConstructorInfo], [System.Linq.Expressions.Expression[]]))",
+            "$path = $X::Parameter([string], 'path')",
+            "$encoding = $X::Parameter([Text.Encoding].MakeByRefType(), 'encoding')",
+            "$lines = $X::Variable($List, 'lines')",
+            "$sr = $X::Variable([IO.StreamReader], 'sr')",
+            "$text = $X::Variable([string], 'text')",
+            "$end = $X::Label('end')",
+            "$body = $X::Block([System.Linq.Expressions.ParameterExpression[]]@($lines, $sr, $text), [System.Linq.Expressions.Expression[]]@(",
+            "$X::Assign($lines, $newOf.Invoke($null, @($List.GetConstructor([type[]]@()), [System.Linq.Expressions.Expression[]]@()))),",
+            "$X::Assign($sr, $newOf.Invoke($null, @([IO.StreamReader].GetConstructor([type[]]@([string], [Text.Encoding], [bool])),",
+            "[System.Linq.Expressions.Expression[]]@($path, $X::Property($null, [Text.Encoding].GetProperty('UTF8')), $X::Constant($true))))),",
+            "$X::TryFinally(",
+            "$X::Block([System.Linq.Expressions.Expression[]]@(",
+            "$X::Loop($X::IfThenElse($X::NotEqual($X::Assign($text, $X::Call($sr, [IO.StreamReader].GetMethod('ReadLine', [type[]]@()))), $X::Constant($null, [string])),",
+            "$X::Call($lines, $List.GetMethod('Add'), [System.Linq.Expressions.Expression[]]@($text)), $X::Break($end)), $end),",
+            "$X::Assign($encoding, $X::Property($sr, 'CurrentEncoding')))),",
+            "$X::Call($sr, [IO.TextReader].GetMethod('Dispose', [type[]]@()))),",
+            "$X::Call($lines, $List.GetMethod('ToArray'))))",
+            "$signature = $X::GetDelegateType([type[]]@([string], [Text.Encoding].MakeByRefType(), [string[]]))",
+            "$script:GateLogReader = $X::Lambda($signature, $body, [System.Linq.Expressions.ParameterExpression[]]@($path, $encoding)).Compile()",
+            "$script:GateLogReader",
             "}"])
+        # the r10 handle test breaks on the first write of the reader's $line: the helper must not write a variable of that name first
+        self.assertNotRegex("\n".join(helper), r"(?i)\$line\b")
         # a log read part way counts for nothing
         self.assertLess(code.index("if ($null -eq $lines) { continue }"), code.index("$m = $rx.Match($line)"))
         self.assertIn("if ($null -ne $ForeignEncodingLog -and $enc.CodePage -ne 65001) { $ForeignEncodingLog.Add([pscustomobject]@{ path = $p; encoding = $enc.WebName }) }", code)
@@ -2794,17 +2799,16 @@ $out | ConvertTo-Json -Compress -Depth 4
                 self.assertIn((g["ids"], g["foreign"]), [([v1], []), ([v2], ["utf-16"])], f"{mode}: the encoding listed is not the one of the file the records came from: {g}")
         self.assertGreater(got["rot-every"]["rotations"], 0, got["rot-every"])
 
-    # r11 (adversary-014fc339.json A1, A2): the reader's one-time type compile is robust to the process it runs in. Each case is a cold pwsh process (a compiled type is
-    # process-wide) reading one valid UTF-8 log whose one PROBE record must come back.
-    #   race-stop / race-silent (A1): another runspace registers VenueGateLogReaderR10 between the reader's type lookup and its Add-Type. A command breakpoint on Add-Type
-    #     does it deterministically: its action compiles the same class (plus a comment, so the compile cache misses, as it does for two cold runspaces at once), and the
-    #     reader's own Add-Type then reports TYPE_ALREADY_EXISTS. RED on 014fc339: the read's catch routed that as a log read failure (Stop threw, SilentlyContinue skipped
-    #     the sole valid log).
+    # r11 (adversary-014fc339.json A1, A2): the reader's one-time build is robust to the process it runs in. Each case is a cold pwsh process reading one valid UTF-8 log
+    # whose one PROBE record must come back. r13 (adversary-e098bafc.json A1): the reader registers no type and calls no Add-Type, so in every case the Add-Type calls,
+    # counted by a command breakpoint, are zero.
+    #   taken-stop / taken-silent (A1): the process already holds another type named VenueGateLogReaderR10, r10/r11's name for the reader's type, with no ReadAllLines.
+    #     (r11's race cases registered it inside the reader's own Add-Type call; there is none now.)
     #   passthru-module / outputassembly-module (A2): a $PSDefaultParameterValues for Add-Type in the module's scope. RED on 014fc339: PassThru made the type helper return
     #     the type objects too and OutputAssembly wrote a DLL without loading the type, so the read failed (and the DLL was left on disk). The -global cases are controls
     #     (a module function does not see the global Add-Type defaults; they pass on 014fc339 too).
-    #   compile-fails-stop / compile-fails-silent: a reader type that cannot be built ends the call under either preference. RED on 014fc339: SilentlyContinue skipped the
-    #     log and reported zero probes, silently.
+    #   build-fails-stop / build-fails-silent: a reader that cannot be built ends the call under either preference. RED on 014fc339: SilentlyContinue skipped the log and
+    #     reported zero probes, silently.
     TYPE_INIT_PS = r"""
 param([string]$Module, [string]$Dir, [string]$Case)
 $ErrorActionPreference = 'Stop'
@@ -2813,43 +2817,35 @@ $dll = Join-Path $Dir 'reader.dll'
 [IO.File]::WriteAllText($log, 'PROBE venue-quiet-probe-20261201T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET' + "`r`n", [Text.UTF8Encoding]::new($false))
 Import-Module $Module -Force -DisableNameChecking
 $mod = Get-Module VenueChain
-$out = [ordered]@{ case = $Case; preloaded = [bool]('VenueGateLogReaderR10' -as [type]) }
+if ($Case -like 'taken-*') { Add-Type -TypeDefinition 'public static class VenueGateLogReaderR10 { }' }
+$out = [ordered]@{ case = $Case; taken = [bool]('VenueGateLogReaderR10' -as [type]) }
 $ea = 'Stop'
-$bp = $null
-$global:r11Race = @{ src = (& $mod { $script:GateLogReaderSource }) + "`n// another runspace's compile of the same class"; done = $false; err = '' }
+$global:r13AddType = 0
 switch ($Case) {
-    'race-stop' { }
-    'race-silent' { $ea = 'SilentlyContinue' }
+    'taken-stop' { }
+    'taken-silent' { $ea = 'SilentlyContinue' }
     'passthru-global' { $global:PSDefaultParameterValues['Add-Type:PassThru'] = $true }
     'passthru-module' { & $mod { $script:PSDefaultParameterValues = @{ 'Add-Type:PassThru' = $true } } }
     'outputassembly-global' { $global:PSDefaultParameterValues['Add-Type:OutputAssembly'] = $dll }
     'outputassembly-module' { & $mod { param($d) $script:PSDefaultParameterValues = @{ 'Add-Type:PassThru' = $false; 'Add-Type:OutputAssembly' = $d } } $dll }
-    'compile-fails-stop' { & $mod { $script:GateLogReaderSource = 'public static class VenueGateLogReaderR10 { this is not C# }' } }
-    'compile-fails-silent' { $ea = 'SilentlyContinue'; & $mod { $script:GateLogReaderSource = 'public static class VenueGateLogReaderR10 { this is not C# }' } }
+    'build-fails-stop' { & $mod { function script:Get-VenueGateLogReader { throw 'NO_READER' } } }
+    'build-fails-silent' { $ea = 'SilentlyContinue'; & $mod { function script:Get-VenueGateLogReader { throw 'NO_READER' } } }
 }
-if ($Case -like 'race-*') {
-    $bp = Set-PSBreakpoint -Command Add-Type -Action {
-        if (-not $global:r11Race.done) {
-            $global:r11Race.done = $true
-            try { Add-Type -TypeDefinition $global:r11Race.src -Language CSharp -ErrorAction Stop } catch { $global:r11Race.err = [string]$_.FullyQualifiedErrorId }
-        }
-    }
-}
+$bp = Set-PSBreakpoint -Command Add-Type -Action { $global:r13AddType++ }
 try { $out.ids = @(ConvertFrom-VenueGateLog -Path @($log) -Venue bachelor -ErrorAction $ea | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
 catch { $out.ids = 'THREW ' + [string]$_.FullyQualifiedErrorId }
-finally { if ($null -ne $bp) { Remove-PSBreakpoint -Breakpoint $bp } }
-$out.raced = $global:r11Race.done
-$out.raceErr = $global:r11Race.err
+finally { Remove-PSBreakpoint -Breakpoint $bp }
+$out.addType = $global:r13AddType
 $out.dll = Test-Path -LiteralPath $dll
 $out | ConvertTo-Json -Compress -Depth 4
 """
 
-    def test_encoding_preserve_1_r11_the_reader_type_compile_survives_a_concurrent_registration_and_the_callers_add_type_defaults(self) -> None:
+    def test_encoding_preserve_1_r11_the_reader_build_survives_a_taken_type_name_and_the_callers_add_type_defaults(self) -> None:
         f = self.case / "r11-type-init.ps1"
         f.write_text(self.TYPE_INIT_PS, encoding="utf-8")
         probe_id = "venue-quiet-probe-20261201T010203004Z"
-        for case in ("race-stop", "race-silent", "passthru-global", "passthru-module", "outputassembly-global", "outputassembly-module",
-                     "compile-fails-stop", "compile-fails-silent"):
+        for case in ("taken-stop", "taken-silent", "passthru-global", "passthru-module", "outputassembly-global", "outputassembly-module",
+                     "build-fails-stop", "build-fails-silent"):
             with self.subTest(case=case):
                 d = self.case / f"r11-{case}"
                 d.mkdir()
@@ -2857,17 +2853,117 @@ $out | ConvertTo-Json -Compress -Depth 4
                                    capture_output=True, text=True, encoding="utf-8", timeout=300)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 got = json.loads(r.stdout.strip().splitlines()[-1])
-                self.assertFalse(got["preloaded"], got)
-                if case.startswith("race-"):
-                    # the race really happened: the other compile registered the type before the reader's own Add-Type ran
-                    self.assertTrue(got["raced"], got)
-                    self.assertEqual(got["raceErr"], "", got)
-                if case.startswith("compile-fails-"):
-                    self.assertIsInstance(got["ids"], str, f"{case}: a reader type that cannot be built did not end the call: {got}")
-                    self.assertTrue(got["ids"].startswith("THREW "), got)
+                self.assertEqual(got["taken"], case.startswith("taken-"), got)
+                self.assertEqual(got["addType"], 0, f"{case}: the reader called Add-Type: {got}")
+                if case.startswith("build-fails-"):
+                    self.assertIsInstance(got["ids"], str, f"{case}: a reader that cannot be built did not end the call: {got}")
+                    self.assertTrue(got["ids"].startswith("THREW NO_READER"), got)
                     continue
                 self.assertEqual(got["ids"], [probe_id], f"{case}: the sole valid log did not give its record: {got}")
-                self.assertFalse(got["dll"], f"{case}: the reader's compile wrote the caller's OutputAssembly: {got}")
+                self.assertFalse(got["dll"], f"{case}: the reader's build wrote the caller's OutputAssembly: {got}")
+
+    # r13 (adversary-e098bafc.json A1; TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1): building the history reader puts no Roslyn compile on the chain's startup path, so a
+    # -PreferQuietWindows chain started close to -DeadlineUtc reaches its deadline guard (Invoke-VenueChain.ps1, before the first leg: [DateTime]::UtcNow -ge $deadline)
+    # without the seconds a cold compile costs. One cold pwsh process reads the adversary's input (one UTF-8 gate log holding one PROBE line) through
+    # ConvertFrom-VenueGateLog, the rate-table read of that path, and counts the Add-Type calls made on it with a command breakpoint (each one is a Roslyn compile: 0.5-0.9 s
+    # measured in DualVenueRunner.psm1, 3 s cold in the adversary's trace). A fake clock then sweeps every timing input of that startup path against the guard, with no real
+    # sleep: the deadline margin (leaf check to -DeadlineUtc) 0..6000 ms in 25 ms steps, the compile cost 0..5000 ms in 250 ms steps, and the native read 10, 500, 750 and
+    # 3000 ms. At every point the leg must run exactly when the base's would (the base read at once, so its guard ran at margin > read). RED on e098bafc: one Add-Type, so
+    # every point with read < margin <= read + compile marked the leg NOT_RUN DEADLINE where the base ran it. The delegate's own build is not modelled: it cost
+    # 61-81 ms in five cold processes (r13), which this test does not bound.
+    STARTUP_COMPILE_PS = r"""
+param([string]$Module, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+$log = Join-Path $Dir 'gate.log'
+[IO.File]::WriteAllText($log, 'PROBE venue-quiet-probe-20261219T013000001Z bachelor samples=1/1/1 mean=1.0% state=QUIET' + "`r`n", [Text.UTF8Encoding]::new($false))
+Import-Module $Module -Force -DisableNameChecking
+$global:r13AddType = 0
+$bp = Set-PSBreakpoint -Command Add-Type -Action { $global:r13AddType++ }
+try { $ids = @(ConvertFrom-VenueGateLog -Path @($log) -Venue bachelor | ForEach-Object { $_ } | ForEach-Object { [string]$_.jobId }) }
+finally { Remove-PSBreakpoint -Breakpoint $bp }
+[ordered]@{ ids = $ids; addType = $global:r13AddType } | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r13_the_reader_adds_no_compile_before_the_chains_deadline_guard_swept_on_a_fake_clock(self) -> None:
+        d = self.case / "r13-startup"
+        d.mkdir()
+        f = self.case / "r13-startup.ps1"
+        f.write_text(self.STARTUP_COMPILE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["ids"], ["venue-quiet-probe-20261219T013000001Z"], got)
+        compiles = int(got["addType"])
+        wrong = []
+        points = 0
+        for read_ms in (10, 500, 750, 3000):
+            for compile_ms in range(0, 5001, 250):
+                for margin_ms in range(0, 6001, 25):
+                    points += 1
+                    base_runs = read_ms < margin_ms                                   # the base: leaf check, native read, guard
+                    head_runs = compiles * compile_ms + read_ms < margin_ms           # this reader: leaf check, its compiles, native read, guard
+                    if head_runs != base_runs:
+                        wrong.append((read_ms, compile_ms, margin_ms))
+        self.assertEqual(points, 4 * 21 * 241)
+        self.assertEqual(len(wrong), 0, f"{len(wrong)} of {points} points (read, compile, margin ms) where the leg is NOT_RUN DEADLINE and the base's ran: "
+                                        f"{wrong[:5]} ... ({compiles} Add-Type compile(s) on the startup path)")
+        self.assertEqual(compiles, 0)
+
+    # r13: the delegate answers as the base's [IO.File]::ReadAllLines, side by side in one process: the same lines (or none, an empty array, for an empty file), the same
+    # error record (id, exception and inner exception types) for a missing folder, a missing file, a folder and a log that fails part way, and the same skipped assignment
+    # when that failure happens under SilentlyContinue.
+    READER_VS_BASE_PS = r"""
+param([string]$Module, [string]$Dir)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$fn = & (Get-Module VenueChain) { Get-VenueGateLogReader }
+function One([string]$Path, [bool]$Base, [string]$Preference) {
+    $ErrorActionPreference = $Preference
+    $enc = $null; $got = 'UNSET'
+    if ($Preference -ceq 'SilentlyContinue') { if ($Base) { $got = [IO.File]::ReadAllLines($Path) } else { $got = $fn.Invoke($Path, [ref]$enc) } }
+    else {
+        try { if ($Base) { $got = [IO.File]::ReadAllLines($Path) } else { $got = $fn.Invoke($Path, [ref]$enc) } }
+        catch { return "THREW $($_.FullyQualifiedErrorId) $($_.Exception.GetType().Name) $($_.Exception.InnerException.GetType().Name)" }
+    }
+    if ($got -is [string]) { return $got }
+    "$($got.GetType().Name) $($got.Count) $($got -join '|')"
+}
+$locked = Join-Path $Dir 'locked.log'
+[IO.File]::WriteAllText($locked, ("GATE noise " + ('x' * 100) + "`n") * 2000)
+[IO.File]::WriteAllText((Join-Path $Dir 'empty.log'), '')
+[IO.File]::WriteAllText((Join-Path $Dir 'mixed.log'), "a`r`nb`rc`n`nd", [Text.UnicodeEncoding]::new($false, $true))
+$lk = [IO.FileStream]::new($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $lk.Lock(8192, 1000000)
+$out = [ordered]@{}
+# no try around these calls: inside one, a failed read propagates even under SilentlyContinue, the base's too
+foreach ($k in 'empty.log', 'mixed.log', 'no-dir\x.log', 'none.log', '.', 'locked.log') {
+    foreach ($pref in 'Stop', 'SilentlyContinue') {
+        $p = [IO.Path]::GetFullPath((Join-Path $Dir $k))
+        $out["$k $pref"] = @((One $p $true $pref), (One $p $false $pref))
+    }
+}
+$lk.Unlock(8192, 1000000); $lk.Dispose()
+$out | ConvertTo-Json -Compress -Depth 4
+"""
+
+    def test_encoding_preserve_1_r13_the_reader_delegate_answers_and_fails_as_the_bases_read(self) -> None:
+        d = self.case / "r13-base"
+        d.mkdir()
+        f = self.case / "r13-base.ps1"
+        f.write_text(self.READER_VS_BASE_PS, encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Dir", str(d)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(got), 12, got)
+        for k, (base, head) in got.items():
+            with self.subTest(case=k):
+                self.assertEqual(head, base)
+        self.assertEqual(got["empty.log Stop"][0], "String[] 0 ")
+        self.assertEqual(got["mixed.log Stop"][0], "String[] 5 a|b|c||d")
+        for k in ("no-dir\\x.log", "none.log", ".", "locked.log"):
+            self.assertTrue(got[f"{k} Stop"][0].startswith("THREW "), got)
+            self.assertEqual(got[f"{k} SilentlyContinue"][0], "UNSET", got)
 
     # r11 sibling sweep (adversary-014fc339.json A1, A2 siblings in this card's files): the lazy Add-Type of Invoke-VenueLeaseBatch.ps1 Get-PhysicalPath. Its body also
     # runs in the claim-guard worker's runspace ($script:GuardWorkerFunctions), and the script can be called in-process (& script), where the caller's
