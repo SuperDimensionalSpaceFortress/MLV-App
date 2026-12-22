@@ -1689,6 +1689,8 @@ function Invoke-VenueArtifactHashChild {
         $pending = $(if ($null -ne $pump) { $pump.NextAsync() } else { $reader.ReadLineAsync() })
         if ($script:VenueTestPostBeginDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPostBeginDelayMs) }
         if ($script:VenueTestPreWaitDelayMs -gt 0) { [Threading.Thread]::Sleep($script:VenueTestPreWaitDelayMs) }
+        # r24 (sol r23 B2): the one cut of every drain once the end has passed, $null until a drain's read finds it passed; set once, never moved
+        $postEndCutTs = $null
         while ($null -eq $v) {
             # the waiter's own observation, read BEFORE the drain: it is judged only when that drain finds no new line
             # r11 (hosted heavy 3/23, run 47540902733): a counter tick, so it is named like $launchTs/$endTs/$seenTs; a bare $now here shared its name with this file's
@@ -1708,13 +1710,27 @@ function Invoke-VenueArtifactHashChild {
             # as the drain takes. Between records the counter is read: once it is past this drain's cut, no further record is taken and the drain is judged as one that
             # found nothing, by that read (below): the end (or an interval that expired before it), and termination starts. The cut is ONE grant ($script:VenueWaitGrantMs,
             # the overshoot every wait of this waiter is allowed) past the later of the end and this drain's start, so a waiter that resumes past the end still reads the few
-            # lines already delivered (a HALT naming an earlier stall, r9 pass 20 A2's priority row), and the first record is always taken: the decision comes at most one
-            # grant and one record after max(end, the drain's start), whatever the backlog.
+            # lines already delivered (a HALT naming an earlier stall, r9 pass 20 A2's priority row).
+            # r24 (sol r23 B2): that grant is opened ONCE. r21 computed it at every drain's start, and a drain that took one record and then found the next one pending
+            # skipped the expiry below and got a new grant, so records completing one drain at a time held the decision for as long as they came. Now the first read that
+            # finds the end passed (a drain's start, or a read between its records) fixes the cut ($postEndCutTs), and every later drain is held to it before EACH record,
+            # its first included. Only the drain that opens the grant takes its first record unasked. The decision comes at most one grant and one record after that read,
+            # and a running waiter makes that read at most one record after the end, however the records arrive.
             $drainCutAt = [Diagnostics.Stopwatch]::GetTimestamp()
-            if ($drainCutAt -lt $endTs) { $drainCutAt = $endTs }
-            $drainCutAt += [long][Math]::Ceiling([double]$script:VenueWaitGrantMs * $freq / 1000.0)
+            $cutFixed = ($null -ne $postEndCutTs)
+            if ($cutFixed) { $drainCutAt = $postEndCutTs }
+            else {
+                $endSeen = ($drainCutAt -ge $endTs)
+                if (-not $endSeen) { $drainCutAt = $endTs }
+                $drainCutAt += [long][Math]::Ceiling([double]$script:VenueWaitGrantMs * $freq / 1000.0)
+                if ($endSeen) { $postEndCutTs = $drainCutAt }
+            }
             while ($null -eq $v -and $pending.IsCompleted -and -not $blind) {
-                if ($moved) { $drainCutTs = [Diagnostics.Stopwatch]::GetTimestamp(); if ($drainCutTs -gt $drainCutAt) { $drainCut = $true; break } }
+                if ($moved -or $cutFixed) {
+                    $drainCutTs = [Diagnostics.Stopwatch]::GetTimestamp()
+                    if ($null -eq $postEndCutTs -and $drainCutTs -ge $endTs) { $postEndCutTs = $drainCutAt }
+                    if ($drainCutTs -gt $drainCutAt) { $drainCut = $true; break }
+                }
                 if ($pending.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { $closed = 'protocol'; $detail = 'its output could not be read'; break }
                 $line = $pending.Result
                 # r17 (sol r16 B1): the pump's [line, received tick]
