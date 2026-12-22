@@ -346,14 +346,20 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
     ASSERT_TRUE(runner.isKillTimerActive());
     // Sweep repeated cancel() calls across the 1500 ms deadline (0, 200, 600, 1100, 1450, 1499 ms)
     // and assert the remaining kill deadline never resets upward when re-cancelled.
-    const int repeatOffsetsMs[] = {0, 200, 600, 1100, 1450, 1499};
     int repeatChecks = 0;
-    for (int offsetMs : repeatOffsetsMs) {
-        if (offsetMs > 0) {
-            const qint64 waitMs = offsetMs - timer.elapsed();
-            if (waitMs > 0) {
-                pumpUntilDone(static_cast<int>(waitMs), [&]() { return finishedFired; });
-            }
+    {
+        const int beforeRem = runner.killTimerRemainingMs();
+        runner.cancel();
+        ASSERT_TRUE(runner.isKillTimerActive());
+        const int afterRem = runner.killTimerRemainingMs();
+        ASSERT_TRUE(afterRem <= beforeRem);
+        ++repeatChecks;
+    }
+    const int repeatOffsets[] = {200, 600, 1100, 1450, 1499};
+    for (int offset : repeatOffsets) {
+        const qint64 waitUntilOffset = offset - timer.elapsed();
+        if (waitUntilOffset >= 1) {
+            pumpUntilDone(static_cast<int>(waitUntilOffset), [&]() { return finishedFired; });
         }
         if (finishedFired || !runner.isKillTimerActive()) {
             break;
