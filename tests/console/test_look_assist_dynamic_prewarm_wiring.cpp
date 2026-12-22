@@ -344,7 +344,8 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     const QRegularExpressionMatch baseBlock = QRegularExpression(QStringLiteral(
         "uint64_t baseGen = 0;\\s*bool baseEnabled = false;\\s*\\{\\s*"
         "const GpuPreviewProcessingConfig baseCfg = gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\);\\s*"
-        "baseGen = computeDynamicBaseConfigDigest\\(\\s*baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration \\);\\s*"
+        "baseGen = computeDynamicBaseConfigDigest\\(\\s*baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration,\\s*"
+        "m_gradientMaskRevision \\);\\s*"
         "baseEnabled = baseCfg\\.enabled;\\s*\\}")).match(prewarm);
     ASSERT_TRUE(baseBlock.hasMatch());
     ASSERT_EQ(1, static_cast<int>(prewarm.count(QStringLiteral("gpuPreviewProcessingConfigForCurrentSettings("))));
@@ -650,7 +651,22 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(playingCode.contains(QStringLiteral("if( builtOut ) *builtOut = accepted;")));
     ASSERT_TRUE(playingCode.contains(QStringLiteral("job.epoch = m_dynamicGpuConfigCacheEpoch;")));
     ASSERT_TRUE(playingCode.contains(QStringLiteral("job.walkStamp = walkStamp;")));
-    ASSERT_TRUE(playingCode.trimmed().endsWith(QStringLiteral("return nullptr;")));
+    // A walk miss returns no entry, and the branch always returns: its last statement is an unconditional `return held;`, so a
+    // playing miss never falls through to the GUI-thread build below it.
+    ASSERT_TRUE(playingCode.contains(QRegularExpression(QStringLiteral(
+        "if\\( walkStamp != 0 \\)\\s*\\{\\s*if\\( builtOut \\) \\*builtOut = accepted;\\s*return nullptr;\\s*\\}"))));
+    {
+        const auto alwaysReturns = [](const QString & branch) {
+            return branch.contains(QRegularExpression(QStringLiteral("[;}]\\s*return held;\\s*$")));
+        };
+        ASSERT_TRUE(alwaysReturns(playingCode));
+        // Mutated copies: the return removed, made conditional, and made conditional in a block.
+        const int lastReturn = playingCode.lastIndexOf(QStringLiteral("return held;"));
+        const QString head = playingCode.left(lastReturn);
+        for (const QString & mutated : {QString(), QStringLiteral("if( held ) return held;"), QStringLiteral("if( held ) { return held; }")}) {
+            ASSERT_FALSE(alwaysReturns(head + mutated));
+        }
+    }
     ASSERT_FALSE(playingCode.contains(QStringLiteral("processingCloneForRenderOverride(")));
     ASSERT_FALSE(playingCode.contains(QStringLiteral("gpuPreviewProcessingBuildConfig(")));
     ASSERT_FALSE(playingCode.contains(QStringLiteral("processingSetExposureStops(")));
@@ -912,6 +928,30 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
                 sinkBody.contains(QRegularExpression(QStringLiteral("if \\(s_lastAppendFailed\\) bytes\\.prepend\\('\\s*'\\);"))));
     ASSERT_TRUE(sinkBody.contains(QStringLiteral("s_lastAppendFailed = !(wroteAll && flushed);")));
     ASSERT_TRUE(sinkBody.indexOf(QStringLiteral("bytes.prepend(")) < sinkBody.indexOf(QStringLiteral("const bool wroteAll")));
+}
+
+TEST(LookAssistDynamic, PrewarmBaseDigestCarriesWhatABuildClonesAndTheConfigDoesNotHash)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A1). The behaviour is in PrewarmMovedGradientMaskReachesEveryLaterBuild
+    // (completion file); this pins that MainWindow feeds it: the one place that writes the mask bumps the revision right after the
+    // write, all three digest call sites pass it, and the enabled digest mixes it, the camera matrix choice and the gamma group.
+    const QString source = readPrewarmWiringFile(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString digest = prewarmWiringBody(source, QStringLiteral("inline uint64_t computeDynamicBaseConfigDigest("),
+        QStringLiteral("void MainWindow::refreshActiveDynamicLookCurveFromReceipt("));
+    ASSERT_FALSE(digest.isEmpty());
+    const int enabledPart = digest.indexOf(QStringLiteral("uint64_t h = 14695981039346656037ULL;"));
+    ASSERT_TRUE(enabledPart > 0);
+    ASSERT_TRUE(digest.indexOf(QStringLiteral("mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );")) > enabledPart);
+    ASSERT_TRUE(digest.indexOf(QStringLiteral(
+        "mix64( dynamic_prewarm::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );")) > enabledPart);
+    ASSERT_FALSE(digest.contains(QStringLiteral("GpuPreviewLutGroupWbMatrix"))); // every entry replaces the white balance
+    ASSERT_EQ(4, static_cast<int>(source.count(QStringLiteral("computeDynamicBaseConfigDigest(")))); // the definition and three calls
+    ASSERT_EQ(3, static_cast<int>(source.count(QRegularExpression(QStringLiteral(
+        "m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration,\\s*m_gradientMaskRevision \\)")))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("processingSetGradientMask("))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "processingSetGradientMask\\( m_pProcessingObject,[^;]*;\\s*\\+\\+m_gradientMaskRevision;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("++m_gradientMaskRevision;"))));
 }
 
 TEST(LookAssistDynamic, PrewarmDrainOnlySplicesBetweenItsAdmissionAndTheUnlock)

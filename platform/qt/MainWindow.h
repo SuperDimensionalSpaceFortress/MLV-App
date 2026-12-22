@@ -2295,6 +2295,9 @@ private:
     // CPU-S1-FS-PLAY-FREEZE-940MS-1: bumped at every clear of m_dynamicGpuConfigCache and part of the prewarm pass identity, so
     // a clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
     uint64_t m_dynamicGpuConfigCacheEpoch = 0;
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A1): bumped by every setGradientMask and part of the base
+    // digest while a gradient is applied, so a moved mask re-keys the build snapshot, the queued jobs, the cache and the held entry.
+    uint64_t m_gradientMaskRevision = 0;
     dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
     // The LRU stamps of the pass in progress, reserved at its logical start: the first call that wanted to start it, a deferring
     // call included (dynamic_prewarm::WalkStampReservation; adversary r5 pass on 5494a06f, A1 and on afae30e5, A2). walkStamp != 0

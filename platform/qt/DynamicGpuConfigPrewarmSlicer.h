@@ -60,6 +60,14 @@ inline uint64_t tupleKey( const Tuple &t )
          | static_cast<uint64_t>( static_cast<uint32_t>( t.tint + 32768 ) & 0xFFFFu );
 }
 
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A1): the inputs of an entry build that the base config carries
+// without their content: the gradient mask (a pointer there; its revision here, read only while a gradient is applied) and the
+// camera matrix choice (a bool there; 0, 1 or 2 here). Distinct inputs give distinct keys (exact packing, no hash). O(1).
+inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t gradientMaskRevision, uint8_t camMatrix )
+{
+    return ( ( applyGradient ? gradientMaskRevision + 1 : 0 ) << 8 ) | camMatrix;
+}
+
 enum class Site
 {
     SampleComplete,

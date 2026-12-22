@@ -3418,3 +3418,166 @@ TEST(LookAssistDynamic, PrewarmRecordPassIdNamesARetriedDuplicate)
     ASSERT_EQ( firstFolded, droppedIdOf( writer, 0 ) );
     ASSERT_TRUE( firstRecord < firstFolded );
 }
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11: the fix round for the adversary pass on 4208d8ba. Each test below is RED there.
+
+// A1. unhashedInputsKey is new; against the 4208d8ba header the call finds only this overload, which carries what the digest carried
+// there: whether a gradient is applied, and nothing of the mask or of camera matrix 1 against 2.
+namespace dynamic_prewarm
+{
+inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t, ... )
+{
+    return applyGradient ? 1 : 0;
+}
+} // namespace dynamic_prewarm
+namespace
+{
+
+// MainWindow's playing render lookup while the base is edited: gen() stands for computeDynamicBaseConfigDigest, source for the
+// snapshot (retaken when the generation or the epoch moves), and a build's payload is the look of its snapshot.
+struct EditedBaseModel
+{
+    bool gradient = true;
+    int mask = 1;
+    uint64_t maskRevision = 0;
+    uint8_t camMatrix = 1;
+
+    std::vector<AsyncFakeEntry> cache;
+    uint64_t epoch = 1;
+    uint64_t useCounter = 0;
+    AsyncFakeQueue queue;
+    std::shared_ptr<const AsyncFakeSource> source;
+    uint64_t sourceGen = 0;
+    uint64_t sourceEpoch = 0;
+    HeldState<AsyncFakeEntry> held;
+    int builds = 0;
+
+    // What a build made now looks like: the mask shows only while a gradient is applied. Never 0.
+    int look( void ) const { return ( gradient ? 10 * mask : 0 ) + camMatrix; }
+    uint64_t gen( void ) const { return 1 + dynamic_prewarm::unhashedInputsKey( gradient, maskRevision, camMatrix ); }
+    void moveMask( int to )
+    {
+        mask = to;
+        ++maskRevision;
+    }
+    // The look the frame is drawn with; 0: the base grade.
+    int lookup( const Tuple &t )
+    {
+        const uint64_t baseGen = gen();
+        if( !cache.empty() && cache.front().baseConfigGen != baseGen )
+        {
+            cache.clear();
+            ++epoch;
+        }
+        if( held.stale( baseGen, epoch ) ) held.release();
+        queue.drain( baseGen, epoch, [this]( const dynamic_prewarm::BuildJob &job, int &&payload ) {
+            AsyncFakeEntry e;
+            e.baseConfigGen = job.baseGen;
+            e.exposure = job.tuple.exposure;
+            e.temperature = job.tuple.temperature;
+            e.tint = job.tuple.tint;
+            e.payload = payload;
+            dynamic_prewarm::installEntry( cache, 256, std::move( e ), job.walkStamp, useCounter );
+        } );
+        for( const AsyncFakeEntry &e : cache )
+        {
+            if( e.exposure != t.exposure ) continue;
+            held.hold( e, epoch );
+            return e.payload;
+        }
+        if( !source || sourceGen != baseGen || sourceEpoch != epoch )
+        {
+            auto snapshot = std::make_shared<AsyncFakeSource>();
+            snapshot->id = look();
+            source = snapshot;
+            sourceGen = baseGen;
+            sourceEpoch = epoch;
+        }
+        dynamic_prewarm::BuildJob job;
+        job.tuple = t;
+        job.baseGen = baseGen;
+        job.epoch = epoch;
+        queue.submit( job, source, true, AsyncFakeQueue::LockMode::Try );
+        const AsyncFakeEntry *h = held.serve( cache, baseGen, epoch );
+        return h ? h->payload : 0;
+    }
+    dynamic_prewarm::BuildJob inFlight;
+    AsyncFakeQueue::SourcePtr inFlightSource;
+    bool take( void ) { return queue.take( inFlight, inFlightSource ); }
+    void finish( void )
+    {
+        ++builds;
+        queue.finish( int( inFlightSource->id ), 1.0 );
+        inFlightSource.reset();
+    }
+};
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmMovedGradientMaskReachesEveryLaterBuild)
+{
+    // Playing, P's build is queued, in flight, finished or installed (and held) when the base is edited: the gradient mask moves, the
+    // camera matrix goes from 1 to 2, both, or neither. From the edit on, no lookup draws the old look: P and a tuple never asked for
+    // before get the base grade until the worker's new entry is there, then exactly what a build made now looks like. An edit that
+    // does not show (a mask moved with no gradient applied) drops nothing: P is built once.
+    int cases = 0;
+    for( int gradient = 0; gradient < 2; ++gradient )
+    {
+        for( int edit = 0; edit < 4; ++edit ) // bit 0: the mask moves, bit 1: the camera matrix changes
+        {
+            for( int stage = 0; stage < 4; ++stage )
+            {
+                for( int edits = 1; edits <= 3; ++edits )
+                {
+                    EditedBaseModel m;
+                    m.gradient = gradient != 0;
+                    const Tuple p = distinctTuple( 4 );
+                    const Tuple fresh = distinctTuple( 5 );
+                    const int before = m.look();
+                    ASSERT_EQ( 0, m.lookup( p ) );
+                    if( stage >= 1 ) ASSERT_TRUE( m.take() );
+                    if( stage >= 2 ) m.finish();
+                    if( stage == 3 ) ASSERT_EQ( before, m.lookup( p ) );
+                    for( int k = 1; k <= edits; ++k )
+                    {
+                        if( edit & 1 ) m.moveMask( 1 + k );
+                        if( edit & 2 ) m.camMatrix = static_cast<uint8_t>( m.camMatrix == 1 ? 2 : 1 );
+                    }
+                    const int now = m.look();
+                    for( const Tuple &t : { p, fresh } )
+                    {
+                        const int drawn = m.lookup( t );
+                        ASSERT_TRUE( drawn == 0 || drawn == now );
+                    }
+                    if( stage == 1 ) m.finish(); // the build that was in flight across the edit
+                    while( m.take() )
+                    {
+                        const int drawn = m.lookup( p );
+                        ASSERT_TRUE( drawn == 0 || drawn == now );
+                        m.finish();
+                    }
+                    ASSERT_EQ( now, m.lookup( p ) );
+                    ASSERT_EQ( now, m.lookup( fresh ) );
+                    if( !( edit & 2 ) && ( !( edit & 1 ) || !gradient ) ) ASSERT_EQ( 2, m.builds );
+                    ++cases;
+                }
+            }
+        }
+    }
+    ASSERT_EQ( 2 * 4 * 4 * 3, cases );
+
+    // The key is exact: every (gradient applied with revision, camera matrix) pair has its own, and a mask no gradient reads has none.
+    std::vector<uint64_t> keys;
+    for( uint64_t revision = 0; revision < 300; ++revision )
+    {
+        for( int cam = 0; cam < 3; ++cam )
+        {
+            keys.push_back( dynamic_prewarm::unhashedInputsKey( true, revision, static_cast<uint8_t>( cam ) ) );
+            ASSERT_EQ( dynamic_prewarm::unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ),
+                       dynamic_prewarm::unhashedInputsKey( false, revision, static_cast<uint8_t>( cam ) ) );
+        }
+    }
+    for( int cam = 0; cam < 3; ++cam ) keys.push_back( dynamic_prewarm::unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ) );
+    std::sort( keys.begin(), keys.end() );
+    ASSERT_TRUE( std::adjacent_find( keys.begin(), keys.end() ) == keys.end() );
+}

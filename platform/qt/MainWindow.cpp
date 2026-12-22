@@ -26497,7 +26497,8 @@ inline void quantizePlaybackDynamicOverride( int &exp, int &temp, int &tint )
 inline uint64_t computeDynamicBaseConfigDigest(
     const GpuPreviewProcessingConfig &baseCfg,
     const processingObject_t *proc,
-    uint64_t fallbackGeneration )
+    uint64_t fallbackGeneration,
+    uint64_t gradientMaskRevision )
 {
     if( !baseCfg.enabled )
     {
@@ -26522,6 +26523,11 @@ inline uint64_t computeDynamicBaseConfigDigest(
     mix64( static_cast<uint64_t>( baseCfg.applyChroma ? ( 1 + ( baseCfg.chromaBlurRadius << 1 ) ) : 0 ) );
     mix64( static_cast<uint64_t>( baseCfg.applySharpen ? 1 : 0 ) );
     mix64( static_cast<uint64_t>( baseCfg.applyMedian ? ( 1 + ( baseCfg.medianWindow << 1 ) + ( baseCfg.medianStrength << 8 ) ) : 0 ) );
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A1): what a build clones and no group above carries: the gamma
+    // table, and the gradient mask (a raw pointer in the config) and camera matrix choice (a bool there). WbMatrix stays out: it
+    // moves with the base white balance, which every entry replaces.
+    mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );
+    mix64( dynamic_prewarm::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );
     h &= ~( 1ULL << 63 );
     return h != 0 ? h : 1ULL;
 }
@@ -26632,7 +26638,7 @@ const MainWindow::DynamicGpuConfigCacheEntry *MainWindow::dynamicOverrideCacheEn
     }
     const GpuPreviewProcessingConfig &baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
     const uint64_t baseGen = computeDynamicBaseConfigDigest(
-        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+        baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration, m_gradientMaskRevision );
     if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen )
     {
         m_dynamicGpuConfigCache.clear();
@@ -26957,7 +26963,8 @@ void MainWindow::installPostedDynamicGpuConfigBuilds( void )
     if( !m_dynamicGpuConfigBuildQueue.takeInstallPost() || ui->actionPlay->isChecked() ) return;
     if( !m_fileLoaded || !m_pMlvObject || !m_pProcessingObject ) return;
     const uint64_t baseGen = computeDynamicBaseConfigDigest( gpuPreviewProcessingConfigForCurrentSettings( nullptr ),
-                                                             m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+                                                             m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration,
+                                                             m_gradientMaskRevision );
     if( !m_dynamicGpuConfigCache.empty() && m_dynamicGpuConfigCache.front().baseConfigGen != baseGen ) return;
     installDynamicGpuConfigBuilds( baseGen, nullptr );
 }
@@ -27110,7 +27117,8 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     bool baseEnabled = false;
     {
         const GpuPreviewProcessingConfig baseCfg = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
-        baseGen = computeDynamicBaseConfigDigest( baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration );
+        baseGen = computeDynamicBaseConfigDigest( baseCfg, m_pProcessingObject, m_gpuPreviewProcessingConfigCacheGeneration,
+                                                  m_gradientMaskRevision );
         baseEnabled = baseCfg.enabled;
     }
     // A base config that is not enabled (classic CPU route, or settings the GPU preview does not support) keys every cache entry
@@ -45785,6 +45793,7 @@ void MainWindow::setGradientMask(void)
                                (float)m_pGradientElement->getFinalPos().y(),
                                (float)m_pGradientElement->getStartPos().x(),
                                (float)m_pGradientElement->getStartPos().y() );
+    ++m_gradientMaskRevision;
 
     /*qDebug() << "Gradient" << (float)m_pGradientElement->getFinalPos().x() <<
             (float)m_pGradientElement->getFinalPos().y() <<
