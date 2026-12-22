@@ -905,17 +905,6 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
-function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
-    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
-    try {
-        Write-Utf8NoBom $tmp $Content
-        [System.IO.File]::Move($tmp, $Path, $true)
-    } catch {
-        try { if (Test-Path -LiteralPath $tmp) { [System.IO.File]::Delete($tmp) } } catch {}
-        throw
-    }
-}
-
 function Clear-FailedLastPath([string]$Path) {
     if ([string]::IsNullOrEmpty($Path)) { return $null }
     try {
@@ -1720,7 +1709,11 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     }
 }
 
-function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
+function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQpc = 0) {
+    # PR1145 r43 (luna r96 A1): remove shadowed duplicate above and honor optional DeadlineQpc inside Move retry loop.
+    if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+        throw [TimeoutException]::new('agy final-answer write budget exhausted before temp write')
+    }
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
@@ -1731,14 +1724,23 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
         # Retry with a short bounded backoff; the final attempt's exception still propagates unchanged.
         $retry = [Diagnostics.Stopwatch]::StartNew(); $delayMs = 10
         while ($true) {
+            if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+                throw [TimeoutException]::new('agy final-answer write budget exhausted before move')
+            }
             try { [IO.File]::Move($tmp, $Path, $true); break }
             catch [UnauthorizedAccessException], [IO.IOException] {
                 if ($retry.ElapsedMilliseconds -ge 2000) { throw }
-                Start-Sleep -Milliseconds $delayMs; $delayMs = [Math]::Min($delayMs * 2, 200)
+                $sleepMs = $delayMs
+                if ($DeadlineQpc -gt 0) {
+                    $remMs = [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))
+                    if ($remMs -le 0) { throw [TimeoutException]::new('agy final-answer write budget exhausted during retry') }
+                    $sleepMs = [int][math]::Min($delayMs, [math]::Min(2147483647.0, $remMs))
+                }
+                Start-Sleep -Milliseconds $sleepMs; $delayMs = [Math]::Min($delayMs * 2, 200)
             }
         }
     } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
     }
 }
 
@@ -4459,7 +4461,7 @@ if ($cfg.engine -eq 'claude') {
     # PR1145 r41 (sol r40 #1) + r42 (luna r95 A1): atomic write + delete/null $lastPath on throw so receipt metadata never disagrees with disk.
     if (-not $timedOut) {
         try {
-            Write-Utf8NoBomAtomic $lastPath $final
+            Write-Utf8NoBomAtomic $lastPath $final -DeadlineQpc $deadlineQpc
             $stdout = $final
         } catch {
             $lastPath = Clear-FailedLastPath $lastPath
