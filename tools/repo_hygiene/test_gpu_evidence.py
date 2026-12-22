@@ -21,6 +21,16 @@ HEX = '1' * 64
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _called_from(*names):
+    """True when any caller up the stack is one of the named functions."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_name in names:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def trial_log():
     n = 16
     pins = {'host': 'bachelor', 'source': SHA, 'frames': n, 'width': 1808, 'height': 2268,
@@ -469,7 +479,7 @@ function Get-Process {
             # This fixture is not laid out as scanner state, so the approved path's presence is fixed here;
             # the state-layout rows below exercise the real lookup.
             held_plan = dict(plan, cases=['mesh', 'preview'], preview_hold='PREVIEW_REFERENCE_ABSENT')
-            with mock.patch.object(gate, '_reference_presence', return_value='absent'):
+            with mock.patch.object(gate, '_reference_absent', return_value=True):
                 for status in ('partial', 'measured'):
                     gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status=status))
                     self.assertEqual(gate.decision(held_plan, root), ('held', 'PREVIEW_REFERENCE_ABSENT'))
@@ -601,8 +611,7 @@ function Get-Process {
             self.assertEqual(rows, sorted('held/%s/preview-reference-absent.json' % host for host in gate.HOSTS))
             for host in gate.HOSTS:
                 self.assertEqual(json.loads((state / 'held' / host / 'preview-reference-absent.json').read_text()),
-                                 dict(status='held', reason='PREVIEW_REFERENCE_ABSENT', host=host,
-                                      sources=sorted(heads[1:])))
+                                 dict(status='held', reason='PREVIEW_REFERENCE_ABSENT', host=host))
 
     def test_present_reference_plans_byte_identically(self):
         # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (c): an approved reference keeps today's plan bytes.
@@ -684,16 +693,20 @@ function Get-Process {
         gate.publish(folder / 'request.json', plan)
         return folder, plan
 
-    def test_r1_adversary_a1_hold_needs_the_approved_path_still_absent_or_a_file(self):
+    def test_r1_adversary_a1_hold_needs_the_approved_path_still_absent(self):
         """adversary ee0a6186 A1 (RED on ee0a6186): a hold marker alone suppressed REPAIR while the approved
         path was a directory throughout, and reference_sha256=[] passed as 'no pin'. The assessment now
-        re-reads the approved path: absent or a regular file (approved later) holds; anything else repairs."""
+        re-reads the approved path and holds only while it is still provably absent. adversary ad854b11 A5/A6
+        (RED on ad854b11): a regular file there (an unreadable one, or one present throughout beside a forged
+        hold) also suppressed REPAIR; any file now repairs, an approval since planning included."""
         with tempfile.TemporaryDirectory() as d:
-            for shape in ('directory', 'parent-is-file', 'empty-pin', 'absent', 'approved-later'):
+            for shape in ('directory', 'parent-is-file', 'empty-pin', 'absent', 'approved-later', 'file-throughout'):
                 with self.subTest(shape=shape):
                     state = Path(d) / shape
                     ref = state / 'approved' / 'bachelor' / 'preview-reference.json'
                     extra = dict(reference_sha256=[]) if shape == 'empty-pin' else {}
+                    if shape == 'file-throughout':
+                        gate.publish(ref, {'fixture': 'present before planning'})
                     folder, plan = self._held_request(state, 'a' * 40, **extra)
                     self._partial_preview_evidence(folder, plan)
                     if shape == 'directory':
@@ -706,11 +719,10 @@ function Get-Process {
                     with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
                         status, reason = gate.decision(plan, folder)
                         roles = [j['role'] for j in gate.work(state)]
-                    if shape in ('absent', 'approved-later'):
+                    if shape == 'absent':
                         self.assertEqual((status, reason), ('held', 'PREVIEW_REFERENCE_ABSENT'))
                         self.assertEqual(roles, [])
-                        self.assertEqual(json.loads((state / 'held/bachelor/preview-reference-absent.json').read_text())
-                                         ['sources'], ['a' * 40])
+                        self.assertTrue((state / 'held/bachelor/preview-reference-absent.json').is_file())
                     else:
                         self.assertEqual(status, 'repair')
                         # An invalid request is a bad queue record: reconcile, as for any other malformed request.
@@ -747,9 +759,11 @@ function Get-Process {
                     self.assertEqual(gate.work(state), [])
                     self.assertEqual(gate.decision(plan, folder)[0], 'repair')
 
-    def test_r1_adversary_a3_standing_row_never_under_lists_and_a_failed_write_fails_the_tick(self):
-        """adversary ee0a6186 A3 (RED on ee0a6186): a standing-row write error was swallowed (the tick reported
-        success with a row missing a held revision), and a failed assessment write dropped its revision."""
+    def test_r1_adversary_a3_standing_row_is_fixed_and_a_failed_write_fails_the_tick(self):
+        """adversary ee0a6186 A3 (RED on ee0a6186): a standing-row write error was swallowed. adversary ad854b11
+        A2/A7/A8 (RED on ad854b11): the row's census could be rewritten incomplete (a request branch glob
+        omitted) or older, and a failed replace left a per-PID temp file. The row is now fixed content,
+        created once with no temp file and never rewritten; held revisions are their held assessments."""
         with tempfile.TemporaryDirectory() as d:
             state = Path(d) / 'state'
             first, second = 'a' * 40, 'b' * 40
@@ -757,26 +771,31 @@ function Get-Process {
                 folder, plan = self._held_request(state, head)
                 self._partial_preview_evidence(folder, plan)
             row = state / 'held/bachelor/preview-reference-absent.json'
-            real = gate.publish
+            fixed = dict(status='held', reason='PREVIEW_REFERENCE_ABSENT', host='bachelor')
+            real = gate._write_xb_pinned
 
-            def refuse(name):
-                def publish(path, value, root=None):
-                    if path == name:
-                        raise PermissionError(13, 'sharing violation', str(path))
-                    return real(path, value, root=root)
-                return publish
+            def refuse(path, data, root=None):
+                if path == row:
+                    raise PermissionError(13, 'sharing violation', str(path))
+                return real(path, data, root=root)
             with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
-                with mock.patch.object(gate, 'publish', side_effect=refuse(row)):
+                with mock.patch.object(gate, '_write_xb_pinned', side_effect=refuse):
                     with self.assertRaises(PermissionError):
                         gate.work(state)
                 self.assertFalse(row.exists())
-                with mock.patch.object(gate, 'publish', side_effect=refuse(state / second / 'bachelor/1/assessment.json')):
-                    self.assertEqual(gate.work(state), [])
-                self.assertEqual(json.loads(row.read_text())['sources'], [first, second])
-                before = row.stat().st_mtime_ns
                 self.assertEqual(gate.work(state), [])
-                self.assertEqual(row.stat().st_mtime_ns, before)
-                self.assertEqual(json.loads(row.read_text())['sources'], [first, second])
+                self.assertEqual(json.loads(row.read_text()), fixed)
+                self.assertEqual(sorted(p.name for p in row.parent.iterdir()), [row.name])
+                before = (row.read_bytes(), row.stat().st_mtime_ns)
+                self.assertEqual(gate.work(state), [])
+                # A tick that sees no held request (an omitted branch) cannot shrink or rewrite the row.
+                with mock.patch.object(Path, 'glob', return_value=iter(())):
+                    self.assertEqual(gate.work(state), [])
+                self.assertEqual((row.read_bytes(), row.stat().st_mtime_ns), before)
+                self.assertEqual(sorted(p.name for p in row.parent.iterdir()), [row.name])
+                for head in (first, second):
+                    self.assertEqual(json.loads((state / head / 'bachelor/1/assessment.json').read_text()),
+                                     dict(status='held', reason='PREVIEW_REFERENCE_ABSENT'))
 
     def test_r1_adversary_a4_a_parent_that_stops_being_a_directory_is_never_absent(self):
         """adversary ee0a6186 A4 (RED on ee0a6186): on Windows a lookup beneath a regular file raises
@@ -797,7 +816,8 @@ function Get-Process {
                     def in_helper():
                         frame = sys._getframe(1)
                         while frame is not None:
-                            if frame.f_code.co_name in ('_reference_presence', '_preview_reference_absent'):
+                            if frame.f_code.co_name in ('_reference_absent', '_reference_presence',
+                                                        '_preview_reference_absent'):
                                 return True
                             frame = frame.f_back
                         return False
@@ -822,7 +842,123 @@ function Get-Process {
                         ref.parent.unlink()
                         ref.parent.mkdir()
                     with mock.patch.object(gate.os, 'lstat', side_effect=lstat):
-                        self.assertEqual(gate._reference_presence(state, ref), 'other')
+                        self.assertFalse(gate._reference_absent(state, ref))
+
+    def test_r1_adversary_ad854b11_a3_parent_swapped_for_another_directory_is_not_absent(self):
+        """adversary ad854b11 A3 (RED on ad854b11): after a plain miss at the reference, approved/bachelor was
+        replaced by a different real directory holding a directory named preview-reference.json; the re-check
+        only asked "still a directory", so the first answer read as absent and stamped a hold."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            heads = self._revisions(root, 1)
+            state = root / 'state'
+            ref = state / 'approved' / 'bachelor' / 'preview-reference.json'
+            ref.parent.mkdir(parents=True)
+            real = os.lstat
+            swapped = []
+
+            def lstat(path, *args, **kwargs):
+                if Path(path) == ref and not swapped and _called_from('_reference_absent', '_reference_presence'):
+                    swapped.append(True)
+                    ref.parent.rename(ref.parent.with_name('bachelor-old'))
+                    ref.mkdir(parents=True)
+                    raise FileNotFoundError(2, 'No such file', str(path))
+                return real(path, *args, **kwargs)
+            with mock.patch.object(gate.os, 'lstat', side_effect=lstat):
+                gate.scan(state, root, heads[0], heads[1])
+            self.assertEqual(swapped, [True])
+            self.assertNotIn('preview_hold', json.loads((state / heads[1] / 'bachelor/1/request.json').read_text()))
+
+    def test_r1_adversary_ad854b11_a1_approval_after_a_hold_does_not_stop_the_scanner(self):
+        """adversary ad854b11 A1 (RED on ad854b11): a held (unpinned) request replayed over the same range after
+        a reference was approved failed the pin comparison, so every identical replay aborted before work()
+        and the cursor never moved. Pass-1 advisory A5 is the same class for an unpinned legacy request."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            heads = self._revisions(root, 1)
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    state = root / ('state-legacy' if legacy else 'state-held')
+                    gate.scan(state, root, heads[0], heads[1])
+                    request = state / heads[1] / 'bachelor/1/request.json'
+                    if legacy:
+                        plan = json.loads(request.read_text())
+                        del plan['preview_hold']
+                        gate.publish(request, plan)
+                    before = request.read_bytes()
+                    gate.publish(state / 'approved/bachelor/preview-reference.json', {'fixture': 'approved later'})
+                    gate.scan(state, root, heads[0], heads[1])
+                    self.assertEqual(request.read_bytes(), before)
+                    self.assertFalse((request.parent / 'preview-reference.json').exists())
+                    plan = json.loads(before)
+                    self._partial_preview_evidence(request.parent, plan)
+                    with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
+                        self.assertEqual(gate.decision(plan, request.parent)[0], 'repair')
+            # A pinned request still refuses a changed approved reference, as before.
+            state = root / 'state-pinned'
+            gate.publish(state / 'approved/bachelor/preview-reference.json', {'fixture': 'first'})
+            gate.scan(state, root, heads[0], heads[1])
+            gate.publish(state / 'approved/bachelor/preview-reference.json', {'fixture': 'changed'})
+            with self.assertRaisesRegex(ValueError, 'changed approved preview reference pin'):
+                gate.scan(state, root, heads[0], heads[1])
+
+    def test_r1_adversary_ad854b11_a4_every_request_reader_refuses_an_invalid_hold(self):
+        """adversary ad854b11 A4 (RED on ad854b11): scan accepted an existing request with preview_hold=null, the
+        shared validator accepted cases=["preview", null], and the preview module observer sampled a held
+        request. The observer now refuses any request that carries preview_hold."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            heads = self._revisions(root, 1)
+            state = root / 'state'
+            gate.scan(state, root, heads[0], heads[1])
+            request = state / heads[1] / 'bachelor/1/request.json'
+            plan = json.loads(request.read_text())
+            gate.publish(request, dict(plan, preview_hold=None))
+            with self.assertRaisesRegex(ValueError, 'invalid preview hold'):
+                gate.scan(state, root, heads[0], heads[1])
+        held = dict(gate.plan_for(SHA, [self.PREVIEW_ONLY], 'bachelor'), preview_hold='PREVIEW_REFERENCE_ABSENT')
+        self.assertTrue(gate._valid_preview_hold(held))
+        for cases in (['preview', None], ['mesh', 'preview', None], ['preview', 'preview'], ['mesh']):
+            with self.subTest(cases=cases):
+                self.assertFalse(gate._valid_preview_hold(dict(held, cases=cases)))
+
+    @unittest.skipUnless(shutil.which("pwsh"), "PowerShell module sampler")
+    def test_r1_adversary_ad854b11_a4_module_observer_refuses_a_held_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('MLVApp.exe', 'igpu_recon_cuda.dll', 'igpu_amaze_debayer_cuda.dll'):
+                (root / name).write_bytes(name.encode())
+            gate.publish(root / "binding.json", {})
+            script = ROOT / "tools/factory/Write-GpuPreviewModules.ps1"
+            command = """
+$ErrorActionPreference = 'Stop'
+$request = @{host=[Environment]::MachineName.ToLowerInvariant(); cases=@('preview'); attempt=1}
+if ($env:HOLD -ne 'none') { $request['preview_hold'] = $(if ($env:HOLD -eq 'null') { $null } else { $env:HOLD }) }
+$request | ConvertTo-Json | Set-Content (Join-Path $env:CASE_ROOT 'request.json')
+function Get-Process {
+    [CmdletBinding()]param([int]$Id)
+    $loaded = @(Get-ChildItem -LiteralPath $env:CASE_ROOT -Filter '*.dll' |
+        ForEach-Object { [pscustomobject]@{ ModuleName=$_.Name; FileName=$_.FullName } })
+    $app = [pscustomobject]@{Id=$Id; HasExited=$false; Modules=$loaded
+        MainModule=@{FileName=(Join-Path $env:CASE_ROOT 'MLVApp.exe')}}
+    $app | Add-Member ScriptMethod Dispose {}
+    $app
+}
+& $env:SAMPLER -RequestDir $env:CASE_ROOT -AppProcessId 12 -Scale 4 -Mode warm
+"""
+            path = root / 'preview-4-warm.modules.json'
+            for hold in ('PREVIEW_REFERENCE_ABSENT', 'null', 'other', 'none'):
+                with self.subTest(hold=hold):
+                    proc = subprocess.run(['pwsh', '-NoProfile', '-Command', command],
+                                          env=dict(os.environ, CASE_ROOT=tmp, SAMPLER=str(script), HOLD=hold),
+                                          capture_output=True, timeout=20)
+                    if hold == 'none':
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        self.assertTrue(path.exists())
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(b'held', proc.stderr)
+                        self.assertFalse(path.exists())
 
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
     def test_slot_rechecks_raw_predecessor_before_bench_launch(self):

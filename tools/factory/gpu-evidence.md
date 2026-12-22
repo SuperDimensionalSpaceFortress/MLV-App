@@ -145,13 +145,18 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    at planning time, the request also carries preview_hold PREVIEW_REFERENCE_ABSENT.
    The worker still runs and records mesh, oracles and export. Once those check,
    assessment.json reads held with reason PREVIEW_REFERENCE_ABSENT. No REPAIR card
-   opens. The hold also needs the approved path to still be absent, or a regular
-   file approved later. held/HOST/preview-reference-absent.json is one standing row
-   per host. It lists every held revision. A row that cannot be written fails the
-   scan. Anything else at that path is never absent: a file, a directory, a parent
-   that is not a directory, a reparse point or a read error. Such a request keeps
-   the pin or repair route above. Any other preview_hold value, or a hold beside
-   reference_sha256, is a bad request. Scan, admission and retry refuse it.
+   opens. The hold also needs the approved path to still be provably absent. Once
+   a reference is approved, each held request routes to repair once. A new request
+   is needed, and replaying the old range leaves the unpinned request as it was.
+   held/HOST/preview-reference-absent.json is one standing row per host. It is
+   fixed content, created once and never rewritten. A row that cannot be created
+   fails the scan. The held revisions are the requests whose assessment.json reads
+   held. Anything else at that path is never absent: a file of any kind, a
+   directory, a parent that is not a directory or was swapped, a reparse point or
+   a read error. Such a request keeps the pin or repair route above. Any other
+   preview_hold value, or a hold beside reference_sha256, is a bad request. Scan,
+   admission, retry, binding and mesh capture refuse it. Write-GpuPreviewModules.ps1
+   refuses any request that carries preview_hold.
 
 ## Terminal receipts
 

@@ -973,11 +973,11 @@ def assess(plan, folder, read_only=False):
         if not plan.get('reference_sha256'):
             # The scan proved no approved reference existed, so this request can never verify preview.
             # Its other cases were checked above. Hold the preview case instead of opening a REPAIR per
-            # revision, but only while the approved path is still absent or a regular file (approved
-            # later). Anything else there now keeps the REPAIR route.
+            # revision, but only while the approved path is still provably absent. Anything there now
+            # (an approval since planning included) keeps the REPAIR route.
             state_root = folder.parents[2] if len(folder.parents) >= 3 else None
-            if plan.get('preview_hold') == PREVIEW_REFERENCE_ABSENT and state_root is not None and _reference_presence(
-                    state_root, state_root / 'approved' / plan['host'] / 'preview-reference.json') in ('absent', 'file'):
+            if plan.get('preview_hold') == PREVIEW_REFERENCE_ABSENT and state_root is not None and _reference_absent(
+                    state_root, state_root / 'approved' / plan['host'] / 'preview-reference.json'):
                 return 'held', PREVIEW_REFERENCE_ABSENT
             return 'repair', 'missing approved preview reference after checking ' + ','.join(
                 case for case in plan['cases'] if case != 'preview')
@@ -1252,43 +1252,47 @@ def _real_dir(st):
             and not getattr(st, 'st_file_attributes', 0) & 0x400)
 
 
-def _reference_presence(state, ref):
-    """Classify an approved reference path as 'absent', 'file' or 'other'.
+def _reference_absent(state, ref):
+    """True only with proof that nothing exists at an approved reference path.
 
-    'absent' needs proof that nothing exists there. The first missing component must be a plain
-    missing entry (on Windows ERROR_FILE_NOT_FOUND, never ERROR_PATH_NOT_FOUND). Every component
-    above it must still be a real directory when checked again after the miss. 'file' is a
-    regular file with no reparse point on the way. Anything else is 'other': a directory or
-    non-file at ref, a parent that is not a directory, a reparse point, or an error."""
+    The first missing component must be a plain missing entry (on Windows ERROR_FILE_NOT_FOUND,
+    never ERROR_PATH_NOT_FOUND). After the miss, every component above it must still be the same
+    real directory (same device and file ID), and the missing component must still be missing.
+    Anything else is not absent: a file of any kind (even unreadable or malformed), a directory
+    or other entry at ref, a parent that is not a directory, a reparse point, a swap, or an error."""
+    def lookup_missing(path):
+        try:
+            os.lstat(path)
+        except FileNotFoundError as error:
+            return getattr(error, 'winerror', None) in (None, 2)
+        return False
     try:
         reject_reparse_ancestors(state, label='state')
         chain = [state]
         for part in ref.relative_to(state).parts:
             chain.append(chain[-1] / part)
-        for index, current in enumerate(chain):
-            try:
-                st = os.lstat(current)
-            except FileNotFoundError as error:
-                if getattr(error, 'winerror', None) not in (None, 2):
-                    return 'other'
-                if not all(_real_dir(os.lstat(above)) for above in chain[:index]):
-                    return 'other'
-                return 'absent'
-            if current == ref:
-                return ('file' if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
-                        and not getattr(st, 'st_file_attributes', 0) & 0x400 else 'other')
+        seen = []
+        for current in chain:
+            if lookup_missing(current):
+                for above, before in zip(chain, seen):
+                    again = os.lstat(above)
+                    if not _real_dir(again) or (again.st_dev, again.st_ino) != (before.st_dev, before.st_ino):
+                        return False
+                return lookup_missing(current)
+            st = os.lstat(current)
             if not _real_dir(st):
-                return 'other'
+                return False
+            seen.append(st)
     except (OSError, ValueError):
-        return 'other'
-    return 'other'
+        return False
+    return False
 
 
 def _valid_preview_hold(plan):
     """A request carries no hold, or exactly the one the scanner writes: typed, preview planned, no pin."""
     return 'preview_hold' not in plan or (
         type(plan['preview_hold']) is str and plan['preview_hold'] == PREVIEW_REFERENCE_ABSENT
-        and isinstance(plan.get('cases'), list) and 'preview' in plan['cases']
+        and _valid_cases(plan.get('cases')) and 'preview' in plan['cases']
         and 'reference_sha256' not in plan)
 
 
@@ -1314,8 +1318,13 @@ def scan(state, repo, before, head):
             if path.exists():
                 previous = _load_json_strict(_read_safe_text(state, path))
                 require(set(plan['cases']) <= set(previous['cases']), 'broader plan needs new base directory')
+                require(_valid_preview_hold(previous), 'invalid preview hold')
                 ref = state / 'approved' / host / 'preview-reference.json'
-                if 'preview' in previous.get('cases', []) and (ref.is_file() or ref.is_symlink()):
+                # Only a pinned request has a pin to compare. An unpinned one (held, or planned before
+                # any approval) stays as planned when a reference is approved later: a new request
+                # is needed, and replaying the same range must not stop the scanner.
+                if ('preview' in previous.get('cases', []) and 'reference_sha256' in previous
+                        and (ref.is_file() or ref.is_symlink())):
                     ref_bytes = _read_safe_bytes(state, ref)
                     ref_sha = hashlib.sha256(ref_bytes).hexdigest()
                     require(previous.get('reference_sha256') == ref_sha, 'changed approved preview reference pin')
@@ -1338,7 +1347,7 @@ def scan(state, repo, before, head):
                     else:
                         _write_xb_pinned(copy, ref_bytes, root=state)
                     plan['reference_sha256'] = hashlib.sha256(ref_bytes).hexdigest()
-                elif 'preview' in plan['cases'] and _reference_presence(state, ref) == 'absent':
+                elif 'preview' in plan['cases'] and _reference_absent(state, ref):
                     plan['preview_hold'] = PREVIEW_REFERENCE_ABSENT
                 publish(path, plan, root=state)
     return affected(paths)
@@ -1415,7 +1424,7 @@ def prepare_retry(folder, plan, state=None):
 def work(state):
     cards = []
     eligible_retries = set()
-    held = {}
+    held = set()
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
         try:
@@ -1435,8 +1444,7 @@ def work(state):
                 continue
             status, reason = decision(plan, folder)
             if status == 'held':
-                # Count the hold before its assessment write, so a failed write can only over-list.
-                held.setdefault(host, set()).add(sha)
+                held.add(host)
             publish(folder / 'assessment.json', dict(status=status, reason=reason), root=state)
             if status in ('verified', 'held'):
                 continue
@@ -1463,18 +1471,20 @@ def work(state):
             except (OSError, ValueError):
                 pass
             continue
-    # One standing row per host names every revision whose preview case is held, instead of a card each.
-    # A row that cannot be written fails the tick, so the scanner keeps its cursor and tries again.
-    for host in HOSTS:
+    # One standing row per host records that its preview case is held, instead of a card per revision.
+    # It is written once and never rewritten, so it holds no census that could go stale or under-list:
+    # each held revision is the request whose assessment.json reads held. A row that cannot be created
+    # fails the tick, so the scanner keeps its cursor and tries again.
+    for host in sorted(held):
         row = state / 'held' / host / 'preview-reference-absent.json'
-        if held.get(host) or row.exists() or row.is_symlink():
-            value = dict(status='held', reason=PREVIEW_REFERENCE_ABSENT, host=host, sources=sorted(held.get(host, ())))
+        _reject_reparse_point(state, row)
+        if not (row.exists() or row.is_symlink()):
+            row.parent.mkdir(parents=True, exist_ok=True)
             try:
-                current = _load_json_strict(_read_safe_text(state, row))
-            except (OSError, ValueError):
-                current = None
-            if current != value:
-                publish(row, value, root=state)
+                _write_xb_pinned(row, (json.dumps(dict(status='held', reason=PREVIEW_REFERENCE_ABSENT, host=host),
+                                                  indent=2) + '\n').encode('utf-8'), root=state)
+            except FileExistsError:
+                pass  # Another scanner created the same fixed row first.
     return cards
 
 

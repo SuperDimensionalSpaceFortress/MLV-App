@@ -12,6 +12,8 @@ $binding = Join-Path $RequestDir 'binding.json'
 $request = Get-Content -LiteralPath (Join-Path $RequestDir 'request.json') -Raw | ConvertFrom-Json
 $hostName = [Environment]::MachineName.ToLowerInvariant()
 if ($request.host -cne $hostName -or $request.cases -notcontains 'preview') { throw 'Wrong preview venue or request' }
+# A request with any preview_hold has no approved reference. Its preview case is never observed.
+if ($null -ne $request.PSObject.Properties['preview_hold']) { throw 'Preview case is held; no approved reference' }
 $process = Get-Process -Id $AppProcessId -ErrorAction Stop
 try {
     $exe = $process.MainModule.FileName
