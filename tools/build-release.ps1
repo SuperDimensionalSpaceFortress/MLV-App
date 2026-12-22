@@ -472,14 +472,15 @@ public static class MLVBuildReleaseFinalPath {
         $pwshExe = (Get-Process -Id $PID).Path
         if (-not $pwshExe) { $pwshExe = 'pwsh' }
         $cts = [System.Threading.CancellationTokenSource]::new()
-        $compileResult = [hashtable]::Synchronized(@{ done = $false; value = $null })
+        $compileResult = [hashtable]::Synchronized(@{ done = $false; value = $null; publishedTicks = 0L })
+        $doneEvent = [System.Threading.ManualResetEventSlim]::new($false)
         $compilePs = [powershell]::Create()
         $compileCompleted = $false
         $runspaceFinished = $false
         $compileError = $null
         try {
             $null = $compilePs.AddScript({
-                param($PwshExe, $CompileDir, $RenamedSource, $CompileScript, $DeadlineTicks, $CancelToken, $ResultSlot)
+                param($PwshExe, $CompileDir, $RenamedSource, $CompileScript, $DeadlineTicks, $CancelToken, $ResultSlot, $DoneEvent)
                 $ErrorActionPreference = 'Stop'
                 $proc = $null
                 $createdDir = $false
@@ -550,18 +551,22 @@ public static class MLVBuildReleaseFinalPath {
                 } catch {
                     $res = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }
                 } finally {
-                    # PR 1098 r156 (sol r155 #1): publish outcome BEFORE best-effort cleanup so slow
-                    # Remove-Item can never turn a completed compile or startup error into an exit-11 timeout.
+                    # PR 1098 r156/r157 (sol r155 #1, r156 #1): publish outcome + timestamp and signal
+                    # DoneEvent BEFORE best-effort cleanup so slow Remove-Item can never turn a
+                    # pre-deadline compile result or startup error into an exit-11 timeout.
                     $ResultSlot.value = $res
+                    $ResultSlot.publishedTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
                     $ResultSlot.done = $true
+                    try { $DoneEvent.Set() } catch {}
                     if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
                     if ($createdDir) {
                         try { Remove-Item -LiteralPath $CompileDir -Recurse -Force -ErrorAction Stop } catch {}
                     }
                 }
                 return $res
-            }).AddArgument($pwshExe).AddArgument($compileDir).AddArgument($renamedSource).AddArgument($compileScript).AddArgument($deadlineTicks).AddArgument($cts.Token).AddArgument($compileResult)
+            }).AddArgument($pwshExe).AddArgument($compileDir).AddArgument($renamedSource).AddArgument($compileScript).AddArgument($deadlineTicks).AddArgument($cts.Token).AddArgument($compileResult).AddArgument($doneEvent)
             $ar = $compilePs.BeginInvoke()
+            $waitHandles = [System.Threading.WaitHandle[]]@($ar.AsyncWaitHandle, $doneEvent.WaitHandle)
             while ($true) {
                 if ($compileResult.done) {
                     $compileCompleted = $true
@@ -570,16 +575,23 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                 if ($remMs -le 0) {
+                    if ($compileResult.done) {
+                        $compileCompleted = $true
+                        $runspaceFinished = $ar.IsCompleted
+                        break
+                    }
                     $cts.Cancel()
                     return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
                 }
-                if ($ar.AsyncWaitHandle.WaitOne([Math]::Min(200, $remMs))) {
+                $waitIdx = [System.Threading.WaitHandle]::WaitAny($waitHandles, [Math]::Min(200, $remMs))
+                if ($waitIdx -ne [System.Threading.WaitHandle]::WaitTimeout) {
                     $compileCompleted = $true
-                    $runspaceFinished = $true
+                    $runspaceFinished = $ar.IsCompleted
                     break
                 }
             }
-            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+            $publishedBeforeDeadline = ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks)
+            if (-not $publishedBeforeDeadline -and [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                 $cts.Cancel()
                 return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
             }
@@ -594,7 +606,7 @@ public static class MLVBuildReleaseFinalPath {
                 }
                 $cr = $compileOut[-1]
             }
-            if ($cr.timedOut -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
+            if ($cr.timedOut -or (-not $publishedBeforeDeadline -and [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
                 return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
             }
             if (-not $cr.ok) {
@@ -605,6 +617,7 @@ public static class MLVBuildReleaseFinalPath {
         } finally {
             if ($runspaceFinished) {
                 try { $compilePs.Dispose() } catch {}
+                try { $doneEvent.Dispose() } catch {}
                 try { $cts.Dispose() } catch {}
             } else {
                 try { $cts.Cancel() } catch {}
@@ -709,9 +722,15 @@ public static class MLVBuildReleaseFinalPath {
             }
             $held = $false
         }
-        if (-not $held -and $null -ne $lockStream) {
-            try { $lockStream.Dispose() } catch {}
-            $lockStream = $null
+        if (-not $held) {
+            if ($null -ne $mutex) {
+                try { $mutex.Dispose() } catch {}
+                $mutex = $null
+            }
+            if ($null -ne $lockStream) {
+                try { $lockStream.Dispose() } catch {}
+                $lockStream = $null
+            }
         }
     }
     return [pscustomobject]@{

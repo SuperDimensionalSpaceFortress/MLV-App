@@ -1076,7 +1076,7 @@ $manifest = @{ deploy = $deploy }
         lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
         self.assertIn("if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)", lock_src)
         self.assertIn("$compilePs.BeginInvoke()", lock_src)
-        self.assertIn("$ar.AsyncWaitHandle.WaitOne([Math]::Min(200, $remMs))", lock_src)
+        self.assertIn("[System.Threading.WaitHandle]::WaitAny($waitHandles, [Math]::Min(200, $remMs))", lock_src)
         self.assertIn("$proc.Kill($true)", lock_src)
         self.assertNotIn("WaitForExit(1000)", lock_src)
         # luna r151 A1: all cold-compile filesystem I/O (dir create, writes, dll read) must live inside AddScript.
@@ -1141,6 +1141,7 @@ $manifest = @{ deploy = $deploy }
         self.assertNotIn("if ($compilePs.HadErrors -or -not $compileOut.Count)", lock_src)
         self.assertIn("$ResultSlot.value = $res", lock_src)
         self.assertIn("$ResultSlot.done = $true", lock_src)
+        self.assertIn("$DoneEvent.Set()", lock_src)
         self.assertIn("if ($compileResult.done)", lock_src)
         self.assertIn("catch {\n                    $res = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }", lock_src)
         with tempfile.TemporaryDirectory() as tmp:
@@ -1162,9 +1163,31 @@ $manifest = @{ deploy = $deploy }
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("THREW: the package lock helper", proc.stdout, proc.stdout + proc.stderr)
             self.assertLess(time.monotonic() - t0, 15.0)
+            # 1b. sol r156 #1: slow cleanup extending past deadline must NOT discard an error published before deadline.
+            slow_src = bad_exe_src.replace("$budgetMs = 600000", "$budgetMs = 350", 1).replace(
+                "try { $DoneEvent.Set() } catch {}",
+                "try { $DoneEvent.Set() } catch {}\n                    Start-Sleep -Milliseconds 1500",
+                1,
+            )
+            slow_script = Path(tmp) / "slow_cleanup.ps1"
+            slow_script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + slow_src + "\n"
+                "$swSlow = [Diagnostics.Stopwatch]::StartNew()\n"
+                "try { $rSlow = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; \"NO_THROW HELD=$($rSlow.held) MS=$($swSlow.ElapsedMilliseconds)\" } catch { \"THREW_SLOW MS=$($swSlow.ElapsedMilliseconds): $($_.Exception.Message)\" }\n",
+                encoding="utf-8",
+            )
+            proc_slow = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(slow_script)],
+                capture_output=True, text=True, timeout=25,
+                env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out_slow" / "pkg")),
+            )
+            self.assertEqual(proc_slow.returncode, 0, proc_slow.stdout + proc_slow.stderr)
+            m_slow = re.search(r"THREW_SLOW MS=(\d+): the package lock helper", proc_slow.stdout)
+            self.assertIsNotNone(m_slow, proc_slow.stdout + proc_slow.stderr)
+            self.assertLess(int(m_slow.group(1)), 1200, proc_slow.stdout)
             # 2. Held-mutex boundary sweep (199/200/201 ms budgets while mutex is held) +
-            #    before-expiry release case (released at ~100 ms inside 1500 ms budget) +
-            #    slow-cleanup non-blocking publish check.
+            #    before-expiry contended release case (released at ~400 ms inside 1500 ms budget).
             sweep_script = Path(tmp) / "mutex_sweep.ps1"
             sweep_script.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
@@ -1181,7 +1204,7 @@ $manifest = @{ deploy = $deploy }
                 "$ready = [System.Threading.ManualResetEventSlim]::new($false)\n"
                 "$release = [System.Threading.ManualResetEventSlim]::new($false)\n"
                 "$holder = [powershell]::Create()\n"
-                "$null = $holder.AddScript({ param($Name, $Rdy, $Rel) $mm = [System.Threading.Mutex]::new($true, $Name); try { $Rdy.Set(); [void]$Rel.Wait(15000) } finally { try { $mm.ReleaseMutex() } catch {}; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready).AddArgument($release)\n"
+                "$null = $holder.AddScript({ param($Name, $Rdy, $Rel) $mm = [System.Threading.Mutex]::new($false, $Name); $got = $false; try { try { $got = $mm.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $got = $true }; if (-not $got) { throw 'holder could not acquire mutex' }; $Rdy.Set(); [void]$Rel.Wait(15000) } finally { if ($got) { try { $mm.ReleaseMutex() } catch {} }; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready).AddArgument($release)\n"
                 "$har = $holder.BeginInvoke()\n"
                 "if (-not $ready.Wait(5000)) { throw 'holder did not take mutex' }\n"
                 "try {\n"
@@ -1195,14 +1218,14 @@ $manifest = @{ deploy = $deploy }
                 "    \"BUDGET=$b HELD=$($r.held) MS=$($sw.ElapsedMilliseconds)\"\n"
                 "  }\n"
                 "} finally { $release.Set(); try { [void]$holder.EndInvoke($har) } catch {}; $holder.Dispose(); $ready.Dispose(); $release.Dispose() }\n"
-                "# Before-expiry release case: holder holds ~100 ms inside a 1500 ms budget.\n"
+                "# Before-expiry contended release case: dot-source first so caller enters WaitOne while holder holds ~600 ms inside a 2000 ms budget.\n"
+                "$fnMid = $shortFn.Replace('$budgetMs = 600000', '$budgetMs = 2000')\n"
+                ". ([scriptblock]::Create($fnMid))\n"
                 "$ready2 = [System.Threading.ManualResetEventSlim]::new($false)\n"
                 "$holder2 = [powershell]::Create()\n"
-                "$null = $holder2.AddScript({ param($Name, $Rdy) $mm = [System.Threading.Mutex]::new($true, $Name); try { $Rdy.Set(); Start-Sleep -Milliseconds 100 } finally { try { $mm.ReleaseMutex() } catch {}; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready2)\n"
+                "$null = $holder2.AddScript({ param($Name, $Rdy) $mm = [System.Threading.Mutex]::new($false, $Name); $got = $false; try { try { $got = $mm.WaitOne(5000) } catch [System.Threading.AbandonedMutexException] { $got = $true }; if (-not $got) { throw 'holder2 could not acquire mutex' }; $Rdy.Set(); Start-Sleep -Milliseconds 600 } finally { if ($got) { try { $mm.ReleaseMutex() } catch {} }; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready2)\n"
                 "$har2 = $holder2.BeginInvoke()\n"
                 "if (-not $ready2.Wait(5000)) { throw 'holder2 did not take mutex' }\n"
-                "$fnMid = $shortFn.Replace('$budgetMs = 600000', '$budgetMs = 1500')\n"
-                ". ([scriptblock]::Create($fnMid))\n"
                 "$swMid = [System.Diagnostics.Stopwatch]::StartNew()\n"
                 "$mid = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
                 "$swMid.Stop()\n"
@@ -1230,5 +1253,6 @@ $manifest = @{ deploy = $deploy }
                 self.assertLessEqual(ms, b + 500, f"BUDGET={b} overran budget ({ms}ms): {proc2.stdout}")
             m_mid = re.search(r"MID HELD=True MS=(\d+) MUTEX=True STREAM=True", proc2.stdout)
             self.assertIsNotNone(m_mid, proc2.stdout + proc2.stderr)
-            self.assertLessEqual(int(m_mid.group(1)), 1500, proc2.stdout)
+            self.assertGreaterEqual(int(m_mid.group(1)), 100, f"MID acquired without waiting on contention: {proc2.stdout}")
+            self.assertLessEqual(int(m_mid.group(1)), 2000, proc2.stdout)
             self.assertIn("AFTER HELD=True", proc2.stdout, proc2.stdout + proc2.stderr)
