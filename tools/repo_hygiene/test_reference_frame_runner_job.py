@@ -1522,7 +1522,15 @@ class GeneratorTests(_GeneratorCase):
                                 f"$global:called = 0; $env:GIT_DIR = 'Z:\\callers-own'; $env:GIT_OPTIONAL_LOCKS = '1'; $env:GIT_NO_LAZY_FETCH = '0'; {functions}"
                                 f"$lines = @(& {generator} {typed(outs['ampersand'])}); {report}[Console]::Out.WriteLine(\"CALLS=$global:called\"); "
                                 + "".join(f"[Console]::Out.WriteLine(\"{name}=$env:{name}\"); " for name in session_names)], True),
-                 ("dot-sourced", in_session(f". {generator} {typed(outs['dot-sourced'])}"), True),
+                 # adversary r21 pass A1 on 989f643c, its own input and its class: a dot-sourced run shares the caller's variables, and the refusal's loop left
+                 # the caller's $index and $token changed. Every variable of the caller but the script's own (its parameters and $referenceFrame*) is compared.
+                 ("dot-sourced", [*prefix, "-Command",
+                                  "$index = 7; $token = 'preserve'; $before = @{}; foreach ($v in Get-Variable) { $before[$v.Name] = $v.Value }; "
+                                  f"$lines = @(. {generator} {typed(outs['dot-sourced'])}); {report}$own = @((Get-Command {generator}).Parameters.Keys) + @('before', 'lines', 'line', 'v', "
+                                  "'own', 'LASTEXITCODE', '?', '^', '$', '_', 'Error', 'StackTrace', 'MyInvocation', 'PSBoundParameters', 'PSCmdlet', 'PSCommandPath', 'PSScriptRoot'); "
+                                  "foreach ($v in Get-Variable) { if ($v.Name -notlike 'referenceFrame*' -and $own -notcontains $v.Name -and "
+                                  "-not [object]::Equals($before[$v.Name], $v.Value)) { [Console]::Out.WriteLine('CHANGED=' + $v.Name) } }; "
+                                  "[Console]::Out.WriteLine(\"INDEX=$index TOKEN=$token\")"], True),
                  ("runspace", [*prefix, "-Command", f"$p = [powershell]::Create(); [void]$p.AddCommand({generator}){adds}; "
                                "foreach ($line in $p.Invoke()) { [Console]::Out.WriteLine([string]$line) }"], False),
                  ("alias", in_session(f"Set-Alias -Name rf -Value {generator}; rf {typed(outs['alias'])}"), True),
@@ -1544,6 +1552,9 @@ class GeneratorTests(_GeneratorCase):
                     self.assertIn("CALLS=0", lines, "a command of the caller's session ran before the refusal: " + proc.stdout)
                     for expected in ("GIT_DIR=Z:\\callers-own", "GIT_OPTIONAL_LOCKS=1", "GIT_NO_LAZY_FETCH=0"):
                         self.assertIn(expected, lines, "the refusal changed the caller's git environment: " + proc.stdout)
+                if label == "dot-sourced":
+                    self.assertIn("INDEX=7 TOKEN=preserve", proc.stdout.splitlines(), "adversary r21 A1: the refusal changed the caller's variables: " + proc.stdout)
+                    self.assertNotIn("CHANGED=", proc.stdout, "the refusal changed the caller's variables: " + proc.stdout)
         elsewhere = self.tmp / "own-process-elsewhere"
         elsewhere.mkdir(exist_ok=True)
         for label, command, out, cwd in (

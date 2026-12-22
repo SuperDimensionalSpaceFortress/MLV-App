@@ -168,18 +168,19 @@ param(
 # --- OWN PROCESS (begin) ---
 # This script sets its process's git environment, so it runs only as a process of its own: pwsh -NoProfile -File <this script>, optionally with -NoLogo,
 # -NonInteractive and -ExecutionPolicy <value> before -File. Any other way in (&, dot-sourcing, a runspace, -Command, a wrapper script, no -NoProfile) is
-# refused, typed, before any command runs and before the environment or a file is written. Language and .NET calls only up to the end marker.
+# refused, typed, before any command runs and before the environment or a file is written. Language and .NET calls only up to the end marker, and every variable
+# set here is named $referenceFrame*: a dot-sourced run shares the caller's variables (adversary r21 pass A1 on 989f643c: $index and $token were overwritten).
 $referenceFrameOwnProcess = $false
 try {
     $referenceFrameCommandLine = [Environment]::GetCommandLineArgs()
     $referenceFrameNoProfile = $false
-    for ($index = 1; $index -lt $referenceFrameCommandLine.Length; $index++) {
-        $token = $referenceFrameCommandLine[$index]
-        if ([string]::Equals($token, '-NoProfile', [StringComparison]::OrdinalIgnoreCase)) { $referenceFrameNoProfile = $true; continue }
-        if ([string]::Equals($token, '-NoLogo', [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($token, '-NonInteractive', [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ([string]::Equals($token, '-ExecutionPolicy', [StringComparison]::OrdinalIgnoreCase)) { $index++; continue }
-        if ($referenceFrameNoProfile -and [string]::Equals($token, '-File', [StringComparison]::OrdinalIgnoreCase) -and $index + 1 -lt $referenceFrameCommandLine.Length) {
-            $referenceFrameOwnProcess = [string]::Equals([IO.Path]::GetFullPath($referenceFrameCommandLine[$index + 1]), [IO.Path]::GetFullPath($PSCommandPath), [StringComparison]::OrdinalIgnoreCase)
+    for ($referenceFrameIndex = 1; $referenceFrameIndex -lt $referenceFrameCommandLine.Length; $referenceFrameIndex++) {
+        $referenceFrameToken = $referenceFrameCommandLine[$referenceFrameIndex]
+        if ([string]::Equals($referenceFrameToken, '-NoProfile', [StringComparison]::OrdinalIgnoreCase)) { $referenceFrameNoProfile = $true; continue }
+        if ([string]::Equals($referenceFrameToken, '-NoLogo', [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($referenceFrameToken, '-NonInteractive', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ([string]::Equals($referenceFrameToken, '-ExecutionPolicy', [StringComparison]::OrdinalIgnoreCase)) { $referenceFrameIndex++; continue }
+        if ($referenceFrameNoProfile -and [string]::Equals($referenceFrameToken, '-File', [StringComparison]::OrdinalIgnoreCase) -and $referenceFrameIndex + 1 -lt $referenceFrameCommandLine.Length) {
+            $referenceFrameOwnProcess = [string]::Equals([IO.Path]::GetFullPath($referenceFrameCommandLine[$referenceFrameIndex + 1]), [IO.Path]::GetFullPath($PSCommandPath), [StringComparison]::OrdinalIgnoreCase)
         }
         break
     }
