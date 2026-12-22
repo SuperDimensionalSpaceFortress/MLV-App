@@ -457,13 +457,12 @@ public static class MLVBuildReleaseFinalPath {
     $lockTypeName = "MLVBuildReleaseFinalPath_$lockTypeHash"
     $lockType = $lockTypeName -as [type]
     if (-not $lockType) {
-        # PR 1098 r150-r153 (sol r149 B-01/DC-02/TB-01, luna r150-r152 A1): ALL cold-compile
+        # PR 1098 r150-r154 (sol r149 B-01/DC-02/TB-01, luna r150-r153 A1): ALL cold-compile
         # filesystem I/O (dir create, source/script writes, child pwsh compile, dll ReadAllBytes) runs
         # inside the detached runspace waited by the caller in <=200ms slices; caller performs only
-        # in-memory Load before $deadlineTicks and returns held=$false on expiry. Matching RunBoundedIo,
-        # the worker's prior cancellation/deadline checks are best-effort short-circuits (not atomic
-        # with Win32 syscalls); a resumed worker kills any child pwsh, cleans up its unique $CompileDir,
-        # and can never cause the caller to load the helper or acquire the lock past $deadlineTicks.
+        # in-memory Load and re-checks $deadlineTicks before returning (returning held=$false on expiry).
+        # Matching RunBoundedIo, prior checks are best-effort short-circuits (not atomic with OS
+        # scheduling or Win32 syscalls), and worker child-kill / $CompileDir cleanup are best-effort.
         if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
             return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
         }
