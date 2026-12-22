@@ -32,3 +32,28 @@ Demoted verbatim from [`CLAUDE.md`](../CLAUDE.md) under [docs/22-doc-fragmentati
   - sets `QT_OPENGL=desktop`,
   - optionally runs `windeployqt` in-place,
   - and launches `MLVApp.exe` with supplied arguments.
+
+## Data retention and purge checks
+
+Before writing persistent data, document the producer, exact owned directory,
+expected growth, space limit, retention period or count, cleanup trigger and
+verification. Include source bundles, failed transfers, retries, logs, test
+outputs and archive copies. For permanent records, document the preservation
+requirement and who can authorize disposal. Give temporary backup copies their
+own expiry and recovery checks.
+
+For each recurring producer, implement the cleanup path alongside the writer.
+Use the same admission rules as the writer. Preview exact paths and sizes.
+Require a confirmed terminal result for job inputs. Preserve newest required
+generations, current inputs, active jobs and leases, open files, user data,
+footage, release builds, rollback copies and required evidence. Skip links,
+ambiguous ownership and unreadable state. Recheck immediately before removal.
+Verify required retained copies by hash. Record the actual bytes reclaimed,
+space remaining, skipped items and the next responsible agent. Defer new
+writes that would breach the free-space floor. This policy grants no
+additional deletion authority.
+
+Test with disposable fixtures. Include a completed job with an expired input,
+a live lease, an interrupted transfer, a missing result, a replaced file, a
+newest generation, a protected path and an unreadable queue. Run cleanup twice.
+Only the expired input should disappear. The second run must reclaim zero bytes.
