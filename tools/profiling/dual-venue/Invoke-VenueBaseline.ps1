@@ -396,7 +396,7 @@ $tkRead = Invoke-Bounded {
         if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE'; break }   # r9 (pass 14 A1 sibling :308): the deadline's cut, named as itself, never a refusal
         if ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound) { $G.cut = 'grant'; '#GRANT'; break }
         # (r10, the chain's pass 17 A1 sibling :327: the last lookup's own end is sampled below the loop, so a lookup that returned past the deadline is the cut too)
-        $tp = [IO.Path]::Combine($Dir, "chain-$b.out.txt")
+        $tp = Join-Path $Dir "chain-$b.out.txt"
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
