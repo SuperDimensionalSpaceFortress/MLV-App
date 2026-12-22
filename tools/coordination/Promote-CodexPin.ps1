@@ -271,10 +271,21 @@ function Invoke-Bounded {
     # what is left of the same deadline (the cleanup budget below is for a killed or late child, never a fresh
     # allowance for a result), so output a grandchild held open past the deadline is timedOut, no exit code.
     if (-not $timedOut -and -not $capExceeded) {
-        $answerLeftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
         $answered = $false
-        try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
-        if (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs) { $timedOut = $true }
+        if ($StreamCapChars -le 0) {
+            $answerLeftMs = Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds
+            try { $answered = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $answerLeftMs) } catch { $answered = $true }
+        } else {
+            # r17 (adversary A2): the cap binds in this wait too. A child that exited while a descendant held its pipes open (and went on writing)
+            # used to be waited on, uncapped, until the streams closed or the deadline passed; the drain is sliced like the exit wait above.
+            while ($true) {
+                if ($capOut.Exceeded -or $capErr.Exceeded) { $capExceeded = $true; break }
+                $sliceMs = [math]::Min(25, (Get-RemainingMs $deadlineMs $sw.Elapsed.TotalMilliseconds))
+                if ($sliceMs -le 0) { break }
+                try { if ([System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), [int]$sliceMs)) { $answered = $true; break } } catch { $answered = $true; break }
+            }
+        }
+        if (-not $capExceeded -and (-not $answered -or $sw.Elapsed.TotalMilliseconds -ge $deadlineMs)) { $timedOut = $true }
     }
     # r17: a stream may cross the cap in the very moment the child exits; the pumps are read once more after the answer step.
     if ($StreamCapChars -gt 0 -and ($capOut.Exceeded -or $capErr.Exceeded)) { $capExceeded = $true }
@@ -290,7 +301,10 @@ function Invoke-Bounded {
     $exited = $p.WaitForExit((Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds))
     if ($exited -and $cleanup.Elapsed.TotalMilliseconds -ge $budgetMs) { $exited = $false }
     $drained = $false
-    if ($exited) {
+    # r17 (adversary A2): a run ended because a stream crossed the cap has nothing left to drain: the listing is refused, and a descendant still
+    # holding a pipe open must not turn that refusal into the 10 s cleanup expiry (exit 20).
+    if ($exited -and $capExceeded) { $drained = $true }
+    elseif ($exited) {
         $leftMs = Get-RemainingMs $budgetMs $cleanup.Elapsed.TotalMilliseconds
         try { $drained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($o, $e), $leftMs) } catch { $drained = $true }
         # r13 (r12 pass A2): the clock is read once more after the drain. WaitAll on tasks already complete returns true at once, even with
@@ -643,7 +657,14 @@ function Get-FinalDirectoryPath([string]$Dir) {
 try {
     $pinFinal = [System.IO.Path]::Combine((Get-FinalDirectoryPath ([System.IO.Path]::GetDirectoryName($PinFile))), [System.IO.Path]::GetFileName($PinFile))
     foreach ($finalTarget in @(@('-EvidenceDir', $evidenceFull), @('-PinRoot', $pinRootFull), @('the install prefix', $prefixFull))) {
-        $targetFinal = (Get-FinalDirectoryPath $finalTarget[1]).TrimEnd('\', '/')
+        # r17 (adversary A6): a drive root was trimmed to 'C:', and a lookup of 'C:' is drive-RELATIVE (the current directory on that drive).
+        $targetArg = if ($finalTarget[1] -match '^[A-Za-z]:$') { $finalTarget[1] + '\' } else { $finalTarget[1] }
+        $targetFinal = (Get-FinalDirectoryPath $targetArg).TrimEnd('\', '/')
+        # r17 (adversary A5): the converse too: a pin INSIDE the evidence dir by final path (a junction alias of its parent) is refused before the
+        # evidence dir is created; only the ancestor direction was tested here, so the marker check refused it after New-Item.
+        if ($finalTarget[0] -eq '-EvidenceDir' -and (Test-PinFoldedAncestorOnDisk $pinFinal $targetFinal)) {
+            Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, by the operating system's own path for it ('$pinFinal'), inside -EvidenceDir '$($finalTarget[1])' (final path '$targetFinal'), spelled through a drive alias, junction or link (the evidence would overwrite it); nothing created"; exit 2
+        }
         if (Test-PinFoldedAncestorOnDisk $targetFinal $pinFinal) {
             Write-Host "[promote-codex-pin] REFUSED exit 2 -- -PinFile '$PinFile' is, by the operating system's own path for it ('$pinFinal'), $($finalTarget[0]) '$($finalTarget[1])' (final path '$targetFinal') itself or an ancestor of it, spelled through a drive alias, junction or link (creating it would turn the pin file into a directory); nothing created"; exit 2
         }
@@ -1110,16 +1131,25 @@ try {
 # elsewhere) or UNREADABLE (the read itself failed, with the error). A sharing violation after a successful publication was reported as a retargeted
 # link while the new pin stayed published; the refusal now names the read failure and the publication state.
 function Get-PinReadback {
-    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch { return [pscustomobject]@{ State = 'UNREADABLE'; Error = $_.Exception.Message } }
+    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch {
+        # r17 (adversary A3): a file that is no longer there (moved or removed by another process after the publication) is told apart from one that
+        # exists and cannot be read; the .NET call's exception arrives wrapped, so the inner one is judged.
+        $readError = $_.Exception; if ($null -ne $readError.InnerException) { $readError = $readError.InnerException }
+        $gone = $readError -is [System.IO.FileNotFoundException] -or $readError -is [System.IO.DirectoryNotFoundException]
+        return [pscustomobject]@{ State = $(if ($gone) { 'ABSENT' } else { 'UNREADABLE' }); Error = $_.Exception.Message }
+    }
     if ([System.Linq.Enumerable]::SequenceEqual([byte[]]$published, [byte[]]$pinBytes)) { return [pscustomobject]@{ State = 'MATCH'; Error = $null } }
     return [pscustomobject]@{ State = 'MISMATCH'; Error = $null }
 }
-$pinRedirected = "-PinFile '$PinFile' does not hold the published pin (its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted during the run)"
+$pinRedirected = "-PinFile '$PinFile' does not hold the published pin (the file holds other bytes, or its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted, or another writer replaced the pin, during the run)"
 function Assert-PinPublished([string]$Stage) {
     $readback = Get-PinReadback
     if ($readback.State -eq 'MATCH') { return }
+    if ($readback.State -eq 'ABSENT') {
+        Stop-Promotion 16 "reading -PinFile '$PinFile' back $Stage failed: $($readback.Error); publication state: the File.Move of the new pin SUCCEEDED, but -PinFile no longer holds a file (it was moved or removed after the publication): the pin is NOT at that path now"
+    }
     if ($readback.State -eq 'UNREADABLE') {
-        Stop-Promotion 16 "reading -PinFile '$PinFile' back $Stage failed: $($readback.Error); publication state: the File.Move of the new pin SUCCEEDED, so the pin IS published at '$PinFile' but its bytes were NOT verified"
+        Stop-Promotion 16 "reading -PinFile '$PinFile' back $Stage failed: $($readback.Error); publication state: the File.Move of the new pin SUCCEEDED (the pin WAS published at '$PinFile' at that moment) but its bytes were NOT verified, and the file may have changed since"
     }
     Stop-Promotion 16 "$pinRedirected $Stage"
 }
@@ -1154,17 +1184,27 @@ function Assert-PinOutsideEvidence([string]$Stage) {
     $inside = Get-PinInsideEvidenceNow
     if ($inside.State -eq 'OUTSIDE') { return }
     if ($inside.State -eq 'UNPROVABLE') {
-        Stop-Promotion 16 "whether the published pin's directory is inside -EvidenceDir '$EvidenceDir' could not be proved ${Stage}: $($inside.Error); publication state: the File.Move of the new pin SUCCEEDED, so the pin IS published at '$PinFile'"
+        Stop-Promotion 16 "whether the published pin's directory is inside -EvidenceDir '$EvidenceDir' could not be proved ${Stage}: $($inside.Error); publication state: the File.Move of the new pin SUCCEEDED (the pin WAS published at '$PinFile' at that moment)"
     }
     Stop-Promotion 16 "$pinRedirected; the published pin's directory is now inside -EvidenceDir '$EvidenceDir' $Stage"
 }
 Assert-PinOutsideEvidence 'after the publication'
-$evidence.result = $promotedText; $evidence.exitCode = 0
+# r17 (adversary A4): the durable receipt says PROMOTED / exit 0 only AFTER the last readback and containment re-check have passed. It used to be
+# written first, so a later refusal whose rewrite failed (a reader holding promotion.json) left PROMOTED / 0 beside exit 16. Until then it says
+# PUBLISHED with no exit code. The one write after that is checked by one more readback, so a pin replaced during it is still refused.
+$publishedPending = "PUBLISHED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile (final checks pending)"
+$evidence.result = $publishedPending; $evidence.exitCode = $null
 if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
     exit 16
 }
 Assert-PinPublished 'after the final evidence write'
 Assert-PinOutsideEvidence 'after the final evidence write'
+$evidence.result = $promotedText; $evidence.exitCode = 0
+if (-not (Write-Evidence)) {
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHED, final checks pending); the pin IS published at $PinFile"
+    exit 16
+}
+Assert-PinPublished 'after the PROMOTED evidence write'
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

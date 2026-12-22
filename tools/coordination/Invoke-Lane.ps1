@@ -2719,9 +2719,12 @@ $CODEX_EXE_GLOBAL = $null
 # probes ran BEFORE the lane's stopwatch existed, each on its own fresh -TimeoutSec, and the lane clock then started from zero, so the receipt
 # covered about half of the elapsed time and the lane ran past its budget. The lane's origin, stopwatch and shim deadline start HERE, before the
 # first probe, and every probe below takes what is left of that one deadline (Get-VersionProbeBudgetMs).
+# r17 (adversary A1): ONE origin. The timestamp is read first, and the stopwatch starts after it, so the deadline (that timestamp plus the budget, with no
+# clock read of its own) can never sit later than the stopwatch's own expiry, however long the launcher is descheduled between these lines.
+$laneOriginTimestamp = [System.Diagnostics.Stopwatch]::GetTimestamp()
 $startedUtc = (Get-Date).ToUniversalTime()
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
-$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
+$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
         -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot `

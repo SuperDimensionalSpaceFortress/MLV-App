@@ -48,8 +48,9 @@ def run_lane(cmd, env, timeout=None, **kwargs):
 # A process that cannot be read (gone, or no access) is never killed blind.
 # r16 (sol r15 verdict, INV-6): the old 100 ms of slack accepted a replacement process created 50 ms after the file was written, so a rapid
 # pid reuse inside it was ended. The slack exists only for the clock: a process creation time is read from the precise system clock while a
-# file's last-write time comes from the COARSE one, which lags it by up to one tick (15.625 ms). Two ticks cover that lag and nothing more.
-_PID_REUSE_SLACK_NS = 31_250_000
+# file's last-write time comes from the COARSE one, which lags it by up to one tick (15.625 ms). One tick covers that lag and nothing more
+# (r17, adversary A7: two ticks still took a replacement created 25 ms after the write for the fixture's own process).
+_PID_REUSE_SLACK_NS = 15_625_000
 
 
 def _pid_file_names_process(created_ns, written_ns):
@@ -5292,6 +5293,14 @@ if($a[0] -eq 'mcp'){
   # r17 (sol r15 INV-2): a listing that never ends. 1048577 characters (one past the launcher's cap) on the named stream, then the CLI stays alive.
   if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'stdout'){ [Console]::Out.Write(('x' * 1048577)); [Console]::Out.Flush(); Start-Sleep -Seconds 120; exit 0 }
   if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'stderr'){ [Console]::Error.Write(('x' * 1048577)); [Console]::Error.Flush(); Start-Sleep -Seconds 120; exit 0 }
+  # r17 (adversary A2): the CLI EXITS at once, and a descendant that inherited the pipes crosses the cap on stdout a second LATER and keeps them open,
+  # so the cap is crossed after the exit, which is the moment the old wait ignored it.
+  if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'exit-holding-pipes'){
+    $psi=[System.Diagnostics.ProcessStartInfo]::new('pwsh.exe'); $psi.UseShellExecute=$false
+    foreach($x in @('-NoProfile','-NonInteractive','-Command',"Set-Content -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID' -Value `$PID; Start-Sleep -Seconds 1; [Console]::Out.Write(('x' * 1048577)); [Console]::Out.Flush(); Start-Sleep -Seconds 120")){[void]$psi.ArgumentList.Add($x)}
+    [void][System.Diagnostics.Process]::Start($psi)
+    exit 0
+  }
   if($env:MLV_FAKE_CODEX_MCP_JSON){[Console]::Out.Write($env:MLV_FAKE_CODEX_MCP_JSON)}else{[Console]::Out.Write('[]')}; exit 0}
 if($a[0] -eq 'exec'){
   $nonce=[regex]::Match([Console]::In.ReadToEnd(),'PINPROBE[0-9a-f]+').Value
@@ -8613,7 +8622,7 @@ def test_r17_b1_the_lane_origin_and_deadline_start_before_the_codex_exe_is_resol
     # and its shim deadline are taken BEFORE the first probe, and both probes take their budget from that one deadline.
     text = CANDIDATE.read_text(encoding="utf-8")
     origin = ["$startedUtc = (Get-Date).ToUniversalTime()", "$sw         = [System.Diagnostics.Stopwatch]::StartNew()",
-              "$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)"]
+              "$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)"]
     resolve = text.index("$CodexExeStamp = Resolve-CodexExe")
     for line in origin:
         assert text.count(line) == 1, line
@@ -8625,8 +8634,10 @@ def test_r17_b1_the_lane_origin_and_deadline_start_before_the_codex_exe_is_resol
 
 
 # B2 (INV-2): the promoter's MCP stream cap is applied while the stream is read.
-@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("stream", ["stdout", "stderr", "exit-holding-pipes"])
 def test_r17_b2_the_promoter_refuses_an_endless_mcp_listing_as_soon_as_a_stream_crosses_the_cap(tmp_path, stream):
+    # r17 adversary A2: "exit-holding-pipes" is a listing whose CLI crosses the cap on stdout and exits at once while a descendant keeps the pipes
+    # open: the cap has to bind in the wait that follows the exit too, not only while the CLI is still running.
     # Sol r15 INV-2's input: 1048577 characters on one stream, the CLI left running. The launcher refuses on the first read past its cap; the
     # promoter used to collect until exit, EOF or its 60 s timeout and only then compare the length.
     code, log, ev, step, pin, elapsed = _promote(tmp_path, "deny", {"MLV_FAKE_CODEX_MCP_FLOOD": stream}, timeout=180, read_evidence=False)
@@ -8649,21 +8660,50 @@ def _r17_promoter_copy_replacing(tmp_path, old, new):
     return copy_dir / PROMOTER.name
 
 
-@pytest.mark.parametrize("site", ["after-the-move", "after-the-final-evidence-write"])
+_R17_PROMOTED_ANCHOR = "$evidence.result = $promotedText; $evidence.exitCode = 0"
+
+
+@pytest.mark.parametrize("site", ["after-the-move", "after-the-pending-evidence-write", "after-the-promoted-evidence-write"])
 def test_r17_b3_a_pin_that_cannot_be_read_back_is_reported_as_published_not_retargeted(tmp_path, site):
-    # Sol r15 INV-3's input: File.Move succeeded, then the readback throws a sharing violation. The pin IS published at -PinFile; the refusal
+    # Sol r15 INV-3's input: File.Move succeeded, then the readback throws a sharing violation. The pin WAS published at -PinFile; the refusal
     # used to say "a link on it was retargeted". It now names the read failure and the publication state. A second reader holds the pin open
-    # with FileShare.None (right after the move, or after the evidence says PROMOTED, for the second readback).
+    # with FileShare.None (right after the move, then before each later readback).
     if site == "after-the-move":
         promoter = _r17_promoter_copy_replacing(tmp_path, _PIN_MOVE, _PIN_MOVE + "; " + _R17_HOLD_PIN)
+    elif site == "after-the-pending-evidence-write":
+        promoter = _r17_promoter_copy_replacing(tmp_path, "Assert-PinPublished 'after the final evidence write'", _R17_HOLD_PIN + "; Assert-PinPublished 'after the final evidence write'")
     else:
-        anchor = "$evidence.result = $promotedText; $evidence.exitCode = 0"
-        promoter = _r17_promoter_copy_replacing(tmp_path, anchor, anchor + "; " + _R17_HOLD_PIN)
+        promoter = _r17_promoter_copy_replacing(tmp_path, _R17_PROMOTED_ANCHOR, _R17_PROMOTED_ANCHOR + "; " + _R17_HOLD_PIN)
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
     assert code == 16, log
     assert "retargeted" not in log, log
-    assert "IS published" in log and "NOT verified" in log, log
+    assert "WAS published" in log and "NOT verified" in log, log
     assert "being used by another process" in log, log
+
+
+def test_r17_a3_a_pin_that_was_moved_away_after_the_publication_is_not_reported_as_published_at_that_path(tmp_path):
+    # Adversary A3 on c56df76e, its input: File.Move succeeded, then another process moved the pin to another name before the readback. The
+    # readback is FileNotFound; the refusal said the pin IS published at the old name, where it is absent.
+    promoter = _r17_promoter_copy_replacing(tmp_path, _PIN_MOVE, _PIN_MOVE + "; [System.IO.File]::Move($PinFile, $PinFile + '.moved-away')")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert "retargeted" not in log and "IS published" not in log and "WAS published" not in log, log
+    assert "no longer holds a file" in log and "NOT at that path" in log, log
+
+
+def test_r17_a4_the_durable_receipt_never_says_promoted_while_a_final_check_can_still_refuse(tmp_path):
+    # Adversary A4 on c56df76e, its input: the evidence says PROMOTED / exit 0, then a later readback refuses (exit 16) and the refusal rewrite fails
+    # because a reader holds promotion.json: the receipt kept PROMOTED / 0 beside exit 16. PROMOTED is now written only after the readbacks and the
+    # containment re-check, so the receipt a refusal cannot rewrite says PUBLISHED (final checks pending), with no exit code.
+    hold_evidence = _HOLD_EVIDENCE
+    promoter = _r17_promoter_copy_replacing(
+        tmp_path, "Assert-PinPublished 'after the final evidence write'",
+        hold_evidence + "; " + _R17_HOLD_PIN + "; Assert-PinPublished 'after the final evidence write'")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert code == 16, log
+    assert "evidence rewrite failed" in log, log
+    assert ev["exitCode"] != 0 and "PROMOTED" not in (ev["result"] or ""), (ev["result"], ev["exitCode"])
+    assert ev["result"].startswith("PUBLISHED") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
 
 
 def test_r17_b3_a_guard_that_cannot_be_written_is_reported_as_unprovable_not_as_inside_the_evidence_dir(tmp_path):
@@ -8674,7 +8714,7 @@ def test_r17_b3_a_guard_that_cannot_be_written_is_reported_as_unprovable_not_as_
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
     assert code == 16, log
     assert "now inside -EvidenceDir" not in log and "retargeted" not in log, log
-    assert "IS published" in log and "could not be proved" in log, log
+    assert "WAS published" in log and "could not be proved" in log, log
 
 
 # B6 (INV-5): each path argument is resolved once.
@@ -8752,6 +8792,50 @@ def test_r17_b5_an_install_prefix_reached_through_a_drive_alias_is_refused_befor
     assert list(install.iterdir()) == [], "an argument refusal creates no install prefix"
 
 
+def _r17_make_junction(link, target):
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip(f"a junction cannot be made here: {made.stdout} {made.stderr}")
+
+
+def test_r17_a5_a_pin_inside_the_evidence_dir_through_a_junction_is_refused_before_anything_is_created(tmp_path):
+    # Adversary A5 on c56df76e, its input: -EvidenceDir <shared>\out (absent) and -PinFile <alias>\out\pin.json, <alias> a junction to <shared>. The
+    # lexical spellings differ; by final path the pin is INSIDE the evidence dir. The final-path preflight only tested the pin as an ancestor of the
+    # created directories, so New-Item created <shared>\out and the marker check refused afterwards.
+    shared = tmp_path / "shared"; shared.mkdir(); alias = tmp_path / "alias"; _r17_make_junction(alias, shared)
+    work = tmp_path / "work"; work.mkdir()
+    r = subprocess.run(_r15_promote_args(work, str(tmp_path / "install"), str(alias / "out" / "pin.json"), str(shared / "out")),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2 and "nothing created" in r.stdout and "-EvidenceDir" in r.stdout, (r.returncode, r.stdout, r.stderr)
+    assert not (shared / "out").exists() and not (tmp_path / "install").exists(), "an argument refusal creates nothing"
+
+
+def test_r17_a6_a_drive_root_argument_keeps_its_separator_before_the_final_path_lookup():
+    # Adversary A6 (advisory, in scope): the argument is trimmed to 'C:' and a lookup of 'C:' is drive-RELATIVE (the process's current directory on that
+    # drive), so the preflight judged the wrong directory. The helper that asks the operating system gets the root with its separator.
+    text = PROMOTER_SOURCE.read_text(encoding="utf-8")
+    start = text.index("$pinFinal = [System.IO.Path]::Combine((Get-FinalDirectoryPath")
+    block = text[start:text.index("nothing created\"; exit 2", start)]
+    assert "Get-FinalDirectoryPath $finalTarget[1]" not in block, "a trimmed drive root must not reach the final-path lookup as 'C:'"
+    assert "Join-UnderDirectory $finalTarget[1] ''" in block or "-match '^[A-Za-z]:$'" in block, block
+
+
+def test_r17_a1_the_shim_deadline_is_counted_from_the_same_instant_as_the_lane_stopwatch():
+    # Adversary A1 on c56df76e, its input: -TimeoutSec 1 and a launcher descheduled for 1100 ms between the stopwatch start and the deadline's own clock
+    # read. The deadline was sampled AFTER the stopwatch started (Get-CodexShimDeadline reads the clock itself), so it sat 1.1 s later than the lane's
+    # expiry and the version probe started after the lane had expired. The origin timestamp is now read BEFORE the stopwatch starts, and the deadline
+    # is that timestamp plus the budget, with no later clock read.
+    text = CANDIDATE.read_text(encoding="utf-8")
+    origin = "$laneOriginTimestamp = [System.Diagnostics.Stopwatch]::GetTimestamp()"
+    assert text.count(origin) == 1, "one origin timestamp"
+    sw = "$sw         = [System.Diagnostics.Stopwatch]::StartNew()"
+    started = "$startedUtc = (Get-Date).ToUniversalTime()"
+    deadline_line = "$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)"
+    assert text.count(deadline_line) == 1, "the deadline is the origin plus the budget"
+    assert text.index(origin) < text.index(started) < text.index(sw) < text.index(deadline_line) < text.index("$CodexExeStamp = Resolve-CodexExe")
+    assert "$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec" not in text, "no deadline sampled from a later clock read"
+
+
 # B7 (INV-6) and the hardening item: the fixture-cleanup helpers.
 def test_r17_b7_a_process_created_after_the_pid_file_was_written_is_never_the_fixtures_process():
     # Sol r15 INV-6's input: pid file mtime 1000000000 ns, the number reused by a process created at 1050000000 ns (50 ms later). The old 100 ms of
@@ -8759,13 +8843,13 @@ def test_r17_b7_a_process_created_after_the_pid_file_was_written_is_never_the_fi
     written = 1_000_000_000
     assert _pid_file_names_process(1_050_000_000, written) is False
     one_tick = 15_625_000   # the coarse clock's tick: how far a file's last-write time can lag the moment of the write
+    # r17 (adversary A7): no gray zone. A creation time up to one tick after the file's last-write time is the clock's lag; anything later (the
+    # adversary's 25 ms input included) is a reuse.
+    assert _pid_file_names_process(1_025_000_000, written) is False
     for offset in list(range(-1_000_000_000, 200_000_001, 1_000_000)) + [one_tick - 1, one_tick, one_tick + 1, 2 * one_tick - 1, 2 * one_tick, 2 * one_tick + 1]:
         got = _pid_file_names_process(written + offset, written)
-        if offset <= one_tick:
-            assert got is True, offset      # existed at the write, or within the clock's lag: it is the fixture's process
-        if offset > 2 * one_tick:
-            assert got is False, offset     # created later than any clock lag explains: a reuse
-    assert _PID_REUSE_SLACK_NS <= 2 * one_tick, "the slack covers the clock's lag and nothing more"
+        assert got is (offset <= one_tick), offset
+    assert _PID_REUSE_SLACK_NS == one_tick, "the slack covers the clock's lag and nothing more"
 
 
 def _r17_sleeper():
