@@ -781,6 +781,7 @@ function Get-CodexCliVersion {
         [Parameter(Mandatory = $true)][string]$CodexExe,
         [int]$TimeoutMs = 15000
     )
+    if ($TimeoutMs -le 0) { return $null }   # r18 (adversary pass 17 A5): no budget left, so not even the file lookup below is started
     $outerShimDeadline = $script:CodexShimDeadline
     try {
         if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) { return $null }
@@ -1578,8 +1579,8 @@ public sealed class MlvSuspendedChild : IDisposable {
         if (child.StandardOutput != null) try { child.StandardOutput.Dispose(); } catch { }
         if (child.StandardError != null) try { child.StandardError.Dispose(); } catch { }
       }
-      // r18 (adversary pass 16 A4, distinguished): this wait is CLEANUP, not lane work, and is not charged to the deadline. The child was terminated before
-      // it ever ran; the wait ends when that takes effect and is capped at 5000 ms, so a terminated child is not left unreaped.
+      // r18 (adversary pass 16 A4, distinguished): this wait is CLEANUP, not lane work, and is not charged to the deadline. The child has just been
+      // terminated; the wait ends when that takes effect and is capped at 5000 ms, so a terminated child is not left unreaped.
       if (!done && started) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); Close(pi.hProcess); }
       if (started) Close(pi.hThread);
       foreach (IntPtr h in new[] { inR, inW, outR, outW, errR, errW }) if (h != IntPtr.Zero) Close(h);
@@ -2724,10 +2725,11 @@ $CODEX_EXE_GLOBAL = $null
 # first probe, and every probe below takes what is left of that one deadline (Get-VersionProbeBudgetMs).
 # r18 (adversary pass 16 A1): ONE clock. r17 read a timestamp and then started the stopwatch, so a launcher descheduled between the two lines had two
 # expiries. $sw is now the only origin: the shim deadline is a tick count ON $sw (Get-LaneTimestamp reads it), as every other budget read and the
-# receipt's durationSec are. $startedUtc is the receipt's wall-clock stamp and bounds nothing.
+# receipt's durationSec are. $startedUtc is the receipt's wall-clock stamp, taken BEFORE $sw starts, so what readers derive from it is never later
+# than the lane's real budget (adversary pass 17 A2).
+$startedUtc = (Get-Date).ToUniversalTime()
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
 $script:CodexShimDeadline = [int64]($TimeoutSec * [double][System.Diagnostics.Stopwatch]::Frequency)
-$startedUtc = (Get-Date).ToUniversalTime()
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
         -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot `

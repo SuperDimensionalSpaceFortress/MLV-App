@@ -192,13 +192,12 @@ public sealed class MlvCappedStream {
     Pump = System.Threading.Tasks.Task.Run(() => {
       StringBuilder sb = new StringBuilder();
       char[] buffer = new char[4096];
-      try {
-        int n;
-        while ((n = reader.Read(buffer, 0, buffer.Length)) > 0) {
-          sb.Append(buffer, 0, n);
-          if (sb.Length > capChars) { Exceeded = true; break; }
-        }
-      } catch (IOException) { } catch (ObjectDisposedException) { }
+      int n;
+      // r18 (adversary pass 17 A3): a read that throws FAULTS the pump (its text is then not used), as ReadToEndAsync does; never a prefix.
+      while ((n = reader.Read(buffer, 0, buffer.Length)) > 0) {
+        sb.Append(buffer, 0, n);
+        if (sb.Length > capChars) { Exceeded = true; break; }
+      }
       return sb.ToString();
     });
   }
@@ -1129,8 +1128,14 @@ try {
 # r17 (sol r15 INV-3): the readback answers one of three things, never a bare boolean: MATCH, MISMATCH (the file holds other bytes, or the path leads
 # elsewhere) or UNREADABLE (the read itself failed, with the error). A sharing violation after a successful publication was reported as a retargeted
 # link while the new pin stayed published; the refusal now names the read failure and the publication state.
-function Get-PinReadback {
-    try { $published = [System.IO.File]::ReadAllBytes($PinFile) } catch {
+# r18 (adversary pass 17 A1): with -Hold the pin is opened for reading FIRST and stays open (readers only: no write, delete or replace), so the bytes the
+# last readback verifies are still the pin when the PROMOTED receipt is written. Another promotion's publication in that window fails there, exit 16.
+$script:pinHold = $null
+function Get-PinReadback([switch]$Hold) {
+    try {
+        if ($Hold) { $script:pinHold = [System.IO.File]::Open($PinFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read) }
+        $published = [System.IO.File]::ReadAllBytes($PinFile)
+    } catch {
         # r17 (adversary A3): a file that is no longer there (moved or removed by another process after the publication) is told apart from one that
         # exists and cannot be read; the .NET call's exception arrives wrapped, so the inner one is judged.
         $readError = $_.Exception; if ($null -ne $readError.InnerException) { $readError = $readError.InnerException }
@@ -1141,8 +1146,8 @@ function Get-PinReadback {
     return [pscustomobject]@{ State = 'MISMATCH'; Error = $null }
 }
 $pinRedirected = "-PinFile '$PinFile' does not hold the published pin (the file holds other bytes, or its path now leads into -EvidenceDir or elsewhere: a link on it was retargeted, or another writer replaced the pin, during the run)"
-function Assert-PinPublished([string]$Stage) {
-    $readback = Get-PinReadback
+function Assert-PinPublished([string]$Stage, [switch]$Hold) {
+    $readback = Get-PinReadback -Hold:$Hold
     if ($readback.State -eq 'MATCH') { return }
     if ($readback.State -eq 'ABSENT') {
         Stop-Promotion 16 "reading -PinFile '$PinFile' back $Stage failed: $($readback.Error); publication state: the File.Move of the new pin SUCCEEDED, but -PinFile no longer holds a file (it was moved or removed after the publication): the pin is NOT at that path now"
@@ -1199,12 +1204,14 @@ if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
     exit 16
 }
-Assert-PinPublished 'after the final evidence write'
-Assert-PinOutsideEvidence 'after the final evidence write'
-$evidence.result = $promotedText; $evidence.exitCode = 0
-if (-not (Write-Evidence)) {
-    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHED, final checks pending); the pin IS published at $PinFile"
-    exit 16
-}
+try {
+    Assert-PinPublished 'after the final evidence write' -Hold
+    Assert-PinOutsideEvidence 'after the final evidence write'
+    $evidence.result = $promotedText; $evidence.exitCode = 0
+    if (-not (Write-Evidence)) {
+        Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHED, final checks pending); the pin IS published at $PinFile"
+        exit 16
+    }
+} finally { if ($null -ne $script:pinHold) { $script:pinHold.Dispose() } }
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

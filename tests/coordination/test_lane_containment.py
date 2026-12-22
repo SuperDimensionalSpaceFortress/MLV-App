@@ -8832,7 +8832,7 @@ function New-FakeStopwatch {
     return $w
 }
 function ConvertTo-Faked([string]$Text) {
-    return $Text.Replace('[System.Diagnostics.Stopwatch]::GetTimestamp()', '(Get-FakeTimestamp)').Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-FakeStopwatch)')
+    return $Text.Replace('[System.Diagnostics.Stopwatch]::GetTimestamp()', '(Get-FakeTimestamp)').Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-FakeStopwatch)').Replace('(Get-Date).ToUniversalTime()', '(Get-FakeTimestamp)')
 }
 foreach ($wanted in @('Get-LaneTimestamp', 'Get-VersionProbeBudgetMs', 'Get-CodexShimDeadline')) {
     $wantedName = $wanted
@@ -8859,7 +8859,7 @@ $rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-
     foreach ($b in $blocks) { . $b; $script:now += [int64]([double]$case.gapMs * $freq / 1000.0) }
     $script:now = [math]::Max($script:now, $t0 + [int64]([double]$case.atMs * $freq / 1000.0))
     $laneLeft = [math]::Max(0.0, [math]::Floor($TimeoutSec * 1000.0 - $sw.Elapsed.TotalMilliseconds))
-    [pscustomobject]@{ laneLeftMs = $laneLeft; probeLeftMs = (Get-VersionProbeBudgetMs -CapMs 2000000)
+    [pscustomobject]@{ laneLeftMs = $laneLeft; stampLateMs = ($startedUtc - $sw.Origin) * 1000.0 / $freq; probeLeftMs = (Get-VersionProbeBudgetMs -CapMs 2000000)
         readLeftMs = [math]::Max(0.0, [math]::Floor(((Get-CodexShimDeadline -Ms 2000000000) - (Get-LaneTimestamp)) * 1000.0 / $freq)) }
 })
 [System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
@@ -8884,6 +8884,10 @@ def test_r18_a1_the_shim_budget_and_the_lane_budget_expire_together_across_a_des
     assert any(r["laneLeftMs"] > 0 for r in rows) and any(r["laneLeftMs"] == 0 for r in rows), "both sides of the bound are swept"
     bad = [(c, r) for c, r in zip(cases, rows) if not (r["laneLeftMs"] == r["probeLeftMs"] == r["readLeftMs"])]
     assert not bad, (len(bad), bad[:5])
+    # Adversary pass 17 A2, its input: a 120 s pause between the stopwatch start and the UTC stamp. The receipt's start (and the containment deadline and
+    # the in-flight window check-lane-model-currency.py derive from it) then sat later than the budget's origin. The stamp is never late.
+    late = [(c, r) for c, r in zip(cases, rows) if r["stampLateMs"] > 0]
+    assert not late, (len(late), late[:5])
 
 
 def test_r18_a1_the_launcher_reads_no_clock_beside_the_lane_stopwatch_for_the_shim_budget():
@@ -8897,7 +8901,8 @@ def test_r18_a2_a_refusal_can_never_stand_beside_a_durable_promoted_receipt(tmp_
     # the pin (FileShare.None). The readback after that write refused with exit 16, its rewrite failed, and PROMOTED / 0 stood beside exit 16.
     move = "        [System.IO.File]::Move($evidenceTemp, $evidenceFile, $true)\n"
     promoter = _r17_promoter_copy_replacing(
-        tmp_path, move, move + "        if ($evidence.exitCode -eq 0) { " + _HOLD_EVIDENCE + "; " + _R17_HOLD_PIN + " }\n")
+        # the second reader is another process: if the promoter's own hold refuses it, that failure is the reader's, never the promoter's
+        tmp_path, move, move + "        if ($evidence.exitCode -eq 0) { " + _HOLD_EVIDENCE + "; try { " + _R17_HOLD_PIN + " } catch { } }\n")
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
     assert ev["result"].startswith("PROMOTED") and ev["exitCode"] == 0, (ev["result"], ev["exitCode"])
     assert code == ev["exitCode"], (code, log)
@@ -8906,9 +8911,81 @@ def test_r18_a2_a_refusal_can_never_stand_beside_a_durable_promoted_receipt(tmp_
 def test_r18_a2_nothing_after_the_promoted_receipt_can_refuse():
     text = PROMOTER_SOURCE.read_text(encoding="utf-8")
     tail = text[text.index("$evidence.result = $promotedText; $evidence.exitCode = 0"):]
-    lines = [l for l in tail.splitlines()[1:] if l.strip() and not l.lstrip().startswith("#")]
+    lines = [l.strip() for l in tail.splitlines()[1:] if l.strip() and not l.lstrip().startswith("#")]
     assert lines[0] == "if (-not (Write-Evidence)) {" and lines[3] == "}", lines
-    assert len(lines) == 6 and lines[4].startswith("Write-Host ") and lines[5] == "exit 0", lines[4:]
+    rest = [l for l in lines[4:] if l != "} finally { if ($null -ne $script:pinHold) { $script:pinHold.Dispose() } }"]
+    assert len(rest) == 2 and rest[0].startswith("Write-Host ") and rest[1] == "exit 0", rest
+
+
+def test_r18_p17_a1_another_promotion_cannot_replace_the_pin_between_the_last_readback_and_the_promoted_receipt(tmp_path):
+    # Adversary pass 17 A1, its input: promotion A is paused after its last readback, promotion B publishes ITS pin at the same -PinFile, then A writes
+    # PROMOTED / 0 and exits 0 over B's bytes. B's publication (a File.Move with overwrite) is played at exactly that point.
+    anchor = "$evidence.result = $promotedText; $evidence.exitCode = 0"
+    other = "try { [System.IO.File]::WriteAllText($PinFile + '.b', 'B'); [System.IO.File]::Move($PinFile + '.b', $PinFile, $true) } catch { Write-Host 'B-REFUSED' }; "
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=_r17_promoter_copy_replacing(tmp_path, anchor, other + anchor))
+    assert code == 0 and ev["exitCode"] == 0, log
+    assert pin.read_text(encoding="utf-8") != "B", "exit 0 and a PROMOTED receipt over another promotion's pin"
+    assert "B-REFUSED" in log and json.loads(pin.read_text(encoding="utf-8"))["version"] == PIN_VERSION, log
+
+
+_R18_PUMP_HARNESS = r"""
+param([string]$Promoter, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Promoter, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Initialize-CappedStreamType' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text)); Initialize-CappedStreamType
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+public sealed class FaultingReader : TextReader {
+  readonly int good; readonly string fault; int reads;
+  public FaultingReader(int good, string fault) { this.good = good; this.fault = fault; }
+  public override int Read(char[] b, int i, int n) {
+    if (reads++ < good) { b[i] = '['; b[i + 1] = ']'; return 2; }
+    if (fault == "io") throw new IOException("injected"); if (fault == "disposed") throw new ObjectDisposedException("injected");
+    return 0;
+  }
+}
+'@
+$rows = @(foreach ($fault in @('none', 'io', 'disposed')) { foreach ($good in 0..4) {
+    $s = [MlvCappedStream]::new([FaultingReader]::new($good, $fault), 1000)
+    try { [void]$s.Pump.Wait(20000) } catch { }
+    [pscustomobject]@{ fault = $fault; good = $good; ok = $s.Pump.IsCompletedSuccessfully; text = $(if ($s.Pump.IsCompletedSuccessfully) { $s.Pump.Result } else { $null }) }
+} })
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def test_r18_p17_a3_a_stream_read_that_faults_is_never_a_successful_prefix(tmp_path):
+    # Adversary pass 17 A3, its input: the listing's first read returns '[]', the next read throws IOException. The capped pump swallowed the fault and
+    # answered '[]', an empty inventory, so no MCP server was disabled. Only end of stream (or the cap) completes the pump.
+    harness = tmp_path / "pump.ps1"; harness.write_text(_R18_PUMP_HARNESS, encoding="ascii"); out = tmp_path / "pump.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Promoter", str(PROMOTER_SOURCE), "-Out", str(out)],
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8")); assert len(rows) == 15
+    for row in rows:
+        assert row["ok"] is (row["fault"] == "none") and row["text"] == ("[]" * row["good"] if row["ok"] else None), row
+
+
+_R18_PROBE_HARNESS = r"""
+param([string]$Launcher)
+$ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
+$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CodexCliVersion' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$script:CodexShimDeadline = $null; $script:looked = 0
+function Test-Path { $script:looked++; return $false }
+foreach ($ms in @(0, 1)) { $script:looked = 0; $v = Get-CodexCliVersion -CodexExe 'C:\stalled\codex.cmd' -TimeoutMs $ms; "ms=$ms looked=$($script:looked) version=[$v]" }
+"""
+
+
+def test_r18_p17_a5_a_version_probe_with_no_budget_left_touches_no_file(tmp_path):
+    # Adversary pass 17 A5, its input: the pinned probe spent the lane's budget, then the global fallback was asked for with 0 ms and still ran its file
+    # lookup (5 s on a stalled mapped location). 0 ms does nothing; 1 ms still looks (the control).
+    harness = tmp_path / "probe.ps1"; harness.write_text(_R18_PROBE_HARNESS, encoding="ascii")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["ms=0 looked=0 version=[]", "ms=1 looked=1 version=[]"], (r.stdout, r.stderr)
 
 
 @pytest.mark.parametrize("argument", ["-EvidenceDir", "-PinRoot", "-PinFile"])
