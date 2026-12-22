@@ -1516,8 +1516,9 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     // comments and strings blanked, offsets kept), so spacing hides none. The four lines that define and undefine the two
     // lookup macros are pinned, each exactly once, and blanked. In the rest, a line splice is refused (it can cut any name in
     // two), and so is a lookup name that is not a direct call (a function pointer calls it later under another name).
-    // Limits: this reads text, not preprocessed C. A lookup under a name another macro builds or renames, or code an #if
-    // removes, is out of its reach.
+    // No other preprocessor line may stand in the loader, so no macro defined there hides a lookup or holds the gate.
+    // Limits: this reads text, not preprocessed C. A lookup under a name that a macro defined elsewhere builds or renames,
+    // or code an #if removes in the resolver, is out of its reach.
     QString text = body;
     QString code = codeOnly(body);
     for (const QString & line : {
@@ -1540,9 +1541,14 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
         text.replace(at, line.size(), blank);
         code.replace(at, line.size(), blank);
     }
-    // (adversary e96d5151:A1) or its trigraph, live under the -std=c99 llrawproc.c is built with: refused wherever it stands.
-    static const QRegularExpression splice(QStringLiteral("\\\\\\s*\\n|[?]{2}/"));
-    if (splice.match(text).hasMatch()) problems << QStringLiteral("a line splice in the loader");
+    // (adversary e96d5151:A1) or any trigraph, live under the -std=c99 llrawproc.c is built with.
+    static const QRegularExpression splice(QStringLiteral("\\\\\\s*\\n|[?]{2}"));
+    if (splice.match(text).hasMatch()) problems << QStringLiteral("a line splice or trigraph in the loader");
+    static const QRegularExpression directive(QStringLiteral("#|%:"));
+    if (directive.match(code).hasMatch()) problems << QStringLiteral("a preprocessor line in the loader besides the pinned ones");
+    // (adversary 1ef59656:A3) the text ends at the first column-0 brace: unbalanced, that is not the function's own end.
+    const auto balanced = [](const QString & c) { return c.count(QLatin1Char('{')) == c.count(QLatin1Char('}')); };
+    if (!balanced(code)) problems << QStringLiteral("the loader's braces do not balance");
     static const QRegularExpression lookupName(QStringLiteral(
         "\\b(?:LLRAWPROC_GPU_LOOKUP|LLRAWPROC_GPU_RESOLVE_TYPED|llrawproc_gpu_export_lookup|llrawproc_gpu_export_resolve)\\b(\\s*\\()?"));
     int lastLookup = -1;
@@ -1574,10 +1580,12 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     if (functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_lookup(")) != gatedLookup)
         problems << QStringLiteral("the lookup does not read the deadline before its GetProcAddress");
     const QString resolver = functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_resolve("));
-    if (!resolver.contains(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"))
-        || rawLookup.match(codeOnly(resolver)).hasMatch())
+    const QString resolverCode = codeOnly(resolver);
+    if (!resolverCode.contains(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"))
+        || rawLookup.match(resolverCode).hasMatch())
         problems << QStringLiteral("the resolver does not go through the gated lookup");
-    if (splice.match(resolver).hasMatch()) problems << QStringLiteral("a line splice in the resolver");
+    if (splice.match(resolver).hasMatch()) problems << QStringLiteral("a line splice or trigraph in the resolver");
+    if (!balanced(resolverCode)) problems << QStringLiteral("the resolver's braces do not balance");
     // The refused-lookup gate comes after the last lookup of any spelling.
     const QString refusedGate = QStringLiteral("    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }");
     const int refusedAt = code.indexOf(refusedGate);
@@ -1724,7 +1732,8 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
     const QString typedUndef = QStringLiteral("#undef LLRAWPROC_GPU_RESOLVE_TYPED\n");
     const QString lookupDefine = QStringLiteral("#define LLRAWPROC_GPU_LOOKUP(symbol) llrawproc_gpu_export_lookup(g->dll, symbol, &lookup_refused)\n");
     const QString resolverLookup = QStringLiteral("    FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n");
-    for (const QString & anchor : {lastCallback, firstCallbackIf, gate, lookupUndef, typedUndef, lookupDefine, resolverLookup})
+    const QString loaderEnd = QStringLiteral("    g->notch_configured = 0;\n\n    return 1;\n}\n");
+    for (const QString & anchor : {lastCallback, firstCallbackIf, gate, lookupUndef, typedUndef, lookupDefine, resolverLookup, loaderEnd})
         ASSERT_EQ(1, (int)llrawproc.count(anchor));
     const auto with = [&llrawproc](const QString & anchor, const QString & replacement) {
         QString mutant = llrawproc;
@@ -1733,9 +1742,11 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
     };
     const QString afterCallback = QStringLiteral("a lookup after the first callback");
     const QString afterGate = QStringLiteral("no abandon after a refused lookup, before the mark");
-    const QString spliced = QStringLiteral("a line splice in ");
+    const QString spliced = QStringLiteral("a line splice or trigraph in the ");
     const QString notACall = QStringLiteral("a lookup name that is not a direct call");
     const QString notPinned = QStringLiteral("not the one pinned lookup macro line");
+    const QString directive = QStringLiteral("a preprocessor line in the loader besides the pinned ones");
+    const QString cutShort = QStringLiteral("braces do not balance");
     struct Row { const char * name; QString mutant; QString problem; };
     const std::vector<Row> rows = {
         // shape 1 and its siblings: any spacing between the name and its parenthesis
@@ -1762,6 +1773,18 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         {"function pointer", with(lookupDefine, lookupDefine + QStringLiteral("    FARPROC (* late)(HMODULE, const char *, int *) = llrawproc_gpu_export_lookup;\n")), notACall},
         {"parenthesized name", with(lastCallback, lastCallback + QStringLiteral("        (void)(llrawproc_gpu_export_lookup)(g->dll, \"igpu_recon_describe\", &lookup_refused);\n")), notACall},
         {"changed macro", with(lookupDefine, QStringLiteral("#define LLRAWPROC_GPU_LOOKUP(symbol) other_lookup(g->dll, symbol, &lookup_refused)\n")), notPinned},
+        // (adversary 1ef59656:A1, A2) the gate or an #undef that is only another macro's text, and other directives
+        {"gate in a macro's text", with(gate, QStringLiteral("#define MLV_UNUSED_REFUSAL /**/") + gate.trimmed()), directive},
+        {"lookup #undef in a macro's text", with(lookupUndef, QStringLiteral("#define MLV_KEEP_LOOKUP ") + lookupUndef), directive},
+        {"typed #undef in a macro's text", with(typedUndef, QStringLiteral("#define MLV_KEEP_TYPED ") + typedUndef), directive},
+        {"second define", with(lookupDefine, lookupDefine + QStringLiteral("#define LLRAWPROC_GPU_LOOKUP(symbol)  llrawproc_gpu_export_lookup(g->dll, symbol, &lookup_refused)\n")), directive},
+        {"gate under #if 0", with(gate, QStringLiteral("#if 0\n") + gate).replace(typedUndef, QStringLiteral("#endif\n") + typedUndef), directive},
+        {"digraph directive", with(lookupDefine, lookupDefine + QStringLiteral("%:define LATE_LOOKUP LLRAWPROC_GPU_LOOKUP\n")), directive},
+        // (adversary 1ef59656:A3) an inner block closed in column 0 ends the text the guard reads, ahead of a late lookup
+        {"loader cut short", with(loaderEnd, QStringLiteral("    {\n        (void)0;\n}\n    (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n") + loaderEnd), QStringLiteral("the loader's ") + cutShort},
+        {"resolver cut short", with(resolverLookup, resolverLookup + QStringLiteral("    {\n        (void)0;\n}\n    if(!proc) proc = GetProcAddress(dll, name);\n")), QStringLiteral("the resolver's ") + cutShort},
+        // (adversary 1ef59656:A6) the resolver's gated call only in a comment
+        {"commented resolver call", with(resolverLookup, QStringLiteral("    /*\n") + resolverLookup + QStringLiteral("    */\n    FARPROC proc = NULL;\n")), QStringLiteral("the resolver does not go through the gated lookup")},
         // the same spacing on a callback, which moves the first callback the lookups are compared with
         {"spaced callback", with(firstCallbackIf, QStringLiteral("        if(sequence.typed) (void)sequence.typed ();\n") + firstCallbackIf),
          QStringLiteral("a callback spelled with spacing")},
