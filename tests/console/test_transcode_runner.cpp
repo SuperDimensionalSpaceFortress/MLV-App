@@ -337,15 +337,15 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
 #ifdef Q_OS_WIN
     const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 6 127.0.0.1 >nul")};
 #else
-    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("sleep 6")};
+    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 6")};
 #endif
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("long_cancel.mlv")}}));
     QElapsedTimer timer;
     timer.start();
     runner.cancel();
     ASSERT_TRUE(runner.isKillTimerActive());
-    // Sweep repeated cancel() calls across the 1500 ms deadline (0, 200, 600, 1100, 1450, 1499 ms)
-    // and assert the remaining kill deadline never resets upward when re-cancelled.
+    // Sweep repeated cancel() calls across the 1500 ms deadline (0, 1, 200, 600, 1000, 1200 ms)
+    // and assert every single row executes while the kill timer stays active without extending.
     int repeatChecks = 0;
     {
         const int beforeRem = runner.killTimerRemainingMs();
@@ -355,15 +355,14 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
         ASSERT_TRUE(afterRem <= beforeRem);
         ++repeatChecks;
     }
-    const int repeatOffsets[] = {200, 600, 1100, 1450, 1499};
+    const int repeatOffsets[] = {1, 200, 600, 1000, 1200};
     for (int offset : repeatOffsets) {
         const qint64 waitUntilOffset = offset - timer.elapsed();
         if (waitUntilOffset >= 1) {
             pumpUntilDone(static_cast<int>(waitUntilOffset), [&]() { return finishedFired; });
         }
-        if (finishedFired || !runner.isKillTimerActive()) {
-            break;
-        }
+        ASSERT_FALSE(finishedFired);
+        ASSERT_TRUE(runner.isKillTimerActive());
         const int beforeRem = runner.killTimerRemainingMs();
         runner.cancel();
         ASSERT_TRUE(runner.isKillTimerActive());
@@ -374,16 +373,13 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
         }
         ++repeatChecks;
     }
-    ASSERT_TRUE(repeatChecks >= 1);
+    ASSERT_EQ(repeatChecks, 6);
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
     const qint64 elapsed = timer.elapsed();
     ASSERT_TRUE(cancelledOut);
-    // Windows cmd.exe ignores graceful WM_CLOSE so force-kill timing exercises the 1500 ms floor;
-    // Unix /bin/sh may exit immediately on SIGTERM, so the floor applies only on Windows.
+    // Windows cmd.exe ignores WM_CLOSE and Unix traps SIGTERM so force-kill timing exercises 1500 ms.
     // Avoid a brittle 2000 ms ceiling since Qt may deliver a non-extended 1500 ms timer late under load.
-#ifdef Q_OS_WIN
     ASSERT_TRUE(elapsed >= 1450);
-#endif
     ASSERT_TRUE(elapsed <= 5000);
 }
 
@@ -591,4 +587,101 @@ TEST(TranscodeRunner, SecondFinishedListenerReceivesOriginalPayloadWhenFirstRest
         ASSERT_TRUE(firstSeenErr.isEmpty());
         ASSERT_TRUE(firstSeenCancelled);
     }
+}
+
+TEST(TranscodeRunner, SecondTaskStartedListenerReceivesValidPathWhenFirstRestartsBatch)
+{
+    TranscodeJobRunner runner;
+    bool restarted = false;
+    QStringList seenByListener2;
+    int finishedCount = 0;
+    QStringList finalOk;
+
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &path) {
+        if (!restarted && path == QStringLiteral("a2.mlv")) {
+            restarted = true;
+            runner.cancelAndWait(2000);
+            ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), QStringLiteral("b_after_start.mlv")}}));
+        }
+    }, Qt::DirectConnection);
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &path) {
+        if (restarted) {
+            seenByListener2.append(path);
+        }
+    }, Qt::DirectConnection);
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        ++finishedCount;
+        finalOk = s;
+    });
+
+    ASSERT_TRUE(runner.start({
+        {shellExe(), exitArgs(0), QStringLiteral("a1.mlv")},
+        {shellExe(), exitArgs(0), QStringLiteral("a2.mlv")},
+    }));
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+    ASSERT_TRUE(restarted);
+    // Nested start([B]) delivers b_after_start.mlv first, then outer listener 2 still receives valid a2.mlv.
+    ASSERT_EQ(seenByListener2.size(), 2);
+    ASSERT_TRUE(seenByListener2[0] == QStringLiteral("b_after_start.mlv"));
+    ASSERT_TRUE(seenByListener2[1] == QStringLiteral("a2.mlv"));
+    ASSERT_EQ(finalOk.size(), 1);
+    ASSERT_TRUE(finalOk[0] == QStringLiteral("b_after_start.mlv"));
+}
+
+TEST(TranscodeRunner, CancelAndWaitNegativeTimeoutStillKillsUnresponsiveChild)
+{
+    TranscodeJobRunner runner;
+#ifdef Q_OS_WIN
+    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 10 127.0.0.1 >nul")};
+#else
+    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 10")};
+#endif
+    ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("unresp.mlv")}}));
+    QElapsedTimer timer;
+    timer.start();
+    // With qMax(0, -3)==0, kill() fires immediately without hanging on -1; pump briefly for OS reaping.
+    runner.cancelAndWait(-3);
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+    ASSERT_TRUE(timer.elapsed() <= 5000);
+}
+
+TEST(TranscodeRunner, SynchronousFinishedRestartKeepsReplacementBatchRunning)
+{
+    TranscodeJobRunner runner;
+    bool restarted = false;
+    int finishedCount = 0;
+    QStringList succeededOut;
+    QStringList errorsOut;
+    bool cancelledOut = true;
+
+#ifdef Q_OS_WIN
+    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 10 127.0.0.1 >nul")};
+#else
+    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 10")};
+#endif
+
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &e, bool c) {
+        if (!restarted) {
+            restarted = true;
+            ASSERT_TRUE(runner.start({
+                {QStringLiteral("mlvapp_nonexistent_raw2mlv_binary_12345"), {}, QStringLiteral("b_missing.mlv")},
+                {shellExe(), exitArgs(0), QStringLiteral("b_ok.mlv")},
+            }));
+            return;
+        }
+        ++finishedCount;
+        succeededOut = s;
+        errorsOut = e;
+        cancelledOut = c;
+    }, Qt::DirectConnection);
+
+    ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("a_long.mlv")}}));
+    runner.cancelAndWait(2000);
+    ASSERT_TRUE(restarted);
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+    ASSERT_EQ(finishedCount, 1);
+    ASSERT_FALSE(cancelledOut);
+    ASSERT_EQ(succeededOut.size(), 1);
+    ASSERT_TRUE(succeededOut[0] == QStringLiteral("b_ok.mlv"));
+    ASSERT_EQ(errorsOut.size(), 1);
 }

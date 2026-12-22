@@ -63,6 +63,9 @@ public:
         ++m_generation;
         m_cancelled = false;
         m_hasActiveProcess = false;
+        // Detach any prior QProcess so synchronous FailedToStart/finished replacement
+        // leaves Qt's unwinding callbacks isolated on the retired instance.
+        detachProcess();
 
         if (m_tasks.isEmpty()) {
             emitFinished();
@@ -94,17 +97,23 @@ public:
         if (!m_slotBusy && (!m_process || m_process->state() == QProcess::NotRunning)) {
             return;
         }
+        const int boundedMs = qMax(0, timeoutMs);
+        const int halfWait = boundedMs / 2;
+        QPointer<QProcess> proc(m_process);
+        const quint64 batchGen = m_batchGeneration;
         m_killTimer.stop();
         ++m_generation;
         m_cancelled = true;
-        if (m_process && m_process->state() != QProcess::NotRunning) {
-            m_process->terminate();
-            if (!m_process->waitForFinished(timeoutMs / 2)) {
-                m_process->kill();
-                m_process->waitForFinished(timeoutMs / 2);
+        if (proc && proc->state() != QProcess::NotRunning) {
+            proc->terminate();
+            if (!proc->waitForFinished(halfWait)) {
+                if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                    proc->waitForFinished(halfWait);
+                }
             }
         }
-        if (m_process && m_process->state() == QProcess::NotRunning) {
+        if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
             m_hasActiveProcess = false;
             m_slotBusy = false;
         }
@@ -126,23 +135,36 @@ private:
         emit finished(succeeded, errors, cancelled);
     }
 
+    void detachProcess()
+    {
+        if (!m_process) {
+            return;
+        }
+        QProcess *oldProc = m_process;
+        m_process = nullptr;
+        oldProc->disconnect(this);
+        oldProc->deleteLater();
+    }
+
     void ensureProcess()
     {
         if (m_process) {
             return;
         }
-        m_process = new QProcess(this);
-        m_process->setProcessChannelMode(QProcess::MergedChannels);
+        QProcess *proc = new QProcess(this);
+        m_process = proc;
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+        QPointer<QProcess> procGuard(proc);
 
-        connect(m_process,
+        connect(proc,
                 QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this,
-                [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                    if (!m_hasActiveProcess || !m_process) {
+                [this, procGuard](int exitCode, QProcess::ExitStatus exitStatus) {
+                    if (!m_hasActiveProcess || !procGuard || m_process != procGuard) {
                         return;
                     }
                     // Only free/advance once the child process has fully exited.
-                    if (m_process->state() != QProcess::NotRunning) {
+                    if (procGuard->state() != QProcess::NotRunning) {
                         return;
                     }
                     m_killTimer.stop();
@@ -183,14 +205,14 @@ private:
                     scheduleNext();
                 });
 
-        connect(m_process,
+        connect(proc,
                 &QProcess::errorOccurred,
                 this,
-                [this](QProcess::ProcessError error) {
-                    if (!m_hasActiveProcess || error != QProcess::FailedToStart || !m_process) {
+                [this, procGuard](QProcess::ProcessError error) {
+                    if (!m_hasActiveProcess || error != QProcess::FailedToStart || !procGuard || m_process != procGuard) {
                         return;
                     }
-                    if (m_process->state() != QProcess::NotRunning) {
+                    if (procGuard->state() != QProcess::NotRunning) {
                         return;
                     }
                     m_killTimer.stop();
@@ -242,13 +264,16 @@ private:
         m_killTimer.stop();
         ++m_generation;
         ensureProcess();
-        m_activeIndex = m_nextIndex++;
-        const TranscodeTask &task = m_tasks.at(m_activeIndex);
+        const int activeIdx = m_nextIndex++;
+        m_activeIndex = activeIdx;
+        const int total = m_tasks.size();
+        const TranscodeTask task = m_tasks.at(activeIdx);
+        const QString outputPath = task.outputPath;
         m_hasActiveProcess = true;
         const quint64 batchGen = m_batchGeneration;
         const quint64 launchGen = m_generation;
         QPointer<TranscodeJobRunner> self(this);
-        emit taskStarted(m_activeIndex, m_tasks.size(), task.outputPath);
+        emit taskStarted(activeIdx, total, outputPath);
         if (!self || m_batchGeneration != batchGen) {
             return;
         }
