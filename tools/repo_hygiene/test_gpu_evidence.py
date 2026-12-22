@@ -3385,3 +3385,45 @@ Write-Output 'R82_PWSH_OK'
                 runDir=str(attempt_dir), reason='AGENT_BUSY', exitCode=20,
                 startedUtc='2026-W42-1T195900Z'))
             self.assertEqual(gate.assess(plan, attempt_dir), ('reconcile', 'invalid venue baseline timestamp'))
+
+    def test_r159_lr01_timestamp_window_and_ascii_digits(self):
+        # sol r158 provisional / fable r158 hardening: reject non-ASCII decimal digits.
+        with self.assertRaisesRegex(ValueError, 'invalid timestamp format'):
+            gate._parse_utc('\uff12\uff10\uff12\uff16-12-22T13:00:00Z')
+
+        # key3 opus r158 B2 (LR-01) + fable r158 hardening: pin every process timestamp window bound
+        # including startedAtUtc, endedAtUtc, exitedAtUtc, exitObservedAtUtc, and 100 ns precision.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binding = dict(exe=HEX, dll='a' * 64, debayer='b' * 64)
+            gate.publish(root / 'binding.json', binding)
+            plan = dict(source=SHA, host='bachelor', attempt=1)
+            row = dict(scale=2, mode='warm', frames=3, cuda_frames=3)
+            base_proc = dict(id=123, exitCode=0, timedOut=False,
+                             startedAtUtc='2026-11-19T07:00:00Z',
+                             endedAtUtc='2026-11-19T07:00:10Z')
+            executable = dict(sha256=HEX, embeddedCommit=SHA, dirty=0)
+            base_mod = dict(binding, host='bachelor', pid=123, attempt=1, scale=2, mode='warm',
+                            binding=gate.digest(root / 'binding.json'),
+                            observedUtc='2026-11-19T07:00:01Z')
+            cases = [
+                ('startedAtUtc_after_observed', dict(startedAtUtc='2026-11-19T07:00:05Z'), {}),
+                ('endedAtUtc_before_observed', dict(endedAtUtc='2026-11-19T07:00:00Z'), {}),
+                ('exitedAtUtc_before_observed', dict(exitedAtUtc='2026-11-19T07:00:00Z'), {}),
+                ('exitObservedAtUtc_before_observed', dict(exitObservedAtUtc='2026-11-19T07:00:00Z'), {}),
+                ('100ns_observed_before_start',
+                 dict(startedAtUtc='2026-12-22T13:00:00.0000009Z', endedAtUtc='2026-12-22T13:00:10Z'),
+                 dict(observedUtc='2026-12-22T13:00:00.0000001Z')),
+                ('100ns_observed_after_end',
+                 dict(startedAtUtc='2026-12-22T13:00:00Z', endedAtUtc='2026-12-22T13:00:00.0000001Z'),
+                 dict(observedUtc='2026-12-22T13:00:00.0000009Z')),
+            ]
+            for name, proc_patch, mod_patch in cases:
+                gate.publish(root / 'preview-2-warm.receipt.json', dict(
+                    process=dict(base_proc, **proc_patch),
+                    inputBindings=dict(executable=executable),
+                    validation=dict(ok=True, presentedFrames=3),
+                ))
+                gate.publish(root / 'preview-2-warm.modules.json', dict(base_mod, **mod_patch))
+                with self.subTest(case=name), self.assertRaisesRegex(ValueError, 'preview process mismatch'):
+                    gate.check_modules(root, binding, plan, row)

@@ -1142,7 +1142,7 @@ $manifest = @{ deploy = $deploy }
         self.assertIn("$ResultSlot.value = $res", lock_src)
         self.assertIn("$ResultSlot.done = $true", lock_src)
         self.assertIn("$DoneEvent.Set()", lock_src)
-        self.assertIn("if ($compileResult.done)", lock_src)
+        self.assertIn("if ($snapDone)", lock_src)
         self.assertIn("catch {\n                    $res = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }", lock_src)
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Invalid PwshExe must fail fast, not spin until 600 s deadline.
@@ -1269,7 +1269,14 @@ $manifest = @{ deploy = $deploy }
         )
         self.assertIn(
             "$cts.Cancel()\n"
-            "                    if ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks) {",
+            "                    [System.Threading.Monitor]::Enter($compileResult.sync)\n"
+            "                    try {\n"
+            "                        $snapDone = [bool]$compileResult.done\n"
+            "                        $snapTicks = [long]$compileResult.publishedTicks\n"
+            "                    } finally {\n"
+            "                        [System.Threading.Monitor]::Exit($compileResult.sync)\n"
+            "                    }\n"
+            "                    if ($snapDone -and $snapTicks -gt 0L -and $snapTicks -lt $deadlineTicks) {",
             text,
         )
         # Behavioral check: force $remMs = 0 with a pre-deadline error published right as $cts.Cancel() executes;
@@ -1283,14 +1290,14 @@ $manifest = @{ deploy = $deploy }
             "Start-Sleep -Milliseconds 600; $ResultSlot.value = $res",
             1,
         )
-        needle = "$cts.Cancel()\n                    if ($compileResult.done"
+        needle = "$cts.Cancel()\n                    [System.Threading.Monitor]::Enter($compileResult.sync)"
         self.assertIn(needle, fn)
         fn = fn.replace(
             needle,
             "$cts.Cancel(); "
             "$compileResult.value = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = 7; err = 'boom-sub-ms'; asmBytes = $null }; "
             "$compileResult.publishedTicks = $deadlineTicks - 10L; "
-            "$compileResult.done = $true\n                    if ($compileResult.done",
+            "$compileResult.done = $true\n                    [System.Threading.Monitor]::Enter($compileResult.sync)",
             1,
         )
         with tempfile.TemporaryDirectory() as tmp:
@@ -1311,3 +1318,100 @@ $manifest = @{ deploy = $deploy }
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("boom-sub-ms", proc.stdout, proc.stdout + proc.stderr)
             self.assertNotIn("RETURNED HELD=False", proc.stdout, proc.stdout + proc.stderr)
+
+    def test_r159_worker_sub_ms_tail_atomic_publish_and_caller_sweep(self):
+        """key3 opus r158 B1 + fable r158 hardening: worker/stderr/lock/mutex loops spin sub-ms tails,
+        publish/read is Monitor-locked, and caller sweeps both sides of deadlineTicks."""
+        text = (ROOT / "tools" / "build-release.ps1").read_text(encoding="utf-8")
+        self.assertIn(
+            "if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {",
+            text,
+        )
+        self.assertIn("[System.Threading.Monitor]::Enter($ResultSlot.sync)", text)
+        self.assertIn("[System.Threading.Monitor]::Exit($ResultSlot.sync)", text)
+        self.assertEqual(text.count("[System.Threading.Thread]::SpinWait(64)"), 6)
+
+        start = text.index("function Enter-BuildPackageLock")
+        end = text.index("\nfunction Exit-BuildPackageLock", start)
+        base_fn = text[start:end]
+
+        # 1) Worker sub-ms behavioral check: simulate remMs=0 while now < DeadlineTicks; worker must NOT kill early
+        # and must return the child exit-7 error published inside the final millisecond.
+        worker_fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 3000", 1)
+        old_worker_rem = (
+            "$remMs = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))\n"
+            "                                            if ($remMs -le 0) {"
+        )
+        self.assertIn(old_worker_rem, worker_fn)
+        worker_fn = worker_fn.replace(
+            old_worker_rem,
+            "$remMs = 0\n"
+            "                                            if ($remMs -le 0) {",
+            1,
+        )
+        worker_fn = worker_fn.replace(
+            "Add-Type -TypeDefinition ([IO.File]::ReadAllText(`$CsPath, [Text.UTF8Encoding]::new(`$false))) -OutputAssembly `$DllPath",
+            "[Console]::Error.Write('boom-worker-sub-ms'); exit 7",
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out" / "pkg"
+            ps = Path(tmp) / "worker_subms_probe.ps1"
+            ps.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + worker_fn + "\n"
+                + "try { $r = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; \"RETURNED HELD=$($r.held)\" }\n"
+                + "catch { \"THREW=$($_.Exception.Message)\" }\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(ps)],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, LOCK_DEST=str(dest)),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("boom-worker-sub-ms", proc.stdout, proc.stdout + proc.stderr)
+            self.assertNotIn("RETURNED HELD=False", proc.stdout, proc.stdout + proc.stderr)
+
+        # 2) Caller post-cancel deadline sweep: D-10000 and D-1 throw; D and D+1 return HELD=False.
+        needle = "$cts.Cancel()\n                    [System.Threading.Monitor]::Enter($compileResult.sync)"
+        self.assertIn(needle, base_fn)
+        cases = [(-10000, True), (-1, True), (0, False), (1, False)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, (delta, should_throw) in enumerate(cases):
+                fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 500", 1)
+                fn = fn.replace(
+                    "$ResultSlot.value = $res",
+                    "Start-Sleep -Milliseconds 1200; $ResultSlot.value = $res",
+                    1,
+                )
+                fn = fn.replace(
+                    needle,
+                    "$cts.Cancel(); [Console]::WriteLine('INJECTED=1'); "
+                    "$compileResult.value = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = 7; err = 'boom-sweep'; asmBytes = $null }; "
+                    f"$compileResult.publishedTicks = $deadlineTicks + ({delta}L); "
+                    "$compileResult.done = $true\n                    [System.Threading.Monitor]::Enter($compileResult.sync)",
+                    1,
+                )
+                dest = Path(tmp) / f"out-{idx}" / "pkg"
+                ps = Path(tmp) / f"sweep_{idx}.ps1"
+                ps.write_text(
+                    "$ErrorActionPreference = 'Stop'\n"
+                    + fn + "\n"
+                    + "try { $r = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; \"RETURNED HELD=$($r.held)\" }\n"
+                    + "catch { \"THREW=$($_.Exception.Message)\" }\n",
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(ps)],
+                    capture_output=True, text=True, timeout=30,
+                    env=dict(os.environ, LOCK_DEST=str(dest)),
+                )
+                self.assertEqual(proc.returncode, 0, f"delta={delta}: {proc.stdout}{proc.stderr}")
+                self.assertIn("INJECTED=1", proc.stdout, f"delta={delta} did not reach injection: {proc.stdout}{proc.stderr}")
+                if should_throw:
+                    self.assertIn("boom-sweep", proc.stdout, f"delta={delta}: {proc.stdout}{proc.stderr}")
+                    self.assertNotIn("RETURNED HELD=False", proc.stdout, f"delta={delta}: {proc.stdout}{proc.stderr}")
+                else:
+                    self.assertIn("RETURNED HELD=False", proc.stdout, f"delta={delta}: {proc.stdout}{proc.stderr}")
+                    self.assertNotIn("boom-sweep", proc.stdout, f"delta={delta}: {proc.stdout}{proc.stderr}")

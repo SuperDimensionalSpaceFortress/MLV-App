@@ -472,7 +472,7 @@ public static class MLVBuildReleaseFinalPath {
         $pwshExe = (Get-Process -Id $PID).Path
         if (-not $pwshExe) { $pwshExe = 'pwsh' }
         $cts = [System.Threading.CancellationTokenSource]::new()
-        $compileResult = [hashtable]::Synchronized(@{ done = $false; value = $null; publishedTicks = 0L })
+        $compileResult = [hashtable]::Synchronized(@{ done = $false; value = $null; publishedTicks = 0L; sync = [object]::new() })
         $doneEvent = [System.Threading.ManualResetEventSlim]::new($false)
         $compilePs = [powershell]::Create()
         $compileCompleted = $false
@@ -525,19 +525,33 @@ public static class MLVBuildReleaseFinalPath {
                                         $null = $proc.StandardOutput.ReadToEndAsync()
                                         $killed = $false
                                         while (-not $proc.HasExited) {
-                                            $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
-                                            if ($CancelToken.IsCancellationRequested -or $remMs -le 0) {
+                                            if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
                                                 try { $proc.Kill($true) } catch {}
                                                 $killed = $true
                                                 break
+                                            }
+                                            $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+                                            if ($remMs -le 0) {
+                                                [System.Threading.Thread]::SpinWait(64)
+                                                continue
                                             }
                                             if ($proc.WaitForExit([Math]::Min(200, $remMs))) { break }
                                         }
                                         if ($killed -or $CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
                                             $res = [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
                                         } elseif ($proc.ExitCode -ne 0) {
-                                            $errRem = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
-                                            $errText = if ($errRem -gt 0) { try { if ($errTask.Wait([Math]::Min(200, $errRem))) { $errTask.Result } else { '' } } catch { '' } } else { '' }
+                                            $errText = ''
+                                            try {
+                                                while (-not $errTask.IsCompleted -and [System.Diagnostics.Stopwatch]::GetTimestamp() -lt $DeadlineTicks) {
+                                                    $errRem = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+                                                    if ($errRem -le 0) {
+                                                        [System.Threading.Thread]::SpinWait(64)
+                                                        continue
+                                                    }
+                                                    if ($errTask.Wait([Math]::Min(200, $errRem))) { break }
+                                                }
+                                                if ($errTask.IsCompleted) { $errText = $errTask.Result }
+                                            } catch { $errText = '' }
                                             $res = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = $proc.ExitCode; err = $errText; asmBytes = $null }
                                         } else {
                                             $bytes = [IO.File]::ReadAllBytes($dllPath)
@@ -554,9 +568,14 @@ public static class MLVBuildReleaseFinalPath {
                     # PR 1098 r156/r157 (sol r155 #1, r156 #1): publish outcome + timestamp and signal
                     # DoneEvent BEFORE best-effort cleanup so slow Remove-Item can never turn a
                     # pre-deadline compile result or startup error into an exit-11 timeout.
-                    $ResultSlot.value = $res
-                    $ResultSlot.publishedTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
-                    $ResultSlot.done = $true
+                    [System.Threading.Monitor]::Enter($ResultSlot.sync)
+                    try {
+                        $ResultSlot.value = $res
+                        $ResultSlot.publishedTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()
+                        $ResultSlot.done = $true
+                    } finally {
+                        [System.Threading.Monitor]::Exit($ResultSlot.sync)
+                    }
                     try { $DoneEvent.Set() } catch {}
                     if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
                     if ($createdDir) {
@@ -568,26 +587,39 @@ public static class MLVBuildReleaseFinalPath {
             $ar = $compilePs.BeginInvoke()
             $waitHandles = [System.Threading.WaitHandle[]]@($ar.AsyncWaitHandle, $doneEvent.WaitHandle)
             while ($true) {
-                if ($compileResult.done) {
+                $snapDone = $false
+                [System.Threading.Monitor]::Enter($compileResult.sync)
+                try { $snapDone = [bool]$compileResult.done } finally { [System.Threading.Monitor]::Exit($compileResult.sync) }
+                if ($snapDone) {
                     $compileCompleted = $true
                     $runspaceFinished = $ar.IsCompleted
                     break
                 }
                 $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                 if ($remMs -le 0) {
-                    if ($compileResult.done) {
+                    [System.Threading.Monitor]::Enter($compileResult.sync)
+                    try { $snapDone = [bool]$compileResult.done } finally { [System.Threading.Monitor]::Exit($compileResult.sync) }
+                    if ($snapDone) {
                         $compileCompleted = $true
                         $runspaceFinished = $ar.IsCompleted
                         break
                     }
-                    # PR 1098 r158 (sol r157 #1): avoid rounding sub-ms tails down to an early exit-11
-                    # timeout, and re-check pre-deadline publication after Cancel() before giving up.
+                    # PR 1098 r158/r159 (sol r157 #1, key3 opus r158, fable r158): avoid rounding sub-ms
+                    # tails down to an early exit-11 timeout, and re-check pre-deadline publication atomically
+                    # after Cancel() before giving up.
                     if ([System.Diagnostics.Stopwatch]::GetTimestamp() -lt $deadlineTicks) {
                         [System.Threading.Thread]::SpinWait(64)
                         continue
                     }
                     $cts.Cancel()
-                    if ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks) {
+                    [System.Threading.Monitor]::Enter($compileResult.sync)
+                    try {
+                        $snapDone = [bool]$compileResult.done
+                        $snapTicks = [long]$compileResult.publishedTicks
+                    } finally {
+                        [System.Threading.Monitor]::Exit($compileResult.sync)
+                    }
+                    if ($snapDone -and $snapTicks -gt 0L -and $snapTicks -lt $deadlineTicks) {
                         $compileCompleted = $true
                         $runspaceFinished = $ar.IsCompleted
                         break
@@ -601,14 +633,22 @@ public static class MLVBuildReleaseFinalPath {
                     break
                 }
             }
-            $publishedBeforeDeadline = ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks)
+            [System.Threading.Monitor]::Enter($compileResult.sync)
+            try {
+                $finalDone = [bool]$compileResult.done
+                $finalTicks = [long]$compileResult.publishedTicks
+                $finalValue = $compileResult.value
+            } finally {
+                [System.Threading.Monitor]::Exit($compileResult.sync)
+            }
+            $publishedBeforeDeadline = ($finalDone -and $finalTicks -gt 0L -and $finalTicks -lt $deadlineTicks)
             if (-not $publishedBeforeDeadline -and [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                 $cts.Cancel()
                 return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
             }
             $cr = $null
-            if ($compileResult.done) {
-                $cr = $compileResult.value
+            if ($finalDone) {
+                $cr = $finalValue
             } else {
                 $compileOut = @($compilePs.EndInvoke($ar))
                 if (-not $compileOut.Count) {
@@ -661,15 +701,17 @@ public static class MLVBuildReleaseFinalPath {
             $candidate = $lockType::TryOpenLockFile($lockPath, $deadlineTicks, [ref]$timedOut)
         } catch [System.Management.Automation.MethodInvocationException] {
             if ($_.Exception.InnerException -is [IO.IOException]) {
+                if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) { break }
                 $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
-                if ($remAfter -le 0) { break }
+                if ($remAfter -le 0) { [System.Threading.Thread]::SpinWait(64); continue }
                 Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
                 continue
             }
             throw $_.Exception.InnerException
         } catch [IO.IOException] {
+            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) { break }
             $remAfter = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
-            if ($remAfter -le 0) { break }
+            if ($remAfter -le 0) { [System.Threading.Thread]::SpinWait(64); continue }
             Start-Sleep -Milliseconds ([Math]::Min(200, $remAfter))
             continue
         }
@@ -690,8 +732,12 @@ public static class MLVBuildReleaseFinalPath {
             while ($true) {
                 $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                 if ($remMs -le 0) {
-                    $held = $false
-                    break
+                    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                        $held = $false
+                        break
+                    }
+                    [System.Threading.Thread]::SpinWait(64)
+                    continue
                 }
                 $sliceMs = [Math]::Min(200, $remMs)
                 try {
