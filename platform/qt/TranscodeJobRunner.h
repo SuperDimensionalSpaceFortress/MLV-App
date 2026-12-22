@@ -44,6 +44,8 @@ public:
     bool isRunning() const { return m_slotBusy; }
     bool isCancelled() const { return m_cancelled; }
     Qt::TimerType killTimerType() const { return m_killTimer.timerType(); }
+    bool isKillTimerActive() const { return m_killTimer.isActive(); }
+    int killTimerRemainingMs() const { return m_killTimer.remainingTime(); }
     QStringList succeededOutputs() const { return m_succeededOutputs; }
     QStringList errors() const { return m_errors; }
 
@@ -63,7 +65,7 @@ public:
         m_hasActiveProcess = false;
 
         if (m_tasks.isEmpty()) {
-            emit finished(m_succeededOutputs, m_errors, false);
+            emitFinished();
             return true;
         }
 
@@ -114,6 +116,16 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
+    void emitFinished()
+    {
+        // Copy by value so a direct finished listener calling start() cannot clear
+        // m_succeededOutputs/m_errors/m_cancelled before later listeners run.
+        const QStringList succeeded = m_succeededOutputs;
+        const QStringList errors = m_errors;
+        const bool cancelled = m_cancelled;
+        emit finished(succeeded, errors, cancelled);
+    }
+
     void ensureProcess()
     {
         if (m_process) {
@@ -165,7 +177,7 @@ private:
 
                     if (m_cancelled || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
-                        emit finished(m_succeededOutputs, m_errors, m_cancelled);
+                        emitFinished();
                         return;
                     }
                     scheduleNext();
@@ -201,7 +213,7 @@ private:
 
                     if (m_cancelled || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
-                        emit finished(m_succeededOutputs, m_errors, m_cancelled);
+                        emitFinished();
                         return;
                     }
                     scheduleNext();
@@ -224,7 +236,7 @@ private:
     {
         if (m_cancelled || m_nextIndex >= m_tasks.size()) {
             m_slotBusy = false;
-            emit finished(m_succeededOutputs, m_errors, m_cancelled);
+            emitFinished();
             return;
         }
         m_killTimer.stop();
@@ -244,7 +256,7 @@ private:
             m_hasActiveProcess = false;
             if (m_slotBusy) {
                 m_slotBusy = false;
-                emit finished(m_succeededOutputs, m_errors, m_cancelled);
+                emitFinished();
             }
             return;
         }
