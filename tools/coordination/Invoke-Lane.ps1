@@ -4424,8 +4424,13 @@ if ($cfg.engine -eq 'claude') {
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
-    Write-Utf8NoBom $lastPath $final
-    $stdout = $final
+    # PR1145 r40 (sol r39 #1): never start the final-answer write once timeout has been stamped.
+    if (-not $timedOut) {
+        Write-Utf8NoBom $lastPath $final
+        $stdout = $final
+    } else {
+        $final = ''
+    }
     # PR1145 r36 (sol r35 #2): check deadline BEFORE prompt scans / verdict validation so expired lanes never start them,
     # then re-check after validation completes so late validation never passes as success.
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {

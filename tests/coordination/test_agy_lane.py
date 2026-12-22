@@ -1539,12 +1539,16 @@ def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
     # Inject deterministic deadline remaining = 40 ms right before AGY pre-stamp validation,
     # and make Get-LaneWorkEvidence sleep 120 ms so validation finishes after the deadline.
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    Write-Utf8NoBom $lastPath $final\n    $stdout = $final\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        Write-Utf8NoBom $lastPath $final\n        $stdout = $final\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     patched = patched.replace(
         write_needle,
-        "    Write-Utf8NoBom $lastPath $final\n"
-        "    $stdout = $final\n"
+        "    if (-not $timedOut) {\n"
+        "        Write-Utf8NoBom $lastPath $final\n"
+        "        $stdout = $final\n"
+        "    } else {\n"
+        "        $final = ''\n"
+        "    }\n"
         "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.04 * [System.Diagnostics.Stopwatch]::Frequency)\n"
         "    # PR1145 r36 (sol r35 #2):",
         1,
@@ -1653,13 +1657,17 @@ def test_r36_sol_r35_skip_verdict_work_after_deadline(tmp_path: Path):
     board_dir.mkdir()
     invoke_copy = _prepare_invoke_lane(tmp_path, fake)
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    Write-Utf8NoBom $lastPath $final\n    $stdout = $final\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        Write-Utf8NoBom $lastPath $final\n        $stdout = $final\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     sentinel_ps = str(sentinel).replace("'", "''")
     patched = patched.replace(
         write_needle,
-        "    Write-Utf8NoBom $lastPath $final\n"
-        "    $stdout = $final\n"
+        "    if (-not $timedOut) {\n"
+        "        Write-Utf8NoBom $lastPath $final\n"
+        "        $stdout = $final\n"
+        "    } else {\n"
+        "        $final = ''\n"
+        "    }\n"
         "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() - [long](0.05 * [System.Diagnostics.Stopwatch]::Frequency)\n"
         "    # PR1145 r36 (sol r35 #2):",
         1,
@@ -1938,8 +1946,43 @@ def test_r39_sol_r38_refusal_and_response_stages_skip_after_deadline(tmp_path: P
     )
     assert proc_b.returncode == 124, proc_b.stdout + proc_b.stderr
     assert not sentinel_b.exists(), "response-stage Get-LaneBlankTrimmed ran after substance-scan expiry"
+    assert not (run_b / "helium-001.last.txt").exists(), "final-answer write ran after substance-scan timeout"
     rcpt_b = json.loads((run_b / "helium-001.receipt.json").read_text(encoding="utf-8"))
-    assert rcpt_b["timedOut"] is True and rcpt_b["complete"] is False, rcpt_b
+    assert rcpt_b["timedOut"] is True and rcpt_b["complete"] is False and rcpt_b["outputBytes"] == 0, rcpt_b
+
+    # Case C: 0 ms remaining right before final-answer write skips Write-Utf8NoBom completely.
+    case_c = tmp_path / "case_c"
+    case_c.mkdir()
+    fake_c = _make_fake_agy(case_c, "gemini-helium-high", "SUCCESS", "OK")
+    run_c = case_c / "run"
+    board_c = case_c / "board"
+    board_c.mkdir()
+    inv_c = _prepare_invoke_lane(case_c, fake_c)
+    src_c = inv_c.read_text(encoding="utf-8")
+    final_guard = "    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {\n        $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'\n    }\n    # PR1145 r40 (sol r39 #1):"
+    assert final_guard in src_c
+    src_c = src_c.replace(
+        final_guard,
+        "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp()\n" + final_guard,
+        1,
+    )
+    inv_c.write_text(src_c, encoding="utf-8")
+    env_c = os.environ.copy()
+    env_c["MLV_BOARD_ROOT"] = str(board_c)
+    proc_c = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv_c),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_c),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env_c, capture_output=True, text=True, timeout=30,
+    )
+    assert proc_c.returncode == 124, proc_c.stdout + proc_c.stderr
+    assert not (run_c / "helium-001.last.txt").exists(), "final-answer write ran with 0 ms remaining"
+    rcpt_c = json.loads((run_c / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt_c["timedOut"] is True and rcpt_c["complete"] is False and rcpt_c["outputBytes"] == 0, rcpt_c
 
 
 def test_r39_sol_r38_marker_read_failure_and_unbound_marker_preserve_exit_127(tmp_path: Path):
@@ -2005,3 +2048,32 @@ def test_r39_sol_r38_marker_read_failure_and_unbound_marker_preserve_exit_127(tm
     assert proc_c.returncode != 0
     assert rcpt_c["exitCode"] == -999 and rcpt_c["processEnded"] is False, rcpt_c
     assert "agy-start-failed: real host error" in str(rcpt_c.get("failure", "")), rcpt_c
+
+    # Case D (sol r39 LR-01): unsupported host kind under current-run nonce in marker and stderr preserves exit 127.
+    proc_d, rcpt_d = _run_case(
+        "unsupported_kind_marker",
+        "[IO.File]::WriteAllText($agyHost.FailurePath, \"[mlv-agy-host:$($agyHost.Nonce)] agy-provider-refused: fixture\", [Text.UTF8Encoding]::new($false)); "
+        "$stderrText = \"[mlv-agy-host:$($agyHost.Nonce)] agy-provider-refused: fixture\"",
+    )
+    assert proc_d.returncode == 127, proc_d.stdout + proc_d.stderr
+    assert rcpt_d["exitCode"] == 127 and rcpt_d["processEnded"] is True, rcpt_d
+    assert "agy-host-failure-unbound:" in str(rcpt_d.get("failure", "")), rcpt_d
+
+    # Case E: unsupported host kind on stderr only (no marker) preserves exit 127 with no host attribution.
+    proc_e, rcpt_e = _run_case(
+        "unsupported_kind_stderr",
+        "$stderrText = \"[mlv-agy-host:$($agyHost.Nonce)] agy-provider-refused: fixture\"",
+    )
+    assert proc_e.returncode == 127, proc_e.stdout + proc_e.stderr
+    assert rcpt_e["exitCode"] == 127 and rcpt_e["processEnded"] is True, rcpt_e
+    assert "agy-provider-refused" not in str(rcpt_e.get("failure", "")), rcpt_e
+
+    # Case F: mismatched nonce with agy-start-failed preserves exit 127.
+    proc_f, rcpt_f = _run_case(
+        "mismatched_nonce",
+        "$wrongNonce = '0' * 32; if ($wrongNonce -eq $agyHost.Nonce) { $wrongNonce = '1' * 32 }; "
+        "[IO.File]::WriteAllText($agyHost.FailurePath, \"[mlv-agy-host:$wrongNonce] agy-start-failed: wrong run\", [Text.UTF8Encoding]::new($false))",
+    )
+    assert proc_f.returncode == 127, proc_f.stdout + proc_f.stderr
+    assert rcpt_f["exitCode"] == 127 and rcpt_f["processEnded"] is True, rcpt_f
+    assert "agy-host-failure-unbound:" in str(rcpt_f.get("failure", "")), rcpt_f
