@@ -1546,6 +1546,16 @@ private:
     // session begin in beginPlaybackSmokeTelemetry() and again (fresh, not reused) at the
     // gate in finishPlaybackSmokeTelemetry() -- see playbackSmokeViewportSize().
     bool m_playbackSmokeFullscreenAtBegin = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1: Look Assist as the run identity record reports it: 1, 0, or -1 when it could not be read,
+    // with the clip it was read for (compared, never dereferenced). The Play-time copy is taken in LIGHT runs too.
+    struct PlaybackSmokeLookAssistState
+    {
+        const ClipInformation *clip = nullptr;
+        int on = -1;
+        int landed = -1;
+        int dynamic = -1;
+    };
+    PlaybackSmokeLookAssistState m_playbackSmokeLookAssistAtBegin;
     int m_playbackSmokeViewportWidthAtBegin = 0;
     int m_playbackSmokeViewportHeightAtBegin = 0;
     // Mid-session fullscreen-loss latch (CUDA-PLAYBACK-FULLSCREEN-UI-2): the end-of-loop
@@ -2449,6 +2459,7 @@ private:
     bool enterPlaybackSmokeFullscreen( QScreen *target );
     void leavePlaybackSmokeFullscreen( void );
     QSize playbackSmokeViewportSize( void ) const;
+    PlaybackSmokeLookAssistState playbackSmokeLookAssistState( void ) const;
     // UM-DISPLAY-SELECT-AND-LOG-1 (--gui-smoke-playback only): a GUI smoke leg must never
     // silently benchmark whatever screen the window's persisted geometry happened to leave
     // it on -- log every attached QScreen, choose the one with the most physical pixels

@@ -37,6 +37,7 @@
 #include "AutomationSettings.h"
 #include "PlaybackEnvFlags.h"
 #include "WindowsFullscreenBorderPolicy.h"
+#include "HubHostPlaybackGuard.h"
 #include "LogLineField.h"
 #include "PlaybackFrameRange.h"
 #include "PlaybackGatePolicy.h"
@@ -34479,6 +34480,28 @@ QSize MainWindow::playbackSmokeViewportSize( void ) const
     return ui->graphicsView ? ui->graphicsView->size() : QSize();
 }
 
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the active clip's Look Assist state for the run identity record, guarded as
+// dynamicLookOverrideForFrame is, plus a row past the end (a removal keeps the stored active row) and sliders that describe
+// another clip than the loaded one (the check box is not the active receipt's then).
+MainWindow::PlaybackSmokeLookAssistState MainWindow::playbackSmokeLookAssistState( void ) const
+{
+    PlaybackSmokeLookAssistState state;
+    if( !m_fileLoaded
+     || m_slidersDetachedFromReceipt
+     || SESSION_CLIP_COUNT <= 0
+     || SESSION_ACTIVE_CLIP_ROW < 0
+     || SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT
+     || !ACTIVE_RECEIPT )
+        return state;
+    state.clip = ACTIVE_CLIP;
+    state.on = ACTIVE_RECEIPT->lookAssistEnabled()
+            && ui->checkBoxLookAssistEnable->isChecked()
+            && !export_receipt::isLookAssistDisabledByEnv() ? 1 : 0;
+    state.landed = ACTIVE_RECEIPT->lookAssistGradeLanded() ? 1 : 0;
+    state.dynamic = ACTIVE_RECEIPT->lookAssistDynamic() ? 1 : 0;
+    return state;
+}
+
 void MainWindow::onPlaybackSmokeApplicationStateChanged( Qt::ApplicationState state )
 {
     // Only counts while a playback-smoke session is open -- see beginPlaybackSmokeTelemetry()/
@@ -34529,6 +34552,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
         m_playbackSmokeFrameTelemetry && nativeWindowIsForeground( this );
     m_playbackSmokeFullscreenAtBegin =
         m_playbackSmokeFrameTelemetry && isFullScreen();
+    m_playbackSmokeLookAssistAtBegin = playbackSmokeLookAssistState();   // PLAYBACK-SUMMARY-SELF-DESCRIBING-1: LIGHT runs too
     m_playbackSmokeViewportWidthAtBegin = 0;
     m_playbackSmokeViewportHeightAtBegin = 0;
     if( m_playbackSmokeFrameTelemetry )
@@ -38745,6 +38769,50 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                .arg( m_playbackSmokeGpuStatusReconReadbackFrames )
                .arg( m_playbackSmokeGpuStatusTextureReadbackFrames )
                .arg( m_playbackSmokeGpuStatusTextureNoReadbackFrames );
+
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1: what this session measured, on one line of its own, in every run (LogLineField.h).
+    {
+        log_line_field::RunIdentity identity;
+        identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );
+        identity.host = hub_host_playback_guard::hostLabel(
+            hub_host_playback_guard::currentHostName( qgetenv( "COMPUTERNAME" ) ) );
+        identity.build = mlvAppBuildId();
+        identity.backend = log_line_field::runBackend(
+            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,
+            m_playbackSmokeGpuStatusTextureReadbackFrames, m_playbackSmokeGpuStatusTextureNoReadbackFrames,
+            playback_backend::openGlComputeRequested() );
+        identity.nativeFps = smokeClipFps;
+        identity.lookAssistStart = m_playbackSmokeLookAssistAtBegin.on;
+        // A clip dropped on the window is made active before Play is stopped for it (importNewMlv, then showFileInEditor), so the
+        // Stop values are taken only while the played clip is still the active one; otherwise they print na (the flavor: none).
+        const PlaybackSmokeLookAssistState lookNow = playbackSmokeLookAssistState();
+        if( lookNow.clip && lookNow.clip == m_playbackSmokeLookAssistAtBegin.clip )
+        {
+            identity.lookAssist = lookNow.on;
+            identity.lookAssistLanded = lookNow.landed;
+            identity.lookAssistDynamic = lookNow.dynamic;
+            identity.lookAssistFlavor =
+                  m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback
+                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()
+                  ? m_lookAssistFlavorOutcome.appliedName()
+                  : QStringLiteral("none");
+        }
+        // With no frame presented, the stored facts are an earlier session's: both sizes stay na.
+        if( m_playbackSmokePresentedFrames > 0 )
+        {
+            const QJsonObject &facts = m_lastPresentedStageTimingTelemetry;
+            identity.renderSizeLast = log_line_field::presentedRenderSize(
+                telemetryIntValue( facts, "render_thread_rendered_width" ),
+                telemetryIntValue( facts, "render_thread_rendered_height" ),
+                telemetryBoolValue( facts, "playback_prep_cpu_route_active" ),
+                telemetryIntValue( facts, "playback_prep_reduced_factor" ) );
+            identity.sourceSize = QSize( telemetryIntValue( facts, "render_thread_source_width" ),
+                                         telemetryIntValue( facts, "render_thread_source_height" ) );
+        }
+        identity.viewSize = playbackSmokeViewportSize();
+        identity.fullscreen = isFullScreen();
+        qInfo().noquote() << log_line_field::runIdentityLine( identity );
+    }
 
     // PLAYBACK-DECODE-RENDER-OVERLAP-1: the engagement counter. overlap_fraction_of_render is the share of
     // render-busy time some decode/recon ran under (0 = one frame in flight, stages in series).

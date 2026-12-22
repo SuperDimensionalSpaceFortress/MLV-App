@@ -19610,6 +19610,49 @@ class DueWakeDeliveryEvidenceTests(unittest.TestCase):
     def log(cls, *wake_lines: str, before: list | None = None) -> str:
         return "\n".join(["playback_smoke.measured_session id=3", *(before or []), *cls.play(3, *wake_lines)]) + "\n"
 
+    # PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the record as test_log_line_field.cpp (TheRunIdentityRecordIsExact) pins the builder's text
+    RUN_IDENTITY = ("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_frames=600 "
+                    "backend_other_frames=3 native_fps=23.976 look_assist_start=0 look_assist=1 look_assist_landed=1 "
+                    "look_assist_dynamic=0 look_assist_flavor=classic render_size_last=1808x1134 source_size=3616x2268 "
+                    "view_size=3840x2160 fullscreen=1")
+
+    def test_the_run_identity_record_changes_no_reader(self) -> None:
+        # this row reads what the app writes: the same sixteen keys, in the builder's order
+        builder = (ROOT / "platform" / "qt" / "LogLineField.h").read_text(encoding="utf-8").split("inline QString runIdentityLine(", 1)[1]
+        self.assertEqual([item.split("=", 1)[0] for item in self.RUN_IDENTITY.split(" ")[1:]], re.findall(r'QStringLiteral\( "(\w+)=" \)', builder))
+        summary = ("playback_smoke.summary session=3 reason=reached presented_frames=603 presented_fps=23.900 scale_active_last=1 wrapped=0 "
+                   "native_fps=23.976 run_nonce=abc123")
+        location = " (C:/build/platform/qt/MainWindow.cpp:38790)"
+        base = ["playback_smoke.measured_session id=3", summary, "playback_smoke.pace_summary session=3 first_present_ms=40.000 paced_elapsed_ms=25000.000",
+                self.wake("post"), "playback_smoke.gpu_summary session=3 cpu_frames=2"]
+        after_pace = base[:3] + [self.RUN_IDENTITY] + base[3:]   # in front of the wake line, the hardest place for the due-wake reader
+        logs = {"without": base, "where the app prints it": base + [self.RUN_IDENTITY], "right after pace_summary": after_pace,
+                "with the log prefix and location": base[:3] + [self.PREFIX + self.RUN_IDENTITY + location] + base[3:],
+                # the control: the word session a second time, as a value or as a field
+                "control, a second session field": base[:3] + [self.RUN_IDENTITY + " session=3"] + base[3:],
+                "control, session as a value": base[:3] + [self.RUN_IDENTITY.replace("host=bachelor", "host=session")] + base[3:]}
+        cases = [(spec, "\n".join(lines) + "\n") for lines in logs.values() for spec in (self.POST, {})]
+        proc, wakes = run_pwsh_evidence_cases("Get-DvDueWakeDeliveryEvidence", cases)
+        self.assertIsNotNone(wakes, proc.stdout + proc.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "logs.json"
+            path.write_text(json.dumps(["\n".join(lines) + "\n" for lines in logs.values()]), encoding="utf-8")
+            proc, sums = run_pwsh_json("$ls = Get-Content -Raw -LiteralPath $env:DVE_LOGS -Encoding utf8 | ConvertFrom-Json\n"
+                                       "@($ls | ForEach-Object { Get-DvSmokeSummaryFields -LogText ([string]$_) }) | ConvertTo-Json -Compress -Depth 5 -AsArray",
+                                       DVE_LOGS=str(path))
+        self.assertIsNotNone(sums, proc.stdout + proc.stderr)
+        self.assertEqual((sums[0]["session"], sums[0]["fields"]["presented_frames"], sums[0]["fields"]["run_nonce"]), ("3", "603", "abc123"), sums[0])
+        self.assertEqual((wakes[0]["observed"], wakes[0]["verdict"], wakes[0]["blocks"]), ("post", "HONOURED", False), wakes[0])
+        for i, name in enumerate(logs):
+            with self.subTest(log=name):
+                self.assertEqual(sums[i], sums[0])
+                if name.startswith("control"):
+                    for v in wakes[2 * i:2 * i + 2]:
+                        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                        self.assertIn("DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", v["reason"])
+                else:
+                    self.assertEqual(wakes[2 * i:2 * i + 2], wakes[:2])
+
     def test_honoured_only_when_the_measured_play_reports_the_post(self) -> None:
         for name, log in (("bare", self.log(self.wake("post"))), ("crash-forensics prefix", self.log(self.PREFIX + self.wake("post"))),
                           ("an earlier Play agrees", self.log(self.wake("post"), before=self.play(2, self.wake("post")))),

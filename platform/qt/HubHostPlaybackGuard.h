@@ -58,6 +58,33 @@ inline QString currentHostName( const QByteArray &computerNameEnv )
     return fromEnv.isEmpty() ? QSysInfo::machineHostName() : fromEnv;
 }
 
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the name a log line gives this host. A log leaves the machine it was written on, so the computer
+// name itself is never printed: a measuring venue has its venue id, the hub is "hub" and every other machine is "other". The table
+// is a copy of the venue ids and expectedHost values of tools/profiling/dual-venue/venues.json;
+// tools/repo_hygiene/test_hub_vm_no_local_playback.py fails when the two differ in either direction.
+struct VenueLabel
+{
+    const char *host;
+    const char *label;
+};
+inline constexpr VenueLabel kVenueLabels[] = {
+    { "BACHELOR", "bachelor" },
+    { "ULTRA-MAGNUS", "ultra-magnus" },
+};
+
+// Whole-name, trimmed, case-insensitive, as isHubHost compares.
+inline QString hostLabel( const QString &computerName )
+{
+    const QString name = computerName.trimmed();
+    if( name.isEmpty() ) return QStringLiteral( "unknown" );
+    if( isHubHost( name ) ) return QStringLiteral( "hub" );
+    for( const VenueLabel &venue : kVenueLabels )
+    {
+        if( name.compare( QString::fromLatin1( venue.host ), Qt::CaseInsensitive ) == 0 ) return QString::fromLatin1( venue.label );
+    }
+    return QStringLiteral( "other" );
+}
+
 // True when a guarded start must refuse on this host.
 inline bool refuses( const QString &computerName, const QByteArray &overrideValue )
 {

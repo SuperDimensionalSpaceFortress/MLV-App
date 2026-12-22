@@ -2665,6 +2665,35 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         self.assertIsNotNone(code)
         self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
 
+    @staticmethod
+    def _venue_label_problems(header_text: str, venues: dict) -> list:
+        """PLAYBACK-SUMMARY-SELF-DESCRIBING-1: kVenueLabels (host, label) against venues.json (expectedHost, venue id), both directions."""
+        block = re.search(r"kVenueLabels\[\]\s*=\s*\{(.*?)\n\};", header_text, re.DOTALL)
+        if block is None:
+            return ["kVenueLabels[] not found"]
+        table = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', block.group(1))
+        wanted = {(v["expectedHost"], venue_id) for venue_id, v in venues.items()}
+        problems = [f"in the app only: {row}" for row in sorted(set(table) - wanted)]
+        problems += [f"in venues.json only: {row}" for row in sorted(wanted - set(table))]
+        if len(table) != len(set(table)) or len(table) != block.group(1).count("{"):
+            problems.append("a kVenueLabels row is repeated or unreadable")
+        return problems
+
+    def test_the_host_label_table_equals_venues_json(self):
+        text = GUARD_HEADER.read_text(encoding="utf-8")
+        venues = json.loads(VENUES_JSON.read_text(encoding="utf-8"))["venues"]
+        self.assertTrue(venues)
+        self.assertEqual([], self._venue_label_problems(text, venues))
+        # the label the app gives the hub and the two fallbacks can never be a venue id
+        self.assertEqual(set(), {"hub", "other", "unknown"} & set(venues))
+        # and the comparison can fail: a venue added on one side only, or a changed host or id, is named
+        added = dict(venues, **{"new-venue": {"expectedHost": "NEW-HOST"}})
+        self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(text, added))
+        removed = {k: v for k, v in venues.items() if k != "bachelor"}
+        self.assertEqual(["in the app only: ('BACHELOR', 'bachelor')"], self._venue_label_problems(text, removed))
+        renamed = dict(venues, bachelor=dict(venues["bachelor"], expectedHost="BACHELOR-2"))
+        self.assertEqual(2, len(self._venue_label_problems(text, renamed)))
+
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()
         for name in GUARDED_LAUNCHERS:

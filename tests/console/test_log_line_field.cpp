@@ -9,7 +9,10 @@
 #include "log_line_field_fixture.h"
 
 #include <QFile>
+#include <QRegularExpression>
+#include <QSize>
 #include <QString>
+#include <QStringList>
 
 namespace
 {
@@ -127,6 +130,178 @@ TEST(LogLineField, TheOmpTeamsRecordReportsTheEffectiveTeams)
     ASSERT_EQ(6, log_line_field::ompEffectiveTeam(12, 6, 64, 1));
     ASSERT_EQ(1, log_line_field::ompEffectiveTeam(12, 20, 64, 0));
     ASSERT_EQ(0, log_line_field::ompEffectiveTeam(0, 20, 64, 0));
+}
+
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the record that names what one playback session measured.
+namespace
+{
+
+log_line_field::RunIdentity sampleIdentity()
+{
+    log_line_field::RunIdentity identity;
+    identity.session = 3;
+    identity.host = QStringLiteral("bachelor");
+    identity.build = QStringLiteral("764a1ff0c53b+dirty");
+    identity.backend = log_line_field::runBackend(2, 1, 300, 200, 100, false);
+    identity.nativeFps = 24000.0 / 1001.0;
+    identity.lookAssistStart = 0;
+    identity.lookAssist = 1;
+    identity.lookAssistLanded = 1;
+    identity.lookAssistDynamic = 0;
+    identity.lookAssistFlavor = QStringLiteral("classic");
+    identity.renderSizeLast = QSize(1808, 1134);
+    identity.sourceSize = QSize(3616, 2268);
+    identity.viewSize = QSize(3840, 2160);
+    identity.fullscreen = true;
+    return identity;
+}
+
+// The keys whose values differ between two records of the same shape.
+QStringList changedKeys(const QString & a, const QString & b)
+{
+    const QStringList left = a.split(QLatin1Char(' '));
+    const QStringList right = b.split(QLatin1Char(' '));
+    ASSERT_TRUE(left.size() == right.size());
+    QStringList changed;
+    for (int i = 0; i < left.size(); ++i)
+    {
+        ASSERT_TRUE(left.at(i).section(QLatin1Char('='), 0, 0) == right.at(i).section(QLatin1Char('='), 0, 0));
+        if (left.at(i) != right.at(i)) changed << left.at(i).section(QLatin1Char('='), 0, 0);
+    }
+    return changed;
+}
+
+// Whole words `session`, bounded as the dual-venue reader bounds them ($script:DvNameChar, any case).
+int sessionWords(const QString & line)
+{
+    const QRegularExpression word(QStringLiteral("(?<![A-Za-z0-9_])session(?![A-Za-z0-9_])"), QRegularExpression::CaseInsensitiveOption);
+    int count = 0;
+    for (auto it = word.globalMatch(line); it.hasNext(); it.next()) ++count;
+    return count;
+}
+
+} // namespace
+
+TEST(LogLineField, TheRunIdentityRecordIsExact)
+{
+    const QString line = log_line_field::runIdentityLine(sampleIdentity());
+    ASSERT_EQ(std::string("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_frames=600 "
+                          "backend_other_frames=3 native_fps=23.976 look_assist_start=0 look_assist=1 look_assist_landed=1 "
+                          "look_assist_dynamic=0 look_assist_flavor=classic render_size_last=1808x1134 source_size=3616x2268 "
+                          "view_size=3840x2160 fullscreen=1"), line.toStdString());
+    ASSERT_EQ(1, sessionWords(line));
+}
+
+TEST(LogLineField, AnEmptyRunIdentityNamesEveryUnknown)
+{
+    ASSERT_EQ(std::string("playback_smoke.run_identity session=0 host=unknown build=unknown backend=none backend_frames=0 "
+                          "backend_other_frames=0 native_fps=0.000 look_assist_start=na look_assist=na look_assist_landed=na "
+                          "look_assist_dynamic=na look_assist_flavor=none render_size_last=na source_size=na view_size=na fullscreen=0"),
+              log_line_field::runIdentityLine(log_line_field::RunIdentity()).toStdString());
+    // na is only "could not be read": 0 is a measured off
+    log_line_field::RunIdentity off = sampleIdentity();
+    off.lookAssistStart = off.lookAssist = off.lookAssistLanded = off.lookAssistDynamic = 0;
+    ASSERT_TRUE(log_line_field::runIdentityLine(off).contains(
+        QStringLiteral(" look_assist_start=0 look_assist=0 look_assist_landed=0 look_assist_dynamic=0 ")));
+}
+
+TEST(LogLineField, AChangedRunIdentityInputMovesOnlyItsOwnKeys)
+{
+    using log_line_field::RunIdentity;
+    const QString base = log_line_field::runIdentityLine(sampleIdentity());
+    const auto changed = [&base](void (*edit)(RunIdentity &)) {
+        RunIdentity identity = sampleIdentity();
+        edit(identity);
+        return changedKeys(base, log_line_field::runIdentityLine(identity)).join(QLatin1Char(',')).toStdString();
+    };
+    ASSERT_EQ(std::string("session"), changed([](RunIdentity & i) { i.session = 4; }));
+    ASSERT_EQ(std::string("host"), changed([](RunIdentity & i) { i.host = QStringLiteral("other"); }));
+    ASSERT_EQ(std::string("build"), changed([](RunIdentity & i) { i.build = QStringLiteral("0123456789ab"); }));
+    ASSERT_EQ(std::string("backend,backend_frames,backend_other_frames"),
+              changed([](RunIdentity & i) { i.backend = log_line_field::runBackend(9, 0, 1, 0, 0, false); }));
+    ASSERT_EQ(std::string("native_fps"), changed([](RunIdentity & i) { i.nativeFps = 59.94; }));
+    ASSERT_EQ(std::string("look_assist_start"), changed([](RunIdentity & i) { i.lookAssistStart = 1; }));
+    ASSERT_EQ(std::string("look_assist"), changed([](RunIdentity & i) { i.lookAssist = 0; }));
+    ASSERT_EQ(std::string("look_assist_landed"), changed([](RunIdentity & i) { i.lookAssistLanded = -1; }));
+    ASSERT_EQ(std::string("look_assist_dynamic"), changed([](RunIdentity & i) { i.lookAssistDynamic = 1; }));
+    ASSERT_EQ(std::string("look_assist_flavor"), changed([](RunIdentity & i) { i.lookAssistFlavor.clear(); }));
+    ASSERT_EQ(std::string("render_size_last"), changed([](RunIdentity & i) { i.renderSizeLast = QSize(904, 567); }));
+    ASSERT_EQ(std::string("source_size"), changed([](RunIdentity & i) { i.sourceSize = QSize(); }));
+    ASSERT_EQ(std::string("view_size"), changed([](RunIdentity & i) { i.viewSize = QSize(1920, 1080); }));
+    ASSERT_EQ(std::string("fullscreen"), changed([](RunIdentity & i) { i.fullscreen = false; }));
+}
+
+TEST(LogLineField, HostileRunIdentityTextStaysInsideItsField)
+{
+    const QString base = log_line_field::runIdentityLine(sampleIdentity());
+    for (const char * hostile : { "a session=9", "a\rsession=9", "a\nsession=9", "%1 %2 %9", "50%", " ", "session", "a,SESSION=9",
+                                  "x-session-session", "a (session=4)", "(", "a (C:/b/M.cpp:12)" })
+    {
+        const QString text = QString::fromLatin1(hostile);
+        for (int field = 0; field < 3; ++field)
+        {
+            log_line_field::RunIdentity identity = sampleIdentity();
+            (field == 0 ? identity.host : field == 1 ? identity.build : identity.lookAssistFlavor) = text;
+            const QString line = log_line_field::runIdentityLine(identity);
+            // the record name and the same sixteen fields; only the hostile one moved
+            ASSERT_EQ(17, static_cast<int>(line.split(QLatin1Char(' ')).size()));
+            ASSERT_EQ(std::string(field == 0 ? "host" : field == 1 ? "build" : "look_assist_flavor"),
+                      changedKeys(base, line).join(QLatin1Char(',')).toStdString());
+            for (const char bad : { '%', '\r', '\n', '(' }) ASSERT_FALSE(line.contains(QLatin1Char(bad)));
+            ASSERT_EQ(1, sessionWords(line));
+            ASSERT_TRUE(line.startsWith(QStringLiteral("playback_smoke.run_identity session=3 host=")));
+        }
+    }
+}
+
+TEST(LogLineField, ThePresentedRenderSizeFollowsThePrepRoute)
+{
+    using log_line_field::presentedRenderSize;
+    ASSERT_TRUE(presentedRenderSize(3616, 2268, true, 2) == QSize(1808, 1134));
+    ASSERT_TRUE(presentedRenderSize(3616, 2268, true, 4) == QSize(904, 567));
+    ASSERT_TRUE(presentedRenderSize(3617, 2269, true, 2) == QSize(1808, 1134));   // the prep's own integer division
+    ASSERT_TRUE(presentedRenderSize(3616, 2268, true, 1) == QSize(3616, 2268));
+    ASSERT_TRUE(presentedRenderSize(3616, 2268, true, 0) == QSize(3616, 2268));
+    ASSERT_TRUE(presentedRenderSize(3616, 2268, false, 2) == QSize(3616, 2268));
+    // a size with a side of zero or less prints na, wherever it stands
+    for (const QSize & none : { QSize(0, 0), QSize(0, 2268), QSize(3616, 0), QSize(-1, 2268), QSize(3616, -1),
+                                presentedRenderSize(0, 0, true, 2), presentedRenderSize(1, 1, true, 2), presentedRenderSize(-3616, -2268, true, 2) })
+    {
+        log_line_field::RunIdentity identity = sampleIdentity();
+        identity.renderSizeLast = identity.sourceSize = identity.viewSize = none;
+        ASSERT_TRUE(log_line_field::runIdentityLine(identity).endsWith(
+            QStringLiteral(" render_size_last=na source_size=na view_size=na fullscreen=1")));
+    }
+}
+
+TEST(LogLineField, TheRunBackendIsTheClassWithTheMostFrames)
+{
+    const auto is = [](const log_line_field::RunBackend & got, const char * name, qint64 frames, qint64 other) {
+        return QLatin1String(got.name) == QLatin1String(name) && got.frames == frames && got.otherFrames == other;
+    };
+    using log_line_field::runBackend;
+    for (bool openGl : { false, true })
+    {
+        const char * compute = openGl ? "opengl" : "cuda";
+        ASSERT_TRUE(is(runBackend(0, 0, 0, 0, 0, openGl), "none", 0, 0));
+        ASSERT_TRUE(is(runBackend(600, 0, 0, 0, 0, openGl), "cpu", 600, 0));
+        ASSERT_TRUE(is(runBackend(0, 600, 0, 0, 0, openGl), "gpu_preview", 600, 0));
+        ASSERT_TRUE(is(runBackend(0, 0, 600, 0, 0, openGl), compute, 600, 0));
+        ASSERT_TRUE(is(runBackend(0, 0, 0, 600, 0, openGl), compute, 600, 0));
+        ASSERT_TRUE(is(runBackend(0, 0, 0, 0, 600, openGl), compute, 600, 0));
+        // the three compute counters are one class: each alone is below cpu's 5, together they win
+        ASSERT_TRUE(is(runBackend(5, 1, 2, 3, 4, openGl), compute, 9, 6));
+        // a majority names the run and the rest is counted
+        ASSERT_TRUE(is(runBackend(590, 4, 1, 2, 3, openGl), "cpu", 590, 10));
+        ASSERT_TRUE(is(runBackend(4, 590, 1, 2, 3, openGl), "gpu_preview", 590, 10));
+        // a tie for the most names no backend; the tied count is printed and the rest is the rest
+        ASSERT_TRUE(is(runBackend(300, 300, 0, 0, 0, openGl), "mixed", 300, 300));
+        ASSERT_TRUE(is(runBackend(300, 2, 100, 100, 100, openGl), "mixed", 300, 302));
+        ASSERT_TRUE(is(runBackend(2, 300, 300, 0, 0, openGl), "mixed", 300, 302));
+        ASSERT_TRUE(is(runBackend(7, 7, 7, 0, 0, openGl), "mixed", 7, 14));
+        // a tie below the most is no tie
+        ASSERT_TRUE(is(runBackend(9, 3, 3, 0, 0, openGl), "cpu", 9, 6));
+    }
 }
 
 TEST(LogLineField, ALocationPathHoldingAnArgMarkerIsWrittenVerbatim)

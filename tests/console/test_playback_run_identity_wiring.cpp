@@ -1,0 +1,187 @@
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: every playback session prints one playback_smoke.run_identity record at Stop, naming what it
+// measured. MainWindow.cpp needs a full GUI build (not linked into console_tests), so its wiring is read as text here; the values the
+// record prints are tested by behaviour in test_log_line_field.cpp and test_hub_host_playback_guard.cpp. This file names no new
+// function, so it compiles on a tree without the record and fails there by assertion.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QString>
+
+namespace
+{
+
+QString readRepoFile(const QString & relativePath)
+{
+    const QString path = repo_file_path(relativePath);
+    ASSERT_FALSE(path.isEmpty());
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    return QString::fromUtf8(file.readAll());
+}
+
+QString slice(const QString & source, const QString & from, const QString & to)
+{
+    const int at = source.indexOf(from);
+    if (at < 0) return QString();
+    const int next = source.indexOf(to, at);
+    return next > at ? source.mid(at, next - at) : QString();
+}
+
+QString mainWindowSource() { return readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")); }
+
+QString finishBody(const QString & source)
+{
+    return slice(source, QStringLiteral("void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )\n"),
+                 QStringLiteral("void MainWindow::on_actionPlay_toggled(bool checked)\n"));
+}
+
+QString beginBody(const QString & source)
+{
+    return slice(source, QStringLiteral("void MainWindow::beginPlaybackSmokeTelemetry( void )\n"), QStringLiteral("\n}\n"));
+}
+
+// The one block that prints the record: from its comment to the overlap comment that follows it.
+QString recordBlock(const QString & source)
+{
+    return slice(finishBody(source), QStringLiteral("    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1:"),
+                 QStringLiteral("    // PLAYBACK-DECODE-RENDER-OVERLAP-1:"));
+}
+
+} // namespace
+
+TEST(PlaybackRunIdentityWiring, TheRecordIsPrintedOnceAtStopDirectlyAfterGpuSummary)
+{
+    const QString source = mainWindowSource();
+    const QString finish = finishBody(source);
+    ASSERT_FALSE(finish.isEmpty());
+    const QString call = QStringLiteral("qInfo().noquote() << log_line_field::runIdentityLine( identity );");
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("runIdentityLine("))));
+    ASSERT_EQ(1, static_cast<int>(finish.count(call)));
+    // directly after the gpu_summary statement: nothing but blank lines between that statement's end and the record's comment
+    const QString gpuEnd = QStringLiteral("               .arg( m_playbackSmokeGpuStatusTextureNoReadbackFrames );\n");
+    const int gpu = finish.indexOf(QStringLiteral("\"playback_smoke.gpu_summary session=%1 cpu_frames=%2 \""));
+    const int gpuEndAt = finish.indexOf(gpuEnd, gpu);
+    const int comment = finish.indexOf(QStringLiteral("    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1:"));
+    const int overlap = finish.indexOf(QStringLiteral("    // PLAYBACK-DECODE-RENDER-OVERLAP-1:"));
+    ASSERT_TRUE(gpu >= 0);
+    ASSERT_TRUE(gpuEndAt > gpu);
+    ASSERT_TRUE(comment > gpuEndAt);
+    ASSERT_TRUE(finish.mid(gpuEndAt + gpuEnd.size(), comment - gpuEndAt - gpuEnd.size()).trimmed().isEmpty());
+    ASSERT_TRUE(finish.indexOf(call) > comment);
+    ASSERT_TRUE(overlap > finish.indexOf(call));
+}
+
+TEST(PlaybackRunIdentityWiring, TheRecordIsUnconditional)
+{
+    // LIGHT and HEAVY runs and every finish reason: the block tests no telemetry flag and no reason, and the call stands at the
+    // block's own level (eight spaces), under no if.
+    const QString block = recordBlock(mainWindowSource());
+    ASSERT_FALSE(block.isEmpty());
+    ASSERT_FALSE(block.contains(QStringLiteral("FrameTelemetry")));
+    ASSERT_FALSE(block.contains(QStringLiteral("reason")));
+    ASSERT_FALSE(block.contains(QStringLiteral("return")));
+    ASSERT_TRUE(block.contains(QStringLiteral(";\n        qInfo().noquote() << log_line_field::runIdentityLine( identity );\n    }\n")));
+}
+
+TEST(PlaybackRunIdentityWiring, TheSizesAreReadOnlyWhenThisSessionPresentedAFrame)
+{
+    const QString block = recordBlock(mainWindowSource());
+    const int gate = block.indexOf(QStringLiteral("        if( m_playbackSmokePresentedFrames > 0 )\n        {\n"));
+    ASSERT_TRUE(gate >= 0);
+    const int gateEnd = block.indexOf(QStringLiteral("\n        }\n"), gate);
+    ASSERT_TRUE(gateEnd > gate);
+    const QString gated = block.mid(gate, gateEnd - gate);
+    for (const char * fact : { "identity.renderSizeLast =", "identity.sourceSize =", "render_thread_rendered_width", "render_thread_rendered_height",
+                               "render_thread_source_width", "render_thread_source_height", "playback_prep_cpu_route_active", "playback_prep_reduced_factor" })
+    {
+        ASSERT_TRUE(gated.contains(QString::fromLatin1(fact)));
+        ASSERT_TRUE(block.count(QString::fromLatin1(fact)) == gated.count(QString::fromLatin1(fact)));
+    }
+    ASSERT_TRUE(gated.contains(QStringLiteral("log_line_field::presentedRenderSize(")));
+}
+
+TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
+{
+    const QString block = recordBlock(mainWindowSource());
+    for (const char * statement : {
+             "identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );",
+             "identity.host = hub_host_playback_guard::hostLabel(\n            hub_host_playback_guard::currentHostName( qgetenv( \"COMPUTERNAME\" ) ) );",
+             "identity.build = mlvAppBuildId();",
+             "identity.backend = log_line_field::runBackend(\n"
+             "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,\n"
+             "            m_playbackSmokeGpuStatusTextureReadbackFrames, m_playbackSmokeGpuStatusTextureNoReadbackFrames,\n"
+             "            playback_backend::openGlComputeRequested() );",
+             "identity.nativeFps = smokeClipFps;",
+             "identity.lookAssistStart = m_playbackSmokeLookAssistAtBegin.on;",
+             "identity.viewSize = playbackSmokeViewportSize();",
+             "identity.fullscreen = isFullScreen();" })
+        ASSERT_TRUE(block.contains(QString::fromLatin1(statement)));
+    // the raw computer name reaches the record only through the label
+    ASSERT_EQ(1, static_cast<int>(block.count(QStringLiteral("currentHostName("))));
+    // the run nonce stays on the summary line, where other pins count its text once
+    ASSERT_FALSE(block.contains(QStringLiteral("nonce"), Qt::CaseInsensitive));
+}
+
+TEST(PlaybackRunIdentityWiring, ALookAssistValueOfAnotherClipIsNeverPrinted)
+{
+    // Dropping a clip on the window appends it and makes its row active BEFORE Play is stopped (importNewMlv -> addFileToSession, then
+    // showFileInEditor), so finish can run with another clip active. The Stop values are taken only when the active clip is the played one.
+    const QString source = mainWindowSource();
+    const QString block = recordBlock(source);
+    const int read = block.indexOf(QStringLiteral("const PlaybackSmokeLookAssistState lookNow = playbackSmokeLookAssistState();"));
+    const int gate = block.indexOf(QStringLiteral("        if( lookNow.clip && lookNow.clip == m_playbackSmokeLookAssistAtBegin.clip )\n        {\n"));
+    ASSERT_TRUE(read >= 0);
+    ASSERT_TRUE(gate > read);
+    const QString gated = block.mid(gate, block.indexOf(QStringLiteral("\n        }\n"), gate) - gate);
+    for (const char * fact : { "identity.lookAssist = lookNow.on;", "identity.lookAssistLanded = lookNow.landed;",
+                               "identity.lookAssistDynamic = lookNow.dynamic;", "identity.lookAssistFlavor =" })
+    {
+        ASSERT_TRUE(gated.contains(QString::fromLatin1(fact)));
+        ASSERT_EQ(1, static_cast<int>(block.count(QString::fromLatin1(fact))));
+    }
+    // the flavor is the expression gui_smoke.visual_state prints
+    const QString flavor = QStringLiteral("m_lastLookAssistDiagnosticsValid && !m_lastLookAssistSafetyFallback\n"
+                                          "                  && !m_lookAssistFlavorOutcome.appliedName().isEmpty()\n"
+                                          "                  ? m_lookAssistFlavorOutcome.appliedName()\n");
+    ASSERT_TRUE(gated.contains(flavor));
+    ASSERT_EQ(2, static_cast<int>(source.count(flavor)));
+}
+
+TEST(PlaybackRunIdentityWiring, TheLookAssistReaderIsGuarded)
+{
+    const QString body = slice(mainWindowSource(),
+        QStringLiteral("MainWindow::PlaybackSmokeLookAssistState MainWindow::playbackSmokeLookAssistState( void ) const\n"), QStringLiteral("\n}\n"));
+    ASSERT_FALSE(body.isEmpty());
+    const int refuse = body.indexOf(QStringLiteral("        return state;\n"));
+    const int firstRead = body.indexOf(QStringLiteral("ACTIVE_RECEIPT->"));
+    ASSERT_TRUE(refuse >= 0);
+    ASSERT_TRUE(firstRead > refuse);
+    const QString guard = body.left(refuse);
+    for (const char * condition : { "!m_fileLoaded", "m_slidersDetachedFromReceipt", "SESSION_CLIP_COUNT <= 0", "SESSION_ACTIVE_CLIP_ROW < 0",
+                                    "SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT", "!ACTIVE_RECEIPT" })
+        ASSERT_TRUE(guard.contains(QString::fromLatin1(condition)));
+    // the row range is settled before the receipt is read by row
+    ASSERT_TRUE(guard.indexOf(QStringLiteral("!ACTIVE_RECEIPT")) > guard.indexOf(QStringLiteral("SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT")));
+    ASSERT_TRUE(body.contains(QStringLiteral("ACTIVE_RECEIPT->lookAssistEnabled()\n"
+                                             "            && ui->checkBoxLookAssistEnable->isChecked()\n"
+                                             "            && !export_receipt::isLookAssistDisabledByEnv() ? 1 : 0;")));
+    ASSERT_TRUE(body.contains(QStringLiteral("state.landed = ACTIVE_RECEIPT->lookAssistGradeLanded() ? 1 : 0;")));
+    ASSERT_TRUE(body.contains(QStringLiteral("state.dynamic = ACTIVE_RECEIPT->lookAssistDynamic() ? 1 : 0;")));
+}
+
+TEST(PlaybackRunIdentityWiring, ThePlayTimeValueIsSetOutsideTheFrameTelemetryCondition)
+{
+    const QString source = mainWindowSource();
+    const QString begin = beginBody(source);
+    ASSERT_FALSE(begin.isEmpty());
+    // its own statement, right after the fullscreen one ends: no telemetry flag on it, no if in front of it
+    const QString set = QStringLiteral("        m_playbackSmokeFrameTelemetry && isFullScreen();\n"
+                                       "    m_playbackSmokeLookAssistAtBegin = playbackSmokeLookAssistState();");
+    ASSERT_EQ(1, static_cast<int>(begin.count(set)));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackSmokeLookAssistAtBegin = "))));
+    // a restart finishes the earlier session first, so that session still reads its own Play-time value
+    ASSERT_TRUE(begin.indexOf(QStringLiteral("finishPlaybackSmokeTelemetry( \"play-restart\" );")) < begin.indexOf(set));
+    const QString header = readRepoFile(QStringLiteral("platform/qt/MainWindow.h"));
+    ASSERT_TRUE(header.contains(QStringLiteral("    PlaybackSmokeLookAssistState m_playbackSmokeLookAssistAtBegin;")));
+}
