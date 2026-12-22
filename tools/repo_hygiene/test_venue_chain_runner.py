@@ -3055,15 +3055,18 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
             the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
             because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
-        (2) the room left when the full-cap TIMEOUT is judged, r s: r <= the 2 s reserve is DEADLINE_NEAR, more is SPEC_READ_TIMEOUT (inside the reserve up to 1.99 s, since the room only shrinks before the sample; above it 0.3 s clear).
-        RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT); GREEN on 15b360c5 and later."""
+        (2) the room left when the full-cap TIMEOUT is judged, r s (r6, sol B1): any room left is SPEC_READ_TIMEOUT (the cap ended the wait: the native end is the deadline itself,
+            not the deadline less the 2 s reserve), no room left (r <= 0) is DEADLINE_NEAR. The room only shrinks between the assignment and the sample, so 0.0 and -0.5 are
+            never above zero there; the lowest point with room is 0.3 s clear.
+        RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT) and on 2f5a5278 (the reserve test: the room points 0.3 to 1.99 s are DEADLINE_NEAR)."""
         timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
         stalled = self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
         cap = ("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 ")
         wall_points = [(0, "DEADLINE_NEAR"), (100, "DEADLINE_NEAR"), (300, "DEADLINE_NEAR"), (500, "DEADLINE_NEAR"), (700, "DEADLINE_NEAR"),
                        (1300, "SPEC_READ_TIMEOUT"), (2000, "SPEC_READ_TIMEOUT"), (None, "SPEC_READ_TIMEOUT")]
-        # (r2 pass 4 A5: 1.9 and 1.99 s sit just inside the 2 s reserve; the room only shrinks between this assignment and the sample, so they are DEADLINE_NEAR on any host)
-        room_points = [(0.3, "DEADLINE_NEAR"), (1.0, "DEADLINE_NEAR"), (1.7, "DEADLINE_NEAR"), (1.9, "DEADLINE_NEAR"), (1.99, "DEADLINE_NEAR"),
+        # (r6: 1.9 and 1.99 s sit just inside the 2 s reserve and 2.3 s above it: the reserve no longer decides this class)
+        room_points = [(-0.5, "DEADLINE_NEAR"), (0.0, "DEADLINE_NEAR"),
+                       (0.3, "SPEC_READ_TIMEOUT"), (1.0, "SPEC_READ_TIMEOUT"), (1.7, "SPEC_READ_TIMEOUT"), (1.9, "SPEC_READ_TIMEOUT"), (1.99, "SPEC_READ_TIMEOUT"),
                        (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"), (30.0, "SPEC_READ_TIMEOUT")]
         got: list[tuple[str, object, set]] = []
 
@@ -3130,9 +3133,20 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
         self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
 
+    def test_supp_reread_b1_a_whole_cap_wait_inside_the_reserve_is_spec_read_timeout(self) -> None:
+        """sol B1 on 2f5a5278 (a regression from the base): the full-cap bound is taken, the native read starts with the cap plus 1.8 s left, a stalled read uses its whole cap
+        and returns with about 1.8 s left. The cap ended that wait, so it is SPEC_READ_TIMEOUT, not DEADLINE_NEAR. The deadline is never restored here: the native wait runs
+        against the same end the room is judged by. Seam: cap 1 s, the local deadline 2.8 s out at the read, a 6 s stall."""
+        mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
+                                         (self.SUPP_REREAD_LINE, "    $deadline = [DateTime]::UtcNow.AddSeconds(2.8)\n"
+                                          + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 "))])
+        sup = self.supp_reread_rows(mut, "b1-reserve")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
+        self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
+
     def test_supp_reread_timeout_is_judged_by_the_room_now_as_the_main_read_is(self) -> None:
-        """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW (more than the 2 s reserve) as well as by whether its
-        bound was the full cap: Read-PlanSpec, the identity census and the supplementary re-read."""
+        """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW as well as by whether it waited its full cap:
+        Read-PlanSpec and the identity census need more than the 2 s reserve (the base's rule), the supplementary re-read any room at all (r6, sol B1)."""
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("$fullWait = ($capBound -and $planSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($bound * 1000.0))", text)
         self.assertIn("if ($fullWait -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
@@ -3140,7 +3154,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                       "{ $planDeadlineHit = $true }", text)
         core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
         self.assertTrue("$sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))" in core
-                        and "if (-not $sFullWait -or $sRoomNow -le 2.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
+                        and "if (-not ($sFullWait -and $sRoomNow -gt 0)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
                         "the supplementary re-read judges a TIMEOUT by its bound alone, not by the monotonic wait and the room left now")
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected

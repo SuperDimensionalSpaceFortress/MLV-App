@@ -611,13 +611,16 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
     $sSw.Stop()
     # (r1 adversary pass 3 A6: a deadline-limited bound is DEADLINE_NEAR.) VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8): a full-cap bound is SPEC_READ_TIMEOUT only
-    # when the read waited its whole bound on a MONOTONIC clock (adversary A1: a wall clock that crossed the deadline and stepped back ends the native wait early) and the deadline
-    # is still more than the 2 s reserve away NOW, as Read-PlanSpec and the census judge theirs; a re-read the wall-clock end (-NotAfterUtc) cut short is the deadline's
+    # when the read waited its whole bound on a MONOTONIC clock (adversary A1: a wall clock that crossed the deadline and stepped back ends the native wait early) and there is still
+    # room before the deadline NOW. r6 (sol B1): ANY room, not the 2 s reserve: the native wait's absolute end is $deadline itself, so a whole wait that returns with room left was
+    # ended by the cap (to the native wait's 1 ms). No room left, or not a whole wait, is the deadline's. Read-PlanSpec and the census keep their own 2 s rule (planning exit codes).
+    # OPEN A1 (pinned row in test_venue_chain_runner.py): a wall cut, a clock stepped back, then a caller that resumes past the cap still reads as SPEC_READ_TIMEOUT here; only the
+    # native reader knows which end stopped it (#1107)
     if ($sRead.state -ceq 'TIMEOUT') {
         $sRoomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         $remainSec = [int][Math]::Floor($sRoomNow)
         $sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))
-        if (-not $sFullWait -or $sRoomNow -le 2.0) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        if (-not ($sFullWait -and $sRoomNow -gt 0)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' "the leg spec did not answer a bounded $suppSpecReadCapSec s re-read" $false; return
     }
     if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
