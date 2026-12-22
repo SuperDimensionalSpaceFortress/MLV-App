@@ -4184,6 +4184,105 @@ class ParkedSplitTests(unittest.TestCase):
         self.assertFalse(out.exists() or parked.exists())
         self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json"])
 
+    @contextlib.contextmanager
+    def group_readable_only(self, old: Path):
+        """A POSIX access model that runs on every host (r11 pass 17 A1): `old` belongs to another user, mode 0040, and this process reads
+        it as a group member; every other file is this process's own, so a chmod that drops the owner read bit makes it unreadable."""
+        real_open, real_fstat, real_stat, real_chmod = os.open, os.fstat, os.stat, os.chmod
+
+        def key(st):
+            return (st.st_dev, st.st_ino)
+        foreign = key(real_stat(old))
+        modes = {foreign: 0o040}
+
+        class Shown:
+            def __init__(self, st) -> None:
+                self._st, self.st_mode = st, stat.S_IFREG | modes[key(st)]
+
+            def __getattr__(self, name: str):
+                return getattr(self._st, name)
+
+        def shown(st):
+            return Shown(st) if key(st) in modes else st
+
+        def open_(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            owned = key(real_fstat(fd))
+            if owned != foreign and not modes.get(owned, 0o600) & stat.S_IRUSR:
+                os.close(fd)
+                raise PermissionError(13, "Permission denied (model)", str(path))
+            return fd
+
+        def chmod(path, mode, *args, **kwargs):
+            modes[key(real_stat(path))] = mode
+        with mock.patch.object(os, "open", open_), mock.patch.object(os, "fstat", lambda fd: shown(real_fstat(fd))), \
+                mock.patch.object(os, "stat", lambda *args, **kwargs: shown(real_stat(*args, **kwargs))), \
+                mock.patch.object(os, "chmod", chmod), \
+                mock.patch.object(render_roadmap, "_reads_any_mode", lambda: False, create=True):
+            yield
+        self.assertIs(os.chmod, real_chmod)
+
+    def test_r11_pass17_a1_an_output_whose_mode_this_run_could_not_read_back_is_refused_before_any_write(self) -> None:
+        """r11 pass 17 A1: roadmap.md is another user's, mode 0040, readable through its group. The replacement kept 0040 but was this
+        run's own file, so the read-back got EACCES and the run exited 2 with the old bytes gone. Either file of the pair is refused
+        before any write."""
+        for case in ("main", "parked"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                out, parked = root / "roadmap.md", root / "roadmap-parked.md"
+                out.write_bytes(b"old main\n")
+                parked.write_bytes(b"old parked\n")
+                with self.group_readable_only(out if case == "main" else parked):
+                    code, err = self.cli_again_code(out, parked)
+                self.assertEqual(code, 2, err)
+                self.assertEqual((out.read_bytes(), parked.read_bytes()), (b"old main\n", b"old parked\n"), err)
+                self.assertIn("mode 040", err)
+                self.assertIn("no output file was changed", err)
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap-parked.md", "roadmap.md"])
+
+    def test_r11_pass17_a1_put_refuses_a_mode_dropped_after_the_backup(self) -> None:
+        """r11 pass 17 A1 sibling: the mode changed to 0040 after main()'s backup read. _put refuses right before the replace."""
+        root = self.tmp_root()
+        target = root / "roadmap.md"
+        target.write_bytes(b"old main\n")
+        with self.group_readable_only(target):
+            with self.assertRaises(OSError):
+                render_roadmap._put(target, b"rendered\n", b"old main\n")
+        self.assertEqual(target.read_bytes(), b"old main\n")
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["q.json", "roadmap.md"], "no temp file is left")
+
+    def test_r11_pass17_a2_the_mode_is_never_taken_from_a_passing_entry(self) -> None:
+        """r11 pass 17 A2: a sync process shows a read-only entry at the output's name only while _put stats it. A new output took that
+        entry's mode instead of 0666 less the umask; an existing one (sibling) lost its own mode. A new output's mode comes from the
+        umask alone, and a replaced one's from the very file whose bytes were compared."""
+        for case in ("absent", "existing"):
+            with self.subTest(case=case):
+                root = self.tmp_root()
+                target, aside, control = root / "roadmap.md", root / "aside", root / "control"
+                control.write_bytes(b"control\n")
+                if case == "existing":
+                    target.write_bytes(b"old main\n")
+                real_stat = os.stat
+
+                def stat_(path, *args, **kwargs):
+                    if not isinstance(path, (str, Path)) or Path(path) != target:
+                        return real_stat(path, *args, **kwargs)
+                    if case == "existing":
+                        os.replace(target, aside)
+                    target.write_bytes(b"passing\n")
+                    os.chmod(target, stat.S_IREAD)
+                    try:
+                        return real_stat(path, *args, **kwargs)
+                    finally:
+                        os.chmod(target, stat.S_IREAD | stat.S_IWRITE)
+                        os.unlink(target)
+                        if case == "existing":
+                            os.replace(aside, target)
+                with mock.patch.object(os, "stat", stat_):
+                    render_roadmap._put(target, b"rendered\n", None if case == "absent" else b"old main\n")
+                self.assertEqual(target.read_bytes(), b"rendered\n")
+                self.assertEqual(oct(stat.S_IMODE(target.stat().st_mode)), oct(stat.S_IMODE(control.stat().st_mode)))
+
 
 GENERATED_FROM_LINE_RX = re.compile(r"^generated_from: \S+$", re.MULTILINE)
 

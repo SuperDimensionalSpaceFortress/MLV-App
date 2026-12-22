@@ -1052,14 +1052,15 @@ def _still_held(target: Path) -> None:
         hold.still(target)
 
 
-def _read_output(target: Path, through_hold: bool = True) -> bytes:
+def _read_output(target: Path, through_hold: bool = True, mode: "list | None" = None) -> bytes:
     """`target`'s bytes, the one way this module reads an output (r9 pass 15 A2, A4). On POSIX the name is opened through the folder
     an open _FolderHold holds (openat on its descriptor), so a folder rotated in for the read and rotated back before still() is never
     read; elsewhere by its path (on Windows the hold already blocks the rotation). The open is non-blocking and the opened file must be
     a regular file (fstat): a FIFO with no writer made at the name after the probe is refused as _NotRegular, an OSError the callers
     report as unreadable, never a read that waits for a writer. A FileNotFoundError still means absent. (r10 pass 16 A1) A folder held
     without a descriptor: see _unheld_guard. (r10 pass 16 A2) `through_hold=False` reads the live entry by its path (non-blocking,
-    regular files only): _put compares the very entry its replace acts on."""
+    regular files only): _put compares the very entry its replace acts on. (r11 pass 17 A2) `mode`, when given, receives the permission
+    bits of the opened file, so they belong to the file whose bytes are returned."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
     ident = _unheld_guard(target) if through_hold else None
     fd = _held_dir_fd(str(target.parent)) if through_hold else None
@@ -1067,8 +1068,11 @@ def _read_output(target: Path, through_hold: bool = True) -> bytes:
     try:
         if ident is not None:
             _sample_folder(target, ident)
-        if not stat.S_ISREG(os.fstat(handle).st_mode):
+        bits = os.fstat(handle).st_mode
+        if not stat.S_ISREG(bits):
             raise _NotRegular(errno.EINVAL, "is not a regular file (a FIFO or a device?)", str(target))
+        if mode is not None:
+            mode.append(stat.S_IMODE(bits))
         chunks = []
         while True:
             chunk = os.read(handle, 1 << 20)
@@ -1125,12 +1129,15 @@ def _new_mode() -> int:
     return 0o666 & ~umask
 
 
-def _new_output_unreadable() -> bool:
-    """(r10 pass 16 A3) True when a new output, made with _new_mode(), could not be read back by this POSIX process (umask 0444: mode
-    0222, no owner read bit, not root). Windows always grants the owner read."""
-    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
-        return False
-    return not _new_mode() & stat.S_IRUSR
+def _reads_any_mode() -> bool:
+    """True when this process reads its own files whatever their mode bits: on Windows (the owner is always granted read) and as root."""
+    return os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0)
+
+
+def _unreadable_mode(mode: int) -> bool:
+    """True when a file this run installs with `mode` could not be read back by this run, its owner: no owner read bit. (r10 pass 16 A3)
+    A new output under umask 0444 (mode 0222); (r11 pass 17 A1) another user's output, mode 0040, read through its group until now."""
+    return not mode & stat.S_IRUSR and not _reads_any_mode()
 
 
 class _Changed(OSError):
@@ -1170,18 +1177,22 @@ def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" =
     swaps the name. A check of the name followed by an open of the name always leaves a window; a rename has none to exploit, because
     whatever inode the old name reached (a hard link to the --card-queue file made a moment ago, say) is not written. The temp file is
     removed on every failure path, its read-only bit cleared first (r5 opus DC-07: a read-only output on Windows fails the replace, exit
-    2 with the old bytes, and its read-only temp used to be left behind). The old file's permission bits are kept (a new file gets the
-    process's default). (r9 pass 14 A1) `expect` is what the name must hold when the temp is installed: None (absent) installs without
+    2 with the old bytes, and its read-only temp used to be left behind). The old file's permission bits are kept, taken from the very
+    file whose bytes are compared, and refused when they would leave this run unable to read its own file back; a new file gets the
+    process's default, never the bits of an entry seen in passing (r11 pass 17 A1, A2).
+    (r9 pass 14 A1) `expect` is what the name must hold when the temp is installed: None (absent) installs without
     replacing, so a file another writer made there meanwhile (a queue publisher's new snapshot) is kept and the install refuses; bytes
     are compared right before the replace, so a file another writer changed during the staging is kept and the replace refuses. Limit:
     no file system offers a compare-and-swap of a directory entry, so a change made between that compare and the replace (microseconds)
     is not seen; one writer per output (the hub) is the rule that covers it. (r9 pass 15 A1) `done`, when given, receives the installed
     file's (st_dev, st_ino) the moment the name is this run's file: the rollback restores or removes only that file, never another
     writer's copy of the same bytes."""
-    try:
-        mode = stat.S_IMODE(os.stat(target).st_mode)
-    except OSError:
-        mode = _new_mode()
+    mode = _new_mode()
+    if expect is _ANY:
+        try:
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+        except OSError:
+            pass
     try:
         fd, name = tempfile.mkstemp(dir=str(target.parent), prefix=".render_roadmap-", suffix=".tmp")
     except OSError as exc:   # (r8 pass 13 A5) the 28-byte temp name passes the path limit where the output's own name did not
@@ -1199,25 +1210,26 @@ def _put(target: Path, data: bytes, expect: object = _ANY, done: "list | None" =
             staged = os.fstat(fd)
         finally:
             os.close(fd)
-        try:
-            os.chmod(name, mode)
-        except OSError:
-            pass   # the permission bits are a courtesy; the bytes are the contract
-        if expect is _ANY:
-            _still_held(target)   # (r10 pass 16 A2) the live folder is still the held one right before the install
-            os.replace(name, target)
-        elif expect is None:
-            _still_held(target)
-            _install_new(name, target)
-        else:
+        if expect is not _ANY and expect is not None:
+            bits = []
             try:   # (r10 pass 16 A2) the live entry the replace acts on (not the held folder's), read without blocking (pass 15 A4)
-                now = _read_output(target, False)   # through_hold=False
+                now = _read_output(target, False, bits)   # through_hold=False
             except FileNotFoundError:
                 now = None
             if now != expect:
                 raise _Changed("%s was changed by another writer while this run staged its bytes; it is kept as that writer left it"
                                % target)
-            _still_held(target)
+            mode = bits[0]   # (r11 pass 17 A2) the compared file's own bits, not those of an entry a separate stat saw
+            if _unreadable_mode(mode):   # (r11 pass 17 A1) changed since the backup, which refuses it before any write
+                raise PermissionError(errno.EACCES, "its mode %03o gives this run's replacement no owner read bit" % mode, str(target))
+        try:
+            os.chmod(name, mode)
+        except OSError:
+            pass   # the permission bits are a courtesy; the bytes are the contract
+        _still_held(target)   # (r10 pass 16 A2) the live folder is still the held one right before the install
+        if expect is None:
+            _install_new(name, target)
+        else:
             os.replace(name, target)
         if done is not None:   # (r9 pass 15 A1) a rename and a hard link keep the staged file's identity
             done.append((staged.st_dev, staged.st_ino))
@@ -1305,15 +1317,19 @@ def _write_in_hold(files: list, deferred: list, queue: "Path | None", read_id: "
     queues = tuple(queue) if isinstance(queue, (tuple, list)) else (queue,)
     targets =[(resolved, text.encode("utf-8")) for _shown, resolved, text in files]
     old = []
-    for target, _data in targets:
+    for (target, _data), (shown, _r, _t) in zip(targets, files):
+        bits = []
         try:
             hold.still(target)
-            old.append(_read_output(target))   # (r9 pass 15 A4) a FIFO made here after the probe is refused, not opened for a wait
+            old.append(_read_output(target, True, bits))   # (r9 pass 15 A4) a FIFO made here after the probe is refused, never waited on
         except FileNotFoundError:
             old.append(None)
         except OSError as exc:
             _die("could not read %s before writing (%s); no output file was changed" % (names, exc))
-    if any(before is None for before in old) and _new_output_unreadable():   # (r10 pass 16 A3) refused before any write
+        if bits and _unreadable_mode(bits[0]):   # (r11 pass 17 A1) refused before any write, like the umask below
+            _die("%s has mode %03o; this run's replacement would keep it and, with no owner read bit, could not be read back to confirm "
+                 "the pair; give it the owner read bit (chmod u+r); no output file was changed" % (shown, bits[0]))
+    if any(before is None for before in old) and _unreadable_mode(_new_mode()):   # (r10 pass 16 A3) refused before any write
         _die("the umask gives a new output mode %03o, which this run cannot read back to confirm the pair; set a umask that keeps the "
              "owner read bit; no output file was changed" % _new_mode())
     attempted = 0
