@@ -844,6 +844,35 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(sinkBody.indexOf(QStringLiteral("bytes.prepend(")) < sinkBody.indexOf(QStringLiteral("const bool wroteAll")));
 }
 
+TEST(LookAssistDynamic, PrewarmDrainOnlySplicesBetweenItsAdmissionAndTheUnlock)
+{
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 08210036, A1): a scan of the accepted builds ran after admit() read the
+    // clock, so an install admitted just before the deadline started after it. The fake clocks of the behaviour tests advance in
+    // callbacks only and cannot charge the queue's own work, so this reads the code: after each admission the drain only splices
+    // the unit out and sets the unit flag.
+    const QString header = readPrewarmWiringFile(QStringLiteral("platform/qt/DynamicGpuConfigPrewarmSlicer.h"));
+    const QString drain = prewarmWiringBody(header, QStringLiteral("size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install"),
+        QStringLiteral("size_t outstanding( uint64_t baseGen, uint64_t epoch ) const"));
+    ASSERT_FALSE(drain.isEmpty());
+    const int unlocked = drain.indexOf(QStringLiteral("if( freeUnit ) continue;"));
+    ASSERT_TRUE(unlocked > 0);
+    const QStringList arms = drain.left(unlocked).split(QStringLiteral("if( !admit() )"));
+    ASSERT_EQ(4, static_cast<int>(arms.size())); // the three units: a cancelled result, a dropped snapshot, a finished result
+    for (int k = 1; k < arms.size(); ++k) {
+        QString arm = arms.at(k);
+        arm.remove(QRegularExpression(QStringLiteral("^\\s*(break;|\\{[^{}]*break;\\s*\\})"))); // the refusal
+        const int nextArm = arm.indexOf(QStringLiteral("else if("));
+        const int lastArm = arm.indexOf(QRegularExpression(QStringLiteral("else\\s*\\{\\s*if\\( m_done\\.empty\\(\\) \\)")));
+        if (nextArm >= 0) arm.truncate(nextArm);
+        else if (lastArm >= 0) arm.truncate(lastArm);
+        arm.remove(QRegularExpression(QStringLiteral("\\w+\\.splice\\( \\w+\\.end\\(\\), \\w+, \\w+\\.begin\\(\\) \\);")));
+        arm.remove(QStringLiteral("freeUnit = true;"));
+        arm.remove(QStringLiteral("if( !m_droppedStaged.empty() )"));
+        arm.remove(QRegularExpression(QStringLiteral("\\belse\\b|[{}\\s]")));
+        ASSERT_TRUE(arm.isEmpty());
+    }
+}
+
 TEST(LookAssistDynamic, PrewarmRecordNamesWhatItsTimesExclude)
 {
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A5): the completing call counts the outstanding builds and

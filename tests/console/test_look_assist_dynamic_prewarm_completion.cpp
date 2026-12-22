@@ -2583,6 +2583,12 @@ TEST(LookAssistDynamic, PrewarmStagedDuplicateIsNotCountedAsBuilt)
             resetParking();
             ASSERT_TRUE( parked );
             ASSERT_EQ( expected, counted );
+            // A drain whose admission is refused leaves the finished one with the queue, and it still counts as had.
+            size_t refused = queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, int && ) {}, []() { return false; } );
+            ASSERT_EQ( static_cast<size_t>( 0 ), refused );
+            job.tuple = distinctTuple( 1 );
+            job.walkStamp = 5;
+            ASSERT_FALSE( queue.submit( job, source, false ) );
             // Once the finished one is installed nobody has it: the same submit is a new build again.
             size_t installed = queue.drain( 3, 3, []( const dynamic_prewarm::BuildJob &, int && ) {} );
             ASSERT_EQ( static_cast<size_t>( 1 ), installed );

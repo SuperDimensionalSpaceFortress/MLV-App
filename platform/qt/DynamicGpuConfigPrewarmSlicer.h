@@ -881,9 +881,15 @@ public:
                 else
                 {
                     if( m_done.empty() ) break;
-                    if( !admit() ) break;
+                    // r8 (adversary pass on 08210036, A1): the scan of m_accepted runs before the admission, so only the splice
+                    // and the unlock lie between it and the install; a refused unit is listed again (submit keeps the room).
+                    forgetAcceptedLocked( m_done.front().job );
+                    if( !admit() )
+                    {
+                        m_accepted.push_back( m_done.front().job );
+                        break;
+                    }
                     taken.splice( taken.end(), m_done, m_done.begin() );
-                    forgetAcceptedLocked( taken.back().job ); // r8 (A4): one short scan, no allocation, no free
                 }
             }
             if( freeUnit ) continue; // freed now, after the unlock
