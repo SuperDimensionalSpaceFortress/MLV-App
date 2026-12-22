@@ -215,175 +215,8 @@ function Get-CodexLaneAnswer {
         [AllowEmptyString()][AllowNull()][string]$Stdout = ''
     )
     if (Test-LaneAnswerHasSubstance -Answer $LastMessage) { return $LastMessage }
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r3 (adversary d051528f A1): the stdout answer is read by rule R0 too. The runner decodes stdout's
-    # bytes with GetString, which keeps a leading BOM as U+FEFF, while the key file read (Read-LaneAnswerFileText) drops exactly one. With it
-    # kept, the receipt reader took U+FEFF before an own-line ```json opener as a blank prefix (complete) while the publisher's own-line rule
-    # (0-3 spaces) read no verdict from the written-back file. Dropping exactly one leading U+FEFF here makes the same bytes give the same text
-    # whether codex sent them on stdout or in the -o file. r4 (adversary 6927b3c9 A2): Invoke-Lane writes the RAW stdout back to the key file, whose
-    # R0 read is this same text.
-    if (Test-LaneAnswerHasSubstance -Answer $Stdout) {
-        if ($Stdout.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { return $Stdout.Substring(1) }
-        return $Stdout
-    }
+    if (Test-LaneAnswerHasSubstance -Answer $Stdout) { return $Stdout }
     return ''
-}
-
-# KEY-PUBLISH-GLUED-FENCE-1 r5, rule R0 of tools/coordination/testdata/glued-fence-grammar.json (keys fable B1 = opus B1, opus B2 on pkg-r3): the ONE
-# way both readers of a key's -o last-message file turn it into text. Read the BYTES; drop exactly one leading UTF-8 BOM (EF BB BF); decode the
-# rest as UTF-8 with U+FFFD replacement (UTF8Encoding without throwOnInvalid); NO newline translation; no other BOM is honoured (Get-Content
-# -Raw decoded a UTF-16 / UTF-32 BOM file by its BOM, which hub-tools publish_review_leg.py never did). hub-tools publish_review_leg.py
-# read_key_answer reads the same way, so a bare CR or a BOM can no longer make one reader accept what the other refuses. A missing path or
-# a directory reads as ''.
-function Read-LaneAnswerFileBytes {
-    param([Parameter(Mandatory)][string]$Path)
-    # Open with FileShare.ReadWrite|Delete, as the Get-Content -Raw this replaced did: [IO.File]::ReadAllBytes shares READ only, so a key file
-    # another handle still holds open for writing would throw a sharing violation and harvest would record the lane failed (adversary A1, r1).
-    $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-    try {
-        $ms = [IO.MemoryStream]::new()
-        try { $fs.CopyTo($ms); $bytes = $ms.ToArray() } finally { $ms.Dispose() }
-    } finally { $fs.Dispose() }
-    return , $bytes
-}
-
-# -RawBytes (KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2): a [ref] that receives the exact bytes the text was decoded from ($null for a missing path), so
-# the K4-ANSWER block reads the key file ONCE and the receipt can describe those bytes without a second read or a rewrite.
-function Read-LaneAnswerFileText {
-    param([Parameter(Mandatory)][string]$Path, [ref]$RawBytes)
-    $wantBytes = $PSBoundParameters.ContainsKey('RawBytes')
-    if (-not [IO.File]::Exists($Path)) {
-        if ($wantBytes) { $RawBytes.Value = $null }
-        return ''
-    }
-    $bytes = Read-LaneAnswerFileBytes -Path $Path
-    if ($wantBytes) { $RawBytes.Value = $bytes }
-    $skip = 0
-    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $skip = 3 }
-    return [Text.UTF8Encoding]::new($false, $false).GetString($bytes, $skip, $bytes.Length - $skip)
-}
-
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary 360a7ab6 A1): ANSWER-NESS only, never the text. Rule R0 stays the one decode both readers use,
-# but a key file led by a UTF-16 / UTF-32 BOM whose text under that BOM is blank (FF FE 28 20 = U+2028) was blank to the base's Get-Content -Raw,
-# and its R0 text (U+FFFD U+FFFD '(' space) must not stand as an answer that hides a genuine stderr refusal. $false only for such a file; $true
-# for any other byte array (its R0 text is judged as before) and for $null (no file). UTF-32 LE is tried before UTF-16 LE, as Get-Content does.
-function Test-LaneAnswerFileBomTextHasSubstance {
-    param([AllowNull()][AllowEmptyCollection()][byte[]]$Bytes)
-    $bomText = Get-LaneAnswerFileBomText -Bytes $Bytes
-    if ($null -eq $bomText) { return $true }
-    return (Test-LaneAnswerHasSubstance -Answer $bomText)
-}
-
-# r6 (adversary 83ddd6f3 A2): the text a key file led by a UTF-16 / UTF-32 BOM holds under that BOM (the base's Get-Content -Raw read), else $null
-# ($null bytes, or no such BOM). Test-LaneAnswerFileBomTextHasSubstance judges answer-ness on it, and Invoke-Lane's timeout diagnostic-copy arm
-# compares it with stderr, so a UTF-16 copy of the stderr text is written back as the stderr bytes, as the base did.
-function Get-LaneAnswerFileBomText {
-    param([AllowNull()][AllowEmptyCollection()][byte[]]$Bytes)
-    if ($null -eq $Bytes) { return $null }
-    $b = $Bytes; $enc = $null; $skip = 0
-    if ($b.Length -ge 4 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE -and $b[2] -eq 0 -and $b[3] -eq 0) { $enc = [Text.UTF32Encoding]::new($false, $false, $false); $skip = 4 }
-    elseif ($b.Length -ge 4 -and $b[0] -eq 0 -and $b[1] -eq 0 -and $b[2] -eq 0xFE -and $b[3] -eq 0xFF) { $enc = [Text.UTF32Encoding]::new($true, $false, $false); $skip = 4 }
-    elseif ($b.Length -ge 2 -and $b[0] -eq 0xFF -and $b[1] -eq 0xFE) { $enc = [Text.UnicodeEncoding]::new($false, $false, $false); $skip = 2 }
-    elseif ($b.Length -ge 2 -and $b[0] -eq 0xFE -and $b[1] -eq 0xFF) { $enc = [Text.UnicodeEncoding]::new($true, $false, $false); $skip = 2 }
-    if ($null -eq $enc) { return $null }
-    return $enc.GetString($b, $skip, $b.Length - $skip)
-}
-
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2; closes r1 pass-2 A1 and pass-1 advisory A4): the receipt's outputSha256 /
-# outputBytes describe the receipt's outputPath FILE. When the selected codex answer is the key file's own text and the runner did not rewrite
-# that file, they are the file's RAW bytes as harvested (-FileBytes; a BOM or invalid UTF-8 included); otherwise the runner wrote the file from
-# -Text, and they are UTF-8 (no BOM) of -Text, exactly as Get-Sha256 / UTF8.GetByteCount computed them before. The harvested key file is NEVER
-# rewritten to match the decoded text: r1's rewrite threw on a file another handle held open for writing (A1) and turned EF BB BF EF BB BF +
-# a glued APPROVE, which the receipt reader refuses, into a one-BOM file the publisher then read as APPROVE (A2).
-# Returns [pscustomobject]@{ sha256 = <64 upper-case hex>; bytes = <count> }; with -BytesUnknown (r5b, adversary a7b54f9b A1: a failed write-back
-# whose reread failed too) both are $null, because no byte count or hash of the file is known.
-function Get-LaneOutputDigest {
-    param([AllowEmptyString()][AllowNull()][string]$Text = '', [AllowNull()][AllowEmptyCollection()][byte[]]$FileBytes = $null, [switch]$BytesUnknown)
-    if ($BytesUnknown) { return [pscustomobject]@{ sha256 = $null; bytes = $null } }
-    # plain assignments, never `$bytes = if (...)`: a pipeline would unroll the array (and drop an empty one to $null)
-    [byte[]]$bytes = [Text.Encoding]::UTF8.GetBytes([string]$Text)
-    if ($null -ne $FileBytes) { $bytes = $FileBytes }
-    $sha = [Security.Cryptography.SHA256]::Create()
-    try { $hex = [BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '' } finally { $sha.Dispose() }
-    return [pscustomobject]@{ sha256 = $hex; bytes = $bytes.Length }
-}
-
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): the runner's own write of a channel's text to the key file (the RAW stdout when
-# the file had no substance, the stderr / timeout fallback). The bytes are UTF-8 (no BOM) of the text and nothing else, the bytes Write-Utf8NoBom
-# gives .out.txt / .err.txt; returns them (the receipt's outputSha256 / outputBytes describe them).
-# r3 (adversary 2ac8d5f3 A1) + r4 (adversary 6927b3c9 A2): the hub tells an answer-less run by its .last.txt being a BYTE COPY of .err.txt
-# (dispatch-claim.ps1 Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY). r2 wrote an extra EF BB BF before a text led by U+FEFF (that broke
-# the copy for a BOM-led stderr), and r3 wrote the stdout answer with its U+FEFF dropped (that MADE a copy when stderr was stdout minus the BOM).
-# Both channels are now written as the runner received them; R0 of the raw stdout bytes is exactly Get-CodexLaneAnswer's stdout answer.
-# r5 (adversary 360a7ab6 A2): a write that fails (a read-only or locked key file) no longer throws past the receipt's digest. It leaves the failure in
-# $script:LaneAnswerFileWriteError (Invoke-Lane folds it into the receipt's `failure`, so the state is still failed) and returns the bytes actually on
-# disk (an empty array when the file is gone), so outputSha256 / outputBytes never describe bytes that were not written.
-# r5b (adversary a7b54f9b A1): when that reread fails too (another handle holds the file with FileShare.None), the bytes on disk are UNKNOWN:
-# $script:LaneAnswerFileBytesUnknown is set and Get-LaneOutputDigest -BytesUnknown gives a null sha256 / bytes, never the intended text (the old $null
-# return let the digest fall back to it) and never the harvested bytes (the file may have changed since the harvest read).
-$script:LaneAnswerFileWriteError = $null
-$script:LaneAnswerFileBytesUnknown = $false
-# r6 (adversary c8ac9275 A3): the codex write-backs judged the file by its HARVESTED bytes ($Harvested; $null = no file then), so a writer that
-# appended a real answer after the harvest read had it replaced. Invoke-Lane asks this first: $null when the file still holds those bytes (or
-# cannot be read here, which leaves the decision to the write); otherwise @{ bytes = the bytes on disk (empty when gone); problem = the failure
-# text }, and the runner writes nothing.
-function Get-LaneAnswerFileChangeSinceHarvest {
-    param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyCollection()][byte[]]$Harvested = $null)
-    $now = $null
-    try { [byte[]]$now = Read-LaneAnswerFileBytes -Path $Path } catch {
-        $base = $_.Exception.GetBaseException()
-        if (-not ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException])) { return $null }
-    }
-    if ($null -eq $now -and $null -eq $Harvested) { return $null }
-    if ($null -ne $now -and $null -ne $Harvested -and [Convert]::ToHexString($now).Equals([Convert]::ToHexString($Harvested), [StringComparison]::Ordinal)) { return $null }
-    $was = if ($null -eq $Harvested) { 'no file' } else { "$($Harvested.Length) bytes" }
-    $is = if ($null -eq $now) { 'no file' } else { "$($now.Length) bytes" }
-    # plain assignments, never `$x = if (...)`: a pipeline would drop an empty array to $null
-    [byte[]]$onDisk = @()
-    if ($null -ne $now) { [byte[]]$onDisk = $now }
-    return [pscustomobject]@{ bytes = $onDisk; problem = "answer-file-changed-after-harvest: judged $was, the file holds $is; not overwritten" }
-}
-
-function Write-LaneAnswerFile {
-    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][AllowNull()][string]$Text = '')
-    $script:LaneAnswerFileWriteError = $null
-    $script:LaneAnswerFileBytesUnknown = $false
-    [byte[]]$bytes = [Text.UTF8Encoding]::new($false).GetBytes([string]$Text)
-    try {
-        [IO.File]::WriteAllBytes($Path, $bytes)
-    } catch {
-        $script:LaneAnswerFileWriteError = "answer-file-write-failed: $($_.Exception.Message)"
-        # r5b (adversary 52b50670 A2): "gone" is decided by the reread's own error, never by [IO.File]::Exists, which also answers $false for a file
-        # that is present but cannot be inspected (the receipt then claimed an empty file). Only FileNotFound / DirectoryNotFound mean no file.
-        try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch {
-            $base = $_.Exception.GetBaseException()
-            if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException]) { return , ([byte[]]@()) }
-            $script:LaneAnswerFileBytesUnknown = $true
-            $script:LaneAnswerFileWriteError = "$($script:LaneAnswerFileWriteError) | answer-file-unreadable: $($_.Exception.Message)"
-            return $null
-        }
-        return , $onDisk
-    }
-    return , $bytes
-}
-
-# r6 (adversary 83ddd6f3 A1): the receipt's outputSha256 / outputBytes bind to the key file AS IT IS when the receipt is written, not as it was
-# at harvest: a kept file another writer appended to after the harvest read was described by its harvested bytes (7 bytes beside a 12-byte file).
-# Invoke-Lane reads the file again just before the receipt (its ANSWER-FILE-AT-RECEIPT block). Returns [pscustomobject]@{ bytes; unknown; problem }:
-# bytes = the file's bytes then (an empty array when it is gone: FileNotFound / DirectoryNotFound, as in Write-LaneAnswerFile); unknown = $true
-# (bytes $null) when the reread fails otherwise; problem = the failure text the receipt carries, or $null. -Expected = the bytes the runner judged
-# or wrote ($null: it holds no belief about the file, so there is nothing to compare); bytes that differ are answer-file-changed-after-harvest.
-function Confirm-LaneAnswerFileAtReceipt {
-    param([Parameter(Mandatory)][string]$Path, [AllowNull()][AllowEmptyCollection()][byte[]]$Expected = $null)
-    try { [byte[]]$onDisk = Read-LaneAnswerFileBytes -Path $Path } catch {
-        $base = $_.Exception.GetBaseException()
-        if ($base -is [IO.FileNotFoundException] -or $base -is [IO.DirectoryNotFoundException]) { [byte[]]$onDisk = @() }
-        else { return [pscustomobject]@{ bytes = $null; unknown = $true; problem = "answer-file-unreadable-at-receipt: $($_.Exception.Message)" } }
-    }
-    $problem = $null
-    if ($null -ne $Expected -and -not [Convert]::ToHexString($onDisk).Equals([Convert]::ToHexString($Expected), [StringComparison]::Ordinal)) {
-        $problem = "answer-file-changed-after-harvest: the runner judged or wrote $($Expected.Length) bytes, the file holds $($onDisk.Length)"
-    }
-    return [pscustomobject]@{ bytes = $onDisk; unknown = $false; problem = $problem }
 }
 
 # KERNEL-K4-CODEX-SILENT-EXIT0-COMPLETED-1 r2 (sol r1 B1). The codex answer must have substance, not only
@@ -402,23 +235,17 @@ $script:CODEX_PROBE_PROMPT_CHARS = 400
 # U+FEFF, U+2060, and the supplementary-plane tag characters U+E0001..U+E007F) are removed first, because
 # .NET IsNullOrWhiteSpace does not treat Cf as blank. Counted by code point (a surrogate pair is one
 # character, and a Cf pair is none) and capped: callers only need "0", "under the floor" or "enough".
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4): Unicode Cc (NUL and the other control characters) and U+FFFD are removed too.
-# Rule R0 decodes a key file as UTF-8 with U+FFFD where bytes were not UTF-8, so an orphan UTF-16 file FF FE 20 00 reads U+FFFD U+FFFD space NUL:
-# counted as substance, it hid a genuine stderr usage-limit refusal (125) behind exit 1. The base's Get-Content -Raw decoded it as one space.
 function Get-LaneAnswerSubstanceLength {
     param([AllowEmptyString()][AllowNull()][string]$Answer, [int]$Cap = 2147483647)
     if ([string]::IsNullOrEmpty($Answer)) { return 0 }
     if ($Cap -lt 1) { $Cap = 1 }
-    # r5b (adversary 52b50670 A5): U+FFFD is spliced in as [char]0xFFFD, so this BOM-less source stays ASCII (a Windows-1252 read of a literal
-    # U+FFFD gave three other characters and left U+FFFD counted)
-    $rest = [regex]::Replace($Answer, ('[\s\p{Cf}\p{Cc}' + [char]0xFFFD + ']'), '')
+    $rest = [regex]::Replace($Answer, '[\s\p{Cf}]', '')
     if ($rest.Length -eq 0) { return 0 }
     if (-not [regex]::IsMatch($rest, '[\uD800-\uDFFF]')) { return [Math]::Min($rest.Length, $Cap) }
     $n = 0
     foreach ($r in $rest.EnumerateRunes()) {
         $cat = [System.Text.Rune]::GetUnicodeCategory($r)
         if ($cat -eq [System.Globalization.UnicodeCategory]::Format -or [System.Text.Rune]::IsWhiteSpace($r)) { continue }
-        if ($cat -eq [System.Globalization.UnicodeCategory]::Control -or $r.Value -eq 0xFFFD) { continue }
         $n++
         if ($n -ge $Cap) { break }
     }
@@ -792,6 +619,9 @@ function Test-LaneQuoteLedLineIsMalformedValue {
 #      body-not-object), holds at most 512 '{' plus '[' (else body-too-nested) and parses as one strict object (else body-unparsable). Accept.
 # Returns [pscustomobject]@{ state = 'not_glued'|'accept'|'refuse'; reason; body; startLine }. A refuse is FINAL (Get-LaneTerminalCandidate
 # returns 'none', so codex-no-verdict): an earlier block never stands in for an answer that ends glued.
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r7 (hub NARROW ruling): this reader is the PR's whole runtime change. Rule R0 of the table (how the key
+# FILE is decoded) is NOT applied by Invoke-Lane's harvest, which keeps the base Get-Content -Raw read (a UTF-16 / UTF-32 BOM file is decoded by
+# its BOM, adversary 527e0d56 A3); the receipt digest / write-back clause was re-filed as KEY-RECEIPT-DIGEST-AT-WRITE-1.
 function Get-LaneGluedPrintableStart {
     param([AllowEmptyString()][AllowNull()][string]$Line)
     if ([string]::IsNullOrEmpty($Line)) { return 0 }

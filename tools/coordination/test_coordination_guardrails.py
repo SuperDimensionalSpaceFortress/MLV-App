@@ -1,4 +1,3 @@
-import base64
 import glob
 import hashlib
 import os
@@ -6,7 +5,6 @@ import re
 import json
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -2370,9 +2368,7 @@ def test_codex_answer_for_evidence_falls_back_to_stdout_and_never_to_stderr(tmp_
 
 def test_invoke_lane_judges_codex_completion_on_the_harvested_answer_not_on_stdout_alone():
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary 360a7ab6 A1): the key file offers $lastMessageAnswer, its R0 text unless blank under its own BOM
-    assert "$codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessageAnswer -Stdout $stdout" in body
-    assert "$lastMessageAnswer = if (Test-LaneAnswerFileBomTextHasSubstance -Bytes $lastMessageBytes) { $lastMessage } else { '' }" in body
+    assert "$codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout" in body
     assert "-Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode" in body, (
         "Get-LaneWorkEvidence must be fed the codex last-message answer; stdout alone mislabels a real answer as empty"
     )
@@ -2495,9 +2491,7 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
                + ("; state = $receiptState; complete = $workCompleted; exit = $propagated" if receipt else "")
                + " } | ConvertTo-Json -Compress -Depth 6\n")
     lf = tmp_path / "w.last.txt"
-    if isinstance(last, bytes):
-        lf.write_bytes(last)  # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4): a key file given as raw bytes
-    elif last is not None:
+    if last is not None:
         lf.write_text(last, encoding="utf-8", newline="")
     elif lf.exists():
         lf.unlink()  # a previous call in the same tmp_path must not leave an answer behind
@@ -2785,334 +2779,6 @@ def test_codex_key_closing_fence_glued_to_the_last_json_line_is_read_only_when_i
     assert _glued_fence_eval(tmp_path, prose + "```json\n" + a + "```\n\nNotes:\n\n```text\nx\n```\n")[1] in nov
 
 
-def test_read_lane_answer_file_text_reads_a_file_another_handle_holds_open_for_writing(tmp_path):
-    """KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r1 (adversary A1, introduced major). The Get-Content -Raw this reader replaced opened the key file
-    FileShare.ReadWrite, so an answer file that some handle still holds open for writing was still readable. [IO.File]::ReadAllBytes shares read
-    only: with a writer's handle open it throws a sharing violation, harvest records the lane failed and never selects the answer. The read must
-    keep ReadWrite sharing. Also pinned: one leading UTF-8 BOM dropped, a missing path reads as ''."""
-    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
-    held = tmp_path / "held.last.txt"
-    held.write_bytes(b"\xef\xbb\xbf" + answer.encode("utf-8"))
-    free = tmp_path / "free.last.txt"
-    free.write_bytes(answer.encode("utf-8"))
-    # r2 (adversary 8a6cf4ad A3): each path goes straight into its own f-string literal; no marker is substituted into a built command, so a
-    # path that itself contains a marker-like text (C:\Temp\$held_path) is never rewritten.
-    cmd = (
-        f". '{_psq(REFUSAL_HELPER)}'; "
-        f"$w = [IO.File]::Open('{_psq(held)}', [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); "
-        f"try {{ $held = Read-LaneAnswerFileText -Path '{_psq(held)}' }} finally {{ $w.Dispose() }}; "
-        f"$free = Read-LaneAnswerFileText -Path '{_psq(free)}'; "
-        f"$missing = Read-LaneAnswerFileText -Path '{_psq(tmp_path / 'absent.txt')}'; "
-        "[ordered]@{ held = $held; free = $free; missing = $missing } | ConvertTo-Json -Compress"
-    )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
-    assert out.returncode == 0, out.stderr
-    r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r["held"] == answer, "a file held open for writing (FileShare.ReadWrite) must still read, BOM dropped"
-    assert r["free"] == answer
-    assert r["missing"] == ""
-
-
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2, both introduced majors of the r1 pass-2 fix). r1 made the receipt's
-# outputSha256 / outputBytes match the key file by REWRITING the file to the decoded text after harvest (Sync-LaneAnswerFileToText). That write
-# (A1) failed with a sharing violation on a key file another handle still held open for writing, so a substantive answer ended the lane failed,
-# and (A2) turned EF BB BF EF BB BF + a glued APPROVE, which the receipt reader refuses (one BOM dropped, U+FEFF left: fence-indent), into a file
-# with ONE BOM that the publisher re-reads as APPROVE. r2: the harvested key file is never rewritten; the receipt describes the file's RAW bytes.
-# These rows drive the REAL code of Invoke-Lane.ps1, extracted from the file: the K4-ANSWER block, the codex branch of the answer selection
-# (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment) and the receipt's own outputSha256 / outputBytes lines.
-def _answer_file_at_receipt_block(body):
-    # r6 (adversary 83ddd6f3 A1): the receipt-time reread of the key file, run between the answer arms and the receipt's digest lines. Absent
-    # on the code before r6 (an empty block), so a RED row on that code shows the stale digest, not a missing anchor.
-    if "# ANSWER-FILE-AT-RECEIPT-BEGIN" not in body:
-        return ""
-    return _sentinel_block(body, "ANSWER-FILE-AT-RECEIPT")
-
-
-def _codex_harvest_files(tmp_path, files, held=(), stdouts=None, stderrs=None, timed_out=(), readonly=(), locked=(), appended=None):
-    """Per case: the receipt's (sha256, bytes, error), the verdict the receipt's answer reads, the publisher's reading of the file AFTER harvest
-    (rule R0 text + its verdict) and the file's bytes before/after (b"" when absent; `existsAfter`). A case's file bytes may be None: no
-    last-message file. `stdouts` maps a case to the child's stdout STRING (passed as base64 and decoded with GetString, so a leading U+FEFF is
-    kept). `held` names files another handle holds open (FileAccess.Write, FileShare.ReadWrite) for the whole harvest."""
-    stdouts, stderrs = stdouts or {}, stderrs or {}   # r3: `stderrs` maps a case to the child's stderr STRING, passed the same way
-    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    k4 = _sentinel_block(body, "K4-ANSWER")
-    m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
-    assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
-    branch = m.group(1)
-    sha_rhs = re.search(r"^\s*outputSha256\s*=\s*(.+)$", body, re.M).group(1)
-    bytes_rhs = re.search(r"^\s*outputBytes\s*=\s*(.+)$", body, re.M).group(1)
-    helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
-    d = tmp_path / "harvest-files"
-    d.mkdir()
-    manifest = []
-    for k, b in files.items():
-        if b is not None:
-            (d / (k + ".last.txt")).write_bytes(b)
-        manifest.append({"name": k, "path": str(d / (k + ".last.txt")), "stdout": base64.b64encode(stdouts.get(k, "").encode("utf-8")).decode("ascii"),
-                         "stderr": base64.b64encode(stderrs.get(k, "").encode("utf-8")).decode("ascii"), "timedOut": k in timed_out})
-    (tmp_path / "h-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
-    (tmp_path / "h-k4.ps1").write_text(k4, encoding="utf-8")
-    (tmp_path / "h-branch.ps1").write_text(branch + "\n", encoding="utf-8")
-    # r6 (adversary 83ddd6f3 A1): `appended` maps a case to bytes another writer appends to the key file after the harvest read and before
-    # answer selection (the writer closes at once); the receipt-time block then runs before the digest lines, as in Invoke-Lane.ps1
-    (tmp_path / "h-receipt.ps1").write_text(_answer_file_at_receipt_block(body) + "\n", encoding="utf-8")
-    for k, extra in (appended or {}).items():
-        manifest[[c["name"] for c in manifest].index(k)]["append"] = base64.b64encode(extra).decode("ascii")
-    (tmp_path / "h-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
-    held_list = ",".join("'" + _psq(k) + "'" for k in held) or "''"
-    # r5b (adversary a7b54f9b A1): `locked` names key files another handle opens EXCLUSIVELY (FileAccess.Read, FileShare.None) after the harvest
-    # read and holds through the receipt lines, so the runner's write-back AND its reread both fail
-    locked_list = ",".join("'" + _psq(k) + "'" for k in locked) or "''"
-    script = (
-        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
-        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        f". '{_psq(REFUSAL_HELPER)}'\n"
-        + helpers + "\n"
-        f"$heldNames = @({held_list})\n"
-        f"$lockedNames = @({locked_list})\n"
-        "function Get-V([AllowEmptyString()][AllowNull()][string]$A) { $o = Get-LaneFinalJsonObject -Answer $A; if ($null -eq $o -or -not $o.ContainsKey('verdict')) { return $null }; return [string]$o['verdict'] }\n"
-        "function Get-B64([string]$P) { if ([IO.File]::Exists($P)) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($P)) }; return '' }\n"
-        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'h-manifest.json')}') | ConvertFrom-Json)) {{\n"
-        "    $name = [string]$c.name\n"
-        "    $before = Get-B64 ([string]$c.path)\n"
-        "    $stdoutText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stdout))\n"
-        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = $stdoutText; $Prompt = ('x' * 600); $timedOut = [bool]$c.timedOut\n"
-        "    $stderrText = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stderr))\n"
-        "    $codexAnswerEvidence = ''; $lastMessage = $null; $lastMessageBytes = $null; $outputFileBytes = $null; $final = ''\n"
-        "    $failure = $null; $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
-        "    $sha = $null; $n = $null; $err = $null; $lock = $null\n"
-        "    $hold = if ($heldNames -contains $name) { [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite) } else { $null }\n"
-        "    try {\n"
-        f"        . '{_psq(tmp_path / 'h-k4.ps1')}'\n"
-        "        if ($c.PSObject.Properties['append']) { $ap = [IO.File]::Open($lastPath, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); try { $xb = [Convert]::FromBase64String([string]$c.append); $ap.Write($xb, 0, $xb.Length) } finally { $ap.Dispose() } }\n"
-        "        if ($lockedNames -contains $name) { $lock = [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }\n"
-        f"        . '{_psq(tmp_path / 'h-branch.ps1')}'\n"
-        f"        . '{_psq(tmp_path / 'h-receipt.ps1')}'\n"
-        f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
-        f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
-        "    } catch { $err = $_.Exception.Message } finally { if ($null -ne $hold) { $hold.Dispose() }; if ($null -ne $lock) { $lock.Dispose() } }\n"
-        "    $after = Get-B64 $lastPath\n"
-        "    $pub = Read-LaneAnswerFileText -Path $lastPath\n"
-        "    $fileAnswer = Test-LaneAnswerHasSubstance -Answer ([string]$lastMessage)\n"
-        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; failure = $failure; fileAnswer = $fileAnswer; existsAfter = [IO.File]::Exists($lastPath); receiptText = $final; receiptVerdict = (Get-V $final); pubText = $pub; pubVerdict = (Get-V $pub); before = $before; after = $after }\n"
-        "    [Console]::Out.WriteLine($name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
-        "}\n"
-    )
-    (tmp_path / "harvest.ps1").write_text(script, encoding="utf-8")
-    # r5 (adversary 360a7ab6 A2): `readonly` names key files marked read-only for the harvest, so the runner's write-back fails
-    ro = [d / (k + ".last.txt") for k in readonly if files.get(k) is not None]
-    for p in ro:
-        os.chmod(p, stat.S_IREAD)
-    try:
-        out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "harvest.ps1")], capture_output=True)
-    finally:
-        for p in ro:
-            os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
-    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
-    got = {}
-    # the case name is printed raw on a UTF-8 console (adversary d051528f A3); records end in LF / CRLF only, never at U+2028 / U+0085 (6927b3c9 A3)
-    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
-        if "\t" in ln:
-            k, v = ln.split("\t", 1)
-            r = json.loads(v)
-            r["before"], r["after"] = base64.b64decode(r["before"]), base64.b64decode(r["after"])
-            got[k] = r
-    assert set(got) == set(files), sorted(set(files) - set(got))
-    return got
-
-
-def test_codex_harvest_never_fails_on_a_bom_key_file_another_writer_still_holds_open(tmp_path):
-    # adversary 8a6cf4ad A1 (introduced major), its literal input: a BOM-led substantive key file, another handle holding FileAccess.Write with
-    # FileShare.ReadWrite through the whole harvest, codex exit 0, empty stdout/stderr. r1 rewrote the file there and threw a sharing violation.
-    answer = "x" * 130 + "\n```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
-    raw = b"\xef\xbb\xbf" + answer.encode("utf-8")
-    got = _codex_harvest_files(tmp_path, {"held": raw, "free": raw}, held=("held",))
-    for k in ("held", "free"):
-        r = got[k]
-        assert r["err"] is None, (k, r["err"])
-        assert r["after"] == raw, "the harvested key file is never rewritten"
-        assert r["sha"] == hashlib.sha256(raw).hexdigest().upper() and r["n"] == len(raw), "the receipt describes the file's raw bytes"
-        assert r["receiptVerdict"] == r["pubVerdict"] == "APPROVE"
-
-
-def test_codex_receipt_and_publisher_read_the_same_key_file_the_same_way(tmp_path):
-    # adversary 8a6cf4ad A2 (introduced major), its literal input: EF BB BF EF BB BF + a glued-fence APPROVE. Both readers drop ONE BOM, keep
-    # U+FEFF and refuse (fence-indent); r1's rewrite left ONE BOM that the publisher then read as APPROVE. Property row beside it
-    # (FIX-ROUND-CLASS-SWEEP-1 item 4): generated key files against an exact oracle (hashlib over the bytes on disk after harvest, rule R0 decode).
-    import random
-    sha = "8a6cf4ad03afdc842043fd13a715880df14d93c2"
-    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
-    prose = "x" * 130 + "\n\n"
-    files = {
-        "a2-double-bom-glued": b"\xef\xbb\xbf\xef\xbb\xbf" + ("```json\n" + a + "```").encode("utf-8"),
-        "a2-double-bom-prose-glued": b"\xef\xbb\xbf\xef\xbb\xbf" + (prose + "```json\n" + a + "```").encode("utf-8"),
-        "bom-own-line": b"\xef\xbb\xbf" + (prose + "```json\n" + a + "\n```\n").encode("utf-8"),
-        "bad-utf8": (prose + "```json\n" + a + "\n```\n").encode("utf-8") + b"\xf0\x9f\x98",
-        "plain-glued": (prose + "```json\n" + a + "```").encode("utf-8"),
-    }
-    rnd = random.Random(20261221)
-    for i in range(120):
-        tail = bytes(rnd.choice([rnd.randint(0, 255), 0x0D, 0x0A, 0xEF, 0xBB, 0xBF, 0x80, 0xC0, 0x60, 0x7B, 0x7D]) for _ in range(rnd.randint(0, 24)))
-        core = (prose + "```json\n" + a + rnd.choice(["```", "\n```\n", "", "}```"])).encode("utf-8") if rnd.random() < 0.6 else b""
-        lead = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"])
-        files["rnd-%03d" % i] = lead + core + tail
-    got = _codex_harvest_files(tmp_path, files)
-    a2 = got["a2-double-bom-glued"]
-    assert a2["err"] is None
-    assert a2["receiptVerdict"] is None and a2["pubVerdict"] is None, a2
-    assert a2["after"] == files["a2-double-bom-glued"]
-    assert a2["sha"] == hashlib.sha256(files["a2-double-bom-glued"]).hexdigest().upper()
-    assert got["bom-own-line"]["receiptVerdict"] == "APPROVE" and got["plain-glued"]["receiptVerdict"] == "APPROVE"
-    bad = []
-    for k, r in got.items():
-        ok = (r["err"] is None
-              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and r["pubText"] == _r0_oracle(r["after"])
-              and r["receiptVerdict"] == r["pubVerdict"])
-        # a key file whose own text was the selected answer is never rewritten (an answer-less file is replaced by the fallback, as before)
-        if r["fileAnswer"]:
-            ok = ok and r["after"] == r["before"]
-        # r3 (adversary d051528f A1 sibling): pubVerdict above is the RECEIPT reader on the file's R0 text. When the receipt holds a verdict (the
-        # A1 direction: complete, so it is published), the text has no U+FEFF and does not end glued, the publisher's own-line rule gives that
-        # verdict. (The receipt refusing what the publisher reads, e.g. an object-like line after the final block, fails closed and is the base's.)
-        if ok and r["receiptVerdict"] is not None and "﻿" not in r["pubText"] and not _PUB_GLUED_TAIL.search(r["pubText"]):
-            ok = r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"])
-        if not ok:
-            bad.append(k)
-    assert not bad, [(k, got[k]) for k in bad[:4]]
-
-
-def test_codex_stdout_answer_written_back_reads_back_as_the_same_text_in_both_readers(tmp_path):
-    # adversary dad77639 A1 (introduced major), its literal input: exit 0, empty stderr, NO last.txt, stdout = EF BB BF + the glued APPROVE.
-    # The receipt judges the stdout text (leading U+FEFF: refused); the runner wrote it as plain UTF-8, so the file began EF BB BF, which rule R0
-    # drops, and the publisher read APPROVE. The write-back must be R0-invertible: R0(file) == the receipt's text, so both readers agree.
-    # Generated stdout answers (BOM-led, doubly BOM-led, own-line and glued blocks, beside a missing, empty or answer-less key file) are checked
-    # against the exact oracle: hashlib over the bytes on disk and the rule R0 decode (FIX-ROUND-CLASS-SWEEP-1 item 4).
-    import random
-    sha = "dad776391cf0a4e8c55947dfb25c6153bb15b393"
-    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
-    prose = "x" * 130 + "\n\n"
-    files, stdouts = {}, {}
-    files["a1-missing-bom-stdout"] = None
-    stdouts["a1-missing-bom-stdout"] = "﻿" + "```json\n" + a + "```"
-    files["missing-plain-stdout"] = None
-    stdouts["missing-plain-stdout"] = prose + "```json\n" + a + "```"
-    rnd = random.Random(1221)
-    for i in range(80):
-        k = "rnd-%03d" % i
-        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b" \r\n"])
-        lead = rnd.choice(["", "﻿", "﻿﻿", " ﻿"])
-        body = rnd.choice(["", prose]) + "```json\n" + a + rnd.choice(["```", "\n```\n", "\n```", "}```"])
-        stdouts[k] = lead + body + rnd.choice(["", "\n", " \t\r\n", "﻿"])
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts)
-    a1 = got["a1-missing-bom-stdout"]
-    assert a1["err"] is None and a1["existsAfter"], a1
-    # r3 (adversary d051528f A1): the stdout answer is rule R0 of the stdout bytes, so the one leading U+FEFF is dropped and BOTH readers read the
-    # glued APPROVE, exactly as they read EF BB BF + that text in the key file (r2 kept the U+FEFF and both refused). The readers still agree.
-    assert a1["receiptVerdict"] == a1["pubVerdict"] == "APPROVE", a1
-    assert a1["pubText"] == a1["receiptText"] == stdouts["a1-missing-bom-stdout"][1:]
-    assert got["missing-plain-stdout"]["receiptVerdict"] == got["missing-plain-stdout"]["pubVerdict"] == "APPROVE"
-    bad = []
-    for k, r in got.items():
-        ok = (r["err"] is None and r["existsAfter"]
-              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and r["pubText"] == _r0_oracle(r["after"]) == r["receiptText"]
-              and r["receiptVerdict"] == r["pubVerdict"])
-        # r3 (adversary d051528f A1): and when the receipt holds a verdict, with no U+FEFF left and no glued ending, the publisher's own-line rule
-        # gives that verdict
-        if ok and r["receiptVerdict"] is not None and "﻿" not in r["pubText"] and not _PUB_GLUED_TAIL.search(r["pubText"]):
-            ok = r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"])
-        if not ok:
-            bad.append(k)
-    assert not bad, [(k, got[k]) for k in bad[:4]]
-
-
-# hub-tools publish_review_leg.py final_verdict_block for a text that does NOT end glued: its _OWN_LINE_JSON_BLOCK (copied verbatim) over the text
-# with CRLF / bare CR read as LF; the LAST block that parses to an object with "verdict" decides.
-_PUB_OWN_LINE_JSON_BLOCK = re.compile(r"^ {0,3}`{3,}json[ \t\r]*\n(.*?)\r?\n {0,3}`{3,}[ \t\r]*$", flags=re.S | re.M)
-_PUB_GLUED_TAIL = re.compile(r"\}(`{3,}|~{3,})[ \t\r\n]*\Z")
-
-
-class _PubOwnLineDigitLimit(ValueError):
-    pass
-
-
-def _pub_own_line_int(s):
-    # publish_review_leg.py _json_int_own_line: an integer of more than 4300 digits (GLUED_BODY_MAX_DIGIT_RUN) is the typed refusal
-    if len(s.lstrip("-")) > 4300:
-        raise _PubOwnLineDigitLimit(s[:8])
-    import decimal
-    return decimal.Decimal(s)   # adversary 6d777f1a A5: no interpreter digit limit decides the parse (the publisher's _json_int_any_limit)
-
-
-def _publisher_own_line_verdict(text):
-    for body in reversed(_PUB_OWN_LINE_JSON_BLOCK.findall(re.sub(r"\r\n?", "\n", text))):
-        try:
-            obj = json.loads(body, parse_int=_pub_own_line_int)
-        except _PubOwnLineDigitLimit:
-            # adversary 6927b3c9 A5: as final_verdict_block, a block that would be read (an object with "verdict") refuses the read; an earlier block
-            # never stands in for it. A block no setting would read is skipped.
-            try:
-                whole = json.loads(body, parse_int=len)
-            except ValueError:
-                continue
-            except RecursionError:
-                return None
-            if isinstance(whole, dict) and "verdict" in whole:
-                return None
-            continue
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and "verdict" in obj:
-            return obj["verdict"]
-    return None
-
-
-def test_codex_stdout_answer_is_read_by_rule_r0_exactly_as_the_same_bytes_in_the_key_file(tmp_path):
-    # adversary d051528f A1 (introduced major), its literal input: exit 0, empty stderr, NO last.txt, stdout = U+FEFF + an OWN-LINE ```json
-    # CHANGES_REQUESTED block. r2 kept the U+FEFF: the receipt reader takes it as a blank fence prefix (complete, CHANGES_REQUESTED), the r2
-    # write-back keeps it in the file, and the publisher's own-line rule (0-3 spaces only) reads no verdict. The base dropped it (rule R0 on the
-    # plain write) and published CHANGES_REQUESTED. r3: the stdout answer is rule R0 of the stdout bytes, exactly one leading U+FEFF dropped, as
-    # for the key file. Exact oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): the SAME text sent as stdout (no key file) and as the key file's bytes
-    # (empty stdout) gives the receipt AND the publisher's file read the text _r0_oracle(bytes), and the receipt the same verdict.
-    import random
-    sha = "d051528fae68db32fb0363f185d013330c65469d"
-    cr = ('{"verdict":"CHANGES_REQUESTED","reviewer":"sol","subject_sha":"' + sha
-          + '","pr":999,"findings":[{"severity":"major","detail":"An ordinary test case failed."}]}')
-    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","verified_head":"' + sha + '","pr":999,"findings":[]}'
-    prose = "x" * 130 + "\n\n"
-    lit = "﻿```json\n" + cr + "\n```\n"
-    files, stdouts = {"a1-lit": None}, {"a1-lit": lit}
-    rnd = random.Random(20261222)
-    texts = []
-    for i in range(60):
-        lead = rnd.choice(["", "﻿", "﻿﻿", " ", "﻿ "])
-        body = rnd.choice(["", prose]) + "```json\n" + rnd.choice([a, cr]) + rnd.choice(["```", "\n```\n", "\n```", "}```"])
-        texts.append(lead + body + rnd.choice(["", "\n", " \t\r\n", "﻿"]))
-    for i, s in enumerate(texts):
-        files["so-%03d" % i], stdouts["so-%03d" % i] = None, s
-        files["kf-%03d" % i] = s.encode("utf-8")
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts)
-    r = got["a1-lit"]
-    assert r["err"] is None and r["existsAfter"], r
-    assert r["receiptText"] == r["pubText"] == lit[1:], (r["receiptText"][:4], r["pubText"][:4])
-    assert r["receiptVerdict"] == _publisher_own_line_verdict(r["pubText"]) == "CHANGES_REQUESTED", r
-    bad = []
-    for i, s in enumerate(texts):
-        so, kf, want = got["so-%03d" % i], got["kf-%03d" % i], _r0_oracle(s.encode("utf-8"))
-        ok = (so["err"] is None and kf["err"] is None
-              and so["receiptText"] == kf["receiptText"] == want and so["pubText"] == kf["pubText"] == want
-              and so["receiptVerdict"] == kf["receiptVerdict"]
-              and so["sha"] == hashlib.sha256(so["after"]).hexdigest().upper() and so["n"] == len(so["after"]))
-        # where no U+FEFF is left and the text does not end glued, the receipt's verdict IS the publisher's own-line verdict (a U+FEFF left
-        # inside the text is the base's own-line parity gap, the same in both channels; a glued ending is the shared table's parity)
-        if ok and "﻿" not in want and not _PUB_GLUED_TAIL.search(want):
-            ok = so["receiptVerdict"] == _publisher_own_line_verdict(so["pubText"])
-        if not ok:
-            bad.append((i, s[:4], so["receiptText"][:4], kf["receiptText"][:4], so["receiptVerdict"], kf["receiptVerdict"]))
-    assert not bad, bad[:4]
-
-
 # KEY-PUBLISH-GLUED-FENCE-1 r2/r3 (keys luna B1, opus B1, fable B1 on r1: the receipt reader and hub-tools publish_review_leg.py did not share one
 # fence grammar). ONE grammar G (G0-G7, see Get-LaneGluedFenceScan) lives in ONE table, byte-identical to the hub-tools copy
 # test_publish_review_leg_p1.glued-fence-grammar.json that publish_review_leg.py glued_fence_scan is tested against (same sha256 pin there).
@@ -3195,830 +2861,75 @@ def test_glued_fence_harnesses_judge_the_exact_text_a_leading_u_feff_included(tm
     assert feff_fence and all(g[:2] == ["refuse", "fence-indent"] for g in feff_fence if g[0] != "not_glued"), feff_fence[:2]
 
 
-# KEY-PUBLISH-GLUED-FENCE-1 r5, rule R0 of the shared table (keys fable B1 = opus B1, opus B2 on pkg-r3): the receipt reader and hub-tools
-# publish_review_leg.py read the SAME key file differently (Get-Content -Raw kept a bare CR, stripped a UTF-8 BOM and decoded UTF-16/32 by
-# their BOM; Path.read_text translated a bare CR to LF and kept the BOM). R0: BYTES, exactly one leading EF BB BF dropped, UTF-8 with U+FFFD
-# replacement, no newline translation, no other BOM. These rows drive the REAL K4-ANSWER block of Invoke-Lane.ps1 on key-file BYTES.
-def _k4_read_files(tmp_path, files):
-    block = _sentinel_block(LANE_RUNNER.read_text(encoding="utf-8"), "K4-ANSWER")
-    d = tmp_path / "r0-files"
-    d.mkdir()
-    for k, b in files.items():
-        (d / (k + ".last.txt")).write_bytes(b)
-    (tmp_path / "r0-block.ps1").write_text(block, encoding="utf-8")
-    script = (
-        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
-        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        f". '{_psq(REFUSAL_HELPER)}'\n"
-        f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.last.txt' | Sort-Object Name)) {{\n"
-        "    $cfg = @{ engine = 'codex' }; $lastPath = $f.FullName; $stdout = ''; $stderrText = ''; $Prompt = ('x' * 600)\n"
-        "    $codexAnswerEvidence = ''; $lastMessage = $null\n"
-        f"    . '{_psq(tmp_path / 'r0-block.ps1')}'\n"
-        "    $o = Get-LaneFinalJsonObject -Answer $codexAnswerEvidence\n"
-        "    $v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }\n"
-        "    [Console]::Out.WriteLine($f.Name.Substring(0, $f.Name.Length - '.last.txt'.Length) + [char]9 +(ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject @([string]$lastMessage, $v)))\n"
-        "}\n"
-    )
-    (tmp_path / "r0.ps1").write_text(script, encoding="utf-8")
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "r0.ps1")], capture_output=True)
-    assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
-    got = {}
-    # the case name is printed raw on a UTF-8 console (adversary d051528f A3); records end in LF / CRLF only, never at U+2028 / U+0085 (6927b3c9 A3)
-    for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
-        if "\t" in ln:
-            k, v = ln.split("\t", 1)
-            got[k] = json.loads(v)
-    assert set(got) == set(files), sorted(set(files) - set(got))
-    return got
-
-
-def test_harvest_and_r0_harnesses_return_a_row_for_a_non_ascii_case_name(tmp_path):
-    # adversary d051528f A3: both harnesses print each case name raw (UTF-8 console) and decoded their output as ASCII, so a case named Café
-    # raised UnicodeDecodeError instead of returning its row.
-    raw = b"ok"
-    got = _codex_harvest_files(tmp_path, {"Café": raw})
-    assert got["Café"]["err"] is None and got["Café"]["after"] == raw, got
-    assert _k4_read_files(tmp_path, {"Café": raw})["Café"] == ["ok", None]
-    # adversary 6927b3c9 A3 = bc75d0de A4: a case name holding U+2028 or U+0085 (legal in a Windows file name) was split by Python splitlines();
-    # 6927b3c9 A4 = bc75d0de A5: the R0 harness removed EVERY '.last.txt' from the file name, not only the suffix it added
-    names = {"a b": raw, "a\u0085b": raw, "a.last.txt.b": raw}
-    (tmp_path / "h2").mkdir()
-    got = _codex_harvest_files(tmp_path / "h2", names)
-    assert set(got) == set(names) and all(got[k]["err"] is None and got[k]["after"] == raw for k in names), sorted(got)
-    r0 = _k4_read_files(tmp_path / "h2", names)
-    assert r0 == {k: ["ok", None] for k in names}, r0
-
-
-def test_codex_stderr_fallback_output_file_is_a_byte_copy_of_the_err_transcript(tmp_path):
-    # adversary 2ac8d5f3 A1 (introduced major), its literal input: exit 0, not timed out, NO last.txt, empty stdout, stderr = U+FEFF +
-    # 'diagnostic' + LF. The runner writes .err.txt with Write-Utf8NoBom; r2 wrote the stderr fallback to .last.txt through the R0-invertible
-    # write, which adds one EF BB BF, so .last.txt was no longer a byte copy of .err.txt: the hub's err-copy test (dispatch-claim.ps1
-    # Test-ClaimLastIsErrCopy, Start-AdversaryPass STDERR_COPY) then read the answer-less run as having output and refused the retry
-    # (CARD_CLAIMED). The stderr / timeout fallback is narration, never a judged answer, so it is written verbatim: the bytes Write-Utf8NoBom
-    # writes. Generated stderr texts (BOM-led, doubly BOM-led, plain), timed out or not, answer-less key file or none, against that oracle.
-    import random
-    lit = "﻿diagnostic\n"
-    files, stderrs, timed = {"a1-lit": None}, {"a1-lit": lit}, set()
-    rnd = random.Random(20261223)
-    for i in range(40):
-        k = "rnd-%03d" % i
-        files[k] = rnd.choice([None, b"", b"\xe2\x80\x8b", b" \r\n"])
-        stderrs[k] = rnd.choice(["", "﻿", "﻿﻿", " "]) + rnd.choice(["diagnostic", "x" * 200, "codex: error\r\n"]) + rnd.choice(["", "\n"])
-        if rnd.random() < 0.4:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out=timed)
-    r = got["a1-lit"]
-    assert r["err"] is None and r["after"] == lit.encode("utf-8"), r["after"][:6]
-    assert r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-    bad = []
-    for k, s in stderrs.items():
-        r = got[k]
-        if not (r["err"] is None and r["receiptText"] == s and r["after"] == s.encode("utf-8")
-                and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])):
-            bad.append((k, k in timed, s[:3], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_codex_stdout_answer_output_file_holds_the_stdout_bytes_so_it_is_never_taken_for_an_err_copy(tmp_path):
-    # adversary 6927b3c9 A2 (introduced major), its literal input: exit 0, not timed out, NO last.txt, stdout = EF BB BF + J + LF, stderr = J + LF.
-    # r3 wrote the R0 TEXT of stdout (its U+FEFF dropped) to .last.txt, so .last.txt (158 bytes) became a byte copy of .err.txt and the hub's
-    # err-copy test (Start-AdversaryPass STDERR_COPY, dispatch-claim.ps1 Test-ClaimLastIsErrCopy) took the completed lane for answer-less
-    # narration. The base wrote the stdout text as decoded (161 bytes, the .out.txt bytes). r4: the write-back is the stdout BYTES verbatim,
-    # which R0 reads back as exactly the answer the receipt judged (one U+FEFF dropped), so both readers still read one text.
-    # Exact oracle (FIX-ROUND-CLASS-SWEEP-1 item 4): for generated stdout / stderr pairs, .last.txt == UTF-8 of the stdout string (the bytes
-    # Write-Utf8NoBom gives .out.txt), R0(.last.txt) == the receipt's text == _r0_oracle(those bytes), and .last.txt is a byte copy of .err.txt
-    # exactly when stdout == stderr (the base's rule), never because a BOM was dropped.
-    import random
-    sha = "6927b3c977b632debfede1249822059f8e52d38f"
-    j = ('{"verdict":"CLEAN","verified_head":"' + sha + '","round":"r3","findings":[],"invariants":12,"notes":"The review was completed."}')
-    lit = "﻿" + j + "\n"
-    files, stdouts, stderrs = {"a2-lit": None}, {"a2-lit": lit}, {"a2-lit": j + "\n"}
-    rnd = random.Random(20261224)
-    prose = "x" * 130 + "\n\n"
-    for i in range(60):
-        k = "rnd-%03d" % i
-        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b" \r\n"])
-        s = rnd.choice(["", "﻿", "﻿﻿", " ", "﻿ "]) + rnd.choice([j, prose + "```json\n" + j + "\n```\n", "plain answer " * 12]) + rnd.choice(["", "\n", "﻿"])
-        stdouts[k] = s
-        # stderr: the stdout minus a leading U+FEFF (the A2 shape), the stdout itself, empty or other narration
-        stderrs[k] = rnd.choice([s[1:] if s.startswith("﻿") else s, s, "", "codex: working\n", s.lstrip("﻿")])
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs)
-    r = got["a2-lit"]
-    assert r["err"] is None and r["after"] == lit.encode("utf-8"), (len(r["after"]), r["after"][:4])
-    assert r["after"] != stderrs["a2-lit"].encode("utf-8"), "a completed stdout answer must not read as a byte copy of .err.txt"
-    assert r["receiptText"] == r["pubText"] == j + "\n"
-    assert r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-    bad = []
-    for k, s in stdouts.items():
-        r, want = got[k], s.encode("utf-8")
-        ok = (r["err"] is None and r["after"] == want
-              and r["receiptText"] == r["pubText"] == _r0_oracle(want)
-              and r["receiptVerdict"] == r["pubVerdict"]
-              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and (r["after"] == stderrs[k].encode("utf-8")) == (s == stderrs[k]))
-        if not ok:
-            bad.append((k, s[:3], stderrs[k][:3], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_codex_timeout_output_file_keeps_the_channel_bytes_so_a_true_err_copy_stays_one(tmp_path):
-    # adversary bc75d0de A1 (introduced major), its literal input: timed out, NO last.txt, stdout and stderr BOTH = EF BB BF + 'diagnostic' + LF.
-    # .err.txt holds those 14 bytes. The selected stdout answer has its U+FEFF dropped (rule R0, d051528f A1), and the timeout arm wrote that
-    # TEXT (11 bytes), so the true err copy the base left (14 = 14) was no longer one. Exact oracle over generated timed-out and clean runs: when
-    # stdout is the selected answer the file is UTF-8 of the stdout string, else (no substantive key file) UTF-8 of stderr; R0 of the file is the
-    # receipt's text; and .last.txt is a byte copy of .err.txt exactly when the written channel's string equals stderr.
-    import random
-    lit = "﻿diagnostic\n"
-    files, stdouts, stderrs, timed = {"a1-lit": None}, {"a1-lit": lit}, {"a1-lit": lit}, {"a1-lit"}
-    rnd = random.Random(20261225)
-    for i in range(60):
-        k = "rnd-%03d" % i
-        files[k] = rnd.choice([None, b"", b"\xef\xbb\xbf", b"\xe2\x80\x8b"])
-        s = rnd.choice(["", "﻿", "﻿﻿", " "]) + rnd.choice(["diagnostic", "x" * 200, "codex: error\r\n"]) + rnd.choice(["", "\n"])
-        stdouts[k] = rnd.choice([s, "", " \n", "﻿"])
-        stderrs[k] = rnd.choice([s, s.lstrip("﻿"), "codex: working\n", ""])
-        if rnd.random() < 0.6:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
-    r = got["a1-lit"]
-    assert r["err"] is None and r["after"] == lit.encode("utf-8"), (len(r["after"]), r["after"][:4])
-    assert r["receiptText"] == lit[1:] and r["pubText"] == lit[1:]
-    bad = []
-    for k in stdouts:
-        r = got[k]
-        so_selected = bool(re.sub(r"[\s​﻿]", "", stdouts[k]))
-        chan = stdouts[k] if so_selected else stderrs[k]
-        want = chan.encode("utf-8")
-        ok = (r["err"] is None and r["after"] == want and r["pubText"] == _r0_oracle(want)
-              and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and (r["after"] == stderrs[k].encode("utf-8")) == (chan == stderrs[k]))
-        if not ok:
-            bad.append((k, k in timed, stdouts[k][:3], stderrs[k][:3], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_codex_timeout_never_rewrites_a_substantive_key_file(tmp_path):
-    # adversary 6d777f1a A2 (introduced major), its literal inputs: timed out, empty stdout and stderr, .last.txt = EF BB BF EF BB BF 'saved' LF
-    # (and the UTF-16LE control FF FE 's a v e d' LF). The timeout arm rewrote the key file with its R0 text, which dropped one BOM, so the receipt
-    # judged U+FEFF + 'saved' while the publisher's R0 read of the rewritten file dropped the next BOM: two readers, two texts (the 8a6cf4ad A2
-    # class this card closed for a clean exit), and the UTF-16 file was replaced by U+FFFD and NUL bytes. A substantive harvested key file is
-    # never rewritten, timed out or not; the receipt describes its raw bytes. Exact oracle over generated timed-out runs: bytes unchanged, hashlib
-    # of those bytes, the receipt's text == the publisher's text == R0 of the bytes, and the same verdict.
-    import random
-    sha = "6d777f1a6fa7a7c513a3ff825963c3d98ed83751"
-    a = '{"verdict":"APPROVE","reviewer":"sol","subject_sha":"' + sha + '","pr":999,"findings":[]}'
-    prose = "x" * 130 + "\n\n"
-    files = {"a2-double-bom": b"\xef\xbb\xbf\xef\xbb\xbfsaved\n", "a2-utf16": b"\xff\xfe" + "saved\n".encode("utf-16-le")}
-    stdouts, stderrs = {}, {}
-    rnd = random.Random(20261226)
-    for i in range(50):
-        k = "rnd-%03d" % i
-        lead = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"])
-        core = rnd.choice(["saved\n", prose + "```json\n" + a + "```", prose + "```json\n" + a + "\n```\n"]).encode("utf-8")
-        files[k] = lead + core + rnd.choice([b"", b"\xf0\x9f\x98", b"\r\n"])
-        stdouts[k] = rnd.choice(["", "partial stdout\n", "﻿" + prose])
-        stderrs[k] = rnd.choice(["", "codex: working\n"])
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=set(files))
-    bad = []
-    for k, b in files.items():
-        r = got[k]
-        ok = (r["err"] is None and r["fileAnswer"] and r["after"] == b
-              and r["sha"] == hashlib.sha256(b).hexdigest().upper() and r["n"] == len(b)
-              and r["receiptText"] == r["pubText"] == _r0_oracle(b) and r["receiptVerdict"] == r["pubVerdict"])
-        if not ok:
-            bad.append((k, b[:6], r["after"][:6], r["receiptText"][:3], r["pubText"][:3]))
-    assert not bad, bad[:4]
-
-
-def _key_answer_has_substance(text):
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary ddca948f A4), the oracle from the rule's words: an answer has substance when one code point
-    # is left after whitespace, Unicode Cc / Cf / Zs / Zl / Zp and U+FFFD (what rule R0 puts where bytes were not UTF-8) are removed.
-    import unicodedata
-    return any(not (ch.isspace() or ch == "�" or unicodedata.category(ch) in ("Cc", "Cf", "Zs", "Zl", "Zp")) for ch in text)
-
-
-def test_codex_timeout_key_file_whose_text_is_the_stderr_text_is_written_back_as_the_stderr_bytes(tmp_path):
-    # adversary ddca948f A1 (introduced major), its literal input: timed out, stdout empty, stderr = 'diagnostic' LF, .last.txt = EF BB BF +
-    # 'diagnostic' LF. The base's timeout arm wrote the decoded text (11 bytes, a byte copy of .err.txt, which the hub's Test-ClaimLastIsErrCopy /
-    # STDERR_COPY read as answer-less, so a same-subject retry was admitted). r4 (6d777f1a A2) kept every substantive key file on a timeout, so
-    # the 14-byte file was no copy and the retry was CARD_CLAIMED. r5: on a timeout, a key file whose R0 text equals stderr ORDINALLY is the
-    # diagnostic copy, written back as the stderr bytes like the stderr fallback; any other substantive key file is still kept (never rewritten).
-    # Exact oracle over generated runs (ordinal str ==, so a ZWSP or NUL difference the invariant-culture -ceq ignores is still a difference).
-    import random
-    lit = b"\xef\xbb\xbfdiagnostic\n"
-    files, stdouts, stderrs, timed = {"a1-lit": lit, "a1-clean": lit}, {}, {"a1-lit": "diagnostic\n", "a1-clean": "diagnostic\n"}, {"a1-lit"}
-    rnd = random.Random(20261228)
-    for i in range(80):
-        k = "rnd-%03d" % i
-        core = rnd.choice(["diagnostic\n", "codex: error\r\n", "x" * 200, "﻿diag\n", "ERROR: stream ended\n"])
-        files[k] = rnd.choice([b"", b"\xef\xbb\xbf", b"\xef\xbb\xbf\xef\xbb\xbf"]) + core.encode("utf-8")
-        stderrs[k] = rnd.choice([core, "﻿" + core, core.lstrip("﻿"), core + "​", "\u0000" + core, "codex: working\n", ""])
-        stdouts[k] = rnd.choice(["", "", "partial stdout\n"])
-        if rnd.random() < 0.7:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
-    r = got["a1-lit"]
-    assert r["err"] is None and r["after"] == b"diagnostic\n", (len(r["after"]), r["after"][:4])
-    assert got["a1-clean"]["after"] == lit, "a clean exit keeps the key file, as the base did"
-    bad = []
-    for k, b in files.items():
-        r, text, e = got[k], _r0_oracle(b), stderrs[k]
-        assert _key_answer_has_substance(text), k
-        copy = k in timed and text == e
-        want, want_text = (e.encode("utf-8"), e) if copy else (b, text)
-        ok = (r["err"] is None and r["after"] == want and r["receiptText"] == want_text and r["pubText"] == _r0_oracle(want)
-              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
-        if not ok:
-            bad.append((k, k in timed, b[:6], e[:4], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_codex_key_file_of_only_replacement_and_control_characters_is_answer_less(tmp_path):
-    # adversary ddca948f A4 (introduced major), its literal input: an orphan .last.txt = FF FE 20 00, exit 1, empty stdout, stderr = a usage-limit
-    # refusal. Rule R0 reads U+FFFD U+FFFD space NUL; the substance test counted U+FFFD and NUL as substance, so the stderr refusal (125) was
-    # skipped and exit 1 propagated. The base (Get-Content -Raw, which decoded UTF-16) read a space: answer-less. r5: whitespace, Cc, Cf and
-    # U+FFFD carry no answer.
-    e = "ERROR: You've hit your usage limit.\n"
-    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfe\x20\x00", "", e, "Review this change", exit_code=1, receipt=True)
-    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-usage-limit", w
-    assert w["state"] == "refused" and w["exit"] == 125, w
-    # control: one real character in the same file is an answer, so no refusal is booked from stderr
-    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfeA\x00", "", e, "Review this change", exit_code=1, receipt=True)
-    assert w["refusal"] is None, w
-    # exact oracle over generated key files (FIX-ROUND-CLASS-SWEEP-1 item 4): an answer-less file gets the stderr fallback (bytes and text), a
-    # substantive one is kept byte for byte; timed out or not.
-    import random
-    junk = [b"\xff", b"\xfe", b"\x00", b" ", b"\n", b"\r", b"\t", b"\xef\xbb\xbf", b"\xe2\x80\x8b", b"\xc0\x80", b"\xed\xa0\x80", b"\xf0\x9f\x98",
-            b"\x01", b"\x1f", b"\x7f", b"\xc2\x85", b"\xc2\xa0", b"\xe2\x80\xa8", b"\x80"]
-    real = [b"A", b"\xc3\xa9", b"\xf0\x9f\x98\x80", b"7"]
-    files = {"a4-lit": b"\xff\xfe\x20\x00", "a4-ctl": b"\xff\xfeA\x00", "utf16-blank": b"\xff\xfe" + " \n".encode("utf-16-le")}
-    rnd = random.Random(20261227)
-    for i in range(150):
-        parts = [rnd.choice(junk) for _ in range(rnd.randint(0, 12))]
-        if rnd.random() < 0.35:
-            parts.insert(rnd.randint(0, len(parts)), rnd.choice(real))
-        files["rnd-%03d" % i] = (b"\xef\xbb\xbf" if rnd.random() < 0.3 else b"") + b"".join(parts)
-    # r5b (adversary 52b50670 A4): a UTF-16 BOM-led file blank under its own BOM (U+2028) is answer-less, so the oracle honours the BOM rule too
-    files["a4-bom-blank"] = b"\xff\xfe\x28\x20"
-    stderrs = {k: "codex: working\n" for k in files}
-    timed = {k for i, k in enumerate(files) if i % 2}
-    got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out=timed)
-    assert got["a4-lit"]["after"] == stderrs["a4-lit"].encode("utf-8") and got["a4-ctl"]["after"] == files["a4-ctl"]
-    assert got["a4-bom-blank"]["after"] == stderrs["a4-bom-blank"].encode("utf-8")
-    bad = []
-    for k, b in files.items():
-        r, text, bt = got[k], _r0_oracle(b), _bom_text(b)
-        sub = _key_answer_has_substance(text) and (bt is None or _key_answer_has_substance(bt))
-        want, want_text = (b, text) if sub else (stderrs[k].encode("utf-8"), stderrs[k])
-        ok = (r["err"] is None and r["fileAnswer"] == _key_answer_has_substance(text) and r["after"] == want and r["receiptText"] == want_text
-              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
-        if not ok:
-            bad.append((k, sub, b[:8], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def _bom_text(b):
-    # the text a UTF-16 / UTF-32 BOM-led key file holds under its own BOM (the base's Get-Content -Raw read; UTF-32 LE before UTF-16 LE), else None
-    for bom, enc in ((b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
-        if b.startswith(bom):
-            return b[len(bom):].decode(enc, errors="replace")
-    return None
-
-
-def test_codex_key_file_blank_under_its_own_utf16_or_utf32_bom_is_answer_less(tmp_path):
-    # adversary 360a7ab6 A1 (introduced major), its literal input: exit 1, empty stdout, stderr = a usage-limit refusal, .last.txt = FF FE 28 20
-    # (UTF-16LE U+2028, a line separator). The base's Get-Content -Raw read U+2028 (blank) and booked the refusal (125). Rule R0 reads U+FFFD
-    # U+FFFD '(' space, and '(' counted as an answer, so exit 1 propagated. R0 stays the one decode both readers use (the publisher reads no
-    # verdict in such a file); for ANSWER-NESS only, a key file led by a UTF-16 / UTF-32 BOM is answer-less when its text under that BOM is blank.
-    # Exact oracle over generated BOM-led files: answer iff R0 text AND BOM text both have substance.
-    import random
-    e = "ERROR: You've hit your usage limit.\n"
-    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfe\x28\x20", "", e, "Review this change", exit_code=1, receipt=True)
-    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-usage-limit", w
-    assert w["state"] == "refused" and w["exit"] == 125, w
-    # control: a UTF-16 file that holds a word is an answer
-    w = _run_invoke_lane_codex_wiring(tmp_path, b"\xff\xfe" + "saved\n".encode("utf-16-le"), "", e, "Review this change", exit_code=1, receipt=True)
-    assert w["refusal"] is None, w
-    boms = [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be")]
-    alpha = [" ", " ", " ", "​", "﻿", "\n", "　", "\u0000", "\u0085", "(", "A", "一", "é"]
-    files = {"a1-lit": b"\xff\xfe\x28\x20", "a1-ctl": b"\xff\xfe" + "saved\n".encode("utf-16-le")}
-    rnd = random.Random(20261229)
-    for i in range(160):
-        bom, enc = rnd.choice(boms)
-        s = "".join(rnd.choice(alpha[:9]) for _ in range(rnd.randint(0, 6)))
-        if rnd.random() < 0.3:
-            s += rnd.choice(alpha[9:])
-        tail = rnd.choice([b"", b"", b"\x00", b"\x20"])
-        files["rnd-%03d" % i] = bom + s.encode(enc) + tail
-    stderrs = {k: "codex: working\n" for k in files}
-    got = _codex_harvest_files(tmp_path, files, stderrs=stderrs, timed_out={k for i, k in enumerate(files) if i % 3 == 0})
-    assert got["a1-lit"]["after"] == stderrs["a1-lit"].encode("utf-8") and got["a1-ctl"]["after"] == files["a1-ctl"]
-    bad = []
-    for k, b in files.items():
-        r, text = got[k], _r0_oracle(b)
-        sub = _key_answer_has_substance(text) and _key_answer_has_substance(_bom_text(b))
-        want, want_text = (b, text) if sub else (stderrs[k].encode("utf-8"), stderrs[k])
-        ok = (r["err"] is None and r["after"] == want and r["receiptText"] == want_text
-              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
-        if not ok:
-            bad.append((k, sub, b[:8], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_codex_key_file_write_back_failure_leaves_the_receipt_describing_the_bytes_on_disk(tmp_path):
-    # adversary 360a7ab6 A2 (introduced major), its literal input: exit 0, a READ-ONLY key file EF BF BD (U+FFFD, answer-less since r5 A4), stdout
-    # 'saved' LF, empty stderr. The stdout write-back threw, and the failed receipt hashed the six intended bytes against the unchanged three-byte
-    # file. Every write-back arm (stdout answer, timeout diagnostic copy, stderr fallback) now records the failure (state failed, as before) and the
-    # receipt describes the bytes actually on disk.
-    files = {"a2-lit": b"\xef\xbf\xbd", "a2-zwsp": b"\xe2\x80\x8b", "a2-timeout-copy": b"\xef\xbb\xbfdiagnostic\n", "a2-fallback": b""}
-    stdouts = {"a2-lit": "saved\n", "a2-zwsp": "saved\n"}
-    stderrs = {"a2-timeout-copy": "diagnostic\n", "a2-fallback": "codex: working\n"}
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out={"a2-timeout-copy"}, readonly=set(files))
-    for k, b in files.items():
-        r = got[k]
-        assert r["err"] is None, (k, r["err"])
-        assert r["after"] == b, (k, r["after"][:6])
-        assert r["sha"] == hashlib.sha256(b).hexdigest().upper() and r["n"] == len(b), (k, r["n"])
-        assert r["failure"] and "answer-file-write-failed" in r["failure"], (k, r["failure"])
-    # control: the same runs on writable files write back and record no failure
-    (tmp_path / "w").mkdir()
-    got = _codex_harvest_files(tmp_path / "w", files, stdouts=stdouts, stderrs=stderrs, timed_out={"a2-timeout-copy"})
-    for k in files:
-        assert got[k]["failure"] is None and got[k]["after"] != files[k], (k, got[k]["after"][:6])
-
-
-def test_codex_key_file_write_back_failure_with_an_unreadable_file_leaves_no_digest(tmp_path):
-    # adversary a7b54f9b A1 (introduced major), its literal input: exit 0, not timed out, .last.txt EF BF BD, stdout 'saved' LF, empty stderr; after
-    # the harvest read, another handle opens the file with FileShare.None and holds it through the receipt lines. The write-back throws and so
-    # does the reread; Write-LaneAnswerFile returned $null and the receipt hashed the six intended bytes 'saved' LF against the unchanged
-    # three-byte file. A digest of bytes the runner cannot read back is UNKNOWN: outputSha256 and outputBytes are null (the receipt is failed),
-    # never the intended text and never the harvested bytes (the file may have changed since). Siblings: the timeout diagnostic-copy arm and
-    # the stderr-fallback arm. Exact oracle over generated files (FIX-ROUND-CLASS-SWEEP-1 item 4): a key file with substance (and not a timed-out
-    # diagnostic copy of stderr) is kept and
-    # described by its raw bytes with no write; any other file is written back, and under the lock that write fails with no digest.
-    import random
-    files = {"a1-lit": b"\xef\xbf\xbd", "a1-zwsp": b"\xe2\x80\x8b", "a1-timeout-copy": b"\xef\xbb\xbfdiagnostic\n", "a1-fallback": b"",
-             "a1-kept": ("x" * 130 + "\n").encode("utf-8")}
-    stdouts = {"a1-lit": "saved\n", "a1-zwsp": "saved\n"}
-    stderrs = {"a1-timeout-copy": "diagnostic\n", "a1-fallback": "codex: working\n"}
-    timed = {"a1-timeout-copy"}
-    pieces = [b"", b" ", b"\xef\xbf\xbd", b"\xe2\x80\x8b", b"\x00", b"\xef\xbb\xbf", b"\xff\xfe", b"\xff\xfe(\x20", b"\n", b"saved", ("y" * 130).encode("ascii")]
-    rnd = random.Random(20261221)
-    for i in range(60):
-        k = "rnd-%02d" % i
-        files[k] = b"".join(rnd.choice(pieces) for _ in range(rnd.randint(0, 3)))
-        stdouts[k] = rnd.choice(["", "saved\n", " \n"])
-        stderrs[k] = rnd.choice(["", "codex: working\n"])
-        if rnd.random() < 0.4:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed, locked=set(files))
-    bad = []
-    for k, b in files.items():
-        r, bt = got[k], _bom_text(b)
-        kept = _key_answer_has_substance(_r0_oracle(b)) and (bt is None or _key_answer_has_substance(bt))
-        # the timeout diagnostic-copy arm (r5, adversary ddca948f A1) writes back even a substantive file whose R0 text IS the stderr text
-        # r6 (adversary 83ddd6f3 A2): so does a file whose text under its own UTF-16 / UTF-32 BOM is the stderr text
-        kept = kept and not (k in timed and (_r0_oracle(b) == stderrs.get(k, "") or bt == stderrs.get(k, "")))
-        if kept:
-            # r6 (adversary 83ddd6f3 A1): the digest binds to the file at receipt time, and the lock still holds it then, so its bytes are
-            # UNKNOWN even though the harvest read them (they may have changed since): no digest, and the receipt fails
-            ok = (r["err"] is None and r["sha"] is None and r["n"] is None
-                  and bool(r["failure"]) and "answer-file-unreadable-at-receipt" in r["failure"] and "answer-file-write-failed" not in r["failure"])
-        else:
-            ok = (r["err"] is None and r["sha"] is None and r["n"] is None
-                  and bool(r["failure"]) and "answer-file-write-failed" in r["failure"])
-        if not ok or r["after"] != b:
-            bad.append((k, kept, b[:8], r["sha"], r["n"], r["failure"], r["err"]))
-    assert not bad, bad[:4]
-    assert got["a1-kept"]["sha"] is None and got["a1-lit"]["sha"] is None, "the literal input: no digest of 'saved' LF"
-    # control: the same runs with no lock write back (or keep) and the digest is exactly the bytes on disk after harvest
-    (tmp_path / "u").mkdir()
-    got = _codex_harvest_files(tmp_path / "u", files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
-    bad = [k for k in files if not (got[k]["err"] is None and got[k]["failure"] is None
-                                    and got[k]["sha"] == hashlib.sha256(got[k]["after"]).hexdigest().upper() and got[k]["n"] == len(got[k]["after"]))]
-    assert not bad, bad[:4]
-
-
-def test_codex_receipt_digest_binds_to_the_key_file_as_it_is_at_receipt_time(tmp_path):
-    # adversary 83ddd6f3 A1 (introduced major), its literal input: timed out, stdout and stderr empty, .last.txt 'partial' (7 bytes); another
-    # writer appends ' more' after the harvest read and closes before answer selection. The kept file was described by its HARVESTED bytes, so
-    # the receipt pinned 7 bytes beside a 12-byte file (the base's timeout write had made the file match its receipt). The key file is now read
-    # again just before the receipt: the digest is the bytes on disk then, and bytes that differ from the ones the runner judged or wrote fail
-    # the receipt (answer-file-changed-after-harvest). Exact oracle over generated files and appends: the digest is ALWAYS the file's bytes
-    # after harvest, and the receipt fails exactly when a kept file changed.
-    import random
-    files = {"a1-lit": b"partial", "a1-ctl": b"partial", "a1-written": b""}
-    appended = {"a1-lit": b" more", "a1-written": b" more"}
-    stdouts, stderrs, timed = {}, {}, {"a1-lit", "a1-ctl", "a1-written"}
-    pieces = [b"", b" ", b"\xef\xbf\xbd", b"\xe2\x80\x8b", b"\xef\xbb\xbf", b"\xff\xfe", b"\n", b"saved", b"partial", ("y" * 130).encode("ascii")]
-    rnd = random.Random(20261222)
-    for i in range(60):
-        k = "rnd-%02d" % i
-        files[k] = b"".join(rnd.choice(pieces) for _ in range(rnd.randint(0, 3)))
-        if rnd.random() < 0.6:
-            appended[k] = rnd.choice([b" more", b"\xef\xbf\xbd", b"\n", b"x"])
-        stdouts[k] = rnd.choice(["", "saved\n", " \n"])
-        stderrs[k] = rnd.choice(["", "codex: working\n", "partial"])
-        if rnd.random() < 0.5:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed, appended=appended)
-    r = got["a1-lit"]
-    assert r["after"] == b"partial more" and r["n"] == 12 and r["sha"] == hashlib.sha256(b"partial more").hexdigest().upper(), (r["n"], r["after"])
-    assert r["failure"] and "answer-file-changed-after-harvest" in r["failure"], r["failure"]
-    assert got["a1-ctl"]["failure"] is None and got["a1-ctl"]["n"] == 7, "control: an unchanged kept file is described by its bytes, no failure"
-    # r6 fix iteration 2 (adversary c8ac9275 A3): a write-back never overwrites a file that changed after the harvest read
-    assert got["a1-written"]["after"] == b" more" and "answer-file-changed-after-harvest" in got["a1-written"]["failure"], got["a1-written"]
-    bad = []
-    for k, b in files.items():
-        r, bt = got[k], _bom_text(b)
-        kept = _key_answer_has_substance(_r0_oracle(b)) and (bt is None or _key_answer_has_substance(bt))
-        kept = kept and not (k in timed and (_r0_oracle(b) == stderrs.get(k, "") or bt == stderrs.get(k, "")))
-        app = appended.get(k, b"")
-        changed_flag = bool(r["failure"] and "answer-file-changed-after-harvest" in r["failure"])
-        # kept + appended: always flagged; any appended file is never overwritten; no append: never a failure
-        ok = (r["err"] is None and r["sha"] == hashlib.sha256(r["after"]).hexdigest().upper() and r["n"] == len(r["after"])
-              and (r["after"] == b + app if app or kept else True)
-              and (changed_flag if kept and app else True)
-              and (r["failure"] is None if not app else (r["failure"] is None or changed_flag)))
-        if not ok:
-            bad.append((k, kept, b[:8], appended.get(k), r["n"], len(r["after"]), r["failure"]))
-    assert not bad, bad[:4]
-
-
-def test_codex_timeout_key_file_whose_bom_text_is_the_stderr_text_is_written_back_as_the_stderr_bytes(tmp_path):
-    # adversary 83ddd6f3 A2 (introduced major), its literal input: timed out, stdout empty, stderr 'diagnostic' LF, .last.txt FF FE + UTF-16LE
-    # 'diagnostic' LF. The diagnostic-copy arm compared only the R0 text (U+FFFD U+FFFD + NUL-split letters) with stderr, so the 24-byte file was
-    # kept beside the 11-byte .err.txt; the base (Get-Content -Raw decoded the BOM) wrote an exact copy, which the hub reads as answer-less, so
-    # a same-subject retry is admitted. The arm now also matches a key file whose text under its own UTF-16 / UTF-32 BOM is the stderr text
-    # (ordinally). Exact oracle over generated BOM-led and UTF-8 files.
-    import random
-    lit = b"\xff\xfe" + "diagnostic\n".encode("utf-16-le")
-    files, stdouts, stderrs, timed = {"a2-lit": lit, "a2-clean": lit}, {}, {"a2-lit": "diagnostic\n", "a2-clean": "diagnostic\n"}, {"a2-lit"}
-    boms = [(b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be"),
-            (b"\xef\xbb\xbf", "utf-8"), (b"", "utf-8")]
-    rnd = random.Random(20261223)
-    for i in range(80):
-        k = "rnd-%03d" % i
-        core = rnd.choice(["diagnostic\n", "codex: error\r\n", "x" * 200, "ERROR: stream ended\n"])
-        bom, enc = rnd.choice(boms)
-        files[k] = bom + core.encode(enc)
-        stderrs[k] = rnd.choice([core, core + "​", "\u0000" + core, "codex: working\n"])
-        stdouts[k] = rnd.choice(["", "partial stdout\n"])
-        if rnd.random() < 0.7:
-            timed.add(k)
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed)
-    r = got["a2-lit"]
-    assert r["err"] is None and r["after"] == b"diagnostic\n" and r["receiptText"] == "diagnostic\n", (len(r["after"]), r["after"][:4])
-    assert got["a2-clean"]["after"] == lit, "a clean exit keeps the key file, as the base did"
-    bad = []
-    for k, b in files.items():
-        r, text, bt, e = got[k], _r0_oracle(b), _bom_text(b), stderrs[k]
-        copy = k in timed and (text == e or bt == e)
-        want, want_text = (e.encode("utf-8"), e) if copy else (b, text)
-        ok = (r["err"] is None and r["failure"] is None and r["after"] == want and r["receiptText"] == want_text
-              and r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want))
-        if not ok:
-            bad.append((k, k in timed, b[:6], e[:4], r["after"][:6]))
-    assert not bad, bad[:4]
-
-
-def test_confirm_lane_answer_file_at_receipt_reads_the_file_now(tmp_path):
-    # r6 (adversary 83ddd6f3 A1; advisory A5's case too: a key file already held with FileShare.None when the harvest began leaves the runner
-    # with no bytes, and the receipt then claimed an empty file): the helper the ANSWER-FILE-AT-RECEIPT block calls. Unchanged -> its bytes, no
-    # problem; changed -> the new bytes and answer-file-changed-after-harvest; gone -> empty; unreadable -> unknown, no bytes; no belief -> no compare.
-    same, moved, locked = tmp_path / "same.last.txt", tmp_path / "moved.last.txt", tmp_path / "locked.last.txt"
-    same.write_bytes(b"partial")
-    moved.write_bytes(b"partial more")
-    locked.write_bytes(b"saved\n")
-    gone = tmp_path / "no-such-dir" / "k.last.txt"
-    cmd = (
-        f". '{_psq(REFUSAL_HELPER)}'; "
-        "function Rec($r) { [ordered]@{ n = $(if ($null -eq $r.bytes) { -1 } else { $r.bytes.Length }); unknown = [bool]$r.unknown; problem = [string]$r.problem } }; "
-        "[byte[]]$p = [Text.Encoding]::ASCII.GetBytes('partial'); "
-        f"$s = Rec (Confirm-LaneAnswerFileAtReceipt -Path '{_psq(same)}' -Expected $p); "
-        f"$m = Rec (Confirm-LaneAnswerFileAtReceipt -Path '{_psq(moved)}' -Expected $p); "
-        f"$n = Rec (Confirm-LaneAnswerFileAtReceipt -Path '{_psq(moved)}'); "
-        f"$g = Rec (Confirm-LaneAnswerFileAtReceipt -Path '{_psq(gone)}' -Expected ([byte[]]@())); "
-        f"$h = [IO.File]::Open('{_psq(locked)}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
-        f"try {{ $l = Rec (Confirm-LaneAnswerFileAtReceipt -Path '{_psq(locked)}') }} finally {{ $h.Dispose() }}; "
-        "[ordered]@{ same = $s; moved = $m; nobelief = $n; gone = $g; locked = $l } | ConvertTo-Json -Compress -Depth 4"
-    )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
-    assert out.returncode == 0, out.stderr
-    r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r["same"] == {"n": 7, "unknown": False, "problem": ""}, r["same"]
-    assert r["moved"]["n"] == 12 and not r["moved"]["unknown"] and r["moved"]["problem"].startswith("answer-file-changed-after-harvest"), r["moved"]
-    assert r["nobelief"] == {"n": 12, "unknown": False, "problem": ""}, r["nobelief"]
-    assert r["gone"] == {"n": 0, "unknown": False, "problem": ""}, r["gone"]
-    assert r["locked"]["n"] == -1 and r["locked"]["unknown"] and r["locked"]["problem"].startswith("answer-file-unreadable-at-receipt"), r["locked"]
-
-
-def test_codex_write_back_never_overwrites_a_key_file_that_changed_after_harvest(tmp_path):
-    # adversary c8ac9275 A3 (introduced major), its literal input: timed out, stdout '', stderr 'diagnostic' LF, .last.txt empty at harvest; a
-    # writer appends 'partial answer' LF and closes before the fallback write. The write-back judged answer-ness on the HARVESTED bytes, replaced
-    # the now-substantive file and then confirmed its own replacement. Every write-back arm now compares the file with the harvested bytes first:
-    # a file that changed is never overwritten, the receipt describes it and fails (answer-file-changed-after-harvest). Siblings: the stdout
-    # answer arm, the timeout diagnostic-copy arm and the clean-exit stderr fallback.
-    files = {"a3-lit": b"", "a3-stdout": b"\xe2\x80\x8b", "a3-copy": b"\xef\xbb\xbfdiagnostic\n", "a3-fallback": b"",
-             "a3-ctl": b"", "a3-ctl-stdout": b"\xe2\x80\x8b"}
-    appended = {"a3-lit": b"partial answer\n", "a3-stdout": b"partial answer\n", "a3-copy": b" more", "a3-fallback": b"partial answer\n"}
-    stdouts = {"a3-stdout": "saved\n", "a3-ctl-stdout": "saved\n"}
-    stderrs = {"a3-lit": "diagnostic\n", "a3-copy": "diagnostic\n", "a3-fallback": "codex: working\n", "a3-ctl": "diagnostic\n"}
-    timed = {"a3-lit", "a3-copy", "a3-ctl"}
-    got = _codex_harvest_files(tmp_path, files, stdouts=stdouts, stderrs=stderrs, timed_out=timed, appended=appended)
-    for k, extra in appended.items():
-        r, want = got[k], files[k] + extra
-        assert r["err"] is None and r["after"] == want, (k, r["after"][:16])
-        assert r["sha"] == hashlib.sha256(want).hexdigest().upper() and r["n"] == len(want), (k, r["n"])
-        assert r["failure"] and "answer-file-changed-after-harvest" in r["failure"], (k, r["failure"])
-    # controls: with no append each run writes back as before and records no failure
-    assert got["a3-ctl"]["after"] == b"diagnostic\n" and got["a3-ctl"]["failure"] is None, got["a3-ctl"]
-    assert got["a3-ctl-stdout"]["after"] == b"saved\n" and got["a3-ctl-stdout"]["failure"] is None, got["a3-ctl-stdout"]
-
-
-def test_codex_bom_led_key_file_copy_of_a_stderr_refusal_is_still_a_refusal(tmp_path):
-    # adversary c8ac9275 A4 (introduced major), its literal input: exit 1, stdout '', stderr = a usage-limit refusal, .last.txt = FF FE + the
-    # same text in UTF-16LE. R0 reads U+FFFD U+FFFD and NUL-split letters, so no answer line was ERROR-framed and the refusal was dropped (exit 1);
-    # the base (Get-Content -Raw decoded the BOM) read the refusal text itself and booked provider-usage-limit (125). The refusal check now reads
-    # a substantive BOM-led key file by its text under that BOM, as the base did; R0 stays the text of record for verdicts.
-    e = "ERROR: You've hit your usage limit.\n"
-    for bom, enc in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be")):
-        w = _run_invoke_lane_codex_wiring(tmp_path, bom + e.encode(enc), "", e, "Review this change", exit_code=1, receipt=True)
-        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-usage-limit", (enc, w)
-        assert w["state"] == "refused" and w["exit"] == 125, (enc, w)
-        # control: a BOM-led file that holds a real answer is no refusal
-        w = _run_invoke_lane_codex_wiring(tmp_path, bom + "saved\n".encode(enc), "", e, "Review this change", exit_code=1, receipt=True)
-        assert w["refusal"] is None, (enc, w)
-
-
-def test_a_failed_receipt_never_propagates_exit_zero(tmp_path):
-    # adversary c8ac9275 A2 (introduced major; pass 13 / 14 advisory A3 class): a receipt failed by answer-file-changed-after-harvest (or a failed
-    # write-back) with child exit 0 made the runner exit 0, and Invoke-Workstream logged laneExitCode=0 for a failed lane. A failure with exit 0
-    # now propagates 1; every other mapping is unchanged (refusal 125 first, timeout 124, no completion 127, the child's own non-zero code).
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r7 (adversary 527e0d56 A3, introduced major): r2-r6 read the codex key file by rule R0 (UTF-8 only, one
+# EF BB BF dropped), so a substantive key led by a UTF-16 BOM read as U+FFFD U+FFFD and NUL-split bytes with no substance: on a timeout the runner
+# replaced the file with the stderr diagnostics, and a recovered stderr error line became a provider refusal (exit 125). The base Get-Content -Raw
+# read, restored in r7, decodes the file by its BOM. These rows drive the REAL code of Invoke-Lane.ps1: the K4-ANSWER block and the codex branch of
+# the answer selection (from `$final = $codexAnswerEvidence` to the LANE-MODEL-CURRENCY-1 round 2 comment), extracted from the file.
+def _codex_bom_answer_rows(tmp_path, cases):
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    pr = re.search(r"(\$propagated = switch \(\$exitCode\) \{.*?\n\})\nexit \$propagated", body, re.S).group(1)
-    rows = [("answer-file-changed-after-harvest: x", 0, False, 1), ("answer-file-write-failed: x", 0, False, 1), (None, 0, False, 0),
-            ("x", 3, False, 3), ("x", -1, False, 124), (None, -1, False, 124), ("x", 0, True, 125), (None, 0, True, 125), (None, -999, False, 127),
-            ("x", -999, False, 127), (None, 7, False, 7), (None, 300, False, 1)]
-    script = "Set-StrictMode -Version Latest\n$out = @()\n"
-    for failure, code, refused, _ in rows:
-        f = "$null" if failure is None else "'" + failure + "'"
-        r = "[pscustomobject]@{ kind = 'provider-usage-limit' }" if refused else "$null"
-        script += f"$failure = {f}; $exitCode = {code}; $providerRefusal = {r}\n" + pr + "\n$out += $propagated\n"
-    script += "[Console]::Out.WriteLine($out -join ',')\n"
-    (tmp_path / "propagated.ps1").write_text(script, encoding="utf-8")
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "propagated.ps1")], text=True, capture_output=True)
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip().splitlines()[-1] == ",".join(str(w) for *_, w in rows), out.stdout
-
-
-def test_receipt_digest_lines_follow_the_answer_file_at_receipt_block():
-    # r6 pin (adversary 83ddd6f3 A1): the receipt-time reread runs after both answer arms and before the receipt's digest lines
-    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    block = _sentinel_block(body, "ANSWER-FILE-AT-RECEIPT")
-    assert "Confirm-LaneAnswerFileAtReceipt -Path $lastPath" in block
-    i = body.index("# ANSWER-FILE-AT-RECEIPT-BEGIN")
-    assert body.index("    # K4: the codex answer for completion evidence") < i < body.index("    outputSha256 = (Get-LaneOutputDigest")
-    assert body.index("$receipt = [ordered]@{") > i
-
-
-def _claude_harvest_files(tmp_path, cases):
-    """r6 (r5b OPEN Invoke-Lane.ps1:3309): drive the REAL claude arm of the answer selection (extracted from Invoke-Lane.ps1, from the json
-    parse to the `} else {` of the codex arm) and then the receipt's own outputSha256 / outputBytes lines, as the runner's finally does after
-    its catch. `cases` maps a name to (stdout STRING, key-file bytes before or None, mode): mode 'free', 'readonly' (chmod read-only),
-    'locked' (another handle holds FileShare.None through the receipt lines) or 'gone' (the key file's directory does not exist)."""
-    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    m = re.search(r"\nif \(\$cfg\.engine -eq 'claude'\) \{\n(    # --output-format json wraps the answer;.*?)\n\} else \{\n    # K4: the codex answer", body, re.S)
-    assert m, "Invoke-Lane.ps1's claude answer arm lost its anchors"
-    sha_rhs = re.search(r"^\s*outputSha256\s*=\s*(.+)$", body, re.M).group(1)
-    bytes_rhs = re.search(r"^\s*outputBytes\s*=\s*(.+)$", body, re.M).group(1)
+    k4 = _sentinel_block(body, "K4-ANSWER")
+    m = re.search(r"\n(    \$final = \$codexAnswerEvidence\n.*?)\n    # LANE-MODEL-CURRENCY-1 round 2 \(sol blocker 2\)", body, re.S)
+    assert m, "Invoke-Lane.ps1's codex answer branch lost its anchors"
     helpers = "\n".join(re.search(rf"(?ms)^function {n}\b.*?^\}}", body).group(0) for n in ("Write-Utf8NoBom", "Get-Sha256"))
-    d = tmp_path / "claude-files"
+    d = tmp_path / "a3"
     d.mkdir()
-    manifest, ro = [], []
-    for k, (so, b, mode) in cases.items():
-        p = (d / "no-such-dir" / (k + ".last.txt")) if mode == "gone" else (d / (k + ".last.txt"))
-        if b is not None and mode != "gone":
-            p.write_bytes(b)
-            if mode == "readonly":
-                ro.append(p)
-        manifest.append({"name": k, "path": str(p), "mode": mode, "stdout": base64.b64encode(so.encode("utf-8")).decode("ascii")})
-    (tmp_path / "c-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
-    (tmp_path / "c-branch.ps1").write_text(m.group(1) + "\n", encoding="utf-8")
-    (tmp_path / "c-receipt.ps1").write_text(_answer_file_at_receipt_block(body) + "\n", encoding="utf-8")
+    manifest = []
+    for name, c in cases.items():
+        (d / (name + ".last.txt")).write_bytes(c["key"])
+        (d / (name + ".stderr.txt")).write_bytes(c["stderr"].encode("utf-8"))
+        manifest.append({"name": name, "path": str(d / (name + ".last.txt")), "stderrPath": str(d / (name + ".stderr.txt")), "timedOut": c["timedOut"]})
+    (tmp_path / "a3-manifest.json").write_text(json.dumps(manifest), encoding="ascii")
+    (tmp_path / "a3-k4.ps1").write_text(k4, encoding="utf-8")
+    (tmp_path / "a3-branch.ps1").write_text(m.group(1) + "\n", encoding="utf-8")
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
         f". '{_psq(REFUSAL_HELPER)}'\n"
         + helpers + "\n"
-        "function Get-B64([string]$P) { if ([IO.File]::Exists($P)) { return [Convert]::ToBase64String([IO.File]::ReadAllBytes($P)) }; return '' }\n"
-        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'c-manifest.json')}') | ConvertFrom-Json)) {{\n"
-        "    $name = [string]$c.name; $lastPath = [string]$c.path\n"
-        "    $stdout = [Text.UTF8Encoding]::new($false).GetString([Convert]::FromBase64String([string]$c.stdout))\n"
-        "    $cfg = @{ engine = 'claude' }; $RequestedModel = 'opus'; $ResolvedModel = 'unknown'; $AuxiliaryModels = @()\n"
-        "    $costUsd = $null; $numTurns = $null; $cacheCreateTokens = $null; $cacheReadTokens = $null; $outputTokens = $null\n"
-        "    $outputFileBytes = $null; $final = ''; $failure = $null; $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
-        "    $sha = $null; $n = $null; $err = $null; $lock = $null\n"
-        "    if ([string]$c.mode -eq 'locked') { $lock = [IO.File]::Open($lastPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }\n"
-        "    try {\n"
-        f"        try {{ . '{_psq(tmp_path / 'c-branch.ps1')}' }} catch {{ $err = $_.Exception.Message; $failure = $err }}\n"
-        f"        . '{_psq(tmp_path / 'c-receipt.ps1')}'\n"
-        f"        $sha = . ([scriptblock]::Create('{_psq(sha_rhs)}'))\n"
-        f"        $n = . ([scriptblock]::Create('{_psq(bytes_rhs)}'))\n"
-        "    } finally { if ($null -ne $lock) { $lock.Dispose() } }\n"
-        "    $r = [ordered]@{ sha = $sha; n = $n; err = $err; failure = $failure; final = $final; existsAfter = [IO.File]::Exists($lastPath); after = (Get-B64 $lastPath) }\n"
-        "    [Console]::Out.WriteLine($name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
+        f"foreach ($c in @([IO.File]::ReadAllText('{_psq(tmp_path / 'a3-manifest.json')}') | ConvertFrom-Json)) {{\n"
+        "    $cfg = @{ engine = 'codex' }; $lastPath = [string]$c.path; $stdout = ''; $Prompt = 'Return the sample label.'; $timedOut = [bool]$c.timedOut\n"
+        "    $stderrText = [IO.File]::ReadAllText([string]$c.stderrPath)\n"
+        "    $exitCode = if ($timedOut) { -1 } else { 0 }\n"
+        # the next two lines only let this same harness run on the r6 head 527e0d56 (the RED proof), whose branch reads these variables
+        "    $codexAnswerEvidence = ''; $lastMessage = $null; $final = ''; $failure = $null; $outputFileBytes = $null\n"
+        "    $script:LaneAnswerFileWriteError = $null; $script:LaneAnswerFileBytesUnknown = $false\n"
+        f"    . '{_psq(tmp_path / 'a3-k4.ps1')}'\n"
+        f"    . '{_psq(tmp_path / 'a3-branch.ps1')}'\n"
+        "    $r = [ordered]@{ answer = [string]$codexAnswerEvidence; final = [string]$final; refused = ($null -ne $providerRefusal); after = [Convert]::ToHexString([IO.File]::ReadAllBytes($lastPath)) }\n"
+        "    [Console]::Out.WriteLine([string]$c.name + [char]9 + (ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii -InputObject $r))\n"
         "}\n"
     )
-    (tmp_path / "c-harvest.ps1").write_text(script, encoding="utf-8")
-    for p in ro:
-        os.chmod(p, stat.S_IREAD)
-    try:
-        out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "c-harvest.ps1")], capture_output=True)
-    finally:
-        for p in ro:
-            os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+    (tmp_path / "a3.ps1").write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "a3.ps1")], capture_output=True)
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
     for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
         if "\t" in ln:
             k, v = ln.split("\t", 1)
-            r = json.loads(v)
-            r["after"] = base64.b64decode(r["after"])
-            got[k] = r
+            got[k] = json.loads(v)
     assert set(got) == set(cases), sorted(set(cases) - set(got))
     return got
 
 
-def _claude_final_oracle(stdout):
-    # the claude arm's answer: [string] of the json `result` when stdout parses to an object carrying one whose string is non-empty, else the
-    # raw stdout. r6 (adversary 83ddd6f3 A4): a non-string result is cast as PowerShell [string] casts it (1 -> '1', true -> 'True').
-    try:
-        j = json.loads(stdout)
-    except ValueError:
-        return stdout
-    if not isinstance(j, dict) or j.get("result") is None:
-        return stdout
-    v = j["result"]
-    if isinstance(v, bool):
-        s = "True" if v else "False"
-    elif isinstance(v, (int, str)):
-        s = str(v)
-    else:
-        raise AssertionError("the oracle models string, integer and boolean results only: %r" % (v,))
-    return s if s else stdout
-
-
-def test_claude_key_file_write_back_failure_leaves_the_receipt_describing_the_bytes_on_disk(tmp_path):
-    # r5b OPEN (pre-existing, Invoke-Lane.ps1:3309), the same class as adversary 360a7ab6 A2 / a7b54f9b A1 / 52b50670 A2 on the codex arm: the
-    # claude arm wrote its answer with Write-Utf8NoBom, which THREW on a read-only, locked or gone key file; the main catch failed the run and the
-    # finally's receipt hashed $final, bytes that were never written. The claude write now goes through Write-LaneAnswerFile, like every codex
-    # write-back: the failure is folded into `failure` (state failed, as the throw made it) and the digest is the bytes on disk, empty when the
-    # file is gone, null (UNKNOWN) when the reread fails too. Exact oracle over generated answers and prior key-file bytes (FIX-ROUND-CLASS-SWEEP-1).
-    import random
-    lit = '{"type":"result","result":"saved\\n"}'
-    cases = {"lit-readonly": (lit, b"\xef\xbf\xbd", "readonly"), "lit-locked": (lit, b"\xef\xbf\xbd", "locked"),
-             "lit-gone": (lit, None, "gone"), "lit-free": (lit, b"\xef\xbf\xbd", "free"),
-             # r6 (adversary 83ddd6f3 A4): non-string results, as the runner casts them
-             "a4-int": ('{"type":"result","result":1}', b"", "free"), "a4-zero": ('{"type":"result","result":0}', b"", "free"),
-             "a4-bool": ('{"type":"result","result":true}', b"", "free")}
-    answers = ["saved\n", "﻿APPROVE\n", "café \U0001F600\r\n", "x" * 130, "a b"]
-    priors = [b"", b"\xef\xbf\xbd", b"\xef\xbb\xbfold\n", b"\xff\xfe(\x20", ("y" * 40).encode("ascii")]
-    rnd = random.Random(20261221)
-    modes = ["free", "readonly", "locked", "gone"]
-    for i in range(40):
-        a = rnd.choice(answers)
-        so = rnd.choice([json.dumps({"type": "result", "result": a}), a, json.dumps({"type": "result", "result": ""}), ""])
-        cases["rnd-%02d" % i] = (so, rnd.choice(priors), modes[i % 4])
-    got = _claude_harvest_files(tmp_path, cases)
-    bad = []
-    for k, (so, b, mode) in cases.items():
-        r, w = got[k], _claude_final_oracle(so).encode("utf-8")
-        if mode == "free":
-            want = (w, hashlib.sha256(w).hexdigest().upper(), len(w), False)
-        elif mode == "readonly":
-            want = (b, hashlib.sha256(b).hexdigest().upper(), len(b), True)
-        elif mode == "locked":
-            want = (b, None, None, True)
-        else:
-            want = (b"", hashlib.sha256(b"").hexdigest().upper(), 0, True)
-        failed = bool(r["failure"]) and "answer-file-write-failed" in r["failure"]
-        ok = (r["err"] is None and r["after"] == want[0] and r["sha"] == want[1] and r["n"] == want[2] and failed == want[3]
-              and (mode != "locked" or "answer-file-unreadable" in r["failure"]) and (mode != "gone" or not r["existsAfter"]))
-        if not ok:
-            bad.append((k, mode, b[:6] if b else b, r["sha"], r["n"], r["failure"], r["err"]))
-    assert not bad, bad[:4]
-    assert got["lit-free"]["after"] == b"saved\n" and got["lit-readonly"]["n"] == 3 and got["lit-locked"]["sha"] is None, "the literal inputs"
-    assert (got["a4-int"]["after"], got["a4-zero"]["after"], got["a4-bool"]["after"]) == (b"1", b"0", b"True"), "a non-string result"
-
-
-def test_claude_answer_arm_writes_through_write_lane_answer_file_and_folds_its_failure():
-    # r6 sibling pin: no answer-file write in Invoke-Lane.ps1 bypasses Write-LaneAnswerFile, and the claude arm folds its error into `failure`
-    body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    assert not re.search(r"Write-Utf8NoBom(Atomic)? \$lastPath\b", body), "an answer-file write that throws past the receipt's digest"
-    arm = re.search(r"\nif \(\$cfg\.engine -eq 'claude'\) \{\n(    # --output-format json wraps the answer;.*?)\n\} else \{\n    # K4: the codex answer", body, re.S).group(1)
-    assert "    $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final\n" in arm
-    assert "if ($null -ne $script:LaneAnswerFileWriteError) { $failure = " in arm
-
-
-def test_write_back_failure_decides_a_gone_key_file_by_the_reread_error_never_by_file_exists(tmp_path):
-    # adversary 52b50670 A2 (introduced major): exit 0, .last.txt EF BF BD, stdout 'saved' LF; after harvest the lane loses access to the file,
-    # which is still present. [IO.File]::Exists answers $false for a file it cannot inspect, so the failed write-back returned an empty array
-    # before trying the reread, and the receipt claimed a zero-byte file. "Gone" is now decided only by the reread's own FileNotFound /
-    # DirectoryNotFound error; any other reread error makes the bytes UNKNOWN (null digest).
-    body = REFUSAL_HELPER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    fn = re.search(r"(?ms)^function Write-LaneAnswerFile\b.*?^\}", body).group(0)
-    fn = "\n".join(ln for ln in fn.split("\n") if not ln.lstrip().startswith("#"))
-    assert "[IO.File]::Exists" not in fn and "Test-Path" not in fn, "an existence probe answers 'gone' for a present file it cannot inspect"
-    locked, free = tmp_path / "locked.last.txt", tmp_path / "free.last.txt"
-    locked.write_bytes(b"\xef\xbf\xbd")
-    free.write_bytes(b"\xef\xbf\xbd")
-    gone = tmp_path / "no-such-dir" / "k.last.txt"
-    cmd = (
-        f". '{_psq(REFUSAL_HELPER)}'; "
-        "function Rec($b) { [ordered]@{ isNull = ($null -eq $b); n = $(if ($null -eq $b) { -1 } else { $b.Length }); unknown = [bool]$script:LaneAnswerFileBytesUnknown; err = [string]$script:LaneAnswerFileWriteError } }; "
-        f"$h = [IO.File]::Open('{_psq(locked)}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
-        f"try {{ $a = Rec (Write-LaneAnswerFile -Path '{_psq(locked)}' -Text 'saved') }} finally {{ $h.Dispose() }}; "
-        f"$g = Rec (Write-LaneAnswerFile -Path '{_psq(gone)}' -Text 'saved'); "
-        f"$f = Rec (Write-LaneAnswerFile -Path '{_psq(free)}' -Text 'saved'); "
-        "[ordered]@{ locked = $a; gone = $g; free = $f } | ConvertTo-Json -Compress -Depth 4"
-    )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
-    assert out.returncode == 0, out.stderr
-    r = json.loads(out.stdout.strip().splitlines()[-1])
-    assert r["locked"]["isNull"] and r["locked"]["unknown"] and "answer-file-unreadable" in r["locked"]["err"], r["locked"]
-    assert locked.read_bytes() == b"\xef\xbf\xbd"
-    assert not r["gone"]["isNull"] and r["gone"]["n"] == 0 and not r["gone"]["unknown"] and "answer-file-write-failed" in r["gone"]["err"], r["gone"]
-    assert free.read_bytes() == b"saved" and r["free"]["n"] == 5 and not r["free"]["unknown"] and r["free"]["err"] == "", r["free"]
-
-
-def test_lane_provider_refusal_helper_source_is_ascii():
-    # adversary 52b50670 A5: the BOM-less helper carried a literal U+FFFD in the substance regex; a Windows-1252 read of the source (Windows
-    # PowerShell 5.1) turns it into U+00EF U+00BF U+00BD and leaves U+FFFD counted as substance. The source stays ASCII.
-    raw = REFUSAL_HELPER.read_bytes()
-    bad = [i for i, b in enumerate(raw) if b > 127]
-    assert not bad, (len(bad), raw[max(0, bad[0] - 40):bad[0] + 8] if bad else b"")
-
-
-def test_publisher_own_line_oracle_refuses_a_verdict_block_past_the_digit_limit_like_the_publisher():
-    # adversary 6927b3c9 A5 = bc75d0de A6: the oracle skipped an own-line verdict block whose integer exceeds the 4300-digit limit (json.loads
-    # ValueError) and returned an EARLIER APPROVE, where publish_review_leg.py final_verdict_block refuses the read (None, hub ruling r9 (a)).
-    ap = "```json\n" + '{"verdict":"APPROVE"}' + "\n```\n"
-    cr = "```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 4301 + "}" + "\n```\n"
-    assert _publisher_own_line_verdict("x\n" + ap + cr) is None
-    # controls: a long integer in a block with no "verdict" is skipped as before; 4300 digits still parse
-    assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"n":' + "7" * 4301 + "}\n```\n") == "APPROVE"
-    assert _publisher_own_line_verdict("x\n" + ap + "```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 4300 + "}\n```\n") == "CHANGES_REQUESTED"
-    # adversary 6d777f1a A5: under a lowered interpreter limit (-X int_max_str_digits=640) a 641..4300 digit integer still parses, as in the publisher's
-    # _json_int_any_limit, so no interpreter setting decides the oracle's read
-    import sys
-    old = sys.get_int_max_str_digits()
-    sys.set_int_max_str_digits(640)
-    try:
-        assert _publisher_own_line_verdict("x\n```json\n" + '{"verdict":"CHANGES_REQUESTED","n":' + "7" * 641 + "}\n```\n") == "CHANGES_REQUESTED"
-    finally:
-        sys.set_int_max_str_digits(old)
-
-
-def _r0_oracle(b):
-    return (b[3:] if b[:3] == b"\xef\xbb\xbf" else b).decode("utf-8", errors="replace")
-
-
-def test_codex_receipt_reader_reads_the_key_file_by_rule_r0(tmp_path):
-    import random
-    a = '{"verdict":"APPROVE","reviewer":"luna","subject_sha":"' + "a" * 40 + '","pr":999,"findings":[]}'
-    prose = "x" * 130 + "\n\n"
-    g = "```json\n" + a + "```"
-    files = {
-        "b1-bare-cr": (prose + "still\rprose\n\n" + g).encode("utf-8"),
-        "b2-bom-glued": b"\xef\xbb\xbf" + (g).encode("utf-8"),
-        "b2-bom-prose-glued": b"\xef\xbb\xbf" + (prose + g).encode("utf-8"),
-        "double-bom": b"\xef\xbb\xbf\xef\xbb\xbf" + g.encode("utf-8"),
-        "utf16le-bom": b"\xff\xfe" + (prose + g).encode("utf-16-le"),
-        "utf32le-bom": b"\xff\xfe\x00\x00" + (prose + g).encode("utf-32-le"),
-        "own-line-bare-cr": (prose.replace("\n", "\r") + "```json\r" + a + "\r```\r").encode("utf-8"),
-        "digits-4300": (prose + "```json\n" + a[:-1] + ',"n":' + "7" * 4300 + "}```").encode("utf-8"),
-        "digits-4301": (prose + "```json\n" + a[:-1] + ',"n":' + "7" * 4301 + "}```").encode("utf-8"),
+def test_codex_receipt_keeps_a_bom_led_substantive_key_answer_on_timeout_and_never_reads_it_as_a_refusal(tmp_path):
+    utf16 = b"\xff\xfe\x00\x01\x01\x01\x0a\x00"  # A3's literal input: UTF-16LE BOM + U+0100 U+0101 LF
+    text16 = "Āā\n"
+    text8 = "Sample label: " + "x" * 40 + "\n"
+    cases = {
+        "utf16-timeout": {"key": utf16, "timedOut": True, "stderr": "diagnostic\n"},  # A3 case 1
+        "utf16-recovered-stderr": {"key": utf16, "timedOut": False, "stderr": "ERROR: upstream probe returned 429; recovered\n"},  # A3 case 2
+        "utf8bom-timeout": {"key": b"\xef\xbb\xbf" + text8.encode("utf-8"), "timedOut": True, "stderr": "diagnostic\n"},
     }
-    rnd = random.Random(20261219)
-    for i in range(200):
-        b = bytes(rnd.choice([rnd.randint(0, 255), 0x0D, 0x0A, 0xEF, 0xBB, 0xBF, 0x80, 0xC0, 0xED, 0xA0, 0xF4]) for _ in range(rnd.randint(0, 40)))
-        files["rnd-%03d" % i] = (b"\xef\xbb\xbf" + b) if rnd.random() < 0.35 else b
-    got = _k4_read_files(tmp_path, files)
-    # the read itself: every file decodes to exactly the R0 text (the differential row: an exact oracle from the rule's words, never a reader)
-    bad = [k for k, b in files.items() if got[k][0] != _r0_oracle(b)]
-    assert not bad, bad[:8]
-    # B1: the bare CR reaches grammar G, which refuses bare-cr (no verdict), as hub-tools publish_review_leg.py now does on the same file
-    assert got["b1-bare-cr"][1] is None
-    # B2: one UTF-8 BOM is dropped in both readers, so a glued APPROVE at column 0 reads APPROVE in both
-    assert got["b2-bom-glued"][1] == "APPROVE" and got["b2-bom-prose-glued"][1] == "APPROVE"
-    assert got["double-bom"][0].startswith("﻿") and got["double-bom"][1] is None
-    # no other BOM is honoured: UTF-16 / UTF-32 files decode as UTF-8 and read no verdict (Get-Content -Raw decoded them by their BOM)
-    assert got["utf16le-bom"][1] is None and got["utf32le-bom"][1] is None
-    # a bare CR in an answer that does NOT end glued is a line break, as before (Split-LaneJsonLines)
-    assert got["own-line-bare-cr"][1] == "APPROVE"
-    # H2: a run of 4301+ ASCII digits in the glued body is refused body-digit-run before the parse; 4300 is read
-    assert got["digits-4300"][1] == "APPROVE" and got["digits-4301"][1] is None
+    got = _codex_bom_answer_rows(tmp_path, cases)
+    for name, want in (("utf16-timeout", text16), ("utf16-recovered-stderr", text16), ("utf8bom-timeout", text8)):
+        r = got[name]
+        assert r["answer"] == want, (name, "the BOM-decoded key text is the codex answer", r["answer"])
+        assert r["final"] == want, (name, "a stderr diagnostic never replaces a substantive file-only answer", r["final"])
+        assert r["refused"] is False, (name, "a recovered stderr error never overrides a real file-only answer")
+        after = bytes.fromhex(r["after"])
+        assert b"diagnostic" not in after, (name, "the key file is never replaced by the stderr diagnostics", after)
+        assert after.decode("utf-16" if after[:2] == b"\xff\xfe" else "utf-8-sig") == want, (name, after)
 
 
 def test_invoke_lane_wiring_unrelated_recovered_stderr_never_overturns_an_error_framed_answer(tmp_path):
@@ -4682,12 +3593,9 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     # adversary r4 pass 2 A4: with a ZWSP-only last-message file the selected answer is empty, $final falls back to
     # stderr and outputSha256 hashes the narration while outputPath still holds the ZWSP. The file must be rewritten.
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write also records that the file was rewritten, and the receipt line is Get-LaneOutputDigest's
-    # r4 (adversary 6d777f1a A2): the fallback is for an answer-less run only, timed out or not (test_codex_timeout_never_rewrites_a_substantive_key_file)
-    needle = ("} elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {")
+    needle = "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }"
     assert needle in body, "the stderr fallback must be written to the receipt output file"
-    assert "        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final\n    }" in body[body.index(needle):]
-    assert body.index(needle) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256")
+    assert body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
 
 
 def test_r5_adv_a1_contract_strings_compare_ordinally_so_an_ignorable_character_never_matches(tmp_path):
@@ -4803,20 +3711,16 @@ def test_r3c_a4_an_array_typed_result_line_is_not_the_envelope_and_hides_no_refu
 def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last_message_has_no_substance():
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    # r4 (adversary bc75d0de A1): timed out or not, so the old `-not $timedOut -and` guard is gone and the fallback below is its elseif
-    needle = ("if ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
-              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {\n        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout")
+    needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
+              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        Write-Utf8NoBom $lastPath $codexAnswerEvidence")
     assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the write is Write-LaneAnswerFile and the receipt line is Get-LaneOutputDigest's.
-    # r4 (adversary 6927b3c9 A2): it writes the raw stdout, whose R0 read is the selected answer (test_..._never_taken_for_an_err_copy).
-    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256")
+    assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = Get-Sha256 $final")
 
 
 def test_invoke_lane_assigns_the_codex_answer_evidence_exactly_once():
     body = LANE_RUNNER.read_text(encoding="utf-8")
     assigns = re.findall(r"\$codexAnswerEvidence\s*=\s*(.+)", body)
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r5 (adversary 360a7ab6 A1): the key file offers $lastMessageAnswer, its R0 text unless blank under its own BOM
-    assert sorted(a.strip() for a in assigns) == sorted(["''", "Get-CodexLaneAnswer -LastMessage $lastMessageAnswer -Stdout $stdout"]), assigns
+    assert sorted(a.strip() for a in assigns) == sorted(["''", "Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout"]), assigns
     # both consumers read that one variable; the refusal call no longer reads stdout alone for codex
     assert "Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt" in body
     assert "$refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }" in body

@@ -2328,8 +2328,6 @@ $script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
 $exitCode   = -999
 $timedOut   = $false
 $final      = ''
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: set by harvest when the receipt describes the codex key file's raw bytes; a run that throws first keeps $null.
-$outputFileBytes = $null
 $failure    = $null
 # Initialized here, before the try, so the finally never resolves a parent-scope $scratchDir
 # (dynamic scoping) and removes a path this run did not create.
@@ -3214,25 +3212,11 @@ Write-Utf8NoBom $errPath $stderrText
 # file-only answer into a provider refusal. The answer is selected once, here, and never reassigned.
 # K4-ANSWER-BEGIN
 if ($cfg.engine -eq 'codex') {
-    # KEY-PUBLISH-GLUED-FENCE-1 r5 rule R0: the key file is read as BYTES (one UTF-8 BOM dropped, UTF-8 with replacement, no newline translation),
-    # the same read hub-tools publish_review_leg.py read_key_answer does; Get-Content -Raw honoured UTF-16/32 BOMs the publisher never did.
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2: the same single read also keeps the raw bytes, which the receipt's outputSha256 / outputBytes describe.
-    $lastMessageBytes = $null
-    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Read-LaneAnswerFileText -Path $lastPath -RawBytes ([ref]$lastMessageBytes) } else { '' }
-    # r5 (adversary 360a7ab6 A1): $lastMessage stays the R0 text; $lastMessageAnswer is what it offers as an ANSWER, '' for a UTF-16 / UTF-32 BOM-led
-    # file that is blank under its own BOM (Test-LaneAnswerFileBomTextHasSubstance), so such a file is answer-less here and in the write-back below.
-    $lastMessageAnswer = if (Test-LaneAnswerFileBomTextHasSubstance -Bytes $lastMessageBytes) { $lastMessage } else { '' }
-    $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessageAnswer -Stdout $stdout
+    $lastMessage = if (Test-Path -LiteralPath $lastPath) { Get-Content -LiteralPath $lastPath -Raw } else { '' }
+    $codexAnswerEvidence = Get-CodexLaneAnswer -LastMessage $lastMessage -Stdout $stdout
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }
 $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary c8ac9275 A4): a substantive key file led by a UTF-16 / UTF-32 BOM is also read for a refusal by
-# its text under that BOM, as the base's Get-Content -Raw read it: FF FE + a UTF-16LE copy of a stderr usage-limit refusal reads, by rule R0,
-# U+FFFD U+FFFD and NUL-split letters, no ERROR-framed line, so the refusal was dropped (exit 1, not 125). R0 stays the text of record for verdicts.
-if ($null -eq $providerRefusal -and $cfg.engine -eq 'codex' -and (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer) -and
-    $null -ne ($lastMessageRefusalText = Get-LaneAnswerFileBomText -Bytes $lastMessageBytes)) {
-    $providerRefusal = Get-ProviderRefusal -Text $stderrText -Answer $lastMessageRefusalText -Engine $cfg.engine -Prompt $Prompt
-}
 # K4-ANSWER-END
 
 $final = ''
@@ -3313,11 +3297,7 @@ if ($cfg.engine -eq 'claude') {
         }
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (r5b OPEN, the codex arm's 360a7ab6 A2 / a7b54f9b A1 class): Write-Utf8NoBom threw on a read-only,
-    # locked or gone key file, and the finally's receipt then hashed $final, bytes never written. Write-LaneAnswerFile writes the same UTF-8 (no
-    # BOM) bytes and returns the bytes on disk (empty when gone, $null with LaneAnswerFileBytesUnknown when unreadable); its error fails the receipt.
-    $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final
-    if ($null -ne $script:LaneAnswerFileWriteError) { $failure = if ($failure) { "$failure | $($script:LaneAnswerFileWriteError)" } else { $script:LaneAnswerFileWriteError } }
+    Write-Utf8NoBom $lastPath $final
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).
@@ -3333,46 +3313,12 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary dad77639 A1): both writes below go through Write-LaneAnswerFile, and $outputFileBytes
-    # holds exactly the bytes written. r3 (adversary 2ac8d5f3 A1) + r4 (adversary 6927b3c9 A2): each write is the UTF-8 (no BOM) of the string the
-    # runner already holds, the bytes Write-Utf8NoBom gave .err.txt / .out.txt, as the base wrote: the stderr / timeout fallback stays a byte copy of
-    # .err.txt (the hub's no-verdict test), and the stdout answer is the stdout bytes codex sent, never the copy of .err.txt a dropped BOM made.
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
-    # r4 (adversary 6927b3c9 A2): it holds the RAW stdout ($stdout, a leading U+FEFF kept), and rule R0 reads those bytes back as exactly
-    # $codexAnswerEvidence (Get-CodexLaneAnswer drops one leading U+FEFF, R0 drops one leading EF BB BF), so the receipt and the publisher read one text.
-    # r4 (adversary bc75d0de A1): timed out or not. The timeout arm below used to write $final, the stdout answer with its U+FEFF dropped, so stdout and
-    # stderr both EF BB BF + narration (a true err copy, 14 = 14 bytes in the base) left an 11-byte .last.txt beside the 14-byte .err.txt.
-    # r6 (adversary c8ac9275 A3): every write-back below judged the file by its harvested bytes; a file that changed since (a writer appended a real
-    # answer) is never overwritten. The receipt describes the bytes on disk and fails with answer-file-changed-after-harvest.
-    $script:LaneAnswerFileWriteError = $null
-    if ($null -ne ($answerFileChange = Get-LaneAnswerFileChangeSinceHarvest -Path $lastPath -Harvested $lastMessageBytes)) {
-        $outputFileBytes = $answerFileChange.bytes
-        $script:LaneAnswerFileWriteError = $answerFileChange.problem
-    } elseif ((Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessageAnswer)) {
-        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stdout
-    } elseif ($timedOut -and $null -ne $lastMessageBytes -and ([string]::Equals([string]$lastMessage, [string]$stderrText, [StringComparison]::Ordinal) -or
-              ($null -ne ($lastMessageBomText = Get-LaneAnswerFileBomText -Bytes $lastMessageBytes) -and [string]::Equals($lastMessageBomText, [string]$stderrText, [StringComparison]::Ordinal)))) {
-        # r6 (adversary 83ddd6f3 A2): or whose text under its own UTF-16 / UTF-32 BOM is the stderr text (FF FE + UTF-16LE 'diagnostic' LF), which
-        # the base's Get-Content -Raw read as the stderr text and wrote back as an exact copy; R0 reads U+FFFD U+FFFD and NUL-split letters there.
-        $final = $stderrText
-        # r5 (adversary ddca948f A1): on a timeout, a key file whose R0 text IS the stderr text (ordinally; -ceq ignores ZWSP and NUL) is codex's
-        # diagnostic copy, so it is written back as the stderr bytes, as the base's timeout arm did: .last.txt stays a byte copy of .err.txt, the hub's
-        # answer-less test (Test-ClaimLastIsErrCopy, STDERR_COPY), and a same-subject retry is admitted. $final is that stderr text, as in the fallback.
-        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $stderrText
-    } elseif ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence)) {
-        # r4 (adversary 6d777f1a A2): only an answer-less run gets the stderr fallback, timed out or not. The old `$timedOut -or` arm also rewrote a
-        # SUBSTANTIVE key file on a timeout with its R0 text: EF BB BF EF BB BF + text lost one BOM, so the receipt judged U+FEFF + text while the
-        # publisher's R0 read of the rewritten file dropped the next one (the 8a6cf4ad A2 class). Such a file is kept, and the receipt describes its raw bytes.
-        $outputFileBytes = Write-LaneAnswerFile -Path $lastPath -Text $final
+    if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
+        Write-Utf8NoBom $lastPath $codexAnswerEvidence
     }
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r2 (adversary 8a6cf4ad A1 + A2): the answer was read through Read-LaneAnswerFileText (one BOM dropped,
-    # invalid UTF-8 replaced). When it is the key file's own text and neither write above replaced the file, the receipt describes the file's RAW
-    # bytes as harvested (Get-LaneOutputDigest); the file itself is never rewritten to match the text.
-    # r5b (adversary a7b54f9b A1): never after a write-back that failed and could not read the file back; those bytes are unknown, not the harvest's.
-    if ($null -eq $outputFileBytes -and -not $script:LaneAnswerFileBytesUnknown -and $null -ne $lastMessageBytes -and $final -ceq $lastMessage) { $outputFileBytes = $lastMessageBytes }
-    # r5 (adversary 360a7ab6 A2): a write-back that failed returned the bytes on disk (above); its failure still fails the receipt, as the throw did.
-    if ($null -ne $script:LaneAnswerFileWriteError) { $failure = if ($failure) { "$failure | $($script:LaneAnswerFileWriteError)" } else { $script:LaneAnswerFileWriteError } }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
     # is the card's stated minimum: a clean exit (never timed out, exit 0) that produced real
@@ -3812,18 +3758,6 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
         } else { $interpreterTamperDetail }
     }
 }
-# ANSWER-FILE-AT-RECEIPT-BEGIN
-# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary 83ddd6f3 A1): outputSha256 / outputBytes bind to the key file as it is NOW, on every exit path.
-# A kept file was described by its harvested bytes, and a writer that appended after the harvest read left the receipt pinning 7 bytes beside 12.
-# The file is read again here: the digest is its bytes now (empty when gone, null when unreadable), and bytes that differ from the ones the
-# runner judged or wrote ($outputFileBytes) fail the receipt. With no such belief ($null, or unknown after a failed write-back) nothing is compared.
-[byte[]]$answerFileExpected = $null
-if ($null -ne $outputFileBytes -and -not $script:LaneAnswerFileBytesUnknown) { [byte[]]$answerFileExpected = $outputFileBytes }
-$answerFileAtReceipt = Confirm-LaneAnswerFileAtReceipt -Path $lastPath -Expected $answerFileExpected
-$outputFileBytes = $answerFileAtReceipt.bytes
-$script:LaneAnswerFileBytesUnknown = [bool]$answerFileAtReceipt.unknown
-if ($answerFileAtReceipt.problem) { $failure = if ($failure) { "$failure | $($answerFileAtReceipt.problem)" } else { $answerFileAtReceipt.problem } }
-# ANSWER-FILE-AT-RECEIPT-END
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
@@ -3889,8 +3823,8 @@ $receipt = [ordered]@{
     exitCode     = $exitCode
     promptSha256 = Get-Sha256 $Prompt
     promptBytes  = [System.Text.Encoding]::UTF8.GetByteCount($Prompt)
-    outputSha256 = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).sha256
-    outputBytes  = (Get-LaneOutputDigest -Text $final -FileBytes $outputFileBytes -BytesUnknown:$script:LaneAnswerFileBytesUnknown).bytes
+    outputSha256 = Get-Sha256 $final
+    outputBytes  = [System.Text.Encoding]::UTF8.GetByteCount($final)
     promptPath   = $promptPath
     outputPath   = $lastPath
     stdoutPath   = $outPath
@@ -3993,9 +3927,6 @@ $propagated = switch ($exitCode) {
     # First and with `break`: PowerShell evaluates EVERY matching clause, and a refusal can
     # arrive with any child exit code. "Nobody did the work" outranks how the child coded it.
     { $null -ne $providerRefusal } { 125; break }   # provider refused; see receipt.providerRefusal
-    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r6 (adversary c8ac9275 A2): a receipt this runner failed (a failed or refused answer-file write-back, a key
-    # file changed after harvest) never exits 0 because the child did; Invoke-Workstream would log laneExitCode=0 for a failed lane.
-    { $null -ne $failure -and $exitCode -eq 0 } { 1; break }
     -1      { 124 }   # timed out
     -999    { 127 }   # slot reserved, no completion recorded
     default { if ($exitCode -ge 0 -and $exitCode -le 255) { $exitCode } else { 1 } }
