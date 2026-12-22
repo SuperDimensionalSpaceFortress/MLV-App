@@ -153,9 +153,11 @@ struct LiveR4Ops
                 // ZEROED output is a shortcut.
                 lastShortcut = active && current == kSentinel && probe.zeroed;
                 lastServed = picture && !( active && current == frame );
-            } );
+            },
+            &lastCallMs );
         return ms;
     }
+    double lastVisitCallMs() { return lastCallMs; }   // r6: the reader's call alone (r4policy::timedVisit)
     bool lastVisitServedByCache() { return lastServed; }
     bool lastVisitTookShortcut() { return lastShortcut; }
     bool lastVisitHadPicture() { return lastPicture; }   // pass-7 A2: an expected-good visit with none is refused
@@ -164,7 +166,8 @@ struct LiveR4Ops
     // reference).
     bool cleanRender( double *ms )
     {
-        *ms = visit( 1 );
+        visit( 1 );
+        *ms = lastCallMs;   // r6 (sol r5 A2): probe time in the reference would widen every bound
         return lastRendered;
     }
     bool startCache()
@@ -180,6 +183,7 @@ struct LiveR4Ops
     r4policy::VisitChain chain;     // pass-8 A4: the previous visit's read-back time, carried to this visit's reading
     r4policy::PictureProbe probe;   // pass-7 A1 / pass-8 A3: the picture bit, 64 canary words plus one scan of a zero-fill
     bool lastServed = false, lastShortcut = false, lastRendered = false, lastPicture = false;
+    double lastCallMs = 0.0;
 };
 
 using FakeR4Ops = r4policy::FakeOps;
@@ -328,9 +332,11 @@ static r4policy::Outcome runLiveEntryTrial( const std::string &path, uint64_t k,
     r4policy::EntrySample s;
     const r4policy::Outcome outcome = r4policy::runEntryTrial( ops, k, reference, &s );
     // Printed before the cache is disabled (which waits for every worker), so a measured failure is always logged.
-    std::fprintf( stderr, "R4 clean %.1f ms, bad frame %.1f / %.1f ms, worst good frame after it %.1f ms "
+    std::fprintf( stderr, "R4 clean %.1f ms, bad frame %s / %s, worst good frame after it %s "
                           "(reference %.1f ms, cached good frames %llu; trial %d of at most %d: %s)\n",
-                  s.cleanMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs, s.refMs, (unsigned long long)s.cachedGood,
+                  s.cleanMs, r4policy::visitText( s.badFirstRan, s.badFirstMs ).c_str(),
+                  r4policy::visitText( s.badSecondRan, s.badSecondMs ).c_str(),
+                  r4policy::visitText( s.goodRan, s.worstGoodMs ).c_str(), s.refMs, (unsigned long long)s.cachedGood,
                   trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
     disableMlvCaching( ops.video );
     return outcome;
@@ -1900,6 +1906,344 @@ TEST(CorruptFramePlayback, R4_ZA5A6p5_DiagnosticsNameTheMeasuredTrialAndTheSlack
     ASSERT_TRUE( !spanBoundsHold( 356.6, 3.0, 754.91 ) );
 }
 
+// Sol r5 A2 on ec4b721d (TIMING-BOUND SWEEP, fake clock): probe time inside the CLEAN reading widened every bound, so a
+// reader call past master's cap passed (clean 356.6 ms + 0.02 ms of canaries: a 754.921 ms good call read 754.932 ms
+// against 754.940, cap 754.900). The reference is now the clean render's call alone, taken through the same
+// r4policy::timedVisit LiveR4Ops uses. Swept: three clean renders, plant costs 0..1000 ms (the clean render's and the
+// visit's own), a carried read-back, and each timed position's reader call on both sides of its cap. A call past the cap
+// is never Held; a call under it by the probe's cost is Held.
+TEST(CorruptFramePlayback, R4_ZB1_ProbeTimeNeverWidensTheBound)
+{
+    using r4policy::Outcome;
+    auto measure = []( double plant, double call, double carried, double *callMs ) -> double
+    {
+        double clock = 0.0;
+        r4policy::VisitChain chain;
+        chain.carryMs = carried;
+        return r4policy::timedVisit( [&] { return clock; }, &chain, [&] { clock += plant; }, [&] { clock += call; }, [] {},
+                                     callMs );
+    };
+    int points = 0;
+    int mismatches = 0;
+    auto check = [&]( const char *what, double x, bool ok )
+    {
+        ++points;
+        if( ok ) return;
+        ++mismatches;
+        if( mismatches <= 10 ) std::fprintf( stderr, "R4 B1 MISMATCH %s at %.9f\n", what, x );
+    };
+    for( double ref : { 100.0, 242.4, 356.6 } )
+        for( double cleanPlant : { 0.0, 0.02, 1.0, 40.01, 1000.0 } )
+            for( double plant : { 0.0, 0.01, 1.0 } )
+                for( double carried : { 0.0, 0.001, 1.0 } )
+                {
+                    double cleanCall = 0.0;
+                    measure( cleanPlant, ref, 0.0, &cleanCall );
+                    for( int where = 0; where < 4; ++where )   // entry first visit, good frame, span damaged, seek
+                    {
+                        const double cap = where == 0 ? ref + 41.7 : 2.0 * ref + 41.7;
+                        for( double d : { -2.0, -0.5, -1e-4, 1e-4, 0.011, 0.021, 0.032, 0.5, 40.0, 80.0 } )
+                        {
+                            const double call = cap + d;
+                            double callMs = 0.0;
+                            const double ms = measure( plant, call, carried, &callMs );
+                            FakeR4Ops ops;
+                            ops.clean = cleanCall;
+                            Outcome got;
+                            r4policy::Reference reference;
+                            if( where < 2 )
+                            {
+                                ops.damaged = { 4 };
+                                ops.visits = { where == 0 ? ms : 3.0, 3.2, where == 1 ? ms : ref };
+                                ops.calls = { where == 0 ? callMs : 3.0, 3.2, where == 1 ? callMs : ref };
+                                r4policy::EntrySample s;
+                                got = r4policy::runEntryTrial( ops, 4, &reference, &s );
+                            }
+                            else
+                            {
+                                ops.damaged = { 4, 5, 6, 7 };
+                                ops.visits = { ref, where == 2 ? ms : 3.0, 3.0, 3.0, 3.0, where == 3 ? ms : ref };
+                                ops.calls = { ref, where == 2 ? callMs : 3.0, 3.0, 3.0, 3.0, where == 3 ? callMs : ref };
+                                r4policy::SpanSample s;
+                                got = r4policy::runSpanTrial( ops, 4, 7, 12, &reference, &s );
+                            }
+                            if( call > cap ) check( "a call past the cap is never held", call, got != Outcome::Held );
+                            if( call + plant + carried < cap - 1e-6 )
+                                check( "a call under the cap by the probe's cost is held", call, got == Outcome::Held );
+                        }
+                    }
+                }
+    std::fprintf( stderr, "R4 B1 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Sol r5 A3 on ec4b721d (TIMING-BOUND SWEEP, fake clock): a scheduler pause inside the read-back clock (or inside the
+// plant) was charged to the next damaged visit, which refused the row at once although its reader took 3 ms. A stall is
+// now read from the call alone. Part 1 is the finding's input: frame 4 returns in 3 ms, 250 ms pass inside its read-back,
+// already-BAD frame 5 takes 3 ms: the trial is OutOfBounds (measured again) and the next one holds. Part 2 sweeps the
+// pause 0..1000 ms and the call on both sides of its cap for every terminal position against the oracle: refused at once
+// exactly when the CALL is past the cap; Held exactly when the whole reading is inside it; else OutOfBounds.
+TEST(CorruptFramePlayback, R4_ZB2_AStallVerdictNeedsTheReadersOwnCall)
+{
+    using r4policy::Outcome;
+    double clock = 0.0;
+    r4policy::VisitChain chain;
+    auto now = [&] { return clock; };
+    double call4 = 0.0, call5 = 0.0;
+    const double ms4 = r4policy::timedVisit( now, &chain, [&] { clock += 0.01; }, [&] { clock += 3.0; },
+                                             [&] { clock += 250.0 + 1.0; }, &call4 );
+    const double ms5 = r4policy::timedVisit( now, &chain, [&] { clock += 0.01; }, [&] { clock += 3.0; },
+                                             [&] { clock += 1.0; }, &call5 );
+    FakeR4Ops trials[2];
+    for( FakeR4Ops &t : trials )
+    {
+        t.clean = 100.0;
+        t.damaged = { 4, 5, 6, 7 };
+        t.badBeforeVisits = true;
+        t.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 100.0 };
+    }
+    trials[0].visits = { 100.0, ms4, ms5, 3.0, 3.0, 100.0 };
+    trials[0].calls = { 100.0, call4, call5, 3.0, 3.0, 100.0 };
+    r4policy::Reference reference;
+    std::vector<Outcome> outcomes;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> Outcome
+    {
+        r4policy::SpanSample s;
+        outcomes.push_back( r4policy::runSpanTrial( trials[trial < 2 ? trial : 1], 4, 7, 12, &reference, &s ) );
+        return outcomes.back();
+    } );
+    std::fprintf( stderr, "R4 B2: frame 5 read %.3f ms (call %.3f): passing trial %d, first %s\n", ms5, call5, passing,
+                  r4policy::outcomeName( outcomes[0] ) );
+    ASSERT_EQ( 1, passing );
+    ASSERT_TRUE( outcomes[0] == Outcome::OutOfBounds );
+
+    int points = 0;
+    int mismatches = 0;
+    std::vector<double> pauses;
+    for( int step = 0; step <= 40; ++step ) pauses.push_back( 25.0 * step );
+    for( double ref : { 100.0, 242.4, 356.6 } )
+        for( int where = 0; where < 5; ++where )   // 0: the entry first visit; 1..4: damaged span frames 4..7
+        {
+            const double cap = where == 0 ? ref + 41.7 : 2.0 * ref + 41.7;
+            for( double call : { 0.4, 3.0, cap - 1.0, cap - 1e-4, cap + 1e-4, cap + 500.0 } )
+                for( double pause : pauses )
+                {
+                    FakeR4Ops ops;
+                    ops.clean = ref;
+                    const double ms = call + pause;
+                    Outcome got;
+                    r4policy::Reference r;
+                    if( where == 0 )
+                    {
+                        ops.damaged = { 4 };
+                        ops.visits = { ms, 3.2, ref };
+                        ops.calls = { call, 3.2, ref };
+                        r4policy::EntrySample s;
+                        got = r4policy::runEntryTrial( ops, 4, &r, &s );
+                    }
+                    else
+                    {
+                        ops.damaged = { 4, 5, 6, 7 };
+                        ops.visits = { ref };
+                        ops.calls = { ref };
+                        for( int f = 1; f <= 4; ++f )
+                        {
+                            ops.visits.push_back( f == where ? ms : 3.0 );
+                            ops.calls.push_back( f == where ? call : 3.0 );
+                        }
+                        ops.visits.push_back( ref );
+                        ops.calls.push_back( ref );
+                        r4policy::SpanSample s;
+                        got = r4policy::runSpanTrial( ops, 4, 7, 12, &r, &s );
+                    }
+                    const Outcome want = call > cap ? Outcome::BadFrameStalled
+                                         : ms <= cap ? Outcome::Held
+                                                     : Outcome::OutOfBounds;
+                    ++points;
+                    if( got != want && ++mismatches <= 10 )
+                        std::fprintf( stderr, "R4 B2 MISMATCH position %d call %.6f pause %.1f: got %s, want %s\n", where,
+                                      call, pause, r4policy::outcomeName( got ), r4policy::outcomeName( want ) );
+                }
+        }
+    std::fprintf( stderr, "R4 B2 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Sol r5 on ec4b721d (G7; TIMING-BOUND SWEEP, fake draws): the draw-path row printed its draw times and judged only the
+// counts, so 2000 ms added to a damaged draw passed. Every one of the 15 draws is swept across two clean draws plus
+// 41.7 ms: inside holds, past is out of bounds in every trial (the row fails), one bad trial is measured again.
+TEST(CorruptFramePlayback, R4_ZB3_ADrawPastTwoCleanDrawsFailsTheRow)
+{
+    using r4policy::Outcome;
+    struct FakeDrawOps
+    {
+        double clean = 0.0;
+        bool cleanOk = true;
+        std::vector<double> draws;
+        size_t next = 0;
+        bool cleanDraw( double *ms )
+        {
+            *ms = clean;
+            return cleanOk;
+        }
+        void startWalk() { next = 0; }
+        bool draw( double *ms )
+        {
+            *ms = draws[next++];
+            return next < draws.size();
+        }
+    };
+    int points = 0;
+    int mismatches = 0;
+    for( double ref : { 91.5, 242.4, 356.6 } )
+    {
+        const double cap = 2.0 * ref + 41.7;
+        for( size_t at = 0; at < 15; ++at )
+            for( double x : { 0.0, ref, cap - 1e-4, cap, cap + 1e-4, cap + 500.0, ref + 2000.0 } )
+            {
+                FakeDrawOps ops;
+                ops.clean = ref;
+                ops.draws.assign( 15, ref );
+                ops.draws[at] = x;
+                r4policy::Reference reference;
+                int calls = 0;
+                const int passing = r4policy::runRow( kR4Trials, [&]( int ) -> Outcome
+                {
+                    ++calls;
+                    r4policy::DrawSample s;
+                    return r4policy::runDrawTrial( ops, &reference, &s );
+                } );
+                ++points;
+                const bool ok = x <= cap ? ( passing == 0 && calls == 1 ) : ( passing == -1 && calls == kR4Trials );
+                if( !ok && ++mismatches <= 10 )
+                    std::fprintf( stderr, "R4 B3 MISMATCH draw %zu at %.6f: passing %d calls %d\n", at, x, passing, calls );
+            }
+    }
+    std::fprintf( stderr, "R4 B3 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+
+    FakeDrawOps once;   // one slow draw in one trial only: the next trial holds
+    once.clean = 100.0;
+    once.draws.assign( 15, 100.0 );
+    once.draws[7] = 2100.0;
+    r4policy::Reference reference;
+    const int passing = r4policy::runRow( kR4Trials, [&]( int ) -> Outcome
+    {
+        r4policy::DrawSample s;
+        const Outcome o = r4policy::runDrawTrial( once, &reference, &s );
+        once.draws[7] = 100.0;
+        return o;
+    } );
+    ASSERT_EQ( 1, passing );
+    r4policy::DrawSample s;
+    once.draws[3] = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_TRUE( r4policy::runDrawTrial( once, &reference, &s ) == Outcome::TimingNotFinite );
+    once.cleanOk = false;
+    ASSERT_TRUE( r4policy::runDrawTrial( once, &reference, &s ) == Outcome::CleanRenderFailed );
+}
+
+// Sol r5 hardening on ec4b721d (fake clock): a busy poll that started inside the deadline and returned past it still
+// started a 2 ms sleep. Swept over poll durations and idle times: no poll and no sleep starts past the deadline, and the
+// wait completes exactly when a poll that started inside it saw the worker idle.
+TEST(CorruptFramePlayback, R4_ZB4_NoSleepStartsPastTheIdleDeadline)
+{
+    int mismatches = 0;
+    int points = 0;
+    for( double pollMs : { 0.0, 0.5, 1.0, 3.0, 49.0, 100.0 } )
+        for( double idleAt = 0.0; idleAt <= 60.0; idleAt += 0.5 )
+        {
+            double clock = 0.0;
+            bool lateStart = false, sawIdle = false;
+            const bool done = r4policy::waitUntilIdle(
+                [&]
+                {
+                    lateStart = lateStart || clock > 50.0;
+                    clock += pollMs;
+                    sawIdle = clock >= idleAt;
+                    return sawIdle;
+                },
+                [&] { return clock; },
+                [&]
+                {
+                    lateStart = lateStart || clock > 50.0;
+                    clock += 2.0;
+                },
+                50.0 );
+            ++points;
+            if( lateStart || done != sawIdle ) ++mismatches;
+        }
+    std::fprintf( stderr, "R4 B4 sweep: %d points, %d mismatches\n", points, mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Sol r5 hardening on ec4b721d: an output of 65 words, zero except word 0 (equal to its canary) and word 63 (7, not
+// sampled), read as neither a picture nor zeroed. A written output with a non-zero word is a picture.
+TEST(CorruptFramePlayback, R4_ZB5_AWordThatMatchesItsCanaryIsStillAPicture)
+{
+    int mismatches = 0;
+    for( size_t n : { (size_t)65, (size_t)1001, (size_t)6220800 } )
+        for( size_t matching = 0; matching < r4policy::PictureProbe::kWords; ++matching )
+        {
+            std::vector<uint16_t> v( n, 0 );
+            r4policy::PictureProbe probe;
+            probe.plant( v.data(), n );
+            std::fill( v.begin(), v.end(), (uint16_t)0 );
+            v[r4policy::PictureProbe::position( matching, n )] = r4policy::PictureProbe::canary( matching );
+            probe.classify( v.data(), n );
+            if( !probe.picture || probe.zeroed || probe.wordsRead > r4policy::PictureProbe::kWords ) ++mismatches;
+        }
+    std::fprintf( stderr, "R4 B5: %d mismatches\n", mismatches );
+    ASSERT_EQ( 0, mismatches );
+}
+
+// Sol r5 hardening on ec4b721d: a lock() that throws leaves nothing held, so the witness must not run the visit (whose
+// own exception would hide the holder's).
+TEST(CorruptFramePlayback, R4_ZB6_AThrowingLockRunsNoVisit)
+{
+    int visits = 0;
+    std::string caught;
+    try
+    {
+        r4policy::visitWhileHeld( [] { throw std::runtime_error( "lock failed" ); }, [] {},
+                                  [&]
+                                  {
+                                      ++visits;
+                                      throw std::runtime_error( "visit failed" );
+                                  },
+                                  250 );
+    }
+    catch( const std::runtime_error &e )
+    {
+        caught = e.what();
+    }
+    ASSERT_EQ( 0, visits );
+    ASSERT_TRUE( caught == "lock failed" );
+}
+
+// Sol r5 hardening on ec4b721d: a trial refused before a visit ran printed it as 0.0 ms. It prints "not run".
+TEST(CorruptFramePlayback, R4_ZB7_AVisitThatNeverRanIsNotReportedAsZero)
+{
+    FakeR4Ops entry;
+    entry.clean = 100.0;
+    entry.damaged = { 4 };
+    entry.visits = { 150.0 };   // past one clean render: refused before the second and the good visits
+    r4policy::Reference reference;
+    r4policy::EntrySample e;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &e ) == r4policy::Outcome::BadFrameStalled );
+    ASSERT_TRUE( e.badFirstRan && !e.badSecondRan && !e.goodRan );
+    ASSERT_TRUE( r4policy::visitText( e.badFirstRan, e.badFirstMs ) == "150.0 ms" );
+    ASSERT_TRUE( r4policy::visitText( e.badSecondRan, e.badSecondMs ) == "not run" );
+
+    FakeR4Ops span;
+    span.clean = 100.0;
+    span.damaged = { 3, 4, 5, 6, 7 };   // a damaged predecessor: no damaged visit runs
+    span.visits = { 3.0 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &s ) == r4policy::Outcome::GoodFrameNoPicture );
+    ASSERT_TRUE( !s.damagedRan && !s.seekRan );
+}
+
 // R2 (decode registry), C1: each bad frame is BAD after one request, a second request does not call the decoder, the
 // count is exact, and no clean frame is ever marked.
 TEST(CorruptFramePlayback, R2_BadFrameIsDecodedOnceAndCountedExactly)
@@ -2086,12 +2430,13 @@ TEST(CorruptFramePlayback, R4_SeekPastADamagedSpanIsBounded)
             std::snprintf( seek, sizeof seek, "%.1f ms (500 ms cap %s)", s.seekMs, s.seekMs <= 500.0 ? "met" : "MISSED" );
         else
             std::snprintf( seek, sizeof seek, "not run" );
-        std::fprintf( stderr, "R4 span: clean %.1f ms, worst in span %.1f ms (damaged frames %.1f ms), seek past span "
+        std::fprintf( stderr, "R4 span: clean %.1f ms, worst in span %s (damaged frames %s), seek past span "
                               "%s (reference %.1f ms, cached good frames %llu, damaged visits that took the known-bad "
                               "shortcut %d, positions 0x%llx; trial %d of at most %d: %s)\n",
-                      s.cleanMs, s.worstSpanMs, s.worstDamagedMs, seek, s.refMs, (unsigned long long)s.cachedGood,
-                      s.shortcutVisits, (unsigned long long)s.shortcutMask, trial + 1, kR4Trials,
-                      r4policy::outcomeName( outcome ) );
+                      s.cleanMs, r4policy::visitText( s.spanRan, s.worstSpanMs ).c_str(),
+                      r4policy::visitText( s.damagedRan, s.worstDamagedMs ).c_str(), seek, s.refMs,
+                      (unsigned long long)s.cachedGood, s.shortcutVisits, (unsigned long long)s.shortcutMask, trial + 1,
+                      kR4Trials, r4policy::outcomeName( outcome ) );
         disableMlvCaching( ops.video );
         return outcome;
     } );
@@ -2293,59 +2638,89 @@ TEST(CorruptFramePlayback, R2_A1_DamagedSpanHoldsTheIntactFrame)
 // redraw step is BadFramePlaybackPolicy::nextBadFrameRedraw, the helper drawFrame calls. The row asserts counts only
 // (15 renders, 14 redraws, intact frame 0 shown, 14 frames BAD); the times are printed for the PR, with the per-step
 // cost times 300 as the projection for a 300-frame span (the console row R4_G7 covers spans of 300 by count).
+// r6 (sol r5): the times are judged too (r4policy::runDrawTrial): every draw costs at most two clean draws plus 41.7 ms,
+// measured again in a fresh open up to kR4Trials times.
+struct LiveDrawOps
+{
+    explicit LiveDrawOps( MlvPipelineFixture *fixture )
+        : video( fixture->video() ), out( (size_t)fixture->width() * (size_t)fixture->height() * 3u )
+    {
+    }
+    static constexpr int64_t kRequested = 14;
+    double timedDraw( uint64_t frame )
+    {
+        const auto start = std::chrono::steady_clock::now();
+        getMlvProcessedFrame8Scaled( video, frame, out.data(), 2, 1 );
+        return msSince( start );
+    }
+    bool cleanDraw( double *ms )
+    {
+        *ms = timedDraw( 15 );   // a clean full render, for scale
+        return mlvFrameIsKnownBad( video, 15 ) == 0;
+    }
+    int64_t resolve() const
+    {
+        return BadFramePlaybackPolicy::sourceFrameFor( kRequested, mlvResolveDisplayFrame( video, (uint64_t)kRequested ) );
+    }
+    void startWalk()
+    {
+        healthInit = mlvFrameHealthInit( video );
+        redraws = 0;
+        rendered = resolve();
+    }
+    bool draw( double *ms )
+    {
+        *ms = timedDraw( (uint64_t)rendered );
+        int64_t next = -1;
+        const auto isKnownBad = [this]( int64_t f ) -> bool { return mlvFrameIsKnownBad( video, (uint64_t)f ) != 0; };
+        const auto again = [this]() -> int64_t { return resolve(); };
+        if( !BadFramePlaybackPolicy::nextBadFrameRedraw( &redraws, getMlvFrames( video ), rendered, isKnownBad, again,
+                                                         &next ) )
+            return false;
+        rendered = next;
+        return true;
+    }
+    mlvObject_t *video;
+    std::vector<uint8_t> out;
+    int healthInit = -1;
+    int64_t rendered = -1, redraws = 0;
+};
+
 TEST(CorruptFramePlayback, R4_G7_DrawPathRedrawAcrossADamagedSpanMeasured)
 {
     Workspace ws;
     ASSERT_TRUE( ws.ready() );
     std::vector<uint64_t> span;
     for( uint64_t i = 1; i <= 14; ++i ) span.push_back( i );
-    MlvPipelineFixture fixture;
-    ASSERT_TRUE( openDamaged( &fixture, ws.buildMany( Damage::C1_SoiOverwritten, span, "C1_span_g7" ) ) );
-    mlvObject_t *video = fixture.video();
-    mlvCancelPreviewPrefetch( video );
-    const uint64_t frames = getMlvFrames( video );
-    ASSERT_EQ( (uint64_t)16, frames );
-    std::vector<uint8_t> out( (size_t)fixture.width() * (size_t)fixture.height() * 3u );
-    auto start = std::chrono::steady_clock::now();
-    getMlvProcessedFrame8Scaled( video, 15, out.data(), 2, 1 );   // a clean full render, for scale
-    const double cleanMs = msSince( start );
-
-    ASSERT_EQ( 0, mlvFrameHealthInit( video ) );
-    const int64_t requested = 14;
-    const auto resolve = [video, requested]() -> int64_t
+    const std::string path = ws.buildMany( Damage::C1_SoiOverwritten, span, "C1_span_g7" );
+    ASSERT_TRUE( !path.empty() );
+    r4policy::Reference reference;
+    const int passingTrial = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
     {
-        return BadFramePlaybackPolicy::sourceFrameFor( requested,
-                                                       mlvResolveDisplayFrame( video, (uint64_t)requested ) );
-    };
-    const auto isKnownBad = [video]( int64_t f ) -> bool { return mlvFrameIsKnownBad( video, (uint64_t)f ) != 0; };
-    int64_t rendered = resolve();
-    int64_t redraws = 0;
-    int renders = 0;
-    double worstRenderMs = 0.0;
-    const auto firstFrameStart = std::chrono::steady_clock::now();
-    for( ;; )
-    {
-        ++renders;
-        start = std::chrono::steady_clock::now();
-        getMlvProcessedFrame8Scaled( video, (uint64_t)rendered, out.data(), 2, 1 );
-        const double ms = msSince( start );
-        if( ms > worstRenderMs ) worstRenderMs = ms;
-        int64_t next = -1;
-        if( !BadFramePlaybackPolicy::nextBadFrameRedraw( &redraws, frames, rendered, isKnownBad, resolve, &next ) ) break;
-        rendered = next;
-    }
-    const double firstFrameMs = msSince( firstFrameStart );
-    const double perStepMs = renders > 0 ? firstFrameMs / renders : 0.0;
-    std::fprintf( stderr, "R4 G7 draw path: span=14 renders=%d redraws=%lld shown=%lld time_to_first_frame=%.1f ms "
-                          "per_render_mean=%.2f ms worst_render=%.2f ms clean_render=%.2f ms "
-                          "projected_300_span=%.0f ms (300 x per_render_mean)\n",
-                  renders, (long long)redraws, (long long)rendered, firstFrameMs, perStepMs, worstRenderMs, cleanMs,
-                  300.0 * perStepMs );
-    ASSERT_EQ( 15, renders );
-    ASSERT_EQ( (int64_t)14, redraws );
-    ASSERT_EQ( (int64_t)0, rendered );
-    ASSERT_EQ( (int64_t)14, mlvBadFrameCount( video ) );
-    ASSERT_EQ( 0, mlvFrameIsKnownBad( video, 0 ) );
+        MlvPipelineFixture fixture;
+        ASSERT_TRUE( openDamaged( &fixture, path ) );
+        LiveDrawOps ops( &fixture );
+        mlvCancelPreviewPrefetch( ops.video );
+        ASSERT_EQ( (uint64_t)16, getMlvFrames( ops.video ) );
+        r4policy::DrawSample s;
+        const r4policy::Outcome outcome = r4policy::runDrawTrial( ops, &reference, &s );
+        const double perStepMs = s.draws > 0 ? s.totalMs / s.draws : 0.0;
+        std::fprintf( stderr, "R4 G7 draw path: span=14 renders=%d redraws=%lld shown=%lld time_to_first_frame=%.1f ms "
+                              "per_render_mean=%.2f ms worst_render=%.2f ms clean_render=%.2f ms "
+                              "projected_300_span=%.0f ms (300 x per_render_mean) (reference %.2f ms; trial %d of at "
+                              "most %d: %s)\n",
+                      s.draws, (long long)ops.redraws, (long long)ops.rendered, s.totalMs, perStepMs, s.worstDrawMs,
+                      s.cleanMs, 300.0 * perStepMs, s.refMs, trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
+        // The counts hold on every trial: they are not timing, and are never retried.
+        ASSERT_EQ( 0, ops.healthInit );
+        ASSERT_EQ( 15, s.draws );
+        ASSERT_EQ( (int64_t)14, ops.redraws );
+        ASSERT_EQ( (int64_t)0, ops.rendered );
+        ASSERT_EQ( (int64_t)14, mlvBadFrameCount( ops.video ) );
+        ASSERT_EQ( 0, mlvFrameIsKnownBad( ops.video, 0 ) );
+        return outcome;
+    } );
+    ASSERT_TRUE( passingTrial >= 0 );
 }
 
 // r2 = pass-2 A2: damaged headers on frames 0 and 2 (C5) keep intact frame 1, which sits before the first good VIDF the

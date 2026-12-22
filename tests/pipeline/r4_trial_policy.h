@@ -9,8 +9,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -88,6 +90,13 @@ struct VisitChain
 
 // One timed visit, the order LiveR4Ops::visit uses: plant() plants the sentinel, call() is the reader, read() reads the
 // reader's state back and classifies the output; now() is a clock in ms (steady_clock live, a fake one in the sweep).
+// A visit has TWO readings (r6, sol r5 A2/A3 on ec4b721d), and each is used only on the side it bounds:
+//   the returned time  plant + call + the previous read-back: never below the reader's call. A trial is Held only on this.
+//   *callMs            the reader's call alone: never above what the reader took to return. It is the clean reference
+//                      (probe time in the reference widened the bound: a 754.921 ms call passed a 754.900 ms cap) and
+//                      the only reading that can refuse a row as a stall (a scheduler pause inside plant or read-back
+//                      failed a healthy 3 ms visit at once). A visit whose returned time is past its bound while its
+//                      call is inside it is OutOfBounds: not a pass, measured again in a fresh open.
 // Adversary pass-5 A1 on 6f72c6e5: the clock starts BEFORE plant(), so whatever plant() costs is on the clock; with the
 // clock after plant() a wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only
 // the 3 ms known-bad shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain
@@ -96,12 +105,14 @@ struct VisitChain
 // the reader's own call and no work of the probe runs untimed between two calls. read() runs after the clock stops; its
 // time is carried to the next chained visit.
 template <typename Now, typename Plant, typename Call, typename Read>
-double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read )
+double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read, double *callMs = nullptr )
 {
     const double start = now();
     plant();
+    const double callStart = callMs != nullptr ? now() : 0.0;
     call();
     const double end = now();
+    if( callMs != nullptr ) *callMs = end - callStart;
     double carried = 0.0;
     if( chain != nullptr )
     {
@@ -130,6 +141,9 @@ double timedVisit( Now now, Plant plant, Call call, Read read )
 // (getMlvRawFrameDebayeredChecked in src/mlv/video_mlv.c: the known-bad shortcut and each failed decode or allocation
 // memset it to 0, each picture is a memcpy of a full frame). After the call:
 //   some sampled word reads neither 0 nor its canary   -> a picture;
+//   some read 0 and every other reads its canary       -> a picture: the call wrote the output (every path writes all of
+//                                                         it), and the word that matches its canary is non-zero picture
+//                                                         data (sol r5: 65 words, word 0 = 0xA500, the other samples 0);
 //   every sampled word reads 0                         -> a zero-fill, or a picture whose sampled words happen to be 0:
 //                                                         the whole output is then scanned, once, and a single non-zero
 //                                                         word makes it a picture (Sol pass-8 A3 on f39771c6: a decoded
@@ -174,6 +188,7 @@ struct PictureProbe
             else if( v != canary( i ) )
                 picture = true;
         }
+        if( zeros > 0 && zeros < wordsRead ) picture = true;   // some samples changed to 0: the output was written
         if( picture || wordsRead == 0 || zeros != wordsRead ) return;
         // Every sampled word is 0: a zero-fill, or a picture that is 0 at its samples. One pass over the output settles it.
         for( size_t i = 0; i < n; ++i )
@@ -238,6 +253,13 @@ bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
         }
     } joinOnExit{ visitStarted, visitDone, holder };
     while( !held ) std::this_thread::yield();
+    // Sol r5: a lock() that threw left nothing held, so the visit never runs (its own exception would hide the holder's).
+    // holderError is written before held is set, and the holder writes it again only after visitStarted.
+    if( holderError )
+    {
+        holder.join();
+        std::rethrow_exception( holderError );
+    }
     visitStarted = true;
     visit();
     const bool insideHold = !released;   // sampled at the earliest point after the visit
@@ -261,14 +283,17 @@ bool waitUntilIdle( Idle idle, Now nowMs, Sleep sleep, double timeoutMs )
     {
         if( nowMs() - start > timeoutMs ) return false;
         if( idle() ) return true;
+        if( nowMs() - start > timeoutMs ) return false;   // sol r5: a busy poll that crossed the deadline starts no sleep
         sleep();
     }
 }
 
 // Held / OutOfBounds are counted trial verdicts; NotComparable / CleanRenderFailed are not counted (a later trial may
 // hold, and a failed clean render never enters the reference). OutOfBounds is a GOOD frame past its bound or the SECOND
-// visit to a known-bad frame past its 41.7 ms (contention can do either once, pass-8 A1); a FIRST visit to a bad frame
-// or a damaged-span visit past its bound is BadFrameStalled. The rest are refusals that fail the row at once.
+// visit to a known-bad frame past its 41.7 ms (contention can do either once, pass-8 A1), or a bad-frame visit whose
+// reading is past its bound while the reader's own call is inside it (r6: the excess is the probe's or the scheduler's).
+// A FIRST visit to a bad frame or a damaged-span visit whose CALL is past its bound is BadFrameStalled. The rest are
+// refusals that fail the row at once.
 enum class Outcome
 {
     Held,
@@ -331,6 +356,7 @@ struct EntrySample
     double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0, worstGoodMs = 0.0;
     uint64_t cachedGood = 0;   // timed good visits (k + 1 ..) that a cache worker served
     bool badFirstShortcut = false;   // the timed first visit to the bad frame took the known-bad shortcut
+    bool badFirstRan = false, badSecondRan = false, goodRan = false;   // false: the time above is not a measurement
 };
 
 struct SpanSample
@@ -340,10 +366,21 @@ struct SpanSample
     int shortcutVisits = 0;    // timed damaged visits that took the known-bad shortcut
     uint64_t shortcutMask = 0; // which ones: bit (frame - spanFirst), the trial's comparability key (pass-5 A2)
     bool seekRan = false;      // the seek was timed (seekMs is a measurement, not the default)
+    bool spanRan = false, damagedRan = false;   // false: worstSpanMs / worstDamagedMs is not a measurement
 };
 
-// Ops (the live reader or a fake): bool cleanRender(double *ms) (false: the render failed); bool startCache() (true
-// when the cache holds frames); double visit(uint64_t frame); bool lastVisitServedByCache() (the visit just made was
+// A visit time as the live rows print it: a visit that never ran is "not run", never a 0.0 ms that met its bound.
+inline std::string visitText( bool ran, double ms )
+{
+    if( !ran ) return "not run";
+    char text[48];
+    std::snprintf( text, sizeof text, "%.1f ms", ms );
+    return text;
+}
+
+// Ops (the live reader or a fake): bool cleanRender(double *ms) (false: the render failed; *ms is the reader's call
+// alone, r4policy::timedVisit's callMs); bool startCache() (true when the cache holds frames); double visit(uint64_t
+// frame); double lastVisitCallMs() (that visit's call alone); bool lastVisitServedByCache() (the visit just made was
 // served by a cache worker, read from that visit itself, never from residency afterwards: pass-3 A4); bool
 // lastVisitTookShortcut() (the visit just made returned on the known-bad check, before any decode or cache wait); bool
 // lastVisitHadPicture() (the visit just made returned a picture; a frame the row expects good that returns none is
@@ -363,6 +400,8 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2: the cache holds no frame
     s.badFirstMs = ops.visit( k );
+    s.badFirstRan = true;
+    const double badFirstCallMs = ops.lastVisitCallMs();
     s.badFirstShortcut = ops.lastVisitTookShortcut();
     // Pass-4 A2: the key is the path the timed visit took, recorded by the first trial that gets here.
     const bool comparable = ref->comparable( s.badFirstShortcut ? 1 : 0 );
@@ -370,10 +409,13 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     if( !finite( s.badFirstMs ) ) return Outcome::TimingNotFinite;
     // Pass-3 A2: a first visit past one clean render is the stall R4 exists to catch. It is refused, never retried: a
     // retry could find the frame marked before its timer started and take the known-bad shortcut.
-    if( !( s.badFirstMs <= s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
+    // r6 (sol r5 A3): refused at once on the CALL alone; a reading past the bound with its call inside it falls through to
+    // entryBoundsHold below, as OutOfBounds.
+    if( !( badFirstCallMs <= s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
     // A3: the second visit measures the known-bad path (no decode, no cache wait) only if the first visit marked it.
     if( !ops.knownBad( k ) ) return Outcome::BadFrameNotKnownBad;
     s.badSecondMs = ops.visit( k );
+    s.badSecondRan = true;
     *out = s;
     if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
     // Pass-8 A1 on f39771c6: the known-bad visit costs about 3 ms against a 41.7 ms budget, so one 40 ms scheduler pause
@@ -399,6 +441,7 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
             return Outcome::GoodFrameNoPicture;
         }
         if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
+        s.goodRan = true;
     }
     *out = s;
     // A2 (pass 1) / A1 (pass 2) / A4 (pass 3): at least one TIMED good visit was served by a cache worker; a frame the
@@ -432,6 +475,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     for( uint64_t i = spanFirst - 1; i <= spanLast; ++i )
     {
         const double ms = ops.visit( i );
+        const double callMs = ops.lastVisitCallMs();
         const bool served = ops.lastVisitServedByCache();
         const bool shortcut = ops.lastVisitTookShortcut();
         const bool picture = ops.lastVisitHadPicture();
@@ -441,6 +485,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
             return Outcome::TimingNotFinite;
         }
         if( ms > s.worstSpanMs ) s.worstSpanMs = ms;
+        s.spanRan = true;
         if( i == spanFirst - 1 )
         {
             if( !picture )   // pass-7 A2 sibling: a damaged predecessor
@@ -457,9 +502,11 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
             s.shortcutMask |= 1ull << ( i - spanFirst );
         }
         if( ms > s.worstDamagedMs ) s.worstDamagedMs = ms;
+        s.damagedRan = true;
         // Pass-3 A3 / pass-4 A3: a damaged-frame visit past two clean renders is a stall, refused at once (no later
-        // visit, no seek), never retried.
-        if( !( ms <= 2.0 * s.refMs + kSlackMs ) )
+        // visit, no seek), never retried. r6: on the CALL alone (sol r5 A3); a reading past the bound with its call inside
+        // it stays in worstSpanMs and ends the trial as OutOfBounds.
+        if( !( callMs <= 2.0 * s.refMs + kSlackMs ) )
         {
             *out = s;
             return Outcome::BadFrameStalled;
@@ -481,11 +528,54 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
 }
 
+// R4 on the draw path (R4_G7): every draw of the redraw walk, the damaged frames included, costs at most two clean draws
+// plus 41.7 ms. r6 (sol r5): the row used to print these times and judge only the counts, so a 2000 ms stall in a
+// damaged draw passed. A draw past the bound is OutOfBounds: each trial is a fresh open and a fresh first visit, so a
+// stall in the code recurs in all of them and fails the row, and one scheduler pause does not.
+struct DrawSample
+{
+    double cleanMs = 0.0, refMs = 0.0, worstDrawMs = 0.0, totalMs = 0.0;
+    int draws = 0;
+};
+
+// Ops: bool cleanDraw(double *ms) (one intact frame's full render; false: it failed); void startWalk() (forget every bad
+// mark, resolve the requested frame); bool draw(double *ms) (render the current frame, timing the render alone; true when
+// the redraw rule asks for another, which is then current).
+template <typename Ops>
+Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
+{
+    DrawSample s;
+    *out = s;
+    const bool cleanOk = ops.cleanDraw( &s.cleanMs );
+    *out = s;
+    if( !admissibleClean( cleanOk, s.cleanMs ) ) return Outcome::CleanRenderFailed;
+    s.refMs = ref->admit( s.cleanMs );
+    ops.startWalk();
+    bool more = true;
+    while( more )
+    {
+        double ms = 0.0;
+        more = ops.draw( &ms );
+        ++s.draws;
+        if( !finite( ms ) )
+        {
+            *out = s;
+            return Outcome::TimingNotFinite;
+        }
+        if( ms > s.worstDrawMs ) s.worstDrawMs = ms;
+        s.totalMs += ms;
+        *out = s;
+    }
+    return s.worstDrawMs <= 2.0 * s.refMs + kSlackMs ? Outcome::Held : Outcome::OutOfBounds;
+}
+
 // A recorded or adversarial trial for the pure rows: fixed timings, and a known-bad registry the test controls.
 struct FakeOps
 {
     double clean = 0.0;
     std::vector<double> visits;   // returned in call order; the last value repeats
+    std::vector<double> calls;    // the reader's call alone, per visit, parallel to visits; empty: the same as visits
+    double lastCall = 0.0;
     size_t next = 0;
     bool cacheHolds = true;
     bool cacheEverything = true;        // false: only the frames in cachedOnly were published by a cache worker
@@ -541,9 +631,11 @@ struct FakeOps
         else
             for( uint64_t f : servedOnly ) lastServed = lastServed || f == frame;
         const double ms = visits.empty() ? 0.0 : visits[next < visits.size() ? next : visits.size() - 1];
+        lastCall = calls.empty() ? ms : calls[next < calls.size() ? next : calls.size() - 1];
         ++next;
         return ms;
     }
+    double lastVisitCallMs() { return lastCall; }
     bool lastVisitServedByCache() { return lastServed; }
     bool knownBad( uint64_t frame )
     {
