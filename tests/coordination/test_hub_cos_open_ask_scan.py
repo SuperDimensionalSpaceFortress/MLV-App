@@ -294,5 +294,104 @@ class TestStateListGhExeSeam(ScanCase):
         self.assertRegex(out, r'(?m)^UNKNOWN pr=- reason=pr-state-list-failed gh-failed')
 
 
+GROK_FIXTURES = HUB / 'cos-scan-fixtures-bus' / 'grok-ask-header'
+
+# HasAskText's single-quoted '(?i)...' patterns as on fork/master 764a1ff0c. merge-gate-tip-legs.ps1 (Test-MergeGateAskText) pins a copy of
+# exactly this list (its suite row W9 extracts it the same way), so the Grok header rule must live outside it: no merge rule changes.
+HAS_ASK_TEXT_PATTERNS = [
+    r'(?i)\bACK\s+(required|requested|request)\b',
+    r'(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)',
+    r'(?i)starting\s+with\s+\W{0,4}ACK\b',
+    r'(?i)\bACK\b',
+    r'(?i)\bDISTINGUISH\b',
+]
+
+
+class TestGrokAskHeader(ScanCase):
+    """COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: `## Grok CoS ask` / `### Grok CoS ask` headings are asks (bus f493e27d), with R17.1 fixtures.
+
+    The fixtures are synthetic (cos-scan-fixtures-bus/grok-ask-header/README.md maps each PR to its case); one scan reads them all.
+    """
+
+    _rows = None
+
+    def rows(self):
+        if TestGrokAskHeader._rows is None:
+            code, out, err = self.scan(*self.explicit_args(GROK_FIXTURES))
+            lines = [ln for ln in out.splitlines() if ln and not ln.startswith('SCAN ')]
+            TestGrokAskHeader._rows = (code, lines, out + err)
+        return TestGrokAskHeader._rows
+
+    def rows_for(self, pr):
+        _, lines, _ = self.rows()
+        return [ln for ln in lines if re.match(rf'^\S+ pr={pr}(?!\d)', ln)]
+
+    def assert_one(self, pr, pattern):
+        got = self.rows_for(pr)
+        self.assertEqual(len(got), 1, f'PR {pr}: expected exactly one row, got {got}\n{self.rows()[2][-3000:]}')
+        self.assertRegex(got[0], pattern)
+
+    def test_k1_double_hash_header_alone_is_an_ask(self):
+        # (a) a bus record whose only ask is a `## Grok CoS ask` heading: green verdict, no ACK wording at all
+        self.assert_one(9101, r'^UNANSWERED pr=9101 .* verdict=merge-when-ci-green ask_src=header$')
+
+    def test_k2_triple_hash_header_is_an_ask(self):
+        # (b) the `###` form, under an earlier `## Review` section
+        self.assert_one(9102, r'^UNANSWERED pr=9102 .* ask_src=header$')
+
+    def test_k3_header_plus_ack_required_is_one_ask(self):
+        # (c) heading and ACK REQUIRED in one record (bus 9103, comment 9113): ONE row each, never two
+        self.assert_one(9103, r'^UNANSWERED pr=9103 ')
+        self.assert_one(9113, r'^UNANSWERED pr=9113 .* ask_src=comment$')
+
+    def test_k4_fenced_quoted_or_indented_header_is_not_an_ask(self):
+        # (d) the heading inside ``` and ~~~~ fences (a shorter ~~~ does not close a ~~~~ fence), a `>` quote and indented code
+        self.assert_one(9104, r'^NOASK pr=9104 verdict=merge-when-ci-green$')
+        # the same on the comment surface: an owner hub note that only quotes the heading
+        self.assert_one(9111, r'^NOASK pr=9111 verdict=merge-when-ci-green$')
+
+    def test_k4b_stamped_header_in_a_fence_never_redates_the_ask(self):
+        # (d) a heading `## Grok CoS ask (2026-12-19T10:00Z ...)` inside a fence is code, so it is no stamped ask section: the 16:00Z ACK answers
+        self.assert_one(9112, r'^ANSWERED pr=9112 by=911201 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k5_header_ask_answered_by_a_thread_ack(self):
+        # (e) a header-only ask with a later owner `ACK:` reply reads as answered
+        self.assert_one(9105, r'^ANSWERED pr=9105 by=910501 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k6_header_is_an_explicit_ask_on_a_merged_pr(self):
+        # on a CLOSED / MERGED PR only an explicit request counts; the heading is one
+        self.assert_one(9106, r'^UNANSWERED pr=9106 .* verdict=merged state=MERGED ask_src=header$')
+
+    def test_k7_owner_comment_with_header_only_is_an_ask(self):
+        # the surface Grok really uses: a PR comment headed `## Grok CoS ask`, with a green bus record
+        self.assert_one(9107, r'^UNANSWERED pr=9107 .* ask_utc=2026-12-18T16:00:00Z .* ask_src=comment$')
+
+    def test_k8_r17_review_closes_one_ask_and_raises_another(self):
+        # R17.1 closing: G8 answered at 16:10, the 16:30 review closes G8 and raises G9, so the PR is open again at 16:30
+        self.assert_one(9108, r'^UNANSWERED pr=9108 .* ask_utc=2026-12-18T16:30:00Z .* ask_src=comment$')
+
+    def test_k9_r17_legacy_ask_answered_without_an_id(self):
+        # R17.1 closing: an `ACK:` that names no item id still answers the (older) ask
+        self.assert_one(9109, r'^ANSWERED pr=9109 by=910902 2026-12-18T16:05:00Z author=layibabalola kind=ACK ask_src=comment$')
+
+    def test_k10_r17_reply_citing_only_the_first_ask_leaves_the_second_open(self):
+        # R17.1 closing: two asks, the reply (between them) cites only G11; the later G12 ask stays OPEN
+        self.assert_one(9110, r'^UNANSWERED pr=9110 .* ask_utc=2026-12-18T16:20:00Z .* ask_src=comment$')
+
+    def test_k11_rows_equal_the_expected_classifications(self):
+        # the R17.1 fixture's expected classifications, every row in order, and the scan exit: 10 (at least one UNANSWERED), the existing code
+        code, lines, raw = self.rows()
+        expected = (GROK_FIXTURES / 'expected.txt').read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines, expected, raw[-3000:])
+        self.assertEqual(code, 10, raw[-3000:])
+
+    def test_k12_has_ask_text_pattern_list_is_unchanged(self):
+        # detector only: the Grok rule sits outside HasAskText's pinned pattern list, so the merge gate's copy (W9) does not move
+        text = self.script.read_text(encoding='utf-8')
+        m = re.search(r'(?s)function HasAskText\b.*?\r?\n\}', text)
+        self.assertIsNotNone(m)
+        self.assertEqual(re.findall(r"'(\(\?i\)[^']+)'", m.group(0)), HAS_ASK_TEXT_PATTERNS)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -20,6 +20,7 @@
 #         A header block of `key: value` lines (schema, project, repo, pr, head, reviewed_utc, event, verdict), then markdown.
 # ASK   : verdict is not merge-when-ci-green, OR any text carries an ACK request: `ACK required` (bold or not), `ACK: <plan` /
 #         `starting with ACK:`, or any line holding both ACK and DISTINGUISH (case-insensitive, whole words).
+#         COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a `## Grok CoS ask` / `### Grok CoS ask` heading is an ask too (explicit; not inside a fenced code block, a quote or indented code).
 #         Known false-positive direction (deliberate): a line such as "no ACK required" counts as an ask; a spurious ACK is cheap, a missed ask is not.
 #         MERGE-GATE-TIP-LEGS-1 r2: on a CLOSED / MERGED PR the verdict alone is NOT an ask and the loose 'ACK and DISTINGUISH on one line' rule does not apply; only an explicit ACK
 #         request counts (HasAskText -ExplicitOnly), else the row is `NOASK pr=<N> verdict=<v> state=<CLOSED|MERGED>`. A header with no reviewed_utc takes the file's bus commit time
@@ -162,13 +163,37 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 # The ask test. Default = the three patterns below (deliberately wide: a spurious ACK is cheap, a missed ask is not).
 # -ExplicitOnly = the first two only (an explicit ACK request); used for CLOSED / MERGED PRs, where a line that merely mentions ACK and DISTINGUISH together is prose about the duty, not an ask.
 # merge-gate-tip-legs.ps1 carries a copy of this function (Test-MergeGateAskText); Test-MergeGateTipLegs.ps1 row W9 fails if the two drift apart.
-function HasAskText([string]$Text, [switch]$ExplicitOnly) {
+function HasAskText([string]$Text, [switch]$ExplicitOnly, [string]$OpenFence = '') {
+    $fence = $OpenFence   # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: the fenced code block (if any) the text starts inside; only the Grok header rule reads it
     foreach ($line in ($Text -split "\r?\n")) {
         if ($line -match '(?i)\bACK\s+(required|requested|request)\b') { return $true }
         if ($line -match '(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)' -or $line -match '(?i)starting\s+with\s+\W{0,4}ACK\b') { return $true }   # 'ACK: <plan or ETA>' and any other 'ACK: <placeholder>' (pr-409: 'Reply ACK: <owner-decision link ...>')
         if (-not $ExplicitOnly -and $line -match '(?i)\bACK\b' -and $line -match '(?i)\bDISTINGUISH\b') { return $true }
+        # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a `## Grok CoS ask` / `### Grok CoS ask` heading is an explicit ask (it counts under -ExplicitOnly too), unless it sits in a fenced code block.
+        # A quoted (`> ## ...`) or indented-code copy is no heading, so Test-GrokAskHeader never matches it. The three rules above are unchanged and still read every line, fenced or not.
+        $fence = Step-MarkdownFence $line $fence
+        if (-not $fence -and (Test-GrokAskHeader $line)) { return $true }
     }
     return $false
+}
+
+# COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 (Grok CoS bus f493e27d, cos-feedback/_bus/grok-cos-open-ask-gate-directive-t156u.md: "non-blocking scanner matcher updates (`## Grok CoS ask` /
+# `### Grok CoS ask`) with R17 fixtures"). Grok CoS posts its asks as PR comments whose first line is `## Grok CoS ask (...)`. A DETECTOR rule only: it feeds HasAskText, so a header-only
+# ask is one more UNANSWERED / ANSWERED row on the existing path (no new row kind, exit code, gh call or gate). Kept out of HasAskText's own body so the gate's pinned copy of HasAskText's
+# patterns (merge-gate-tip-legs.ps1 Test-MergeGateAskText, row W9) is unchanged. A heading is an ATX `##` or `###` with at most three leading spaces (four is indented code; `>` is a quote).
+$script:GrokAskHeaderRx = [regex]::new('^ {0,3}#{2,3}[ \t]+(?:\*\*|__)?Grok[ \t]+CoS[ \t]+asks?\b', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+function Test-GrokAskHeader([string]$Line) { return $script:GrokAskHeaderRx.IsMatch($Line) }
+# The fence a line leaves open: '' outside a fenced code block, else its opening run (``` or ~~~, three or more). A run closes on a line of the same character, at least as long, with nothing after it.
+function Step-MarkdownFence([string]$Line, [string]$Open) {
+    $m = [regex]::Match($Line, '^ {0,3}(`{3,}|~{3,})(.*)$')
+    if (-not $m.Success) { return $Open }
+    $run = $m.Groups[1].Value
+    if (-not $Open) {
+        if ($run[0] -eq '`' -and $m.Groups[2].Value.Contains('`')) { return $Open }   # a backtick info string holding a backtick is no fence (CommonMark)
+        return $run
+    }
+    if ($run[0] -eq $Open[0] -and $run.Length -ge $Open.Length -and $m.Groups[2].Value.Trim() -eq '') { return '' }
+    return $Open
 }
 
 # MERGE-GATE-TIP-LEGS-1 r2: when a bus file has no reviewed_utc, its bus commit time stands in as the ask time. $null = unknown (the row stays UNKNOWN).
@@ -207,6 +232,9 @@ function Get-FeedbackLatestCommitTime($Entry) {
 function Get-StampedAskTimes([string]$Body, [bool]$ExplicitOnly) {
     $times = [Collections.Generic.List[object]]::new()
     $lines = $Body -split "\r?\n"
+    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: the fence each line starts inside, so a section that begins inside a fenced code block reads a `## Grok CoS ask` heading there as code, not as an ask.
+    $fenceAt = [string[]]::new($lines.Count); $fz = ''
+    for ($k = 0; $k -lt $lines.Count; $k++) { $fenceAt[$k] = $fz; $fz = Step-MarkdownFence $lines[$k] $fz }
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $hm = [regex]::Match($lines[$i], '^(#{1,6})\s+(.*)$')
         if (-not $hm.Success) { continue }
@@ -221,7 +249,7 @@ function Get-StampedAskTimes([string]$Body, [bool]$ExplicitOnly) {
             if ($nm.Success -and $nm.Groups[1].Value.Length -le $level) { break }
             $j++
         }
-        if (HasAskText (($lines[$i..($j - 1)]) -join "`n") -ExplicitOnly:$ExplicitOnly) { $times.Add($when) }
+        if (HasAskText (($lines[$i..($j - 1)]) -join "`n") -ExplicitOnly:$ExplicitOnly -OpenFence $fenceAt[$i]) { $times.Add($when) }
     }
     return , $times
 }
