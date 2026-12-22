@@ -2087,6 +2087,12 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     assert run_git(clone, "cat-file", "-e", f"{tip}:{mod.CARD_VALIDATOR_REL}") is not None, (
         f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} holds no {mod.CARD_VALIDATOR_REL}; the drain refuses every card there "
         f"(CARD_VALIDATOR_ABSENT), so no card can be judged")
+    # every verdict on a block is the vendored validator's, and the drain runs the tip's own: they are one answer only while the
+    # two files are the same, and a tip whose rules moved could hide a duplicate behind the old ones (adversary 52f1ffb5 A1)
+    tip_validator = run_git(clone, "show", f"{tip}:{mod.CARD_VALIDATOR_REL}")
+    assert tip_validator is not None and _lf_bytes(tip_validator) == VALIDATE_CARDS_MJS.read_bytes().replace(b"\r\n", b"\n"), (
+        f"FACTORY_BUS_CLONE={clone!r}: {mod.CARD_VALIDATOR_REL} at the tip {tip[:12]} is not the vendored {VALIDATE_CARDS_MJS.name}; "
+        f"refresh {VALIDATE_CARDS_MJS.parent.name}/ from the bus, so blocks are judged as the drain judges them")
     # the drain appends only to a regular file (mode 100644 blob), so the tip's entry must be one: an executable blob, a symlink or
     # a directory is refused, never read as text (adversary dace482c A8)
     entry = run_git(clone, "ls-tree", tip, "--", meta["path"])
@@ -2235,7 +2241,8 @@ def _bus_validator_against_tip(tip_text: str, project: str, blocks: list[str],
     a guessed roster loses blocks the drain appends (adversary 68123c08 A1). Against the tip alone the verdict is sure: rows
     added before a block only add errors to it, so a block refused here is refused by the drain whatever it kept. An `applies`
     entry the roster lacks is left out of both answers (unknown). A tip the validator refuses gets every card refused
-    CARD_INVALID_UNATTRIBUTED (68123c08 A2). With no node nothing is refused (fail closed). Pinned against the drain's own
+    CARD_INVALID_UNATTRIBUTED (68123c08 A2), but only once the file with every block appended is refused too: the drain
+    validates that file first, and appending can complete a tip that ends in a lone CR (52f1ffb5 A4). With no node nothing is refused (fail closed). Pinned against the drain's own
     composition by test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append."""
     import tempfile
     node = shutil.which("node")
@@ -2245,11 +2252,13 @@ def _bus_validator_against_tip(tip_text: str, project: str, blocks: list[str],
               "const [tip, project, blocks] = JSON.parse(readFileSync(0, 'utf8'));\n"
               "const errorsOf = (text) => parseCardsFile(text, project, [project]).errors.filter((e) => !e.reason.startsWith('applies names '));\n"
               "const dup = (e) => e.reason.startsWith('duplicate card id');\n"
-              "const sep = tip === '' || tip.endsWith('\\n\\n') ? '' : tip.endsWith('\\n') ? '\\n' : '\\n\\n';\n"
-              "const start = (tip + sep).split('\\n').length;\n"
+              "const spaced = (text) => text + (text === '' || text.endsWith('\\n\\n') ? '' : text.endsWith('\\n') ? '\\n' : '\\n\\n');\n"
+              "const start = spaced(tip).split('\\n').length;\n"
               "const firstAt = (e) => Number(/\\(first at line (\\d+)\\)$/.exec(e.reason)[1]);\n"
-              "process.stdout.write(JSON.stringify([errorsOf(tip).length > 0, blocks.map((block) => {\n"
-              "  const own = errorsOf(tip + sep + block).filter((e) => e.line >= start);\n"
+              "const refused = (text) => errorsOf(text).length > 0;\n"
+              "const tipRefused = refused(tip) && refused(blocks.reduce((text, block) => spaced(text) + block, tip));\n"
+              "process.stdout.write(JSON.stringify([tipRefused, blocks.map((block) => {\n"
+              "  const own = errorsOf(spaced(tip) + block).filter((e) => e.line >= start);\n"
               "  return [own.some((e) => !dup(e)), own.some((e) => dup(e) && firstAt(e) < start)];\n"
               "})]));\n")
     env = {k: v for k, v in os.environ.items() if k.upper() not in stripped}
@@ -2611,8 +2620,12 @@ class _FakeBus:
             return None   # no symbolic origin/master: the fake's refs are plain refs
         if args[0] == "ls-tree":   # the tip's entry for the cards file (tip_entry: mode and type)
             return f"{getattr(self, 'tip_entry', '100644 blob')} {'0' * 40}\t{args[-1]}\n" if self.tip_text is not None else None
-        if args[:2] == ("cat-file", "-e"):   # the drain's own existence read; the tip holds the card validator unless told not to
-            return "" if getattr(self, "tip_validator", True) and args[2] == f"{self.tip}:tools/validate-cards.mjs" else None
+        # the tip holds the vendored card validator unless a test sets tip_validator: None for no validator, or another text
+        validator = {f"{self.tip}:tools/validate-cards.mjs": getattr(self, "tip_validator", VALIDATE_CARDS_MJS.read_text(encoding="utf-8"))}
+        if args[:2] == ("cat-file", "-e"):   # the drain's own existence read
+            return "" if validator.get(args[2]) is not None else None
+        if args[0] == "show" and args[1] in validator:
+            return validator[args[1]]
         if "--git-path" in args:
             return None   # a fake has no files backend to look in
         if args[0] == "for-each-ref":
@@ -4339,10 +4352,41 @@ def test_r8_a4_a_tip_without_the_card_validator_judges_no_card():
     fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
     bus.tip_text = bus.pinned
     assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
-    bus.tip_validator = False
+    bus.tip_validator = None
     refusal = _refusal_of(lambda: _bus_cards_on_record(mod, fake_meta, "clone", bus))
     assert type(refusal) is AssertionError
     assert "CARD_VALIDATOR_ABSENT" in str(refusal) and mod.CARD_VALIDATOR_REL in str(refusal)
+
+
+def test_r8b_a1_a_tip_whose_card_validator_is_not_the_vendored_one_judges_no_card():
+    """52f1ffb5 A1: the tip's validate-cards.mjs has MAX_CARD_LINES = 16. An edited, already-published card of 16 lines is
+    refused by the vendored validator on its own rows, so the guard would drop it, while the drain (which runs the tip's own
+    validator) refuses it for its duplicate id alone. The vendored verdict is only the drain's when the two files are the same,
+    so the clone reader refuses a tip whose validator differs. Control: a tip holding the vendored file reads."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+    vendored = VALIDATE_CARDS_MJS.read_text(encoding="utf-8")
+    bus.tip_validator = vendored.replace("MAX_CARD_LINES = 15", "MAX_CARD_LINES = 16")
+    assert bus.tip_validator != vendored
+    refusal = _refusal_of(lambda: _bus_cards_on_record(mod, fake_meta, "clone", bus))
+    assert type(refusal) is AssertionError
+    assert "is not the vendored" in str(refusal) and mod.CARD_VALIDATOR_REL in str(refusal)
+    bus.tip_validator = vendored
+    assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
+
+
+def test_r8b_a4_a_tip_that_is_valid_once_a_block_is_appended_judges_its_cards(tmp_path):
+    """52f1ffb5 A4: the tip ends `no-card: T101 Existing.` CR, with no LF. Read alone that row is malformed, but the drain
+    validates the composed file first: its separator completes the CRLF, the whole file passes and the card is appended. So
+    the guard answers for a new id instead of raising. Control: with an id the tip holds the composed file fails too, and the
+    drain falls back to the tip alone (CARD_INVALID_UNATTRIBUTED), so the guard raises."""
+    project, cfg, mod = _r4_project(tmp_path, "r8ba4")
+    commit(project, {f"{cfg['outbox_dir']}/20261216-sol-new.md": _r7_item(mod, f"## {mod.PROJECT}/sol-new\nrule: New.\n")}, "new\n")
+    cr_row = "\nno-card: T101 Existing.\r"
+    refusal = _refusal_of(lambda: _r8_clone_codes(mod, project, _r8_tip(mod, "sol-new", rows=cr_row)))
+    assert refusal is None if shutil.which("node") is None else "the bus validator already refuses the tip" in str(refusal)
+    assert _r8_clone_codes(mod, project, _r8_tip(mod, "sol-other", rows=cr_row)) == []
 
 
 def test_r8_a8_a_block_refused_for_an_id_it_names_seeds_no_outbox_duplicate(tmp_path):
