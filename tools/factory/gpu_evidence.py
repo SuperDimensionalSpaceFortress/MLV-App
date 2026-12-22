@@ -2,7 +2,7 @@
 import argparse
 import contextlib
 import ctypes
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -302,11 +302,31 @@ def vectors_digest(vectors):
     return h.hexdigest()
 
 
+_UTC_TS_RE = re.compile(
+    r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,7}))?(Z|[+-]\d{2}:\d{2})?$'
+)
+
+
 def _parse_utc(value):
     require(isinstance(value, str) and bool(value), 'missing timestamp')
-    dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    require(dt.tzinfo is not None and dt.utcoffset() is not None, 'naive timestamp')
-    return dt
+    m = _UTC_TS_RE.fullmatch(value)
+    require(m is not None, 'invalid timestamp format')
+    tz_str = m.group(8)
+    require(tz_str is not None, 'naive timestamp')
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7) or ''
+    if tz_str == 'Z':
+        offset_s = 0
+    else:
+        sign = 1 if tz_str[0] == '+' else -1
+        tz_h, tz_m = int(tz_str[1:3]), int(tz_str[4:6])
+        require(tz_h <= 23 and tz_m <= 59, 'invalid timestamp offset')
+        offset_s = sign * (tz_h * 3600 + tz_m * 60)
+    dt = datetime(year, month, day, hour, minute, second, tzinfo=timezone.utc)
+    delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    total_seconds = (delta.days * 86400) + delta.seconds - offset_s
+    frac_ticks = int(frac.ljust(7, '0')) if frac else 0
+    return total_seconds * 10_000_000 + frac_ticks
 
 
 def _check_png(raw_png, expected_w, expected_h):

@@ -3353,3 +3353,35 @@ Write-Output 'R82_PWSH_OK'
                 f.truncate(129 * 1024 * 1024)
             with self.assertRaisesRegex(ValueError, 'oversized dng'):
                 gpu_export_check.read_tags_and_digest(dng)
+
+    def test_r158_sol_r157_timestamp_100ns_precision_and_strict_format(self):
+        # sol r157 #2: preserve 7th fractional digit (.NET round-trip 100 ns ticks) and reject ISO week-date stamps.
+        self.assertLess(
+            gate._parse_utc('2026-12-22T13:00:00.0000001Z'),
+            gate._parse_utc('2026-12-22T13:00:00.0000009Z'),
+        )
+        with self.assertRaisesRegex(ValueError, 'invalid timestamp format'):
+            gate._parse_utc('2026-W42-1T195900Z')
+        with self.assertRaisesRegex(ValueError, 'naive timestamp'):
+            gate._parse_utc('2026-12-22T13:00:00.0000001')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = gate.plan_for(SHA, ['tools/gpu/backend/dll_test.cpp'], 'ultra-magnus')
+            attempt_dir = root / SHA / 'ultra-magnus/1'
+            attempt_dir.mkdir(parents=True)
+            gate.publish(attempt_dir / 'request.json', plan)
+            gate.publish(attempt_dir / 'result.json', dict(
+                plan, status='busy', running=False,
+                startedAtUtc='2026-12-22T13:00:00.0000009Z'))
+            # 800 ns older baseline -> stale venue baseline timestamp (must reconcile, not retry)
+            gate.publish(attempt_dir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA, venue='ultra-magnus',
+                runDir=str(attempt_dir), reason='AGENT_BUSY', exitCode=20,
+                startedUtc='2026-12-22T13:00:00.0000001Z'))
+            self.assertEqual(gate.assess(plan, attempt_dir), ('reconcile', 'stale venue baseline timestamp'))
+            # ISO week-date stamp -> invalid venue baseline timestamp
+            gate.publish(attempt_dir / 'venue-baseline.json', dict(
+                schema='mlv-app/venue-baseline-result/v1', sourceCommit=SHA, venue='ultra-magnus',
+                runDir=str(attempt_dir), reason='AGENT_BUSY', exitCode=20,
+                startedUtc='2026-W42-1T195900Z'))
+            self.assertEqual(gate.assess(plan, attempt_dir), ('reconcile', 'invalid venue baseline timestamp'))

@@ -580,7 +580,18 @@ public static class MLVBuildReleaseFinalPath {
                         $runspaceFinished = $ar.IsCompleted
                         break
                     }
+                    # PR 1098 r158 (sol r157 #1): avoid rounding sub-ms tails down to an early exit-11
+                    # timeout, and re-check pre-deadline publication after Cancel() before giving up.
+                    if ([System.Diagnostics.Stopwatch]::GetTimestamp() -lt $deadlineTicks) {
+                        [System.Threading.Thread]::SpinWait(64)
+                        continue
+                    }
                     $cts.Cancel()
+                    if ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks) {
+                        $compileCompleted = $true
+                        $runspaceFinished = $ar.IsCompleted
+                        break
+                    }
                     return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
                 }
                 $waitIdx = [System.Threading.WaitHandle]::WaitAny($waitHandles, [Math]::Min(200, $remMs))

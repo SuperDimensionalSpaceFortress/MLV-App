@@ -1256,3 +1256,58 @@ $manifest = @{ deploy = $deploy }
             self.assertGreaterEqual(int(m_mid.group(1)), 100, f"MID acquired without waiting on contention: {proc2.stdout}")
             self.assertLessEqual(int(m_mid.group(1)), 2000, proc2.stdout)
             self.assertIn("AFTER HELD=True", proc2.stdout, proc2.stdout + proc2.stderr)
+
+    def test_r158_sol_r157_sub_ms_tail_and_post_cancel_published_error(self):
+        """sol r157 #1: sub-ms tail spins until deadline and re-checks pre-deadline publication after Cancel()."""
+        text = (ROOT / "tools" / "build-release.ps1").read_text(encoding="utf-8")
+        self.assertIn(
+            "if ([System.Diagnostics.Stopwatch]::GetTimestamp() -lt $deadlineTicks) {\n"
+            "                        [System.Threading.Thread]::SpinWait(64)\n"
+            "                        continue\n"
+            "                    }",
+            text,
+        )
+        self.assertIn(
+            "$cts.Cancel()\n"
+            "                    if ($compileResult.done -and $compileResult.publishedTicks -gt 0L -and $compileResult.publishedTicks -lt $deadlineTicks) {",
+            text,
+        )
+        # Behavioral check: force $remMs = 0 with a pre-deadline error published right as $cts.Cancel() executes;
+        # Enter-BuildPackageLock must throw the real compile error instead of returning held=False (exit 11).
+        start = text.index("function Enter-BuildPackageLock")
+        end = text.index("\nfunction Exit-BuildPackageLock", start)
+        fn = text[start:end]
+        fn = fn.replace("$budgetMs = 600000", "$budgetMs = 200", 1)
+        fn = fn.replace(
+            "$ResultSlot.value = $res",
+            "Start-Sleep -Milliseconds 600; $ResultSlot.value = $res",
+            1,
+        )
+        needle = "$cts.Cancel()\n                    if ($compileResult.done"
+        self.assertIn(needle, fn)
+        fn = fn.replace(
+            needle,
+            "$cts.Cancel(); "
+            "$compileResult.value = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = 7; err = 'boom-sub-ms'; asmBytes = $null }; "
+            "$compileResult.publishedTicks = $deadlineTicks - 10L; "
+            "$compileResult.done = $true\n                    if ($compileResult.done",
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "out" / "pkg"
+            ps = Path(tmp) / "subms_probe.ps1"
+            ps.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + fn + "\n"
+                + "try { $r = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; \"RETURNED HELD=$($r.held)\" }\n"
+                + "catch { \"THREW=$($_.Exception.Message)\" }\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(ps)],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, LOCK_DEST=str(dest)),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("boom-sub-ms", proc.stdout, proc.stdout + proc.stderr)
+            self.assertNotIn("RETURNED HELD=False", proc.stdout, proc.stdout + proc.stderr)
