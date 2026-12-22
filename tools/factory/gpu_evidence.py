@@ -583,6 +583,7 @@ def build_identity(plan, folder, archive):
 
 def bind(folder, exe, dll, archive, harness=None, oracle=None, vectors=None):
     plan = _load_json_strict(_read_safe_text(folder, folder / 'request.json'))
+    require(_valid_preview_hold(plan), 'invalid preview hold')
     binding = build_identity(plan, folder, archive.lower())
     require(digest(exe) == binding['exe'] and digest(dll) == binding['dll'], 'staged binary mismatch')
     require(digest(dll.with_name('igpu_amaze_debayer_cuda.dll')) == binding['debayer'], 'staged debayer mismatch')
@@ -648,6 +649,7 @@ def capture_mesh(folder, dll, harness, oracle, vectors):
     folder, dll, harness, oracle, vectors = (p.resolve(strict=True)
                                              for p in (folder, dll, harness, oracle, vectors))
     plan = _load_json_strict(_read_safe_text(folder, folder / 'request.json'))
+    require(_valid_preview_hold(plan), 'invalid preview hold')
     require(platform.node().lower() == plan['host'] in HOSTS, 'wrong mesh host')
     binding = _load_json_strict(_read_safe_text(folder, folder / 'binding.json'))
     identity = build_identity(plan, folder, binding['archive'])
@@ -788,6 +790,7 @@ def _check_staged_manifest(folder, plan, result, summary):
 
 def assess(plan, folder, read_only=False):
     """Markers commit completed writes. Absence is not permission to replay a job."""
+    require(_valid_preview_hold(plan), 'invalid preview hold')
     _reject_reparse_point(folder, folder)
     terminal = folder / 'result.json'
     baseline = folder / 'venue-baseline.json'
@@ -965,15 +968,16 @@ def assess(plan, folder, read_only=False):
             timings = verify_export(_read_safe_text(folder, folder / 'long.log'), pins)
             if not read_only:
                 publish(folder / 'timings.json', timings)
-    if 'preview_hold' in plan:
-        require(plan['preview_hold'] == PREVIEW_REFERENCE_ABSENT and 'preview' in plan['cases']
-                and not plan.get('reference_sha256'), 'invalid preview hold')
     if 'preview' in plan['cases']:
         ref = folder / 'preview-reference.json'
         if not plan.get('reference_sha256'):
-            # The scan found no approved reference, so this request can never verify preview. Its other
-            # cases were checked above; hold the preview case instead of opening a REPAIR per revision.
-            if plan.get('preview_hold') == PREVIEW_REFERENCE_ABSENT:
+            # The scan proved no approved reference existed, so this request can never verify preview.
+            # Its other cases were checked above. Hold the preview case instead of opening a REPAIR per
+            # revision, but only while the approved path is still absent or a regular file (approved
+            # later). Anything else there now keeps the REPAIR route.
+            state_root = folder.parents[2] if len(folder.parents) >= 3 else None
+            if plan.get('preview_hold') == PREVIEW_REFERENCE_ABSENT and state_root is not None and _reference_presence(
+                    state_root, state_root / 'approved' / plan['host'] / 'preview-reference.json') in ('absent', 'file'):
                 return 'held', PREVIEW_REFERENCE_ABSENT
             return 'repair', 'missing approved preview reference after checking ' + ','.join(
                 case for case in plan['cases'] if case != 'preview')
@@ -1243,26 +1247,49 @@ def publish(path, value, root=None):
             os.replace(tmp, path)
 
 
-def _preview_reference_absent(state, ref):
-    """True only when ref provably does not exist: each component that exists is a real directory.
+def _real_dir(st):
+    return (stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+            and not getattr(st, 'st_file_attributes', 0) & 0x400)
 
-    Anything else (a file, even a malformed one, a directory or other non-file at ref, a parent that
-    is not a directory, a reparse point, or an error) is not absent and keeps the existing route."""
+
+def _reference_presence(state, ref):
+    """Classify an approved reference path as 'absent', 'file' or 'other'.
+
+    'absent' needs proof that nothing exists there. The first missing component must be a plain
+    missing entry (on Windows ERROR_FILE_NOT_FOUND, never ERROR_PATH_NOT_FOUND). Every component
+    above it must still be a real directory when checked again after the miss. 'file' is a
+    regular file with no reparse point on the way. Anything else is 'other': a directory or
+    non-file at ref, a parent that is not a directory, a reparse point, or an error."""
     try:
         reject_reparse_ancestors(state, label='state')
-        current = state
+        chain = [state]
         for part in ref.relative_to(state).parts:
-            current = current / part
+            chain.append(chain[-1] / part)
+        for index, current in enumerate(chain):
             try:
                 st = os.lstat(current)
-            except FileNotFoundError:
-                return True
-            if (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 0x400
-                    or not stat.S_ISDIR(st.st_mode)):
-                return False
+            except FileNotFoundError as error:
+                if getattr(error, 'winerror', None) not in (None, 2):
+                    return 'other'
+                if not all(_real_dir(os.lstat(above)) for above in chain[:index]):
+                    return 'other'
+                return 'absent'
+            if current == ref:
+                return ('file' if stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+                        and not getattr(st, 'st_file_attributes', 0) & 0x400 else 'other')
+            if not _real_dir(st):
+                return 'other'
     except (OSError, ValueError):
-        return False
-    return False
+        return 'other'
+    return 'other'
+
+
+def _valid_preview_hold(plan):
+    """A request carries no hold, or exactly the one the scanner writes: typed, preview planned, no pin."""
+    return 'preview_hold' not in plan or (
+        type(plan['preview_hold']) is str and plan['preview_hold'] == PREVIEW_REFERENCE_ABSENT
+        and isinstance(plan.get('cases'), list) and 'preview' in plan['cases']
+        and 'reference_sha256' not in plan)
 
 
 def scan(state, repo, before, head):
@@ -1311,7 +1338,7 @@ def scan(state, repo, before, head):
                     else:
                         _write_xb_pinned(copy, ref_bytes, root=state)
                     plan['reference_sha256'] = hashlib.sha256(ref_bytes).hexdigest()
-                elif 'preview' in plan['cases'] and _preview_reference_absent(state, ref):
+                elif 'preview' in plan['cases'] and _reference_presence(state, ref) == 'absent':
                     plan['preview_hold'] = PREVIEW_REFERENCE_ABSENT
                 publish(path, plan, root=state)
     return affected(paths)
@@ -1338,7 +1365,7 @@ def check_bench_admission(request, expected_hash, card, state=None):
     require(request.name == 'request.json' and re.fullmatch('[0-9a-f]{40}', sha)
             and host in HOSTS and type(attempt) is int and attempt in (1, 2, 3)
             and _valid_cases(plan.get('cases'))
-            and folder == state_root / sha / host / str(attempt)
+            and folder == state_root / sha / host / str(attempt) and _valid_preview_hold(plan)
             and card == f'GPU-BENCH-{sha[:12].upper()}-{host.upper()}-{attempt}', 'wrong bench request')
     for ordinal in range(1, attempt + 1):
         current = folder.parent / str(ordinal)
@@ -1399,18 +1426,19 @@ def work(state):
             plan = _load_json_strict(_read_safe_text(state, path))
             sha, host, attempt = plan['source'], plan['host'], plan['attempt']
             require(re.fullmatch('[0-9a-f]{40}', sha) and host in HOSTS and _is_strict_int(attempt) and attempt in (1, 2, 3)
-                    and folder == state / sha / host / str(attempt) and _valid_cases(plan.get('cases')), 'bad queue record')
+                    and folder == state / sha / host / str(attempt) and _valid_cases(plan.get('cases'))
+                    and _valid_preview_hold(plan), 'bad queue record')
             # A queued retry can outlive the evidence that justified it. Reassess
             # all earlier attempts on this scan before handing out any new lease.
             if attempt > 1 and folder not in eligible_retries:
                 publish(folder / 'assessment.json', dict(status='held', reason='predecessor no longer retryable'), root=state)
                 continue
             status, reason = decision(plan, folder)
-            publish(folder / 'assessment.json', dict(status=status, reason=reason), root=state)
-            if status == 'verified':
-                continue
             if status == 'held':
+                # Count the hold before its assessment write, so a failed write can only over-list.
                 held.setdefault(host, set()).add(sha)
+            publish(folder / 'assessment.json', dict(status=status, reason=reason), root=state)
+            if status in ('verified', 'held'):
                 continue
             if status == 'retry':
                 try:
@@ -1436,14 +1464,17 @@ def work(state):
                 pass
             continue
     # One standing row per host names every revision whose preview case is held, instead of a card each.
+    # A row that cannot be written fails the tick, so the scanner keeps its cursor and tries again.
     for host in HOSTS:
         row = state / 'held' / host / 'preview-reference-absent.json'
-        try:
-            if held.get(host) or row.exists() or row.is_symlink():
-                publish(row, dict(status='held', reason=PREVIEW_REFERENCE_ABSENT, host=host,
-                                  sources=sorted(held.get(host, ()))), root=state)
-        except (OSError, ValueError):
-            pass
+        if held.get(host) or row.exists() or row.is_symlink():
+            value = dict(status='held', reason=PREVIEW_REFERENCE_ABSENT, host=host, sources=sorted(held.get(host, ())))
+            try:
+                current = _load_json_strict(_read_safe_text(state, row))
+            except (OSError, ValueError):
+                current = None
+            if current != value:
+                publish(row, value, root=state)
     return cards
 
 

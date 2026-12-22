@@ -466,22 +466,27 @@ function Get-Process {
                 (root / name).write_bytes(original)
             # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (a): a request planned while no approved reference
             # existed holds only the preview case, typed, and only after its mesh and oracle evidence checks out.
+            # This fixture is not laid out as scanner state, so the approved path's presence is fixed here;
+            # the state-layout rows below exercise the real lookup.
             held_plan = dict(plan, cases=['mesh', 'preview'], preview_hold='PREVIEW_REFERENCE_ABSENT')
-            for status in ('partial', 'measured'):
-                gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status=status))
-                self.assertEqual(gate.decision(held_plan, root), ('held', 'PREVIEW_REFERENCE_ABSENT'))
-            for name in ('mesh.log', 'oracles.log'):
-                original = (root / name).read_bytes()
-                (root / name).write_bytes(original + b' ')
-                self.assertEqual(gate.decision(held_plan, root)[0], 'repair', name)
-                (root / name).write_bytes(original)
-            gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status='failed'))
-            self.assertEqual(gate.decision(held_plan, root)[0], 'repair')
-            for bad in (dict(held_plan, preview_hold='PREVIEW_REFERENCE_MISSING'), dict(held_plan, preview_hold=True),
-                        dict(held_plan, reference_sha256=HEX), dict(held_plan, cases=['mesh'])):
-                with self.subTest(bad=bad):
-                    gate.publish(root / 'result.json', dict(run, cases=bad['cases'], status='measured'))
-                    self.assertEqual(gate.decision(bad, root)[0], 'repair')
+            with mock.patch.object(gate, '_reference_presence', return_value='absent'):
+                for status in ('partial', 'measured'):
+                    gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status=status))
+                    self.assertEqual(gate.decision(held_plan, root), ('held', 'PREVIEW_REFERENCE_ABSENT'))
+                for name in ('mesh.log', 'oracles.log'):
+                    original = (root / name).read_bytes()
+                    (root / name).write_bytes(original + b' ')
+                    self.assertEqual(gate.decision(held_plan, root)[0], 'repair', name)
+                    (root / name).write_bytes(original)
+                gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status='failed'))
+                self.assertEqual(gate.decision(held_plan, root)[0], 'repair')
+                for bad in (dict(held_plan, preview_hold='PREVIEW_REFERENCE_MISSING'), dict(held_plan, preview_hold=True),
+                            dict(held_plan, preview_hold=None), dict(held_plan, reference_sha256=HEX),
+                            dict(held_plan, reference_sha256=[]), dict(held_plan, reference_sha256=None),
+                            dict(held_plan, cases=['mesh'])):
+                    with self.subTest(bad=bad):
+                        gate.publish(root / 'result.json', dict(run, cases=bad['cases'], status='measured'))
+                        self.assertEqual(gate.decision(bad, root)[0], 'repair')
             export_plan = dict(plan, cases=['export'])
             gate.publish(root / 'result.json', dict(run, cases=['export']))
             names = ['amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')]
@@ -672,6 +677,152 @@ function Get-Process {
                         self.assertIn('missing approved preview reference', reason)
                     self.assertEqual(roles['bachelor'], 'REPAIR')
                     self.assertFalse((state / 'held' / 'bachelor').exists())
+
+    def _held_request(self, state, head, host='bachelor', **extra):
+        plan = dict(gate.plan_for(head, [self.PREVIEW_ONLY], host), preview_hold='PREVIEW_REFERENCE_ABSENT', **extra)
+        folder = state / head / host / '1'
+        gate.publish(folder / 'request.json', plan)
+        return folder, plan
+
+    def test_r1_adversary_a1_hold_needs_the_approved_path_still_absent_or_a_file(self):
+        """adversary ee0a6186 A1 (RED on ee0a6186): a hold marker alone suppressed REPAIR while the approved
+        path was a directory throughout, and reference_sha256=[] passed as 'no pin'. The assessment now
+        re-reads the approved path: absent or a regular file (approved later) holds; anything else repairs."""
+        with tempfile.TemporaryDirectory() as d:
+            for shape in ('directory', 'parent-is-file', 'empty-pin', 'absent', 'approved-later'):
+                with self.subTest(shape=shape):
+                    state = Path(d) / shape
+                    ref = state / 'approved' / 'bachelor' / 'preview-reference.json'
+                    extra = dict(reference_sha256=[]) if shape == 'empty-pin' else {}
+                    folder, plan = self._held_request(state, 'a' * 40, **extra)
+                    self._partial_preview_evidence(folder, plan)
+                    if shape == 'directory':
+                        ref.mkdir(parents=True)
+                    elif shape == 'parent-is-file':
+                        ref.parent.parent.mkdir(parents=True)
+                        ref.parent.write_bytes(b'not a directory')
+                    elif shape == 'approved-later':
+                        gate.publish(ref, {'fixture': 'approved after planning'})
+                    with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
+                        status, reason = gate.decision(plan, folder)
+                        roles = [j['role'] for j in gate.work(state)]
+                    if shape in ('absent', 'approved-later'):
+                        self.assertEqual((status, reason), ('held', 'PREVIEW_REFERENCE_ABSENT'))
+                        self.assertEqual(roles, [])
+                        self.assertEqual(json.loads((state / 'held/bachelor/preview-reference-absent.json').read_text())
+                                         ['sources'], ['a' * 40])
+                    else:
+                        self.assertEqual(status, 'repair')
+                        # An invalid request is a bad queue record: reconcile, as for any other malformed request.
+                        self.assertEqual(roles, [] if shape == 'empty-pin' else ['REPAIR'])
+                        self.assertEqual(json.loads((folder / 'assessment.json').read_text())['status'],
+                                         'reconcile' if shape == 'empty-pin' else 'repair')
+                        self.assertFalse((state / 'held').exists())
+
+    def test_r1_adversary_a2_invalid_hold_is_refused_before_bench_admission_or_retry(self):
+        """adversary ee0a6186 A2 (RED on ee0a6186): preview_hold=null was offered and admitted as a BENCH and a
+        busy result retried; validation only ran once a partial receipt reached the preview check."""
+        with tempfile.TemporaryDirectory() as d:
+            sha = 'a' * 40
+            for bad in (None, True, 'PREVIEW_REFERENCE_MISSING'):
+                with self.subTest(bad=bad):
+                    state = Path(d) / ('state-%s' % bad)
+                    folder, plan = self._held_request(state, sha)
+                    plan['preview_hold'] = bad
+                    gate.publish(folder / 'request.json', plan)
+                    request = folder / 'request.json'
+                    with self.assertRaises(ValueError):
+                        gate.check_bench_admission(request, gate.digest(request),
+                                                   'GPU-BENCH-%s-BACHELOR-1' % sha[:12].upper(), state=state)
+                    self.assertEqual(gate.work(state), [])
+                    self.assertEqual(json.loads((folder / 'assessment.json').read_text())['status'], 'reconcile')
+                    gate.publish(folder / 'result.json', dict(plan, status='busy', running=False))
+                    self.assertEqual(gate.decision(plan, folder)[0], 'repair')
+                    gate.work(state)
+                    self.assertFalse((folder.parent / '2').exists())
+            for bad in (dict(reference_sha256=None), dict(reference_sha256=HEX)):
+                with self.subTest(bad=bad):
+                    state = Path(d) / ('pin-%s' % bad['reference_sha256'])
+                    folder, plan = self._held_request(state, sha, **bad)
+                    self.assertEqual(gate.work(state), [])
+                    self.assertEqual(gate.decision(plan, folder)[0], 'repair')
+
+    def test_r1_adversary_a3_standing_row_never_under_lists_and_a_failed_write_fails_the_tick(self):
+        """adversary ee0a6186 A3 (RED on ee0a6186): a standing-row write error was swallowed (the tick reported
+        success with a row missing a held revision), and a failed assessment write dropped its revision."""
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / 'state'
+            first, second = 'a' * 40, 'b' * 40
+            for head in (first, second):
+                folder, plan = self._held_request(state, head)
+                self._partial_preview_evidence(folder, plan)
+            row = state / 'held/bachelor/preview-reference-absent.json'
+            real = gate.publish
+
+            def refuse(name):
+                def publish(path, value, root=None):
+                    if path == name:
+                        raise PermissionError(13, 'sharing violation', str(path))
+                    return real(path, value, root=root)
+                return publish
+            with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
+                with mock.patch.object(gate, 'publish', side_effect=refuse(row)):
+                    with self.assertRaises(PermissionError):
+                        gate.work(state)
+                self.assertFalse(row.exists())
+                with mock.patch.object(gate, 'publish', side_effect=refuse(state / second / 'bachelor/1/assessment.json')):
+                    self.assertEqual(gate.work(state), [])
+                self.assertEqual(json.loads(row.read_text())['sources'], [first, second])
+                before = row.stat().st_mtime_ns
+                self.assertEqual(gate.work(state), [])
+                self.assertEqual(row.stat().st_mtime_ns, before)
+                self.assertEqual(json.loads(row.read_text())['sources'], [first, second])
+
+    def test_r1_adversary_a4_a_parent_that_stops_being_a_directory_is_never_absent(self):
+        """adversary ee0a6186 A4 (RED on ee0a6186): on Windows a lookup beneath a regular file raises
+        FileNotFoundError with winerror 3 (ERROR_PATH_NOT_FOUND), which the helper read as proven absence.
+        A plain miss is also re-checked: a parent replaced by a file after its own lookup is not absence."""
+        class PathNotFound(FileNotFoundError):
+            winerror = 3
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            heads = self._revisions(root, 1)
+            for shape in ('winerror-3', 'parent-swapped'):
+                with self.subTest(shape=shape):
+                    state = root / ('state-' + shape)
+                    ref = state / 'approved' / 'bachelor' / 'preview-reference.json'
+                    ref.parent.mkdir(parents=True)
+                    real = os.lstat
+
+                    def in_helper():
+                        frame = sys._getframe(1)
+                        while frame is not None:
+                            if frame.f_code.co_name in ('_reference_presence', '_preview_reference_absent'):
+                                return True
+                            frame = frame.f_back
+                        return False
+
+                    def lstat(path, *args, **kwargs):
+                        # Only the absence helper's own lookup of the reference meets the race.
+                        if Path(path) == ref and in_helper():
+                            if shape == 'winerror-3':
+                                raise PathNotFound(2, 'The system cannot find the path specified', str(path))
+                            if ref.parent.is_dir():
+                                ref.parent.rmdir()
+                                ref.parent.write_bytes(b'swapped in after the parent lookup')
+                            raise FileNotFoundError(2, 'No such file', str(path))
+                        return real(path, *args, **kwargs)
+                    with mock.patch.object(gate.os, 'lstat', side_effect=lstat):
+                        gate.scan(state, root, heads[0], heads[1])
+                    plan = json.loads((state / heads[1] / 'bachelor/1/request.json').read_text())
+                    self.assertNotIn('preview_hold', plan)
+                    self.assertEqual(json.loads((state / heads[1] / 'ultra-magnus/1/request.json').read_text())
+                                     ['preview_hold'], 'PREVIEW_REFERENCE_ABSENT')
+                    if shape == 'parent-swapped':
+                        ref.parent.unlink()
+                        ref.parent.mkdir()
+                    with mock.patch.object(gate.os, 'lstat', side_effect=lstat):
+                        self.assertEqual(gate._reference_presence(state, ref), 'other')
 
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
     def test_slot_rechecks_raw_predecessor_before_bench_launch(self):
