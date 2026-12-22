@@ -2767,9 +2767,10 @@ Add-Content "$PSScriptRoot/calls" $Id
             def fake_lseek(fd, pos, how):
                 fd_pos[fd] = pos
                 return pos
+            harness_resolved = harness.resolve()
             def tampered_read(fd, n):
                 p = fd_paths[fd]
-                data = b'TAMPERED-SWAPPED-BINARY' if p == harness else (p.read_bytes() if p.is_file() else b'')
+                data = b'TAMPERED-SWAPPED-BINARY' if p.resolve() == harness_resolved else (p.read_bytes() if p.is_file() else b'')
                 off = fd_pos[fd]
                 chunk = data[off:off + n]
                 fd_pos[fd] = off + len(chunk)

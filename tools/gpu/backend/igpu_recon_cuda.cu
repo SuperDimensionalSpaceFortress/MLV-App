@@ -111,9 +111,11 @@ struct ReconConstants {
     fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
     cudaGetErrorString(_e)); return -1;} } while(0)
 
-/* same as CK but returns NULL (for create()) */
-#define CKN(call) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \
-    IGPU_CUDA_ERROR_NOTE(_e, #call); \
+/* same as CK but returns NULL (for create()). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 (sol r10 B1): the note's site is a
+ * "create:" site, so llrawproc can tell the startup probe's own note from another operation's by its identity (llrawproc.h,
+ * LLRP_GPU_STAGE_PROBE_UNATTRIBUTED); every note create() makes carries one. */
+#define CKN(call, site) do { cudaError_t _e=(call); if(_e!=cudaSuccess){ \
+    IGPU_CUDA_ERROR_NOTE(_e, site); \
     fprintf(stderr,"[igpu_recon_cuda] CUDA error %s @ %s:%d: %s\n",#call,__FILE__,__LINE__, \
     cudaGetErrorString(_e)); return NULL;} } while(0)
 
@@ -1863,9 +1865,9 @@ igpu_recon_backend* igpu_recon_create(const char* backend_name)
         return NULL;
     }
     int dev = 0;
-    CKN(cudaSetDevice(dev));
+    CKN(cudaSetDevice(dev), "create:set_device");
     cudaDeviceProp prop;
-    CKN(cudaGetDeviceProperties(&prop, dev));
+    CKN(cudaGetDeviceProperties(&prop, dev), "create:device_properties");
 
     igpu_recon_backend* b = (igpu_recon_backend*)calloc(1, sizeof(igpu_recon_backend));
     if (!b) return NULL;
@@ -1905,7 +1907,7 @@ igpu_recon_backend* igpu_recon_create(const char* backend_name)
         if (b->ev_after_dl)     cudaEventDestroy(b->ev_after_dl);
         DeleteCriticalSection(&b->preupload_lock);
         free(b);
-        CKN(stream_rc);
+        CKN(stream_rc, "create:stream_create");
     }
 
     igpu_lt::attach();
@@ -2845,6 +2847,13 @@ IGPU_API
 const volatile long* igpu_recon_cuda_error_pending_word(int channel)
 {
     return igpu_cuda_error_slot::pending_word(channel);
+}
+
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7: no lock, no CUDA call. */
+IGPU_API
+const volatile unsigned long long* igpu_recon_cuda_error_sequence_word(void)
+{
+    return igpu_cuda_error_slot::sequence_word();
 }
 
 IGPU_API

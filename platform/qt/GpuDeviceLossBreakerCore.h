@@ -154,6 +154,30 @@ inline std::string profileKey(const std::string & glRenderer, const std::string 
         + GpuFieldTelemetryCore::sanitize(clipProfile(width, height, bitsPerPixel, compressed), 64);
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): the key a startup-probe loss is stored and counted on. Every build
+ * before r19 stored such a loss on blankProfileKey(), and the builds before r17 (sol r14 B1, which charged it to nothing) also
+ * stored an ordinary loss whose capture read no GL identity and no clip there, so a row on that key proves no startup-probe loss
+ * (adversary 70a02243:A3: the claim is about those older builds, not r17 and r18). This key is one no build before r19 wrote,
+ * and no profileKey can form: sanitize turns every '/' into '|'. The stored form is unchanged ("utcMs|key", parse takes the key whole), so an older
+ * build reads the row and keeps it; it never counts it as its own startup key. */
+constexpr const char * kStartupLossKey = "startup/unknown;unknown;unknown";
+
+/* The key of a capture with no GL identity and no clip: "unknown;unknown;unknown". */
+inline std::string blankProfileKey()
+{
+    return profileKey("", "", 0, 0, 0, false);
+}
+
+/* r19 (sol r18 B1): the key a handled loss books: kStartupLossKey for a startup-probe loss, else its profile key, or "" (books
+ * none) when that is blankProfileKey(): a loss with nothing known about it is no repeat of anything (r11, r17). */
+inline std::string handledLossKey(bool startupProbeLoss, const std::string & glRenderer, const std::string & driver, int width,
+                                  int height, int bitsPerPixel, bool compressed)
+{
+    if (startupProbeLoss) return kStartupLossKey;
+    const std::string key = profileKey(glRenderer, driver, width, height, bitsPerPixel, compressed);
+    return key == blankProfileKey() ? std::string() : key;
+}
+
 struct Loss
 {
     long long utcMs = 0;
@@ -203,9 +227,16 @@ inline RecordResult recordLoss(std::vector<Loss> & recent, const Loss & loss, lo
     kept.push_back(loss);
     RecordResult r;
     // r4 (sol r3c H3): counted in a size_t and clamped, so a direct caller's oversized history cannot overflow the count.
-    std::size_t same = 0;
-    for (const Loss & e : kept)
+    // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): a row on blankProfileKey() proves no earlier loss on any profile
+    // (a build before r19 stored an ordinary blank-capture loss there, and its startup-probe losses), so it is never a repeat: a
+    // loss on that key counts itself alone. The row is kept as it was; only the count skips it.
+    std::size_t same = 1;   // the loss just recorded (kept's last entry)
+    const bool countsRepeats = loss.key != blankProfileKey();
+    for (std::size_t i = 0; countsRepeats && i + 1 < kept.size(); ++i)
+    {
+        const Loss & e = kept[i];
         if (e.key == loss.key && (e.utcMs <= loss.utcMs || withinWindowAfter(e.utcMs, loss.utcMs))) ++same;
+    }
     r.sameProfileInWindow = static_cast<int>(std::min<std::size_t>(same, static_cast<std::size_t>(INT_MAX)));
     r.setSafeStart = same >= static_cast<std::size_t>(kThreshold);
     if (kept.size() > kMaxRecent) kept.erase(kept.begin(), kept.end() - static_cast<std::ptrdiff_t>(kMaxRecent));

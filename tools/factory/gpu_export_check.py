@@ -90,8 +90,16 @@ def open_dir_chain_posix(dir_path, opened=None, fds=None, immutable=False):
         parts = dir_path.parts[1:] if dir_path.anchor else dir_path.parts
         if anchor not in opened:
             afd = os.open(str(anchor), dir_flags)
+            try:
+                asnap = _snap(os.fstat(afd))
+            except Exception:
+                try:
+                    os.close(afd)
+                except OSError:
+                    pass
+                raise
             opened[anchor] = afd
-            fds.append((anchor, afd, _snap(os.fstat(afd))))
+            fds.append((anchor, afd, asnap))
             newly_opened += 1
         cur = anchor
         cur_fd = opened[anchor]
@@ -99,8 +107,16 @@ def open_dir_chain_posix(dir_path, opened=None, fds=None, immutable=False):
             cur = cur / part
             if cur not in opened:
                 cfd = os.open(part, dir_flags, dir_fd=cur_fd)
+                try:
+                    csnap = _snap(os.fstat(cfd))
+                except Exception:
+                    try:
+                        os.close(cfd)
+                    except OSError:
+                        pass
+                    raise
                 opened[cur] = cfd
-                fds.append((cur, cfd, _snap(os.fstat(cfd))))
+                fds.append((cur, cfd, csnap))
                 newly_opened += 1
             cur_fd = opened[cur]
         return cur_fd, fds
