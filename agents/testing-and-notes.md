@@ -43,17 +43,19 @@ document the preservation requirement and who can authorize disposal instead.
 Give temporary backup copies their own expiry and recovery checks.
 
 For each producer, recurring or one-off, implement the cleanup path alongside
-the writer. Gate cleanup on the checks below, not on the writer's admission
-rules: low space or a finished job stops new writes, never cleanup. Preview
-exact paths and sizes.
+the writer, with a trigger that still runs when the writer's process is gone.
+Gate cleanup on the checks below, not on the writer's admission rules: low space
+or a finished job stops new writes, never cleanup; cleanup that is itself heavy
+work still takes the host's normal heavy-work admission. Preview exact paths and
+sizes.
 Require a confirmed terminal result for job inputs. Preserve newest required
 generations, current inputs, active jobs and leases, open files, user data,
 footage, release builds, rollback copies and required evidence. Skip links,
 ambiguous ownership and unreadable state. Recheck immediately before removal.
 Verify required retained copies by hash. Record the actual bytes reclaimed,
 space remaining, skipped items and the next responsible agent. Defer new
-writes that would breach the free-space floor. This policy grants no
-additional deletion authority.
+writes that would breach the space limit or the free-space floor, and alert the
+next responsible agent. This policy grants no additional deletion authority.
 
 Test with disposable fixtures. Include a completed job with an expired input,
 a live lease, an interrupted transfer, a missing result, a replaced file, a
