@@ -1166,7 +1166,9 @@ def test_shipped_backfill_items_all_validate_and_screen_clean():
     listed claim and ids (Sol r1 B1), and every id must be one the digest-pinned bus fixture holds, added by that claim (A1, A2,
     Sol r1 B3), so a claim can never stand in for a publication; the drain still verifies each claim on the bus."""
     from test_doctrine_outbox_hooks import RETIRED_CARDS, load_bus_card_ids_fixture
-    on_bus = load_bus_card_ids_fixture()["cards"]
+    meta = load_bus_card_ids_fixture()
+    # a claim is about bus history, so a card a later snapshot removed keeps its first addition (sol r10 B3)
+    on_bus = {**{card_id: {"first_in": sha} for card_id, sha in meta.get("removed_cards", {}).items()}, **meta["cards"]}
     items = sorted(p for p in (REPO_ROOT / "doctrine-outbox").glob("*.md") if p.name != "README.md")
     for path in items:
         assert ob.ITEM_NAME_RE.match(path.name), path.name
