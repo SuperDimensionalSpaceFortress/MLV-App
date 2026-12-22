@@ -3,8 +3,8 @@
   "version": "0.168.0",
   "windowsSandbox": "elevated",
   "installPrefix": "<Invoke-Lane -CodexPinRoot, default C:\\mlvtmp\\codex-pin>\\0.168.0 (exe node_modules\\.bin\\codex.cmd); written by Promote-CodexPin.ps1",
-  "promotedAt": "2026-12-22T00:08:58.5390497Z",
-  "promotionEvidence": "C:\\!Layi Wkspc\\MLV-App\\.claude-state\\fleet-runs\\lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r17-20261221T2245Z\\promotion-r17-2\\promotion.json",
+  "promotedAt": "2026-12-22T04:32:53.4394690Z",
+  "promotionEvidence": "C:\\!Layi Wkspc\\MLV-App\\.claude-state\\fleet-runs\\lane-LANE-MODEL-CURRENCY-SOL-6-2-1-r18-20261222T0418Z\\promotion-r18-1\\promotion.json",
   "probedModels": [
     "gpt-6.2-sol",
     "gpt-6-luna",
