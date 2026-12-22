@@ -1888,8 +1888,8 @@ METRIC_VALUE_TYPES = {
     **{m: "str" for m in ("appAffinityObserved", "lookFlavorReported", "windowToggleEvidenceReason")},
     **{m: "float" for m in ("conformSourceFps", "selfHealL1FpsRatio", "selfHealL2FpsRatio", "selfHealL3FpsRatio")},
     **{m: "int" for m in (
-        "conformAudioSyncRequests", "conformMaxJump", "conformRepeats", "conformTailUnpaintedFrames", "cpuFrames", "exportFramesFailed", "framesExported", "gpuFramesTotal",
-        "profileFramesSucceeded", "rows", "stageFramesSeen", "selfHealPreLaunches", "selfHealSettingsStoreDeleted", "selfHealL4FlagCleared",
+        "conformAudioSyncRequests", "conformMaxJump", "conformRepeats", "conformTailUnpaintedFrames", "cpuFrames", "cpuReducedReconFrames", "exportFramesFailed", "framesExported",
+        "gpuFramesTotal", "profileFramesSucceeded", "rows", "stageFramesSeen", "selfHealPreLaunches", "selfHealSettingsStoreDeleted", "selfHealL4FlagCleared",
         "windowTogglesAdvanced", "windowTogglesDriven", "windowTogglesKeptPlaying", "windowTogglesRequested",
         *(f"selfHealL{n}{field}" for n in (1, 2) for field in ("BreakerTrip", "CpuFrames", "CudaFrames", "GpuPreviewFrames", "InjectedFaultCode", "PreLaunchOk",
                                                                   "RefusedGpuPlaybackRecon", "SafeStartFlag")),

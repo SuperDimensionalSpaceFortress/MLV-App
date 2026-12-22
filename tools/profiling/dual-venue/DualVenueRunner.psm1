@@ -3575,7 +3575,7 @@ function Get-DvMatrixSpeedCellRefusal {
     <#
     .SYNOPSIS
     LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r20 (adversary pass 16 A2): why this receipt is never a measured speed cell, or '' when nothing here refuses it. The ONE
-    rule Get-DvMatrixRow applies before it reads any rate, shared with the venue baseline (Invoke-VenueBaseline.ps1 Get-RowFigures), which stored an fps map and
+    rule Get-DvMatrixRow applies before it reads any rate, shared with the venue baseline (the Invoke-VenueBaseline script's Get-RowFigures), which stored an fps map and
     counted the row as measured for a receipt the matrix had refused. Refused: a visual twin (by the plan entry's leg id, its spec file leaf, or the receipt's
     leg id); a receipt naming look in more than one letter case; a look block that carries paired stills (Test-DvPairedSeekLook); and receipt text that names
     look or a paired-seek member twice, or that the strict reader cannot read. Pure apart from parsing -ReceiptText.
