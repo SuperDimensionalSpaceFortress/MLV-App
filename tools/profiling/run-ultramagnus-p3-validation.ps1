@@ -199,6 +199,7 @@ function Read-ExactCounter {
         [System.Collections.Generic.List[string]]$Failures,
         [switch]$Required
     )
+    $Value = Get-GuiSmokeCounterScalar -Value $Value    # adversary 69828b64 A1: [0] is no count
     $read = Get-GuiSmokeExactCounter -Value $Value
     if (-not $read.present) {
         if (-not $Required) { return [int64]0 }
@@ -215,6 +216,7 @@ function Read-ExactCounter {
 function Test-FrameFlagSet {
     # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: is one 0/1 field of a gpu_frame record exactly 1? A present value that is not an exact integer (or,
     # with -Required, an absent field) is recorded in -Refusals once per field and does not count; an absent field is otherwise not set, as before.
+    # (the app prints these fields as 0 or 1 only, so any other number is refused too: base threw past Int32, adversary 69828b64 A3)
     param(
         [object]$Frame,
         [string]$Name,
@@ -222,10 +224,10 @@ function Test-FrameFlagSet {
         [switch]$Required
     )
     $value = $Frame.$Name
-    $read = Get-GuiSmokeExactCounter -Value $value
+    $read = Get-GuiSmokeExactCounter -Value $value -Min 0 -Max 1
     if (-not $read.ok -or ($Required -and -not $read.present)) {
         if (-not $Refusals.Contains($Name)) {
-            $Refusals[$Name] = if ($read.present) { "playback_smoke.gpu_frame $Name=$value is not an exact integer ($($read.reason))." }
+            $Refusals[$Name] = if ($read.present) { "playback_smoke.gpu_frame $Name=$value is not an exact integer 0 or 1 ($($read.reason))." }
                 else { "playback_smoke.gpu_frame $Name is missing; a missing flag is never read as 0." }
         }
         return $false
@@ -640,8 +642,13 @@ function Import-EvidencePacket {
     if ($importFailures.Count -eq 0) {
         # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A9 sibling): a manifest the parser refuses is a recorded import failure, never a throw
         $manifest = $null
-        try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json }
-        catch { Add-Failure $importFailures ("evidence-packet-manifest.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+        # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A2): a fraction the parser rounded to a whole number reads as its own text
+        try {
+            $manifestText = Get-Content -LiteralPath $manifestPath -Raw
+            $manifest = $manifestText | ConvertFrom-Json
+            Restore-GuiSmokeJsonNumberText -Object $manifest -Text $manifestText
+        }
+        catch { $manifest = $null; Add-Failure $importFailures ("evidence-packet-manifest.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
         # adversary-c2bbe5f8.json A5: a summary that cannot be read is a recorded import failure (the scanner below then reads '' as unparsable)
         $summaryText = ''
         try { $summaryText = [string](Get-Content -LiteralPath $summaryPath -Raw) }
@@ -653,8 +660,8 @@ function Import-EvidencePacket {
         $summaryDuplicate = try { Find-VenueJsonDuplicateMember -Text $summaryText -All } catch { '<unparsable>' }
         if ($summaryDuplicate) { Add-Failure $importFailures "summary.json repeats the member $summaryDuplicate; a repeated member is never read as evidence." }
         $summary = $null
-        try { $summary = $summaryText | ConvertFrom-Json }
-        catch { Add-Failure $importFailures ("summary.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+        try { $summary = $summaryText | ConvertFrom-Json; Restore-GuiSmokeJsonNumberText -Object $summary -Text $summaryText }
+        catch { $summary = $null; Add-Failure $importFailures ("summary.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
 
         if ($manifest.schema -ne "mlvapp-ultramagnus-p3-evidence-packet.v1") {
             Add-Failure $importFailures "Unexpected evidence manifest schema: $($manifest.schema)"
@@ -1265,8 +1272,8 @@ exit `$LASTEXITCODE
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A9): a text the object parser refuses (hostLoad beside HostLoad,
             # malformed JSON) is a recorded clip failure, never a throw: the object reads null and the text reader's refusal still reaches the row.
             $result = $null
-            try { $result = ConvertFrom-Json -InputObject $resultText -NoEnumerate }
-            catch { Add-Failure $clipFailures ("The smoke result JSON could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+            try { $result = ConvertFrom-Json -InputObject $resultText -NoEnumerate; Restore-GuiSmokeJsonNumberText -Object $result -Text $resultText }
+            catch { $result = $null; Add-Failure $clipFailures ("The smoke result JSON could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
             if ($result -is [System.Collections.IList]) { Add-Failure $clipFailures "The smoke result JSON is not one object."; $result = $null }
             if (-not $result.validation.ok) {
                 Add-Failure $clipFailures ("Wrapper validation failed: " + (($result.validation.failures | ForEach-Object { [string]$_ }) -join "; "))
@@ -1276,6 +1283,10 @@ exit `$LASTEXITCODE
             }
             $logPath = $result.log.path
             $glOutputProof = $result.visualQuality.glOutputProof
+            # adversary 69828b64 A4: with raw fixes off no active probe is the pass, so there an absent proof object is a failure, never a count of 0
+            if (-not $glOutputProof -and -not $receiptRawFixesEnabled) {
+                Add-Failure $clipFailures "glOutputProof activeProbeCount is missing (the smoke result has no glOutputProof); a missing counter is never read as 0."
+            }
             if ($glOutputProof) {
                 # with raw fixes off no active probe is the pass, so there a missing count is a failure
                 $glProbeActiveCount = Read-ExactCounter -Value $glOutputProof.activeProbeCount -Name 'activeProbeCount' -Label 'glOutputProof' -Failures $clipFailures -Required:(-not $receiptRawFixesEnabled)

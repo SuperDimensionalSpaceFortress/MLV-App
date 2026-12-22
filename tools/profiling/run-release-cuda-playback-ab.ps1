@@ -275,6 +275,7 @@ function Test-FrameFlagSet {
     # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: is one 0/1 field of a gpu_frame record exactly 1? A plain [int] cast read 1.4 as 1 and threw an
     # untyped error on text or past Int32. A present value that is not an exact integer is recorded in -Refusals (once per field) and does not
     # count; an absent field is not set, as before.
+    # (the app prints these fields as 0 or 1 only, so any other number is refused too: base threw past Int32, adversary 69828b64 A3)
     param(
         [object]$Frame,
         [string]$Name,
@@ -282,10 +283,10 @@ function Test-FrameFlagSet {
     )
 
     $value = $Frame.$Name
-    $read = Get-GuiSmokeExactCounter -Value $value
+    $read = Get-GuiSmokeExactCounter -Value $value -Min 0 -Max 1
     if (-not $read.ok) {
         if (-not $Refusals.Contains($Name)) {
-            $Refusals[$Name] = "COUNTER_NOT_EXACT: playback_smoke.gpu_frame $Name=$value is not an exact integer ($($read.reason))"
+            $Refusals[$Name] = "COUNTER_NOT_EXACT: playback_smoke.gpu_frame $Name=$value is not an exact integer 0 or 1 ($($read.reason))"
         }
         return $false
     }
@@ -868,8 +869,11 @@ function Read-SmokeSummary {
     $json = $null
     try {
         $json = ConvertFrom-Json -InputObject $smokeText -Depth 100 -NoEnumerate
+        # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A2): a fraction the parser rounded to a whole number reads as its own text
+        Restore-GuiSmokeJsonNumberText -Object $json -Text $smokeText
     }
     catch {
+        $json = $null
         $smokeParseError = "smoke result JSON could not be parsed: $($_.Exception.Message -replace '\s+', ' ')"
     }
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r1 (sol r6 B1): the block is taken as it is (a function return would unroll a one-element array)
@@ -906,9 +910,9 @@ function Read-SmokeSummary {
         $glProof = Get-NestedValue $json "validation.glOutputProof"
     }
     $validationOk = [bool](Get-NestedValue $json "validation.ok")
-    $presentedFrames = Convert-ToNullableInt64 (Get-NestedValue $summary "presented_frames")
+    $presentedFrames = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $summary "presented_frames")
     if ($null -eq $presentedFrames) {
-        $presentedFrames = Convert-ToNullableInt64 (Get-NestedValue $json "validation.presentedFrames")
+        $presentedFrames = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $json "validation.presentedFrames")
     }
     $logPath = Get-NestedValue $json "log.path"
     $gpuTextureNoReadbackFrames = $null
@@ -1066,15 +1070,15 @@ function Read-SmokeSummary {
         avgTextureReconWallMs = Get-AverageOrNull $textureReconWallMsValues
         avgTextureAmazeWallMs = Get-AverageOrNull $textureAmazeWallMsValues
         avgTexturePostMs = Get-AverageOrNull $texturePostMsValues
-        scaleRequestLast = Convert-ToNullableInt64 (Get-NestedValue $summary "scale_request_last")
-        qualityMode = Convert-ToNullableInt64 (Get-NestedValue $summary "quality_mode")
+        scaleRequestLast = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $summary "scale_request_last")
+        qualityMode = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $summary "quality_mode")
         glProof = [pscustomobject]@{
             requested = [bool](Get-NestedValue $glProof "requested")
-            activeProbeCount = Convert-ToNullableInt64 (Get-NestedValue $glProof "activeProbeCount")
-            parityCheckedCount = Convert-ToNullableInt64 (Get-NestedValue $glProof "parityCheckedCount")
-            parityMatchCount = Convert-ToNullableInt64 (Get-NestedValue $glProof "parityMatchCount")
-            mismatchCountTotal = Convert-ToNullableInt64 (Get-NestedValue $glProof "mismatchCountTotal")
-            distinctTextureHashes = Convert-ToNullableInt64 (Get-NestedValue $glProof "distinctTextureHashes")
+            activeProbeCount = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $glProof "activeProbeCount")
+            parityCheckedCount = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $glProof "parityCheckedCount")
+            parityMatchCount = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $glProof "parityMatchCount")
+            mismatchCountTotal = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $glProof "mismatchCountTotal")
+            distinctTextureHashes = Convert-ToNullableInt64 (Get-GuiSmokeCounterField $glProof "distinctTextureHashes")
             renderers = @(Get-NestedValue $glProof "rendererDescriptions")
             backendDescriptions = @(Get-NestedValue $glProof "backendDescriptions")
             screenshotMethod = Get-NestedValue $glProof "screenshotMethod"

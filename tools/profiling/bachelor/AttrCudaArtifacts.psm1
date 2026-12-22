@@ -9078,11 +9078,13 @@ function Get-AttrCudaSourceFramesVerdict {
     # COUNTER-EXACT-READ-1 >>>
     # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the counters below are read by the gate's ONE exact reader before any cast sees them. A cast rounded
     # source_advanced=479.5 up to 480 and threw an untyped error past Int64, which lost this verdict. The emitted job embeds the reader; everywhere
-    # else it is loaded from the sibling file. A readable counter goes on as its exact value; an unreadable one is a refusal that names it.
+    # else it is loaded from the sibling file. A readable counter goes on as its exact value; an unreadable one is a refusal that names it, and a
+    # stand-in below keeps the later rules silent about that field only: every readable field is still judged (an observed wrap stays INVALID_LOOPED,
+    # the readable counts are still reported), adversary 69828b64 A5.
     if (-not (Get-Command Get-GuiSmokeExactCounter -CommandType Function -ErrorAction SilentlyContinue)) {
         . (Join-Path $PSScriptRoot '..\gui-smoke-length-gate.ps1')
     }
-    $unreadableCounters = @()
+    $unreadableCounters = @{}
     foreach ($counterName in @('source_advanced', 'required_source_frames', 'fps_override', 'wrapped', 'wrap_count')) {
         if (-not $fields.ContainsKey($counterName)) { continue }
         $counterMin = [int64]::MinValue
@@ -9090,11 +9092,16 @@ function Get-AttrCudaSourceFramesVerdict {
         if ($counterName -eq 'fps_override' -or $counterName -eq 'wrapped') { $counterMin = [int64][int]::MinValue; $counterMax = [int64][int]::MaxValue }
         $counterRead = Get-GuiSmokeExactCounter -Value $fields[$counterName] -Min $counterMin -Max $counterMax
         if ($counterRead.ok) { $fields[$counterName] = [string]$counterRead.value }
-        else { $unreadableCounters += "$counterName=$($fields[$counterName]) ($($counterRead.reason))" }
+        else { $unreadableCounters[$counterName] = "$counterName=$($fields[$counterName]) ($($counterRead.reason))"; $fields[$counterName] = '0' }
     }
+    $readableAdvanced = $fields['source_advanced']
     if ($unreadableCounters.Count -gt 0) {
-        $failures += "INVALID_SOURCE_FRAMES: $($unreadableCounters -join ' / ') is not an exact integer in range; the footage played cannot be proven."
-        return [pscustomobject]@{ invalid = $true; failures = $failures; wrapped = $false; sourceAdvanced = $null; requiredSourceFrames = $null }
+        $failures += "INVALID_SOURCE_FRAMES: $(@($unreadableCounters.Values | Sort-Object) -join ' / ') is not an exact integer in range; the footage played cannot be proven."
+        # an unreadable advance satisfies any requirement; an unreadable requirement is compared with nothing
+        if ($unreadableCounters.ContainsKey('required_source_frames')) { $fields['required_source_frames'] = [string][int64]::MaxValue }
+        if ($fields.ContainsKey('source_advanced') -and ($unreadableCounters.ContainsKey('source_advanced') -or $unreadableCounters.ContainsKey('required_source_frames'))) {
+            $fields['source_advanced'] = [string][int64]::MaxValue
+        }
     }
     # COUNTER-EXACT-READ-1 <<<
     $advanced = $null
@@ -9163,6 +9170,12 @@ function Get-AttrCudaSourceFramesVerdict {
     $wrapped = $false
     if ($fields.ContainsKey('wrapped') -and [int]$fields['wrapped'] -ne 0) { $wrapped = $true }
     if ($fields.ContainsKey('wrap_count') -and [int64]$fields['wrap_count'] -gt 0) { $wrapped = $true }
+    # COUNTER-EXACT-READ-1 >>>
+    # the stand-ins never leave this function: an unreadable count is reported as none, a readable one as it was read
+    if ($unreadableCounters.ContainsKey('source_advanced')) { $advanced = $null }
+    elseif ($unreadableCounters.ContainsKey('required_source_frames') -and $null -ne $readableAdvanced) { $advanced = [int64]$readableAdvanced }
+    if ($unreadableCounters.ContainsKey('required_source_frames')) { $required = $null }
+    # COUNTER-EXACT-READ-1 <<<
     [pscustomobject]@{
         invalid = ($failures.Count -gt 0 -or $wrapped)
         failures = $failures

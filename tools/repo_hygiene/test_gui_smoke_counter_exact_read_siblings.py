@@ -32,7 +32,9 @@ RUN_NONCE = "n0123456789abcdef0123456789abcdef"
 MISSING = None
 EMPTY = ""
 # the card's six inputs, then the four it adds
-VALUES = ("1.5", "9007199254740993", "9223372036854775808", "NaN", EMPTY, MISSING, "-1", "1e3", "1.0", str(INT64_MAX), str(INT64_MIN))
+VALUES = ("1.5", "9007199254740993", "9223372036854775808", "NaN", EMPTY, MISSING, "-1", "1e3", "1.0", str(INT64_MAX), str(INT64_MIN),
+          # adversary 69828b64: a list whose text is a number (A1), and fractions a double rounds to a whole number (A2)
+          "[0]", "[4]", "1e-400", "0.99999999999999999999999")
 NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,4})?")
 
 
@@ -51,7 +53,8 @@ def judge(literal: str, low: int = INT64_MIN, high: int = INT64_MAX, *, via_doub
 
 def nearest(literal: str | None) -> int:
     """What a rounding [int64] cast reads: the value a sibling field must hold for a cast to call the two equal (0 when there is none)."""
-    if literal is None or not NUMBER.fullmatch(literal):
+    literal = (literal or "").strip("[]")    # the cast reads the text of a one-element list, which is its element
+    if not NUMBER.fullmatch(literal):
         return 0
     return max(INT64_MIN, min(INT64_MAX, round(Fraction(literal))))
 
@@ -165,7 +168,7 @@ class Row:
 # ---- 1. compare-release-gui-smoke-ab.ps1 -------------------------------------------------------------------------------------------
 
 COMPARE = "compare-release-gui-smoke-ab.ps1"
-TYPED_THROW = "is not an exact integer|is missing; a missing counter is never read as 0|binding is invalid|differs from the per-run log|not atomically bound|do not match its capture-time"
+TYPED_THROW = "build manifest is dirty|is not an exact integer|is missing; a missing counter is never read as 0|binding is invalid|differs from the per-run log|not atomically bound|do not match its capture-time"
 
 
 def compare_body(profiling: Path) -> str:
@@ -173,14 +176,24 @@ def compare_body(profiling: Path) -> str:
     process = between(text, "    if ($nonce -notmatch '^[0-9a-f]{32}$' -or", "\n    $commandLine = @(")
     after_state = between(text, "        throw \"$Name visual state differs from the per-run log snapshot.\"\n    }\n", "\n    $screenshotPath = Resolve-SmokeScreenshotPath")
     summary = after_state.split("\n    }\n", 1)[1]
+    metadata = between(text, "    $rawMetadata = [string]", "\n    if ((Convert-ToStableValueText $loggedMetadata) -ne")
+    manifest = between(text, "    $manifestData = Get-Content" if "    $manifestData = Get-Content" in text else "    $manifestText = Get-Content", "\n    $git = Get-GitTreeBinding")
+    manifest += "\n" + between(text, "    if ((Get-NestedValue $manifestData \"dirty\") -ne $false -or", "\n    $stamp = Get-EmbeddedBuildStamp")
     shot = between(text, "    if (-not [string]::Equals(\n            $screenshot.path, $eventScreenshot.path,", "\n    [pscustomobject]@{\n        json = $json")
     frames = between(text, "$presentedFrameEvidence = [ordered]@{}\n", "\n# adversary-de8e3799.json A1: the host load is judged")
     lock = between(text, "$beforeLastPresented = $presentedFrameEvidence.before.lastPresentedFrame\n", "\nif ($FailOnScreenshotDelta) {")
     return (
+        "$scratch = Split-Path -Parent $RowsPath    # the driver's own temp directory, removed when the run ends\n"
+        "function Read-Text($name, $text) { $path = Join-Path $scratch $name; [IO.File]::WriteAllText($path, $text); (Read-SmokeSourceOnce -Path $path).smoke }\n"
+        "function Invoke-Manifest($row) {\n"
+        "    $Name = 'before'; $exe = [pscustomobject]@{ path = 'C:/x/app.exe'; sha256 = 'S' }\n"
+        "    $manifest = [pscustomobject]@{ path = (Join-Path $scratch 'manifest.json') }; [IO.File]::WriteAllText($manifest.path, $row.manifest)\n"
+        f"{manifest}\n"
+        "}\n"
         "function Invoke-Binding($row) {\n"
         "    $Name = 'before'; $nonce = '0' * 32; $buildSha = 'abc'\n"
-        "    $Smoke = $row.smoke | ConvertFrom-Json -Depth 50\n"
-        "    $loggedMetadata = $row.metadata | ConvertFrom-Json -Depth 50\n"
+        "    $Smoke = Read-Text 'smoke.json' $row.smoke\n"
+        f"{metadata}\n"
         "    $summary = Convert-PlaybackLogLineToObject -Line $row.summary\n"
         "    $screenshotEvent = Convert-PlaybackLogLineToObject -Line $row.event\n"
         "    $screenshot = [pscustomobject]@{ path = 'shot.png'; sha256 = 'S'; length = [int64]$row.actualLength }\n"
@@ -190,7 +203,7 @@ def compare_body(profiling: Path) -> str:
         f"{process}\n{summary}\n{shot}\n"
         "}\n"
         "function Invoke-Frames($row) {\n"
-        "    $failures = @(); $beforeSmoke = $row.before | ConvertFrom-Json -Depth 50; $afterSmoke = $row.after | ConvertFrom-Json -Depth 50\n"
+        "    $failures = @(); $beforeSmoke = Read-Text 'before.json' $row.before; $afterSmoke = Read-Text 'after.json' $row.after\n"
         f"{frames}\n{lock}\n"
         "    @($failures)\n"
         "}\n"
@@ -199,7 +212,8 @@ def compare_body(profiling: Path) -> str:
         "    try {\n"
         "        if ($row.kind -eq 'recorded') {\n"
         "            Assert-RecordedFileBinding -Actual ([pscustomobject]@{ path = 'a'; sha256 = 'S'; length = [int64]$row.actualLength }) "
-        "-Recorded ($row.recorded | ConvertFrom-Json) -Label 'log'\n"
+        "-Recorded (Read-Text 'recorded.json' $row.recorded) -Label 'log'\n"
+        "        } elseif ($row.kind -eq 'manifest') { Invoke-Manifest $row\n"
         "        } else { Invoke-Binding $row }\n"
         "    } catch {\n"
         f"        if ($_.Exception.Message -match '{TYPED_THROW}') {{ return [ordered]@{{ refusals = @($_.Exception.Message) }} }}\n"
@@ -227,7 +241,8 @@ def compare_binding(overrides: dict[str, object], peers: dict[str, int]) -> dict
             {"summary": summary, "event": event}[where][path] = literal
         else:
             set_path({"smoke": smoke, "metadata": metadata}[where], path, json_literal(literal))
-    return dict(kind="binding", smoke=js(smoke), metadata=js(metadata), summary=log_line("playback_smoke.summary", summary),
+    smoke["log"] = {"raw": {"runMetadata": "run_metadata=" + js(metadata)}}
+    return dict(kind="binding", smoke=js(smoke), summary=log_line("playback_smoke.summary", summary),
                 event=log_line("gui_smoke.screenshot", event), actualLength=str(peer["length"]), width=peer["width"], height=peer["height"])
 
 
@@ -245,8 +260,20 @@ BINDING_SITES = {
 }
 
 
+def build_manifest(**fields: object) -> dict:
+    manifest: dict[str, object] = {"head": "abc", "dirty": False, "provenanceStampDirty": 0, "provenanceStampShaMatchesHead": True, "provenanceStampSha": "abc",
+                                   "sha256": "S", "exe": "app.exe", "selfContained": True, "launchProbe": {"exitCode": 0}}
+    for path, value in fields.items():
+        set_path(manifest, path.replace("__", "."), value)
+    return dict(kind="manifest", manifest=js(manifest))
+
+
 def compare_rows() -> list[Row]:
     rows = []
+    for name in ("provenanceStampDirty", "launchProbe.exitCode"):
+        for literal in (*VALUES, "0", "0.4"):
+            exact = None if literal is None else judge(literal)
+            rows.append(Row(f"manifest {name}", (name,), literal, exact == 0, exact is None, build_manifest(**{name.replace(".", "__"): json_literal(literal)})))
     for counter, locations in BINDING_SITES.items():
         for literal in VALUES:
             exact = None if literal is None else judge(literal)
@@ -354,11 +381,12 @@ def cuda_payload(where: str = "", name: str = "", literal: str | None = "0") -> 
 
 def cuda_rows() -> list[Row]:
     any_value = lambda v: True  # noqa: E731
+    flag = ("0", "1", "1.4", "0.6", "2", "2147483648")    # A3: base threw past Int32; the app prints 0 or 1 only
     # (where, field, names a refusal may use, exact value -> accept, a missing field is accepted, extra literals)
     sites = (
-        ("frame", "texture_no_readback_candidate", (), any_value, True, ("1.4",)),
-        ("frame", "texture_no_readback_active", ("active-no-readback-frames",), lambda v: v == 1, False, ("1.4", "0.6")),
-        ("frame", "cpu_amaze_skip", ("cpu-amaze-skipped-frames",), lambda v: v == 1, False, ("1.4", "0.6")),
+        ("frame", "texture_no_readback_candidate", (), any_value, True, flag),
+        ("frame", "texture_no_readback_active", ("active-no-readback-frames",), lambda v: v == 1, False, flag),
+        ("frame", "cpu_amaze_skip", ("cpu-amaze-skipped-frames",), lambda v: v == 1, False, flag),
         ("totals", "gpu_texture_no_readback_frames", ("gpu-texture-no-readback-frames",), lambda v: v > 0, False, ("0.99999999999999999999999", "9007199254740993.0")),
         ("gl", "activeProbeCount", ("gl-active-probe-count",), lambda v: v >= 1, False, ("9007199254740993.0",)),
         ("gl", "parityCheckedCount", ("gl-parity-checked-count",), lambda v: v >= 1, False, ("9007199254740993.0",)),
@@ -367,7 +395,7 @@ def cuda_rows() -> list[Row]:
     rows = []
     for where, name, aliases, rule, missing_ok, extra in sites:
         for literal in (*VALUES, *extra):
-            exact = None if literal is None else judge(literal)
+            exact = None if literal is None else judge(literal, 0, 1) if where == "frame" else judge(literal)
             accept = missing_ok if literal is None else exact is not None and rule(exact)
             rows.append(Row(f"{where} {name}", (name, *aliases), literal, accept, exact is None, cuda_payload(where, name, literal)))
     return rows
@@ -450,35 +478,41 @@ def live_payload(mode: str, where: str = "", name: str = "", literal: str | None
 
 def live_rows() -> list[Row]:
     any_value = lambda v: True  # noqa: E731
+    flag = ("0", "1", "1.4", "0.6", "2", "2147483648")    # A3: base threw past Int32; the app prints 0 or 1 only
     # (mode, where, field, exact value -> accept, a missing field is accepted, extra literals)
-    sites = [("correctness", "gl", name, lambda v: v == 3, False, ("3", "3.4", "2.6"))
+    sites = [("correctness", "gl", name, lambda v: v == 3, False, ("3", "3.4", "2.6", "[3]", "2.99999999999999999999999"))
              for name in ("activeProbeCount", "textureReadbackOkCount", "parityCheckedCount", "parityMatchCount")]
     sites += [
         ("correctness", "gl", "mismatchCountTotal", lambda v: v == 0, False, ("0", "0.4")),
         ("correctness", "gl", "distinctTextureHashes", lambda v: v > 1, False, ()),
         ("correctness", "totals", "gpu_texture_no_readback_frames", lambda v: v > 0, False, ("0.6",)),
         ("correctness", "totals", "gpu_texture_readback_frames", any_value, True, ("0",)),
-        ("correctness", "frame", "texture_no_readback_candidate", lambda v: v == 1, False, ("1.4", "0.6")),
-        ("correctness", "frame", "texture_no_readback_active", lambda v: v == 1, False, ("1.4", "0.6")),
-        ("correctness", "frame", "texture_readback_candidate", any_value, True, ("1.4",)),
-        ("correctness", "frame", "gpu_tex_nr_release_before_present", any_value, True, ("1.4",)),
-        ("speed", "frame", "r16_amaze_skip_input_borrowed", lambda v: v == 1, False, ("1.4", "0.6")),
+        ("correctness", "frame", "texture_no_readback_candidate", lambda v: v == 1, False, flag),
+        ("correctness", "frame", "texture_no_readback_active", lambda v: v == 1, False, flag),
+        ("correctness", "frame", "texture_readback_candidate", any_value, True, flag),
+        ("correctness", "frame", "gpu_tex_nr_release_before_present", any_value, True, flag),
+        ("speed", "frame", "r16_amaze_skip_input_borrowed", lambda v: v == 1, False, flag),
         ("raw-off", "gl", "activeProbeCount", lambda v: v <= 0, False, ("0", "0.4")),
         ("raw-off", "totals", "gpu_texture_no_readback_frames", lambda v: v <= 0, False, ("0", "0.4")),
-        ("raw-off", "frame", "texture_no_readback_candidate", lambda v: v != 1, False, ("0", "0.4")),
-        ("raw-off", "frame", "texture_no_readback_active", lambda v: v != 1, False, ("0", "0.4")),
+        ("raw-off", "frame", "texture_no_readback_candidate", lambda v: v != 1, False, flag),
+        ("raw-off", "frame", "texture_no_readback_active", lambda v: v != 1, False, flag),
     ]
     rows = []
     for mode, where, name, rule, missing_ok, extra in sites:
         for literal in (*VALUES, *extra):
-            exact = None if literal is None else judge(literal)
+            exact = None if literal is None else judge(literal, 0, 1) if where == "frame" else judge(literal)
             accept = missing_ok if literal is None else exact is not None and rule(exact)
             names = (name,) if literal is not None else (name, "active GL output probe", "GL texture", "owned no-readback")
             rows.append(Row(f"live {mode} {where} {name}", names, literal, accept, exact is None, live_payload(mode, where, name, literal)))
-    for literal in (*VALUES, "1.4", "0.6"):    # the owned-input flag counts only when no input was borrowed
-        exact = None if literal is None else judge(literal)
+    for literal in (*VALUES, *flag):    # the owned-input flag counts only when no input was borrowed
+        exact = None if literal is None else judge(literal, 0, 1)
         rows.append(Row("live speed frame gpu_tex_nr_owned_input", ("gpu_tex_nr_owned_input", "owned no-readback"), literal, exact == 1, exact is None,
                         live_payload("speed", "frame", "gpu_tex_nr_owned_input", literal, frame={"r16_amaze_skip_input_borrowed": 0})))
+    for shown, proof in (("missing", MISSING), ("null", Raw("null")), ("{} in a list", []), ("0", 0)):
+        payload = live_payload("raw-off")
+        result = smoke_result()
+        result["visualQuality"]["glOutputProof"] = proof
+        rows.append(Row(f"live raw-off glOutputProof ({shown})", ("glOutputProof",), None, False, True, {**payload, "json": js(result)}))
     return rows
 
 
@@ -506,9 +540,9 @@ def import_rows() -> list[Row]:
     three = lambda v: v == 3  # noqa: E731
     sites = (("gpuTextureNoReadbackFrames", positive, ("0.6",)), ("activeNoReadbackFrameCount", positive, ("0.6",)),
              ("cudaAmazeAcceptedTextureSourceFrameCount", positive, ("0.6",)), ("cudaAmazeTextureSourceFrameCount", positive, ("0.6",)),
-             ("fallbackFrameCount", lambda v: v == 0, ("0", "0.4")), ("glProbeActiveCount", three, ("3", "3.4", "2.6")),
-             ("glTextureReadbackOkCount", three, ("3", "3.4", "2.6")), ("glParityCheckedCount", three, ("3", "3.4", "2.6")),
-             ("glParityMatchCount", three, ("3", "3.4", "2.6")), ("glMismatchTotal", lambda v: v == 0, ("0", "0.4")),
+             ("fallbackFrameCount", lambda v: v == 0, ("0", "0.4")), ("glProbeActiveCount", three, ("3", "3.4", "2.6", "[3]", "2.99999999999999999999999")),
+             ("glTextureReadbackOkCount", three, ("3", "3.4", "2.6", "[3]", "2.99999999999999999999999")), ("glParityCheckedCount", three, ("3", "3.4", "2.6", "[3]", "2.99999999999999999999999")),
+             ("glParityMatchCount", three, ("3", "3.4", "2.6", "[3]", "2.99999999999999999999999")), ("glMismatchTotal", lambda v: v == 0, ("0", "0.4")),
              ("glDistinctTextureHashes", lambda v: v > 1, ()))
     rows = []
     for name, rule, extra in sites:
@@ -523,7 +557,7 @@ def import_rows() -> list[Row]:
                 clip["cudaAmazeTextureSourceFrameCount"] = MISSING
                 names = (name, "accepted AMaZE")
             rows.append(Row(f"import {name}", names, literal, exact is not None and rule(exact), exact is None, import_payload(clip)))
-    for literal in (*VALUES, "4", "4.4", "3.6"):
+    for literal in (*VALUES, "4", "4.4", "3.6", "3.99999999999999999999999"):
         exact = None if literal is None else judge(literal)
         size = nearest(literal) if literal is not None and 0 < nearest(literal) <= 4096 else 4
         rows.append(Row("import artifact length", ("length",), literal, exact == size, exact is None,
@@ -696,6 +730,28 @@ class SourceFrameOracleCounterTests(_SiteCase):
         if windows_powershell:    # the job's text also has to read the same under Windows PowerShell 5.1
             self.assert_sites(list(zip(rows, drive_oracle(self.profiling, payload, embedded=True, shell=windows_powershell))))
 
+    def test_an_unreadable_field_leaves_every_other_verdict_in_place(self) -> None:
+        cases = (  # fields, wrapped, advanced, required, the failures' first words
+            (dict(fps_override="0.4", wrapped=1, wrap_count=1), True, "480", "480", ["fps_override=0.4 "]),
+            (dict(source_advanced="479.5", wrapped=1), True, "", "480", ["source_advanced=479.5 "]),
+            (dict(required_source_frames="479.5", wrap_count=2), True, "480", "", ["required_source_frames=479.5 "]),
+            (dict(wrapped="0.4", wrap_count=1), True, "480", "480", ["wrapped=0.4 "]),
+            (dict(wrap_count="0.4", wrapped=0), False, "480", "480", ["wrap_count=0.4 "]),
+            (dict(wrap_count="0.4", source_advanced=479), False, "479", "480", ["wrap_count=0.4 ", "the engine advanced source_advanced=479 "]),
+            (dict(source_advanced="479.5", required_source_frames=479), False, "", "479", ["source_advanced=479.5 ", "required_source_frames=479 is under"]),
+            (dict(source_advanced="1.5", required_source_frames="1.5"), False, "", "", ["required_source_frames=1.5 (not_an_integer) / source_advanced=1.5 "]))
+        rows = [dict(line=oracle_line(**fields)) for fields, *_ in cases]
+        for (fields, wrapped, advanced, required, failures), got in zip(cases, drive_oracle(self.profiling, rows)):
+            with self.subTest(**fields):
+                self.assertFalse(got["threw"], got)
+                refusals = got["got"]["refusals"]
+                self.assertEqual("wrapped / wrap_count: the timeline wrapped" in refusals, wrapped)
+                self.assertEqual((got["got"]["advanced"], got["got"]["required"]), (advanced, required))
+                named = [r for r in refusals if not r.startswith("wrapped / ")]
+                self.assertEqual(len(named), len(failures), named)
+                for text, start in zip(named, failures):
+                    self.assertTrue(text.startswith("INVALID_SOURCE_FRAMES: " + start), text)
+
     def test_a_normal_summary_is_valid_and_keeps_its_counts(self) -> None:
         got = drive_oracle(self.profiling, [dict(line=oracle_line())])[0]
         self.assertEqual(got, {"threw": False, "got": {"refusals": [], "advanced": "480", "required": "480"}})
@@ -748,11 +804,29 @@ class LineParserTests(unittest.TestCase):
                         self.assertEqual(got["got"]["text"], str(value))
 
 
+@requires_pwsh
+class JsonNumberTextTests(unittest.TestCase):
+    """Restore-GuiSmokeJsonNumberText changes a fraction the parser rounded to a whole number, and nothing else."""
+
+    def test_only_a_rounded_fraction_takes_its_text_back(self) -> None:
+        cases = (('{"a":1e-400,"b":[1.0,0.99999999999999999999999,{"c":2.5,"d":1e3}],"e":"1e-400"}', '{"a":"1e-400","b":[1.0,"0.99999999999999999999999",{"c":2.5,"d":1000.0}],"e":"1e-400"}'),
+                 ('{"fps":23.976,"n":9007199254740993,"t":"0.99999999999999999999999","z":0.0}', '{"fps":23.976,"n":9007199254740993,"t":"0.99999999999999999999999","z":0.0}'),
+                 ('[{"a":-1e-400}]', '{"a":"-1e-400"}'),
+                 ('{"a":1e-400,"list":[],"o":{},"none":null,}', '{"a":"1e-400","list":[],"o":{},"none":null}'),
+                 ('{"a":1e-400,"b":NaN}', "THROW"))
+        body = ("function Invoke-Row($row) { $o = $row.text | ConvertFrom-Json; Restore-GuiSmokeJsonNumberText -Object $o -Text $row.text; "
+                "ConvertTo-Json -InputObject $o -Depth 9 -Compress }\n")
+        for (text, want), got in zip(cases, drive(PROFILING / COMPARE, body, [dict(text=text) for text, _ in cases])):
+            with self.subTest(text=text):
+                self.assertEqual("could not be verified" in got["got"] if want == "THROW" else json.loads(got["got"]) == json.loads(want), True, got)
+                self.assertEqual(got["threw"], want == "THROW")
+
+
 class OneReaderTests(unittest.TestCase):
     """The reader is reused, never forked."""
 
     def test_only_the_gate_defines_the_reader_and_each_script_loads_the_gate(self) -> None:
-        definition = re.compile(r"(?im)^\s*function\s+(?:Get-GuiSmokeExactCounter|Test-GuiSmokeIntegerLiteral)\b")
+        definition = re.compile(r"(?im)^\s*function\s+(?:Get-GuiSmokeExactCounter|Test-GuiSmokeIntegerLiteral|Get-GuiSmokeCounter(?:Scalar|Field)|Restore-GuiSmokeJsonNumberText)\b")
         holders = [p.relative_to(PROFILING).as_posix() for p in sorted(PROFILING.rglob("*.ps*1")) if definition.search(p.read_text(encoding="utf-8", errors="replace"))]
         self.assertEqual(holders, ["gui-smoke-length-gate.ps1"])
         for name in (COMPARE, CUDA, P3):

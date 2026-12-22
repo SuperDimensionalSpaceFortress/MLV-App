@@ -649,7 +649,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     # INSERT-ONLY: the reader's splice, and the oracle's read of its counters before the first cast. Absent from the baseline.
     COUNTER_EXACT_READ_OPEN = "COUNTER-EXACT-READ-1 >>>"
     COUNTER_EXACT_READ_CLOSE = "COUNTER-EXACT-READ-1 <<<"
-    COUNTER_EXACT_READ_REGIONS = 2
+    COUNTER_EXACT_READ_REGIONS = 3
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
